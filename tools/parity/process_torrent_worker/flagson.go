@@ -69,6 +69,8 @@ type plannedJob struct {
 	Hold        string   `json:"hold,omitempty"`  // parked until flags_on.sh releases it (holdAlone, holdAuth)
 	// ClassifyMode is the payload's mode (the rematch phase's rematch jobs).
 	ClassifyMode processor.ClassifyMode `json:"classifyMode,omitempty"`
+	// ExtraFlags are the payload's flags beside the three attach flags.
+	ExtraFlags classifier.Flags `json:"extraFlags,omitempty"`
 	// Expect is what each worker generation does with a hint corpus's job
 	// (flagson_hints.go sliceExpect), keyed by flags_on.sh HINT_EXPECT.
 	Expect map[string]string `json:"expect,omitempty"`
@@ -87,6 +89,7 @@ type jobSpec struct {
 	classifyMode processor.ClassifyMode
 	hashes       []protocol.ID
 	fault        string
+	extraFlags   classifier.Flags // beside the three attach flags (the payload corpus)
 	expect       map[string]string
 }
 
@@ -100,6 +103,10 @@ func enqueueFlagsOnJobs(ctx context.Context, conn *pgx.Conn, specs []jobSpec, ba
 		flags := flagsOffFlags()
 		if spec.flagsOn {
 			flags = flagsOnFlags()
+		}
+
+		for name, value := range spec.extraFlags {
+			flags[name] = value
 		}
 
 		job, err := processor.NewQueueJob(processor.MessageParams{
@@ -133,6 +140,7 @@ func enqueueFlagsOnJobs(ctx context.Context, conn *pgx.Conn, specs []jobSpec, ba
 			InfoHashes:   hashes,
 			Fault:        spec.fault,
 			ClassifyMode: spec.classifyMode,
+			ExtraFlags:   spec.extraFlags,
 			Expect:       spec.expect,
 		})
 
