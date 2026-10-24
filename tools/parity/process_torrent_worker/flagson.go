@@ -71,6 +71,8 @@ type plannedJob struct {
 	ClassifyMode processor.ClassifyMode `json:"classifyMode,omitempty"`
 	// ExtraFlags are the payload's flags beside the three attach flags.
 	ExtraFlags classifier.Flags `json:"extraFlags,omitempty"`
+	// PayloadEdit is the edit of the payload's top-level keys.
+	PayloadEdit payloadEdit `json:"payloadEdit,omitempty"`
 	// Expect is what each worker generation does with a hint corpus's job
 	// (flagson_hints.go sliceExpect), keyed by flags_on.sh HINT_EXPECT.
 	Expect map[string]string `json:"expect,omitempty"`
@@ -90,6 +92,7 @@ type jobSpec struct {
 	hashes       []protocol.ID
 	fault        string
 	extraFlags   classifier.Flags // beside the three attach flags (the payload corpus)
+	edit         payloadEdit      // of the payload's top-level keys (the payload corpus)
 	expect       map[string]string
 }
 
@@ -119,6 +122,12 @@ func enqueueFlagsOnJobs(ctx context.Context, conn *pgx.Conn, specs []jobSpec, ba
 			return nil, err
 		}
 
+		if spec.edit != "" {
+			if job, err = editedQueueJob(job, spec.edit); err != nil {
+				return nil, err
+			}
+		}
+
 		batch.Queue(`INSERT INTO queue_jobs
 			(fingerprint, queue, status, payload, retries, max_retries, run_after,
 			 archival_duration, created_at, priority)
@@ -141,6 +150,7 @@ func enqueueFlagsOnJobs(ctx context.Context, conn *pgx.Conn, specs []jobSpec, ba
 			Fault:        spec.fault,
 			ClassifyMode: spec.classifyMode,
 			ExtraFlags:   spec.extraFlags,
+			PayloadEdit:  spec.edit,
 			Expect:       spec.expect,
 		})
 

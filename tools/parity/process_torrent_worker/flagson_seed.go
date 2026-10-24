@@ -12,8 +12,9 @@ package main
 //     and the associations they meet (flagson_hints.go). A worker before M3b
 //     abstains from every hinted job but a bare type-only one; M3b processes
 //     them as Go does.
-//   - payload: payloads with a flag beside the three attach flags, which M4c
-//     leaves to Go (flagson_hints.go).
+//   - payload: payloads with a flag beside the three attach flags or a
+//     top-level key not spelled as Go's, which M4c leaves to Go
+//     (flagson_hints.go).
 //   - fault and abstain: TMDB failures by class, the first the ones Go handles
 //     per torrent (G2-fault), the second the ones Rust leaves to Go (G3); see
 //     flagson_faults.go.

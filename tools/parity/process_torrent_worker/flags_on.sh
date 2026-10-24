@@ -19,8 +19,9 @@
 #          failures, existing associations, flags-off jobs), enriched
 #          type-only (flags-off and rematch jobs too), two images of one
 #          content in a job, and associations Go picks among by row order;
-#          and payloads with a flag beside the attach flags (M4c); each in a
-#          database of its own. G-1 as for main, then flagson-hint-coverage
+#          and payloads with a flag beside the attach flags or a top-level key
+#          not spelled as Go's (M4c); each in a database of its own. G-1 as
+#          for main, then flagson-hint-coverage
 #          (hint and enriched: floors over the jobs the HINT_EXPECT generation
 #          processes, enforced for process and offline). With RUST_WORKER:
 #          Rust then Go; flagson-abstained -expect-mode checks Rust left

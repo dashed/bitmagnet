@@ -19,8 +19,9 @@ package main
 //   - ambiguous: torrents whose associations Go picks among by row order
 //     (several reusable ones, or source-less ones of several types), and the
 //     same shapes with one candidate;
-//   - payload (M4c): jobs whose ClassifierFlags carry a flag beside the three
-//     attach flags, and the same jobs canonical.
+//   - payload (M4c): payloads Go accepts that are not exactly a producer's:
+//     ClassifierFlags carrying a flag beside the three attach flags, or a
+//     top-level key not spelled as Go's; and the same jobs canonical.
 //
 // Each corpus also has pseudo-titled slices in flags-off jobs (sourced hints
 // resolved by ID against local content only, enriched hints, refused values,
@@ -51,6 +52,7 @@ package main
 // pseudo-titled, with keys no other torrent makes.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -176,6 +178,21 @@ const (
 	slicePayloadExtraOn   = "payload-extra-on"   // flags on, plus delete_xxx: false
 	slicePayloadControl   = "payload-control"    // flags off, canonical
 	slicePayloadControlOn = "payload-control-on" // flags on, canonical
+
+	slicePayloadUnknownOff  = "payload-unknown-flag-off" // flags off, plus unknown_flag: "x"
+	slicePayloadUnknownOn   = "payload-unknown-flag-on"
+	slicePayloadFlagCaseOff = "payload-flag-case-off" // flags off, plus Tmdb_enabled: true
+	slicePayloadFlagCaseOn  = "payload-flag-case-on"  // flags on, plus Tmdb_enabled: false
+	slicePayloadListOff     = "payload-list-flag-off" // flags off, plus delete_content_types: ["movie"]
+	slicePayloadListOn      = "payload-list-flag-on"
+	slicePayloadKeyCaseOff  = "payload-key-case-off" // flags off, InfoHashes spelled infohashes
+	slicePayloadKeyCaseOn   = "payload-key-case-on"
+	slicePayloadExtraKeyOff = "payload-extra-key-off" // flags off, plus a top-level Priority: 0
+	slicePayloadExtraKeyOn  = "payload-extra-key-on"
+	slicePayloadFlagsDupOff = "payload-flags-dup-off"    // flags off, plus classifierflags: flags on
+	slicePayloadFlagsDupOn  = "payload-flags-dup-on"     // flags on, plus classifierflags: flags off
+	slicePayloadFlowDupOff  = "payload-workflow-dup-off" // flags off, plus classifierworkflow: default
+	slicePayloadFlowDupOn   = "payload-workflow-dup-on"
 )
 
 // sliceExpect is what each worker generation does with a slice's jobs: the
@@ -204,6 +221,21 @@ var sliceExpect = map[string]map[string]string{
 	slicePayloadExtraOn:   {hintExpectProcess: abstainPayload, hintExpectOffline: abstainUnclaimed},
 	slicePayloadControl:   {hintExpectProcess: abstainNone, hintExpectOffline: abstainNone},
 	slicePayloadControlOn: {hintExpectProcess: abstainNone, hintExpectOffline: abstainUnclaimed},
+
+	slicePayloadUnknownOff:  {hintExpectProcess: abstainPayload, hintExpectOffline: abstainPayload},
+	slicePayloadUnknownOn:   {hintExpectProcess: abstainPayload, hintExpectOffline: abstainUnclaimed},
+	slicePayloadFlagCaseOff: {hintExpectProcess: abstainPayload, hintExpectOffline: abstainPayload},
+	slicePayloadFlagCaseOn:  {hintExpectProcess: abstainPayload, hintExpectOffline: abstainUnclaimed},
+	slicePayloadListOff:     {hintExpectProcess: abstainPayload, hintExpectOffline: abstainPayload},
+	slicePayloadListOn:      {hintExpectProcess: abstainPayload, hintExpectOffline: abstainUnclaimed},
+	slicePayloadKeyCaseOff:  {hintExpectProcess: abstainUnclaimed, hintExpectOffline: abstainUnclaimed},
+	slicePayloadKeyCaseOn:   {hintExpectProcess: abstainUnclaimed, hintExpectOffline: abstainUnclaimed},
+	slicePayloadExtraKeyOff: {hintExpectProcess: abstainUnclaimed, hintExpectOffline: abstainUnclaimed},
+	slicePayloadExtraKeyOn:  {hintExpectProcess: abstainUnclaimed, hintExpectOffline: abstainUnclaimed},
+	slicePayloadFlagsDupOff: {hintExpectProcess: abstainUnclaimed, hintExpectOffline: abstainUnclaimed},
+	slicePayloadFlagsDupOn:  {hintExpectProcess: abstainUnclaimed, hintExpectOffline: abstainUnclaimed},
+	slicePayloadFlowDupOff:  {hintExpectProcess: abstainUnclaimed, hintExpectOffline: abstainUnclaimed},
+	slicePayloadFlowDupOn:   {hintExpectProcess: abstainUnclaimed, hintExpectOffline: abstainUnclaimed},
 }
 
 // Pseudo-input ranges of the new slices. pseudoInput's titles repeat every
@@ -358,6 +390,7 @@ type hintGroup struct {
 	mode     processor.ClassifyMode
 	flagsOff bool
 	extra    classifier.Flags
+	edit     payloadEdit
 }
 
 // planHintedJobs chunks every group in info-hash order (or takes its jobs)
@@ -386,7 +419,7 @@ func planHintedJobs(groups []hintGroup) []jobSpec {
 		for k, chunk := range chunks {
 			all = append(all, placed{num: 2*k + 1, den: 2 * len(chunks), group: g, spec: jobSpec{
 				slice: grp.slice, flagsOn: !grp.flagsOff, classifyMode: grp.mode, hashes: chunk,
-				extraFlags: grp.extra, expect: sliceExpect[grp.slice],
+				extraFlags: grp.extra, edit: grp.edit, expect: sliceExpect[grp.slice],
 			}})
 		}
 	}
@@ -1366,7 +1399,9 @@ func (s *seedRun) seedEnriched() error {
 // flagsOffSlices never search: the plan's searches for them get no fixtures.
 var flagsOffSlices = []string{
 	sliceHintFlagsOff, sliceEnrichedFlagsOff, sliceRefusedFlagsOff, sliceAmbiguousFlagsOff, sliceAmbiguityControlOff,
-	slicePayloadExtraOff, slicePayloadControl,
+	slicePayloadExtraOff, slicePayloadControl, slicePayloadUnknownOff, slicePayloadFlagCaseOff, slicePayloadListOff,
+	slicePayloadKeyCaseOff, slicePayloadExtraKeyOff, slicePayloadFlowDupOff,
+	slicePayloadFlagsDupOn, // Go runs it under its classifierflags: flags off
 }
 
 // searching is the planned torrents of jobs that search.
@@ -1796,32 +1831,120 @@ func (s *seedRun) seedAmbiguous() error {
 
 // ---- payload corpus ----
 
-// payloadSlices: delete_xxx is a flag of Go's core workflow (default false),
-// so Go classifies these jobs as the canonical ones.
+// payloadSlices are payloads Go accepts. Go reads only the flags its
+// workflows define, each as its type: delete_xxx (bool, default false) and
+// delete_content_types (content types; movie deletes the movies) are
+// defined, unknown_flag and Tmdb_enabled are not, so Go never reads them. A
+// non-boolean value of a defined bool flag fails Go's job ("invalid value
+// for runtime flag"), so no slice has one. Go's decoder binds infohashes to
+// InfoHashes and ignores Priority. It binds classifierflags and
+// classifierworkflow too, and the later key wins: jsonb orders keys of one
+// length bytewise, so the lowercase key comes last, and Go runs a flags-dup
+// job under the opposite flags.
 var payloadSlices = []struct {
 	slice    string
+	torrents int
 	flagsOff bool
 	extra    classifier.Flags
+	edit     payloadEdit
 }{
-	{slicePayloadExtraOff, true, classifier.Flags{"delete_xxx": false}},
-	{slicePayloadExtraOn, false, classifier.Flags{"delete_xxx": false}},
-	{slicePayloadControl, true, nil},
-	{slicePayloadControlOn, false, nil},
+	{slicePayloadExtraOff, 50, true, classifier.Flags{"delete_xxx": false}, ""},
+	{slicePayloadExtraOn, 50, false, classifier.Flags{"delete_xxx": false}, ""},
+	{slicePayloadControl, 50, true, nil, ""},
+	{slicePayloadControlOn, 50, false, nil, ""},
+	{slicePayloadUnknownOff, 25, true, classifier.Flags{"unknown_flag": "x"}, ""},
+	{slicePayloadUnknownOn, 25, false, classifier.Flags{"unknown_flag": "x"}, ""},
+	{slicePayloadFlagCaseOff, 25, true, classifier.Flags{"Tmdb_enabled": true}, ""},
+	{slicePayloadFlagCaseOn, 25, false, classifier.Flags{"Tmdb_enabled": false}, ""},
+	{slicePayloadListOff, 25, true, classifier.Flags{"delete_content_types": []string{"movie"}}, ""},
+	{slicePayloadListOn, 25, false, classifier.Flags{"delete_content_types": []string{"movie"}}, ""},
+	{slicePayloadKeyCaseOff, 25, true, nil, editHashesKeyCase},
+	{slicePayloadKeyCaseOn, 25, false, nil, editHashesKeyCase},
+	{slicePayloadExtraKeyOff, 25, true, nil, editExtraKey},
+	{slicePayloadExtraKeyOn, 25, false, nil, editExtraKey},
+	{slicePayloadFlagsDupOff, 25, true, nil, editFlagsKeyCase},
+	{slicePayloadFlagsDupOn, 25, false, nil, editFlagsKeyCase},
+	{slicePayloadFlowDupOff, 25, true, nil, editWorkflowKeyCase},
+	{slicePayloadFlowDupOn, 25, false, nil, editWorkflowKeyCase},
+}
+
+// payloadEdit changes a top-level key of the payload Go's
+// processor.NewQueueJob writes. The explicit admissions (migrations 00035
+// and 00036) claim the four exact keys only, so M4c never claims such a job.
+type payloadEdit string
+
+const (
+	editHashesKeyCase   payloadEdit = "hashes-key-case"   // InfoHashes spelled infohashes
+	editExtraKey        payloadEdit = "extra-key"         // Priority: 0 beside the four keys
+	editFlagsKeyCase    payloadEdit = "flags-key-case"    // classifierflags: each flag negated
+	editWorkflowKeyCase payloadEdit = "workflow-key-case" // classifierworkflow: the same workflow
+)
+
+func (e payloadEdit) apply(payload string) (string, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
+		return "", err
+	}
+
+	switch e {
+	case editHashesKeyCase:
+		fields["infohashes"] = fields["InfoHashes"]
+		delete(fields, "InfoHashes")
+	case editExtraKey:
+		fields["Priority"] = json.RawMessage("0")
+	case editFlagsKeyCase:
+		var flags map[string]bool
+		if err := json.Unmarshal(fields["ClassifierFlags"], &flags); err != nil {
+			return "", err
+		}
+
+		for name, value := range flags {
+			flags[name] = !value
+		}
+
+		raw, err := json.Marshal(flags)
+		if err != nil {
+			return "", err
+		}
+
+		fields["classifierflags"] = raw
+	case editWorkflowKeyCase:
+		fields["classifierworkflow"] = fields["ClassifierWorkflow"]
+	default:
+		return "", fmt.Errorf("unknown payload edit %q", e)
+	}
+
+	out, err := json.Marshal(fields)
+
+	return string(out), err
+}
+
+// editedQueueJob is job with its payload edited, as model.NewQueueJob queues
+// that payload: the fingerprint is the edited payload's.
+func editedQueueJob(job model.QueueJob, edit payloadEdit) (model.QueueJob, error) {
+	payload, err := edit.apply(job.Payload)
+	if err != nil {
+		return model.QueueJob{}, err
+	}
+
+	return model.NewQueueJob(job.Queue, json.RawMessage(payload), model.QueueJobMaxRetries(job.MaxRetries))
 }
 
 // seedPayload: jobs of five unhinted pseudo-titled torrents whose
-// ClassifierFlags carry delete_xxx: false beside the three attach flags,
-// which no Go producer writes, and the same jobs canonical. The explicit
-// admissions claim by containment, so M4c claims the extra-flag jobs it
-// admits and abstains (reason payload) before reading anything.
+// ClassifierFlags carry a flag beside the three attach flags, or whose
+// top-level keys are not exactly Go's (a case variant, alone or beside the
+// key, or an unknown key), which no Go producer writes, and the same jobs
+// canonical. The explicit admissions claim ClassifierFlags by
+// containment, so M4c claims the extra-flag jobs it admits and abstains
+// (reason payload) before reading anything; it never claims the others.
 func (s *seedRun) seedPayload() error {
 	groups := make([]hintGroup, 0, len(payloadSlices))
 	next := 0
 
 	for _, ps := range payloadSlices {
-		g := hintGroup{slice: ps.slice, size: 5, flagsOff: ps.flagsOff, extra: ps.extra}
+		g := hintGroup{slice: ps.slice, size: 5, flagsOff: ps.flagsOff, extra: ps.extra, edit: ps.edit}
 
-		for range 50 {
+		for range ps.torrents {
 			hash, err := s.addTorrent(corpusPayload, ps.slice, pseudoInput(next))
 			if err != nil {
 				return err

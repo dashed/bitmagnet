@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 )
 
@@ -162,15 +164,46 @@ func TestHintExpectations(t *testing.T) {
 func TestSliceExpectGenerations(t *testing.T) {
 	t.Parallel()
 
-	payload := []string{slicePayloadExtraOff, slicePayloadExtraOn, slicePayloadControl, slicePayloadControlOn}
 	flagsOn := []string{
 		sliceHint, sliceEnriched, sliceHintBare, sliceHintRefused, sliceHintGoFail, sliceConflict, sliceAmbiguous,
-		sliceAmbiguityControl, sliceHintFindFault, sliceEnrichedRematch, slicePayloadExtraOn, slicePayloadControlOn,
+		sliceAmbiguityControl, sliceHintFindFault, sliceEnrichedRematch,
+	}
+
+	// A payload slice's jobs: a top-level key no admission claims
+	// (unclaimed), a flag beside the attach flags (payload), or canonical.
+	payload, edited := map[string]bool{}, map[string]bool{}
+
+	for _, ps := range payloadSlices {
+		payload[ps.slice] = true
+		edited[ps.slice] = ps.edit != ""
+
+		// Go runs a flags-dup job under its classifierflags, the opposite.
+		goOff := ps.flagsOff != (ps.edit == editFlagsKeyCase)
+		if !goOff {
+			flagsOn = append(flagsOn, ps.slice)
+		}
+
+		want := abstainNone
+
+		switch {
+		case ps.edit != "":
+			want = abstainUnclaimed
+		case ps.extra != nil:
+			want = abstainPayload
+		}
+
+		if got := sliceExpect[ps.slice][hintExpectProcess]; got != want {
+			t.Errorf("payload slice %s: process %q, want %q", ps.slice, got, want)
+		}
+
+		if goOff != slices.Contains(flagsOffSlices, ps.slice) {
+			t.Errorf("payload slice %s: Go runs it with flags off %t, in flagsOffSlices %t", ps.slice, goOff, !goOff)
+		}
 	}
 
 	for slice, expect := range sliceExpect {
 		modes := []string{hintExpectProcess, hintExpectOffline}
-		if !slices.Contains(payload, slice) {
+		if !payload[slice] {
 			modes = append(modes, hintExpectAbstain)
 		}
 
@@ -182,6 +215,14 @@ func TestSliceExpectGenerations(t *testing.T) {
 			if !slices.Contains(abstainReasons, expect[mode]) || expect[mode] == abstainResolver {
 				t.Errorf("slice %s: %s expectation %q", slice, mode, expect[mode])
 			}
+		}
+
+		if edited[slice] {
+			if expect[hintExpectOffline] != abstainUnclaimed {
+				t.Errorf("slice %s: offline %s, but no admission claims it", slice, expect[hintExpectOffline])
+			}
+
+			continue
 		}
 
 		if on, unclaimed := slices.Contains(flagsOn, slice), expect[hintExpectOffline] == abstainUnclaimed; on != unclaimed {
@@ -197,6 +238,65 @@ func TestSliceExpectGenerations(t *testing.T) {
 		if slices.Contains(flagsOn, slice) || sliceExpect[slice] == nil {
 			t.Errorf("flags-off slice %s", slice)
 		}
+	}
+}
+
+// A payload edit keeps the job Go's decoder reads (infohashes binds to
+// InfoHashes, Priority is ignored, the later of two case variants wins) and
+// fingerprints the edited payload.
+func TestPayloadEdit(t *testing.T) {
+	t.Parallel()
+
+	job, err := processor.NewQueueJob(processor.MessageParams{
+		ClassifierWorkflow: "default", ClassifierFlags: flagsOffFlags(), InfoHashes: testIDs(0, 2),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for edit, keys := range map[payloadEdit][]string{
+		editHashesKeyCase:   {"ClassifierFlags", "ClassifierWorkflow", "infohashes"},
+		editExtraKey:        {"ClassifierFlags", "ClassifierWorkflow", "InfoHashes", "Priority"},
+		editFlagsKeyCase:    {"ClassifierFlags", "ClassifierWorkflow", "InfoHashes", "classifierflags"},
+		editWorkflowKeyCase: {"ClassifierFlags", "ClassifierWorkflow", "InfoHashes", "classifierworkflow"},
+	} {
+		edited, err := editedQueueJob(job, edit)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(edited.Payload), &fields); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := slices.Sorted(maps.Keys(fields)); !slices.Equal(got, keys) {
+			t.Errorf("%s: keys %v, want %v", edit, got, keys)
+		}
+
+		var params processor.MessageParams
+		if err := json.Unmarshal([]byte(edited.Payload), &params); err != nil || !slices.Equal(params.InfoHashes, testIDs(0, 2)) {
+			t.Errorf("%s: Go decodes %+v (%v)", edit, params, err)
+		}
+
+		// Go runs a flags-dup job under the flags it does not claim by.
+		wantFlags := flagsOffFlags()
+		if edit == editFlagsKeyCase {
+			wantFlags = flagsOnFlags()
+		}
+
+		if !maps.Equal(params.ClassifierFlags, wantFlags) || params.ClassifierWorkflow != "default" {
+			t.Errorf("%s: Go runs %s with %v", edit, params.ClassifierWorkflow, params.ClassifierFlags)
+		}
+
+		want, err := model.NewQueueJob(processor.MessageName, json.RawMessage(edited.Payload), model.QueueJobMaxRetries(2))
+		if err != nil || edited.Fingerprint != want.Fingerprint || edited.Fingerprint == job.Fingerprint || edited.MaxRetries != 2 {
+			t.Errorf("%s: fingerprint %s, max retries %d (%v)", edit, edited.Fingerprint, edited.MaxRetries, err)
+		}
+	}
+
+	if _, err := editedQueueJob(job, "rename-all"); err == nil {
+		t.Error("an unknown edit applied")
 	}
 }
 
