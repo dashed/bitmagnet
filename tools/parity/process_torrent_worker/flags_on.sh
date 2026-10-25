@@ -116,6 +116,31 @@
 #   SEED_ARGS      extra flagson-seed flags, e.g. "-hints 300" for a smoke run
 #   FLAGSON_PREFIX database name prefix (default bm_ptw_flagson), to keep
 #                  another run's databases on the same server
+#   RUST_ROLE_SQL  least-privilege mode: a SQL file that creates the worker's
+#                  LOGIN NOINHERIT role and grants it what the worker needs
+#                  (worker_role_draft.sql, or the deployment's), applied as
+#                  the owner with psql -v role=RUST_ROLE -v lo_oid=<oid> to
+#                  every database a Rust phase runs in. Each seed then gets the
+#                  blocked_torrents bloom filter from Go's own blocking
+#                  manager first (flagson-bloom-init), as prod has it, and
+#                  every Rust phase runs twice: as PG_USER (the baseline), then
+#                  as RUST_ROLE in a database of its own (<name>lp). The role's
+#                  run must leave the baseline's dump, end with the same
+#                  jobs_total outcomes, and log no permission error.
+#   RUST_ROLE      that role's name (default bitmagnet_process_torrent_worker)
+#   RUST_ROLE_DB   the database name a deployment's RUST_ROLE_SQL and
+#                  RUST_ROLE_GATE_SQL are written for (e.g. bitmagnet): each
+#                  phase's copy names the phase's database instead, in its
+#                  DATABASE <name> clauses and current_database() <> '<name>'
+#                  checks only. Either file also gets -v runtime_pw (the
+#                  role's password; this server trusts local connections).
+#   RUST_ROLE_GATE_SQL  a check run AS RUST_ROLE after the grants
+#                  (role-gate.txt); its failure fails the phase's LP check
+#   LP_NEGATIVE    1: also run main's Rust phase as the role without its large
+#                  object grant, then without its deleted_torrents grant, and
+#                  report how each failure surfaces (not a gate)
+#   RUST_METRICS_ADDR  where the Rust worker serves metrics; each Rust phase's
+#                  jobs_total is scraped before it stops (metrics-<log>.txt)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -142,6 +167,18 @@ ORGANIC_RUN="${ORGANIC_RUN:-$OUT/organic}"
 ORGANIC="${ORGANIC:-}"
 # The organic phases' bound, set around their Rust phases.
 ORGANIC_BOUND=
+RUST_ROLE_SQL="${RUST_ROLE_SQL:-}"
+[[ -z "$RUST_ROLE_SQL" ]] || RUST_ROLE_SQL="$(cd "$(dirname "$RUST_ROLE_SQL")" && pwd)/$(basename "$RUST_ROLE_SQL")"
+RUST_ROLE="${RUST_ROLE:-bitmagnet_process_torrent_worker}"
+RUST_ROLE_DB="${RUST_ROLE_DB:-}"
+RUST_ROLE_GATE_SQL="${RUST_ROLE_GATE_SQL:-}"
+[[ -z "$RUST_ROLE_GATE_SQL" ]] || RUST_ROLE_GATE_SQL="$(cd "$(dirname "$RUST_ROLE_GATE_SQL")" && pwd)/$(basename "$RUST_ROLE_GATE_SQL")"
+LP_NEGATIVE="${LP_NEGATIVE:-}"
+RUST_METRICS_ADDR="${RUST_METRICS_ADDR:-127.0.0.1:39091}"
+# Set around a Rust phase that runs as RUST_ROLE; LP_REVOKE, around a
+# negative one, is the statement that takes one grant back.
+LP_ACTIVE=
+LP_REVOKE=
 
 if [[ "$HINT_EXPECT" != abstain && "$HINT_EXPECT" != process && "$HINT_EXPECT" != offline ]]; then
   echo "HINT_EXPECT must be abstain, process or offline" >&2; exit 2
@@ -160,7 +197,7 @@ if [[ "$TMDB_KEY" == 9c6689fa83ae6814fbfb200d70bba3a8 ]]; then
   echo "TMDB_KEY must not be Go's default key" >&2; exit 2
 fi
 
-dsn() { echo "postgres://${PG_USER}@localhost:${PG_PORT}/$1?host=${PG_HOST}&sslmode=disable"; }
+dsn() { echo "postgres://${2:-$PG_USER}@localhost:${PG_PORT}/$1?host=${PG_HOST}&sslmode=disable"; }
 sql() { psql -X -q -v ON_ERROR_STOP=1 -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" "$@"; }
 # Jobs a worker may claim now: held jobs (run_after in 2100) don't count.
 active() { sql -d "$1" -tAc "SELECT count(*) FROM queue_jobs WHERE status IN ('pending','retry') AND run_after < '$HELD'"; }
@@ -217,10 +254,64 @@ start_rust() { # db rundir log -> pid
   fi
   admit+=(--tmdb-api-key "$TMDB_KEY" --tmdb-base-url "$STUB_URL")
   [[ "$HINT_EXPECT" == offline ]] && admit=()
-  (cd "$2" && BITMAGNET_POSTGRES_DSN="$(dsn "$1")" RUST_LOG=info,bitmagnet_processor::live=debug exec "$RUST_WORKER" \
+  local user=$PG_USER
+  if [[ -n "$LP_ACTIVE" ]]; then
+    lp_grant "$1" "$2"
+    user=$RUST_ROLE
+  fi
+  (cd "$2" && BITMAGNET_POSTGRES_DSN="$(dsn "$1" "$user")" BITMAGNET_METRICS_ADDR="$RUST_METRICS_ADDR" \
+    RUST_LOG=info,bitmagnet_processor::live=debug exec "$RUST_WORKER" \
     --expected-classifier-config-digest "$GO_DIGEST" --check-interval-seconds 1 --abstain-cooloff-seconds 86400 \
     "${admit[@]}" >>"$2/$3" 2>&1) &
   echo $!
+}
+# The role's grants in db (RUST_ROLE_SQL), on the large object Go created;
+# then LP_REVOKE, if set, with %s for that object's oid; then
+# RUST_ROLE_GATE_SQL as the role. GRANT and REVOKE are idempotent, so a
+# database's later Rust phases apply them again. As in production, the role
+# holds grants in one database only: its grants on every other database go
+# first, and runs sharing this server take turns under a lock.
+lp_grant() { # db rundir
+  local oid other
+  oid="$(sql -d "$1" -tAc "SELECT oid FROM bloom_filters WHERE key = 'blocked_torrents'")"
+  if [[ -z "$oid" ]]; then
+    echo "$1: no blocked_torrents large object to grant" >&2
+    return 1
+  fi
+  (
+    flock 9
+    for other in $(sql -d postgres -tAc "SELECT d.datname FROM pg_catalog.pg_database d, aclexplode(d.datacl) a
+        JOIN pg_catalog.pg_roles r ON r.oid = a.grantee WHERE r.rolname = '$RUST_ROLE' AND d.datname <> '$1'"); do
+      sql -d postgres -c "REVOKE ALL ON DATABASE $other FROM $RUST_ROLE" >/dev/null
+    done
+    sql -d "$1" -v role="$RUST_ROLE" -v lo_oid="$oid" -v runtime_pw=flagson-harness -f "$(lp_file "$RUST_ROLE_SQL" "$1")" \
+      >>"$2/role-grant.txt" 2>&1 || echo "role grant: FAILED" >>"$2/role-grant.txt"
+    if [[ -n "$LP_REVOKE" ]]; then
+      # shellcheck disable=SC2059
+      sql -d "$1" -c "$(printf "$LP_REVOKE" "$oid")" >/dev/null
+    fi
+    if [[ -n "$RUST_ROLE_GATE_SQL" ]]; then
+      psql -X -q -v ON_ERROR_STOP=1 -h "$PG_HOST" -p "$PG_PORT" -U "$RUST_ROLE" -d "$1" -tA \
+        -f "$(lp_file "$RUST_ROLE_GATE_SQL" "$1")" >>"$2/role-gate.txt" 2>&1 || echo "role gate: FAILED" >>"$2/role-gate.txt"
+    fi
+  ) 9>"${TMPDIR:-/tmp}/flagson-role-grants.lock"
+}
+# A copy of a RUST_ROLE_DB file for db, next to the evidence.
+lp_file() { # file db
+  if [[ -z "$RUST_ROLE_DB" ]]; then echo "$1"; return; fi
+  local out
+  out="$OUT/role-sql/$2.$(basename "$1")"
+  mkdir -p "$OUT/role-sql"
+  sed -e "s/DATABASE $RUST_ROLE_DB\([ ;]\)/DATABASE $2\1/g" \
+    -e "s/current_database() <> '$RUST_ROLE_DB'/current_database() <> '$2'/g" "$1" >"$out"
+  echo "$out"
+}
+# A Rust worker's jobs_total, scraped before it stops: every phase is a fresh
+# process, so a run's outcomes are the sum over its metrics-*.txt.
+stop_rust() { # pid rundir log
+  curl -sf "http://$RUST_METRICS_ADDR/metrics" | grep '^bitmagnet_process_torrent_worker_jobs_total' \
+    >"$2/metrics-${3%.log}.txt" || true
+  stop "$1"
 }
 # The workers are not this shell's children (they start inside a command
 # substitution), so wait by polling: Go writes its tape on the way out.
@@ -323,6 +414,9 @@ seed_corpus() {
   if [[ "$planned" != "$GO_DIGEST" ]]; then
     echo "$corpus: the plan ran under $planned but the Go binary reports $GO_DIGEST" >&2; exit 1
   fi
+  if [[ -n "$RUST_ROLE_SQL" ]]; then
+    "$PTW" flagson-bloom-init -dsn "$(dsn "$db")" 2>&1 | tee -a "$OUT/$corpus/seed.log"
+  fi
 }
 
 # The rematch phase's seed: a copy of Go's drained main round 1 that
@@ -417,7 +511,7 @@ rust_then_go() { # corpus name expected slice reason [none]
     shift 2
     before="$(wc -l <"$run/stub.jsonl")"
     start_stub "$corpus" "$run" "$@"
-    pid="$(start_rust "$db" "$run" "$log")"; wait_abstained "$run/$log" "$expect"; drain "$db" "$expect" 15; stop "$pid"
+    pid="$(start_rust "$db" "$run" "$log")"; wait_abstained "$run/$log" "$expect"; drain "$db" "$expect" 15; stop_rust "$pid" "$run" "$log"
     stop "$STUB_PID"
     after="$(wc -l <"$run/stub.jsonl")"
     tail -n "+$((before + 1))" "$run/stub.jsonl" >"$run/rust-requests-${log%.log}.jsonl"
@@ -469,7 +563,7 @@ rust_alone() { # corpus name
   clone "${PREFIX}_${corpus}_seed" "$db" >/dev/null
   jobs="$(active "$db")"
   start_stub "$corpus" "$run"
-  pid="$(start_rust "$db" "$run" rust.log)"; drain "$db" "$jobs" 15; stop "$pid"
+  pid="$(start_rust "$db" "$run" rust.log)"; drain "$db" "$jobs" 15; stop_rust "$pid" "$run" rust.log
   stop "$STUB_PID"
   left="$(active "$db")"
   sql -d "$db" -tAc "SELECT fingerprint FROM queue_jobs WHERE status IN ('pending','retry') ORDER BY fingerprint" >"$run/left.txt"
@@ -493,7 +587,7 @@ rust_then_go_organic() { # corpus name bound
   : >"$run/stub.jsonl"
   start_stub "$corpus" "$run"
   ORGANIC_BOUND=$bound
-  pid="$(start_rust "$db" "$run" rust.log)"; wait_abstained "$run/rust.log" "$hinted"; drain "$db" "$expect" 15; stop "$pid"
+  pid="$(start_rust "$db" "$run" rust.log)"; wait_abstained "$run/rust.log" "$hinted"; drain "$db" "$expect" 15; stop_rust "$pid" "$run" rust.log
   ORGANIC_BOUND=
   stop "$STUB_PID"
   cp "$run/stub.jsonl" "$run/rust-requests.jsonl"
@@ -524,7 +618,7 @@ left = [r for r in (json.loads(l)["expect"][sys.argv[2]] for l in open(sys.argv[
 print(len(left), sum(1 for r in left if r != "unclaimed"))' "$OUT/$corpus/seed/jobs.jsonl" "$HINT_EXPECT")
   : >"$run/stub.jsonl"
   start_stub "$corpus" "$run"
-  pid="$(start_rust "$db" "$run" rust.log)"; wait_abstained "$run/rust.log" "$lines"; drain "$db" "$expect" 15; stop "$pid"
+  pid="$(start_rust "$db" "$run" rust.log)"; wait_abstained "$run/rust.log" "$lines"; drain "$db" "$expect" 15; stop_rust "$pid" "$run" rust.log
   stop "$STUB_PID"
   cp "$run/stub.jsonl" "$run/rust-requests.jsonl"
   rust_lines="$(wc -l <"$run/stub.jsonl")"
@@ -541,6 +635,123 @@ print(len(left), sum(1 for r in left if r != "unclaimed"))' "$OUT/$corpus/seed/j
   tail -n "+$((rust_lines + 1))" "$run/stub.jsonl" >"$run/go-requests.jsonl"
   dump_run "$db" "$run"
   echo "$corpus $name (Rust then Go, HINT_EXPECT=$HINT_EXPECT): $((SECONDS - T0))s" | tee -a "$OUT/timing.txt"
+}
+
+# A run's jobs_total, "outcome[/reason] count" summed over its Rust phases.
+outcomes() { # rundir
+  { cat "$1"/metrics-*.txt 2>/dev/null || true; } | python3 -I -c 'import collections, re, sys
+total = collections.Counter()
+for line in sys.stdin:
+    m = re.match(r"\w+\{(.*)\} (\S+)$", line.strip())
+    if not m:
+        continue
+    labels = dict(re.findall(r"(\w+)=\"([^\"]*)\"", m[1]))
+    key = labels["outcome"] + ("/" + labels["reason"] if labels.get("reason") else "")
+    total[key] += int(float(m[2]))
+for key in sorted(total):
+    print(key, total[key])'
+}
+# The blocked_torrents large object (oid, owner, md5), the deletion audit rows
+# and the queue_jobs rows (a partial failure's retry job is a new row) of db.
+lp_state() { # db
+  sql -d "$1" -tAc "SELECT coalesce((SELECT bf.oid || ' owner ' || pg_catalog.pg_get_userbyid(m.lomowner) || ' md5 '
+      || md5(pg_catalog.lo_get(bf.oid)) FROM bloom_filters bf JOIN pg_catalog.pg_largeobject_metadata m ON m.oid = bf.oid
+      WHERE bf.key = 'blocked_torrents'), 'none') || ', ' || (SELECT count(*) FROM deleted_torrents) || ' deleted_torrents rows, '
+      || (SELECT count(*) FROM queue_jobs) || ' queue_jobs rows'"
+}
+
+# RUST_ROLE_SQL: a Rust phase again as RUST_ROLE ($3) against the same phase
+# as PG_USER ($2): identical dumps and jobs_total outcomes, no permission
+# error in the role's logs. The deletion audit rows and the large object are
+# reported for information: a corpus whose jobs delete torrents makes the
+# role write both.
+lp_check() { # corpus base lp
+  local corpus=$1 a="$OUT/$1/$2" b="$OUT/$1/$3" n
+  if cmp -s "$a/dump" "$b/dump"; then
+    echo "$corpus LP $3 vs $2 dumps: IDENTICAL ($(wc -l <"$b/dump") lines)" | tee -a "$OUT/gates.txt"
+  else
+    echo "$corpus LP $3 vs $2 dumps: DIFFERENT (diff $a/dump $b/dump)" | tee -a "$OUT/gates.txt"
+    status=1
+  fi
+  outcomes "$a" >"$a/outcomes.txt"
+  outcomes "$b" >"$b/outcomes.txt"
+  if [[ ! -s "$b/outcomes.txt" ]]; then
+    echo "$corpus LP $3: no jobs_total scraped" | tee -a "$OUT/gates.txt"
+    status=1
+  elif cmp -s "$a/outcomes.txt" "$b/outcomes.txt"; then
+    echo "$corpus LP $3 vs $2 jobs_total: IDENTICAL ($(paste -sd' ' "$b/outcomes.txt"))" | tee -a "$OUT/gates.txt"
+  else
+    echo "$corpus LP $3 vs $2 jobs_total: DIFFERENT ($(paste -sd' ' "$a/outcomes.txt") vs $(paste -sd' ' "$b/outcomes.txt"))" \
+      | tee -a "$OUT/gates.txt"
+    status=1
+  fi
+  if grep -q 'role grant: FAILED' "$b/role-grant.txt"; then
+    echo "$corpus LP $3: the role's grants FAILED (see $b/role-grant.txt)" | tee -a "$OUT/gates.txt"
+    status=1
+  fi
+  if [[ -n "$RUST_ROLE_GATE_SQL" ]]; then
+    if [[ -s "$b/role-gate.txt" ]] && ! grep -q 'role gate: FAILED' "$b/role-gate.txt"; then
+      echo "$corpus LP $3 role gate: PASS ($(sort "$b/role-gate.txt" | uniq -c | paste -sd' ' -))" | tee -a "$OUT/gates.txt"
+    else
+      echo "$corpus LP $3 role gate: FAILED (see $b/role-gate.txt)" | tee -a "$OUT/gates.txt"
+      status=1
+    fi
+  fi
+  n="$(cat "$b"/rust*.log | grep -ciE 'permission denied|insufficient.privilege|\b42501\b' || true)"
+  echo "$corpus LP $3: $n permission errors in the worker logs" | tee -a "$OUT/gates.txt"
+  [[ "$n" == 0 ]] || status=1
+  echo "$corpus LP state (info): seed $(lp_state "${PREFIX}_${corpus}_seed"); $2 $(lp_state "${PREFIX}_${corpus}_$2"); $3 $(lp_state "${PREFIX}_${corpus}_$3")" \
+    | tee -a "$OUT/gates.txt"
+}
+
+# LP_NEGATIVE: a corpus's Rust phase alone as RUST_ROLE after LP_REVOKE ($3)
+# takes one grant back (not a gate): how the failure surfaces in jobs_total,
+# the worker log and the job rows. It settles as drain does, but without
+# waiting for an empty queue, and gives up after 20 minutes.
+lp_negative() { # corpus name revoke
+  local corpus=$1 name=$2 db=${PREFIX}_$1_$2 run="$OUT/$1/$2" go1=${PREFIX}_$1_go1 pid T0=$SECONDS
+  local polls=0 same=0 last=-1 now=
+  mkdir -p "$run"; ln -sfn ../seed "$run/seed"
+  clone "${PREFIX}_${corpus}_seed" "$db" >/dev/null
+  start_stub "$corpus" "$run"
+  LP_ACTIVE=1; LP_REVOKE=$3
+  pid="$(start_rust "$db" "$run" rust.log)"
+  LP_ACTIVE=; LP_REVOKE=
+  while ((polls < 600)); do
+    hasten "$db" >/dev/null
+    now="$(active "$db")"
+    if [[ "$now" == "$last" && "$(inflight "$db")" == 0 ]]; then same=$((same + 1)); else same=0; fi
+    last=$now
+    polls=$((polls + 1))
+    if [[ "$same" -ge 5 && "$polls" -ge 15 ]]; then break; fi
+    sleep 2
+  done
+  stop_rust "$pid" "$run" rust.log
+  stop "$STUB_PID"
+  dump_run "$db" "$run"
+  local statuses="SELECT string_agg(status || ' ' || n, ', ' ORDER BY status) FROM (SELECT status::text, count(*) AS n FROM queue_jobs GROUP BY 1) s"
+  {
+    echo "negative $corpus $name ($3): settled after $((SECONDS - T0))s, $now claimable jobs left"
+    echo "  jobs_total: $(outcomes "$run" | paste -sd' ' -)"
+    echo "  queue_jobs by status: go1 $(sql -d "$go1" -tAc "$statuses"); $name $(sql -d "$db" -tAc "$statuses")"
+    echo "  unprocessed job rows by status, retries and error:"
+    sql -d "$db" -tAF ' | ' -c "SELECT status, 'retries=' || retries, coalesce(error, ''), count(*) FROM queue_jobs
+      WHERE status <> 'processed' GROUP BY 1, 2, 3 ORDER BY 4 DESC, 1, 2, 3" | sed 's/^/    /'
+    echo "  job rows whose error names a permission: $(sql -d "$db" -tAc "SELECT count(*) FROM queue_jobs WHERE error ILIKE '%permission denied%'")"
+    echo "  worker log: $(grep -c 'process_torrent job failed; retry scheduled' "$run/rust.log" || true) retry-scheduled WARN lines," \
+      "$(grep -c 'process_torrent job failed[^;]' "$run/rust.log" || true) failed ERROR lines," \
+      "$(grep -ciE 'permission denied|insufficient.privilege|\b42501\b' "$run/rust.log" || true) naming a permission error; its exit error chain:"
+    sed -n '/^Error: /,$p' "$run/rust.log" | sed 's/^/    /'
+    echo "  state: $(lp_state "$db") (seed: $(lp_state "${PREFIX}_${corpus}_seed"))"
+    if [[ -n "$RUST_ROLE_GATE_SQL" ]]; then
+      echo "  role gate after the revoke: $(grep -m1 -e 'ERROR' -e 'role gate: FAILED' -e 'gate ok' "$run/role-gate.txt" | sed 's/^psql:[^ ]* //')"
+    fi
+    if cmp -s "$OUT/$corpus/go1/dump" "$run/dump"; then
+      echo "  dump vs go1: IDENTICAL"
+    else
+      echo "  dump vs go1: DIFFERENT, $(diff "$OUT/$corpus/go1/dump" "$run/dump" | grep -c '^[<>]') changed lines"
+    fi
+  } | tee -a "$OUT/negative.txt"
 }
 
 # G1_RUN's G-1 for a corpus whose fresh seed is byte-identical to that run's.
@@ -604,6 +815,15 @@ for corpus in $PHASES; do
       if [[ -n "$RUST_WORKER" ]]; then
         rust_alone main rust
         compare "main G2 go1 vs rust" "$OUT/main/go1" "$OUT/main/rust"
+        if [[ -n "$RUST_ROLE_SQL" ]]; then
+          LP_ACTIVE=1; rust_alone main rustlp; LP_ACTIVE=
+          compare "main G2 go1 vs rustlp (role $RUST_ROLE)" "$OUT/main/go1" "$OUT/main/rustlp"
+          lp_check main rust rustlp
+          if [[ -n "$LP_NEGATIVE" ]]; then
+            lp_negative main rustnlo "REVOKE ALL ON LARGE OBJECT %s FROM $RUST_ROLE"
+            lp_negative main rustndt "REVOKE ALL ON deleted_torrents FROM $RUST_ROLE"
+          fi
+        fi
       fi
       ;;
     hint|enriched|conflict|ambiguous|payload)
@@ -637,6 +857,10 @@ for corpus in $PHASES; do
         else
           compare "$corpus G2 go1 vs rust-then-go (HINT_EXPECT=$HINT_EXPECT)" "$OUT/$corpus/go1" "$OUT/$corpus/rust"
         fi
+        if [[ -n "$RUST_ROLE_SQL" ]]; then
+          LP_ACTIVE=1; rust_then_go_hinted "$corpus" rustlp; LP_ACTIVE=
+          lp_check "$corpus" rust rustlp
+        fi
       fi
       ;;
     fault)
@@ -649,6 +873,11 @@ for corpus in $PHASES; do
       if [[ -n "$RUST_WORKER" ]]; then
         rust_alone fault rust
         compare "fault G2-fault go1 vs rust" "$OUT/fault/go1" "$OUT/fault/rust"
+        if [[ -n "$RUST_ROLE_SQL" ]]; then
+          LP_ACTIVE=1; rust_alone fault rustlp; LP_ACTIVE=
+          compare "fault G2-fault go1 vs rustlp (role $RUST_ROLE)" "$OUT/fault/go1" "$OUT/fault/rustlp"
+          lp_check fault rust rustlp
+        fi
       fi
       ;;
     abstain)
@@ -661,6 +890,10 @@ for corpus in $PHASES; do
 print(sum(1 for l in open(sys.argv[1]) if not json.loads(l).get("hold")))' "$OUT/abstain/seed/faultplan.jsonl")"
         rust_then_go abstain rust "$unheld" fault resolver
         compare "abstain G3 go1 vs rust-then-go" "$OUT/abstain/go1" "$OUT/abstain/rust" info
+        if [[ -n "$RUST_ROLE_SQL" ]]; then
+          LP_ACTIVE=1; rust_then_go abstain rustlp "$unheld" fault resolver; LP_ACTIVE=
+          lp_check abstain rust rustlp
+        fi
         logs=()
         for f in "$OUT"/abstain/rust/rust*.log; do logs+=(-rust-log "$f"); done
         if "$PTW" flagson-attribution -go "$OUT/abstain/go1/stub.jsonl" -rtg "$OUT/abstain/rust/stub.jsonl" \
@@ -687,6 +920,11 @@ print(sum(1 for l in open(sys.argv[1]) if not json.loads(l).get("hold")))' "$OUT
       if [[ -n "$RUST_WORKER" ]]; then
         rust_alone rematch rust
         compare "rematch G2 go1 vs rust" "$OUT/rematch/go1" "$OUT/rematch/rust"
+        if [[ -n "$RUST_ROLE_SQL" ]]; then
+          LP_ACTIVE=1; rust_alone rematch rustlp; LP_ACTIVE=
+          compare "rematch G2 go1 vs rustlp (role $RUST_ROLE)" "$OUT/rematch/go1" "$OUT/rematch/rustlp"
+          lp_check rematch rust rustlp
+        fi
       fi
       ;;
     organic|organic2)
@@ -711,10 +949,21 @@ print(sum(1 for l in open(sys.argv[1]) if not json.loads(l).get("hold")))' "$OUT
       if [[ -n "$RUST_WORKER" ]]; then
         rust_then_go_organic "$corpus" rust 20
         compare "$corpus G2 go1 vs rust-then-go (bound 20)" "$OUT/$corpus/go1" "$OUT/$corpus/rust"
+        if [[ -n "$RUST_ROLE_SQL" ]]; then
+          LP_ACTIVE=1; rust_then_go_organic "$corpus" rustlp 20; LP_ACTIVE=
+          compare "$corpus G2 go1 vs rustlp-then-go (bound 20, role $RUST_ROLE)" "$OUT/$corpus/go1" "$OUT/$corpus/rustlp"
+          lp_check "$corpus" rust rustlp
+        fi
         if [[ $corpus == organic ]]; then
           organic_check rust
           rust_then_go_organic organic rust0 0
           compare "organic G4 go1 vs rust-then-go (bound 0)" "$OUT/organic/go1" "$OUT/organic/rust0"
+          if [[ -n "$RUST_ROLE_SQL" ]]; then
+            organic_check rustlp
+            LP_ACTIVE=1; rust_then_go_organic organic rust0lp 0; LP_ACTIVE=
+            compare "organic G4 go1 vs rust0lp-then-go (bound 0, role $RUST_ROLE)" "$OUT/organic/go1" "$OUT/organic/rust0lp"
+            lp_check organic rust0 rust0lp
+          fi
         fi
       fi
       ;;
