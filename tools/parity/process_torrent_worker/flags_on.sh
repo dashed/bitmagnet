@@ -140,7 +140,9 @@
 #                  object grant, then without its deleted_torrents grant, and
 #                  report how each failure surfaces (not a gate)
 #   RUST_METRICS_ADDR  where the Rust worker serves metrics; each Rust phase's
-#                  jobs_total is scraped before it stops (metrics-<log>.txt)
+#                  jobs_total is scraped before it stops (metrics-<log>.txt), and
+#                  its nonzero blocking_failures_total series with it
+#                  (blocking-failures-<log>.txt)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -307,10 +309,15 @@ lp_file() { # file db
   echo "$out"
 }
 # A Rust worker's jobs_total, scraped before it stops: every phase is a fresh
-# process, so a run's outcomes are the sum over its metrics-*.txt.
+# process, so a run's outcomes are the sum over its metrics-*.txt. The same
+# scrape's nonzero blocking_failures_total series (the worker registers every
+# label pair at zero) go to blocking-failures-*.txt, which outcomes ignores.
 stop_rust() { # pid rundir log
-  curl -sf "http://$RUST_METRICS_ADDR/metrics" | grep '^bitmagnet_process_torrent_worker_jobs_total' \
-    >"$2/metrics-${3%.log}.txt" || true
+  local scrape
+  scrape="$(curl -sf "http://$RUST_METRICS_ADDR/metrics" || true)"
+  grep '^bitmagnet_process_torrent_worker_jobs_total' <<<"$scrape" >"$2/metrics-${3%.log}.txt" || true
+  grep '^bitmagnet_process_torrent_worker_blocking_failures_total' <<<"$scrape" | grep -v ' 0$' \
+    >"$2/blocking-failures-${3%.log}.txt" || true
   stop "$1"
 }
 # The workers are not this shell's children (they start inside a command
@@ -660,11 +667,30 @@ lp_state() { # db
       || (SELECT count(*) FROM queue_jobs) || ' queue_jobs rows'"
 }
 
+# A worker log without its ANSI colours, so its fields can be matched.
+plain() { sed 's/\x1b\[[0-9;]*m//g' "$@"; }
+# A run's whole-torrent blocking outcomes over its Rust logs: per-job blocking
+# failures, failed and successful timed flushes (with the hashes they flushed),
+# the flush interval the worker started with, and the nonzero
+# blocking_failures_total series.
+blocking_summary() { # rundir
+  local logs=("$1"/rust*.log) series
+  series="$(cat "$1"/blocking-failures-*.txt 2>/dev/null \
+    | sed 's/^bitmagnet_process_torrent_worker_blocking_failures_total//' | paste -sd' ' - || true)"
+  echo "$(plain "${logs[@]}" | grep -c 'blocking whole-torrent deletes failed job_id=' || true) per-job blocking failures," \
+    "$(plain "${logs[@]}" | grep -c 'blocking whole-torrent deletes failed on the flush interval' || true) failed timed flushes," \
+    "$(plain "${logs[@]}" | grep -c 'flushed buffered whole-torrent blocks on the flush interval' || true) timed flushes" \
+    "($(plain "${logs[@]}" | sed -n 's/.*on the flush interval unique_hash_count=\([0-9]*\).*/\1/p' \
+      | awk '{n += $1} END {print n + 0}') hashes)," \
+    "interval $(plain "${logs[@]}" | grep -m1 -o 'blocking_flush_interval_seconds=[0-9]*' | cut -d= -f2 || true)s," \
+    "blocking_failures_total: ${series:-none}"
+}
+
 # RUST_ROLE_SQL: a Rust phase again as RUST_ROLE ($3) against the same phase
 # as PG_USER ($2): identical dumps and jobs_total outcomes, no permission
-# error in the role's logs. The deletion audit rows and the large object are
-# reported for information: a corpus whose jobs delete torrents makes the
-# role write both.
+# error in the role's logs, no blocking failure counted. The deletion audit
+# rows, the large object and the timed flushes are reported for information:
+# a corpus whose jobs delete torrents makes the role write both.
 lp_check() { # corpus base lp
   local corpus=$1 a="$OUT/$1/$2" b="$OUT/$1/$3" n
   if cmp -s "$a/dump" "$b/dump"; then
@@ -700,6 +726,10 @@ lp_check() { # corpus base lp
   n="$(cat "$b"/rust*.log | grep -ciE 'permission denied|insufficient.privilege|\b42501\b' || true)"
   echo "$corpus LP $3: $n permission errors in the worker logs" | tee -a "$OUT/gates.txt"
   [[ "$n" == 0 ]] || status=1
+  n="$({ cat "$b"/blocking-failures-*.txt 2>/dev/null || true; } | wc -l)"
+  echo "$corpus LP $3: $n nonzero blocking_failures_total series" | tee -a "$OUT/gates.txt"
+  [[ "$n" == 0 ]] || status=1
+  echo "$corpus LP blocking (info): $2 $(blocking_summary "$a"); $3 $(blocking_summary "$b")" | tee -a "$OUT/gates.txt"
   echo "$corpus LP state (info): seed $(lp_state "${PREFIX}_${corpus}_seed"); $2 $(lp_state "${PREFIX}_${corpus}_$2"); $3 $(lp_state "${PREFIX}_${corpus}_$3")" \
     | tee -a "$OUT/gates.txt"
 }
@@ -742,6 +772,17 @@ lp_negative() { # corpus name revoke
       "$(grep -c 'process_torrent job failed[^;]' "$run/rust.log" || true) failed ERROR lines," \
       "$(grep -ciE 'permission denied|insufficient.privilege|\b42501\b' "$run/rust.log" || true) naming a permission error; its exit error chain:"
     sed -n '/^Error: /,$p' "$run/rust.log" | sed 's/^/    /'
+    echo "  blocking: $(blocking_summary "$run")"
+    echo "  per-job blocking failures by cause:"
+    plain "$run/rust.log" | sed -n 's/.*blocking whole-torrent deletes failed job_id=[^ ]* //p' | sort | uniq -c \
+      | sort -rn | sed 's/^/    /'
+    echo "  first per-job blocking failure:"
+    plain "$run/rust.log" | grep -m1 'blocking whole-torrent deletes failed job_id=' | sed 's/^/    /' || true
+    echo "  failed timed flushes by cause:"
+    plain "$run/rust.log" | sed -n 's/.*blocking whole-torrent deletes failed on the flush interval //p' | sort | uniq -c \
+      | sort -rn | sed 's/^/    /'
+    echo "  first failed timed flush:"
+    plain "$run/rust.log" | grep -m1 'blocking whole-torrent deletes failed on the flush interval' | sed 's/^/    /' || true
     echo "  state: $(lp_state "$db") (seed: $(lp_state "${PREFIX}_${corpus}_seed"))"
     if [[ -n "$RUST_ROLE_GATE_SQL" ]]; then
       echo "  role gate after the revoke: $(grep -m1 -e 'ERROR' -e 'role gate: FAILED' -e 'gate ok' "$run/role-gate.txt" | sed 's/^psql:[^ ]* //')"
