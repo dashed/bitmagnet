@@ -107,12 +107,12 @@
 #   TMDB_KEY       the dummy API key both sides send (never Go's default key,
 #                  which downgrades Go to 1 request/s)
 #   STUB_PORT      the stub's port (default 38573)
-#   G1_RUN         a previous run's evidence whose G-1 the hint corpora and
-#                  payload reuse: each corpus is seeded again and its seed files
+#   G1_RUN         a previous run's evidence whose G-1 main, the hint corpora
+#                  and payload reuse: each corpus is seeded again and its seed files
 #                  must be byte-identical to G1_RUN's, whose go1 and go2 then
 #                  stand for this run's (no Go-alone runs)
-#   G1_PREFIX      G1_RUN's FLAGSON_PREFIX, for the coverage report's go1
-#                  database (default: this run's)
+#   G1_PREFIX      G1_RUN's FLAGSON_PREFIX, for the coverage report's and the
+#                  LP_NEGATIVE report's go1 database (default: this run's)
 #   SEED_ARGS      extra flagson-seed flags, e.g. "-hints 300" for a smoke run
 #   FLAGSON_PREFIX database name prefix (default bm_ptw_flagson), to keep
 #                  another run's databases on the same server
@@ -142,7 +142,8 @@
 #   RUST_METRICS_ADDR  where the Rust worker serves metrics; each Rust phase's
 #                  jobs_total is scraped before it stops (metrics-<log>.txt), and
 #                  its nonzero blocking_failures_total series with it
-#                  (blocking-failures-<log>.txt)
+#                  (blocking-failures-<log>.txt), as well as every
+#                  bitmagnet_*blocking* series (blocking-metrics-<log>.txt)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -311,13 +312,15 @@ lp_file() { # file db
 # A Rust worker's jobs_total, scraped before it stops: every phase is a fresh
 # process, so a run's outcomes are the sum over its metrics-*.txt. The same
 # scrape's nonzero blocking_failures_total series (the worker registers every
-# label pair at zero) go to blocking-failures-*.txt, which outcomes ignores.
+# label pair at zero) go to blocking-failures-*.txt, and all its
+# bitmagnet_*blocking* series to blocking-metrics-*.txt; outcomes ignores both.
 stop_rust() { # pid rundir log
   local scrape
   scrape="$(curl -sf "http://$RUST_METRICS_ADDR/metrics" || true)"
   grep '^bitmagnet_process_torrent_worker_jobs_total' <<<"$scrape" >"$2/metrics-${3%.log}.txt" || true
   grep '^bitmagnet_process_torrent_worker_blocking_failures_total' <<<"$scrape" | grep -v ' 0$' \
     >"$2/blocking-failures-${3%.log}.txt" || true
+  grep '^bitmagnet_[a-z_]*blocking' <<<"$scrape" >"$2/blocking-metrics-${3%.log}.txt" || true
   stop "$1"
 }
 # The workers are not this shell's children (they start inside a command
@@ -670,11 +673,13 @@ lp_state() { # db
 # A worker log without its ANSI colours, so its fields can be matched.
 plain() { sed 's/\x1b\[[0-9;]*m//g' "$@"; }
 # A run's whole-torrent blocking outcomes over its Rust logs: per-job blocking
-# failures, failed and successful timed flushes (with the hashes they flushed),
-# the flush interval the worker started with, and the nonzero
+# failures, failed and successful timed flushes and successful shutdown flushes
+# (each with the hashes they flushed), the flush interval the worker started
+# with, how many bitmagnet_*blocking* series were scraped, and the nonzero
 # blocking_failures_total series.
 blocking_summary() { # rundir
-  local logs=("$1"/rust*.log) series
+  local logs=("$1"/rust*.log) series scraped
+  scraped="$({ cat "$1"/blocking-metrics-*.txt 2>/dev/null || true; } | wc -l)"
   series="$(cat "$1"/blocking-failures-*.txt 2>/dev/null \
     | sed 's/^bitmagnet_process_torrent_worker_blocking_failures_total//' | paste -sd' ' - || true)"
   echo "$(plain "${logs[@]}" | grep -c 'blocking whole-torrent deletes failed job_id=' || true) per-job blocking failures," \
@@ -682,8 +687,11 @@ blocking_summary() { # rundir
     "$(plain "${logs[@]}" | grep -c 'flushed buffered whole-torrent blocks on the flush interval' || true) timed flushes" \
     "($(plain "${logs[@]}" | sed -n 's/.*on the flush interval unique_hash_count=\([0-9]*\).*/\1/p' \
       | awk '{n += $1} END {print n + 0}') hashes)," \
+    "$(plain "${logs[@]}" | grep -c 'flushed buffered whole-torrent blocks on shutdown' || true) shutdown flushes" \
+    "($(plain "${logs[@]}" | sed -n 's/.*blocks on shutdown unique_hash_count=\([0-9]*\).*/\1/p' \
+      | awk '{n += $1} END {print n + 0}') hashes)," \
     "interval $(plain "${logs[@]}" | grep -m1 -o 'blocking_flush_interval_seconds=[0-9]*' | cut -d= -f2 || true)s," \
-    "blocking_failures_total: ${series:-none}"
+    "$((scraped)) bitmagnet_*blocking* series scraped, nonzero blocking_failures_total: ${series:-none}"
 }
 
 # RUST_ROLE_SQL: a Rust phase again as RUST_ROLE ($3) against the same phase
@@ -739,7 +747,7 @@ lp_check() { # corpus base lp
 # the worker log and the job rows. It settles as drain does, but without
 # waiting for an empty queue, and gives up after 20 minutes.
 lp_negative() { # corpus name revoke
-  local corpus=$1 name=$2 db=${PREFIX}_$1_$2 run="$OUT/$1/$2" go1=${PREFIX}_$1_go1 pid T0=$SECONDS
+  local corpus=$1 name=$2 db=${PREFIX}_$1_$2 run="$OUT/$1/$2" go1=${G1_PREFIX}_$1_go1 pid T0=$SECONDS
   local polls=0 same=0 last=-1 now=
   mkdir -p "$run"; ln -sfn ../seed "$run/seed"
   clone "${PREFIX}_${corpus}_seed" "$db" >/dev/null
@@ -850,9 +858,13 @@ for corpus in $PHASES; do
   esac
   case $corpus in
     main)
-      go_alone main go1 tape
-      go_alone main go2
-      compare "main G-1 go1 vs go2" "$OUT/main/go1" "$OUT/main/go2"
+      if [[ -n "$G1_RUN" ]]; then
+        reuse_g1 main
+      else
+        go_alone main go1 tape
+        go_alone main go2
+        compare "main G-1 go1 vs go2" "$OUT/main/go1" "$OUT/main/go2"
+      fi
       if [[ -n "$RUST_WORKER" ]]; then
         rust_alone main rust
         compare "main G2 go1 vs rust" "$OUT/main/go1" "$OUT/main/rust"
