@@ -397,6 +397,16 @@ logged as `error handling process_torrent job`, the claim transaction rolls
 back, and the worker polls again after one check interval. Each such attempt
 increments `bitmagnet_process_torrent_worker_jobs_total{outcome="error"}`.
 
+The pool keeps `--postgres-min-connections` (`BITMAGNET_POSTGRES_MIN_CONNECTIONS`,
+default 1, at most `--postgres-max-connections`) open while idle. sqlx 0.9
+closes a connection past its idle timeout (10 minutes) or lifetime (30
+minutes) from its maintenance task, and past its lifetime on release; an
+acquire only pings. With no floor, the first poll after that reconnected (DNS,
+TCP, SCRAM) inside the 5 s acquire timeout: in production the backend start
+time changed exactly at poll time, and one poll timed out on the pool. With a
+floor of one, the maintenance task reopens the connection in the background,
+so a poll only pings.
+
 Shutdown is bounded. On `SIGTERM` the worker claims nothing new and gives an
 in-flight job `--shutdown-grace-seconds` (default 20) to settle. After that the
 job is dropped and its claim transaction rolls back, so the row keeps its

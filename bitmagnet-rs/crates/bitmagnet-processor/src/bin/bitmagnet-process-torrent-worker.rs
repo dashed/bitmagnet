@@ -72,6 +72,10 @@ struct Args {
     postgres_dsn: String,
     #[arg(long, env = "BITMAGNET_POSTGRES_MAX_CONNECTIONS", default_value_t = 3)]
     postgres_max_connections: u32,
+    /// Connections the pool keeps open while idle (at most the maximum), so a
+    /// poll does not reconnect after sqlx closes an idle one.
+    #[arg(long, env = "BITMAGNET_POSTGRES_MIN_CONNECTIONS", default_value_t = 1)]
+    postgres_min_connections: u32,
     #[arg(
         long,
         env = "BITMAGNET_POSTGRES_ACQUIRE_TIMEOUT_SECONDS",
@@ -150,9 +154,7 @@ async fn main() -> Result<()> {
         "classifier configuration mismatch: expected live Go digest {expected}, Rust embedded digest {actual}"
     );
 
-    let pool = PgPoolOptions::new()
-        .max_connections(args.postgres_max_connections)
-        .acquire_timeout(Duration::from_secs(args.postgres_acquire_timeout_seconds))
+    let pool = pool_options(&args)
         .connect(&args.postgres_dsn)
         .await
         .context("connecting process_torrent worker to PostgreSQL")?;
@@ -213,6 +215,7 @@ async fn main() -> Result<()> {
         goose_version = head.version,
         classifier_config_digest = %actual,
         postgres_max_connections = args.postgres_max_connections,
+        postgres_min_connections = args.postgres_min_connections,
         classify_parallelism = args.classify_parallelism,
         check_interval_seconds = args.check_interval_seconds,
         job_timeout_seconds = args.job_timeout_seconds,
@@ -230,6 +233,21 @@ async fn main() -> Result<()> {
         )
         .await?;
     Ok(())
+}
+
+/// The worker's pool, which keeps `--postgres-min-connections` open while
+/// idle.
+///
+/// sqlx 0.9 closes a connection past its idle timeout (10 minutes) or
+/// lifetime (30 minutes) from its maintenance task, and past its lifetime on
+/// release; an acquire only pings. With no floor, the first poll after that
+/// reconnects (DNS, TCP, SCRAM) inside the acquire timeout. With one, the
+/// maintenance task reopens it in the background, so a poll only pings.
+fn pool_options(args: &Args) -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(args.postgres_max_connections)
+        .min_connections(args.postgres_min_connections)
+        .acquire_timeout(Duration::from_secs(args.postgres_acquire_timeout_seconds))
 }
 
 /// The core classifier, over a live local-search + TMDB resolver with
@@ -261,6 +279,10 @@ fn validate_args(args: &Args) -> Result<()> {
     anyhow::ensure!(
         args.postgres_max_connections >= 2,
         "process_torrent worker requires at least two PostgreSQL connections: one held by the claimed queue row and one for loading and persisting"
+    );
+    anyhow::ensure!(
+        args.postgres_min_connections <= args.postgres_max_connections,
+        "postgres-min-connections must not exceed postgres-max-connections"
     );
     if args.admit_flags_on {
         // Within one job the stages are sequential, so two suffice. But a
@@ -337,14 +359,19 @@ fn classify_parallelism(args: &Args) -> Result<NonZeroUsize> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use clap::Parser;
 
-    use super::{organic_max_priority, validate_args, Args, TmdbApiKey, DEFAULT_TMDB_BASE_URL};
+    use super::{
+        organic_max_priority, pool_options, validate_args, Args, TmdbApiKey, DEFAULT_TMDB_BASE_URL,
+    };
 
     fn args() -> Args {
         Args {
             postgres_dsn: "postgres://example.invalid/bitmagnet".to_owned(),
             postgres_max_connections: 3,
+            postgres_min_connections: 1,
             postgres_acquire_timeout_seconds: 5,
             expected_classifier_config_digest: Some("sha256:test".to_owned()),
             check_interval_seconds: 30,
@@ -397,6 +424,48 @@ mod tests {
             mutate(&mut invalid);
             assert!(validate_args(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn the_pool_keeps_one_connection_warm_by_default_and_at_most_the_maximum() {
+        let parsed = Args::try_parse_from([
+            "worker",
+            "--postgres-dsn",
+            "postgres://example.invalid/bitmagnet",
+        ])
+        .expect("parse defaults");
+        assert_eq!(parsed.postgres_min_connections, 1);
+        let options = pool_options(&parsed);
+        assert_eq!(options.get_min_connections(), 1);
+        assert_eq!(options.get_max_connections(), 3);
+        assert_eq!(options.get_acquire_timeout(), Duration::from_secs(5));
+
+        let custom = Args {
+            postgres_max_connections: 4,
+            postgres_min_connections: 2,
+            postgres_acquire_timeout_seconds: 7,
+            ..args()
+        };
+        let options = pool_options(&custom);
+        assert_eq!(options.get_min_connections(), 2);
+        assert_eq!(options.get_max_connections(), 4);
+        assert_eq!(options.get_acquire_timeout(), Duration::from_secs(7));
+
+        for min in [0, 1, 3] {
+            let valid = Args {
+                postgres_min_connections: min,
+                ..args()
+            };
+            assert!(validate_args(&valid).is_ok(), "{min}");
+        }
+        let invalid = Args {
+            postgres_min_connections: 4,
+            ..args()
+        };
+        assert!(validate_args(&invalid)
+            .expect_err("a floor above the maximum")
+            .to_string()
+            .contains("must not exceed postgres-max-connections"));
     }
 
     #[test]
