@@ -19,6 +19,8 @@ bitmagnet-queue = { path = "../bitmagnet-queue" }
 anyhow.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap.workspace = true
+# The worker's optional idle-poll jitter.
+fastrand.workspace = true
 futures.workspace = true
 hex.workspace = true
 prometheus.workspace = true

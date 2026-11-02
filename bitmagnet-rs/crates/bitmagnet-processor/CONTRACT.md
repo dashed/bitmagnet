@@ -407,6 +407,16 @@ time changed exactly at poll time, and one poll timed out on the pool. With a
 floor of one, the maintenance task reopens the connection in the background,
 so a poll only pings.
 
+`--check-jitter-seconds` (default 0, less than `--check-interval-seconds`)
+spreads each idle sleep uniformly over the check interval plus or minus the
+jitter, so the mean interval, which the deployment uses as a throttle, is
+unchanged. Go's `serverHandler` has no jitter, and 0 keeps its fixed sleep;
+the self-chain after a claim is unchanged. Go's DHT crawler queues one job a
+minute, due at a fixed second, and Go's 30-second poll runs it 0-30 s later.
+With a fixed whole-minute interval every Rust poll lands at the same offset
+after that second, so the pod's start time decides the Rust worker's share of
+those jobs, which can be zero.
+
 Shutdown is bounded. On `SIGTERM` the worker claims nothing new and gives an
 in-flight job `--shutdown-grace-seconds` (default 20) to settle. After that the
 job is dropped and its claim transaction rolls back, so the row keeps its

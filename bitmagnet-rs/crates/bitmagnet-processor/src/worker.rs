@@ -176,6 +176,13 @@ const GO_HANDLER_ERROR_PREFIX: &str = "job failed to process: ";
 #[derive(Debug, Clone)]
 pub struct ProcessTorrentWorkerConfig {
     pub check_interval: Duration,
+    /// Spread each idle sleep uniformly over `check_interval ± check_jitter`,
+    /// so the mean stays `check_interval`; zero, the default, is Go's fixed
+    /// sleep. A producer that queues one job a minute at a fixed second, as
+    /// Go's DHT crawler does, otherwise meets every poll of a whole-minute
+    /// interval at the same offset, so the pod's start time decides this
+    /// worker's share of those jobs. Capped at `check_interval`.
+    pub check_jitter: Duration,
     pub job_timeout: Duration,
     pub abstain_cooloff: Duration,
     pub max_excluded: usize,
@@ -192,6 +199,7 @@ impl Default for ProcessTorrentWorkerConfig {
     fn default() -> Self {
         Self {
             check_interval: DEFAULT_CHECK_INTERVAL,
+            check_jitter: Duration::ZERO,
             job_timeout: DEFAULT_JOB_TIMEOUT,
             abstain_cooloff: DEFAULT_ABSTAIN_COOLOFF,
             max_excluded: DEFAULT_MAX_EXCLUDED,
@@ -349,9 +357,10 @@ impl ProcessTorrentWorker {
 
     /// Poll until `shutdown` resolves.
     ///
-    /// The loop self-chains after a claim and sleeps `check_interval` when no
-    /// admitted job was eligible or the attempt failed with a database error,
-    /// like Go's `serverHandler.start`. Errors never end the loop.
+    /// The loop self-chains after a claim. When no admitted job was eligible
+    /// or the attempt failed with a database error it sleeps `check_interval`,
+    /// like Go's `serverHandler.start`, moved by a uniform draw within
+    /// `±check_jitter` (none by default). Errors never end the loop.
     ///
     /// A job in flight when `shutdown` resolves gets `shutdown_grace` to
     /// settle. After that it is dropped, which rolls back its claim
@@ -375,6 +384,7 @@ impl ProcessTorrentWorker {
             .timed_flush
             .as_ref()
             .map(|timed| tokio::time::Instant::now() + timed.every);
+        let mut rng = fastrand::Rng::new();
         loop {
             if (&mut shutdown).now_or_never().is_some() {
                 return;
@@ -395,7 +405,12 @@ impl ProcessTorrentWorker {
                 Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)) | Err(_)
             ) {
                 // A timed flush due while idle runs without moving the poll.
-                let poll_at = tokio::time::Instant::now() + self.config.check_interval;
+                let poll_at = tokio::time::Instant::now()
+                    + jittered(
+                        self.config.check_interval,
+                        self.config.check_jitter,
+                        &mut rng,
+                    );
                 loop {
                     tokio::select! {
                         biased;
@@ -772,6 +787,18 @@ pub fn register_blocking_failure_metrics(
     }
     registry.register(Box::new(counter.clone()))?;
     Ok(counter)
+}
+
+/// `interval` moved by a uniform draw from `[-jitter, +jitter]`, so the mean
+/// stays `interval`. A jitter above the interval is capped at it, so the
+/// result is never negative.
+fn jittered(interval: Duration, jitter: Duration, rng: &mut fastrand::Rng) -> Duration {
+    let jitter = jitter.min(interval);
+    if jitter.is_zero() {
+        return interval;
+    }
+    let nanos = u64::try_from(jitter.as_nanos()).unwrap_or(u64::MAX);
+    interval + Duration::from_nanos(rng.u64(0..=nanos.saturating_mul(2))) - jitter
 }
 
 /// Sleep until `at`, or forever without one.
@@ -1551,6 +1578,91 @@ mod tests {
         // At most one flush per 30 ms period.
         let flushes = finalizer.calls();
         assert!((10..=34).contains(&flushes), "{flushes} flushes");
+    }
+
+    /// The idle sleep stays within `check_interval ± check_jitter`, reaches
+    /// both ends, and keeps its mean; zero jitter is the exact interval.
+    #[test]
+    fn the_jittered_idle_sleep_is_uniform_around_the_interval() {
+        let interval = Duration::from_secs(600);
+        let mut rng = fastrand::Rng::with_seed(7);
+        for _ in 0..100 {
+            assert_eq!(jittered(interval, Duration::ZERO, &mut rng), interval);
+        }
+
+        let jitter = Duration::from_secs(60);
+        let draws = (0..10_000)
+            .map(|_| jittered(interval, jitter, &mut rng))
+            .collect::<Vec<_>>();
+        let range = interval - jitter..=interval + jitter;
+        assert!(draws.iter().all(|draw| range.contains(draw)));
+        let (min, max) = (draws.iter().min().unwrap(), draws.iter().max().unwrap());
+        assert!(*min < interval - jitter + Duration::from_secs(1), "{min:?}");
+        assert!(*max > interval + jitter - Duration::from_secs(1), "{max:?}");
+        let mean = draws.iter().sum::<Duration>() / 10_000;
+        assert!(mean.abs_diff(interval) < Duration::from_secs(2), "{mean:?}");
+
+        // A jitter above the interval is capped, so the sleep is never negative.
+        let short = Duration::from_millis(10);
+        for _ in 0..1_000 {
+            assert!(jittered(short, Duration::from_secs(1), &mut rng) <= short * 2);
+        }
+    }
+
+    /// With jitter, some idle polls follow the last sooner than the check
+    /// interval, which the fixed sleep never allows.
+    #[tokio::test]
+    async fn a_jittered_idle_poll_can_come_before_the_check_interval() {
+        let registry = prometheus::Registry::new();
+        let jobs = register_worker_metrics(&registry).unwrap();
+        let interval = Duration::from_millis(100);
+        // A 1 ms acquire timeout keeps each failed poll short beside the gaps.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(1))
+            .connect_lazy("postgres://postgres@127.0.0.1:1/unreachable")
+            .expect("lazy pool");
+        let worker = ProcessTorrentWorker::new(
+            QueueStore::new(pool),
+            Materializer::from_core().expect("compile embedded classifier"),
+            Arc::new(UnusedBlocker),
+            ProcessTorrentWorkerConfig {
+                check_interval: interval,
+                check_jitter: Duration::from_millis(95),
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        )
+        .with_metrics(jobs.clone());
+
+        // Each failed poll is counted once; sample the count every millisecond.
+        let mut polls = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            worker.run_until(async {
+                let mut seen = 0;
+                while polls.len() < 21 {
+                    let count = jobs.with_label_values(&["error", ""]).get();
+                    if count > seen {
+                        seen = count;
+                        polls.push(tokio::time::Instant::now());
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }),
+        )
+        .await
+        .expect("21 polls");
+        // A fixed sleep puts every gap at 100 ms or more. Jittered, each is
+        // uniform over about 5-195 ms, so 20 gaps all at 95 ms or more are a
+        // chance of about one in 250,000.
+        let gaps = polls
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .collect::<Vec<_>>();
+        assert!(
+            gaps.iter()
+                .any(|gap| *gap < interval - Duration::from_millis(5)),
+            "{gaps:?}"
+        );
     }
 
     /// Shutdown does not cut a timed flush short or start another: the loop

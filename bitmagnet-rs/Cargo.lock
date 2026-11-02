@@ -1129,6 +1129,7 @@ dependencies = [
  "bitmagnet-tmdb",
  "chrono",
  "clap",
+ "fastrand",
  "futures",
  "hex",
  "prometheus",

@@ -90,6 +90,12 @@ struct Args {
     expected_classifier_config_digest: Option<String>,
     #[arg(long, default_value_t = 30)]
     check_interval_seconds: u64,
+    /// Spread each idle poll uniformly over `--check-interval-seconds` ± this,
+    /// keeping the mean (default 0: Go's fixed interval). Without it, a
+    /// whole-minute interval phase-locks onto Go's crawler, which queues one
+    /// job a minute at a fixed second. Must be less than the interval.
+    #[arg(long, default_value_t = 0)]
+    check_jitter_seconds: u64,
     #[arg(long, default_value_t = 600)]
     job_timeout_seconds: u64,
     #[arg(long, default_value_t = 600)]
@@ -184,14 +190,7 @@ async fn main() -> Result<()> {
         .context("starting process_torrent worker metrics listener")?;
 
     let blocking_manager = PersistentBlockingManager::new(pool.clone());
-    let config = ProcessTorrentWorkerConfig {
-        check_interval: Duration::from_secs(args.check_interval_seconds),
-        job_timeout: Duration::from_secs(args.job_timeout_seconds),
-        abstain_cooloff: Duration::from_secs(args.abstain_cooloff_seconds),
-        shutdown_grace: Duration::from_secs(args.shutdown_grace_seconds),
-        organic_max_priority: organic_max_priority(&args),
-        ..ProcessTorrentWorkerConfig::default()
-    };
+    let config = worker_config(&args);
     let flush_timeout = config.flush_timeout;
     let worker = ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),
@@ -218,6 +217,7 @@ async fn main() -> Result<()> {
         postgres_min_connections = args.postgres_min_connections,
         classify_parallelism = args.classify_parallelism,
         check_interval_seconds = args.check_interval_seconds,
+        check_jitter_seconds = args.check_jitter_seconds,
         job_timeout_seconds = args.job_timeout_seconds,
         shutdown_grace_seconds = args.shutdown_grace_seconds,
         blocking_flush_interval_seconds = blocking_manager.max_flush_wait().as_secs(),
@@ -344,7 +344,23 @@ fn validate_args(args: &Args) -> Result<()> {
     ] {
         anyhow::ensure!(value > 0, "{name} must be positive");
     }
+    anyhow::ensure!(
+        args.check_jitter_seconds < args.check_interval_seconds,
+        "check-jitter-seconds must be less than check-interval-seconds"
+    );
     Ok(())
+}
+
+fn worker_config(args: &Args) -> ProcessTorrentWorkerConfig {
+    ProcessTorrentWorkerConfig {
+        check_interval: Duration::from_secs(args.check_interval_seconds),
+        check_jitter: Duration::from_secs(args.check_jitter_seconds),
+        job_timeout: Duration::from_secs(args.job_timeout_seconds),
+        abstain_cooloff: Duration::from_secs(args.abstain_cooloff_seconds),
+        shutdown_grace: Duration::from_secs(args.shutdown_grace_seconds),
+        organic_max_priority: organic_max_priority(args),
+        ..ProcessTorrentWorkerConfig::default()
+    }
 }
 
 /// The organic priority bound, 0 unless given, with `--admit-organic`.
@@ -364,7 +380,8 @@ mod tests {
     use clap::Parser;
 
     use super::{
-        organic_max_priority, pool_options, validate_args, Args, TmdbApiKey, DEFAULT_TMDB_BASE_URL,
+        organic_max_priority, pool_options, validate_args, worker_config, Args, TmdbApiKey,
+        DEFAULT_TMDB_BASE_URL,
     };
 
     fn args() -> Args {
@@ -375,6 +392,7 @@ mod tests {
             postgres_acquire_timeout_seconds: 5,
             expected_classifier_config_digest: Some("sha256:test".to_owned()),
             check_interval_seconds: 30,
+            check_jitter_seconds: 0,
             job_timeout_seconds: 600,
             abstain_cooloff_seconds: 600,
             shutdown_grace_seconds: 20,
@@ -466,6 +484,46 @@ mod tests {
             .expect_err("a floor above the maximum")
             .to_string()
             .contains("must not exceed postgres-max-connections"));
+    }
+
+    #[test]
+    fn the_idle_poll_jitter_defaults_to_none_and_stays_below_the_interval() {
+        let parsed = Args::try_parse_from([
+            "worker",
+            "--postgres-dsn",
+            "postgres://example.invalid/bitmagnet",
+        ])
+        .expect("parse defaults");
+        assert_eq!(parsed.check_jitter_seconds, 0);
+        let config = worker_config(&parsed);
+        assert_eq!(config.check_interval, Duration::from_secs(30));
+        assert_eq!(config.check_jitter, Duration::ZERO);
+
+        let jittered = Args {
+            check_interval_seconds: 600,
+            check_jitter_seconds: 60,
+            ..args()
+        };
+        assert!(validate_args(&jittered).is_ok());
+        let config = worker_config(&jittered);
+        assert_eq!(config.check_interval, Duration::from_secs(600));
+        assert_eq!(config.check_jitter, Duration::from_secs(60));
+
+        let widest = Args {
+            check_jitter_seconds: 29,
+            ..args()
+        };
+        assert!(validate_args(&widest).is_ok());
+        for jitter in [30, 31] {
+            let invalid = Args {
+                check_jitter_seconds: jitter,
+                ..args()
+            };
+            assert!(validate_args(&invalid)
+                .expect_err("a jitter that could make the sleep zero")
+                .to_string()
+                .contains("must be less than check-interval-seconds"));
+        }
     }
 
     #[test]
