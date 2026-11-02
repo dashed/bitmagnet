@@ -238,11 +238,13 @@ async fn main() -> Result<()> {
 /// The worker's pool, which keeps `--postgres-min-connections` open while
 /// idle.
 ///
-/// sqlx 0.9 closes a connection past its idle timeout (10 minutes) or
-/// lifetime (30 minutes) from its maintenance task, and past its lifetime on
-/// release; an acquire only pings. With no floor, the first poll after that
-/// reconnects (DNS, TCP, SCRAM) inside the acquire timeout. With one, the
-/// maintenance task reopens it in the background, so a poll only pings.
+/// sqlx 0.9 closes a connection from its maintenance task once it is past its
+/// idle timeout (10 minutes) or lifetime (30 minutes), and on release once it
+/// is past its lifetime; an acquire only pings. With no floor, either close
+/// can leave the pool empty, and the next poll connects (DNS, TCP, SCRAM)
+/// inside the acquire timeout. With a floor, sqlx refills the pool in the
+/// background, at the maintenance tick or right after the release, so a poll
+/// only pings.
 fn pool_options(args: &Args) -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(args.postgres_max_connections)

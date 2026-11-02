@@ -399,13 +399,16 @@ increments `bitmagnet_process_torrent_worker_jobs_total{outcome="error"}`.
 
 The pool keeps `--postgres-min-connections` (`BITMAGNET_POSTGRES_MIN_CONNECTIONS`,
 default 1, at most `--postgres-max-connections`) open while idle. sqlx 0.9
-closes a connection past its idle timeout (10 minutes) or lifetime (30
-minutes) from its maintenance task, and past its lifetime on release; an
-acquire only pings. With no floor, the first poll after that reconnected (DNS,
-TCP, SCRAM) inside the 5 s acquire timeout: in production the backend start
-time changed exactly at poll time, and one poll timed out on the pool. With a
-floor of one, the maintenance task reopens the connection in the background,
-so a poll only pings.
+closes a connection from its maintenance task once it is past its idle
+timeout (10 minutes) or lifetime (30 minutes), and on release once it is past
+its lifetime; an acquire only pings. With no floor, either close can leave the
+pool empty, and the next poll then connected (DNS, TCP, SCRAM) inside the 5 s
+acquire timeout. In production the backend start time changed at poll time, a
+connection 1,821 s old closed on release after one poll and the next poll
+opened a new one, and one poll timed out on the pool. With a floor, sqlx
+refills the pool in the background, at the maintenance tick or right after
+the release, so a poll only pings. The warm connection is still replaced
+every 10 to 30 minutes, outside any poll.
 
 `--check-jitter-seconds` (default 0, less than `--check-interval-seconds`)
 spreads each idle sleep uniformly over the check interval plus or minus the
