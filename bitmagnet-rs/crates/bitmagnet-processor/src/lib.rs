@@ -41,6 +41,7 @@ mod persist;
 mod runtime;
 mod shadow;
 mod supported_subset;
+mod tmdb_requests;
 mod worker;
 mod writer_compare;
 mod writer_load;
@@ -64,6 +65,7 @@ pub use shadow::{
     read_live_snapshot, LiveSnapshot, LiveTorrentSnapshot, LiveTorrentState, ShadowReadError,
 };
 pub use supported_subset::{check_payload_key_set, PayloadKeySetError};
+pub use tmdb_requests::{register_tmdb_request_metrics, CountingTransport};
 pub use worker::{
     register_blocking_failure_metrics, register_worker_metrics, FlushError, ProcessTorrentWorker,
     ProcessTorrentWorkerConfig, ShutdownFlushError, DEFAULT_ABSTAIN_COOLOFF,

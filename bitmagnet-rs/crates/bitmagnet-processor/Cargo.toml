@@ -36,6 +36,9 @@ bitmagnet-content-search = { path = "../bitmagnet-content-search" }
 async-trait.workspace = true
 bitmagnet-resolver = { path = "../bitmagnet-resolver" }
 bitmagnet-tmdb = { path = "../bitmagnet-tmdb" }
+# `Url`, the TMDB `Transport` seam's request type: the request counter's
+# decorator, and the scripted transports in tests.
+reqwest.workspace = true
 # Reads the recorded tape the live local search is compared against.
 bitmagnet-tape = { path = "../bitmagnet-tape" }
 # Go `Languages.Slice()` ordering for the torrent_contents language list.
@@ -45,8 +48,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-# `Url`, for the scripted TMDB transport behind the abstain-guard tests.
-reqwest.workspace = true
 # Captures the abstain guard's log lines, which the parity harness reads.
 tracing-subscriber.workspace = true
 

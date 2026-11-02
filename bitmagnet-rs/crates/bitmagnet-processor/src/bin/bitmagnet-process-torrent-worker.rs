@@ -22,12 +22,12 @@ use bitmagnet_blocking::BlockingManager as PersistentBlockingManager;
 use bitmagnet_classifier::core_config_digest;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
-    register_blocking_failure_metrics, register_worker_metrics, Materializer, ProcessTorrentWorker,
-    ProcessTorrentWorkerConfig,
+    register_blocking_failure_metrics, register_tmdb_request_metrics, register_worker_metrics,
+    CountingTransport, Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig,
 };
 use bitmagnet_queue::{QueueStore, PROCESS_TORRENT};
 use bitmagnet_resolver::LiveContentResolver;
-use bitmagnet_tmdb::{TmdbClient, TmdbConfig};
+use bitmagnet_tmdb::{ReqwestTransport, TmdbClient, TmdbConfig};
 use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -262,11 +262,20 @@ fn materializer(args: &Args, pool: &PgPool) -> Result<Materializer> {
         .context("--admit-flags-on requires a TMDB API key")?;
     // Go validates the key lazily, on the first TMDB call, and so does the
     // client: a process that never reaches TMDB never calls it.
-    let tmdb = TmdbClient::new(TmdbConfig {
+    let config = TmdbConfig {
         base_url: args.tmdb_base_url.clone(),
         ..TmdbConfig::new(api_key.0.as_str())
-    })
-    .context("building the TMDB client")?;
+    };
+    // Counts every HTTP attempt by endpoint and outcome: each retry of a
+    // transport error, and the key check, too.
+    let requests = register_tmdb_request_metrics(bitmagnet_common::metrics::registry())
+        .context("registering TMDB request metrics")?;
+    let transport = CountingTransport::new(
+        ReqwestTransport::new(config.timeout).context("building the TMDB client")?,
+        &config.base_url,
+        requests,
+    );
+    let tmdb = TmdbClient::with_transport(config, transport);
     let resolver = LiveContentResolver::new(
         Arc::new(PgContentSearch::with_associations(pool.clone())),
         Arc::new(tmdb),

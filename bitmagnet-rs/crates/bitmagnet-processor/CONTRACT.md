@@ -653,6 +653,18 @@ The client is the existing Rust port:
 - It allows two requests in flight and 20 requests per second (burst 5).
 - It retries transport errors only.
 
+With the switch the binary counts the client's requests in
+`bitmagnet_process_torrent_worker_tmdb_requests_total`, all 56 label pairs
+registered at zero. `CountingTransport` wraps the client's transport, under
+its retry layer, so it counts every HTTP attempt: each retry of a transport
+error, and the lazy key check. `endpoint` is the path below the base URL:
+`authentication` (the key check), `search_movie`, `search_tv`,
+`movie_details`, `tv_details`, `find`, or `other`. `outcome` is `ok` (2xx),
+`unauthorized` (401), `not_found` (404), `rate_limited` (429),
+`client_error` (any other 4xx), `server_error` (5xx), `transport_error` (no
+response), or `other`. Both come from fixed tables; the URL, whose query
+carries the API key, is never a label.
+
 The pool must allow three connections: the claimed row, loading and persisting,
 and local search. Only two are in use within a job. The third covers a
 composition abandoned at its timeout: it keeps running read-only on the blocking
