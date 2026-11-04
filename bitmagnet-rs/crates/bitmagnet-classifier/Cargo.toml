@@ -17,8 +17,9 @@ bitmagnet-tape = { path = "../bitmagnet-tape" }
 # `matches()` recompiles the pattern on every call and would shadow the caching
 # `matches` registered in `env.rs`. Version pinned locally rather than in the
 # workspace table to keep Lane C's dependency edge off the shared manifest
-# during the lane race.
-cel = { version = "0.14.0", default-features = false, features = ["json", "structs", "chrono"] }
+# during the lane race. Exact: src/comprehension.rs relies on 0.14.0's macro
+# expansion and interpreter internals, so an upgrade must re-run its oracles.
+cel = { version = "=0.14.0", default-features = false, features = ["json", "structs", "chrono"] }
 # YAML source loader for `classifier.core.yml`.
 serde_yaml = "0.9"
 serde = { workspace = true }

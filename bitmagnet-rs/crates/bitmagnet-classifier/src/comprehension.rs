@@ -5,7 +5,7 @@
 //! element already accumulated (`DefaultList::add` clones `self`), and the
 //! interpreter copies the new accumulator again when it binds it, so a
 //! comprehension over n items makes about n² element copies. `classifier.core.yml`
-//! runs up to ten of them over a torrent's files: 38,101 files took 259 s to
+//! runs up to 11 of them over a torrent's files: 38,101 files took 259 s to
 //! classify on one core. cel-go accumulates into a mutable list, so Go has no
 //! such cost.
 //!
