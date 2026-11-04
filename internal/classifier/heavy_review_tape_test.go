@@ -50,7 +50,7 @@ func heavyTorrent(id int, name string, files []heavyFile) model.Torrent {
 // weights; sizes are drawn from [lo, hi).
 func heavyMix(rng *rand.Rand, dir string, count int, exts []string, lo, hi uint) []heavyFile {
 	files := make([]heavyFile, 0, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		ext := exts[rng.Intn(len(exts))]
 		path := fmt.Sprintf("%s/Disc %02d/Track %05d - Part %d", dir, 1+i/500, i, rng.Intn(9))
 		if ext != "" {
@@ -132,7 +132,7 @@ func TestHeavyReviewTape(t *testing.T) {
 
 	// Exactly balanced audio against non-audio: the sum is 0, so not > 0.
 	balanced := make([]heavyFile, 0, 4000)
-	for i := 0; i < 2000; i++ {
+	for i := range 2000 {
 		balanced = append(balanced,
 			heavyFile{fmt.Sprintf("Balanced/a%04d.flac", i), 30_000_000},
 			heavyFile{fmt.Sprintf("Balanced/b%04d.dat", i), 30_000_000})
@@ -155,7 +155,7 @@ func TestHeavyReviewTape(t *testing.T) {
 
 	// A TV season with many subtitles and images, a non-ASCII tree.
 	tv := make([]heavyFile, 0, 30000)
-	for i := 0; i < 30000; i++ {
+	for i := range 30000 {
 		season, episode := 1+i/2500, 1+(i/25)%99
 		switch i % 25 {
 		case 0:
@@ -163,7 +163,10 @@ func TestHeavyReviewTape(t *testing.T) {
 		case 1, 2, 3:
 			tv = append(tv, heavyFile{fmt.Sprintf("Show/Season %02d/Subs/S%02dE%02d/%d_Français.srt", season, season, episode, i), 40_000})
 		default:
-			tv = append(tv, heavyFile{fmt.Sprintf("Show/日本の自然/Ελληνικά/IMG_%06d.jpg", i), 2_000_000})
+			tv = append(tv, heavyFile{
+				fmt.Sprintf("Show/日本の自然/Ελληνικά/IMG_%06d.jpg", i), //nolint:gosmopolitan // intentional non-ASCII test path
+				2_000_000,
+			})
 		}
 	}
 	add("Show.S01-S12.1080p.WEB-DL.x264-GROUP", testFlagsOff, tv)

@@ -833,9 +833,9 @@ mod tests {
 
     /// Review: the projected tsv against the pre-change path (the quadratic
     /// walk, then one bounded add per string with Go's `budget <= 0` break),
-    /// including torrents whose paths exhaust the budget part-way through.
-    #[test]
-    fn review_projected_tsv_matches_the_per_path_projection() {
+    /// for torrents of `count` files named with words under `word_len` bytes;
+    /// whether any of them exhausted the budget part-way through.
+    fn projection_matches_the_per_path_projection(cases: &[(usize, usize)]) -> bool {
         fn per_path(row: &TorrentContentWrite, classifier_input: &ClassifierInput) -> Tsvector {
             let mut tsv = Tsvector::new();
             tsv.add_text(&row.info_hash, TsvectorWeight::A);
@@ -852,14 +852,7 @@ mod tests {
         }
         let mut rng = fastrand::Rng::with_seed(0x7e57_0bad);
         let mut exhausted = false;
-        for (count, word_len) in [
-            (0, 4),
-            (1, 4),
-            (50, 6),
-            (3_000, 12),
-            (12_000, 40),
-            (20_000, 30),
-        ] {
+        for &(count, word_len) in cases {
             let owned = (0..count)
                 .map(|i| {
                     let word = (0..rng.usize(1..word_len))
@@ -888,7 +881,22 @@ mod tests {
             }
             exhausted |= got != unbounded;
         }
-        assert!(exhausted, "some torrent's paths run out of budget");
+        exhausted
+    }
+
+    #[test]
+    fn review_projected_tsv_matches_the_per_path_projection() {
+        // Each long-word path costs about 940 bytes of budget, so 1,200 of
+        // them run out part-way through.
+        let cases = [(0, 4), (1, 4), (50, 6), (1_200, 900)];
+        assert!(projection_matches_the_per_path_projection(&cases));
+    }
+
+    #[test]
+    #[ignore = "up to 20,000 files against quadratic oracles, 15-25 s in release; run with --release --ignored"]
+    fn review_projected_tsv_matches_the_per_path_projection_at_length() {
+        let cases = [(3_000, 12), (12_000, 40), (20_000, 30)];
+        assert!(projection_matches_the_per_path_projection(&cases));
     }
 
     #[test]

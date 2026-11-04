@@ -438,9 +438,8 @@ mod tests {
     /// Review (heavy-review-20261104): random texts, bases and budgets,
     /// including bases with zero and negative positions and lexemes right
     /// at the size limit: the same vector and remaining budget as one Go call
-    /// per text.
-    #[test]
-    fn review_add_texts_bounded_matches_go_on_random_inputs() {
+    /// per text, over `rounds` rounds.
+    fn add_texts_bounded_matches_go_on_random_inputs(rounds: usize) {
         let mut state = 0x2026_1104_u64;
         let mut next = move |n: usize| {
             state ^= state << 13;
@@ -467,7 +466,7 @@ mod tests {
             "  ",
             "...",
         ];
-        for round in 0..20_000 {
+        for round in 0..rounds {
             let mut base = Tsvector::new();
             for _ in 0..next(4) {
                 let position = i32::try_from(next(12)).unwrap() - 2;
@@ -499,6 +498,17 @@ mod tests {
                 "round {round}: {texts:?} from {budget}"
             );
         }
+    }
+
+    #[test]
+    fn review_add_texts_bounded_matches_go_on_random_inputs() {
+        add_texts_bounded_matches_go_on_random_inputs(1_500);
+    }
+
+    #[test]
+    #[ignore = "20,000 rounds, about 2 s in release; run with --release --ignored"]
+    fn review_add_texts_bounded_matches_go_on_random_inputs_at_length() {
+        add_texts_bounded_matches_go_on_random_inputs(20_000);
     }
 
     #[test]

@@ -721,12 +721,12 @@ mod review_tests {
         Some((count, parsed, linear))
     }
 
-    #[test]
-    fn fuzzed_comprehensions_resolve_exactly_as_cel_does() {
+    /// `iterations` fuzzed expressions resolve exactly as cel does.
+    fn fuzz(iterations: usize) {
         let ctx = context();
         let mut rng = Rng(0x2026_1104_dead_beef);
         let (mut compared, mut rewritten, mut ok, mut panics) = (0, 0, 0, 0);
-        for _ in 0..200_000 {
+        for _ in 0..iterations {
             let source = top(&mut rng);
             let Some((count, parsed, linear)) = both(&source, &ctx) else {
                 continue;
@@ -743,7 +743,18 @@ mod review_tests {
             panics += usize::from(parsed.is_err());
         }
         eprintln!("fuzz: compared={compared} rewritten={rewritten} ok={ok} panics={panics}");
-        assert!(compared > 150_000 && rewritten > compared / 2 && ok > compared / 10);
+        assert!(compared > iterations * 3 / 4 && rewritten > compared / 2 && ok > compared / 10);
+    }
+
+    #[test]
+    fn fuzzed_comprehensions_resolve_exactly_as_cel_does() {
+        fuzz(5_000);
+    }
+
+    #[test]
+    #[ignore = "200,000 expressions, 10-16 s in release; run with --release --ignored --nocapture"]
+    fn fuzzed_comprehensions_resolve_exactly_as_cel_does_at_length() {
+        fuzz(200_000);
     }
 
     /// Shadowing, errors and their precedence, non-bool predicates, and
