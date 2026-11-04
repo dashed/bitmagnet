@@ -23,6 +23,7 @@ use serde_yaml::Value as Yaml;
 
 use super::{execute, flags_value, CelExpression, Env, ResultUse, RESULT};
 use crate::cel_value::{build_cel_torrent, LazyResult};
+use crate::comprehension::accumulate_linearly;
 use crate::model::{ClassifierInput, ContentType, Date, InputHint};
 use crate::result::Classification;
 use crate::source::{FlagValue, Source};
@@ -96,7 +97,8 @@ fn frozen_map(c: &Classification) -> Box<dyn Val> {
         .expect("convert result")
 }
 
-/// `expr` evaluated with `result` bound the old way.
+/// `expr` as parsed, so with cel's own comprehensions, evaluated with `result`
+/// bound the old way.
 fn frozen_execute(scope: &Context<'_>, expr: &CelExpression, c: &Classification) -> ResolveResult {
     let mut ctx = scope.new_inner_scope();
     ctx.add_variable_from_value(
@@ -472,6 +474,30 @@ fn core_conditions_read_result_through_fields_alone() {
     let mut expected = CORE_RESULT_CONDITIONS.to_vec();
     expected.sort_unstable();
     assert_eq!(fields, expected);
+}
+
+/// Every `map` and `filter` over a torrent's files accumulates linearly once
+/// compiled; one a cel upgrade expands differently would be quadratic in the
+/// file count again.
+#[test]
+fn every_core_map_and_filter_accumulates_linearly() {
+    let mut rewritten = 0;
+    for source in core_conditions() {
+        let expr = CelExpression::compile(&source).expect("core condition compiles");
+        let count = accumulate_linearly(&mut expr.program.expression().clone());
+        assert_eq!(
+            count,
+            source.matches(".map(").count() + source.matches(".filter(").count(),
+            "{source}"
+        );
+        assert_eq!(
+            accumulate_linearly(&mut expr.expression.clone()),
+            0,
+            "{source}"
+        );
+        rewritten += count;
+    }
+    assert_eq!(rewritten, 11);
 }
 
 #[test]

@@ -27,6 +27,7 @@
 //! *ordered candidate list*.
 
 mod cel_value;
+mod comprehension;
 mod engine;
 mod env;
 mod errors;

@@ -10,7 +10,8 @@
 //! `torrent` and `flags` once in a child scope ([`Env::run_scope`]), and only
 //! `result` is bound per evaluation — and, for an expression that only selects
 //! its fields, bound as a [`LazyResult`] that converts just those fields
-//! ([`eval_bool`]).
+//! ([`eval_bool`]). Each expression's `map` and `filter` comprehensions are
+//! rewritten to accumulate in linear time ([`accumulate_linearly`]).
 //!
 //! Unlike cel-go (`cel_env.go`), the namespaces are bound as ordinary CEL
 //! **maps** rather than dotted-name constants — cel-rust resolves `a.b` on a
@@ -30,6 +31,7 @@ use cel::{
 use regex::Regex;
 
 use crate::cel_value::{cel_classification, LazyResult};
+use crate::comprehension::{accumulate_linearly, Accumulator, EMPTY_ACCUMULATOR};
 use crate::errors::FlowError;
 use crate::model::{ContentType, FileType};
 use crate::result::Classification;
@@ -143,6 +145,9 @@ impl Env {
         root.add_variable_from_value("mb", Value::Int(1_000_000));
         root.add_variable_from_value("gb", Value::Int(1_000_000_000));
 
+        // What every rewritten `map`/`filter` comprehension starts from.
+        root.add_variable_as_val(EMPTY_ACCUMULATOR, Box::new(Accumulator::default()));
+
         Ok(Env { root })
     }
 
@@ -160,7 +165,11 @@ const RESULT: &str = "result";
 
 /// A compiled condition expression, and how it reads `result`.
 pub(crate) struct CelExpression {
+    /// The program as parsed, which the tests hold the rewrite to.
+    #[cfg(test)]
     program: Program,
+    /// The parsed expression with linear `map`/`filter` comprehensions.
+    expression: IdedExpr,
     result: ResultUse,
 }
 
@@ -168,7 +177,14 @@ impl CelExpression {
     pub(crate) fn compile(source: &str) -> Result<Self, cel::ParseErrors> {
         let program = Program::compile(source)?;
         let result = result_use(program.expression());
-        Ok(Self { program, result })
+        let mut expression = program.expression().clone();
+        accumulate_linearly(&mut expression);
+        Ok(Self {
+            #[cfg(test)]
+            program,
+            expression,
+            result,
+        })
     }
 }
 
@@ -252,8 +268,9 @@ fn execute(
     expr: &CelExpression,
     result: &Arc<Classification>,
 ) -> ResolveResult {
+    // `Value::resolve` is what `Program::execute` runs.
     if expr.result == ResultUse::Unused {
-        return expr.program.execute(scope);
+        return Value::resolve(&expr.expression, scope);
     }
     let mut ctx = scope.new_inner_scope();
     if expr.result == ResultUse::Fields {
@@ -261,7 +278,7 @@ fn execute(
     } else {
         ctx.add_variable_from_value(RESULT, cel_classification(result));
     }
-    expr.program.execute(&ctx)
+    Value::resolve(&expr.expression, &ctx)
 }
 
 fn push_ns<T: serde::Serialize>(
