@@ -468,3 +468,330 @@ mod tests {
         assert_eq!(Value::resolve(&rewritten, &ctx), Ok(Value::Int(300_000)));
     }
 }
+
+/// Independent review (heavy-review-20261104): a differential fuzz of the
+/// rewrite against cel's own comprehensions, adversarial edge cases, and the
+/// shape check's guard on the accumulator.
+#[cfg(test)]
+mod review_tests {
+    use std::collections::HashMap;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::Arc;
+
+    use cel::common::ast::{CallExpr, Expr, IdedExpr};
+    use cel::{Context, Program, ResolveResult, Value};
+
+    use super::{accumulate_linearly, Accumulator, EMPTY_ACCUMULATOR};
+
+    /// xorshift64*, so the fuzz needs no new dev-dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
+        }
+    }
+
+    const VARS: [&str; 3] = ["x", "y", "z"];
+
+    fn context() -> Context<'static> {
+        let mut ctx = Context::default();
+        ctx.add_variable_as_val(EMPTY_ACCUMULATOR, Box::new(Accumulator::default()));
+        ctx.add_variable_from_value("xs", vec![3_i64, 1, 2]);
+        ctx.add_variable_from_value("zs", vec![1_i64, 0, 2]);
+        ctx.add_variable_from_value("ss", vec!["b", "a", "c"]);
+        ctx.add_variable_from_value("empty", Vec::<i64>::new());
+        ctx.add_variable_from_value(
+            "m",
+            HashMap::from([
+                ("k1".to_owned(), 1_i64),
+                ("k2".to_owned(), 2),
+                ("k0".to_owned(), 0),
+            ]),
+        );
+        ctx.add_variable_from_value(
+            "ls",
+            Value::List(Arc::new(vec![
+                Value::List(Arc::new(vec![Value::Int(1), Value::Int(2)])),
+                Value::List(Arc::new(vec![])),
+                Value::List(Arc::new(vec![Value::Int(3), Value::Int(0)])),
+            ])),
+        );
+        ctx.add_variable_from_value(
+            "mixed",
+            Value::List(Arc::new(vec![
+                Value::Int(1),
+                Value::String(Arc::new("a".to_owned())),
+                Value::Float(2.5),
+                Value::Bool(true),
+                Value::Null,
+                Value::List(Arc::new(vec![Value::Int(1)])),
+            ])),
+        );
+        ctx
+    }
+
+    fn pick<'a>(rng: &mut Rng, scope: &[&'a str]) -> &'a str {
+        scope[rng.below(scope.len())]
+    }
+
+    /// What a comprehension ranges over: the bound lists and maps, literals,
+    /// things that cannot be iterated or resolved, an outer iteration
+    /// variable, or another comprehension (chaining).
+    fn range(rng: &mut Rng, depth: usize, scope: &[&str]) -> String {
+        match rng.below(if depth == 0 { 9 } else { 11 }) {
+            0 => "xs".into(),
+            1 => "zs".into(),
+            2 => "ss".into(),
+            3 => "empty".into(),
+            4 => "m".into(),
+            5 => "ls".into(),
+            6 => "mixed".into(),
+            7 => [
+                "[]",
+                "[1, 2, 3]",
+                "[0]",
+                "nope",
+                "1",
+                "null",
+                "'s'",
+                "{'a': 1}",
+            ][rng.below(8)]
+            .into(),
+            8 if !scope.is_empty() => pick(rng, scope).into(),
+            8 => "xs".into(),
+            _ => comprehension(rng, depth - 1, scope),
+        }
+    }
+
+    fn element(rng: &mut Rng, depth: usize, scope: &[&str]) -> String {
+        let v = pick(rng, scope);
+        match rng.below(if depth == 0 { 9 } else { 12 }) {
+            0 => v.into(),
+            1 => format!("{v} * 2"),
+            2 => format!("{v} + 1"),
+            3 => format!("10 / {v}"),
+            4 => format!("[{v}]"),
+            5 => "'k'".into(),
+            6 => format!("{v} + 'x'"),
+            7 => "nope".into(),
+            8 => format!("[{v}, {}]", pick(rng, scope)),
+            9 => comprehension(rng, depth - 1, scope),
+            10 => format!("size({})", comprehension(rng, depth - 1, scope)),
+            _ => format!("({}) ? {v} : 0", predicate(rng, depth - 1, scope)),
+        }
+    }
+
+    fn predicate(rng: &mut Rng, depth: usize, scope: &[&str]) -> String {
+        let v = pick(rng, scope);
+        match rng.below(if depth == 0 { 8 } else { 10 }) {
+            0 => format!("{v} > 1"),
+            1 => format!("{v} == 2"),
+            2 => format!("{v} != 'a'"),
+            3 => v.into(),
+            4 => format!("10 / {v} > 2"),
+            5 => "true".into(),
+            6 => format!("{v} in [1, 'a']"),
+            7 => "1".into(),
+            8 => format!("size({}) > 1", comprehension(rng, depth - 1, scope)),
+            _ => format!("({})", comprehension(rng, depth - 1, scope)),
+        }
+    }
+
+    fn comprehension(rng: &mut Rng, depth: usize, scope: &[&str]) -> String {
+        let target = range(rng, depth, scope);
+        let var = VARS[rng.below(VARS.len())];
+        let mut inner = scope.to_vec();
+        if !inner.contains(&var) {
+            inner.push(var);
+        }
+        match rng.below(6) {
+            0 => format!("{target}.map({var}, {})", element(rng, depth, &inner)),
+            1 => format!(
+                "{target}.map({var}, {}, {})",
+                predicate(rng, depth, &inner),
+                element(rng, depth, &inner)
+            ),
+            2 => format!("{target}.filter({var}, {})", predicate(rng, depth, &inner)),
+            3 => format!("{target}.all({var}, {})", predicate(rng, depth, &inner)),
+            4 => format!("{target}.exists({var}, {})", predicate(rng, depth, &inner)),
+            _ => format!(
+                "{target}.exists_one({var}, {})",
+                predicate(rng, depth, &inner)
+            ),
+        }
+    }
+
+    fn top(rng: &mut Rng) -> String {
+        let c = comprehension(rng, 2, &[]);
+        match rng.below(11) {
+            0 | 1 => c,
+            2 => format!("{c}.size()"),
+            3 => format!("{c} == {}", comprehension(rng, 2, &[])),
+            4 => format!("{c} + [9]"),
+            5 => format!("[0] + {c}"),
+            6 => format!("{c}[1]"),
+            7 => format!("2 in {c}"),
+            8 => format!("dyn({c})"),
+            9 => format!("type({c}) == list"),
+            _ => format!("{c} != []"),
+        }
+    }
+
+    /// A resolution, or `Err(())` when it panicked.
+    type Outcome = Result<ResolveResult, ()>;
+
+    /// Both resolutions, with a panic in either recorded rather than raised.
+    fn both(source: &str, ctx: &Context<'_>) -> Option<(usize, Outcome, Outcome)> {
+        let program = Program::compile(source).ok()?;
+        let mut rewritten = program.expression().clone();
+        let count = accumulate_linearly(&mut rewritten);
+        let parsed = catch_unwind(AssertUnwindSafe(|| program.execute(ctx))).map_err(|_| ());
+        let linear =
+            catch_unwind(AssertUnwindSafe(|| Value::resolve(&rewritten, ctx))).map_err(|_| ());
+        Some((count, parsed, linear))
+    }
+
+    #[test]
+    fn fuzzed_comprehensions_resolve_exactly_as_cel_does() {
+        let ctx = context();
+        let mut rng = Rng(0x2026_1104_dead_beef);
+        let (mut compared, mut rewritten, mut ok, mut panics) = (0, 0, 0, 0);
+        for _ in 0..200_000 {
+            let source = top(&mut rng);
+            let Some((count, parsed, linear)) = both(&source, &ctx) else {
+                continue;
+            };
+            assert_eq!(
+                count,
+                source.matches(".map(").count() + source.matches(".filter(").count(),
+                "{source}"
+            );
+            assert_eq!(parsed, linear, "{source}");
+            compared += 1;
+            rewritten += count;
+            ok += usize::from(matches!(parsed, Ok(Ok(_))));
+            panics += usize::from(parsed.is_err());
+        }
+        eprintln!("fuzz: compared={compared} rewritten={rewritten} ok={ok} panics={panics}");
+        assert!(compared > 150_000 && rewritten > compared / 2 && ok > compared / 10);
+    }
+
+    /// Shadowing, errors and their precedence, non-bool predicates, and
+    /// what cannot be iterated.
+    #[test]
+    fn adversarial_edges_resolve_exactly_as_cel_does() {
+        let ctx = context();
+        for source in [
+            "xs.map(xs, xs)",
+            "xs.filter(xs, xs > 1)",
+            "xs.map(x, xs.map(x, x))",
+            "xs.map(x, xs.map(y, x)).map(x, x.size())",
+            "ls.map(x, x.map(x, x * 2))",
+            "ls.filter(x, x.filter(x, x > 0).size() > 0)",
+            "xs.map(x, 1, x)",
+            "xs.map(x, 'a', x)",
+            "xs.map(x, null, x)",
+            "zs.map(x, 10 / x > 0, nope)",
+            "zs.map(x, true, 10 / x)",
+            "[1, 0, 'a'].map(x, x + 1)",
+            "[0, 'a'].map(x, 10 / x)",
+            "['a', 0].map(x, 10 / x)",
+            "zs.filter(x, 10 / x > 0)",
+            "nope.map(x, x)",
+            "nope.map(x, nope2)",
+            "null.map(x, x)",
+            "'s'.map(x, x)",
+            "{'a': 1}.map(k, k)",
+            "m.map(k, true, m[k])",
+            "m.map(k, m[k] > 0, k)",
+            "m.filter(k, m[k] > 0).size()",
+            "xs.map(x, [x]).map(l, l[0])",
+            "xs.map(x, xs.filter(y, y > x)).size()",
+            "xs.map(x, x).map(x, x) == xs.filter(x, true)",
+            "xs.map(x, x) + xs.map(x, x) == [3, 1, 2, 3, 1, 2]",
+            "xs.exists(x, xs.map(y, y).exists(z, z == x))",
+            "xs.all(x, xs.filter(y, y == x).size() == 1)",
+            "xs.exists_one(x, xs.map(y, y * x).exists(z, z == 9))",
+            "mixed.map(x, x)",
+            "mixed.map(x, type(x))",
+            "mixed.filter(x, x == 1)",
+            "size(mixed.map(x, [x]))",
+            "xs.map(x, x)[3]",
+            "xs.map(x, x)[-1]",
+            "xs.map(x, x)['a']",
+        ] {
+            let (count, parsed, linear) = both(source, &ctx).unwrap_or_else(|| panic!("{source}"));
+            assert_eq!(
+                count,
+                source.matches(".map(").count() + source.matches(".filter(").count(),
+                "{source}"
+            );
+            assert_eq!(parsed, linear, "{source}");
+        }
+    }
+
+    /// The rewrite runs per thread over one shared, compiled expression and
+    /// one shared root holding the empty accumulator.
+    #[test]
+    fn a_shared_rewritten_expression_resolves_alike_on_many_threads() {
+        let ctx = context();
+        let program =
+            Program::compile("ls.map(l, l.filter(x, x > 0).map(x, x * 2)).map(l, l.size())")
+                .expect("compiles");
+        let want = program.execute(&ctx);
+        let mut rewritten = program.expression().clone();
+        assert_eq!(accumulate_linearly(&mut rewritten), 4);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..2_000 {
+                        let inner = ctx.new_inner_scope();
+                        assert_eq!(Value::resolve(&rewritten, &inner), want);
+                    }
+                });
+            }
+        });
+    }
+
+    /// `is_list_accumulation`'s doc says the accumulator is "read nowhere
+    /// else", but the check never looks inside the appended element or the
+    /// predicate. No CEL source can spell `@result`, so no parsed expression
+    /// reaches this; a hand-built (or future-macro) AST that reads its
+    /// accumulator in the element is rewritten anyway, and then the
+    /// accumulator escapes into the result list.
+    #[test]
+    fn a_step_that_reads_its_accumulator_is_not_rewritten() {
+        let program = Program::compile("xs.map(x, x)").expect("compiles");
+        let mut expr = program.expression().clone();
+        let Expr::Comprehension(comprehension) = &mut expr.expr else {
+            panic!("map is a comprehension");
+        };
+        let accumulator = comprehension.accu_var.clone();
+        let Expr::Call(CallExpr { args, .. }) = &mut comprehension.loop_step.expr else {
+            panic!("the step is @result + [x]");
+        };
+        let Expr::List(list) = &mut args[1].expr else {
+            panic!("the appended operand is [x]");
+        };
+        list.elements[0] = IdedExpr {
+            id: 10_000,
+            expr: Expr::Ident(accumulator),
+        };
+        let mut rewritten = expr.clone();
+        assert_eq!(
+            accumulate_linearly(&mut rewritten),
+            0,
+            "the accumulator is read in the element"
+        );
+    }
+}

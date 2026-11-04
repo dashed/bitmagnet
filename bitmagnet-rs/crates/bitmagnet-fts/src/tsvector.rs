@@ -435,6 +435,72 @@ mod tests {
         }
     }
 
+    /// Review (heavy-review-20261104): random texts, bases and budgets,
+    /// including bases with zero and negative positions and lexemes right
+    /// at the size limit: the same vector and remaining budget as one Go call
+    /// per text.
+    #[test]
+    fn review_add_texts_bounded_matches_go_on_random_inputs() {
+        let mut state = 0x2026_1104_u64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % u64::try_from(n).unwrap()).unwrap()
+        };
+        let edge = "y".repeat(MAX_LEXEME_BYTES);
+        let over = "z".repeat(MAX_LEXEME_BYTES + 1);
+        let words = [
+            "alpha",
+            "beta",
+            "gamma",
+            "δέλτα",
+            "日本",
+            "x",
+            "it's",
+            "a-b",
+            "S01E02",
+            "1080p",
+            edge.as_str(),
+            over.as_str(),
+            "",
+            "  ",
+            "...",
+        ];
+        for round in 0..20_000 {
+            let mut base = Tsvector::new();
+            for _ in 0..next(4) {
+                let position = i32::try_from(next(12)).unwrap() - 2;
+                base.0
+                    .entry(words[next(10)].to_lowercase())
+                    .or_default()
+                    .insert(position, TsvectorWeight::A);
+            }
+            let texts = (0..next(8))
+                .map(|_| {
+                    (0..next(6))
+                        .map(|_| words[next(words.len())])
+                        .collect::<Vec<_>>()
+                        .join([" ", "/", ".", " - "][next(4)])
+                })
+                .collect::<Vec<_>>();
+            let budget = isize::try_from(next(3_000)).unwrap() - 100;
+            let mut want = base.clone();
+            let mut want_budget = budget;
+            for text in &texts {
+                want_budget = go_add_text_bounded(&mut want, text, TsvectorWeight::D, want_budget);
+            }
+            let mut got = base.clone();
+            let got_budget =
+                got.add_texts_bounded(texts.iter().map(String::as_str), TsvectorWeight::D, budget);
+            assert_eq!(
+                (got_budget, &got),
+                (want_budget, &want),
+                "round {round}: {texts:?} from {budget}"
+            );
+        }
+    }
+
     #[test]
     fn apostrophes_are_doubled_in_the_rendering() {
         assert_eq!(quote_lexeme("dD'Dd'"), "'dD''Dd'''");

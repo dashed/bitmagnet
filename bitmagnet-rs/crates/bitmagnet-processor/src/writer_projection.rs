@@ -788,6 +788,109 @@ mod tests {
         }
     }
 
+    /// Review (heavy-review-20261104): larger sets over an alphabet whose
+    /// multi-byte characters share trailing bytes (é/©, ö/¶ end in the same
+    /// continuation byte), so common suffixes stop mid-character, plus a
+    /// path that is a suffix of another and empty paths.
+    #[test]
+    fn review_file_search_strings_match_the_quadratic_walk_on_larger_sets() {
+        const ALPHABET: [&str; 14] = [
+            "a", "b", "1", "_", "/", ".", " ", "-", "é", "©", "ö", "¶", "日", "\u{3000}",
+        ];
+        let mut rng = fastrand::Rng::with_seed(0x4ea7_7e57);
+        for round in 0..400 {
+            let mut paths: Vec<String> = Vec::new();
+            for _ in 0..rng.usize(0..if round % 10 == 0 { 2_000 } else { 200 }) {
+                let fresh = (0..rng.usize(0..14))
+                    .map(|_| ALPHABET[rng.usize(..ALPHABET.len())])
+                    .collect::<String>();
+                let path = match (paths.is_empty(), rng.u8(0..7)) {
+                    (false, 0) => paths[rng.usize(..paths.len())].clone(),
+                    (false, 1 | 2) => format!("{fresh}{}", paths[rng.usize(..paths.len())]),
+                    (false, 3) => format!("{}{fresh}", paths[rng.usize(..paths.len())]),
+                    (false, 4) => {
+                        let other = &paths[rng.usize(..paths.len())];
+                        let cut = other
+                            .char_indices()
+                            .map(|(i, _)| i)
+                            .nth(rng.usize(0..4))
+                            .unwrap_or(0);
+                        other[cut..].to_owned()
+                    }
+                    _ => fresh,
+                };
+                paths.push(path);
+            }
+            let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+            let classifier_input = input("Example", &paths);
+            assert_eq!(
+                file_search_strings(&classifier_input),
+                quadratic_file_search_strings(&classifier_input),
+                "round {round}"
+            );
+        }
+    }
+
+    /// Review: the projected tsv against the pre-change path (the quadratic
+    /// walk, then one bounded add per string with Go's `budget <= 0` break),
+    /// including torrents whose paths exhaust the budget part-way through.
+    #[test]
+    fn review_projected_tsv_matches_the_per_path_projection() {
+        fn per_path(row: &TorrentContentWrite, classifier_input: &ClassifierInput) -> Tsvector {
+            let mut tsv = Tsvector::new();
+            tsv.add_text(&row.info_hash, TsvectorWeight::A);
+            tsv.add_text(&classifier_input.name, TsvectorWeight::A);
+            let mut budget = isize::try_from(MAX_TSVECTOR_BYTES).unwrap()
+                - isize::try_from(tsv.to_string().len()).unwrap();
+            for path in quadratic_file_search_strings(classifier_input) {
+                if budget <= 0 {
+                    break;
+                }
+                budget = tsv.add_text_bounded(&path, TsvectorWeight::D, budget);
+            }
+            tsv
+        }
+        let mut rng = fastrand::Rng::with_seed(0x7e57_0bad);
+        let mut exhausted = false;
+        for (count, word_len) in [
+            (0, 4),
+            (1, 4),
+            (50, 6),
+            (3_000, 12),
+            (12_000, 40),
+            (20_000, 30),
+        ] {
+            let owned = (0..count)
+                .map(|i| {
+                    let word = (0..rng.usize(1..word_len))
+                        .map(|_| char::from(b'a' + rng.u8(0..26)))
+                        .collect::<String>();
+                    format!(
+                        "Dir {}/{word} {i:05}/{word}.part{}.mkv",
+                        i % 7,
+                        rng.u8(0..3)
+                    )
+                })
+                .collect::<Vec<_>>();
+            let paths = owned.iter().map(String::as_str).collect::<Vec<_>>();
+            let classifier_input = input("Primary Name 2026", &paths);
+            let row = row();
+            let got =
+                torrent_content_tsv(&row, &classifier_input, Tsvector::new()).expect("projects");
+            let want = per_path(&row, &classifier_input);
+            assert_eq!(got, want, "{count} files");
+            assert!(got.to_string().len() <= MAX_TSVECTOR_BYTES);
+            let mut unbounded = Tsvector::new();
+            unbounded.add_text(&row.info_hash, TsvectorWeight::A);
+            unbounded.add_text(&classifier_input.name, TsvectorWeight::A);
+            for path in quadratic_file_search_strings(&classifier_input) {
+                unbounded.add_text(&path, TsvectorWeight::D);
+            }
+            exhausted |= got != unbounded;
+        }
+        assert!(exhausted, "some torrent's paths run out of budget");
+    }
+
     #[test]
     fn mismatched_classifier_snapshot_fails_closed() {
         let mut classifier_input = input("Example", &[]);
