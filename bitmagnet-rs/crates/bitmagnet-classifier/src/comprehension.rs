@@ -86,25 +86,85 @@ fn is_list_accumulation(comprehension: &ComprehensionExpr) -> bool {
     let accumulator = comprehension.accu_var.as_str();
     let is_accumulator =
         |expr: &IdedExpr| matches!(&expr.expr, Expr::Ident(name) if name == accumulator);
-    let is_append = |expr: &IdedExpr| {
-        matches!(&expr.expr, Expr::Call(CallExpr { func_name, target: None, args })
-            if func_name == operators::ADD
-                && matches!(args.as_slice(), [lhs, rhs] if is_accumulator(lhs)
-                    && matches!(&rhs.expr, Expr::List(list)
-                        if list.elements.len() == 1 && list.optional_indices.is_empty())))
-    };
-    let step_appends = is_append(&comprehension.loop_step)
-        || matches!(&comprehension.loop_step.expr, Expr::Call(CallExpr { func_name, target: None, args })
+    let step_reads_only_its_append = match appended(&comprehension.loop_step, accumulator) {
+        Some(element) => !reads(element, accumulator),
+        None => {
+            matches!(&comprehension.loop_step.expr, Expr::Call(CallExpr { func_name, target: None, args })
             if func_name == operators::CONDITIONAL
-                && matches!(args.as_slice(), [_, then, otherwise]
-                    if is_append(then) && is_accumulator(otherwise)));
+                && matches!(args.as_slice(), [predicate, then, otherwise]
+                    if is_accumulator(otherwise)
+                        && !reads(predicate, accumulator)
+                        && appended(then, accumulator).is_some_and(|element| !reads(element, accumulator))))
+        }
+    };
     comprehension.iter_var2.is_none()
         && matches!(&comprehension.accu_init.expr, Expr::List(list)
             if list.elements.is_empty() && list.optional_indices.is_empty())
         && matches!(&comprehension.loop_cond.expr, Expr::Literal(LiteralValue::Boolean(value))
             if *value.inner())
-        && step_appends
+        && step_reads_only_its_append
         && is_accumulator(&comprehension.result)
+}
+
+/// The element `x` when `expr` is `accumulator + [x]`.
+fn appended<'e>(expr: &'e IdedExpr, accumulator: &str) -> Option<&'e IdedExpr> {
+    let Expr::Call(CallExpr {
+        func_name,
+        target: None,
+        args,
+    }) = &expr.expr
+    else {
+        return None;
+    };
+    let [lhs, rhs] = args.as_slice() else {
+        return None;
+    };
+    match (&lhs.expr, &rhs.expr) {
+        (Expr::Ident(name), Expr::List(list))
+            if func_name == operators::ADD
+                && name == accumulator
+                && list.optional_indices.is_empty()
+                && list.elements.len() == 1 =>
+        {
+            list.elements.first()
+        }
+        _ => None,
+    }
+}
+
+/// Whether `expr` may read the variable `name`; a comprehension whose
+/// accumulator is `name` hides it from its condition, step and result.
+fn reads(expr: &IdedExpr, name: &str) -> bool {
+    let entry = |entry: &EntryExpr| match entry {
+        EntryExpr::StructField(field) => reads(&field.value, name),
+        EntryExpr::MapEntry(entry) => reads(&entry.key, name) || reads(&entry.value, name),
+    };
+    match &expr.expr {
+        Expr::Ident(ident) => ident == name,
+        Expr::Call(call) => call
+            .target
+            .as_deref()
+            .into_iter()
+            .chain(&call.args)
+            .any(|arg| reads(arg, name)),
+        Expr::Comprehension(comprehension) => {
+            reads(&comprehension.iter_range, name)
+                || reads(&comprehension.accu_init, name)
+                || (comprehension.accu_var != name
+                    && [
+                        &comprehension.loop_cond,
+                        &comprehension.loop_step,
+                        &comprehension.result,
+                    ]
+                    .into_iter()
+                    .any(|expr| reads(expr, name)))
+        }
+        Expr::List(list) => list.elements.iter().any(|element| reads(element, name)),
+        Expr::Map(map) => map.entries.iter().any(|item| entry(&item.expr)),
+        Expr::Select(select) => reads(&select.operand, name),
+        Expr::Struct(strct) => strct.entries.iter().any(|item| entry(&item.expr)),
+        Expr::Literal(_) | Expr::Unspecified => false,
+    }
 }
 
 fn children(expr: &mut IdedExpr) -> Vec<&mut IdedExpr> {
