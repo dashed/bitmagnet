@@ -5,6 +5,8 @@
 //! it independently testable without attaching it to the loader, runtime, or
 //! writer until the parity boundary is accepted.
 
+use std::collections::BTreeSet;
+
 use bitmagnet_classifier::ClassifierInput;
 use bitmagnet_fts::{Tsvector, TsvectorWeight, MAX_TSVECTOR_BYTES};
 use bitmagnet_release::goclass;
@@ -173,13 +175,12 @@ fn torrent_content_tsv(
     let serialized_len =
         isize::try_from(tsv.to_string().len()).expect("an allocated Rust String length fits isize");
     let max_bytes = isize::try_from(MAX_TSVECTOR_BYTES).expect("TSV budget fits isize");
-    let mut budget = max_bytes - serialized_len;
-    for path in file_search_strings(classifier_input) {
-        if budget <= 0 {
-            break;
-        }
-        budget = tsv.add_text_bounded(&path, TsvectorWeight::D, budget);
-    }
+    let paths = file_search_strings(classifier_input);
+    let _unspent = tsv.add_texts_bounded(
+        paths.iter().map(String::as_str),
+        TsvectorWeight::D,
+        max_bytes - serialized_len,
+    );
 
     Ok(tsv)
 }
@@ -213,20 +214,24 @@ fn file_search_strings(classifier_input: &ClassifierInput) -> Vec<String> {
         previous = path;
     }
 
+    // Go compares each path with every earlier one for the longest common
+    // suffix, which is quadratic in the number of files. Ordered by their
+    // reversed bytes, the strings sharing the longest suffix with a path sit
+    // next to it, so its neighbours among the earlier paths give the same
+    // length.
+    let mut earlier = BTreeSet::new();
     let mut search_strings = Vec::with_capacity(first_pass.len());
-    for (index, path) in first_pass.iter().enumerate() {
-        let mut longest_suffix_length = 0;
-        for previous in &first_pass[..index] {
-            let mut suffix_length = 0;
-            while suffix_length < path.len()
-                && suffix_length < previous.len()
-                && path[path.len() - suffix_length - 1]
-                    == previous[previous.len() - suffix_length - 1]
-            {
-                suffix_length += 1;
-            }
-            longest_suffix_length = longest_suffix_length.max(suffix_length);
-        }
+    for path in first_pass {
+        let reversed = Reversed(path);
+        let mut longest_suffix_length = earlier
+            .range(..=reversed)
+            .next_back()
+            .into_iter()
+            .chain(earlier.range(reversed..).next())
+            .map(|other: &Reversed<'_>| common_suffix_length(path, other.0))
+            .max()
+            .unwrap_or(0);
+        earlier.insert(reversed);
 
         while longest_suffix_length != 0
             && is_go_word_byte(path[path.len() - longest_suffix_length])
@@ -243,6 +248,30 @@ fn file_search_strings(classifier_input: &ClassifierInput) -> Vec<String> {
     }
 
     search_strings
+}
+
+/// Bytes ordered back to front.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Reversed<'a>(&'a [u8]);
+
+impl Ord for Reversed<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.iter().rev().cmp(other.0.iter().rev())
+    }
+}
+
+impl PartialOrd for Reversed<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn common_suffix_length(left: &[u8], right: &[u8]) -> usize {
+    left.iter()
+        .rev()
+        .zip(right.iter().rev())
+        .take_while(|(left, right)| left == right)
+        .count()
 }
 
 fn is_go_word_byte(byte: u8) -> bool {
@@ -662,6 +691,99 @@ mod tests {
                     None,
                 ),
                 Err(WriterProjectionError::PartialContentReference)
+            );
+        }
+    }
+
+    /// `file_search_strings` as ported from Go, comparing every path with
+    /// every earlier one: the oracle for the neighbour lookup.
+    fn quadratic_file_search_strings(classifier_input: &ClassifierInput) -> Vec<String> {
+        let mut paths = classifier_input
+            .files
+            .iter()
+            .map(|file| file.path.as_bytes())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+
+        let mut first_pass = Vec::with_capacity(paths.len());
+        let mut previous: &[u8] = &[];
+        'outer: for path in paths {
+            let mut index = 0;
+            loop {
+                if index >= path.len() {
+                    continue 'outer;
+                }
+                if index >= previous.len() || previous[index] != path[index] {
+                    break;
+                }
+                index += 1;
+            }
+            while index != 0 && is_go_word_byte(path[index]) {
+                index -= 1;
+            }
+            first_pass.push(&path[index..]);
+            previous = path;
+        }
+
+        let mut search_strings = Vec::with_capacity(first_pass.len());
+        for (index, path) in first_pass.iter().enumerate() {
+            let mut longest_suffix_length = 0;
+            for previous in &first_pass[..index] {
+                let mut suffix_length = 0;
+                while suffix_length < path.len()
+                    && suffix_length < previous.len()
+                    && path[path.len() - suffix_length - 1]
+                        == previous[previous.len() - suffix_length - 1]
+                {
+                    suffix_length += 1;
+                }
+                longest_suffix_length = longest_suffix_length.max(suffix_length);
+            }
+
+            while longest_suffix_length != 0
+                && is_go_word_byte(path[path.len() - longest_suffix_length])
+            {
+                longest_suffix_length -= 1;
+            }
+
+            let raw = &path[..path.len() - longest_suffix_length];
+            let decoded = decode_like_go_string(raw);
+            let trimmed = decoded.trim_matches(is_go_space);
+            if !trimmed.is_empty() {
+                search_strings.push(trimmed.to_owned());
+            }
+        }
+
+        search_strings
+    }
+
+    /// Random path sets over a small alphabet of word bytes, separators and
+    /// multi-byte characters, with duplicates, prefixes and shared suffixes
+    /// drawn from earlier paths: the same search strings as Go's walk.
+    #[test]
+    fn file_search_strings_match_the_quadratic_walk() {
+        const ALPHABET: [&str; 10] = ["a", "b", "1", "_", "/", ".", " ", "-", "é", "日"];
+        let mut rng = fastrand::Rng::with_seed(20_261_104);
+        for _ in 0..3_000 {
+            let mut paths: Vec<String> = Vec::new();
+            for _ in 0..rng.usize(0..40) {
+                let fresh = (0..rng.usize(0..10))
+                    .map(|_| ALPHABET[rng.usize(..ALPHABET.len())])
+                    .collect::<String>();
+                let path = match (paths.is_empty(), rng.u8(0..5)) {
+                    (false, 0) => paths[rng.usize(..paths.len())].clone(),
+                    (false, 1) => format!("{fresh}{}", paths[rng.usize(..paths.len())]),
+                    (false, 2) => format!("{}{fresh}", paths[rng.usize(..paths.len())]),
+                    _ => fresh,
+                };
+                paths.push(path);
+            }
+            let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+            let classifier_input = input("Example", &paths);
+            assert_eq!(
+                file_search_strings(&classifier_input),
+                quadratic_file_search_strings(&classifier_input),
+                "{paths:?}"
             );
         }
     }

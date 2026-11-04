@@ -119,43 +119,53 @@ impl Tsvector {
     /// the first such lexeme that does not fit stops the scan. Position and
     /// repeated-lexeme behavior is otherwise identical to [`Self::add_text`].
     #[must_use]
-    pub fn add_text_bounded(
+    pub fn add_text_bounded(&mut self, text: &str, weight: TsvectorWeight, budget: isize) -> isize {
+        self.add_texts_bounded([text], weight, budget)
+    }
+
+    /// [`Self::add_text_bounded`] for each of `texts` in turn, threading the
+    /// remaining budget through, and returning what is left.
+    ///
+    /// Each call to Go's `AddTextBounded` rescans every position in the vector
+    /// for its starting position, so adding a torrent's file paths one at a
+    /// time is quadratic in their number. Here the highest position is found
+    /// once and kept current, which gives each text the same start. Texts after
+    /// the budget runs out would leave the vector unchanged, so they are not
+    /// tokenized.
+    #[must_use]
+    pub fn add_texts_bounded<'t>(
         &mut self,
-        text: &str,
+        texts: impl IntoIterator<Item = &'t str>,
         weight: TsvectorWeight,
         mut budget: isize,
     ) -> isize {
-        if budget <= 0 {
-            return budget;
-        }
-
-        let mut next_pos = 1;
-        for labels in self.0.values() {
-            for pos in labels.keys() {
-                if *pos >= next_pos {
-                    next_pos = *pos + 1;
-                }
-            }
-        }
-        if next_pos > 1 {
-            next_pos += 1;
-        }
-
-        for lexeme in tokenize_flat(text) {
-            if lexeme.len() > MAX_LEXEME_BYTES {
-                continue;
-            }
-
-            let cost = tsvector_lexeme_cost(&lexeme);
-            if cost > budget {
+        let mut max_pos = self.0.values().flat_map(BTreeMap::keys).copied().max();
+        for text in texts {
+            if budget <= 0 {
                 break;
             }
-            budget -= cost;
+            // Go's `nextPos`: one past the highest position of at least 1,
+            // plus the gap when there is one.
+            let mut next_pos = match max_pos {
+                Some(max) if max >= 1 => max + 2,
+                _ => 1,
+            };
+            for lexeme in tokenize_flat(text) {
+                if lexeme.len() > MAX_LEXEME_BYTES {
+                    continue;
+                }
 
-            self.0.entry(lexeme).or_default().insert(next_pos, weight);
-            next_pos += 1;
+                let cost = tsvector_lexeme_cost(&lexeme);
+                if cost > budget {
+                    break;
+                }
+                budget -= cost;
+
+                self.0.entry(lexeme).or_default().insert(next_pos, weight);
+                max_pos = Some(next_pos);
+                next_pos += 1;
+            }
         }
-
         budget
     }
 }
@@ -324,6 +334,105 @@ mod tests {
 
         assert_eq!(remaining, 17);
         assert_eq!(tsv.to_string(), "'matrix':1A,3");
+    }
+
+    /// Go's `AddTextBounded` as it was ported, rescanning every position on
+    /// each call: the oracle for [`Tsvector::add_texts_bounded`].
+    fn go_add_text_bounded(
+        tsv: &mut Tsvector,
+        text: &str,
+        weight: TsvectorWeight,
+        mut budget: isize,
+    ) -> isize {
+        if budget <= 0 {
+            return budget;
+        }
+        let mut next_pos = 1;
+        for labels in tsv.0.values() {
+            for pos in labels.keys() {
+                if *pos >= next_pos {
+                    next_pos = *pos + 1;
+                }
+            }
+        }
+        if next_pos > 1 {
+            next_pos += 1;
+        }
+        for lexeme in tokenize_flat(text) {
+            if lexeme.len() > MAX_LEXEME_BYTES {
+                continue;
+            }
+            let cost = tsvector_lexeme_cost(&lexeme);
+            if cost > budget {
+                break;
+            }
+            budget -= cost;
+            tsv.0.entry(lexeme).or_default().insert(next_pos, weight);
+            next_pos += 1;
+        }
+        budget
+    }
+
+    /// Over empty, punctuation-only, oversized, repeated and non-ASCII texts,
+    /// from vectors that are empty, hold positions, or hold only position 0,
+    /// at budgets from none to plenty: the same vector and remaining budget as
+    /// one Go call per text.
+    #[test]
+    fn add_texts_bounded_is_one_add_text_bounded_per_text() {
+        let oversized = "x".repeat(MAX_LEXEME_BYTES + 1);
+        let texts = [
+            "alpha bravo".to_owned(),
+            String::new(),
+            "  !!! ".to_owned(),
+            "alpha".to_owned(),
+            oversized.clone(),
+            format!("{oversized} keep"),
+            "charlie delta echo foxtrot".to_owned(),
+            "É été 日本語 Ñandú".to_owned(),
+            "matrix matrix matrix".to_owned(),
+            "Show/Season 01/Show.S01E01.1080p.mkv".to_owned(),
+            "it's".to_owned(),
+        ];
+        let mut matrix = Tsvector::new();
+        matrix.add_text("The Matrix 1999", TsvectorWeight::A);
+        let position_zero = Tsvector(BTreeMap::from([(
+            "zero".to_owned(),
+            BTreeMap::from([(0, TsvectorWeight::D)]),
+        )]));
+        let orders: [Vec<&str>; 3] = [
+            texts.iter().map(String::as_str).collect(),
+            texts.iter().rev().map(String::as_str).collect(),
+            texts
+                .iter()
+                .chain(&texts)
+                .map(String::as_str)
+                .filter(|text| !text.is_empty())
+                .collect(),
+        ];
+        for base in [Tsvector::new(), matrix, position_zero] {
+            for budget in [-1, 0, 1, 16, 17, 18, 35, 60, 120, 400, 100_000] {
+                for order in &orders {
+                    let mut want = base.clone();
+                    let mut want_budget = budget;
+                    for text in order {
+                        want_budget =
+                            go_add_text_bounded(&mut want, text, TsvectorWeight::D, want_budget);
+                    }
+                    let mut got = base.clone();
+                    let got_budget =
+                        got.add_texts_bounded(order.iter().copied(), TsvectorWeight::D, budget);
+                    assert_eq!((got_budget, &got), (want_budget, &want), "budget {budget}");
+
+                    let mut one_by_one = base.clone();
+                    let mut one_by_one_budget = budget;
+                    for text in order {
+                        one_by_one_budget =
+                            one_by_one.add_text_bounded(text, TsvectorWeight::D, one_by_one_budget);
+                    }
+                    assert_eq!((one_by_one_budget, &one_by_one), (want_budget, &want));
+                }
+            }
+        }
     }
 
     #[test]
