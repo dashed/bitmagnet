@@ -4,7 +4,8 @@ use std::env;
 use std::fmt::Display;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use prometheus::Encoder as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -12,12 +13,15 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 const METRICS_ADDR_ENV: &str = "BITMAGNET_METRICS_ADDR";
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 const REQUEST_BUFFER_SIZE: usize = 8 * 1024;
+/// How long a connection has to send its request before it is closed
+/// unanswered.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Where [`maybe_spawn_metrics_server_with_liveness`] serves its check.
 pub const LIVENESS_PATH: &str = "/livez";
 const LIVENESS_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 
 /// A liveness check served at [`LIVENESS_PATH`]: `Ok(body)` answers 200 and
-/// `Err(body)` 503, each body as plain text. It runs on the listener's task
+/// `Err(body)` 503, each body as plain text. It runs on the connection's task
 /// for every request, so it must be fast and must not block.
 type LivenessCheck = dyn Fn() -> Result<String, String> + Send + Sync;
 
@@ -179,6 +183,8 @@ fn encode_metric_families(metric_families: Vec<prometheus::proto::MetricFamily>)
 
 /// If `BITMAGNET_METRICS_ADDR` is a non-empty `HOST:PORT`, spawn a background
 /// task serving `GET /metrics` and return its join handle and bound address.
+/// Each connection is served on a task of its own, and is closed unanswered
+/// if it sends no request within 5 s.
 ///
 /// An unset or empty variable returns `Ok(None)` without binding a socket.
 pub async fn maybe_spawn_metrics_server(
@@ -220,14 +226,14 @@ where
 {
     maybe_spawn_metrics_server_with(
         || async { Ok::<_, std::convert::Infallible>(Vec::new()) },
-        Some(Box::new(liveness)),
+        Some(Arc::new(liveness)),
     )
     .await
 }
 
 async fn maybe_spawn_metrics_server_with<G, Fut, E>(
     gatherer: G,
-    liveness: Option<Box<LivenessCheck>>,
+    liveness: Option<Arc<LivenessCheck>>,
 ) -> crate::Result<Option<(tokio::task::JoinHandle<()>, SocketAddr)>>
 where
     G: Fn() -> Fut + Send + Sync + 'static,
@@ -255,31 +261,58 @@ where
     })?;
     let listener = tokio::net::TcpListener::bind(requested_addr).await?;
     let bound_addr = listener.local_addr()?;
+    let handle = spawn_metrics_listener(listener, gatherer, liveness, REQUEST_READ_TIMEOUT);
 
-    let handle = tokio::spawn(async move {
+    Ok(Some((handle, bound_addr)))
+}
+
+/// Accept connections on `listener` until the returned task is aborted, and
+/// serve each on a task of its own: a client that never sends its request
+/// holds up only its own connection, and only for `read_timeout`.
+fn spawn_metrics_listener<G, Fut, E>(
+    listener: tokio::net::TcpListener,
+    gatherer: G,
+    liveness: Option<Arc<LivenessCheck>>,
+    read_timeout: Duration,
+) -> tokio::task::JoinHandle<()>
+where
+    G: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<prometheus::proto::MetricFamily>, E>> + Send,
+    E: Display,
+{
+    let gatherer = Arc::new(gatherer);
+    tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _peer_addr)) => {
-                    if let Err(error) =
-                        serve_metrics_connection(stream, &gatherer, liveness.as_deref()).await
-                    {
-                        tracing::warn!(%error, "failed to serve metrics connection");
-                    }
+                    let gatherer = Arc::clone(&gatherer);
+                    let liveness = liveness.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = serve_metrics_connection(
+                            stream,
+                            &*gatherer,
+                            liveness.as_deref(),
+                            read_timeout,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "failed to serve metrics connection");
+                        }
+                    });
                 }
                 Err(error) => {
                     tracing::warn!(%error, "failed to accept metrics connection");
                 }
             }
         }
-    });
-
-    Ok(Some((handle, bound_addr)))
+    })
 }
 
 async fn serve_metrics_connection<G, Fut, E>(
     mut stream: tokio::net::TcpStream,
     gatherer: &G,
     liveness: Option<&LivenessCheck>,
+    read_timeout: Duration,
 ) -> std::io::Result<()>
 where
     G: Fn() -> Fut,
@@ -287,7 +320,14 @@ where
     E: Display,
 {
     let mut request = [0_u8; REQUEST_BUFFER_SIZE];
-    let bytes_read = stream.read(&mut request).await?;
+    let bytes_read = tokio::time::timeout(read_timeout, stream.read(&mut request))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no request within {read_timeout:?}"),
+            )
+        })??;
     let target = request_target(&request[..bytes_read]);
 
     let (status_line, content_type, body) = match (target, liveness) {
@@ -350,13 +390,14 @@ mod tests {
     use super::{
         build_http_response, gather_text, maybe_spawn_metrics_server,
         maybe_spawn_metrics_server_with_async_gatherer, maybe_spawn_metrics_server_with_liveness,
-        register_computed_gauge, register_int_gauge, LIVENESS_CONTENT_TYPE, LIVENESS_PATH,
-        METRICS_ADDR_ENV, PROMETHEUS_CONTENT_TYPE,
+        register_computed_gauge, register_int_gauge, spawn_metrics_listener, LIVENESS_CONTENT_TYPE,
+        LIVENESS_PATH, METRICS_ADDR_ENV, PROMETHEUS_CONTENT_TYPE, REQUEST_READ_TIMEOUT,
     };
     use prometheus::core::Collector as _;
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -617,6 +658,83 @@ mod tests {
             );
             assert!(response.contains(&format!("\r\nContent-Type: {PROMETHEUS_CONTENT_TYPE}\r\n")));
             assert!(response.ends_with("\r\n\r\n"), "{response}");
+
+            handle.abort();
+            assert!(handle.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    /// A client that connects and never sends its request holds up only its
+    /// own connection, and only for the read timeout: the check still answers
+    /// at once beside it.
+    #[test]
+    fn a_silent_connection_does_not_hold_up_the_liveness_check() {
+        let _env_lock = ENV_LOCK.lock().expect("metrics env lock is not poisoned");
+        let _restore = MetricsAddrRestore::set("127.0.0.1:0");
+
+        test_runtime().block_on(async {
+            let (handle, addr) =
+                maybe_spawn_metrics_server_with_liveness(|| Ok("ok: idle\n".to_owned()))
+                    .await
+                    .expect("ephemeral liveness listener binds")
+                    .expect("configured liveness listener is enabled");
+            // Connected first, so accepted first.
+            let mut silent = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("metrics listener accepts TCP connections");
+
+            let ok = tokio::time::timeout(Duration::from_secs(1), request(addr, LIVENESS_PATH))
+                .await
+                .expect("the check answers within 1 s beside a silent connection");
+            assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+            assert!(ok.ends_with("\r\n\r\nok: idle\n"), "{ok}");
+
+            let mut response = Vec::new();
+            tokio::time::timeout(
+                REQUEST_READ_TIMEOUT + Duration::from_secs(1),
+                silent.read_to_end(&mut response),
+            )
+            .await
+            .expect("the listener closes a silent connection after the read timeout")
+            .expect("the close reads as the end of the stream");
+            assert!(response.is_empty(), "{response:?}");
+
+            handle.abort();
+            assert!(handle.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    /// A connection that sends nothing within the read timeout is closed
+    /// unanswered.
+    #[test]
+    fn a_silent_connection_is_closed_after_the_read_timeout() {
+        let read_timeout = Duration::from_millis(100);
+
+        test_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("ephemeral listener binds");
+            let addr = listener
+                .local_addr()
+                .expect("bound listener has an address");
+            let handle = spawn_metrics_listener(
+                listener,
+                || async { Ok::<_, std::convert::Infallible>(Vec::new()) },
+                None,
+                read_timeout,
+            );
+            let started = tokio::time::Instant::now();
+            let mut silent = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("metrics listener accepts TCP connections");
+
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), silent.read_to_end(&mut response))
+                .await
+                .expect("the listener closes a silent connection")
+                .expect("the close reads as the end of the stream");
+            assert!(response.is_empty(), "{response:?}");
+            assert!(started.elapsed() >= read_timeout);
 
             handle.abort();
             assert!(handle.await.unwrap_err().is_cancelled());
