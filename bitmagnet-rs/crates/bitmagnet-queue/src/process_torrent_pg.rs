@@ -41,7 +41,8 @@
 //! bound instead, whatever its payload ([`ProcessTorrentAdmission::Sole`]).
 //! Its handler then settles a payload it cannot process as failed at once
 //! ([`JobVerdict::FailNow`]), so no row waits for a consumer that is not
-//! there.
+//! there. A job it cannot process whole it may instead replace with one job
+//! per torrent ([`JobVerdict::Split`]).
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -54,7 +55,8 @@ use crate::pg::{
     panic_message, parse_status, to_u32, ConsumeOutcome, DequeuedJob, DEADLINE_ERROR,
     GENERIC_SETTLE_FAILED_SQL, GENERIC_SETTLE_PROCESSED_SQL, GENERIC_SETTLE_RETRY_SQL,
 };
-use crate::{QueueJobStatus, QueuePgError, QueueStore};
+use crate::producer_pg::insert_job_idempotent_with_executor;
+use crate::{ActiveJobInsertReceipt, QueueJob, QueueJobStatus, QueuePgError, QueueStore};
 
 /// Go's claim with the fixed supported-subset admission predicate.
 ///
@@ -289,6 +291,15 @@ pub enum JobVerdict {
     /// ([`ProcessTorrentAdmission::Sole`]), for a job no consumer will
     /// process.
     FailNow(String),
+    /// The job is replaced by these jobs. Each is inserted as
+    /// [`QueueStore::insert_job_idempotent`] inserts it, accepting an active
+    /// fingerprint, but in the claim transaction, which then settles the job
+    /// `processed`. The inserts and the settle commit together or not at all,
+    /// so a crash between them leaves the job to be claimed again and no
+    /// replacement behind. Go has no such verdict; only the queue's only
+    /// consumer gives it ([`ProcessTorrentAdmission::Sole`]), for a job it
+    /// cannot process whole, with one job per torrent.
+    Split(Vec<QueueJob>),
     /// The handler cannot reproduce Go for this job and has caused no side
     /// effect. Roll back the claim and leave the row to another worker.
     Abstain(String),
@@ -301,6 +312,12 @@ pub enum AdmittedConsumeOutcome {
     Settled(ConsumeOutcome),
     /// The handler abstained; the row was left untouched and unlocked.
     Abstained { job: DequeuedJob, reason: String },
+    /// The handler split the job ([`JobVerdict::Split`]): its replacements
+    /// were inserted, one receipt each in order, and it settled `processed`.
+    Split {
+        job: DequeuedJob,
+        children: Vec<ActiveJobInsertReceipt>,
+    },
 }
 
 impl QueueStore {
@@ -310,7 +327,8 @@ impl QueueStore {
     /// [`QueueStore::consume_one`]. The handler's error text is stored verbatim,
     /// so callers own Go's `job failed to process: ` wrapping. A panic is
     /// recorded as a failure, never as an abstention, because the handler may
-    /// already have caused side effects.
+    /// already have caused side effects. A failed replacement insert is a
+    /// database error: the claim rolls back with whatever was inserted.
     pub async fn consume_admitted_process_torrent<H, Fut>(
         &self,
         excluded_ids: &[String],
@@ -364,6 +382,8 @@ impl QueueStore {
         };
         let deadline_exceeded: bool = row.try_get("deadline_exceeded")?;
 
+        // Replacement jobs the handler split the job into.
+        let mut children = None;
         // The error, and whether it fails the job whatever retries it has left.
         let handler_error = if deadline_exceeded {
             Some((DEADLINE_ERROR.to_owned(), false))
@@ -388,6 +408,10 @@ impl QueueStore {
                 JobVerdict::Complete => None,
                 JobVerdict::Fail(error) => Some((error, false)),
                 JobVerdict::FailNow(error) => Some((error, true)),
+                JobVerdict::Split(jobs) => {
+                    children = Some(jobs);
+                    None
+                }
                 JobVerdict::Abstain(reason) => {
                     tx.rollback().await?;
                     // Report the row as it still is: the retry increment above
@@ -411,7 +435,7 @@ impl QueueStore {
                     .bind(delay_seconds)
                     .execute(&mut *tx)
                     .await?;
-                ConsumeOutcome::RetryScheduled { job, delay }
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { job, delay })
             } else {
                 sqlx::query(GENERIC_SETTLE_FAILED_SQL)
                     .bind(&job.id)
@@ -419,18 +443,28 @@ impl QueueStore {
                     .bind(&error)
                     .execute(&mut *tx)
                     .await?;
-                ConsumeOutcome::Failed { job, error }
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error })
             }
         } else {
+            let mut receipts = Vec::new();
+            for child in children.iter().flatten() {
+                receipts.push(insert_job_idempotent_with_executor(&mut *tx, child).await?);
+            }
             sqlx::query(GENERIC_SETTLE_PROCESSED_SQL)
                 .bind(&job.id)
                 .bind(i64::from(job.retries))
                 .execute(&mut *tx)
                 .await?;
-            ConsumeOutcome::Processed { job }
+            match children {
+                Some(_) => AdmittedConsumeOutcome::Split {
+                    job,
+                    children: receipts,
+                },
+                None => AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }),
+            }
         };
         tx.commit().await?;
-        Ok(AdmittedConsumeOutcome::Settled(outcome))
+        Ok(outcome)
     }
 }
 

@@ -227,8 +227,15 @@ consumer: Go's claim, bounded by `priority <= $2`, with no payload predicate,
 so it takes every due row in Go's order on `queue_jobs_claim_idx`. Its handler
 may return `JobVerdict::FailNow`, which settles the row `failed` with its
 text whatever retries it has left; the claim's retry increment still applies.
-Go has no such verdict, and no other admission's worker returns it. The
-processor's Milestone 14 says when the worker uses it.
+It may also return `JobVerdict::Split(jobs)`: each job is inserted with
+`insert_job_idempotent`'s statement (`insert_job_idempotent_with_executor`),
+an active-fingerprint conflict accepted, on the claim transaction, which then
+settles the row `processed` (`AdmittedConsumeOutcome::Split`, one receipt per
+job). The inserts and the settle commit together, so a crash between them
+leaves the row to be claimed again and no job behind; a failed insert is a
+database error and rolls the claim back. Go has neither verdict, and no other
+admission's worker returns them. The processor's Milestone 14 says when the
+worker uses them.
 
 Still outstanding before Go queue retirement: guarded single-consumer deployment
 wiring for the batch image, bounded multi-worker orchestration for queues that

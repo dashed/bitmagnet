@@ -71,11 +71,11 @@ pub use supported_subset::{
 };
 pub use tmdb_requests::{register_tmdb_request_metrics, CountingTransport};
 pub use worker::{
-    register_blocking_failure_metrics, register_progress_metrics, register_sole_failure_metrics,
+    register_blocking_failure_metrics, register_progress_metrics, register_sole_metrics,
     register_worker_metrics, FlushError, ProcessTorrentWorker, ProcessTorrentWorkerConfig,
-    ProgressMetrics, ShutdownFlushError, DEFAULT_ABSTAIN_COOLOFF, DEFAULT_CHECK_INTERVAL,
-    DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT, DEFAULT_LIVENESS_SLACK, DEFAULT_MAX_EXCLUDED,
-    DEFAULT_SHUTDOWN_GRACE, JOB_DURATION_BUCKETS,
+    ProgressMetrics, ShutdownFlushError, SoleMetrics, DEFAULT_ABSTAIN_COOLOFF,
+    DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT, DEFAULT_LIVENESS_SLACK,
+    DEFAULT_MAX_EXCLUDED, DEFAULT_SHUTDOWN_GRACE, JOB_DURATION_BUCKETS,
 };
 pub use writer_compare::{
     WriterCompareError, WriterComparison, WriterDriftField, WriterRowComparison,
@@ -83,8 +83,8 @@ pub use writer_compare::{
 pub use writer_load::{load_writer_torrents, WriterLoadError, WriterLoadedTorrent};
 pub use writer_plan::{
     compose_writer_plan, load_writer_plan, persist_writer_plan, validate_supported_params,
-    PersistWriterPlanError, PersistWriterPlanReceipt, RetryPublishReceipt, RetryPublisher,
-    WriterFailureCause, WriterFailures, WriterPlan, WriterPlanError,
+    CarveReason, PersistWriterPlanError, PersistWriterPlanReceipt, RetryPublishReceipt,
+    RetryPublisher, WriterFailureCause, WriterFailures, WriterPlan, WriterPlanError,
 };
 pub use writer_projection::{
     project_torrent_persistence, project_unattached_persistence, TorrentSnapshot,

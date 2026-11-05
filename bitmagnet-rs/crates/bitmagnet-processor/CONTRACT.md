@@ -1437,6 +1437,14 @@ the only consumer, an unsupported payload and a deterministic abstention
 settle `failed` with an explicit error, and a transient failure takes Go's
 retry path, so no row stays pending for ever.
 
+How it applies to jobs of several torrents was settled the same day (the
+lead's reading of the owner's decision; the owner can override it):
+- a torrent the worker cannot reproduce is carved out and the rest are
+  persisted, as Go fails a single torrent (Q1);
+- a job refused whole is split into one job per torrent, and a payload of
+  more than 100 hashes stays an unsupported payload (Q2);
+- a 401 keeps abstaining (Q3).
+
 **The switch.** `--sole` (`BITMAGNET_PROCESS_TORRENT_WORKER_SOLE`) is off by
 default and requires `--admit-organic`. It takes the organic priority bound
 unchanged: `--organic-max-priority 20`, or `2147483647` for no bound. With it
@@ -1465,11 +1473,11 @@ for example `... payload: InfoHashes has 101 hashes, not 1 to 100`.
 
 | beside Go | class | under sole | stored error |
 |---|---|---|---|
-| `payload`: the composition's workflow or flag backstops (`OrganicWorkflowUnsupported`, `OrganicFlagsUnsupported`, `UnsupportedFlag`, the explicit-admission checks) | unsupported | failed now | `job failed to process: unsupported process_torrent payload: <error>` |
-| `hint`: `AttachHintUnsupported` | deterministic | failed now | `job failed to process: unsupported process_torrent job: <error>` |
-| `ambiguous`: `AmbiguousContentReuse`, `AmbiguousPreservedContentType` | deterministic | failed now | as above |
-| `conflict`: `ConflictingReusableContent` | deterministic | failed now | as above |
-| `unsupported`: the loader bounds (sources per torrent and per job, content associations, the compressed blob, the job's file and byte budgets), blob and negative-value errors, an unknown content type, conflicting attached content, the classifier's own errors, every composer invariant, and a live composition on a runtime thread | deterministic | failed now | as above |
+| `payload`: the composition's workflow or flag backstops (`OrganicWorkflowUnsupported`, `OrganicFlagsUnsupported`, `UnsupportedFlag`, the explicit-admission checks) | unsupported | failed now, however many torrents | `job failed to process: unsupported process_torrent payload: <error>` |
+| `hint`: `AttachHintUnsupported` | deterministic, per torrent | carved out (below) | in a job with nothing else failed: `job failed to process: unsupported process_torrent job: hint: <error> (<column>)` |
+| `ambiguous`: `AmbiguousContentReuse`, `AmbiguousPreservedContentType` | deterministic, per torrent | carved out | as above, `ambiguous: <error>` |
+| `conflict`: `ConflictingReusableContent` | deterministic, whole job | split (below); a single-torrent job fails now | `job failed to process: unsupported process_torrent job: <error>` |
+| `unsupported`: the loader bounds (sources per torrent and per job, content associations, the compressed blob, the job's file and byte budgets), blob and negative-value errors, an unknown content type, conflicting attached content, the classifier's own errors, every composer invariant, and a live composition on a runtime thread | deterministic, whole job | split; a single-torrent job fails now | as above |
 | a cancelled composition, a classify pool that cannot start | transient | Go's retry | `job failed to process: <error>` |
 | a database error (unchanged) | transient | Go's retry | `job failed to process: <error>` |
 | a resolver failure other than a 401: a transport error or timeout, an unrenderable status, an undecodable body, a failed key check, a disabled client, a local search error | transient, per torrent | as an answered status (Milestone 8): the torrent goes into Go's retry job, or into the job's error when every torrent failed | `job failed to process: <path>: TMDB request failed: <Rust's text>` |
@@ -1478,15 +1486,65 @@ for example `... payload: InfoHashes has 101 hashes, not 1 to 100`.
 Go's retry path is Go's handler error, unchanged: `retries` counts a retry
 row's claim, then the job is retried after Go's backoff through `run_after`
 until `retries` reaches `max_retries`, and then fails with the last error.
-A 401 needs a new key and a restart, not a retry, and stays the domain of the
-`BitmagnetProcessTorrentWorkerTmdbKeyRejected` alert. Until Go is off, Go's standby claims such a row
-after its 15-minute lag.
 
-Deterministic means a retry meets the same limit on the same rows: the
+Deterministic means a retry meets the same refusal on the same rows: the
 loader reads one repeatable-read snapshot, so an invariant failure is a Rust
-bug, not a race. Such a job fails whole, at its first offending torrent. Go
-classifies each torrent on its own: a torrent it cannot process goes into
-its retry job, and the rest are persisted.
+bug, not a race.
+
+**Carving out** (Q1). Go classifies each torrent on its own: one it cannot
+classify goes into its retry job, and the rest are persisted. Under sole the
+composer does the same with a torrent whose hint or associations it cannot
+reproduce. These are judged per torrent before classification
+(`index_or_carve_loaded_torrents`), so a carved torrent costs no TMDB call,
+writes nothing and deletes nothing. The others are classified and persisted
+as usual. Each carved torrent is a `WriterFailureCause::Carved` with its
+reason (`CarveReason`, `hint` or `ambiguous`) and the refusal in the
+writer's own words, which names the hash (and a hint's column) and holds no
+upstream text. Go's ledger order holds: the missing hashes, then the carved
+torrents in request order, then the classifier failures. So Go's retry job,
+`max_retries` 2, priority 0, due now, `ON CONFLICT DO NOTHING`, carries
+them, published before the persist as Milestone 8's is. When every failure
+in a job is a carved torrent (the retry job's second run, or a job of one
+such torrent), there is nothing to persist and no retry would change it: the
+job fails now with `unsupported process_torrent job:` and one
+`<reason>: <refusal>` line per torrent. When the failures mix carved
+torrents with missing hashes or transient failures, the job takes Go's
+retry path as any all-failed job does, and its error lists every failure.
+Beside Go nothing is carved: the first such torrent still abstains the
+whole job.
+
+**Splitting** (Q2). A refusal the loader or composer makes for the whole
+job cannot be pinned on one torrent: two torrents' content conflicts, or a
+job budget. A loader bound that one torrent trips (its sources, its blob,
+its file count) also refuses the whole load. Under sole a job of more than
+one distinct torrent is then replaced by one job per distinct torrent, in
+request order, each Go's retry-job shape for its hash (`split_jobs`), and
+settles `processed`. Each then runs alone: the torrents the job could not
+hold together are persisted, and one that still trips a limit fails now
+with its own error. The jobs are inserted on the claim transaction
+(`JobVerdict::Split`), with `insert_job_idempotent`'s `ON CONFLICT DO
+NOTHING` for one already pending, and commit with the `processed` settle
+or not at all. A crash between the two leaves the original row to be
+claimed again and no job behind, so no torrent is processed twice. A job
+of one torrent (duplicates included) fails now instead. More than 100
+hashes is an unsupported payload, failed before the loader (above).
+
+A per-torrent loader bound is split rather than carved: carving it would
+change the shared loader, which aborts on the first such torrent for every
+admission. The outcome is the same, every other torrent persisted and the
+offending one failed with its error, one job later.
+
+**Stored error length.** Go does not cap a stored error:
+`internal/queue/server/server.go` stores `jobErr.Error()` as it is, into
+`queue_jobs.error`, a `text` column. Neither does the worker. A failed
+row's error is at most one line per torrent, so at most 100 lines.
+
+**A 401** (Q3) needs a new key and a restart, not a retry, and stays the
+domain of the `BitmagnetProcessTorrentWorkerTmdbKeyRejected` alert. It is
+the one deliberate exception to "no row stays pending for ever": failing
+every job during a key outage would lose them all. Until Go is off, Go's
+standby claims such a row after its 15-minute lag; after that the rows
+wait for the key fix.
 
 **The key check** (gap 3). Under `--sole` the TMDB client retries a failed
 key validation after a backoff (`TmdbConfig::key_check_retry`,
@@ -1501,20 +1559,38 @@ M2c pattern `([?&]api_key=)[^&#"\s]*`. The Rust client never renders a
 request URL, so this is a backstop.
 
 **Metrics.** `bitmagnet_process_torrent_worker_jobs_total` is unchanged: a
-job failed at once is `outcome="failed"`. Under sole the binary also
-registers `bitmagnet_process_torrent_worker_sole_failed_jobs_total{class,
-reason}` (`register_sole_failure_metrics`), with every pair at zero:
-`unsupported`/`payload`, and `deterministic`/`hint`, `ambiguous`, `conflict`
-or `unsupported`. A transient failure is not counted there.
+job failed at once is `outcome="failed"`, and a split job, a job with
+carved torrents, and each job split out are `outcome="processed"` when they
+settle so. Under sole the binary also registers three counters
+(`register_sole_metrics`), every label set at zero:
+- `bitmagnet_process_torrent_worker_sole_carved_torrents_total{reason}`,
+  `hint` or `ambiguous`: torrents carved out of a job that was then
+  persisted, so they went into its retry job;
+- `bitmagnet_process_torrent_worker_sole_split_jobs_total{reason}`,
+  `conflict` or `unsupported`: jobs split into one job per torrent;
+- `bitmagnet_process_torrent_worker_sole_failed_jobs_total{class,reason}`:
+  jobs failed now. `unsupported`/`payload` for a payload; `deterministic`/
+  `hint` or `ambiguous` for a job whose every failure was carved (the first
+  torrent's reason), and `conflict` or `unsupported` for a single-torrent
+  job refused whole.
+
+One torrent that cannot be reproduced, among others, so counts once as
+carved and then once as a failed job, its retry job's. A transient failure
+is not counted in any of them.
 
 Gates:
 - **Unit** (`bitmagnet-queue`): the sole claim is the organic one with the predicate removed, and only the organic and sole admissions bind `priority <= $2`.
+- **Unit** (`src/writer_plan.rs`):
+  - carving sets aside only a hint or association refusal, with its reason and refusal; without it the first such torrent refuses the job, as before; a hash loaded twice is a duplicate however each copy went, and any other refusal still refuses the job;
+  - a sole composition of a carved hint, a carved ambiguity, a missing hash and a classifiable torrent persists the one torrent; its ledger is the missing hash, then the carved torrents in request order, and so is its retry job; a job of only carved torrents has no retry job and is `all_carved`, one with a missing hash too is not; a carved torrent must have been requested; the organic and flags-on admissions, and a materializer that cannot serve sole, refuse the job at the hint;
+  - a split is Go's retry job for each distinct torrent, in request order: priority 0, `max_retries` 2, due now, the resolved workflow.
 - **Unit** (`src/supported_subset.rs`): `check_organic_payload` accepts each organic producer shape, including 100 hashes, and names the field of each refusal: an extra key, a null `ClassifierFlags`, a custom or null workflow, `ClassifyMode` 2, `1.0`, `-1` or null, `InfoHashes` missing, null, a string, empty or 101 long, and an upper-case, `0x`-prefixed, short, null or numeric hash.
 - **Unit** (`src/worker.rs`):
   - under sole, each key-set refusal fails as `unsupported process_torrent payload` with the same cause, before any database access; under the three other admissions it still abstains;
-  - each plan error maps to its class and text, as in the table;
+  - each plan error maps to its class and text, as in the table: a payload error fails however many torrents the job names, every other deterministic error fails a job of one torrent (duplicates included) and splits a job of more, and the transient ones take the retry path either way;
+  - a job whose every failure is carved fails now, one `<reason>: <refusal>` line per torrent, counted under the first one's reason;
   - the redaction passes Go's `TestRedactAPIKey` cases, and only a sole worker's `Fail` and `FailNow` are redacted;
-  - the sole counter starts with its five pairs at zero.
+  - the three sole counters start with every label set at zero.
 - **Unit** (`src/live.rs`): Milestone 8's table under the sole scope: the two 401 cases still abstain, the eight other abstaining cases fail only the torrent with the same error, and the rest are unchanged. Every `ResolveError` is classified both ways.
 - **Unit** (`bitmagnet-tmdb`): the backoff runs 15, 15, 30, 60, 120, 240, 300, 300 s; a failed key check is retried after its backoff and not before, then serves calls; a 401 latches with or without the retry.
 - **Unit** (the binary): `--sole` is off by default, requires `--admit-organic`, keeps the bound (0, 20 or `i32::MAX`), and alone turns on the key-check retry.
@@ -1522,14 +1598,26 @@ Gates:
   - The sole claim on PostgreSQL 18.6: behind 100,000 rows at priority 30, with bound 20, it scans `queue_jobs_claim_idx` with `priority <= 20` (or `$2`) in the `Index Cond`, no `Sort` and no payload filter, and finds nothing in 9 buffers (custom) or 6 (generic). With 1,024 excluded rows within the bound, 50 buffers. With 20,000 rows within the bound, half of them upper-case, the plan is the same under bound 20 and `2147483647`. The claim takes the row Go would, whatever its payload; the organic claim skips it.
   - Over Milestone 9's 181 payload variants, `check_organic_payload` agrees with `ORGANIC_PAYLOAD_PREDICATE` on every one (33 admitted), and the sole claim takes all 181.
   - Unsupported payloads: an upper-case and a `0x` hash, 101 and 0 hashes, an extra key, a custom workflow, an extra flag, a non-boolean flag and `ClassifyMode` 2. The organic worker claims none of them. The sole worker fails each at once with its field, retries 0, and a retry row with retries left fails too. Counts: `failed` 10 and `unsupported`/`payload` 10; no TMDB request, no write, no new job.
-  - Deterministic abstentions: a hint Go's scan rejects, two reusable associations, and a found hint that conflicts with a local attach. The organic worker abstains each and leaves the row as it was; the sole worker fails each at once with its error. Counts: `deterministic` `hint`, `ambiguous` and `unsupported` 1 each; no write, no new job.
+  - Deterministic abstentions, one torrent each: a hint Go's scan rejects, and two reusable associations. The organic worker abstains each and leaves the row as it was; the sole worker carves the torrent out and fails the job at once with its reason and refusal. Counts: failed `deterministic` `hint` and `ambiguous` 1 each; no TMDB request, no write, no new job.
+  - Carving out: a priority-10 job of those two torrents, one local attach and one TMDB finds. The sole worker persists the two, leaves the carved torrents' associations as they were, and publishes Go's retry job for the carved two in request order: its fingerprint and payload are `NewQueueJob`'s, pending, retries 0, `max_retries` 2, priority 0, due. That job then fails at once naming both (`hint: ...` then `ambiguous: ...`), and nothing is written. Counts: `processed` 1, `failed` 1, carved `hint` and `ambiguous` 1 each, failed `deterministic`/`hint` 1; two jobs in all.
+  - Splitting what the loader refuses: a priority-10 job of four hashes (three distinct), one of them with 1,025 sources. The sole worker settles it processed with three inserted jobs, Go's retry job for each torrent at priority 0, writing nothing and asking TMDB nothing. Run alone, the two the loader admits are persisted, and the third fails with `torrent <hash> has 1025 source rows, above the 1024-row limit`. Counts: `processed` 3, `failed` 1, split `unsupported` 1, failed `deterministic`/`unsupported` 1; four jobs in all.
+  - The split commits with its settle or not at all, on a two-torrent job whose found hint conflicts with the other's local attach. A trigger fails the `processed` settle after the inserts: the poll is a database error, the row is as it was, and no job was inserted. Without the trigger, with one replacement already pending, the split inserts the other and keeps that one (`Inserted`, `ExistingActiveFingerprint`). Each torrent is then processed exactly once, both attached, three jobs in all.
   - Transient: a transport error whose text carries `api_key=test-key`, and a key check answering 500. The organic worker abstains; the sole worker settles retry, retry, then failed at max retries, each with Go's backoff and the same redacted error, making the failing call again on every run. No sole failure is counted. In a two-torrent job, the transport error fails only its torrent: the other is persisted and Go's retry job carries the failed hash.
   - A 401, from a search or from the key check, still abstains under sole, and the row is untouched.
 - **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
   - fmt and workspace clippy (`-D warnings`) are clean;
-  - `cargo test --workspace --locked`: 2,105 passed, 0 failed, 105 ignored;
-  - `worker_pg` 65, `persist_pg` 2, `writer_load_pg` 1 and `bitmagnet-queue`'s `queue_pg` 1 pass.
-- **Mutations:** 27; 26 killed:
+  - `cargo test --workspace --locked`: 2,109 passed, 0 failed, 108 ignored;
+  - `worker_pg` 68, `persist_pg` 2, `writer_load_pg` 1 and `bitmagnet-queue`'s `queue_pg` 1 pass.
+- **Mutations**, carving and splitting: 24, all killed:
+  - carving never or always on, or off the sole admission;
+  - carved torrents before the missing hashes, in load order rather than request order, also counted missing, left out of the failed set, unrequested, or a duplicate of an indexed one;
+  - a carved hint without its column;
+  - `all_carved` true when any failure is carved, or an all-carved job taking the retry path;
+  - a carve reason mislabelled, carved torrents not counted, or an all-carved job counted `unsupported`;
+  - never splitting, splitting a single torrent, splitting a refused payload, or keeping duplicate hashes;
+  - a republished job keeping the job's priority;
+  - the split's inserts outside the claim transaction, dropped, or without `ON CONFLICT DO NOTHING`; the job left unsettled; a split not counted.
+- **Mutations**, the rest of sole: 27; 26 killed:
   - the sole claim keeps the payload predicate, or has no bound;
   - `FailNow` takes the retry path;
   - the worker ignores `sole`;
@@ -1548,6 +1636,7 @@ Gates:
   after a 401. Only the warning log differs.
 
 Known differences from Go:
-- **Granularity.** Go fails a torrent it cannot classify and persists the others, and has no "fail now" at all. Under sole a deterministic refusal fails the whole job at its first offending torrent, the processable torrents with it.
+- **Granularity.** Go processes the torrents sole carves out, and the jobs it splits, whole. Sole fails a carved torrent through one more job, its retry job, and runs a split job as one job per torrent. Every other torrent is processed as Go would; a split one's is one job later.
+- **Failing now.** Go has no "fail now": every handler error takes its retries. Sole fails at once what no retry would change.
 - **Unsupported payloads.** Go may process a payload outside the organic admission (an upper-case hash, more than 100 hashes, a custom workflow or flags). Sole fails it. Go settles an empty `InfoHashes` as processed; sole fails it. The 7-day production census found no such payload.
 - **Error texts.** The texts of the resolver failures that abstain beside Go are Rust's own, not Go's.

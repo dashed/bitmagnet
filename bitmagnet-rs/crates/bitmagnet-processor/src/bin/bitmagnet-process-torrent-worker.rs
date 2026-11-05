@@ -13,10 +13,11 @@
 //! importer, batch, CLI and retry shapes) up to `--organic-max-priority`.
 //!
 //! With `--sole` as well it is the queue's only consumer: it claims every
-//! payload up to that priority, and settles a job it cannot process as failed
-//! instead of leaving it to Go. Only a TMDB 401 still abstains. A failed TMDB
-//! key check is retried after a backoff of 15 seconds, doubling to 5 minutes,
-//! instead of failing every later call.
+//! payload up to that priority. What it cannot process it no longer leaves to
+//! Go: it carves the torrent out of its job, splits the job into one job per
+//! torrent, or settles the job failed. Only a TMDB 401 still abstains. A
+//! failed TMDB key check is retried after a backoff of 15 seconds, doubling
+//! to 5 minutes, instead of failing every later call.
 //!
 //! Its metrics listener (`BITMAGNET_METRICS_ADDR`) also serves `GET /livez`:
 //! 200 while the poll loop keeps to its waits' bounds, 503 once a wait
@@ -32,7 +33,7 @@ use bitmagnet_blocking::BlockingManager as PersistentBlockingManager;
 use bitmagnet_classifier::core_config_digest;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
-    register_blocking_failure_metrics, register_progress_metrics, register_sole_failure_metrics,
+    register_blocking_failure_metrics, register_progress_metrics, register_sole_metrics,
     register_tmdb_request_metrics, register_worker_metrics, CountingTransport, Materializer,
     ProcessTorrentWorker, ProcessTorrentWorkerConfig,
 };
@@ -166,9 +167,10 @@ struct Args {
     )]
     organic_max_priority: Option<i32>,
     /// Be the queue's only consumer: claim every payload up to
-    /// `--organic-max-priority`, and settle a job the worker cannot process
-    /// as failed instead of leaving it to Go. Requires `--admit-organic`. For
-    /// no priority bound, pass `--organic-max-priority 2147483647`.
+    /// `--organic-max-priority`, and carve out, split or fail what the worker
+    /// cannot process instead of leaving it to Go. Requires
+    /// `--admit-organic`. For no priority bound, pass
+    /// `--organic-max-priority 2147483647`.
     #[arg(long, env = "BITMAGNET_PROCESS_TORRENT_WORKER_SOLE")]
     sole: bool,
 }
@@ -236,9 +238,9 @@ async fn main() -> Result<()> {
         blocking_manager.max_flush_wait(),
     );
     if args.sole {
-        worker = worker.with_sole_failure_metrics(
-            register_sole_failure_metrics(bitmagnet_common::metrics::registry())
-                .context("registering sole-failure metrics")?,
+        worker = worker.with_sole_metrics(
+            register_sole_metrics(bitmagnet_common::metrics::registry())
+                .context("registering sole metrics")?,
         );
     }
     // Built armed `starting`: the loop must poll within the slack of `new`.

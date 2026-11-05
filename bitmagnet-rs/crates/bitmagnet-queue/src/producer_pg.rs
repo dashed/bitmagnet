@@ -162,34 +162,7 @@ impl QueueStore {
         &self,
         job: &QueueJob,
     ) -> Result<ActiveJobInsertReceipt, QueuePgError> {
-        let prepared = PreparedQueueJob::materialize_at(job.clone(), Utc::now())?;
-        let values = prepare_pg_queue_job_values(&prepared.job)?;
-        let created_at = Utc::now();
-        let inserted_id = sqlx::query_scalar::<_, String>(
-            "INSERT INTO queue_jobs (fingerprint, queue, status, payload, retries, \
-             max_retries, run_after, ran_at, error, deadline, archival_duration, \
-             created_at, priority) \
-             VALUES ($1, $2, 'pending'::queue_job_status, $3::jsonb, 0, $4, $5, \
-                     NULL, NULL, NULL, $6, $7, $8) \
-             ON CONFLICT (fingerprint) WHERE status IN ('pending', 'retry') \
-             DO NOTHING \
-             RETURNING id",
-        )
-        .bind(&values.job.fingerprint)
-        .bind(&values.job.queue)
-        .bind(&values.job.payload)
-        .bind(values.max_retries)
-        .bind(prepared.run_after)
-        .bind(values.archival_duration)
-        .bind(created_at)
-        .bind(values.job.priority)
-        .fetch_optional(self.pool())
-        .await?;
-
-        Ok(match inserted_id {
-            Some(id) => ActiveJobInsertReceipt::Inserted { id },
-            None => ActiveJobInsertReceipt::ExistingActiveFingerprint,
-        })
+        insert_job_idempotent_with_executor(self.pool(), job).await
     }
 
     /// Insert the closed output shape of one `process_torrent_batch` plan
@@ -325,6 +298,49 @@ where
 
     query.build().execute(executor).await?;
     Ok(())
+}
+
+/// Insert one constructed job through a caller-owned transaction or pool,
+/// accepting only an active-fingerprint conflict.
+///
+/// This is the transaction-aware form of [`QueueStore::insert_job_idempotent`],
+/// with the same statement. Inside a transaction the insert commits or rolls
+/// back with the caller's other statements.
+pub async fn insert_job_idempotent_with_executor<'e, E>(
+    executor: E,
+    job: &QueueJob,
+) -> Result<ActiveJobInsertReceipt, QueuePgError>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let prepared = PreparedQueueJob::materialize_at(job.clone(), Utc::now())?;
+    let values = prepare_pg_queue_job_values(&prepared.job)?;
+    let created_at = Utc::now();
+    let inserted_id = sqlx::query_scalar::<_, String>(
+        "INSERT INTO queue_jobs (fingerprint, queue, status, payload, retries, \
+         max_retries, run_after, ran_at, error, deadline, archival_duration, \
+         created_at, priority) \
+         VALUES ($1, $2, 'pending'::queue_job_status, $3::jsonb, 0, $4, $5, \
+                 NULL, NULL, NULL, $6, $7, $8) \
+         ON CONFLICT (fingerprint) WHERE status IN ('pending', 'retry') \
+         DO NOTHING \
+         RETURNING id",
+    )
+    .bind(&values.job.fingerprint)
+    .bind(&values.job.queue)
+    .bind(&values.job.payload)
+    .bind(values.max_retries)
+    .bind(prepared.run_after)
+    .bind(values.archival_duration)
+    .bind(created_at)
+    .bind(values.job.priority)
+    .fetch_optional(executor)
+    .await?;
+
+    Ok(match inserted_id {
+        Some(id) => ActiveJobInsertReceipt::Inserted { id },
+        None => ActiveJobInsertReceipt::ExistingActiveFingerprint,
+    })
 }
 
 fn validate_common_job(job: &QueueJob) -> Result<serde_json::Value, QueuePgError> {
