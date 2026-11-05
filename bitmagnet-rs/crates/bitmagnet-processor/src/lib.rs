@@ -31,6 +31,7 @@ use serde_json::Value;
 mod blocking_manager_adapter;
 mod compare;
 mod live;
+mod liveness;
 /// The read-only loader that hydrates a classifier input from the database.
 ///
 /// Public so a parity harness can reuse the REAL hint synthesis
@@ -53,6 +54,7 @@ pub use compare::{
     TorrentComparison,
 };
 pub use live::ResolverFailure;
+pub use liveness::{WorkerLiveness, WorkerPhase};
 pub use load::{load_torrents, LoadError};
 pub use persist::{
     persist_write_set, BlockingFailure, BlockingManager, BoxError, ContentPersistence,
@@ -67,10 +69,11 @@ pub use shadow::{
 pub use supported_subset::{check_payload_key_set, PayloadKeySetError};
 pub use tmdb_requests::{register_tmdb_request_metrics, CountingTransport};
 pub use worker::{
-    register_blocking_failure_metrics, register_worker_metrics, FlushError, ProcessTorrentWorker,
-    ProcessTorrentWorkerConfig, ShutdownFlushError, DEFAULT_ABSTAIN_COOLOFF,
-    DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT, DEFAULT_MAX_EXCLUDED,
-    DEFAULT_SHUTDOWN_GRACE,
+    register_blocking_failure_metrics, register_progress_metrics, register_worker_metrics,
+    FlushError, ProcessTorrentWorker, ProcessTorrentWorkerConfig, ProgressMetrics,
+    ShutdownFlushError, DEFAULT_ABSTAIN_COOLOFF, DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT,
+    DEFAULT_JOB_TIMEOUT, DEFAULT_LIVENESS_SLACK, DEFAULT_MAX_EXCLUDED, DEFAULT_SHUTDOWN_GRACE,
+    JOB_DURATION_BUCKETS,
 };
 pub use writer_compare::{
     WriterCompareError, WriterComparison, WriterDriftField, WriterRowComparison,

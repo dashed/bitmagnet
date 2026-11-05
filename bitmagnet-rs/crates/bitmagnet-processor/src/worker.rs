@@ -67,12 +67,18 @@
 //! Go's `serverHandler`, it logs `error handling job`, waits one check
 //! interval, and polls again; the claim transaction rolls back, so the row is
 //! claimed again once the database recovers.
+//!
+//! Beside the counters, the worker exports when its last poll completed and
+//! when it last settled a job, and how long each job took from its claim
+//! ([`register_progress_metrics`]). Its loop also keeps a liveness check
+//! ([`ProcessTorrentWorker::liveness`]): each wait arms a deadline from its own
+//! bound, so the check goes stale only when the loop is stuck outside them.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bitmagnet_blocking::{BlockingFinalizeOutcome, BlockingFinalizer, BlockingStoreOp};
 use bitmagnet_queue::{
@@ -80,8 +86,9 @@ use bitmagnet_queue::{
     ProcessTorrentParams, QueuePgError, QueueStore,
 };
 use futures::FutureExt;
-use prometheus::IntCounterVec;
+use prometheus::{Gauge, HistogramVec, IntCounterVec};
 
+use crate::liveness::{WorkerLiveness, WorkerPhase};
 use crate::writer_plan::load_live_writer_plan;
 use crate::{
     check_payload_key_set, load_writer_plan, persist_writer_plan, BlockingFailure, BlockingManager,
@@ -169,6 +176,17 @@ pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 /// Shutdown then takes at most the job's 20-second grace or one timed flush in
 /// flight, then the final flush: 35 of the deployment's 60 seconds.
 pub const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
+/// What the liveness check allows beyond each wait's own bound (see
+/// [`ProcessTorrentWorkerConfig::liveness_slack`]).
+pub const DEFAULT_LIVENESS_SLACK: Duration = Duration::from_secs(60);
+/// The job-duration histogram's buckets, in seconds. A 100-torrent job
+/// without TMDB settles in tens of milliseconds, TMDB adds round trips of up
+/// to seconds, and a job is cut at the 600 s timeout: one that hits it settles
+/// just after, in the last bucket.
+pub const JOB_DURATION_BUCKETS: [f64; 17] = [
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+    900.0,
+];
 
 const GO_HANDLER_ERROR_PREFIX: &str = "job failed to process: ";
 
@@ -193,6 +211,13 @@ pub struct ProcessTorrentWorkerConfig {
     pub organic_max_priority: Option<i32>,
     /// How long a timed or shutdown flush may run ([`DEFAULT_FLUSH_TIMEOUT`]).
     pub flush_timeout: Duration,
+    /// What the liveness check allows beyond each wait's own bound: the
+    /// claim, settle and rollback statements, which have no client-side
+    /// bound, and scheduling. The check goes stale once a wait outlives its
+    /// bound by this much: a claim past the pool's acquire timeout, a job past
+    /// the job timeout, an idle sleep past its poll, or a flush past the flush
+    /// timeout ([`DEFAULT_LIVENESS_SLACK`]).
+    pub liveness_slack: Duration,
 }
 
 impl Default for ProcessTorrentWorkerConfig {
@@ -206,6 +231,7 @@ impl Default for ProcessTorrentWorkerConfig {
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             organic_max_priority: None,
             flush_timeout: DEFAULT_FLUSH_TIMEOUT,
+            liveness_slack: DEFAULT_LIVENESS_SLACK,
         }
     }
 }
@@ -220,7 +246,37 @@ pub struct ProcessTorrentWorker {
     excluded: Mutex<VecDeque<(String, Instant)>>,
     metrics: Option<IntCounterVec>,
     blocking_failures: Option<IntCounterVec>,
+    progress: Option<ProgressMetrics>,
     timed_flush: Option<TimedFlush>,
+    liveness: Arc<WorkerLiveness>,
+}
+
+/// The worker's progress gauges and job-duration histogram: see
+/// [`register_progress_metrics`].
+#[derive(Clone)]
+pub struct ProgressMetrics {
+    last_poll: Gauge,
+    last_settled: Gauge,
+    job_duration: HistogramVec,
+}
+
+impl ProgressMetrics {
+    /// A poll completed; `job` is its job's outcome label, claimed at
+    /// `claimed`, if it had one.
+    fn observe(&self, job: Option<&str>, claimed: Instant) {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64());
+        if let Some(outcome) = job {
+            self.job_duration
+                .with_label_values(&[outcome])
+                .observe(claimed.elapsed().as_secs_f64());
+            if outcome != ABSTAINED {
+                self.last_settled.set(now);
+            }
+        }
+        self.last_poll.set(now);
+    }
 }
 
 /// A timed or shutdown flush of the blocking manager that failed or was
@@ -270,6 +326,7 @@ impl ProcessTorrentWorker {
         blocking_manager: Arc<dyn BlockingManager>,
         config: ProcessTorrentWorkerConfig,
     ) -> Self {
+        let liveness = Arc::new(WorkerLiveness::new(config.liveness_slack));
         Self {
             store,
             materializer: Arc::new(materializer),
@@ -278,8 +335,18 @@ impl ProcessTorrentWorker {
             excluded: Mutex::new(VecDeque::new()),
             metrics: None,
             blocking_failures: None,
+            progress: None,
             timed_flush: None,
+            liveness,
         }
+    }
+
+    /// The poll loop's liveness, for the binary's `/livez`. It starts armed
+    /// as `starting`, so the loop must begin within the liveness slack of
+    /// [`Self::new`].
+    #[must_use]
+    pub fn liveness(&self) -> Arc<WorkerLiveness> {
+        Arc::clone(&self.liveness)
     }
 
     /// Flush `finalizer`, the worker's blocking manager, every `every` (the
@@ -318,6 +385,14 @@ impl ProcessTorrentWorker {
         self
     }
 
+    /// Record each poll's and settle's time and each job's duration (see
+    /// [`register_progress_metrics`]).
+    #[must_use]
+    pub fn with_progress_metrics(mut self, progress: ProgressMetrics) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
     /// The payloads this worker claims: flags-on or organic ones only with a
     /// live materializer.
     #[must_use]
@@ -335,13 +410,24 @@ impl ProcessTorrentWorker {
     /// Claim, run, and settle at most one admitted job.
     ///
     /// A database error is logged and counted before it is returned.
+    ///
+    /// The liveness check is armed `claiming` for the pool's acquire timeout,
+    /// then `job` for the job timeout once a job is claimed.
     pub async fn run_once(&self) -> Result<AdmittedConsumeOutcome, QueuePgError> {
+        let started = Instant::now();
+        self.liveness.arm(
+            WorkerPhase::Claiming,
+            self.store.pool().options().get_acquire_timeout(),
+        );
         let excluded = self.excluded_ids();
         let admission = self.admission();
         let abstained = OnceLock::new();
+        let claimed = OnceLock::new();
         let outcome = self
             .store
             .consume_admitted_process_torrent_with(admission, &excluded, |job| {
+                let _ = claimed.set(Instant::now());
+                self.liveness.arm(WorkerPhase::Job, self.config.job_timeout);
                 self.handle(job, admission, &abstained)
             })
             .await;
@@ -351,6 +437,14 @@ impl ProcessTorrentWorker {
                 tracing::error!(%error, "error handling process_torrent job");
                 self.count("error");
             }
+        }
+        if let Some(progress) = &self.progress {
+            // A job past its deadline settles without running its handler:
+            // its duration runs from the poll's start.
+            progress.observe(
+                outcome.as_ref().ok().and_then(job_outcome),
+                claimed.get().copied().unwrap_or(started),
+            );
         }
         outcome
     }
@@ -375,6 +469,9 @@ impl ProcessTorrentWorker {
     /// job holds, and never cut short by `shutdown`, only by the flush timeout.
     /// One in flight at shutdown completes or times out, then this returns
     /// without claiming another job.
+    ///
+    /// The idle sleep arms the liveness check `idle` until its poll, and
+    /// again after each flush it runs, which arms `flushing`.
     pub async fn run_until<S>(&self, shutdown: S)
     where
         S: Future<Output = ()>,
@@ -411,6 +508,7 @@ impl ProcessTorrentWorker {
                         self.config.check_jitter,
                         &mut rng,
                     );
+                self.liveness.arm_until(WorkerPhase::Idle, Some(poll_at));
                 loop {
                     tokio::select! {
                         biased;
@@ -418,6 +516,12 @@ impl ProcessTorrentWorker {
                         () = tokio::time::sleep_until(poll_at) => break,
                         () = sleep_until_some(flush_at) => {
                             self.flush_if_due(&mut flush_at).await;
+                            // Back to the sleep, whose end the flush may have
+                            // passed.
+                            self.liveness.arm_until(
+                                WorkerPhase::Idle,
+                                Some(poll_at.max(tokio::time::Instant::now())),
+                            );
                         }
                     }
                 }
@@ -479,11 +583,14 @@ impl ProcessTorrentWorker {
     /// or the process exits. If the timeout lands after a `COMMIT` the server
     /// completes, the next flush adds the same hashes again, which the filter
     /// absorbs.
+    ///
+    /// Arms the liveness check `flushing` for the flush timeout.
     async fn finalize_within_timeout(
         &self,
         finalizer: &dyn BlockingFinalizer,
     ) -> Result<BlockingFinalizeOutcome, FlushError> {
         let limit = self.config.flush_timeout;
+        self.liveness.arm(WorkerPhase::Flushing, limit);
         tokio::time::timeout(limit, finalizer.finalize())
             .await
             .map_err(|_| FlushError::TimedOut(limit))?
@@ -733,6 +840,69 @@ pub fn register_worker_metrics(
     )?;
     registry.register(Box::new(counter.clone()))?;
     Ok(counter)
+}
+
+/// The job-duration `outcome` of an abstained job, whose claim rolls back.
+const ABSTAINED: &str = "abstained";
+/// Every job-duration `outcome`: the three settles, then an abstention.
+const JOB_OUTCOMES: [&str; 4] = ["processed", "retry", "failed", ABSTAINED];
+
+/// The job-duration `outcome` of a poll that claimed a job.
+fn job_outcome(outcome: &AdmittedConsumeOutcome) -> Option<&'static str> {
+    let [processed, retry, failed, abstained] = JOB_OUTCOMES;
+    match outcome {
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => None,
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }) => Some(processed),
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. }) => Some(retry),
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { .. }) => Some(failed),
+        AdmittedConsumeOutcome::Abstained { .. } => Some(abstained),
+    }
+}
+
+/// Register the worker's progress metrics in `registry`, the histogram with
+/// every `outcome` at zero, so all are scraped before the first job:
+///
+/// - `bitmagnet_process_torrent_worker_last_poll_timestamp_seconds`: when the
+///   last poll completed, whatever it found;
+/// - `bitmagnet_process_torrent_worker_last_settled_job_timestamp_seconds`:
+///   when a job was last settled as processed, retry or failed;
+/// - `bitmagnet_process_torrent_worker_job_duration_seconds{outcome}`: each
+///   claimed job's time from its claim to its settle, or to its abstention's
+///   rollback ([`JOB_DURATION_BUCKETS`]).
+///
+/// Both gauges are Unix seconds, and 0 until their first event. A job
+/// dropped at shutdown, or whose settle fails with a database error, rolls
+/// back unobserved: it is claimed and observed again later.
+pub fn register_progress_metrics(
+    registry: &prometheus::Registry,
+) -> Result<ProgressMetrics, prometheus::Error> {
+    let last_poll = Gauge::new(
+        "bitmagnet_process_torrent_worker_last_poll_timestamp_seconds",
+        "Unix time the Rust process_torrent worker's last poll completed, whatever its outcome: a settled or abstained job, nothing to claim, or a database error; 0 before the first",
+    )?;
+    let last_settled = Gauge::new(
+        "bitmagnet_process_torrent_worker_last_settled_job_timestamp_seconds",
+        "Unix time the Rust process_torrent worker last settled a job as processed, retry or failed; 0 before the first",
+    )?;
+    let job_duration = HistogramVec::new(
+        prometheus::HistogramOpts::new(
+            "bitmagnet_process_torrent_worker_job_duration_seconds",
+            "Seconds from a process_torrent job's claim by the Rust worker to its settle (processed, retry, failed) or its abstention's rollback (abstained); a job past its deadline, which never runs, from the poll's start",
+        )
+        .buckets(JOB_DURATION_BUCKETS.to_vec()),
+        &["outcome"],
+    )?;
+    for outcome in JOB_OUTCOMES {
+        job_duration.with_label_values(&[outcome]);
+    }
+    registry.register(Box::new(last_poll.clone()))?;
+    registry.register(Box::new(last_settled.clone()))?;
+    registry.register(Box::new(job_duration.clone()))?;
+    Ok(ProgressMetrics {
+        last_poll,
+        last_settled,
+        job_duration,
+    })
 }
 
 /// The `op` and `sqlstate_class` label of a failure that names neither.
@@ -1285,8 +1455,16 @@ mod tests {
     }
 
     fn idle_worker_with(config: ProcessTorrentWorkerConfig) -> ProcessTorrentWorker {
+        unreachable_worker(Duration::from_millis(20), config)
+    }
+
+    /// A worker whose every poll fails once `acquire_timeout` runs out.
+    fn unreachable_worker(
+        acquire_timeout: Duration,
+        config: ProcessTorrentWorkerConfig,
+    ) -> ProcessTorrentWorker {
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(Duration::from_millis(20))
+            .acquire_timeout(acquire_timeout)
             .connect_lazy("postgres://postgres@127.0.0.1:1/unreachable")
             .expect("lazy pool");
         ProcessTorrentWorker::new(
@@ -1701,5 +1879,381 @@ mod tests {
             .await
             .expect("the loop returns once the flush completes");
         assert_eq!(finalizer.calls(), 1);
+    }
+
+    /// The progress metrics start at zero, with every job outcome's histogram
+    /// series present and its buckets reaching past the job timeout. Each
+    /// claimed job maps to its outcome, and an empty poll to none.
+    #[test]
+    fn the_progress_metrics_start_at_zero_with_every_outcome() {
+        let registry = prometheus::Registry::new();
+        register_progress_metrics(&registry).unwrap();
+        let exposition = prometheus::TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        let lines = exposition.lines().collect::<Vec<_>>();
+        for gauge in [
+            "bitmagnet_process_torrent_worker_last_poll_timestamp_seconds 0",
+            "bitmagnet_process_torrent_worker_last_settled_job_timestamp_seconds 0",
+        ] {
+            assert!(lines.contains(&gauge), "{exposition}");
+        }
+        for outcome in ["processed", "retry", "failed", "abstained"] {
+            let count = format!(
+                "bitmagnet_process_torrent_worker_job_duration_seconds_count{{outcome=\"{outcome}\"}} 0"
+            );
+            assert!(lines.contains(&count.as_str()), "{exposition}");
+            let bounds = lines
+                .iter()
+                .filter(|line| {
+                    line.starts_with(
+                        "bitmagnet_process_torrent_worker_job_duration_seconds_bucket{",
+                    ) && line.contains(&format!("outcome=\"{outcome}\""))
+                })
+                .map(|line| {
+                    assert!(line.ends_with("} 0"), "{line}");
+                    line.split("le=\"")
+                        .nth(1)
+                        .unwrap()
+                        .split('"')
+                        .next()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                bounds,
+                [
+                    "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "20",
+                    "30", "60", "120", "300", "600", "900", "+Inf"
+                ],
+                "{outcome}"
+            );
+        }
+
+        let job = DequeuedJob {
+            id: "job".to_owned(),
+            fingerprint: String::new(),
+            queue: bitmagnet_queue::PROCESS_TORRENT.to_owned(),
+            original_status: bitmagnet_queue::QueueJobStatus::Pending,
+            payload: String::new(),
+            retries: 0,
+            max_retries: 2,
+            priority: 0,
+        };
+        for (outcome, label) in [
+            (ConsumeOutcome::Empty, None),
+            (
+                ConsumeOutcome::Processed { job: job.clone() },
+                Some("processed"),
+            ),
+            (
+                ConsumeOutcome::RetryScheduled {
+                    job: job.clone(),
+                    delay: Duration::from_secs(16),
+                },
+                Some("retry"),
+            ),
+            (
+                ConsumeOutcome::Failed {
+                    job: job.clone(),
+                    error: "boom".to_owned(),
+                },
+                Some("failed"),
+            ),
+        ] {
+            assert_eq!(
+                job_outcome(&AdmittedConsumeOutcome::Settled(outcome)),
+                label
+            );
+        }
+        assert_eq!(
+            job_outcome(&AdmittedConsumeOutcome::Abstained {
+                job,
+                reason: "hint".to_owned(),
+            }),
+            Some("abstained")
+        );
+    }
+
+    fn unix_now() -> f64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    }
+
+    /// Every poll stamps the last-poll gauge, failed ones included; with no
+    /// job claimed, nothing is settled or timed.
+    #[tokio::test]
+    async fn an_idle_loop_stamps_every_poll_and_times_no_job() {
+        let registry = prometheus::Registry::new();
+        let jobs = register_worker_metrics(&registry).unwrap();
+        let progress = register_progress_metrics(&registry).unwrap();
+        let worker = idle_worker(Duration::from_millis(30))
+            .with_metrics(jobs.clone())
+            .with_progress_metrics(progress.clone());
+
+        let before = unix_now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.run_until(tokio::time::sleep(Duration::from_millis(300))),
+        )
+        .await
+        .expect("the loop stops at shutdown");
+        let after = unix_now();
+
+        let polls = jobs.with_label_values(&["error", ""]).get();
+        assert!(polls >= 4, "{polls} polls");
+        // Stamped by a late poll, not only the first.
+        let last_poll = progress.last_poll.get();
+        assert!(
+            (before + 0.1..=after).contains(&last_poll),
+            "{before} {last_poll} {after}"
+        );
+        assert_eq!(progress.last_settled.get(), 0.0);
+        for outcome in JOB_OUTCOMES {
+            assert_eq!(
+                progress
+                    .job_duration
+                    .with_label_values(&[outcome])
+                    .get_sample_count(),
+                0,
+                "{outcome}"
+            );
+        }
+    }
+
+    /// Run `worker`'s loop for `span` while another task checks its liveness
+    /// every 5 ms; every check, in order.
+    async fn liveness_while_running(
+        worker: &ProcessTorrentWorker,
+        span: Duration,
+    ) -> Vec<Result<String, String>> {
+        let liveness = worker.liveness();
+        let sampler = tokio::spawn(async move {
+            let mut checks = Vec::new();
+            let end = tokio::time::Instant::now() + span;
+            while tokio::time::Instant::now() < end {
+                checks.push(liveness.check());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            checks
+        });
+        tokio::time::timeout(
+            span + Duration::from_secs(5),
+            worker.run_until(tokio::time::sleep(span)),
+        )
+        .await
+        .expect("the loop stops at shutdown");
+        sampler.await.expect("the sampler ends")
+    }
+
+    fn stale_checks(checks: &[Result<String, String>]) -> Vec<&str> {
+        checks
+            .iter()
+            .filter_map(|check| check.as_ref().err().map(String::as_str))
+            .collect()
+    }
+
+    fn saw(checks: &[Result<String, String>], prefix: &str) -> bool {
+        checks
+            .iter()
+            .any(|check| check.as_ref().is_ok_and(|text| text.starts_with(prefix)))
+    }
+
+    /// The loop stays live through each wait that keeps to its own bound: a
+    /// claim that waits out the pool's acquire timeout, an idle sleep much
+    /// longer than the slack, and timed flushes during it, each further apart
+    /// than its timeout plus the slack.
+    #[tokio::test]
+    async fn the_loop_stays_live_through_slow_claims_long_sleeps_and_flushes() {
+        let slack = Duration::from_millis(150);
+        // Each failed poll waits out a 600 ms acquire timeout: four times the
+        // slack, so only the claim's own bound covers it.
+        let slow_claims = unreachable_worker(
+            Duration::from_millis(600),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_millis(50),
+                liveness_slack: slack,
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        );
+        let checks = liveness_while_running(&slow_claims, Duration::from_millis(1_500)).await;
+        assert!(stale_checks(&checks).is_empty(), "{checks:?}");
+        assert!(saw(&checks, "ok: claiming"), "{checks:?}");
+
+        // One poll, then an idle sleep of 1 s, over six times the slack.
+        let sleeper = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_secs(1),
+                liveness_slack: slack,
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        );
+        let checks = liveness_while_running(&sleeper, Duration::from_millis(1_500)).await;
+        assert!(stale_checks(&checks).is_empty(), "{checks:?}");
+        assert!(saw(&checks, "ok: idle"), "{checks:?}");
+
+        // Flushes 300 ms apart during that sleep: each flush's own deadline
+        // (20 ms plus the slack) lapses long before the next one.
+        let finalizer = Arc::new(ScriptedFinalizer::default());
+        let flusher = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_secs(1),
+                flush_timeout: Duration::from_millis(20),
+                liveness_slack: slack,
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        )
+        .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(300));
+        let checks = liveness_while_running(&flusher, Duration::from_millis(1_500)).await;
+        assert!(finalizer.calls() >= 3, "{} flushes", finalizer.calls());
+        assert!(stale_checks(&checks).is_empty(), "{checks:?}");
+        assert!(saw(&checks, "ok: idle"), "{checks:?}");
+    }
+
+    /// A timed flush still waiting within its flush timeout keeps the loop
+    /// live, however long that is beside the slack and the idle sleep.
+    #[tokio::test]
+    async fn a_flush_within_its_timeout_stays_live() {
+        let finalizer = Arc::new(ScriptedFinalizer {
+            hold: true,
+            ..ScriptedFinalizer::default()
+        });
+        let worker = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_millis(200),
+                flush_timeout: Duration::from_secs(5),
+                liveness_slack: Duration::from_millis(100),
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        )
+        .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(50));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let sampler = {
+            let liveness = worker.liveness();
+            let finalizer = Arc::clone(&finalizer);
+            tokio::spawn(async move {
+                finalizer.entered.notified().await;
+                // 600 ms held: past the idle poll plus the slack (300 ms).
+                let mut held = Vec::new();
+                for _ in 0..120 {
+                    held.push(liveness.check());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                finalizer.release.notify_one();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let after = liveness.check();
+                stop.send(()).unwrap();
+                (held, after)
+            })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.run_until(async {
+                let _ = stopped.await;
+            }),
+        )
+        .await
+        .expect("the loop stops once the flush is released");
+        let (held, after) = sampler.await.unwrap();
+        assert!(
+            held.iter().all(|check| check
+                .as_ref()
+                .is_ok_and(|text| text.starts_with("ok: flushing"))),
+            "{held:?}"
+        );
+        assert!(after.is_ok(), "{after:?}");
+    }
+
+    /// A finalizer that blocks its thread on its first call, where no timeout
+    /// can cut it short.
+    struct ThreadBlockingFinalizer {
+        block: Duration,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl BlockingFinalizer for ThreadBlockingFinalizer {
+        async fn finalize(
+            &self,
+        ) -> Result<BlockingFinalizeOutcome, bitmagnet_blocking::BlockingError> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::thread::sleep(self.block);
+            }
+            Ok(BlockingFinalizeOutcome::NothingPending)
+        }
+    }
+
+    /// A wait that outlives its own bound by the slack turns the check stale,
+    /// naming the phase, and the check is live again once the loop moves on.
+    /// Here a flush blocks its thread for 600 ms, past its 50 ms timeout and
+    /// the 100 ms slack.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_past_its_bound_is_stale_until_the_loop_moves_on() {
+        let finalizer = Arc::new(ThreadBlockingFinalizer {
+            block: Duration::from_millis(600),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let worker = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_secs(3_600),
+                flush_timeout: Duration::from_millis(50),
+                liveness_slack: Duration::from_millis(100),
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        )
+        .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(50));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let sampler = {
+            let liveness = worker.liveness();
+            tokio::spawn(async move {
+                let mut checks = Vec::new();
+                for _ in 0..200 {
+                    checks.push(liveness.check());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                stop.send(()).unwrap();
+                checks
+            })
+        };
+        // The loop runs on this thread; the sampler on the runtime's workers.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.run_until(async {
+                let _ = stopped.await;
+            }),
+        )
+        .await
+        .expect("the loop stops at shutdown");
+        let checks = sampler.await.unwrap();
+
+        let stale = stale_checks(&checks);
+        assert!(!stale.is_empty(), "{checks:?}");
+        assert!(
+            stale
+                .iter()
+                .all(|text| text.starts_with("stale: flushing, progress overdue by ")),
+            "{stale:?}"
+        );
+        // Live, then stale while blocked, then live: one stale stretch.
+        let flips = checks
+            .windows(2)
+            .filter(|pair| pair[0].is_ok() != pair[1].is_ok())
+            .count();
+        assert_eq!(flips, 2, "{checks:?}");
+        assert!(checks.first().unwrap().is_ok(), "{checks:?}");
+        assert!(
+            checks
+                .last()
+                .unwrap()
+                .as_ref()
+                .is_ok_and(|text| text.starts_with("ok: idle")),
+            "{checks:?}"
+        );
     }
 }

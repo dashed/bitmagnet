@@ -11,6 +11,10 @@
 //!
 //! With `--admit-organic` as well it instead claims organic payloads (the DHT,
 //! importer, batch, CLI and retry shapes) up to `--organic-max-priority`.
+//!
+//! Its metrics listener (`BITMAGNET_METRICS_ADDR`) also serves `GET /livez`:
+//! 200 while the poll loop keeps to its waits' bounds, 503 once a wait
+//! outlives its bound by `--liveness-slack-seconds`.
 
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -22,8 +26,9 @@ use bitmagnet_blocking::BlockingManager as PersistentBlockingManager;
 use bitmagnet_classifier::core_config_digest;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
-    register_blocking_failure_metrics, register_tmdb_request_metrics, register_worker_metrics,
-    CountingTransport, Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig,
+    register_blocking_failure_metrics, register_progress_metrics, register_tmdb_request_metrics,
+    register_worker_metrics, CountingTransport, Materializer, ProcessTorrentWorker,
+    ProcessTorrentWorkerConfig,
 };
 use bitmagnet_queue::{QueueStore, PROCESS_TORRENT};
 use bitmagnet_resolver::LiveContentResolver;
@@ -105,6 +110,12 @@ struct Args {
     /// under the pod's `terminationGracePeriodSeconds`.
     #[arg(long, default_value_t = 20)]
     shutdown_grace_seconds: u64,
+    /// What `/livez` allows beyond each wait's own bound (the claim's pool
+    /// acquire timeout, the job timeout, the idle sleep, the flush timeout)
+    /// for the claim and settle statements, which have no client-side bound.
+    /// It then answers 503 until the loop moves on.
+    #[arg(long, default_value_t = 60)]
+    liveness_slack_seconds: u64,
     /// Threads that classify one job's torrents. Jobs stay serial; only the
     /// CPU-bound classification within a job is spread. Sized explicitly
     /// because `available_parallelism` sees the node's cores, not the pod's
@@ -185,9 +196,8 @@ async fn main() -> Result<()> {
     let blocking_failures =
         register_blocking_failure_metrics(bitmagnet_common::metrics::registry())
             .context("registering blocking-failure metrics")?;
-    let _metrics_server = bitmagnet_common::metrics::maybe_spawn_metrics_server()
-        .await
-        .context("starting process_torrent worker metrics listener")?;
+    let progress = register_progress_metrics(bitmagnet_common::metrics::registry())
+        .context("registering worker progress metrics")?;
 
     let blocking_manager = PersistentBlockingManager::new(pool.clone());
     let config = worker_config(&args);
@@ -202,10 +212,19 @@ async fn main() -> Result<()> {
     )
     .with_metrics(metrics)
     .with_blocking_failure_metrics(blocking_failures)
+    .with_progress_metrics(progress)
     .with_timed_blocking_flush(
         Arc::new(blocking_manager.clone()),
         blocking_manager.max_flush_wait(),
     );
+    // Built armed `starting`: the loop must poll within the slack of `new`.
+    let liveness = worker.liveness();
+    let _metrics_server =
+        bitmagnet_common::metrics::maybe_spawn_metrics_server_with_liveness(move || {
+            liveness.check()
+        })
+        .await
+        .context("starting process_torrent worker metrics listener")?;
 
     tracing::info!(
         queue = PROCESS_TORRENT,
@@ -220,6 +239,7 @@ async fn main() -> Result<()> {
         check_jitter_seconds = args.check_jitter_seconds,
         job_timeout_seconds = args.job_timeout_seconds,
         shutdown_grace_seconds = args.shutdown_grace_seconds,
+        liveness_slack_seconds = args.liveness_slack_seconds,
         blocking_flush_interval_seconds = blocking_manager.max_flush_wait().as_secs(),
         blocking_flush_timeout_seconds = flush_timeout.as_secs(),
         "starting persisting Rust process_torrent worker"
@@ -352,6 +372,7 @@ fn validate_args(args: &Args) -> Result<()> {
         ),
         ("check-interval-seconds", args.check_interval_seconds),
         ("job-timeout-seconds", args.job_timeout_seconds),
+        ("liveness-slack-seconds", args.liveness_slack_seconds),
     ] {
         anyhow::ensure!(value > 0, "{name} must be positive");
     }
@@ -369,6 +390,7 @@ fn worker_config(args: &Args) -> ProcessTorrentWorkerConfig {
         job_timeout: Duration::from_secs(args.job_timeout_seconds),
         abstain_cooloff: Duration::from_secs(args.abstain_cooloff_seconds),
         shutdown_grace: Duration::from_secs(args.shutdown_grace_seconds),
+        liveness_slack: Duration::from_secs(args.liveness_slack_seconds),
         organic_max_priority: organic_max_priority(args),
         ..ProcessTorrentWorkerConfig::default()
     }
@@ -407,6 +429,7 @@ mod tests {
             job_timeout_seconds: 600,
             abstain_cooloff_seconds: 600,
             shutdown_grace_seconds: 20,
+            liveness_slack_seconds: 60,
             classify_parallelism: 4,
             admit_flags_on: false,
             tmdb_api_key: None,
@@ -447,6 +470,7 @@ mod tests {
             |args: &mut Args| args.postgres_acquire_timeout_seconds = 0,
             |args: &mut Args| args.check_interval_seconds = 0,
             |args: &mut Args| args.job_timeout_seconds = 0,
+            |args: &mut Args| args.liveness_slack_seconds = 0,
             |args: &mut Args| args.classify_parallelism = 0,
         ] {
             let mut invalid = args();
@@ -535,6 +559,42 @@ mod tests {
                 .to_string()
                 .contains("must be less than check-interval-seconds"));
         }
+    }
+
+    #[test]
+    fn the_liveness_slack_defaults_to_a_minute_and_reaches_the_config() {
+        let parsed = Args::try_parse_from([
+            "worker",
+            "--postgres-dsn",
+            "postgres://example.invalid/bitmagnet",
+        ])
+        .expect("parse defaults");
+        assert_eq!(parsed.liveness_slack_seconds, 60);
+        assert_eq!(
+            worker_config(&parsed).liveness_slack,
+            bitmagnet_processor::DEFAULT_LIVENESS_SLACK
+        );
+
+        let parsed = Args::try_parse_from([
+            "worker",
+            "--postgres-dsn",
+            "postgres://example.invalid/bitmagnet",
+            "--liveness-slack-seconds",
+            "90",
+        ])
+        .expect("parse a slack");
+        assert_eq!(
+            worker_config(&parsed).liveness_slack,
+            Duration::from_secs(90)
+        );
+        let zero = Args {
+            liveness_slack_seconds: 0,
+            ..args()
+        };
+        assert!(validate_args(&zero)
+            .expect_err("a zero slack")
+            .to_string()
+            .contains("liveness-slack-seconds must be positive"));
     }
 
     #[test]

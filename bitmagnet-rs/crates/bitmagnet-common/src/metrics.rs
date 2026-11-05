@@ -12,6 +12,14 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 const METRICS_ADDR_ENV: &str = "BITMAGNET_METRICS_ADDR";
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 const REQUEST_BUFFER_SIZE: usize = 8 * 1024;
+/// Where [`maybe_spawn_metrics_server_with_liveness`] serves its check.
+pub const LIVENESS_PATH: &str = "/livez";
+const LIVENESS_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+
+/// A liveness check served at [`LIVENESS_PATH`]: `Ok(body)` answers 200 and
+/// `Err(body)` 503, each body as plain text. It runs on the listener's task
+/// for every request, so it must be fast and must not block.
+type LivenessCheck = dyn Fn() -> Result<String, String> + Send + Sync;
 
 static REGISTRY: OnceLock<prometheus::Registry> = OnceLock::new();
 
@@ -195,6 +203,37 @@ where
     Fut: Future<Output = Result<Vec<prometheus::proto::MetricFamily>, E>> + Send,
     E: Display,
 {
+    maybe_spawn_metrics_server_with(gatherer, None).await
+}
+
+/// [`maybe_spawn_metrics_server`], also serving `liveness` at
+/// `GET` [`LIVENESS_PATH`]: 200 with its `Ok` body, 503 with its `Err` body,
+/// both as plain text.
+///
+/// Only a binary that opts in through this function serves the path; every
+/// other listener still answers it 404.
+pub async fn maybe_spawn_metrics_server_with_liveness<L>(
+    liveness: L,
+) -> crate::Result<Option<(tokio::task::JoinHandle<()>, SocketAddr)>>
+where
+    L: Fn() -> Result<String, String> + Send + Sync + 'static,
+{
+    maybe_spawn_metrics_server_with(
+        || async { Ok::<_, std::convert::Infallible>(Vec::new()) },
+        Some(Box::new(liveness)),
+    )
+    .await
+}
+
+async fn maybe_spawn_metrics_server_with<G, Fut, E>(
+    gatherer: G,
+    liveness: Option<Box<LivenessCheck>>,
+) -> crate::Result<Option<(tokio::task::JoinHandle<()>, SocketAddr)>>
+where
+    G: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<prometheus::proto::MetricFamily>, E>> + Send,
+    E: Display,
+{
     let configured_addr = match env::var(METRICS_ADDR_ENV) {
         Ok(value) => value,
         Err(env::VarError::NotPresent) => return Ok(None),
@@ -221,7 +260,9 @@ where
         loop {
             match listener.accept().await {
                 Ok((stream, _peer_addr)) => {
-                    if let Err(error) = serve_metrics_connection(stream, &gatherer).await {
+                    if let Err(error) =
+                        serve_metrics_connection(stream, &gatherer, liveness.as_deref()).await
+                    {
                         tracing::warn!(%error, "failed to serve metrics connection");
                     }
                 }
@@ -238,6 +279,7 @@ where
 async fn serve_metrics_connection<G, Fut, E>(
     mut stream: tokio::net::TcpStream,
     gatherer: &G,
+    liveness: Option<&LivenessCheck>,
 ) -> std::io::Result<()>
 where
     G: Fn() -> Fut,
@@ -248,19 +290,36 @@ where
     let bytes_read = stream.read(&mut request).await?;
     let target = request_target(&request[..bytes_read]);
 
-    let (status_line, body) = if matches!(target, Some("/") | Some("/metrics")) {
-        let extra = match gatherer().await {
-            Ok(families) => families,
-            Err(error) => {
-                tracing::warn!(%error, "failed to gather asynchronous metrics");
-                Vec::new()
-            }
-        };
-        ("HTTP/1.1 200 OK", gather_text_with(extra).into_bytes())
-    } else {
-        ("HTTP/1.1 404 Not Found", Vec::new())
+    let (status_line, content_type, body) = match (target, liveness) {
+        (Some("/" | "/metrics"), _) => {
+            let extra = match gatherer().await {
+                Ok(families) => families,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to gather asynchronous metrics");
+                    Vec::new()
+                }
+            };
+            (
+                "HTTP/1.1 200 OK",
+                PROMETHEUS_CONTENT_TYPE,
+                gather_text_with(extra).into_bytes(),
+            )
+        }
+        (Some(LIVENESS_PATH), Some(check)) => match check() {
+            Ok(body) => ("HTTP/1.1 200 OK", LIVENESS_CONTENT_TYPE, body.into_bytes()),
+            Err(body) => (
+                "HTTP/1.1 503 Service Unavailable",
+                LIVENESS_CONTENT_TYPE,
+                body.into_bytes(),
+            ),
+        },
+        _ => (
+            "HTTP/1.1 404 Not Found",
+            PROMETHEUS_CONTENT_TYPE,
+            Vec::new(),
+        ),
     };
-    let response = build_http_response(status_line, PROMETHEUS_CONTENT_TYPE, &body);
+    let response = build_http_response(status_line, content_type, &body);
 
     stream.write_all(&response).await?;
     stream.shutdown().await
@@ -290,12 +349,13 @@ fn build_http_response(status_line: &str, content_type: &str, body: &[u8]) -> Ve
 mod tests {
     use super::{
         build_http_response, gather_text, maybe_spawn_metrics_server,
-        maybe_spawn_metrics_server_with_async_gatherer, register_computed_gauge,
-        register_int_gauge, METRICS_ADDR_ENV, PROMETHEUS_CONTENT_TYPE,
+        maybe_spawn_metrics_server_with_async_gatherer, maybe_spawn_metrics_server_with_liveness,
+        register_computed_gauge, register_int_gauge, LIVENESS_CONTENT_TYPE, LIVENESS_PATH,
+        METRICS_ADDR_ENV, PROMETHEUS_CONTENT_TYPE,
     };
     use prometheus::core::Collector as _;
     use std::ffi::OsString;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -473,6 +533,90 @@ mod tests {
                 .lines()
                 .any(|line| line == format!("{BASE_NAME} 5")));
             assert!(!response.contains(OMITTED_NAME));
+
+            handle.abort();
+            assert!(handle.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    /// Opting in serves the check at `/livez`, 200 or 503 with its body, beside
+    /// the unchanged metrics; any other path is still 404.
+    #[test]
+    fn the_liveness_check_is_served_beside_the_metrics() {
+        const METRIC_NAME: &str = "bitmagnet_common_metrics_liveness_test_gauge";
+
+        let _env_lock = ENV_LOCK.lock().expect("metrics env lock is not poisoned");
+        let _restore = MetricsAddrRestore::set("127.0.0.1:0");
+        register_int_gauge(METRIC_NAME, "Liveness listener test gauge.").set(3);
+        let live = Arc::new(AtomicBool::new(true));
+
+        test_runtime().block_on(async {
+            let check = Arc::clone(&live);
+            let (handle, addr) = maybe_spawn_metrics_server_with_liveness(move || {
+                if check.load(Ordering::SeqCst) {
+                    Ok("ok: idle\n".to_owned())
+                } else {
+                    Err("stale: job overdue by 5s\n".to_owned())
+                }
+            })
+            .await
+            .expect("ephemeral liveness listener binds")
+            .expect("configured liveness listener is enabled");
+
+            let ok = request(addr, LIVENESS_PATH).await;
+            assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+            assert!(ok.contains(&format!("\r\nContent-Type: {LIVENESS_CONTENT_TYPE}\r\n")));
+            assert!(ok.contains("\r\nContent-Length: 9\r\n"), "{ok}");
+            assert!(ok.ends_with("\r\n\r\nok: idle\n"), "{ok}");
+
+            live.store(false, Ordering::SeqCst);
+            let stale = request(addr, LIVENESS_PATH).await;
+            assert!(
+                stale.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "{stale}"
+            );
+            assert!(
+                stale.ends_with("\r\n\r\nstale: job overdue by 5s\n"),
+                "{stale}"
+            );
+
+            // The metrics answer as before, whatever the check says.
+            let metrics = request(addr, "/metrics").await;
+            assert!(metrics.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(metrics
+                .lines()
+                .any(|line| line == format!("{METRIC_NAME} 3")));
+            for other in ["/livez/", "/livez?verbose", "/healthz"] {
+                let response = request(addr, other).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                    "{other}: {response}"
+                );
+            }
+
+            handle.abort();
+            assert!(handle.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    /// A listener that did not opt in answers `/livez` 404, as before.
+    #[test]
+    fn the_liveness_path_is_not_found_without_a_check() {
+        let _env_lock = ENV_LOCK.lock().expect("metrics env lock is not poisoned");
+        let _restore = MetricsAddrRestore::set("127.0.0.1:0");
+
+        test_runtime().block_on(async {
+            let (handle, addr) = maybe_spawn_metrics_server()
+                .await
+                .expect("ephemeral metrics listener binds")
+                .expect("configured metrics listener is enabled");
+            let response = request(addr, LIVENESS_PATH).await;
+            assert!(
+                response.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "{response}"
+            );
+            assert!(response.contains(&format!("\r\nContent-Type: {PROMETHEUS_CONTENT_TYPE}\r\n")));
+            assert!(response.ends_with("\r\n\r\n"), "{response}");
 
             handle.abort();
             assert!(handle.await.unwrap_err().is_cancelled());

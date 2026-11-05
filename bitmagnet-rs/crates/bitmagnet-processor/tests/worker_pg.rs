@@ -1276,6 +1276,340 @@ async fn database_errors_are_counted_and_the_worker_keeps_polling() {
     assert_eq!((row.status.as_str(), row.retries), ("processed", 0));
 }
 
+const LAST_POLL: &str = "bitmagnet_process_torrent_worker_last_poll_timestamp_seconds";
+const LAST_SETTLED: &str = "bitmagnet_process_torrent_worker_last_settled_job_timestamp_seconds";
+const JOB_DURATION: &str = "bitmagnet_process_torrent_worker_job_duration_seconds";
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+/// Every sample of `registry` as scraped, by series.
+fn scraped(registry: &prometheus::Registry) -> BTreeMap<String, f64> {
+    let text = prometheus::TextEncoder::new()
+        .encode_to_string(&registry.gather())
+        .expect("encode metrics");
+    text.lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let (series, value) = line.rsplit_once(' ').expect("series value");
+            (series.to_owned(), value.parse().expect("sample value"))
+        })
+        .collect()
+}
+
+/// The job-duration series `suffix` (`count`, `sum`, or `bucket`) for
+/// `outcome`, with `le` for a bucket.
+fn job_duration(metrics: &BTreeMap<String, f64>, suffix: &str, outcome: &str) -> f64 {
+    metrics[&format!("{JOB_DURATION}_{suffix}{{outcome=\"{outcome}\"}}")]
+}
+
+fn job_duration_bucket(metrics: &BTreeMap<String, f64>, outcome: &str, le: &str) -> f64 {
+    metrics[&format!("{JOB_DURATION}_bucket{{outcome=\"{outcome}\",le=\"{le}\"}}")]
+}
+
+#[tokio::test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn progress_metrics_time_each_claimed_job_and_stamp_every_poll() {
+    let pool = connect().await;
+    reset(&pool).await;
+    seed_fixture_torrents(&pool).await;
+    // A sourced hint, which this worker (without a live resolver) abstains on.
+    sqlx::query(
+        "INSERT INTO torrent_hints \
+         (info_hash, content_type, content_source, content_id, created_at, updated_at) \
+         VALUES (decode($1, 'hex'), 'movie', 'imdb', 'tt0133093', NOW(), NOW())",
+    )
+    .bind(HASH_B)
+    .execute(&pool)
+    .await
+    .expect("seed sourced hint");
+    let store = QueueStore::new(pool.clone());
+    let registry = prometheus::Registry::new();
+    let jobs = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
+    let progress = bitmagnet_processor::register_progress_metrics(&registry).unwrap();
+    let worker = worker(&pool, fast_config())
+        .with_metrics(jobs.clone())
+        .with_progress_metrics(progress);
+    // One poll, between two Unix times, and the scrape after it.
+    let poll = || {
+        let (worker, registry) = (&worker, &registry);
+        async move {
+            let before = unix_now();
+            let outcome = worker.run_once().await.expect("poll");
+            (outcome, before, unix_now(), scraped(registry))
+        }
+    };
+
+    // Nothing to claim: the poll is stamped, and nothing is settled or timed.
+    let (outcome, before, after, metrics) = poll().await;
+    assert!(matches!(
+        outcome,
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
+    ));
+    assert!(
+        (before..=after).contains(&metrics[LAST_POLL]),
+        "{metrics:?}"
+    );
+    assert_eq!(metrics[LAST_SETTLED], 0.0);
+    for outcome in ["processed", "retry", "failed", "abstained"] {
+        assert_eq!(job_duration(&metrics, "count", outcome), 0.0, "{outcome}");
+    }
+
+    // Processed: settled and timed within the poll, which ends after it.
+    enqueue(&store, &supported_params(&[HASH_A])).await;
+    let (outcome, before, after, metrics) = poll().await;
+    assert!(matches!(
+        outcome,
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })
+    ));
+    let settled = metrics[LAST_SETTLED];
+    assert!((before..=after).contains(&settled), "{metrics:?}");
+    assert!(
+        (settled..=after).contains(&metrics[LAST_POLL]),
+        "{metrics:?}"
+    );
+    assert_eq!(job_duration(&metrics, "count", "processed"), 1.0);
+    let took = job_duration(&metrics, "sum", "processed");
+    assert!(took > 0.0 && took <= after - before, "{took}");
+
+    // Abstained: timed, but nothing was settled.
+    enqueue(&store, &supported_params(&[HASH_B])).await;
+    let (outcome, before, after, metrics) = poll().await;
+    assert!(matches!(outcome, AdmittedConsumeOutcome::Abstained { .. }));
+    assert_eq!(metrics[LAST_SETTLED], settled);
+    assert!(
+        (before..=after).contains(&metrics[LAST_POLL]),
+        "{metrics:?}"
+    );
+    assert_eq!(job_duration(&metrics, "count", "abstained"), 1.0);
+
+    // Retry, then failed at the last retry.
+    let missing = enqueue(&store, &supported_params(&[HASH_MISSING])).await;
+    let (outcome, before, after, metrics) = poll().await;
+    assert!(matches!(
+        outcome,
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. })
+    ));
+    assert!(
+        (before..=after).contains(&metrics[LAST_SETTLED]),
+        "{metrics:?}"
+    );
+    assert_eq!(job_duration(&metrics, "count", "retry"), 1.0);
+    sqlx::query("UPDATE queue_jobs SET retries = 1 WHERE id = $1")
+        .bind(&missing)
+        .execute(&pool)
+        .await
+        .unwrap();
+    make_ready(&pool, &missing).await;
+    let (outcome, before, after, metrics) = poll().await;
+    assert!(matches!(
+        outcome,
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { .. })
+    ));
+    assert!(
+        (before..=after).contains(&metrics[LAST_SETTLED]),
+        "{metrics:?}"
+    );
+    assert_eq!(job_duration(&metrics, "count", "failed"), 1.0);
+
+    // A job past its deadline settles as a retry without running.
+    let expired = enqueue(&store, &supported_params(&[HASH_B, HASH_A])).await;
+    sqlx::query(
+        "UPDATE queue_jobs SET deadline = clock_timestamp() - interval '1 second' WHERE id = $1",
+    )
+    .bind(&expired)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (outcome, before, after, metrics) = poll().await;
+    assert!(matches!(
+        outcome,
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { ref job, .. }) if job.id == expired
+    ));
+    assert!(
+        (before..=after).contains(&metrics[LAST_SETTLED]),
+        "{metrics:?}"
+    );
+    assert_eq!(job_duration(&metrics, "count", "retry"), 2.0);
+
+    // Each outcome's histogram counts exactly its counter's jobs.
+    for (outcome, reason, count) in [
+        ("processed", "", 1),
+        ("retry", "", 2),
+        ("failed", "", 1),
+        ("abstained", "hint", 1),
+    ] {
+        assert_eq!(jobs.with_label_values(&[outcome, reason]).get(), count);
+        assert_eq!(
+            job_duration(&metrics, "count", outcome),
+            count as f64,
+            "{outcome}"
+        );
+        assert_eq!(
+            job_duration_bucket(&metrics, outcome, "+Inf"),
+            count as f64,
+            "{outcome}"
+        );
+    }
+}
+
+/// A pool whose acquire timeout, the claim's own liveness bound, is short.
+async fn short_acquire_pool() -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_millis(100))
+        .connect(&std::env::var(TEST_DATABASE_URL).unwrap())
+        .await
+        .expect("connect worker pool")
+}
+
+#[tokio::test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
+    let pool = connect().await;
+    reset(&pool).await;
+    seed_fixture_torrents(&pool).await;
+    let store = QueueStore::new(pool.clone());
+    let id = enqueue(&store, &supported_params(&[HASH_A])).await;
+    let registry = prometheus::Registry::new();
+    let progress = bitmagnet_processor::register_progress_metrics(&registry).unwrap();
+    let worker_pool = short_acquire_pool().await;
+    let slack = Duration::from_millis(300);
+    let config = ProcessTorrentWorkerConfig {
+        liveness_slack: slack,
+        ..fast_config()
+    };
+
+    // A job stalled on a table lock for a second, past the claim's bound
+    // (100 ms) plus the slack, but within its 1.5 s timeout, is live
+    // throughout: the claim armed it for the job timeout.
+    let lock = stall_handlers(&pool).await;
+    let stalling = worker(
+        &worker_pool,
+        ProcessTorrentWorkerConfig {
+            job_timeout: Duration::from_millis(1_500),
+            ..config.clone()
+        },
+    )
+    .with_progress_metrics(progress);
+    let liveness = stalling.liveness();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let observe = async {
+        wait_until_a_handler_is_stalled(&pool).await;
+        let mut stalled = Vec::new();
+        for _ in 0..50 {
+            stalled.push(liveness.check());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The timeout fails the job, and it settles as a retry.
+        for _ in 0..400 {
+            if job_row(&pool, &id).await.status == "retry" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        lock.rollback().await.expect("release torrent_contents");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = liveness.check();
+        stop.send(()).expect("worker is still running");
+        (stalled, after)
+    };
+    let ((), (stalled, after)) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            stalling.run_until(async {
+                let _ = stopped.await;
+            }),
+            observe
+        )
+    })
+    .await
+    .expect("the stalled job times out and the worker stops");
+    assert!(
+        stalled.iter().all(|check| check
+            .as_ref()
+            .is_ok_and(|text| text.starts_with("ok: job, "))),
+        "{stalled:?}"
+    );
+    assert!(after.is_ok(), "{after:?}");
+    let row = job_row(&pool, &id).await;
+    assert_eq!(
+        (row.status.as_str(), row.error.as_deref()),
+        (
+            "retry",
+            Some("job exceeded its 1.5s timeout: context deadline exceeded")
+        )
+    );
+    // Timed from the claim through the stall to the settle.
+    let metrics = scraped(&registry);
+    assert_eq!(job_duration(&metrics, "count", "retry"), 1.0);
+    assert_eq!(job_duration_bucket(&metrics, "retry", "1"), 0.0);
+    assert_eq!(job_duration_bucket(&metrics, "retry", "2.5"), 1.0);
+
+    // A claim that waits on a table lock never ends by itself. Past the
+    // pool's acquire timeout plus the slack it is stale, naming the claim,
+    // and live again once the lock is released.
+    let mut wedge = pool.begin().await.expect("begin lock holder");
+    sqlx::query("LOCK TABLE queue_jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *wedge)
+        .await
+        .expect("lock queue_jobs");
+    let wedged = worker(&worker_pool, config);
+    let liveness = wedged.liveness();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let started = tokio::time::Instant::now();
+    let observe = async {
+        let first = liveness.check();
+        wait_until_a_handler_is_stalled(&pool).await;
+        let mut stale = None;
+        for _ in 0..150 {
+            if let Err(text) = liveness.check() {
+                stale = Some((text, started.elapsed()));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        wedge.rollback().await.expect("release queue_jobs");
+        let mut recovered = Err(String::new());
+        for _ in 0..150 {
+            recovered = liveness.check();
+            if recovered.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop.send(()).expect("worker is still running");
+        (first, stale, recovered)
+    };
+    let ((), (first, stale, recovered)) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            wedged.run_until(async {
+                let _ = stopped.await;
+            }),
+            observe
+        )
+    })
+    .await
+    .expect("the claim completes once the lock is released");
+    assert!(first.is_ok(), "{first:?}");
+    let (text, at) = stale.expect("a wedged claim goes stale");
+    assert!(
+        text.starts_with("stale: claiming, progress overdue by "),
+        "{text}"
+    );
+    // Not before the claim's bound plus the slack.
+    assert!(at >= Duration::from_millis(400), "{at:?}");
+    assert!(
+        recovered
+            .as_ref()
+            .is_ok_and(|text| text.starts_with("ok: idle, ")),
+        "{recovered:?}"
+    );
+}
+
 /// The statement both Go and Rust blocking managers take before reading the
 /// shared filter.
 const BLOOM_FILTER_LOCK_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\

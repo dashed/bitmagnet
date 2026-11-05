@@ -1272,3 +1272,158 @@ Gates:
 Known differences from Go:
 - **Malformed `:status`.** Go accepts any `:status` that `strconv.Atoi` parses, such as `0599` or `+200`, and stores it as sent. The h2 crate refuses anything but three digits, so Rust sees a transport error and abstains. TMDB sends three digits.
 - **Refused streams.** Go transparently retries a request whose stream a GOAWAY left unprocessed. If hyper surfaces such a stream as an error, it is a transport error: retried, then abstained.
+
+## Milestone 13: progress metrics and loop liveness
+
+The job counters say how jobs ended, not when the loop last moved. A loop
+stuck on a claim statement that never returns, a job past its timeout that
+never yields, or a timer that never fires leaves them flat, which looks like
+an empty queue. The pod's TCP probes still pass, because the metrics listener
+is a separate task. This milestone adds when the loop last moved, how long
+each job takes, and a liveness check that follows the loop. None of it
+touches the database or what a job writes.
+
+**Metrics** (`register_progress_metrics`; the binary registers them in the
+shared registry):
+- `bitmagnet_process_torrent_worker_last_poll_timestamp_seconds`, a gauge: the Unix time the last poll completed, whatever it found. That can be a settled or abstained job, nothing to claim, or a database error.
+- `bitmagnet_process_torrent_worker_last_settled_job_timestamp_seconds`, a gauge: the Unix time a job was last settled as processed, retry or failed. An abstention rolls its claim back, so it does not move this gauge.
+- `bitmagnet_process_torrent_worker_job_duration_seconds{outcome}`, a histogram: each claimed job's time from its claim to its settle, or to its abstention's rollback. `outcome` is `processed`, `retry`, `failed` or `abstained`, and all four series exist at zero before the first job.
+  - The buckets are 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 300, 600 and 900 s (`JOB_DURATION_BUCKETS`). A 100-torrent job without TMDB settles in tens of milliseconds, TMDB round trips add up to seconds, and a job cut at the 600 s timeout settles just after it, in the 900 bucket.
+  - A job past its deadline settles without its handler running, so its time runs from the poll's start.
+  - An empty poll is not timed.
+
+Both gauges are 0 until their first event. A job dropped at shutdown, or one
+whose settle fails with a database error, rolls back unobserved. It is claimed
+and observed again later.
+
+**Liveness** (`src/liveness.rs`). The loop waits on one thing at a time, and
+each wait has its own bound. Before each wait the loop arms a deadline: the
+end of that wait, plus `--liveness-slack-seconds` (default 60). The slack
+covers the claim, settle and rollback statements, which have no client-side
+bound, and scheduling.
+
+| phase | armed | deadline |
+|---|---|---|
+| `starting` | when the worker is built | built + slack |
+| `claiming` | before each poll | poll start + the pool's acquire timeout + slack |
+| `job` | when the poll claims a job | claim + job timeout + slack |
+| `idle` | after an empty or failed poll | the next poll + slack |
+| `idle` again | after each flush while idle | the later of the next poll and now, + slack |
+| `flushing` | before each timed or shutdown flush | flush start + flush timeout + slack |
+
+While a job runs the loop is only awaiting it, so the claim is the progress.
+The job timeout ends the job, and the slack covers its settle. Under flags-on
+and organic admission the composition runs on `spawn_blocking`, so the timeout
+ends the job on time. Shutdown needs no phase of its own: the grace never
+extends a job past its timeout, and the final flush arms `flushing`. So the
+check goes stale only when a wait outlives its own bound by the slack:
+- a claim or settle statement that never returns;
+- a job past its timeout that never yields;
+- a timer that never fires;
+- a loop stuck between waits.
+
+It is live again as soon as the loop arms its next wait.
+
+**The endpoint.** `bitmagnet_common::metrics::maybe_spawn_metrics_server_with_liveness`
+serves the check at `GET /livez` on the metrics listener
+(`BITMAGNET_METRICS_ADDR`), beside the unchanged `/` and `/metrics`:
+- live: `200 OK`, `text/plain; charset=utf-8`, for example `ok: idle, progress due within 187s`;
+- stale: `503 Service Unavailable`, for example `stale: claiming, progress overdue by 12s`, and the worker logs it at error once per request;
+- each body is one line naming the phase, in whole seconds.
+
+Only a binary that opts in serves the path. Every other listener sharing
+`bitmagnet-common::metrics` still answers `/livez` with its old 404, and so
+does any other path (`/livez/`, `/livez?verbose`). The worker now binds the
+listener once the worker is built, armed `starting`: after the PostgreSQL
+connect and the Goose check, as before, and now also after the classifier
+compiles. Its first poll follows at once.
+
+**Production numbers**: an acquire timeout of 5 s, a 127 s interval ± 30 s,
+a 600 s job timeout, a 20 s shutdown grace, the 15 s flush timeout
+(`DEFAULT_FLUSH_TIMEOUT`), a timed flush every 300 s (the blocking manager's
+`max_flush_wait`), and the default slack of 60 s:
+
+| phase | stale after |
+|---|---|
+| `claiming` | 65 s from the poll's start |
+| `job` | 660 s from the claim |
+| `idle` | at most 217 s after the poll ended (157 + 60) |
+| `flushing` | 75 s from the flush's start |
+
+A kubelet `httpGet` probe every 30 s with `failureThreshold: 3` restarts the
+container at most 90 s after the check goes stale. The worst cases are:
+- a job wedge: 750 s after its claim;
+- an idle-loop wedge: 307 s after the last poll;
+- a claim wedge: 155 s after the poll started;
+- a flush wedge: 165 s after the flush started.
+
+The old TCP probe caught none of these. A database that stalls one statement
+for longer than the acquire timeout plus the slack also restarts the worker,
+which is harmless because the claim rolls back. Raise the slack if such stalls
+are expected.
+
+Gates:
+- **Unit** (`bitmagnet-common`, `src/metrics.rs`):
+  - opted in, `/livez` answers 200 or 503 with the check's body, as plain text with its length;
+  - `/metrics` is unchanged, whatever the check says;
+  - `/livez/`, `/livez?verbose` and `/healthz` answer 404;
+  - a listener that did not opt in answers `/livez` with the old 404.
+- **Unit** (`src/liveness.rs`):
+  - a phase is live through its end plus the slack, and stale 1 ms later, with the overdue time in the text;
+  - re-arming moves the deadline either way;
+  - `new` and `arm` time the bound from when they are called;
+  - a deadline past any representable instant never goes stale.
+- **Unit** (`src/worker.rs`):
+  - the metrics start at 0 with all four outcomes and the 17 buckets, and each consume outcome maps to its label, with an empty poll unlabelled;
+  - an idle loop over an unreachable pool stamps every failed poll and times no job;
+  - with a 150 ms slack, the loop stays live through three waits that each outlast the slack:
+    - claims that wait out a 600 ms acquire timeout;
+    - a 1 s idle sleep;
+    - timed flushes every 300 ms during that sleep;
+  - a timed flush held for 600 ms, past the idle poll plus the slack but within its 5 s flush timeout, is `ok: flushing` throughout;
+  - a flush that blocks its thread for 600 ms against a 50 ms timeout and a 100 ms slack goes stale once, as `stale: flushing, progress overdue by …`, then is `ok: idle`. Live, stale, live: exactly two flips.
+- **Unit** (the binary): the slack defaults to 60 s, reaches the config, and 0 is refused.
+- **Migration-backed** (`tests/worker_pg.rs`):
+  - One test drives the jobs one at a time: an empty poll, a processed job, an abstained job (a sourced hint), a retry, a failure at max retries, and an expired deadline.
+    - Each poll moves the poll gauge.
+    - Only the three settles move the settled gauge.
+    - Each job lands in its outcome's histogram, with its time no longer than its poll.
+    - The histogram counts (processed 1, retry 2, failed 1, abstained 1) equal the job counters.
+  - Another test stalls a job behind a lock on `torrent_contents`, with a 1.5 s job timeout and a 300 ms slack.
+    - The check stays `ok: job` throughout, then `ok` once the job settles as a retry with Go's timeout text.
+    - Its time falls between the 1 s and 2.5 s buckets.
+    - Next, `queue_jobs` is held `ACCESS EXCLUSIVE` behind a 100 ms acquire timeout. The claim goes `stale: claiming` no sooner than 400 ms (100 + 300), and recovers to `ok: idle` once the lock is released.
+  - Both passed 10 of 10 repeated runs. The unit liveness tests passed 20 of 20, and 10 of 10 beside eight CPU spinners on four cores.
+- **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
+  - fmt and workspace clippy (`-D warnings`) are clean;
+  - `cargo test --workspace --locked`: 2,093 passed, 0 failed, 97 ignored;
+  - `worker_pg` 57, `persist_pg` 2 and `writer_load_pg` 1 pass.
+- **Mutations:** 21, all killed:
+  - the claim is not armed, or is armed without the acquire timeout;
+  - the idle sleep is not armed, or not re-armed after a flush;
+  - the flush is not armed;
+  - the job is not armed;
+  - there is no slack;
+  - the check is never stale;
+  - `starting` has no deadline;
+  - a stale check answers 200;
+  - `/livez` matches any path;
+  - `/livez` is served without opting in;
+  - the poll gauge moves only on `Ok` polls;
+  - an abstention moves the settled gauge;
+  - an empty poll is timed;
+  - a retry is labelled `failed`;
+  - the outcomes are not pre-registered;
+  - the last bucket moves from 900 s to 600.5 s;
+  - a job's time is near zero, as if timed from its settle;
+  - the slack flag is ignored;
+  - the slack flag is not validated.
+
+  No unit test claims a job, so three are killed only by `worker_pg`: the
+  unarmed job, the abstention that moves the settled gauge, and the job time
+  near zero.
+
+Known limits:
+- **One connection at a time.** The shared listener serves its connections serially and has no read timeout, so a client that connects and sends nothing holds `/livez` too. That is as before for `/metrics`, and the worker's network policy admits only the node and Prometheus to the port.
+- **Flags-off composition.** It runs on the runtime thread, so a job there past its timeout holds the loop until the composition returns. Past the slack, the check goes stale.
+- **Older images.** An image from before this milestone answers `/livez` with 404, so an `httpGet` probe on it would restart it in a loop.
