@@ -1407,7 +1407,7 @@ fn sole_carved_failure(job: &DequeuedJob, failures: &WriterFailures) -> Refusal 
 /// `REDACTED`, as Go's `tmdb.redactAPIKey` does: its pattern
 /// `([?&]api_key=)[^&#"\s]*` replaced by `${1}REDACTED`. The Rust client
 /// never renders a request URL, so this is a backstop.
-fn redact_api_key(text: &str) -> String {
+pub(crate) fn redact_api_key(text: &str) -> String {
     const KEY: &str = "api_key=";
     let mut redacted = String::with_capacity(text.len());
     let mut rest = text;

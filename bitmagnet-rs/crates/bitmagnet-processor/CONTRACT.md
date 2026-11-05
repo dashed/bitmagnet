@@ -1634,7 +1634,10 @@ request URL, so this is a backstop. A panic in the job's handler is caught
 by the worker rather than by the queue, which stores what it catches as it
 is. It takes Go's retry path with the queue's text, `job handler panicked:
 <message>`, now redacted like any other error. Under the other admissions
-the text is stored as before.
+the text is stored as before. What a panic prints is redacted too, under
+every admission: the binary's first act is to install a panic hook
+(`install_redacting_panic_hook`) that prints Rust's default report with
+each `api_key` value redacted, since its stderr goes to the log store.
 
 **Metrics.** `bitmagnet_process_torrent_worker_jobs_total` is unchanged: a
 job failed at once is `outcome="failed"`, and a split job, a job with
@@ -1768,3 +1771,32 @@ Gates:
 - **Unit** (`src/writer_load.rs`): two torrents' copies of one row agree as read, with NaN popularity, NaN vote average, both, and with `0.0` against `-0.0`; they conflict on NaN against a number, NaN against none, a number against none, two different numbers, a NaN copy with another field changed, and a different vote count.
 - **Unit** (`src/worker.rs`): a split is counted `processed` and by its reason, `conflict` twice and `unsupported` once, which kills the fixed-label mutant without a conflicting snapshot.
 - **Migration-backed** (`tests/worker_pg.rs`): the job reusing content with NaN floats, above, under the organic and the sole admission.
+
+**The panic hook (2026-11-05, after the review round).** Catching a panic
+in the handler redacts the stored error, but Rust's default panic hook
+still printed the raw message to stderr, and from there to the log store.
+The binary now installs `install_redacting_panic_hook` first, before the
+runtime is built, under every admission: stderr is no parity surface. Its
+report has the default hook's shape, `thread '<name>' panicked at
+<file>:<line>:<column>:`, the message, then the backtrace when
+`RUST_BACKTRACE` asks for one or, on the first panic, the note on how to
+get one. The location, message and backtrace pass through
+`redact_api_key`. It leaves out the default hook's OS thread id, and its
+backtrace is the full one rather than the default short one. The hook is
+installed by `runtime()`, which builds the runtime `main` runs on, so no
+`main` can run without it. No other binary builds a TMDB client, so no
+other installs the hook: outside this binary a `TmdbClient` is built only
+in tests.
+
+Gates, for the NaN fix and the hook:
+- **Unit** (`src/panic_hook.rs`): the test runs itself as a child process, which installs the hook and panics with `...configuration?api_key=k1&language=en fell over`. The child's stderr has `' panicked at crates/bitmagnet-processor/src/panic_hook.rs:`, then the message with `api_key=REDACTED`, then the backtrace note; `k1` is on neither of its streams.
+- **Unit** (the binary): likewise, a child process panics inside the runtime `runtime()` builds, and prints the key redacted and never `k1`.
+- **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
+  - fmt and workspace clippy (`-D warnings`) are clean;
+  - `cargo test --workspace --locked`: 2,120 passed, 0 failed, 113 ignored;
+  - `worker_pg` 73, `persist_pg` 2, `writer_load_pg` 1 and `queue_pg` 1 pass.
+- **Mutations:** 15, all killed:
+  - NaN unequal to NaN again, in the unit test and, separately, in `worker_pg`; floats compared bitwise, which parts `0.0` from `-0.0`; a float's presence ignored; the derived equality restored; no conflict check at all; the title, or the vote count, left uncompared;
+  - the split counter's `reason` fixed at `unsupported`, now killed by the unit test;
+  - the hook not installed, its report not redacted, without the location, or without the backtrace note;
+  - `runtime()` not installing the hook. This one survived while `main` installed the hook itself, which no test runs; the hook moved into `runtime()`, and the binary's test above kills it.

@@ -22,6 +22,9 @@
 //! Its metrics listener (`BITMAGNET_METRICS_ADDR`) also serves `GET /livez`:
 //! 200 while the poll loop keeps to its waits' bounds, 503 once a wait
 //! outlives its bound by `--liveness-slack-seconds`.
+//!
+//! Its panic hook prints what Rust's default hook does with every `api_key`
+//! query value redacted, since its stderr goes to the log store.
 
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -33,9 +36,9 @@ use bitmagnet_blocking::BlockingManager as PersistentBlockingManager;
 use bitmagnet_classifier::core_config_digest;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
-    register_blocking_failure_metrics, register_progress_metrics, register_sole_metrics,
-    register_tmdb_request_metrics, register_worker_metrics, CountingTransport, Materializer,
-    ProcessTorrentWorker, ProcessTorrentWorkerConfig, SoleMetrics,
+    install_redacting_panic_hook, register_blocking_failure_metrics, register_progress_metrics,
+    register_sole_metrics, register_tmdb_request_metrics, register_worker_metrics,
+    CountingTransport, Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig, SoleMetrics,
 };
 use bitmagnet_queue::{QueueStore, PROCESS_TORRENT};
 use bitmagnet_resolver::LiveContentResolver;
@@ -175,8 +178,22 @@ struct Args {
     sole: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    runtime()?.block_on(run())
+}
+
+/// The runtime `#[tokio::main]` would build, after the redacting panic hook:
+/// first, before anything that can panic, the runtime's construction
+/// included, and under every admission, since stderr is no parity surface.
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    install_redacting_panic_hook();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building the tokio runtime")
+}
+
+async fn run() -> Result<()> {
     bitmagnet_common::init_tracing();
     let args = Args::parse();
     validate_args(&args)?;
@@ -474,7 +491,7 @@ mod tests {
     use bitmagnet_tmdb::KeyCheckRetry;
 
     use super::{
-        key_check_retry, organic_max_priority, pool_options, sole_metrics, tmdb_config,
+        key_check_retry, organic_max_priority, pool_options, runtime, sole_metrics, tmdb_config,
         validate_args, worker_config, Args, TmdbApiKey, DEFAULT_TMDB_BASE_URL,
     };
 
@@ -894,6 +911,42 @@ mod tests {
         .expect("parse sole");
         assert!(parsed.sole);
         assert_eq!(organic_max_priority(&parsed), Some(i32::MAX));
+    }
+
+    /// The runtime `main` runs on comes with the redacting panic hook: in a
+    /// child process this test runs, a panic carrying an API key prints it
+    /// redacted, and never the key.
+    #[test]
+    fn the_runtime_comes_with_the_redacting_panic_hook() {
+        const CHILD: &str = "BITMAGNET_WORKER_PANIC_HOOK_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            runtime().expect("runtime").block_on(async {
+                panic!("TMDB request http://tmdb.invalid/3/configuration?api_key=k1 fell over")
+            });
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "tests::the_runtime_comes_with_the_redacting_panic_hook",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the child");
+        let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+        let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
+        assert!(!output.status.success(), "{stdout}{stderr}");
+        assert!(
+            stderr.contains(
+                ":\nTMDB request http://tmdb.invalid/3/configuration?api_key=REDACTED fell over\n"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            !stdout.contains("k1") && !stderr.contains("k1"),
+            "{stdout}{stderr}"
+        );
     }
 
     /// The three sole counters are registered with `--sole` and only with

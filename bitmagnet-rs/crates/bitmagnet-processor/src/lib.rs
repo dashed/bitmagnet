@@ -38,6 +38,7 @@ mod liveness;
 /// (`load::effective_hint`) instead of hand-copying it. A second copy of that
 /// logic is exactly the drift this work exists to catch.
 pub mod load;
+mod panic_hook;
 mod persist;
 mod runtime;
 mod shadow;
@@ -56,6 +57,7 @@ pub use compare::{
 pub use live::ResolverFailure;
 pub use liveness::{WorkerLiveness, WorkerPhase};
 pub use load::{load_torrents, LoadError};
+pub use panic_hook::install_redacting_panic_hook;
 pub use persist::{
     persist_write_set, BlockingFailure, BlockingManager, BoxError, ContentPersistence,
     ContentPersistenceKey, PersistError, TorrentContentPersistence,
