@@ -767,9 +767,10 @@ impl ProcessTorrentWorker {
     /// Run `job`; on a refusal, record its reason in `notes`.
     ///
     /// As the queue's only consumer, every error text it stores has its
-    /// `api_key` query values redacted ([`redact_api_key`]), a panic's too:
-    /// the panic is caught here, with the queue's own text, rather than by
-    /// the queue, which stores what it catches as it is.
+    /// `api_key` query values redacted ([`redact_api_key`]). A panic's text
+    /// is redacted under every admission: the panic is caught here, with the
+    /// queue's own text, rather than by the queue, which stores what it
+    /// catches as it is, and Go has no such text to keep.
     async fn handle(
         &self,
         job: DequeuedJob,
@@ -791,10 +792,10 @@ impl ProcessTorrentWorker {
                 let _ = notes.refused.set(reason);
                 JobVerdict::Split(jobs)
             }
-            Ok(Err(payload)) => JobVerdict::Fail(format!(
+            Ok(Err(payload)) => JobVerdict::Fail(redact_api_key(&format!(
                 "job handler panicked: {}",
                 panic_message(&*payload)
-            )),
+            ))),
             Err(_) => JobVerdict::Fail(format!(
                 "job exceeded its {} timeout: context deadline exceeded",
                 go_duration(self.config.job_timeout)

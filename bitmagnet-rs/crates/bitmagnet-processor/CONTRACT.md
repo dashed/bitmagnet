@@ -1633,8 +1633,10 @@ M2c pattern `([?&]api_key=)[^&#"\s]*`. The Rust client never renders a
 request URL, so this is a backstop. A panic in the job's handler is caught
 by the worker rather than by the queue, which stores what it catches as it
 is. It takes Go's retry path with the queue's text, `job handler panicked:
-<message>`, now redacted like any other error. Under the other admissions
-the text is stored as before. What a panic prints is redacted too, under
+<message>`, redacted under every admission, beside Go too: Go has no such
+text, so there is no parity to keep, and a job failed at max retries logs
+its stored error at error, which reaches the log store. Beside Go any other
+error is stored as before. What a panic prints is redacted too, under
 every admission: the binary's first act is to install a panic hook
 (`install_redacting_panic_hook`) that prints Rust's default report with
 each `api_key` value redacted, since its stderr goes to the log store.
@@ -1687,7 +1689,7 @@ Gates:
   - Transient: a transport error whose text carries `api_key=test-key`, and a key check answering 500. The organic worker abstains; the sole worker settles retry, retry, then failed at max retries, each with Go's backoff and the same redacted error, making the failing call again on every run. No sole failure is counted. In a two-torrent job, the transport error fails only its torrent: the other is persisted and Go's retry job carries the failed hash.
   - A 401, from a search or from the key check, still abstains under sole, and the row is untouched.
   - A 401 backlog under sole: three jobs a latched 401 abstains, then a job behind them, with a 100 ms cool-off. With a list of 3 and a 2 s check interval, the worker claims the three, then the job behind (settled `retry`), then idles. Over two more intervals, past the cool-off, it claims none of them again: 3 abstentions, the three rows pending, one full-list warning. With a list of 2 and a 300 ms interval, over 1.5 s it claims the first two once each and the third once per interval, at most 8 claims in all, each one an abstention; the job behind stays pending; one warning.
-  - A panic in the handler, from a TMDB transport whose message names a URL with `api_key=k1`: the job takes Go's retry path with `job handler panicked: TMDB request http://tmdb.invalid/3/configuration?api_key=<key>&language=en fell over`, where the sole worker stores `REDACTED` and the organic one `k1`. Nothing is written.
+  - A panic in the handler, from a TMDB transport whose message names a URL with `api_key=k1`: the job takes Go's retry path with `job handler panicked: TMDB request http://tmdb.invalid/3/configuration?api_key=<key>&language=en fell over`, stored with `REDACTED` by the organic and the sole worker alike (the organic one stored `k1` until the panic text was redacted under every admission, below). Nothing is written.
   - Reused content with NaN floats: a priority-10 job of two torrents whose source-backed associations reuse `tmdb:42`, whose popularity and vote average are NaN. The organic worker and the sole worker each process it whole, attaching both torrents to `tmdb:42`, the NaN kept, and asking TMDB nothing. Counts: `processed` 1, no sole series; one job in all.
 - **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
   - fmt and workspace clippy (`-D warnings`) are clean;
@@ -1800,3 +1802,13 @@ Gates, for the NaN fix and the hook:
   - the split counter's `reason` fixed at `unsupported`, now killed by the unit test;
   - the hook not installed, its report not redacted, without the location, or without the backtrace note;
   - `runtime()` not installing the hook. This one survived while `main` installed the hook itself, which no test runs; the hook moved into `runtime()`, and the binary's test above kills it.
+
+**A panic's text beside Go (2026-11-05, sole review round 2).** Beside Go,
+the organic admission (today's live canary) stored a handler panic's text
+unredacted in `queue_jobs.error`, and a job failed at max retries logs that
+error at error, so a key in it reached the log store. The worker now
+redacts the panic text it builds under every admission (see "Redaction").
+The panic test now expects `api_key=REDACTED` under both admissions
+(`a_panic_is_stored_with_its_api_key_redacted`). Its gates ran with the
+gather bound's (Milestone 13). Mutation: 1, killed: the panic text redacted
+under sole only again, killed by that test.

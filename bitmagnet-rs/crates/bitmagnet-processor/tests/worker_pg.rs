@@ -7374,14 +7374,14 @@ impl Transport for PanickingTmdb {
     }
 }
 
-/// A panic in the job's handler takes Go's retry path with the queue's text.
-/// The queue's only consumer stores it with the API key redacted, as every
-/// other error it stores; beside Go it is stored as it is.
+/// A panic in the job's handler takes Go's retry path with the queue's text,
+/// stored with the API key redacted under every admission: beside Go as
+/// well as under sole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_sole_worker_redacts_the_api_key_in_a_panic() {
+async fn a_panic_is_stored_with_its_api_key_redacted() {
     let pool = connect().await;
-    for (config, key) in [(organic_config(0), "k1"), (sole_config(0), "REDACTED")] {
+    for config in [organic_config(0), sole_config(0)] {
         seed_tmdb_fixture(&pool).await;
         let id = enqueue_raw(&pool, &format!(r#"{{"InfoHashes":["{HASH_FOUND}"]}}"#)).await;
         let image_before = live_image(&pool).await;
@@ -7400,11 +7400,8 @@ async fn a_sole_worker_redacts_the_api_key_in_a_panic() {
         assert_eq!(
             row.error.as_deref(),
             Some(
-                format!(
-                    "job handler panicked: TMDB request \
-                     http://tmdb.invalid/3/configuration?api_key={key}&language=en fell over"
-                )
-                .as_str()
+                "job handler panicked: TMDB request \
+                 http://tmdb.invalid/3/configuration?api_key=REDACTED&language=en fell over"
             )
         );
         assert_eq!(live_image(&pool).await, image_before);
