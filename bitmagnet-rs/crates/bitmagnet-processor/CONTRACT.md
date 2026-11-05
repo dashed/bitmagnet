@@ -1427,3 +1427,127 @@ Known limits:
 - **One connection at a time.** The shared listener serves its connections serially and has no read timeout, so a client that connects and sends nothing holds `/livez` too. That is as before for `/metrics`, and the worker's network policy admits only the node and Prometheus to the port.
 - **Flags-off composition.** It runs on the runtime thread, so a job there past its timeout holds the loop until the composition returns. Past the slack, the check goes stale.
 - **Older images.** An image from before this milestone answers `/livez` with 404, so an `httpGet` probe on it would restart it in a loop.
+
+## Milestone 14: sole mode (`--sole`)
+
+Beside Go, the worker leaves Go every job it cannot reproduce: it abstains,
+and the row waits for Go's worker. Once Rust is the queue's only consumer
+there is no one to wait for. The owner's decision (2026-11-05): when Rust is
+the only consumer, an unsupported payload and a deterministic abstention
+settle `failed` with an explicit error, and a transient failure takes Go's
+retry path, so no row stays pending for ever.
+
+**The switch.** `--sole` (`BITMAGNET_PROCESS_TORRENT_WORKER_SOLE`) is off by
+default and requires `--admit-organic`. It takes the organic priority bound
+unchanged: `--organic-max-priority 20`, or `2147483647` for no bound. With it
+the worker's admission is `ProcessTorrentAdmission::Sole { max_priority }`
+(`ProcessTorrentWorkerConfig::sole`); without a live materializer or the
+bound it does nothing. Off, nothing changes: the same claim SQL, the same
+key-set check, the same abstentions, and stored errors are not rewritten.
+
+**The claim** (`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is the organic claim without
+its payload predicate: the same select list, `priority <= $2` bound,
+exclusion list, `ORDER BY (status = 'retry'), priority, run_after` and
+`FOR UPDATE SKIP LOCKED`. It runs on Go's `queue_jobs_claim_idx` with the
+bound in the `Index Cond` and never reads a payload to choose a row.
+
+**The payload.** The worker checks the raw payload against the organic
+admission itself (`check_organic_payload`), before serde. It accepts exactly
+what `ORGANIC_PAYLOAD_PREDICATE` admits: the key set (Milestone 11), a
+workflow that is empty or `default`, `ClassifyMode` 0 or 1, and 1 to 100
+`InfoHashes` of 40 lowercase hexadecimal digits. The first field outside is
+named, never its value. A payload it refuses, or one serde cannot decode,
+settles `failed` at once (`JobVerdict::FailNow`), whatever retries it has
+left, with `job failed to process: unsupported process_torrent payload: <why>`,
+for example `... payload: InfoHashes has 101 hashes, not 1 to 100`.
+
+**Every other refusal**, under sole:
+
+| beside Go | class | under sole | stored error |
+|---|---|---|---|
+| `payload`: the composition's workflow or flag backstops (`OrganicWorkflowUnsupported`, `OrganicFlagsUnsupported`, `UnsupportedFlag`, the explicit-admission checks) | unsupported | failed now | `job failed to process: unsupported process_torrent payload: <error>` |
+| `hint`: `AttachHintUnsupported` | deterministic | failed now | `job failed to process: unsupported process_torrent job: <error>` |
+| `ambiguous`: `AmbiguousContentReuse`, `AmbiguousPreservedContentType` | deterministic | failed now | as above |
+| `conflict`: `ConflictingReusableContent` | deterministic | failed now | as above |
+| `unsupported`: the loader bounds (sources per torrent and per job, content associations, the compressed blob, the job's file and byte budgets), blob and negative-value errors, an unknown content type, conflicting attached content, the classifier's own errors, every composer invariant, and a live composition on a runtime thread | deterministic | failed now | as above |
+| a cancelled composition, a classify pool that cannot start | transient | Go's retry | `job failed to process: <error>` |
+| a database error (unchanged) | transient | Go's retry | `job failed to process: <error>` |
+| a resolver failure other than a 401: a transport error or timeout, an unrenderable status, an undecodable body, a failed key check, a disabled client, a local search error | transient, per torrent | as an answered status (Milestone 8): the torrent goes into Go's retry job, or into the job's error when every torrent failed | `job failed to process: <path>: TMDB request failed: <Rust's text>` |
+| a 401, answered or at key validation | — | abstained, as before | — |
+
+Go's retry path is Go's handler error, unchanged: `retries` counts a retry
+row's claim, then the job is retried after Go's backoff through `run_after`
+until `retries` reaches `max_retries`, and then fails with the last error.
+A 401 needs a new key and a restart, not a retry, and stays the domain of the
+`BitmagnetProcessTorrentWorkerTmdbKeyRejected` alert. Until Go is off, Go's standby claims such a row
+after its 15-minute lag.
+
+Deterministic means a retry meets the same limit on the same rows: the
+loader reads one repeatable-read snapshot, so an invariant failure is a Rust
+bug, not a race. Such a job fails whole, at its first offending torrent. Go
+classifies each torrent on its own: a torrent it cannot process goes into
+its retry job, and the rest are persisted.
+
+**The key check** (gap 3). Under `--sole` the TMDB client retries a failed
+key validation after a backoff (`TmdbConfig::key_check_retry`,
+`KeyCheckRetry`): 15 s after the first failure, doubling to at most 5 min,
+instead of failing every later call for the life of the process. Calls
+inside the backoff fail with the latched error, so their torrents take Go's
+retry path. A 401 and a disabled client still latch.
+
+**Redaction.** Under sole every stored error (`Fail` and `FailNow`) has the
+value of each `api_key` query parameter replaced by `REDACTED`, with Go's
+M2c pattern `([?&]api_key=)[^&#"\s]*`. The Rust client never renders a
+request URL, so this is a backstop.
+
+**Metrics.** `bitmagnet_process_torrent_worker_jobs_total` is unchanged: a
+job failed at once is `outcome="failed"`. Under sole the binary also
+registers `bitmagnet_process_torrent_worker_sole_failed_jobs_total{class,
+reason}` (`register_sole_failure_metrics`), with every pair at zero:
+`unsupported`/`payload`, and `deterministic`/`hint`, `ambiguous`, `conflict`
+or `unsupported`. A transient failure is not counted there.
+
+Gates:
+- **Unit** (`bitmagnet-queue`): the sole claim is the organic one with the predicate removed, and only the organic and sole admissions bind `priority <= $2`.
+- **Unit** (`src/supported_subset.rs`): `check_organic_payload` accepts each organic producer shape, including 100 hashes, and names the field of each refusal: an extra key, a null `ClassifierFlags`, a custom or null workflow, `ClassifyMode` 2, `1.0`, `-1` or null, `InfoHashes` missing, null, a string, empty or 101 long, and an upper-case, `0x`-prefixed, short, null or numeric hash.
+- **Unit** (`src/worker.rs`):
+  - under sole, each key-set refusal fails as `unsupported process_torrent payload` with the same cause, before any database access; under the three other admissions it still abstains;
+  - each plan error maps to its class and text, as in the table;
+  - the redaction passes Go's `TestRedactAPIKey` cases, and only a sole worker's `Fail` and `FailNow` are redacted;
+  - the sole counter starts with its five pairs at zero.
+- **Unit** (`src/live.rs`): Milestone 8's table under the sole scope: the two 401 cases still abstain, the eight other abstaining cases fail only the torrent with the same error, and the rest are unchanged. Every `ResolveError` is classified both ways.
+- **Unit** (`bitmagnet-tmdb`): the backoff runs 15, 15, 30, 60, 120, 240, 300, 300 s; a failed key check is retried after its backoff and not before, then serves calls; a 401 latches with or without the retry.
+- **Unit** (the binary): `--sole` is off by default, requires `--admit-organic`, keeps the bound (0, 20 or `i32::MAX`), and alone turns on the key-check retry.
+- **Migration-backed** (`tests/worker_pg.rs`):
+  - The sole claim on PostgreSQL 18.6: behind 100,000 rows at priority 30, with bound 20, it scans `queue_jobs_claim_idx` with `priority <= 20` (or `$2`) in the `Index Cond`, no `Sort` and no payload filter, and finds nothing in 9 buffers (custom) or 6 (generic). With 1,024 excluded rows within the bound, 50 buffers. With 20,000 rows within the bound, half of them upper-case, the plan is the same under bound 20 and `2147483647`. The claim takes the row Go would, whatever its payload; the organic claim skips it.
+  - Over Milestone 9's 181 payload variants, `check_organic_payload` agrees with `ORGANIC_PAYLOAD_PREDICATE` on every one (33 admitted), and the sole claim takes all 181.
+  - Unsupported payloads: an upper-case and a `0x` hash, 101 and 0 hashes, an extra key, a custom workflow, an extra flag, a non-boolean flag and `ClassifyMode` 2. The organic worker claims none of them. The sole worker fails each at once with its field, retries 0, and a retry row with retries left fails too. Counts: `failed` 10 and `unsupported`/`payload` 10; no TMDB request, no write, no new job.
+  - Deterministic abstentions: a hint Go's scan rejects, two reusable associations, and a found hint that conflicts with a local attach. The organic worker abstains each and leaves the row as it was; the sole worker fails each at once with its error. Counts: `deterministic` `hint`, `ambiguous` and `unsupported` 1 each; no write, no new job.
+  - Transient: a transport error whose text carries `api_key=test-key`, and a key check answering 500. The organic worker abstains; the sole worker settles retry, retry, then failed at max retries, each with Go's backoff and the same redacted error, making the failing call again on every run. No sole failure is counted. In a two-torrent job, the transport error fails only its torrent: the other is persisted and Go's retry job carries the failed hash.
+  - A 401, from a search or from the key check, still abstains under sole, and the row is untouched.
+- **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
+  - fmt and workspace clippy (`-D warnings`) are clean;
+  - `cargo test --workspace --locked`: 2,105 passed, 0 failed, 105 ignored;
+  - `worker_pg` 65, `persist_pg` 2, `writer_load_pg` 1 and `bitmagnet-queue`'s `queue_pg` 1 pass.
+- **Mutations:** 27; 26 killed:
+  - the sole claim keeps the payload predicate, or has no bound;
+  - `FailNow` takes the retry path;
+  - the worker ignores `sole`;
+  - the sole worker checks only the key set;
+  - a sole refusal abstains, or a sole plan error takes the abstain path;
+  - a deterministic error takes the retry path, or a cancelled composition fails now;
+  - a payload is counted `deterministic`, or a sole failure is not counted;
+  - no redaction, redaction off sole too, or a value cut at `%`;
+  - the payload check accepts upper-case hashes, 101 or 0 hashes, any mode, or any workflow;
+  - the composition uses the default scope, the sole scope abstains as beside Go, or a 401 fails only its torrent;
+  - a failed key check always latches;
+  - the binary never turns on the key-check retry, accepts `--sole` alone, or drops it.
+
+  One survived, and is equivalent: retrying the key check after a 401 makes
+  no request, because the client's fail-fast gate already refuses every call
+  after a 401. Only the warning log differs.
+
+Known differences from Go:
+- **Granularity.** Go fails a torrent it cannot classify and persists the others, and has no "fail now" at all. Under sole a deterministic refusal fails the whole job at its first offending torrent, the processable torrents with it.
+- **Unsupported payloads.** Go may process a payload outside the organic admission (an upper-case hash, more than 100 hashes, a custom workflow or flags). Sole fails it. Go settles an empty `InfoHashes` as processed; sole fails it. The 7-day production census found no such payload.
+- **Error texts.** The texts of the resolver failures that abstain beside Go are Rust's own, not Go's.

@@ -66,14 +66,16 @@ pub use runtime::{
 pub use shadow::{
     read_live_snapshot, LiveSnapshot, LiveTorrentSnapshot, LiveTorrentState, ShadowReadError,
 };
-pub use supported_subset::{check_payload_key_set, PayloadKeySetError};
+pub use supported_subset::{
+    check_organic_payload, check_payload_key_set, OrganicPayloadError, PayloadKeySetError,
+};
 pub use tmdb_requests::{register_tmdb_request_metrics, CountingTransport};
 pub use worker::{
-    register_blocking_failure_metrics, register_progress_metrics, register_worker_metrics,
-    FlushError, ProcessTorrentWorker, ProcessTorrentWorkerConfig, ProgressMetrics,
-    ShutdownFlushError, DEFAULT_ABSTAIN_COOLOFF, DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT,
-    DEFAULT_JOB_TIMEOUT, DEFAULT_LIVENESS_SLACK, DEFAULT_MAX_EXCLUDED, DEFAULT_SHUTDOWN_GRACE,
-    JOB_DURATION_BUCKETS,
+    register_blocking_failure_metrics, register_progress_metrics, register_sole_failure_metrics,
+    register_worker_metrics, FlushError, ProcessTorrentWorker, ProcessTorrentWorkerConfig,
+    ProgressMetrics, ShutdownFlushError, DEFAULT_ABSTAIN_COOLOFF, DEFAULT_CHECK_INTERVAL,
+    DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT, DEFAULT_LIVENESS_SLACK, DEFAULT_MAX_EXCLUDED,
+    DEFAULT_SHUTDOWN_GRACE, JOB_DURATION_BUCKETS,
 };
 pub use writer_compare::{
     WriterCompareError, WriterComparison, WriterDriftField, WriterRowComparison,

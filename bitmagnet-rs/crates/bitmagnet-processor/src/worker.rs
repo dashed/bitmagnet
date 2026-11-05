@@ -51,6 +51,29 @@
 //! Each abstention is counted with a `reason` label: `payload`, `hint`,
 //! `ambiguous`, `resolver`, `conflict`, or `unsupported`.
 //!
+//! With [`ProcessTorrentWorkerConfig::sole`] the worker is the queue's only
+//! consumer ([`ProcessTorrentAdmission::Sole`]): it claims every due row up
+//! to the organic bound, whatever its payload, since no one else will. It
+//! still abstains only on a TMDB 401, which needs a new key. Otherwise a job
+//! it cannot process settles `failed` at once, with Go's handler prefix and
+//! an explicit cause, rather than waiting for a consumer that is not there:
+//!
+//! - `unsupported process_torrent payload: <why>`: the payload is outside the
+//!   organic admission ([`check_organic_payload`]), does not decode, or names
+//!   a workflow or flags the composition refuses (reason `payload`);
+//! - `unsupported process_torrent job: <error>`: a limit or condition that a
+//!   retry would meet again: a hint, an ambiguous or conflicting reusable
+//!   content, a loader bound, or a composer invariant (reasons `hint`,
+//!   `ambiguous`, `conflict`, `unsupported`).
+//!
+//! Database errors, a cancelled composition, and resolver failures take Go's
+//! retry path instead: the resolver failures per torrent, as answered TMDB
+//! statuses do (see the `live` module). A failed TMDB key check is retried
+//! after a backoff rather than latched (`bitmagnet_tmdb::KeyCheckRetry`).
+//! Every error the worker stores in this mode has any `api_key` query value
+//! replaced by `REDACTED`, as Go's does. Each job failed at once is also
+//! counted by class and reason ([`register_sole_failure_metrics`]).
+//!
 //! A failed whole-torrent block fails the attempt with Go's text, `blocking
 //! whole-torrent deletes failed`, which names no cause. The worker logs the
 //! cause with the job's ID, the failed step, and the SQLSTATE, and counts the
@@ -91,13 +114,14 @@ use prometheus::{Gauge, HistogramVec, IntCounterVec};
 use crate::liveness::{WorkerLiveness, WorkerPhase};
 use crate::writer_plan::load_live_writer_plan;
 use crate::{
-    check_payload_key_set, load_writer_plan, persist_writer_plan, BlockingFailure, BlockingManager,
-    LoadError, MaterializeError, Materializer, PersistWriterPlanError, WriterLoadError,
-    WriterPlanError,
+    check_organic_payload, check_payload_key_set, load_writer_plan, persist_writer_plan,
+    BlockingFailure, BlockingManager, LoadError, MaterializeError, Materializer,
+    PersistWriterPlanError, WriterLoadError, WriterPlanError,
 };
 
 /// Why the worker left a claimed job to Go: the `reason` label of
-/// `outcome="abstained"`.
+/// `outcome="abstained"`. As the queue's only consumer, why it failed one at
+/// once: the `reason` label of the sole-failure counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AbstainReason {
     /// The payload has a key outside Go's key set, does not decode, or its
@@ -149,6 +173,37 @@ impl AbstainReason {
             _ => Self::Unsupported,
         }
     }
+
+    /// The sole-failure counter's `class`: whether the payload or the job
+    /// cannot be processed.
+    const fn sole_class(self) -> &'static str {
+        match self {
+            Self::Payload => SOLE_UNSUPPORTED,
+            Self::Hint | Self::Ambiguous | Self::Resolver | Self::Conflict | Self::Unsupported => {
+                SOLE_DETERMINISTIC
+            }
+        }
+    }
+}
+
+/// A claimed job the worker does not process.
+#[derive(Debug)]
+enum Refusal {
+    /// Leave it to Go: the claim rolls back.
+    Abstain(AbstainReason, String),
+    /// As the queue's only consumer, settle it failed now with this text.
+    Fail(AbstainReason, String),
+}
+
+impl Refusal {
+    /// The queue's only consumer fails a payload outside what it serves.
+    fn unsupported_payload(job: &DequeuedJob, error: &dyn std::fmt::Display) -> Self {
+        tracing::warn!(job_id = %job.id, %error, "failing unsupported process_torrent payload");
+        Self::Fail(
+            AbstainReason::Payload,
+            format!("{GO_HANDLER_ERROR_PREFIX}unsupported process_torrent payload: {error}"),
+        )
+    }
 }
 
 /// Go's `handler.JobTimeout(time.Second*60*10)` for `process_torrent`.
@@ -190,6 +245,11 @@ pub const JOB_DURATION_BUCKETS: [f64; 17] = [
 
 const GO_HANDLER_ERROR_PREFIX: &str = "job failed to process: ";
 
+/// The sole-failure `class` of a payload outside what the worker serves.
+const SOLE_UNSUPPORTED: &str = "unsupported";
+/// The sole-failure `class` of a job a retry would refuse again.
+const SOLE_DETERMINISTIC: &str = "deterministic";
+
 /// Runtime knobs for [`ProcessTorrentWorker`].
 #[derive(Debug, Clone)]
 pub struct ProcessTorrentWorkerConfig {
@@ -209,6 +269,12 @@ pub struct ProcessTorrentWorkerConfig {
     /// instead of the explicit flags-on ones
     /// ([`ProcessTorrentAdmission::Organic`]). Ignored without one.
     pub organic_max_priority: Option<i32>,
+    /// With a live materializer and `organic_max_priority`, be the queue's
+    /// only consumer: claim every payload up to that priority, and fail a job
+    /// it cannot process instead of abstaining
+    /// ([`ProcessTorrentAdmission::Sole`]). Off by default; ignored without
+    /// both.
+    pub sole: bool,
     /// How long a timed or shutdown flush may run ([`DEFAULT_FLUSH_TIMEOUT`]).
     pub flush_timeout: Duration,
     /// What the liveness check allows beyond each wait's own bound: the
@@ -230,6 +296,7 @@ impl Default for ProcessTorrentWorkerConfig {
             max_excluded: DEFAULT_MAX_EXCLUDED,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             organic_max_priority: None,
+            sole: false,
             flush_timeout: DEFAULT_FLUSH_TIMEOUT,
             liveness_slack: DEFAULT_LIVENESS_SLACK,
         }
@@ -245,6 +312,7 @@ pub struct ProcessTorrentWorker {
     config: ProcessTorrentWorkerConfig,
     excluded: Mutex<VecDeque<(String, Instant)>>,
     metrics: Option<IntCounterVec>,
+    sole_failures: Option<IntCounterVec>,
     blocking_failures: Option<IntCounterVec>,
     progress: Option<ProgressMetrics>,
     timed_flush: Option<TimedFlush>,
@@ -334,6 +402,7 @@ impl ProcessTorrentWorker {
             config,
             excluded: Mutex::new(VecDeque::new()),
             metrics: None,
+            sole_failures: None,
             blocking_failures: None,
             progress: None,
             timed_flush: None,
@@ -377,6 +446,14 @@ impl ProcessTorrentWorker {
         self
     }
 
+    /// Count the jobs failed at once as the queue's only consumer by `class`
+    /// and `reason` (see [`register_sole_failure_metrics`]).
+    #[must_use]
+    pub fn with_sole_failure_metrics(mut self, sole_failures: IntCounterVec) -> Self {
+        self.sole_failures = Some(sole_failures);
+        self
+    }
+
     /// Count whole-torrent blocking failures by `op` and `sqlstate_class`
     /// (see [`register_blocking_failure_metrics`]).
     #[must_use]
@@ -393,8 +470,8 @@ impl ProcessTorrentWorker {
         self
     }
 
-    /// The payloads this worker claims: flags-on or organic ones only with a
-    /// live materializer.
+    /// The payloads this worker claims: flags-on, organic or every one only
+    /// with a live materializer.
     #[must_use]
     pub fn admission(&self) -> ProcessTorrentAdmission {
         match (
@@ -403,6 +480,9 @@ impl ProcessTorrentWorker {
         ) {
             (false, _) => ProcessTorrentAdmission::FlagsOff,
             (true, None) => ProcessTorrentAdmission::FlagsOffOrOn,
+            (true, Some(max_priority)) if self.config.sole => {
+                ProcessTorrentAdmission::Sole { max_priority }
+            }
             (true, Some(max_priority)) => ProcessTorrentAdmission::Organic { max_priority },
         }
     }
@@ -421,18 +501,18 @@ impl ProcessTorrentWorker {
         );
         let excluded = self.excluded_ids();
         let admission = self.admission();
-        let abstained = OnceLock::new();
+        let refused = OnceLock::new();
         let claimed = OnceLock::new();
         let outcome = self
             .store
             .consume_admitted_process_torrent_with(admission, &excluded, |job| {
                 let _ = claimed.set(Instant::now());
                 self.liveness.arm(WorkerPhase::Job, self.config.job_timeout);
-                self.handle(job, admission, &abstained)
+                self.handle(job, admission, &refused)
             })
             .await;
         match &outcome {
-            Ok(outcome) => self.observe(outcome, abstained.get().copied()),
+            Ok(outcome) => self.observe(outcome, refused.get().copied()),
             Err(error) => {
                 tracing::error!(%error, "error handling process_torrent job");
                 self.count("error");
@@ -615,46 +695,73 @@ impl ProcessTorrentWorker {
         );
     }
 
-    /// Run `job`; on an abstention, record its reason in `abstained`.
+    /// Run `job`; on a refusal, record its reason in `refused`.
+    ///
+    /// As the queue's only consumer, every error text it stores has its
+    /// `api_key` query values redacted ([`redact_api_key`]).
     async fn handle(
         &self,
         job: DequeuedJob,
         admission: ProcessTorrentAdmission,
-        abstained: &OnceLock<AbstainReason>,
+        refused: &OnceLock<AbstainReason>,
     ) -> JobVerdict {
-        match tokio::time::timeout(self.config.job_timeout, self.process(&job, admission)).await {
+        let verdict = match tokio::time::timeout(
+            self.config.job_timeout,
+            self.process(&job, admission),
+        )
+        .await
+        {
             Ok(Ok(verdict)) => verdict,
-            Ok(Err((reason, text))) => {
-                let _ = abstained.set(reason);
+            Ok(Err(Refusal::Abstain(reason, text))) => {
+                let _ = refused.set(reason);
                 JobVerdict::Abstain(text)
+            }
+            Ok(Err(Refusal::Fail(reason, text))) => {
+                let _ = refused.set(reason);
+                JobVerdict::FailNow(text)
             }
             Err(_) => JobVerdict::Fail(format!(
                 "job exceeded its {} timeout: context deadline exceeded",
                 go_duration(self.config.job_timeout)
             )),
-        }
+        };
+        redacted_for(admission, verdict)
     }
 
-    /// The job's verdict, or why and how it is abstained.
+    /// The job's verdict, or why and how it is refused.
     async fn process(
         &self,
         job: &DequeuedJob,
         admission: ProcessTorrentAdmission,
-    ) -> Result<JobVerdict, (AbstainReason, String)> {
+    ) -> Result<JobVerdict, Refusal> {
+        let sole = matches!(admission, ProcessTorrentAdmission::Sole { .. });
         // serde ignores a key it does not know, where Go may bind it, so the
-        // keys are checked first, under every admission.
-        if let Err(error) = check_payload_key_set(&job.payload) {
+        // keys are checked first, under every admission. The queue's only
+        // consumer claims any payload, so it checks the whole organic
+        // admission, keys included, and fails a payload outside it.
+        if sole {
+            if let Err(error) = check_organic_payload(&job.payload) {
+                return Err(Refusal::unsupported_payload(job, &error));
+            }
+        } else if let Err(error) = check_payload_key_set(&job.payload) {
             tracing::info!(job_id = %job.id, %error, "abstaining from process_torrent payload outside Go's key set");
-            return Err((AbstainReason::Payload, format!("payload: {error}")));
+            return Err(Refusal::Abstain(
+                AbstainReason::Payload,
+                format!("payload: {error}"),
+            ));
         }
         // Go's decoder is more lenient than serde (a `0x` hash prefix, JSON
         // null for a slice, case-insensitive keys), so a payload serde rejects
         // may be one Go processes. Leave it to Go rather than spend a retry.
         let params: ProcessTorrentParams = match serde_json::from_str(&job.payload) {
             Ok(params) => params,
+            Err(error) if sole => return Err(Refusal::unsupported_payload(job, &error)),
             Err(error) => {
                 tracing::info!(job_id = %job.id, %error, "abstaining from undecodable process_torrent payload");
-                return Err((AbstainReason::Payload, format!("payload: {error}")));
+                return Err(Refusal::Abstain(
+                    AbstainReason::Payload,
+                    format!("payload: {error}"),
+                ));
             }
         };
         let pool = self.store.pool();
@@ -674,11 +781,12 @@ impl ProcessTorrentWorker {
                     error = %failure.error,
                     "abstaining from process_torrent job after a content resolver failure"
                 );
-                return Err((
+                return Err(Refusal::Abstain(
                     AbstainReason::Resolver,
                     format!("content resolver: {failure}"),
                 ));
             }
+            Err(error) if sole => return sole_plan_failure(job, &error),
             Err(error) => {
                 let reason = AbstainReason::of(&error);
                 tracing::info!(
@@ -688,7 +796,7 @@ impl ProcessTorrentWorker {
                     detail = error.abstain_detail(),
                     "abstaining from unsupported process_torrent job"
                 );
-                return Err((reason, error.to_string()));
+                return Err(Refusal::Abstain(reason, error.to_string()));
             }
         };
         Ok(
@@ -785,7 +893,7 @@ impl ProcessTorrentWorker {
         excluded.iter().map(|(id, _)| id.clone()).collect()
     }
 
-    fn observe(&self, outcome: &AdmittedConsumeOutcome, abstained: Option<AbstainReason>) {
+    fn observe(&self, outcome: &AdmittedConsumeOutcome, refused: Option<AbstainReason>) {
         let label = match outcome {
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return,
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
@@ -798,6 +906,13 @@ impl ProcessTorrentWorker {
             }
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error }) => {
                 tracing::error!(job_id = %job.id, retries = job.retries, %error, "process_torrent job failed");
+                // Only a refusal as the queue's only consumer settles failed
+                // with a reason.
+                if let (Some(reason), Some(sole_failures)) = (refused, &self.sole_failures) {
+                    sole_failures
+                        .with_label_values(&[reason.sole_class(), reason.label()])
+                        .inc();
+                }
                 "failed"
             }
             AdmittedConsumeOutcome::Abstained { job, .. } => {
@@ -808,7 +923,7 @@ impl ProcessTorrentWorker {
                 }
                 drop(excluded);
                 // Only the handler abstains, and it always records why.
-                let reason = abstained.unwrap_or(AbstainReason::Unsupported);
+                let reason = refused.unwrap_or(AbstainReason::Unsupported);
                 self.count_reason("abstained", reason.label());
                 return;
             }
@@ -838,6 +953,40 @@ pub fn register_worker_metrics(
         ),
         &["outcome", "reason"],
     )?;
+    registry.register(Box::new(counter.clone()))?;
+    Ok(counter)
+}
+
+/// Register the counter of jobs the worker failed at once as the queue's only
+/// consumer, `bitmagnet_process_torrent_worker_sole_failed_jobs_total`, by
+/// `class` and `reason`, with every pair at zero:
+///
+/// - `unsupported`, reason `payload`: the payload is outside what the worker
+///   serves;
+/// - `deterministic`, reason `hint`, `ambiguous`, `conflict` or
+///   `unsupported`: the job meets a limit a retry would meet again.
+///
+/// Each of these jobs is also counted `outcome="failed"` by
+/// [`register_worker_metrics`]'s counter.
+pub fn register_sole_failure_metrics(
+    registry: &prometheus::Registry,
+) -> Result<IntCounterVec, prometheus::Error> {
+    let counter = IntCounterVec::new(
+        prometheus::Opts::new(
+            "bitmagnet_process_torrent_worker_sole_failed_jobs_total",
+            "process_torrent jobs the Rust worker, as the queue's only consumer, settled failed at once rather than leave to Go, by class (unsupported = payload outside what it serves, deterministic = a limit a retry would meet again) and reason (payload, hint, ambiguous, conflict, unsupported)",
+        ),
+        &["class", "reason"],
+    )?;
+    for reason in [
+        AbstainReason::Payload,
+        AbstainReason::Hint,
+        AbstainReason::Ambiguous,
+        AbstainReason::Conflict,
+        AbstainReason::Unsupported,
+    ] {
+        counter.with_label_values(&[reason.sole_class(), reason.label()]);
+    }
     registry.register(Box::new(counter.clone()))?;
     Ok(counter)
 }
@@ -981,6 +1130,81 @@ async fn sleep_until_some(at: Option<tokio::time::Instant>) {
 
 fn go_handler_failure(error: &dyn std::fmt::Display) -> JobVerdict {
     JobVerdict::Fail(format!("{GO_HANDLER_ERROR_PREFIX}{error}"))
+}
+
+/// How the queue's only consumer settles a plan error other than a database
+/// error or a resolver abstention, all of which occur before any mutation.
+///
+/// A cancelled composition, or a classify pool that could not start, says
+/// nothing about the job: it takes Go's retry path. A payload the composition
+/// refuses is unsupported. Every other error is a limit or invariant the
+/// loader or composer would meet again on the same rows, so a retry cannot
+/// help: the job fails now.
+fn sole_plan_failure(job: &DequeuedJob, error: &WriterPlanError) -> Result<JobVerdict, Refusal> {
+    if matches!(
+        error,
+        WriterPlanError::CompositionCancelled
+            | WriterPlanError::Materialize(MaterializeError::ClassifyPool(_))
+    ) {
+        tracing::warn!(job_id = %job.id, %error, "process_torrent composition did not run");
+        return Ok(go_handler_failure(error));
+    }
+    let reason = AbstainReason::of(error);
+    if reason == AbstainReason::Payload {
+        return Err(Refusal::unsupported_payload(job, error));
+    }
+    tracing::warn!(
+        job_id = %job.id,
+        %error,
+        reason = reason.label(),
+        detail = error.abstain_detail(),
+        "failing unsupported process_torrent job"
+    );
+    Err(Refusal::Fail(
+        reason,
+        format!("{GO_HANDLER_ERROR_PREFIX}unsupported process_torrent job: {error}"),
+    ))
+}
+
+/// `text` with the value of each `api_key` query parameter replaced by
+/// `REDACTED`, as Go's `tmdb.redactAPIKey` does: its pattern
+/// `([?&]api_key=)[^&#"\s]*` replaced by `${1}REDACTED`. The Rust client
+/// never renders a request URL, so this is a backstop.
+fn redact_api_key(text: &str) -> String {
+    const KEY: &str = "api_key=";
+    let mut redacted = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(KEY) {
+        let value = at + KEY.len();
+        let after_key = &rest[value..];
+        if !(rest[..at].ends_with('?') || rest[..at].ends_with('&')) {
+            redacted.push_str(&rest[..value]);
+            rest = after_key;
+            continue;
+        }
+        let end = after_key
+            .find(|c: char| matches!(c, '&' | '#' | '"') || c.is_ascii_whitespace())
+            .unwrap_or(after_key.len());
+        redacted.push_str(&rest[..value]);
+        redacted.push_str("REDACTED");
+        rest = &after_key[end..];
+    }
+    redacted.push_str(rest);
+    redacted
+}
+
+/// `verdict` with the error it stores redacted ([`redact_api_key`]) for the
+/// queue's only consumer; unchanged under any other admission.
+fn redacted_for(admission: ProcessTorrentAdmission, verdict: JobVerdict) -> JobVerdict {
+    match (admission, verdict) {
+        (ProcessTorrentAdmission::Sole { .. }, JobVerdict::Fail(error)) => {
+            JobVerdict::Fail(redact_api_key(&error))
+        }
+        (ProcessTorrentAdmission::Sole { .. }, JobVerdict::FailNow(error)) => {
+            JobVerdict::FailNow(redact_api_key(&error))
+        }
+        (_, verdict) => verdict,
+    }
 }
 
 /// Only database transport/query failures are retried as Go would retry them.
@@ -1251,10 +1475,33 @@ mod tests {
             ProcessTorrentAdmission::FlagsOff,
             ProcessTorrentAdmission::FlagsOffOrOn,
             ProcessTorrentAdmission::Organic { max_priority: 0 },
+            ProcessTorrentAdmission::Sole { max_priority: 0 },
         ] {
             for (payload, text) in &refused {
-                match worker.process(&job(payload.clone()), admission).await {
-                    Err((AbstainReason::Payload, abstained)) => {
+                match (
+                    worker.process(&job(payload.clone()), admission).await,
+                    admission,
+                ) {
+                    (
+                        Err(Refusal::Fail(AbstainReason::Payload, failed)),
+                        ProcessTorrentAdmission::Sole { .. },
+                    ) => {
+                        // The queue's only consumer fails it, with the same
+                        // cause.
+                        let why = text.strip_prefix("payload: ").expect("payload text");
+                        assert_eq!(
+                            failed,
+                            format!(
+                                "job failed to process: unsupported process_torrent payload: {why}"
+                            ),
+                            "{payload}"
+                        );
+                    }
+                    (Err(Refusal::Abstain(AbstainReason::Payload, abstained)), _) => {
+                        assert!(
+                            !matches!(admission, ProcessTorrentAdmission::Sole { .. }),
+                            "{payload}"
+                        );
                         assert_eq!(abstained, *text, "{admission:?} {payload}");
                     }
                     other => panic!("{admission:?} {payload}: {other:?}"),
@@ -1270,6 +1517,249 @@ mod tests {
                 "{admission:?}"
             );
         }
+    }
+
+    /// Go's `TestRedactAPIKey` cases, plus a key the pattern must leave alone
+    /// mid-word and a run of values.
+    #[test]
+    fn the_api_key_redaction_matches_gos_pattern() {
+        for (text, redacted) in [
+            (
+                "https://api.themoviedb.org/3/search/movie?api_key=abc123&query=x",
+                "https://api.themoviedb.org/3/search/movie?api_key=REDACTED&query=x",
+            ),
+            (
+                "https://h/3/movie/1?append_to_response=credits&api_key=abc123",
+                "https://h/3/movie/1?append_to_response=credits&api_key=REDACTED",
+            ),
+            (
+                "https://h/3/x?api_key=a%26b%22c&query=x",
+                "https://h/3/x?api_key=REDACTED&query=x",
+            ),
+            (
+                "https://h/3/x?api_key=&query=x",
+                "https://h/3/x?api_key=REDACTED&query=x",
+            ),
+            (
+                "https://h/3/x?api_key=abc123#top",
+                "https://h/3/x?api_key=REDACTED#top",
+            ),
+            (
+                r#"Get "http://h/3/x?api_key=abc123&query=x": dial tcp: connection refused, Attempt 2"#,
+                r#"Get "http://h/3/x?api_key=REDACTED&query=x": dial tcp: connection refused, Attempt 2"#,
+            ),
+            (
+                "a?api_key=k1 b?api_key=k2",
+                "a?api_key=REDACTED b?api_key=REDACTED",
+            ),
+            (
+                "https://h/3/x?my_api_key=k1&api_keys=k2&xapi_key=k3",
+                "https://h/3/x?my_api_key=k1&api_keys=k2&xapi_key=k3",
+            ),
+            ("?api_key=k1\tx", "?api_key=REDACTED\tx"),
+            ("&api_key=k1?api_key=k2", "&api_key=REDACTED"),
+            ("api_key=k1 ?API_KEY=k2", "api_key=k1 ?API_KEY=k2"),
+            ("no key at all", "no key at all"),
+        ] {
+            assert_eq!(redact_api_key(text), redacted, "{text}");
+        }
+    }
+
+    /// Only the queue's only consumer redacts, and only the errors it stores.
+    #[test]
+    fn only_a_sole_worker_redacts_its_stored_errors() {
+        let text = "job failed to process: Get \"http://h/3/x?api_key=k1\": timeout";
+        let redacted = "job failed to process: Get \"http://h/3/x?api_key=REDACTED\": timeout";
+        let sole = ProcessTorrentAdmission::Sole { max_priority: 0 };
+        for (admission, verdict, expected) in [
+            (
+                sole,
+                JobVerdict::Fail(text.to_owned()),
+                JobVerdict::Fail(redacted.to_owned()),
+            ),
+            (
+                sole,
+                JobVerdict::FailNow(text.to_owned()),
+                JobVerdict::FailNow(redacted.to_owned()),
+            ),
+            (
+                sole,
+                JobVerdict::Abstain(text.to_owned()),
+                JobVerdict::Abstain(text.to_owned()),
+            ),
+            (sole, JobVerdict::Complete, JobVerdict::Complete),
+            (
+                ProcessTorrentAdmission::Organic { max_priority: 0 },
+                JobVerdict::Fail(text.to_owned()),
+                JobVerdict::Fail(text.to_owned()),
+            ),
+            (
+                ProcessTorrentAdmission::FlagsOffOrOn,
+                JobVerdict::Fail(text.to_owned()),
+                JobVerdict::Fail(text.to_owned()),
+            ),
+            (
+                ProcessTorrentAdmission::FlagsOff,
+                JobVerdict::Fail(text.to_owned()),
+                JobVerdict::Fail(text.to_owned()),
+            ),
+        ] {
+            assert_eq!(redacted_for(admission, verdict), expected, "{admission:?}");
+        }
+    }
+
+    /// As the queue's only consumer, a plan error that says nothing about the
+    /// job takes Go's retry path; a refused payload fails as unsupported, and
+    /// every other limit fails the job now with its own text.
+    #[test]
+    fn a_sole_worker_fails_a_deterministic_plan_error_now() {
+        let job = DequeuedJob {
+            id: "job".to_owned(),
+            fingerprint: String::new(),
+            queue: bitmagnet_queue::PROCESS_TORRENT.to_owned(),
+            original_status: bitmagnet_queue::QueueJobStatus::Pending,
+            payload: String::new(),
+            retries: 0,
+            max_retries: 2,
+            priority: 0,
+        };
+        let hash = "a1".repeat(20);
+        let retried = [
+            WriterPlanError::CompositionCancelled,
+            WriterPlanError::Materialize(MaterializeError::ClassifyPool(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .spawn_handler(|_| Err(std::io::Error::other("no threads")))
+                    .build()
+                    .expect_err("a pool without threads"),
+            )),
+        ];
+        for error in retried {
+            let text = format!("{GO_HANDLER_ERROR_PREFIX}{error}");
+            match sole_plan_failure(&job, &error) {
+                Ok(JobVerdict::Fail(failed)) => assert_eq!(failed, text),
+                other => panic!("{error}: {other:?}"),
+            }
+        }
+        let payload = "job failed to process: unsupported process_torrent payload: ";
+        let deterministic = "job failed to process: unsupported process_torrent job: ";
+        let failed = [
+            (
+                WriterPlanError::OrganicWorkflowUnsupported,
+                AbstainReason::Payload,
+                payload,
+            ),
+            (
+                WriterPlanError::OrganicFlagsUnsupported,
+                AbstainReason::Payload,
+                payload,
+            ),
+            (
+                WriterPlanError::Materialize(MaterializeError::UnsupportedFlag {
+                    name: "tmdb_enabled".to_owned(),
+                    value: serde_json::Value::Null,
+                }),
+                AbstainReason::Payload,
+                payload,
+            ),
+            (
+                WriterPlanError::AttachHintUnsupported {
+                    info_hash: hash.clone(),
+                    detail: "fixture",
+                },
+                AbstainReason::Hint,
+                deterministic,
+            ),
+            (
+                WriterPlanError::AmbiguousContentReuse {
+                    info_hash: hash.clone(),
+                },
+                AbstainReason::Ambiguous,
+                deterministic,
+            ),
+            (
+                WriterPlanError::AmbiguousPreservedContentType {
+                    info_hash: hash.clone(),
+                },
+                AbstainReason::Ambiguous,
+                deterministic,
+            ),
+            (
+                WriterPlanError::Load(WriterLoadError::ConflictingReusableContent {
+                    key: "movie:tmdb:1".to_owned(),
+                }),
+                AbstainReason::Conflict,
+                deterministic,
+            ),
+            (
+                WriterPlanError::Load(WriterLoadError::RequestTooLarge {
+                    actual: 101,
+                    limit: 100,
+                }),
+                AbstainReason::Unsupported,
+                deterministic,
+            ),
+            (
+                WriterPlanError::Load(WriterLoadError::Load(LoadError::JobBudgetExceeded {
+                    resource: "files",
+                    actual: 300_001,
+                    limit: 300_000,
+                })),
+                AbstainReason::Unsupported,
+                deterministic,
+            ),
+            (
+                WriterPlanError::LiveCompositionOnRuntimeThread,
+                AbstainReason::Unsupported,
+                deterministic,
+            ),
+            (
+                WriterPlanError::FailureLedgerMismatch,
+                AbstainReason::Unsupported,
+                deterministic,
+            ),
+        ];
+        for (error, reason, prefix) in failed {
+            let text = format!("{prefix}{error}");
+            match sole_plan_failure(&job, &error) {
+                Err(Refusal::Fail(refused, failed)) => {
+                    assert_eq!((refused, failed), (reason, text));
+                }
+                other => panic!("{error}: {other:?}"),
+            }
+        }
+    }
+
+    /// The sole-failure counter starts every pair at zero, and a payload is
+    /// the only `unsupported` class.
+    #[test]
+    fn sole_failures_are_counted_by_class_and_reason() {
+        let registry = prometheus::Registry::new();
+        let counter = register_sole_failure_metrics(&registry).expect("register");
+        let exposition = prometheus::TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        let series: Vec<_> = exposition
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        assert_eq!(
+            series,
+            [
+                r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="ambiguous"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="conflict"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="hint"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="unsupported"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="unsupported",reason="payload"} 0"#,
+            ],
+            "{exposition}"
+        );
+        assert_eq!(AbstainReason::Resolver.sole_class(), SOLE_DETERMINISTIC);
+        counter.with_label_values(&["unsupported", "payload"]).inc();
+        assert_eq!(
+            counter.with_label_values(&["unsupported", "payload"]).get(),
+            1
+        );
     }
 
     #[test]

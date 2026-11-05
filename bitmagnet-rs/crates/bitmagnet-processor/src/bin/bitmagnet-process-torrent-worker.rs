@@ -12,6 +12,12 @@
 //! With `--admit-organic` as well it instead claims organic payloads (the DHT,
 //! importer, batch, CLI and retry shapes) up to `--organic-max-priority`.
 //!
+//! With `--sole` as well it is the queue's only consumer: it claims every
+//! payload up to that priority, and settles a job it cannot process as failed
+//! instead of leaving it to Go. Only a TMDB 401 still abstains. A failed TMDB
+//! key check is retried after a backoff of 15 seconds, doubling to 5 minutes,
+//! instead of failing every later call.
+//!
 //! Its metrics listener (`BITMAGNET_METRICS_ADDR`) also serves `GET /livez`:
 //! 200 while the poll loop keeps to its waits' bounds, 503 once a wait
 //! outlives its bound by `--liveness-slack-seconds`.
@@ -26,13 +32,13 @@ use bitmagnet_blocking::BlockingManager as PersistentBlockingManager;
 use bitmagnet_classifier::core_config_digest;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
-    register_blocking_failure_metrics, register_progress_metrics, register_tmdb_request_metrics,
-    register_worker_metrics, CountingTransport, Materializer, ProcessTorrentWorker,
-    ProcessTorrentWorkerConfig,
+    register_blocking_failure_metrics, register_progress_metrics, register_sole_failure_metrics,
+    register_tmdb_request_metrics, register_worker_metrics, CountingTransport, Materializer,
+    ProcessTorrentWorker, ProcessTorrentWorkerConfig,
 };
 use bitmagnet_queue::{QueueStore, PROCESS_TORRENT};
 use bitmagnet_resolver::LiveContentResolver;
-use bitmagnet_tmdb::{ReqwestTransport, TmdbClient, TmdbConfig};
+use bitmagnet_tmdb::{KeyCheckRetry, ReqwestTransport, TmdbClient, TmdbConfig};
 use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -51,6 +57,12 @@ const DEFAULT_CLASSIFY_PARALLELISM: usize = 4;
 
 /// Go `tmdb.NewDefaultConfig`'s base URL.
 const DEFAULT_TMDB_BASE_URL: &str = "https://api.themoviedb.org/3";
+
+/// With `--sole`, how long after a failed TMDB key check the next call checks
+/// again, doubling with each consecutive failure up to
+/// [`SOLE_KEY_CHECK_RETRY_MAX`]. A 401 is never retried.
+const SOLE_KEY_CHECK_RETRY_INITIAL: Duration = Duration::from_secs(15);
+const SOLE_KEY_CHECK_RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// A TMDB API key, redacted from `Debug` so `Args` can never print it.
 #[derive(Clone)]
@@ -153,6 +165,12 @@ struct Args {
         allow_negative_numbers = true
     )]
     organic_max_priority: Option<i32>,
+    /// Be the queue's only consumer: claim every payload up to
+    /// `--organic-max-priority`, and settle a job the worker cannot process
+    /// as failed instead of leaving it to Go. Requires `--admit-organic`. For
+    /// no priority bound, pass `--organic-max-priority 2147483647`.
+    #[arg(long, env = "BITMAGNET_PROCESS_TORRENT_WORKER_SOLE")]
+    sole: bool,
 }
 
 #[tokio::main]
@@ -202,7 +220,7 @@ async fn main() -> Result<()> {
     let blocking_manager = PersistentBlockingManager::new(pool.clone());
     let config = worker_config(&args);
     let flush_timeout = config.flush_timeout;
-    let worker = ProcessTorrentWorker::new(
+    let mut worker = ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),
         materializer(&args, &pool)?
             .with_classify_parallelism(classify_parallelism(&args)?)
@@ -217,6 +235,12 @@ async fn main() -> Result<()> {
         Arc::new(blocking_manager.clone()),
         blocking_manager.max_flush_wait(),
     );
+    if args.sole {
+        worker = worker.with_sole_failure_metrics(
+            register_sole_failure_metrics(bitmagnet_common::metrics::registry())
+                .context("registering sole-failure metrics")?,
+        );
+    }
     // Built armed `starting`: the loop must poll within the slack of `new`.
     let liveness = worker.liveness();
     let _metrics_server =
@@ -286,6 +310,7 @@ fn materializer(args: &Args, pool: &PgPool) -> Result<Materializer> {
     // client: a process that never reaches TMDB never calls it.
     let config = TmdbConfig {
         base_url: args.tmdb_base_url.clone(),
+        key_check_retry: key_check_retry(args),
         ..TmdbConfig::new(api_key.0.as_str())
     };
     // Counts every HTTP attempt by endpoint and outcome: each retry of a
@@ -359,6 +384,10 @@ fn validate_args(args: &Args) -> Result<()> {
         );
     }
     anyhow::ensure!(
+        !args.sole || args.admit_organic,
+        "--sole (or BITMAGNET_PROCESS_TORRENT_WORKER_SOLE) requires --admit-organic"
+    );
+    anyhow::ensure!(
         args.expected_classifier_config_digest
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty()),
@@ -392,8 +421,19 @@ fn worker_config(args: &Args) -> ProcessTorrentWorkerConfig {
         shutdown_grace: Duration::from_secs(args.shutdown_grace_seconds),
         liveness_slack: Duration::from_secs(args.liveness_slack_seconds),
         organic_max_priority: organic_max_priority(args),
+        sole: args.sole,
         ..ProcessTorrentWorkerConfig::default()
     }
+}
+
+/// The TMDB key check's retry: only with `--sole`. Otherwise a failed check
+/// fails every later call, and the worker abstains from each job that
+/// reaches TMDB.
+fn key_check_retry(args: &Args) -> Option<KeyCheckRetry> {
+    args.sole.then_some(KeyCheckRetry {
+        initial: SOLE_KEY_CHECK_RETRY_INITIAL,
+        max: SOLE_KEY_CHECK_RETRY_MAX,
+    })
 }
 
 /// The organic priority bound, 0 unless given, with `--admit-organic`.
@@ -412,9 +452,11 @@ mod tests {
 
     use clap::Parser;
 
+    use bitmagnet_tmdb::KeyCheckRetry;
+
     use super::{
-        organic_max_priority, pool_options, validate_args, worker_config, Args, TmdbApiKey,
-        DEFAULT_TMDB_BASE_URL,
+        key_check_retry, organic_max_priority, pool_options, validate_args, worker_config, Args,
+        TmdbApiKey, DEFAULT_TMDB_BASE_URL,
     };
 
     fn args() -> Args {
@@ -436,6 +478,7 @@ mod tests {
             tmdb_base_url: DEFAULT_TMDB_BASE_URL.to_owned(),
             admit_organic: false,
             organic_max_priority: None,
+            sole: false,
         }
     }
 
@@ -722,6 +765,9 @@ mod tests {
         assert_eq!(parsed.tmdb_base_url, "https://api.themoviedb.org/3");
         assert!(!parsed.admit_organic);
         assert_eq!(parsed.organic_max_priority, None);
+        assert!(!parsed.sole);
+        assert!(!worker_config(&parsed).sole);
+        assert_eq!(key_check_retry(&parsed), None);
 
         // A negative bound parses, so validation can refuse it by name.
         let parsed = Args::try_parse_from(base.into_iter().chain([
@@ -744,5 +790,69 @@ mod tests {
         let printed = format!("{parsed:?}");
         assert!(!printed.contains("secret-key-value"), "{printed}");
         assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    /// `--sole` needs the organic admission, and takes its bound unchanged:
+    /// 20, or none at all as `i32::MAX`. It alone turns the key-check retry
+    /// on.
+    #[test]
+    fn sole_requires_the_organic_admission_and_keeps_its_bound() {
+        let organic = Args {
+            admit_organic: true,
+            ..flags_on()
+        };
+        assert!(!worker_config(&organic).sole);
+        assert_eq!(key_check_retry(&organic), None);
+        for (priority, bound) in [(None, 0), (Some(20), 20), (Some(i32::MAX), i32::MAX)] {
+            let sole = Args {
+                sole: true,
+                organic_max_priority: priority,
+                ..Args {
+                    admit_organic: true,
+                    ..flags_on()
+                }
+            };
+            assert!(validate_args(&sole).is_ok(), "{priority:?}");
+            let config = worker_config(&sole);
+            assert!(config.sole);
+            assert_eq!(config.organic_max_priority, Some(bound));
+            assert_eq!(
+                key_check_retry(&sole),
+                Some(KeyCheckRetry {
+                    initial: Duration::from_secs(15),
+                    max: Duration::from_secs(300),
+                })
+            );
+        }
+        for invalid in [
+            Args {
+                sole: true,
+                ..flags_on()
+            },
+            Args {
+                sole: true,
+                ..args()
+            },
+        ] {
+            let error = validate_args(&invalid)
+                .expect_err("sole without organic")
+                .to_string();
+            assert!(error.contains("--sole"), "{error}");
+            assert!(error.contains("requires --admit-organic"), "{error}");
+        }
+
+        let parsed = Args::try_parse_from([
+            "worker",
+            "--postgres-dsn",
+            "postgres://example.invalid/bitmagnet",
+            "--admit-flags-on",
+            "--admit-organic",
+            "--organic-max-priority",
+            "2147483647",
+            "--sole",
+        ])
+        .expect("parse sole");
+        assert!(parsed.sole);
+        assert_eq!(organic_max_priority(&parsed), Some(i32::MAX));
     }
 }

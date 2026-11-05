@@ -63,6 +63,13 @@
 //!   code with its own `http.StatusText`. The two differ only where a server's
 //!   HTTP/1.1 phrase is not Go's (`413 Payload Too Large` against `413 Request
 //!   Entity Too Large`, say), or where Go's table has no entry (`599 `).
+//! * **An optional retry of a failed key validation** ([`KeyCheckRetry`]),
+//!   off by default. Go latches the first validation's result for the
+//!   process, and so does this client unless a retry is configured: then a
+//!   failure other than a 401 is retried after a doubling backoff, on the
+//!   first call that finds it due. A worker that is the queue's only consumer
+//!   sets it, since a transient error at start-up would otherwise fail every
+//!   torrent that needs TMDB until a restart.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -78,7 +85,8 @@ use bitmagnet_classifier::resolver::tmdb::{
 use bitmagnet_classifier::ResolveError;
 use reqwest::Url;
 use serde::de::DeserializeOwned;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::time::Instant;
 
 use crate::error::TmdbError;
 use crate::limiter::RateLimiter;
@@ -139,6 +147,31 @@ pub struct TmdbConfig {
     /// Go `SetTimeout`, applied per attempt.
     pub timeout: Duration,
     pub retry: RetryPolicy,
+    /// Retry a failed key validation instead of latching it, as Go does, for
+    /// the process. `None`, the default, is Go's latch.
+    pub key_check_retry: Option<KeyCheckRetry>,
+}
+
+/// The backoff between retries of a failed key validation: `initial` after
+/// the first failure, doubling after each further one, up to `max`.
+///
+/// A 401 is never retried: it latches as in Go, and a revoked key must not
+/// become a request storm. Neither is a disabled client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCheckRetry {
+    pub initial: Duration,
+    pub max: Duration,
+}
+
+impl KeyCheckRetry {
+    /// The wait after `failures` failed validations in a row (at least one).
+    #[must_use]
+    pub fn after(self, failures: u32) -> Duration {
+        let doublings = failures.saturating_sub(1).min(31);
+        self.initial
+            .checked_mul(1_u32 << doublings)
+            .map_or(self.max, |wait| wait.min(self.max))
+    }
 }
 
 impl TmdbConfig {
@@ -155,6 +188,7 @@ impl TmdbConfig {
             rate_limit_burst: 5,
             timeout: Duration::from_secs(10),
             retry: RetryPolicy::default(),
+            key_check_retry: None,
         }
     }
 }
@@ -179,9 +213,27 @@ struct Inner<T> {
     semaphore: Semaphore,
     /// Go `requesterFailFast.isUnauthorized`.
     unauthorized: AtomicBool,
-    /// Go `requesterLazy.once` + its latched `err`.
-    init: OnceCell<Result<(), TmdbError>>,
+    /// Go `requesterLazy.once` + its latched `err`; `None` until the first
+    /// validation. Without [`TmdbConfig::key_check_retry`] it is set once.
+    init: Mutex<Option<KeyCheck>>,
+    key_check_retry: Option<KeyCheckRetry>,
     transport: T,
+}
+
+/// The last key validation's result, and when a failed one is retried.
+#[derive(Clone)]
+struct KeyCheck {
+    result: Result<(), TmdbError>,
+    /// Failed validations in a row.
+    failures: u32,
+    /// `None`: latched for the process.
+    retry_at: Option<Instant>,
+}
+
+impl KeyCheck {
+    fn due(&self) -> bool {
+        self.retry_at.is_some_and(|at| Instant::now() >= at)
+    }
 }
 
 impl<T> Clone for TmdbClient<T> {
@@ -223,7 +275,8 @@ impl<T: Transport> TmdbClient<T> {
                 limiter: RateLimiter::new(config.rate_limit, config.rate_limit_burst),
                 semaphore: Semaphore::new(MAX_CONCURRENT_REQUESTS),
                 unauthorized: AtomicBool::new(false),
-                init: OnceCell::new(),
+                init: Mutex::new(None),
+                key_check_retry: config.key_check_retry,
                 transport,
             }),
         }
@@ -313,16 +366,28 @@ impl<T: Transport> TmdbClient<T> {
     /// [`ResolveError::Tmdb`], on which the worker abstains; a latched 404 is
     /// not an absence either. Once the initialiser has failed no call reaches
     /// the network, so an error seen under a failed latch is the latched one.
+    ///
+    /// The exception is a 401, which crosses as the answered 401 it is
+    /// ([`ResolveError::TmdbStatus`]), with the same text: it latches the
+    /// fail-fast gate too, and no [`TmdbConfig::key_check_retry`] retries it,
+    /// so a caller can keep it apart from the failures that are retried.
     async fn seam<R: DeserializeOwned + Default>(
         &self,
         spec: &TmdbRequestSpec,
     ) -> Result<Result<R, TmdbError>, ResolveError> {
         match self.request(spec).await {
-            Err(err) if matches!(self.inner.init.get(), Some(Err(_))) => {
-                Err(ResolveError::Tmdb(err.to_string()))
-            }
+            Err(TmdbError::Unauthorized) => Err(TmdbError::Unauthorized.into()),
+            Err(err) if self.key_check_failed().await => Err(ResolveError::Tmdb(err.to_string())),
             result => Ok(result),
         }
+    }
+
+    /// Whether the last key validation failed.
+    async fn key_check_failed(&self) -> bool {
+        matches!(
+            self.inner.init.lock().await.as_ref(),
+            Some(KeyCheck { result: Err(_), .. })
+        )
     }
 
     /// Go `client.ValidateAPIKey` — `GET /authentication`.
@@ -368,20 +433,55 @@ impl<T: Transport> TmdbClient<T> {
     /// retry and be *more* available than Go. That is a divergence in the
     /// direction that looks like an improvement, which is the kind that ends up
     /// in a parity report.
+    ///
+    /// Only [`TmdbConfig::key_check_retry`] opts into it: a failure other than
+    /// a 401 or a disabled client is validated again by the first call after
+    /// its backoff. Calls before that get the failure without a request.
+    /// Callers wait on the lock while one validation runs, as on Go's
+    /// `sync.Once`.
     async fn ensure_initialised(&self) -> Result<(), TmdbError> {
-        self.inner
-            .init
-            .get_or_init(|| async {
-                if !self.inner.enabled {
-                    return Err(TmdbError::Disabled);
+        let mut check = self.inner.init.lock().await;
+        let failures = match check.as_ref() {
+            Some(last) if !last.due() => return last.result.clone(),
+            Some(last) => last.failures,
+            None => 0,
+        };
+        let result = if self.inner.enabled {
+            // Validation descends the rest of the chain, so a 401 here
+            // latches the fail-fast gate too.
+            self.logged(&requests::validate_api_key()).await.map(|_| ())
+        } else {
+            Err(TmdbError::Disabled)
+        };
+        let next = match (&result, self.inner.key_check_retry) {
+            (Ok(()), _) => KeyCheck {
+                result: Ok(()),
+                failures: 0,
+                retry_at: None,
+            },
+            (Err(TmdbError::Unauthorized | TmdbError::Disabled), _) | (Err(_), None) => KeyCheck {
+                result: result.clone(),
+                failures: failures.saturating_add(1),
+                retry_at: None,
+            },
+            (Err(error), Some(retry)) => {
+                let failures = failures.saturating_add(1);
+                let wait = retry.after(failures);
+                tracing::warn!(
+                    %error,
+                    failures,
+                    retry_in_seconds = wait.as_secs_f64(),
+                    "TMDB key validation failed; it is retried after a backoff"
+                );
+                KeyCheck {
+                    result: result.clone(),
+                    failures,
+                    retry_at: Instant::now().checked_add(wait),
                 }
-
-                // Validation descends the rest of the chain, so a 401 here
-                // latches the fail-fast gate too.
-                self.logged(&requests::validate_api_key()).await.map(|_| ())
-            })
-            .await
-            .clone()
+            }
+        };
+        *check = Some(next);
+        result
     }
 
     /// Go `requesterLogger`.
@@ -565,8 +665,9 @@ mod tests {
     /// `/authentication` is answered separately so a script can be about the
     /// calls under test: every client validates its key on first use, and
     /// threading that through each script would obscure what each test pins.
+    /// Its answers are consumed front to back too, the last one repeating.
     struct ScriptedTransport {
-        auth: Canned,
+        auth: Mutex<Vec<Canned>>,
         script: Mutex<Vec<Canned>>,
         calls: Mutex<Vec<Url>>,
         in_flight: AtomicUsize,
@@ -581,8 +682,12 @@ mod tests {
         }
 
         fn with_auth(auth: Canned, script: Vec<Canned>) -> Arc<Self> {
+            Self::with_auths(vec![auth], script)
+        }
+
+        fn with_auths(auths: Vec<Canned>, script: Vec<Canned>) -> Arc<Self> {
             Arc::new(Self {
-                auth,
+                auth: Mutex::new(auths.into_iter().rev().collect()),
                 script: Mutex::new(script.into_iter().rev().collect()),
                 calls: Mutex::new(Vec::new()),
                 in_flight: AtomicUsize::new(0),
@@ -619,7 +724,12 @@ mod tests {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
 
             let canned = if url.path().ends_with("/authentication") {
-                self.auth.clone()
+                let mut auths = self.auth.lock().expect("auth poisoned");
+                if auths.len() > 1 {
+                    auths.pop().expect("an auth answer")
+                } else {
+                    auths.last().cloned().expect("an auth answer")
+                }
             } else {
                 self.script
                     .lock()
@@ -936,13 +1046,19 @@ mod tests {
 
     /// Go latches the lazy initialiser's *error* too, so a client whose key
     /// fails validation is disabled for the process — not retried per call.
+    /// A 401 crosses the seam as the answered 401 it is, with Go's text.
     #[tokio::test]
     async fn a_failed_initialisation_latches() {
         let transport = ScriptedTransport::with_auth(Canned::Status(401, ""), vec![]);
         let client = client(&transport);
 
         for _ in 0..3 {
-            assert!(client.movie_details(&movie(1)).await.is_err());
+            let err = client.movie_details(&movie(1)).await.expect_err("latched");
+            assert!(
+                matches!(err, ResolveError::TmdbStatus { status: 401, .. }),
+                "{err:?}"
+            );
+            assert_eq!(err.to_string(), "TMDB request failed: 401 Unauthorized");
         }
 
         assert_eq!(transport.paths(), vec!["/3/authentication"]);
@@ -990,6 +1106,144 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(validated.movie_details(&movie(1)).await.expect("404"), None);
+    }
+
+    fn retrying_client(
+        transport: &Arc<ScriptedTransport>,
+        initial: Duration,
+    ) -> TmdbClient<Arc<ScriptedTransport>> {
+        TmdbClient::with_transport(
+            TmdbConfig {
+                key_check_retry: Some(KeyCheckRetry {
+                    initial,
+                    max: initial * 4,
+                }),
+                ..test_config()
+            },
+            Arc::clone(transport),
+        )
+    }
+
+    /// The backoff doubles from `initial` after each failure, up to `max`.
+    #[test]
+    fn the_key_check_backoff_doubles_up_to_its_cap() {
+        let retry = KeyCheckRetry {
+            initial: Duration::from_secs(15),
+            max: Duration::from_secs(300),
+        };
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 6, u32::MAX].map(|failures| retry.after(failures).as_secs()),
+            [15, 15, 30, 60, 120, 240, 300, 300]
+        );
+        assert_eq!(TmdbConfig::new("k").key_check_retry, None);
+    }
+
+    /// With a retry configured, a failed key validation is validated again
+    /// once its backoff has passed; until then each call fails without a
+    /// request, as under Go's latch, and crosses the seam unanswered. Once it
+    /// validates, calls go ahead.
+    #[tokio::test]
+    async fn a_failed_key_check_is_retried_after_its_backoff() {
+        let transport = ScriptedTransport::with_auths(
+            vec![
+                Canned::Status(500, ""),
+                Canned::Failure,
+                Canned::Failure,
+                Canned::Failure,
+                Canned::Failure,
+                Canned::Status(200, "{}"),
+            ],
+            vec![],
+        );
+        let client = retrying_client(&transport, Duration::from_millis(300));
+
+        for _ in 0..3 {
+            let err = client
+                .search_movie(&search("Heat"))
+                .await
+                .expect_err("in backoff");
+            assert!(
+                matches!(&err, ResolveError::Tmdb(text) if text == "500 Internal Server Error"),
+                "{err:?}"
+            );
+        }
+        assert_eq!(transport.paths(), vec!["/3/authentication"]);
+
+        // The first retry fails too (each validation tries the transport
+        // four times), and the second waits twice as long.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let err = client
+            .search_movie(&search("Heat"))
+            .await
+            .expect_err("retried, failed");
+        assert!(
+            matches!(&err, ResolveError::Tmdb(text) if text == "connection refused"),
+            "{err:?}"
+        );
+        assert_eq!(transport.call_count(), 5);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(client.search_movie(&search("Heat")).await.is_err());
+        assert_eq!(transport.call_count(), 5, "still in the doubled backoff");
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        client
+            .search_movie(&search("Heat"))
+            .await
+            .expect("validated");
+        client.movie_details(&movie(1)).await.expect("validated");
+        assert_eq!(
+            transport.paths()[5..],
+            ["/3/authentication", "/3/search/movie", "/3/movie/1"]
+        );
+    }
+
+    /// A 401 at validation latches whatever the retry, and crosses the seam
+    /// as the answered 401 it is, with Go's text. A disabled client is not
+    /// retried either.
+    #[tokio::test]
+    async fn a_key_check_401_latches_even_with_a_retry() {
+        let transport = ScriptedTransport::with_auths(
+            vec![Canned::Status(401, ""), Canned::Status(200, "{}")],
+            vec![],
+        );
+        let client = retrying_client(&transport, Duration::from_millis(10));
+        for _ in 0..3 {
+            let err = client
+                .search_movie(&search("Heat"))
+                .await
+                .expect_err("latched");
+            assert!(
+                matches!(err, ResolveError::TmdbStatus { status: 401, .. }),
+                "{err:?}"
+            );
+            assert_eq!(err.to_string(), "TMDB request failed: 401 Unauthorized");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(transport.paths(), vec!["/3/authentication"]);
+
+        let transport = ScriptedTransport::new(vec![]);
+        let disabled = TmdbClient::with_transport(
+            TmdbConfig {
+                enabled: false,
+                key_check_retry: Some(KeyCheckRetry {
+                    initial: Duration::ZERO,
+                    max: Duration::ZERO,
+                }),
+                ..test_config()
+            },
+            Arc::clone(&transport),
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                disabled
+                    .search_movie(&search("Heat"))
+                    .await
+                    .expect_err("disabled")
+                    .to_string(),
+                "TMDB request failed: TMDB is disabled"
+            );
+        }
+        assert_eq!(transport.call_count(), 0);
     }
 
     /// A disabled client never reaches the network, and says so — Go's

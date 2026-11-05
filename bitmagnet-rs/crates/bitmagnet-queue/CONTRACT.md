@@ -221,6 +221,15 @@ byte-identical. A handler may return
 then rolls back and the row is left byte-identical and unlocked. A panic is
 always a failure, never an abstention.
 
+`ProcessTorrentAdmission::Sole { max_priority }`
+(`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is for a worker that is the queue's only
+consumer: Go's claim, bounded by `priority <= $2`, with no payload predicate,
+so it takes every due row in Go's order on `queue_jobs_claim_idx`. Its handler
+may return `JobVerdict::FailNow`, which settles the row `failed` with its
+text whatever retries it has left; the claim's retry increment still applies.
+Go has no such verdict, and no other admission's worker returns it. The
+processor's Milestone 14 says when the worker uses it.
+
 Still outstanding before Go queue retirement: guarded single-consumer deployment
 wiring for the batch image, bounded multi-worker orchestration for queues that
 require concurrency greater than one, terminal-row cleanup ownership handoff,

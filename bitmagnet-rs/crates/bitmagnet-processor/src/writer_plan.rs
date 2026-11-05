@@ -414,7 +414,10 @@ pub(crate) async fn load_live_writer_plan(
     let admission = served_admission(materializer, admission);
     validate_supported_params(params, admission)?;
     let loaded = load_writer_torrents(pool, params).await?;
-    let scope = Arc::new(ResolveScope::default());
+    let scope = Arc::new(match admission {
+        ProcessTorrentAdmission::Sole { .. } => ResolveScope::sole(),
+        _ => ResolveScope::default(),
+    });
     let _stop = StopOnDrop(Arc::clone(&scope));
     let materializer = Arc::clone(materializer);
     let params = params.clone();
@@ -630,6 +633,9 @@ fn served_admission(
 ///   a boolean; an absent one takes the core default. The claim's SQL is
 ///   stricter (it bounds the hashes, and rejects a JSON `null`, which decodes
 ///   like an absent key), so this is its backstop.
+/// - [`ProcessTorrentAdmission::Sole`]: as organic. Its claim takes any
+///   payload, and the worker checks the organic predicate itself first
+///   ([`crate::check_organic_payload`]).
 ///
 /// # Errors
 ///
@@ -639,7 +645,7 @@ pub fn validate_supported_params(
     admission: ProcessTorrentAdmission,
 ) -> Result<(), WriterPlanError> {
     let live = match admission {
-        ProcessTorrentAdmission::Organic { .. } => {
+        ProcessTorrentAdmission::Organic { .. } | ProcessTorrentAdmission::Sole { .. } => {
             return if !has_organic_workflow(params) {
                 Err(WriterPlanError::OrganicWorkflowUnsupported)
             } else if has_only_boolean_attach_flags(params) {
