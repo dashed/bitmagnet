@@ -72,6 +72,8 @@ POSTGRES_SSL_MODE	postgres.ssl_mode
 POSTGRES_SSL_ROOT_CERT_PATH	postgres.ssl_root_cert_path
 POSTGRES_USER	postgres.user
 QUEUE_SERVER_DISABLED_QUEUES	queue_server.disabled_queues
+QUEUE_SERVER_STANDBY_LAG	queue_server.standby_lag
+QUEUE_SERVER_STANDBY_QUEUES	queue_server.standby_queues
 SEARCH_ADDRESS	search.address
 SEARCH_BATCH_TIMEOUT	search.batch_timeout
 SEARCH_CANARY_PERCENT	search.canary_percent
