@@ -15,6 +15,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/queue"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 	"golang.org/x/sync/semaphore"
 	"gorm.io/gen"
@@ -31,6 +32,7 @@ type server struct {
 	// is standbyLag in the past.
 	standbyQueues map[string]struct{}
 	standbyLag    time.Duration
+	jobsClaimed   *prometheus.CounterVec
 	gcInterval    time.Duration
 	logger        *zap.SugaredLogger
 }
@@ -109,10 +111,14 @@ func (s *server) Start(ctx context.Context) (err error) {
 
 // newServerHandler wires a realized handler into this server. A standby
 // queue's handler gets the server's standby lag; any other claims due jobs.
+// Either way its claims series exists from here on, at zero until a claim.
 func (s *server) newServerHandler(h handler.Handler, listenerChan chan pgconn.Notification) serverHandler {
+	mode := claimModeActive
+
 	var standbyLag time.Duration
 	if _, isStandby := s.standbyQueues[h.Queue]; isStandby {
 		standbyLag = s.standbyLag
+		mode = claimModeStandby
 	}
 
 	return serverHandler{
@@ -120,6 +126,7 @@ func (s *server) newServerHandler(h handler.Handler, listenerChan chan pgconn.No
 		sem:        semaphore.NewWeighted(int64(h.Concurrency)),
 		query:      s.query,
 		standbyLag: standbyLag,
+		claimed:    s.jobsClaimed.WithLabelValues(h.Queue, mode),
 		// listenerConn: listenerConn,
 		listenerChan: listenerChan,
 		logger:       s.logger.With("queue", h.Queue),
@@ -168,6 +175,7 @@ type serverHandler struct {
 	// standbyLag is zero for an active queue. A standby queue claims a job
 	// only once its run_after is at least standbyLag in the past.
 	standbyLag time.Duration
+	claimed    prometheus.Counter
 	// listenerConn *pgx.Conn
 	listenerChan chan pgconn.Notification
 	logger       *zap.SugaredLogger
@@ -242,6 +250,8 @@ func (h *serverHandler) handleJob(
 		}
 
 		jobID = job.ID
+
+		h.claimed.Inc()
 
 		var jobErr error
 		if job.Deadline.Valid && job.Deadline.Time.Before(time.Now()) {

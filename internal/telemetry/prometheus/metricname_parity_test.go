@@ -24,6 +24,7 @@ package prometheus_test
 //     - blob_consistency_*                             (consistency.NewMetrics)
 //     - meta_info_requester_*                          (metainforequester.New — Config+nop logger)
 //     - dht_server_*                                   (server.New — Config+nil responder+nop logger)
+//     - queue_jobs_claimed_total                       (queue/server.New — Config+nop logger)
 //
 //   NOT YET COVERED (owned by fx factories that need injected runtime deps or
 //   have unexported collector constructors; enumerated + guarded by
@@ -51,6 +52,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/blobmigration/consistency"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/server"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/metainforequester"
+	queueserver "github.com/bitmagnet-io/bitmagnet/internal/queue/server"
 	"github.com/bitmagnet-io/bitmagnet/internal/search/graphqlshadow"
 	"github.com/bitmagnet-io/bitmagnet/internal/search/pathsearch"
 	"github.com/bitmagnet-io/bitmagnet/internal/search/router"
@@ -103,6 +105,14 @@ func coveredCollectors(t *testing.T) []prometheus.Collector {
 		sv.QueryDuration, sv.QuerySuccessTotal, sv.QueryErrorTotal,
 		sv.QueryConcurrency, sv.ResponseDroppedTotal,
 	)
+
+	// queue server: the claims counter is built eagerly; the query and the
+	// handlers are only touched when the worker starts.
+	qs := queueserver.New(queueserver.Params{
+		Config: queueserver.NewDefaultConfig(),
+		Logger: nop,
+	})
+	cs = append(cs, qs.JobsClaimedTotal)
 
 	return cs
 }
@@ -235,6 +245,7 @@ func TestMetricNamesKnownGood(t *testing.T) {
 		"bitmagnet_search_pathsearch_doc_count{}",
 		"bitmagnet_blob_consistency_checks_total{}",
 		"bitmagnet_dht_server_query_duration_seconds{query}",
+		"bitmagnet_queue_jobs_claimed_total{mode,queue}",
 	}
 
 	for _, r := range required {

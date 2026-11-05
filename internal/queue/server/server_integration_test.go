@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	goose "github.com/pressly/goose/v3"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.uber.org/zap"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -80,10 +81,12 @@ func TestHandleJobStandbyClaimsOnlyOverdueJobs(t *testing.T) {
 		return nil
 	})
 
+	jobsClaimed := newJobsClaimedTotal()
 	standby := server{
 		query:         query,
 		standbyQueues: map[string]struct{}{"process_torrent": {}},
 		standbyLag:    15 * time.Minute,
+		jobsClaimed:   jobsClaimed,
 		logger:        zap.NewNop().Sugar(),
 	}
 	drain(t, standby.newServerHandler(h, nil))
@@ -110,14 +113,21 @@ func TestHandleJobStandbyClaimsOnlyOverdueJobs(t *testing.T) {
 
 	ran = nil
 	active := server{
-		query:      query,
-		standbyLag: 15 * time.Minute,
-		logger:     zap.NewNop().Sugar(),
+		query:       query,
+		standbyLag:  15 * time.Minute,
+		jobsClaimed: jobsClaimed,
+		logger:      zap.NewNop().Sugar(),
 	}
 	drain(t, active.newServerHandler(h, nil))
 
 	if want := []string{"young-urgent", "young-retry"}; !reflect.DeepEqual(ran, want) {
 		t.Fatalf("active claimed %v, want %v", ran, want)
+	}
+
+	for _, mode := range []string{claimModeStandby, claimModeActive} {
+		if got := testutil.ToFloat64(jobsClaimed.WithLabelValues("process_torrent", mode)); got != 2 {
+			t.Fatalf("claims{mode=%q} = %v, want 2", mode, got)
+		}
 	}
 }
 
