@@ -14,6 +14,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/bitmagnet-io/bitmagnet/internal/worker"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -72,6 +73,59 @@ func TestWorkerStartupValidatesOwnershipBeforeGettingQuery(t *testing.T) {
 	}
 	if len(handlerGets) != 0 {
 		t.Fatalf("handler factories were realized before validation failed: %v", handlerGets)
+	}
+}
+
+// The series must exist from startup, at zero, for the standby exit criterion
+// (no standby claims for 7 days) to be a query on a present series.
+func TestWorkerStartupExportsAClaimSeriesPerEnabledQueue(t *testing.T) {
+	t.Parallel()
+
+	// No expectations: the handlers' first polls fail and are only logged.
+	query, _ := newMockQuery(t)
+	result := New(Params{
+		Config: Config{
+			DisabledQueues: []string{"handed_off"},
+			StandbyQueues:  []string{"standby"},
+			StandbyLag:     15 * time.Minute,
+		},
+		Query: lazy.New(func() (*dao.Query, error) {
+			return query, nil
+		}),
+		Handlers: []RegisteredHandler{
+			testRegistration("handed_off", make(map[string]int)),
+			testRegistration("standby", make(map[string]int)),
+			testRegistration("active", make(map[string]int)),
+		},
+		Logger: zap.NewNop().Sugar(),
+	})
+
+	registry, err := worker.NewRegistry(worker.RegistryParams{
+		Workers: []worker.Worker{result.Worker},
+		Logger:  zap.NewNop().Sugar(),
+	})
+	if err != nil {
+		t.Fatalf("create worker registry: %v", err)
+	}
+
+	if err := registry.Registry.Enable("queue_server"); err != nil {
+		t.Fatalf("enable queue server worker: %v", err)
+	}
+
+	if err := registry.Registry.Start(context.Background()); err != nil {
+		t.Fatalf("start queue server worker: %v", err)
+	}
+
+	t.Cleanup(func() { _ = registry.Registry.Stop(context.Background()) })
+
+	want := `
+# HELP bitmagnet_queue_jobs_claimed_total Number of jobs claimed by this queue server; broken down by queue and mode.
+# TYPE bitmagnet_queue_jobs_claimed_total counter
+bitmagnet_queue_jobs_claimed_total{mode="active",queue="active"} 0
+bitmagnet_queue_jobs_claimed_total{mode="standby",queue="standby"} 0
+`
+	if err := testutil.CollectAndCompare(result.JobsClaimedTotal, strings.NewReader(want)); err != nil {
+		t.Fatalf("exported claims series: %v", err)
 	}
 }
 

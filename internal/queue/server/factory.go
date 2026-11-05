@@ -7,6 +7,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/worker"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
 )
@@ -22,11 +23,13 @@ type Params struct {
 
 type Result struct {
 	fx.Out
-	Worker worker.Worker `group:"workers"`
+	Worker           worker.Worker        `group:"workers"`
+	JobsClaimedTotal prometheus.Collector `group:"prometheus_collectors"`
 }
 
 func New(p Params) Result {
 	stopped := make(chan struct{})
+	jobsClaimed := newJobsClaimedTotal()
 
 	return Result{
 		Worker: worker.NewWorker(
@@ -71,6 +74,7 @@ func New(p Params) Result {
 						handlers:      handlers,
 						standbyQueues: standby,
 						standbyLag:    p.Config.StandbyLag,
+						jobsClaimed:   jobsClaimed,
 						gcInterval:    time.Minute * 10,
 						logger:        logger,
 					}
@@ -84,5 +88,6 @@ func New(p Params) Result {
 				},
 			},
 		),
+		JobsClaimedTotal: jobsClaimed,
 	}
 }
