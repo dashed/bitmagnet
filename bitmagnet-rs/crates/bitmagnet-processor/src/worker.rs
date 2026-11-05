@@ -54,7 +54,13 @@
 //! With [`ProcessTorrentWorkerConfig::sole`] the worker is the queue's only
 //! consumer ([`ProcessTorrentAdmission::Sole`]): it claims every due row up
 //! to the organic bound, whatever its payload, since no one else will. It
-//! still abstains only on a TMDB 401, which needs a new key. Otherwise it
+//! still abstains only on a TMDB 401, which needs a new key. Nothing short of
+//! a restart clears the client's 401 latch, so such a job stays excluded from
+//! the worker's claims for the life of the process, and the next claim
+//! follows at once. A full exclusion list forgets nothing: an abstention it
+//! cannot record makes the loop sleep a check interval, as after an empty
+//! poll, so a backlog larger than the list is claimed once per interval, not
+//! in a loop. Otherwise it
 //! keeps Go's granularity, the torrent, for what it cannot process, and
 //! settles `failed` at once, with Go's handler prefix and an explicit cause,
 //! what no retry would change, rather than wait for a consumer that is not
@@ -114,6 +120,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -236,9 +243,11 @@ impl Refusal {
 pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 /// Go's `handler.New` default `CheckInterval`.
 pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-/// How long an abstained job stays excluded from this worker's claims.
+/// How long an abstained job stays excluded from this worker's claims, beside
+/// Go; as the queue's only consumer, for the life of the process.
 pub const DEFAULT_ABSTAIN_COOLOFF: Duration = Duration::from_secs(600);
-/// Upper bound on remembered abstentions; the oldest is forgotten first.
+/// Upper bound on remembered abstentions. Beside Go the oldest is forgotten
+/// first; the queue's only consumer forgets none.
 pub const DEFAULT_MAX_EXCLUDED: usize = 1_024;
 /// How long an in-flight job may keep running after shutdown is requested.
 ///
@@ -346,6 +355,8 @@ pub struct ProcessTorrentWorker {
     blocking_manager: Arc<dyn BlockingManager>,
     config: ProcessTorrentWorkerConfig,
     excluded: Mutex<VecDeque<(String, Instant)>>,
+    /// The queue's only consumer has warned that its exclusion list is full.
+    excluded_full: AtomicBool,
     metrics: Option<IntCounterVec>,
     sole: Option<SoleMetrics>,
     blocking_failures: Option<IntCounterVec>,
@@ -436,6 +447,7 @@ impl ProcessTorrentWorker {
             blocking_manager,
             config,
             excluded: Mutex::new(VecDeque::new()),
+            excluded_full: AtomicBool::new(false),
             metrics: None,
             sole: None,
             blocking_failures: None,
@@ -530,6 +542,13 @@ impl ProcessTorrentWorker {
     /// then `job` for the job timeout once a job is claimed, naming the job,
     /// whose claim is logged at info.
     pub async fn run_once(&self) -> Result<AdmittedConsumeOutcome, QueuePgError> {
+        self.poll().await.0
+    }
+
+    /// [`Self::run_once`], and whether the loop sleeps before the next poll:
+    /// after an empty or failed poll, or an abstention the queue's only
+    /// consumer could not exclude.
+    async fn poll(&self) -> (Result<AdmittedConsumeOutcome, QueuePgError>, bool) {
         let started = Instant::now();
         self.liveness.arm(
             WorkerPhase::Claiming,
@@ -553,13 +572,21 @@ impl ProcessTorrentWorker {
                 self.handle(job, admission, &notes)
             })
             .await;
-        match &outcome {
-            Ok(outcome) => self.observe(outcome, &notes),
+        let sleep = match &outcome {
+            Ok(outcome) => {
+                let unexcluded = self.observe(outcome, &notes);
+                unexcluded
+                    || matches!(
+                        outcome,
+                        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
+                    )
+            }
             Err(error) => {
                 tracing::error!(%error, "error handling process_torrent job");
                 self.count("error");
+                true
             }
-        }
+        };
         if let Some(progress) = &self.progress {
             // A job past its deadline settles without running its handler:
             // its duration runs from the poll's start.
@@ -568,7 +595,7 @@ impl ProcessTorrentWorker {
                 claimed.get().copied().unwrap_or(started),
             );
         }
-        outcome
+        (outcome, sleep)
     }
 
     /// Poll until `shutdown` resolves.
@@ -576,7 +603,9 @@ impl ProcessTorrentWorker {
     /// The loop self-chains after a claim. When no admitted job was eligible
     /// or the attempt failed with a database error it sleeps `check_interval`,
     /// like Go's `serverHandler.start`, moved by a uniform draw within
-    /// `±check_jitter` (none by default). Errors never end the loop.
+    /// `±check_jitter` (none by default). So it does after an abstention the
+    /// queue's only consumer could not exclude, its exclusion list being
+    /// full. Errors never end the loop.
     ///
     /// A job in flight when `shutdown` resolves gets `shutdown_grace` to
     /// settle. After that it is dropped, which rolls back its claim
@@ -612,17 +641,14 @@ impl ProcessTorrentWorker {
             if self.flush_if_due(&mut flush_at).await && (&mut shutdown).now_or_never().is_some() {
                 return;
             }
-            let run = self.run_once();
+            let run = self.poll();
             tokio::pin!(run);
-            let outcome = tokio::select! {
+            let (_, sleep) = tokio::select! {
                 biased;
-                outcome = &mut run => outcome,
+                polled = &mut run => polled,
                 () = &mut shutdown => return self.drain(run).await,
             };
-            if matches!(
-                outcome,
-                Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)) | Err(_)
-            ) {
+            if sleep {
                 // A timed flush due while idle runs without moving the poll.
                 let poll_at = tokio::time::Instant::now()
                     + jittered(
@@ -722,7 +748,7 @@ impl ProcessTorrentWorker {
     /// Let the in-flight `run` settle within `shutdown_grace`, else drop it.
     async fn drain<F>(&self, run: Pin<&mut F>)
     where
-        F: Future<Output = Result<AdmittedConsumeOutcome, QueuePgError>>,
+        F: Future,
     {
         // `run_once` has already logged and counted a database error.
         if tokio::time::timeout(self.config.shutdown_grace, run)
@@ -940,22 +966,64 @@ impl ProcessTorrentWorker {
         true
     }
 
+    /// The ids this worker's next claim skips. Beside Go an exclusion expires
+    /// after the cool-off, so Go can claim the row meanwhile. The queue's only
+    /// consumer abstains only on a 401, which latches for the process, so its
+    /// exclusions never expire.
     fn excluded_ids(&self) -> Vec<String> {
         let mut excluded = self.excluded.lock().expect("exclusion list lock");
-        let now = Instant::now();
-        while excluded
-            .front()
-            .is_some_and(|(_, at)| now.duration_since(*at) >= self.config.abstain_cooloff)
-        {
-            excluded.pop_front();
+        if !self.is_sole() {
+            let now = Instant::now();
+            while excluded
+                .front()
+                .is_some_and(|(_, at)| now.duration_since(*at) >= self.config.abstain_cooloff)
+            {
+                excluded.pop_front();
+            }
         }
         excluded.iter().map(|(id, _)| id.clone()).collect()
     }
 
-    fn observe(&self, outcome: &AdmittedConsumeOutcome, notes: &JobNotes) {
+    /// Exclude the abstained `job` from this worker's claims, and whether it
+    /// was. Beside Go a full list forgets its oldest entry. The queue's only
+    /// consumer forgets none: a forgotten row is the first one its next claim
+    /// would take, so the claims would cycle over the backlog without end. It
+    /// leaves the job unexcluded instead, and warns the first time its list
+    /// is full.
+    fn exclude(&self, job: &DequeuedJob) -> bool {
+        let mut excluded = self.excluded.lock().expect("exclusion list lock");
+        if !self.is_sole() {
+            excluded.push_back((job.id.clone(), Instant::now()));
+            while excluded.len() > self.config.max_excluded {
+                excluded.pop_front();
+            }
+            return true;
+        }
+        let recorded = excluded.len() < self.config.max_excluded;
+        if recorded {
+            excluded.push_back((job.id.clone(), Instant::now()));
+        }
+        if excluded.len() >= self.config.max_excluded
+            && !self.excluded_full.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                max_excluded = self.config.max_excluded,
+                "process_torrent exclusion list is full; each further abstention is followed by a check interval's sleep"
+            );
+        }
+        recorded
+    }
+
+    fn is_sole(&self) -> bool {
+        matches!(self.admission(), ProcessTorrentAdmission::Sole { .. })
+    }
+
+    /// Count and log `outcome`, and exclude an abstained job. `true` when the
+    /// abstained job could not be excluded.
+    fn observe(&self, outcome: &AdmittedConsumeOutcome, notes: &JobNotes) -> bool {
         let refused = notes.refused.get().copied();
         let label = match outcome {
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return,
+            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return false,
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
                 tracing::info!(job_id = %job.id, retries = job.retries, "process_torrent job processed");
                 if let (Some(carved), Some(sole)) = (notes.carved.get(), &self.sole) {
@@ -999,19 +1067,15 @@ impl ProcessTorrentWorker {
                 "failed"
             }
             AdmittedConsumeOutcome::Abstained { job, .. } => {
-                let mut excluded = self.excluded.lock().expect("exclusion list lock");
-                excluded.push_back((job.id.clone(), Instant::now()));
-                while excluded.len() > self.config.max_excluded {
-                    excluded.pop_front();
-                }
-                drop(excluded);
+                let excluded = self.exclude(job);
                 // Only the handler abstains, and it always records why.
                 let reason = refused.unwrap_or(AbstainReason::Unsupported);
                 self.count_reason("abstained", reason.label());
-                return;
+                return !excluded;
             }
         };
         self.count(label);
+        false
     }
 
     fn count(&self, outcome: &str) {
@@ -2591,6 +2655,28 @@ mod tests {
                 .any(|gap| *gap < interval - Duration::from_millis(5)),
             "{gaps:?}"
         );
+    }
+
+    /// A failed poll is followed by the check interval's sleep, as an empty
+    /// one is, not by another poll at once.
+    #[tokio::test]
+    async fn a_failed_poll_sleeps_the_check_interval() {
+        let registry = prometheus::Registry::new();
+        let jobs = register_worker_metrics(&registry).unwrap();
+        let worker = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_millis(200),
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        )
+        .with_metrics(jobs.clone());
+        worker
+            .run_until(tokio::time::sleep(Duration::from_millis(500)))
+            .await;
+        // Polls at about 0, 200 and 400 ms.
+        let errors = jobs.with_label_values(&["error", ""]).get();
+        assert!((1..=3).contains(&errors), "{errors}");
     }
 
     /// Shutdown does not cut a timed flush short or start another: the loop

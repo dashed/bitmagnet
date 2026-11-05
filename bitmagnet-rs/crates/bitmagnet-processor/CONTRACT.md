@@ -1599,6 +1599,25 @@ every job during a key outage would lose them all. Until Go is off, Go's
 standby claims such a row after its 15-minute lag; after that the rows
 wait for the key fix.
 
+Nothing short of a restart clears a 401: the TMDB client's fail-fast latch
+is only ever set, and a key check that answers 401, or a disabled client,
+has no retry (the key-check retry below skips both). So under sole an
+abstained job stays excluded from the worker's claims for the life of the
+process; the cool-off (`abstain_cooloff`) applies only beside Go, where it
+lets Go claim the row meanwhile. Nor does the exclusion list forget an
+entry under sole. A forgotten row is the first one the next claim takes,
+so with more stuck rows than the list holds the claims would cycle over
+them without end and never reach the rows behind. Instead, an abstention a
+full list cannot record makes the loop sleep a check interval, with its
+jitter, as after an empty poll, and the worker warns once, when the list
+first fills (`process_torrent exclusion list is full; ...`). Any other
+abstention chains straight to the next claim, as before. With the default
+1,024 entries, a larger backlog of 401s is claimed one row per check
+interval, the same first unrecorded row each time, and the rows behind it
+wait for the key fix as well; the restart that fix needs empties the list.
+Beside Go nothing changes: an exclusion expires after the cool-off, and a
+full list forgets its oldest entry.
+
 **The key check** (gap 3). Under `--sole` the TMDB client retries a failed
 key validation after a backoff (`TmdbConfig::key_check_retry`,
 `KeyCheckRetry`): 15 s after the first failure, doubling to at most 5 min,
@@ -1643,7 +1662,8 @@ Gates:
   - each plan error maps to its class and text, as in the table: a payload error fails however many torrents the job names, every other deterministic error fails a job of one torrent (duplicates included) and splits a job of more, and the transient ones take the retry path either way;
   - a job whose every failure is carved fails now, one `<reason>: <refusal>` line per torrent, counted under the first one's reason;
   - the redaction passes Go's `TestRedactAPIKey` cases, and only a sole worker's `Fail` and `FailNow` are redacted;
-  - the three sole counters start with every label set at zero.
+  - the three sole counters start with every label set at zero;
+  - the loop's sleep, now decided with the poll: a failed poll is followed by the check interval's sleep, as an empty one is, so a 500 ms run at a 200 ms interval over an unreachable database polls at most 3 times.
 - **Unit** (`src/live.rs`): Milestone 8's table under the sole scope: the two 401 cases still abstain, the eight other abstaining cases fail only the torrent with the same error, and the rest are unchanged. Every `ResolveError` is classified both ways.
 - **Unit** (`bitmagnet-tmdb`): the backoff runs 15, 15, 30, 60, 120, 240, 300, 300 s; a failed key check is retried after its backoff and not before, then serves calls; a 401 latches with or without the retry.
 - **Unit** (the binary): `--sole` is off by default, requires `--admit-organic`, keeps the bound (0, 20 or `i32::MAX`), and alone turns on the key-check retry.
@@ -1657,6 +1677,7 @@ Gates:
   - The split commits with its settle or not at all, on a two-torrent job whose found hint conflicts with the other's local attach. A trigger fails the `processed` settle after the inserts: the poll is a database error, the row is as it was, and no job was inserted. Without the trigger, with one replacement already pending, the split inserts the other and keeps that one (`Inserted`, `ExistingActiveFingerprint`). Each torrent is then processed exactly once, both attached, three jobs in all.
   - Transient: a transport error whose text carries `api_key=test-key`, and a key check answering 500. The organic worker abstains; the sole worker settles retry, retry, then failed at max retries, each with Go's backoff and the same redacted error, making the failing call again on every run. No sole failure is counted. In a two-torrent job, the transport error fails only its torrent: the other is persisted and Go's retry job carries the failed hash.
   - A 401, from a search or from the key check, still abstains under sole, and the row is untouched.
+  - A 401 backlog under sole: three jobs a latched 401 abstains, then a job behind them, with a 100 ms cool-off. With a list of 3 and a 2 s check interval, the worker claims the three, then the job behind (settled `retry`), then idles. Over two more intervals, past the cool-off, it claims none of them again: 3 abstentions, the three rows pending, one full-list warning. With a list of 2 and a 300 ms interval, over 1.5 s it claims the first two once each and the third once per interval, at most 8 claims in all, each one an abstention; the job behind stays pending; one warning.
 - **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
   - fmt and workspace clippy (`-D warnings`) are clean;
   - `cargo test --workspace --locked`: 2,109 passed, 0 failed, 108 ignored;

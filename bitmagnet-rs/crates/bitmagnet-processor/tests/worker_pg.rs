@@ -7196,3 +7196,169 @@ async fn a_sole_worker_still_abstains_on_a_tmdb_401() {
         assert_eq!(sole_counts(&registry), BTreeMap::new(), "{name}");
     }
 }
+
+/// Three jobs a latched 401 abstains, in Go's claim order, and a job behind
+/// them, whose missing hash settles retry without TMDB. Returns the stuck
+/// ids and the id behind.
+async fn seed_401_backlog(pool: &PgPool) -> (Vec<String>, String) {
+    seed_tmdb_fixture(pool).await;
+    let mut stuck = Vec::new();
+    for payload in [
+        format!(r#"{{"InfoHashes":["{HASH_UNKNOWN}"]}}"#),
+        format!(r#"{{"ClassifyMode":0,"InfoHashes":["{HASH_UNKNOWN}"]}}"#),
+        format!(r#"{{"ClassifierWorkflow":"","InfoHashes":["{HASH_UNKNOWN}"]}}"#),
+    ] {
+        stuck.push(enqueue_raw(pool, &payload).await);
+    }
+    let behind = enqueue_raw(pool, &format!(r#"{{"InfoHashes":["{HASH_MISSING}"]}}"#)).await;
+    (stuck, behind)
+}
+
+/// A sole worker over a TMDB that answers every search for the stuck jobs'
+/// torrent 401, with `max_excluded`, a 100 ms cool-off and `check_interval`.
+fn sole_401_worker(
+    pool: &PgPool,
+    tmdb: &Arc<FakeTmdb>,
+    max_excluded: usize,
+    check_interval: Duration,
+) -> ProcessTorrentWorker {
+    tmdb_worker_retrying(
+        pool,
+        tmdb,
+        1,
+        ProcessTorrentWorkerConfig {
+            max_excluded,
+            abstain_cooloff: Duration::from_millis(100),
+            check_interval,
+            ..sole_config(0)
+        },
+        Some(KeyCheckRetry {
+            initial: Duration::ZERO,
+            max: Duration::ZERO,
+        }),
+    )
+}
+
+/// Capture the log lines emitted on this thread while the guard lives.
+fn capture_logs() -> (Capture, tracing::subscriber::DefaultGuard) {
+    let capture = Capture::default();
+    let sink = capture.clone();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || sink.clone())
+            .finish(),
+    );
+    // A callsite's interest cached before this subscriber existed would hide
+    // its lines.
+    tracing::callsite::rebuild_interest_cache();
+    (capture, guard)
+}
+
+impl Capture {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().expect("capture lock").clone()).unwrap()
+    }
+
+    /// The ids of the claims logged, in order.
+    fn claims(&self) -> Vec<String> {
+        self.text()
+            .lines()
+            .filter_map(|line| {
+                line.split_once("claimed process_torrent job job_id=")?
+                    .1
+                    .split(' ')
+                    .next()
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// How many times the exclusion list was reported full.
+    fn full_warnings(&self) -> usize {
+        self.text()
+            .lines()
+            .filter(|line| line.contains("WARN") && line.contains("exclusion list is full"))
+            .count()
+    }
+}
+
+/// Under sole a latched 401 lasts for the process, and so does the
+/// exclusion of a job it abstains: past the cool-off, each stuck job is
+/// claimed exactly once. Each abstention chains straight to the next claim,
+/// so the job behind is reached before the first sleep, and the loop then
+/// sleeps between empty polls. The list fills with the third job, which is
+/// reported once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_sole_worker_claims_each_job_a_401_abstains_once() {
+    let pool = connect().await;
+    let (stuck, behind) = seed_401_backlog(&pool).await;
+    let tmdb = FakeTmdb::new(vec![("query=Unknown", answer(401, None, "{}"))]);
+    let registry = prometheus::Registry::new();
+    let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
+    let worker =
+        sole_401_worker(&pool, &tmdb, 3, Duration::from_secs(2)).with_metrics(metrics.clone());
+    let (capture, logs) = capture_logs();
+
+    // Within 1.5 s, before the first 2 s sleep ends: the backlog, then the
+    // job behind, then an empty poll.
+    worker
+        .run_until(tokio::time::sleep(Duration::from_millis(1_500)))
+        .await;
+    let mut expected = stuck.clone();
+    expected.push(behind.clone());
+    assert_eq!(capture.claims(), expected, "{}", capture.text());
+    assert_eq!(job_row(&pool, &behind).await.status, "retry");
+
+    // Past the cool-off, two more empty polls claim none of them again.
+    worker
+        .run_until(tokio::time::sleep(Duration::from_millis(3_000)))
+        .await;
+    drop(logs);
+    assert_eq!(capture.claims(), expected, "{}", capture.text());
+    assert_eq!(
+        metrics.with_label_values(&["abstained", "resolver"]).get(),
+        3
+    );
+    for id in &stuck {
+        assert_eq!(job_row(&pool, id).await.status, "pending");
+    }
+    assert_eq!(capture.full_warnings(), 1, "{}", capture.text());
+}
+
+/// Under sole, with more jobs abstaining than the exclusion list holds, the
+/// list forgets none. An abstention it cannot record makes the loop sleep a
+/// check interval, as an empty poll does, so the abstentions are bounded by
+/// the list plus one per interval rather than looping. The job behind the
+/// unrecorded one waits for the key fix with the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_sole_worker_past_its_exclusion_list_sleeps_instead_of_looping() {
+    let pool = connect().await;
+    let (stuck, behind) = seed_401_backlog(&pool).await;
+    let tmdb = FakeTmdb::new(vec![("query=Unknown", answer(401, None, "{}"))]);
+    let registry = prometheus::Registry::new();
+    let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
+    let interval = Duration::from_millis(300);
+    let span = Duration::from_millis(1_500);
+    let worker = sole_401_worker(&pool, &tmdb, 2, interval).with_metrics(metrics.clone());
+    let (capture, logs) = capture_logs();
+    worker.run_until(tokio::time::sleep(span)).await;
+    drop(logs);
+
+    let claims = capture.claims();
+    // The two recorded, then the third once per interval: at most
+    // 2 + 1 + 1500 / 300.
+    assert!(claims.len() >= 3, "{claims:?}");
+    assert!(claims.len() <= 2 + 1 + 5, "{claims:?}");
+    assert_eq!(claims[..2], stuck[..2], "{claims:?}");
+    assert!(claims[2..].iter().all(|id| *id == stuck[2]), "{claims:?}");
+    assert_eq!(
+        metrics.with_label_values(&["abstained", "resolver"]).get(),
+        claims.len() as u64
+    );
+    assert_eq!(job_row(&pool, &behind).await.status, "pending");
+    assert_eq!(capture.full_warnings(), 1, "{}", capture.text());
+}
