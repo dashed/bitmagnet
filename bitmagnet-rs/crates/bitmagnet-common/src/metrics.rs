@@ -8,14 +8,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use prometheus::Encoder as _;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 const METRICS_ADDR_ENV: &str = "BITMAGNET_METRICS_ADDR";
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 const REQUEST_BUFFER_SIZE: usize = 8 * 1024;
-/// How long a connection has to send its request before it is closed
-/// unanswered.
-const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// A connection has 5 s to send its request, or it is closed unanswered, and
+/// 10 s to take its answer, or it is abandoned.
+const TIMEOUTS: Timeouts = Timeouts {
+    read: Duration::from_secs(5),
+    write: Duration::from_secs(10),
+};
 /// Where [`maybe_spawn_metrics_server_with_liveness`] serves its check.
 pub const LIVENESS_PATH: &str = "/livez";
 const LIVENESS_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
@@ -183,8 +186,9 @@ fn encode_metric_families(metric_families: Vec<prometheus::proto::MetricFamily>)
 
 /// If `BITMAGNET_METRICS_ADDR` is a non-empty `HOST:PORT`, spawn a background
 /// task serving `GET /metrics` and return its join handle and bound address.
-/// Each connection is served on a task of its own, and is closed unanswered
-/// if it sends no request within 5 s.
+/// Each connection is served on a task of its own. It is closed unanswered if
+/// it sends no request within 5 s, and abandoned if it does not take its
+/// answer within 10 s.
 ///
 /// An unset or empty variable returns `Ok(None)` without binding a socket.
 pub async fn maybe_spawn_metrics_server(
@@ -201,6 +205,9 @@ pub async fn maybe_spawn_metrics_server(
 /// Gatherer errors omit only the async families and still return the normal
 /// process registry with HTTP 200, matching Prometheus custom-collector
 /// failure semantics without caching stale data.
+///
+/// Scrapes run the gatherer one at a time, so overlapping scrapes, abandoned
+/// ones included, never hold more than one of its database connections.
 pub async fn maybe_spawn_metrics_server_with_async_gatherer<G, Fut, E>(
     gatherer: G,
 ) -> crate::Result<Option<(tokio::task::JoinHandle<()>, SocketAddr)>>
@@ -261,41 +268,57 @@ where
     })?;
     let listener = tokio::net::TcpListener::bind(requested_addr).await?;
     let bound_addr = listener.local_addr()?;
-    let handle = spawn_metrics_listener(listener, gatherer, liveness, REQUEST_READ_TIMEOUT);
+    let handle = spawn_metrics_listener(listener, gatherer, liveness, TIMEOUTS);
 
     Ok(Some((handle, bound_addr)))
 }
 
+/// How long a connection may take to send its request, and to take its
+/// answer.
+#[derive(Debug, Clone, Copy)]
+struct Timeouts {
+    read: Duration,
+    write: Duration,
+}
+
+/// What every connection of one listener is served with.
+struct Served<G> {
+    gatherer: G,
+    /// Held while the gatherer runs, so scrapes gather one at a time. The
+    /// liveness check never waits on it.
+    gathering: tokio::sync::Mutex<()>,
+    liveness: Option<Arc<LivenessCheck>>,
+    timeouts: Timeouts,
+}
+
 /// Accept connections on `listener` until the returned task is aborted, and
-/// serve each on a task of its own: a client that never sends its request
-/// holds up only its own connection, and only for `read_timeout`.
+/// serve each on a task of its own: a client that never sends its request,
+/// or never takes its answer, holds up only its own connection, and only for
+/// its timeout.
 fn spawn_metrics_listener<G, Fut, E>(
     listener: tokio::net::TcpListener,
     gatherer: G,
     liveness: Option<Arc<LivenessCheck>>,
-    read_timeout: Duration,
+    timeouts: Timeouts,
 ) -> tokio::task::JoinHandle<()>
 where
     G: Fn() -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Vec<prometheus::proto::MetricFamily>, E>> + Send,
     E: Display,
 {
-    let gatherer = Arc::new(gatherer);
+    let served = Arc::new(Served {
+        gatherer,
+        gathering: tokio::sync::Mutex::new(()),
+        liveness,
+        timeouts,
+    });
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _peer_addr)) => {
-                    let gatherer = Arc::clone(&gatherer);
-                    let liveness = liveness.clone();
+                    let served = Arc::clone(&served);
                     tokio::spawn(async move {
-                        if let Err(error) = serve_metrics_connection(
-                            stream,
-                            &*gatherer,
-                            liveness.as_deref(),
-                            read_timeout,
-                        )
-                        .await
-                        {
+                        if let Err(error) = serve_metrics_connection(stream, &served).await {
                             tracing::warn!(%error, "failed to serve metrics connection");
                         }
                     });
@@ -308,31 +331,35 @@ where
     })
 }
 
-async fn serve_metrics_connection<G, Fut, E>(
-    mut stream: tokio::net::TcpStream,
-    gatherer: &G,
-    liveness: Option<&LivenessCheck>,
-    read_timeout: Duration,
+async fn serve_metrics_connection<S, G, Fut, E>(
+    mut stream: S,
+    served: &Served<G>,
 ) -> std::io::Result<()>
 where
+    S: AsyncRead + AsyncWrite + Unpin,
     G: Fn() -> Fut,
     Fut: Future<Output = Result<Vec<prometheus::proto::MetricFamily>, E>>,
     E: Display,
 {
+    let Timeouts { read, write } = served.timeouts;
     let mut request = [0_u8; REQUEST_BUFFER_SIZE];
-    let bytes_read = tokio::time::timeout(read_timeout, stream.read(&mut request))
+    let bytes_read = tokio::time::timeout(read, stream.read(&mut request))
         .await
         .map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("no request within {read_timeout:?}"),
+                format!("no request within {read:?}"),
             )
         })??;
     let target = request_target(&request[..bytes_read]);
 
-    let (status_line, content_type, body) = match (target, liveness) {
+    let (status_line, content_type, body) = match (target, served.liveness.as_deref()) {
         (Some("/" | "/metrics"), _) => {
-            let extra = match gatherer().await {
+            let gathered = {
+                let _gathering = served.gathering.lock().await;
+                (served.gatherer)().await
+            };
+            let extra = match gathered {
                 Ok(families) => families,
                 Err(error) => {
                     tracing::warn!(%error, "failed to gather asynchronous metrics");
@@ -361,8 +388,16 @@ where
     };
     let response = build_http_response(status_line, content_type, &body);
 
-    stream.write_all(&response).await?;
-    stream.shutdown().await
+    let answer = async {
+        stream.write_all(&response).await?;
+        stream.shutdown().await
+    };
+    tokio::time::timeout(write, answer).await.map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("answer not taken within {write:?}"),
+        )
+    })?
 }
 
 fn request_target(request: &[u8]) -> Option<&str> {
@@ -390,8 +425,9 @@ mod tests {
     use super::{
         build_http_response, gather_text, maybe_spawn_metrics_server,
         maybe_spawn_metrics_server_with_async_gatherer, maybe_spawn_metrics_server_with_liveness,
-        register_computed_gauge, register_int_gauge, spawn_metrics_listener, LIVENESS_CONTENT_TYPE,
-        LIVENESS_PATH, METRICS_ADDR_ENV, PROMETHEUS_CONTENT_TYPE, REQUEST_READ_TIMEOUT,
+        register_computed_gauge, register_int_gauge, serve_metrics_connection,
+        spawn_metrics_listener, Served, Timeouts, LIVENESS_CONTENT_TYPE, LIVENESS_PATH,
+        METRICS_ADDR_ENV, PROMETHEUS_CONTENT_TYPE, TIMEOUTS,
     };
     use prometheus::core::Collector as _;
     use std::ffi::OsString;
@@ -691,7 +727,7 @@ mod tests {
 
             let mut response = Vec::new();
             tokio::time::timeout(
-                REQUEST_READ_TIMEOUT + Duration::from_secs(1),
+                TIMEOUTS.read + Duration::from_secs(1),
                 silent.read_to_end(&mut response),
             )
             .await
@@ -721,7 +757,10 @@ mod tests {
                 listener,
                 || async { Ok::<_, std::convert::Infallible>(Vec::new()) },
                 None,
-                read_timeout,
+                Timeouts {
+                    read: read_timeout,
+                    ..TIMEOUTS
+                },
             );
             let started = tokio::time::Instant::now();
             let mut silent = tokio::net::TcpStream::connect(addr)
@@ -738,6 +777,119 @@ mod tests {
 
             handle.abort();
             assert!(handle.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    /// Overlapping scrapes run the gatherer one at a time, and the check
+    /// answers while a gather is blocked.
+    #[test]
+    fn scrapes_gather_one_at_a_time_and_the_check_answers_meanwhile() {
+        struct Gathers {
+            calls: AtomicI64,
+            running: AtomicI64,
+            most: AtomicI64,
+            started: tokio::sync::Notify,
+            release: tokio::sync::Semaphore,
+        }
+
+        test_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("ephemeral listener binds");
+            let addr = listener
+                .local_addr()
+                .expect("bound listener has an address");
+            let gathers = Arc::new(Gathers {
+                calls: AtomicI64::new(0),
+                running: AtomicI64::new(0),
+                most: AtomicI64::new(0),
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Semaphore::new(0),
+            });
+            let state = Arc::clone(&gathers);
+            let handle = spawn_metrics_listener(
+                listener,
+                move || {
+                    let state = Arc::clone(&state);
+                    async move {
+                        state.calls.fetch_add(1, Ordering::SeqCst);
+                        let running = state.running.fetch_add(1, Ordering::SeqCst) + 1;
+                        state.most.fetch_max(running, Ordering::SeqCst);
+                        state.started.notify_one();
+                        state
+                            .release
+                            .acquire()
+                            .await
+                            .expect("the release semaphore stays open")
+                            .forget();
+                        state.running.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<_, std::convert::Infallible>(Vec::new())
+                    }
+                },
+                Some(Arc::new(|| Ok("ok: idle\n".to_owned()))),
+                TIMEOUTS,
+            );
+
+            let first = tokio::spawn(request(addr, "/metrics"));
+            gathers.started.notified().await;
+            let second = tokio::spawn(request(addr, "/metrics"));
+            let ok = tokio::time::timeout(Duration::from_secs(1), request(addr, LIVENESS_PATH))
+                .await
+                .expect("the check answers within 1 s while a gather is blocked");
+            assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+            assert!(ok.ends_with("\r\n\r\nok: idle\n"), "{ok}");
+            // The second scrape waits for the first one's gather.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(gathers.calls.load(Ordering::SeqCst), 1);
+
+            gathers.release.add_permits(1);
+            gathers.started.notified().await;
+            gathers.release.add_permits(1);
+            for scrape in [first, second] {
+                let response = scrape.await.expect("the scrape completes");
+                assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            }
+            assert_eq!(gathers.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(gathers.most.load(Ordering::SeqCst), 1);
+
+            handle.abort();
+            assert!(handle.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    /// An answer the client does not take within the write timeout is
+    /// abandoned, with an error the listener logs.
+    #[test]
+    fn an_answer_not_taken_within_the_write_timeout_is_abandoned() {
+        test_runtime().block_on(async {
+            // 64 bytes of buffer, and a client that never reads.
+            let (mut client, server) = tokio::io::duplex(64);
+            client
+                .write_all(b"GET /livez HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .expect("the request fits the buffer");
+            let served = Served {
+                gatherer: || async { Ok::<_, std::convert::Infallible>(Vec::new()) },
+                gathering: tokio::sync::Mutex::new(()),
+                liveness: Some(Arc::new(|| Ok("ok: idle\n".repeat(512)))),
+                timeouts: Timeouts {
+                    write: Duration::from_millis(100),
+                    ..TIMEOUTS
+                },
+            };
+
+            let started = tokio::time::Instant::now();
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                serve_metrics_connection(server, &served),
+            )
+            .await
+            .expect("the answer is abandoned within the write timeout")
+            .expect_err("an answer the client never takes is not written");
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+            assert_eq!(error.to_string(), "answer not taken within 100ms");
+            assert!(started.elapsed() >= Duration::from_millis(100));
+            drop(client);
         });
     }
 

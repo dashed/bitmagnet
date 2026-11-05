@@ -1437,6 +1437,22 @@ issues:
 - **The stale check did not name the job (low).** `job` now carries the claimed job's id: the check's text names it (`ok: job <id>, …`, `stale: job <id>, …`), and so does the stale check's error log, as `job_id`. Every claim is logged at info: `claimed process_torrent job job_id=… priority=… retries=…`.
 - **A claim could wait on a lock for ever (low).** The admitted claim transaction now starts with `SET LOCAL lock_timeout = '30s'`, as a statement of its own; every claim SQL text is unchanged. A claim or settle behind a lock, such as `queue_jobs` held `ACCESS EXCLUSIVE` by a migration, fails after 30 s with SQLSTATE `55P03`. The poll is counted as an error, the claim rolls back, and the loop polls again after its interval, instead of waiting until the liveness check restarts the container. `LOCAL` ends with the transaction, so the handler's statements and the connection's next user keep their own setting. Go's claim sets no lock timeout; its claim waits as long as the lock is held.
 
+A second s0 review, of those fixes, found two latent listener issues, fixed
+in a later commit:
+- **Gathers ran concurrently.** Since connections run concurrently, so did their gathers. An asynchronous gatherer that queries the database, such as the batch worker's on its 2-connection pool, could have overlapping scrapes, abandoned ones included, starve its pool. Scrapes now run the gatherer one at a time, behind a mutex; `/livez` never waits on it.
+- **The answer's write had no timeout.** A client that does not take its answer within 10 s is abandoned, and the listener's `failed to serve metrics connection` warning logs it.
+
+Tests: two overlapping scrapes never gather at once, and `/livez` answers
+200 within 1 s while a gather is blocked; an answer the client never takes,
+over a 64-byte pipe, is abandoned after the write timeout.
+
+Mutations: 4; 3 killed: no gather lock, `/livez` taking the gather lock, and
+no write timeout. The fourth survives: the public listener's write timeout
+raised to an hour. No test blocks a write on a real socket, which takes an
+answer larger than its buffers, so the public path's 10 s is held by the
+constant alone (`TIMEOUTS`); the read timeout of the same constant is tested
+there.
+
 The optional move of the flags-off composition onto `spawn_blocking` is not
 done: production and the cutover run a live materializer, which composes
 there already, and no small test can tell the two apart.
