@@ -1281,7 +1281,8 @@ never yields, or a timer that never fires leaves them flat, which looks like
 an empty queue. The pod's TCP probes still pass, because the metrics listener
 is a separate task. This milestone adds when the loop last moved, how long
 each job takes, and a liveness check that follows the loop. None of it
-touches the database or what a job writes.
+touches what a job writes. The review fixes below add one statement to the
+claim transaction: a lock timeout.
 
 **Metrics** (`register_progress_metrics`; the binary registers them in the
 shared registry):
@@ -1300,13 +1301,14 @@ and observed again later.
 each wait has its own bound. Before each wait the loop arms a deadline: the
 end of that wait, plus `--liveness-slack-seconds` (default 60). The slack
 covers the claim, settle and rollback statements, which have no client-side
-bound, and scheduling.
+bound, and scheduling. The claim transaction bounds their lock waits at 30 s
+on the server (below), within the default slack.
 
 | phase | armed | deadline |
 |---|---|---|
 | `starting` | when the worker is built | built + slack |
 | `claiming` | before each poll | poll start + the pool's acquire timeout + slack |
-| `job` | when the poll claims a job | claim + job timeout + slack |
+| `job` | when the poll claims a job, naming it | claim + job timeout + slack |
 | `idle` | after an empty or failed poll | the next poll + slack |
 | `idle` again | after each flush while idle | the later of the next poll and now, + slack |
 | `flushing` | before each timed or shutdown flush | flush start + flush timeout + slack |
@@ -1329,7 +1331,8 @@ serves the check at `GET /livez` on the metrics listener
 (`BITMAGNET_METRICS_ADDR`), beside the unchanged `/` and `/metrics`:
 - live: `200 OK`, `text/plain; charset=utf-8`, for example `ok: idle, progress due within 187s`;
 - stale: `503 Service Unavailable`, for example `stale: claiming, progress overdue by 12s`, and the worker logs it at error once per request;
-- each body is one line naming the phase, in whole seconds.
+- each body is one line naming the phase, in whole seconds;
+- in `job` it names the job too, for example `stale: job <id>, progress overdue by 3s`, and the error log carries `job_id`.
 
 Only a binary that opts in serves the path. Every other listener sharing
 `bitmagnet-common::metrics` still answers `/livez` with its old 404, and so
@@ -1360,7 +1363,8 @@ container at most 90 s after the check goes stale. The worst cases are:
 The old TCP probe caught none of these. A database that stalls one statement
 for longer than the acquire timeout plus the slack also restarts the worker,
 which is harmless because the claim rolls back. Raise the slack if such stalls
-are expected.
+are expected. A lock wait is not such a stall: the claim's lock timeout ends
+it at 30 s as a counted error, and the loop polls again.
 
 Gates:
 - **Unit** (`bitmagnet-common`, `src/metrics.rs`):
@@ -1424,9 +1428,42 @@ Gates:
   near zero.
 
 Known limits:
-- **One connection at a time.** The shared listener serves its connections serially and has no read timeout, so a client that connects and sends nothing holds `/livez` too. That is as before for `/metrics`, and the worker's network policy admits only the node and Prometheus to the port.
 - **Flags-off composition.** It runs on the runtime thread, so a job there past its timeout holds the loop until the composition returns. Past the slack, the check goes stale.
 - **Older images.** An image from before this milestone answers `/livez` with 404, so an `httpGet` probe on it would restart it in a loop.
+
+**Review fixes (2026-11-05).** The s0 review found one medium and two low
+issues:
+- **A silent client held the listener (medium).** `bitmagnet-common::metrics` awaited each connection inline, and its request read had no timeout, so a client that connected and sent nothing held `/livez` and `/metrics` for as long as it stayed open. Each connection now runs on a task of its own (the gatherer and the check behind an `Arc`), and one that sends no request within 5 s is closed unanswered. Every answer is byte-identical, for the worker and for every other binary on the shared listener.
+- **The stale check did not name the job (low).** `job` now carries the claimed job's id: the check's text names it (`ok: job <id>, …`, `stale: job <id>, …`), and so does the stale check's error log, as `job_id`. Every claim is logged at info: `claimed process_torrent job job_id=… priority=… retries=…`.
+- **A claim could wait on a lock for ever (low).** The admitted claim transaction now starts with `SET LOCAL lock_timeout = '30s'`, as a statement of its own; every claim SQL text is unchanged. A claim or settle behind a lock, such as `queue_jobs` held `ACCESS EXCLUSIVE` by a migration, fails after 30 s with SQLSTATE `55P03`. The poll is counted as an error, the claim rolls back, and the loop polls again after its interval, instead of waiting until the liveness check restarts the container. `LOCAL` ends with the transaction, so the handler's statements and the connection's next user keep their own setting. Go's claim sets no lock timeout; its claim waits as long as the lock is held.
+
+The optional move of the flags-off composition onto `spawn_blocking` is not
+done: production and the cutover run a live materializer, which composes
+there already, and no small test can tell the two apart.
+
+Gates:
+- **Unit** (`bitmagnet-common`): with a silent connection open, `/livez` answers 200 within 1 s, and the silent one is closed unanswered within the 5 s read timeout plus 1 s; on a listener with a 100 ms read timeout, a silent connection is closed unanswered no sooner than 100 ms.
+- **Unit** (`src/liveness.rs`): `job` names its job in both texts, and the stale check's error line carries `job_id`; the next phase drops the name.
+- **Migration-backed** (`tests/worker_pg.rs`):
+  - the stalled-job liveness test now requires `ok: job <its id>, `;
+  - a new test holds `queue_jobs` `ACCESS EXCLUSIVE`: the poll fails with `55P03` after at least 30 s (30.2 s), counted as an error, with the row unchanged. Once the lock is released the job is processed, and the claim's info line is the poll's first line. An empty poll on a one-connection pool leaves that connection's `lock_timeout` as it found it.
+- **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
+  - fmt and workspace clippy (`-D warnings`) are clean;
+  - `cargo test --workspace --locked`: 2,112 passed, 0 failed, 109 ignored;
+  - `worker_pg` 69, `persist_pg` 2, `writer_load_pg` 1 and `queue_pg` 1 pass.
+- **Mutations:** 12, all killed:
+  - each connection is served inline on the accept loop;
+  - the request read has no timeout;
+  - the public listener's read timeout is an hour;
+  - the text drops the job's id;
+  - the stale log drops `job_id`;
+  - a later phase keeps the job's id;
+  - the claim arms `job` without its id (killed only by `worker_pg`);
+  - no claim log;
+  - no lock timeout;
+  - the lock timeout is set for the session, not the transaction;
+  - the lock timeout is 60 s;
+  - the lock timeout is set after the claim.
 
 ## Milestone 14: sole mode (`--sole`)
 

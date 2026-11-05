@@ -1278,6 +1278,102 @@ async fn database_errors_are_counted_and_the_worker_keeps_polling() {
     assert_eq!((row.status.as_str(), row.retries), ("processed", 0));
 }
 
+async fn lock_timeout(pool: &PgPool) -> String {
+    sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(pool)
+        .await
+        .expect("read lock_timeout")
+}
+
+/// A claim behind a lock on `queue_jobs` waits at most the claim
+/// transaction's 30 s lock timeout: the poll is then a counted database
+/// error rather than a wedge, the row is untouched, and the job is processed
+/// once the lock is gone. The timeout is the transaction's own, so the
+/// pool's connection keeps its setting.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_claim_behind_a_held_lock_fails_after_the_lock_timeout() {
+    let pool = connect().await;
+    reset(&pool).await;
+    seed_fixture_torrents(&pool).await;
+    let store = QueueStore::new(pool.clone());
+
+    // An empty poll on a one-connection pool leaves the connection's
+    // lock_timeout as it found it.
+    let single = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var(TEST_DATABASE_URL).unwrap())
+        .await
+        .expect("connect one-connection pool");
+    let found = lock_timeout(&single).await;
+    assert_ne!(found, "30s");
+    assert_eq!(
+        worker(&single, fast_config()).run_once().await.unwrap(),
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
+    );
+    assert_eq!(lock_timeout(&single).await, found);
+
+    let id = enqueue(&store, &supported_params(&[HASH_A])).await;
+    let before = job_row(&pool, &id).await;
+    let registry = prometheus::Registry::new();
+    let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
+    let worker = worker(&pool, fast_config()).with_metrics(metrics.clone());
+    let mut lock = pool.begin().await.expect("begin lock holder");
+    sqlx::query("LOCK TABLE queue_jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .expect("lock queue_jobs");
+    let started = tokio::time::Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(45), worker.run_once())
+        .await
+        .expect("the claim gives up within its lock timeout")
+        .expect_err("a claim behind the lock fails");
+    let waited = started.elapsed();
+    let bitmagnet_queue::QueuePgError::Database(sqlx::Error::Database(database)) = &error else {
+        panic!("not a database error: {error}");
+    };
+    // lock_not_available: canceling statement due to lock timeout.
+    assert_eq!(database.code().as_deref(), Some("55P03"), "{error}");
+    assert!(waited >= Duration::from_secs(30), "{waited:?}");
+    assert_eq!(metrics.with_label_values(&["error", ""]).get(), 1);
+    lock.rollback().await.expect("release queue_jobs");
+    assert_eq!(job_row(&pool, &id).await, before);
+
+    // The claim is logged, naming the job, before the job's own lines.
+    let capture = Capture::default();
+    let sink = capture.clone();
+    let logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || sink.clone())
+            .finish(),
+    );
+    // A callsite's interest cached before this subscriber existed would hide
+    // its lines.
+    tracing::callsite::rebuild_interest_cache();
+    assert!(matches!(
+        worker.run_once().await.unwrap(),
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })
+    ));
+    drop(logs);
+    assert_eq!(metrics.with_label_values(&["processed", ""]).get(), 1);
+    assert_eq!(job_row(&pool, &id).await.status, "processed");
+    let text = String::from_utf8(capture.0.lock().expect("capture lock").clone()).unwrap();
+    let lines = text.lines().map(str::trim_start).collect::<Vec<_>>();
+    assert_eq!(
+        lines.first().copied(),
+        Some(
+            format!(
+                "INFO bitmagnet_processor::worker: claimed process_torrent job job_id={id} \
+                 priority=0 retries=0"
+            )
+            .as_str()
+        ),
+        "{text}"
+    );
+}
+
 const LAST_POLL: &str = "bitmagnet_process_torrent_worker_last_poll_timestamp_seconds";
 const LAST_SETTLED: &str = "bitmagnet_process_torrent_worker_last_settled_job_timestamp_seconds";
 const JOB_DURATION: &str = "bitmagnet_process_torrent_worker_job_duration_seconds";
@@ -1530,10 +1626,12 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     })
     .await
     .expect("the stalled job times out and the worker stops");
+    // The check names the claimed job.
+    let named = format!("ok: job {id}, ");
     assert!(
-        stalled.iter().all(|check| check
-            .as_ref()
-            .is_ok_and(|text| text.starts_with("ok: job, "))),
+        stalled
+            .iter()
+            .all(|check| check.as_ref().is_ok_and(|text| text.starts_with(&named))),
         "{stalled:?}"
     );
     assert!(after.is_ok(), "{after:?}");

@@ -58,6 +58,14 @@ use crate::pg::{
 use crate::producer_pg::insert_job_idempotent_with_executor;
 use crate::{ActiveJobInsertReceipt, QueueJob, QueueJobStatus, QueuePgError, QueueStore};
 
+/// The first statement of every admitted claim transaction. A claim or
+/// settle that waits on a lock, such as `queue_jobs` held `ACCESS EXCLUSIVE`,
+/// then fails as a database error after 30 s instead of waiting for as long
+/// as the lock is held. `LOCAL` ends it with the transaction, so it never
+/// reaches the handler's statements on other connections, nor this
+/// connection's next user.
+const CLAIM_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '30s'";
+
 /// Go's claim with the fixed supported-subset admission predicate.
 ///
 /// The queue name is hardcoded rather than bound so this statement can never be
@@ -329,6 +337,9 @@ impl QueueStore {
     /// recorded as a failure, never as an abstention, because the handler may
     /// already have caused side effects. A failed replacement insert is a
     /// database error: the claim rolls back with whatever was inserted.
+    ///
+    /// The claim transaction's statements wait at most 30 s for a lock: a
+    /// longer wait is a database error, and the claim rolls back.
     pub async fn consume_admitted_process_torrent<H, Fut>(
         &self,
         excluded_ids: &[String],
@@ -358,6 +369,9 @@ impl QueueStore {
         Fut: Future<Output = JobVerdict>,
     {
         let mut tx = self.pool().begin().await?;
+        sqlx::query(CLAIM_LOCK_TIMEOUT_SQL)
+            .execute(&mut *tx)
+            .await?;
         let mut claim = sqlx::query(admission.claim_sql()).bind(excluded_ids);
         if let Some(max_priority) = admission.max_priority() {
             claim = claim.bind(max_priority);

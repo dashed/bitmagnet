@@ -527,7 +527,8 @@ impl ProcessTorrentWorker {
     /// A database error is logged and counted before it is returned.
     ///
     /// The liveness check is armed `claiming` for the pool's acquire timeout,
-    /// then `job` for the job timeout once a job is claimed.
+    /// then `job` for the job timeout once a job is claimed, naming the job,
+    /// whose claim is logged at info.
     pub async fn run_once(&self) -> Result<AdmittedConsumeOutcome, QueuePgError> {
         let started = Instant::now();
         self.liveness.arm(
@@ -542,7 +543,13 @@ impl ProcessTorrentWorker {
             .store
             .consume_admitted_process_torrent_with(admission, &excluded, |job| {
                 let _ = claimed.set(Instant::now());
-                self.liveness.arm(WorkerPhase::Job, self.config.job_timeout);
+                self.liveness.arm_job(&job.id, self.config.job_timeout);
+                tracing::info!(
+                    job_id = %job.id,
+                    priority = job.priority,
+                    retries = job.retries,
+                    "claimed process_torrent job"
+                );
                 self.handle(job, admission, &notes)
             })
             .await;

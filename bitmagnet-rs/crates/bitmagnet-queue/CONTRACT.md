@@ -221,6 +221,15 @@ byte-identical. A handler may return
 then rolls back and the row is left byte-identical and unlocked. A panic is
 always a failure, never an abstention.
 
+Every admission's claim transaction starts with `SET LOCAL lock_timeout =
+'30s'`, as a statement of its own, so the claim SQL above is unchanged. A
+claim or settle that waits on a lock longer, as behind `queue_jobs` held
+`ACCESS EXCLUSIVE`, fails as a database error (SQLSTATE `55P03`) and rolls
+back, instead of waiting for as long as the lock is held; the worker counts
+the poll as an error and polls again. Go's claim sets no lock timeout. The
+setting ends with the transaction, so the handler's own statements, on
+other connections, are unaffected.
+
 `ProcessTorrentAdmission::Sole { max_priority }`
 (`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is for a worker that is the queue's only
 consumer: Go's claim, bounded by `priority <= $2`, with no payload predicate,
