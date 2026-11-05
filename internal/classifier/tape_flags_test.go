@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/classifier/classification"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
@@ -23,6 +25,39 @@ type deleteContentTypesFixture struct {
 	deleteTypes []any
 	torrent     model.Torrent
 	outcome     tape.RecordOutcomeKind
+}
+
+var updateTapeRerunDeleteContentTypes = flag.Bool(
+	"update-tape-rerun-delete-content-types",
+	false,
+	"regenerate testdata/parity/classifier-tape-rerun/delete-content-types/tape",
+)
+
+const tapeRerunDeleteContentTypesDir = "../../testdata/parity/classifier-tape-rerun/delete-content-types/tape"
+
+// crossLanguageDeleteContentTypesFixtures delete a movie by its own type, keep
+// it under a list without it, and delete a TV show from a list where it is not
+// first. "unknown" is left out: Go records and replays it, but Rust's tape
+// readers refuse it, since Rust's ContentType has no unknown member.
+var crossLanguageDeleteContentTypesFixtures = []deleteContentTypesFixture{
+	{
+		subject:     "00000000000000000000000000000000de1e7e01",
+		deleteTypes: []any{"movie"},
+		torrent:     movieTorrent("Cinderella.1950.1080p.BluRay.x264"),
+		outcome:     tape.RecordDeleted,
+	},
+	{
+		subject:     "00000000000000000000000000000000de1e7e02",
+		deleteTypes: []any{"tv_show", "music"},
+		torrent:     movieTorrent("Cinderella.1950.1080p.BluRay.x264"),
+		outcome:     tape.RecordCompleted,
+	},
+	{
+		subject:     "00000000000000000000000000000000de1e7e03",
+		deleteTypes: []any{"music", "tv_show"},
+		torrent:     movieTorrent("Bluey.S01E02.1080p.WEB.h264"),
+		outcome:     tape.RecordDeleted,
+	},
 }
 
 func deleteContentTypesFlags(deleteTypes []any) Flags {
@@ -118,32 +153,13 @@ func TestTapeReplaysRecordedDeleteContentTypes(t *testing.T) {
 		everyName[number] = name
 	}
 
-	fixtures := []deleteContentTypesFixture{
-		{
-			subject:     "00000000000000000000000000000000de1e7e01",
-			deleteTypes: []any{"movie"},
-			torrent:     movieTorrent("Cinderella.1950.1080p.BluRay.x264"),
-			outcome:     tape.RecordDeleted,
-		},
-		{
-			subject:     "00000000000000000000000000000000de1e7e02",
-			deleteTypes: []any{"tv_show", "music"},
-			torrent:     movieTorrent("Cinderella.1950.1080p.BluRay.x264"),
-			outcome:     tape.RecordCompleted,
-		},
-		{
-			subject:     "00000000000000000000000000000000de1e7e03",
-			deleteTypes: []any{"music", "tv_show"},
-			torrent:     movieTorrent("Bluey.S01E02.1080p.WEB.h264"),
-			outcome:     tape.RecordDeleted,
-		},
-		{
-			subject:     "00000000000000000000000000000000de1e7e04",
-			deleteTypes: everyName,
-			torrent:     movieTorrent("Cinderella.1950.1080p.BluRay.x264"),
-			outcome:     tape.RecordDeleted,
-		},
-	}
+	fixtures := append([]deleteContentTypesFixture{}, crossLanguageDeleteContentTypesFixtures...)
+	fixtures = append(fixtures, deleteContentTypesFixture{
+		subject:     "00000000000000000000000000000000de1e7e04",
+		deleteTypes: everyName,
+		torrent:     movieTorrent("Cinderella.1950.1080p.BluRay.x264"),
+		outcome:     tape.RecordDeleted,
+	})
 
 	recorder := tape.NewRecorder(testDigest, 0, tape.Provenance{Command: "test"})
 	recordDeleteContentTypesFixtures(t, recorder, fixtures)
@@ -173,4 +189,27 @@ func TestTapeReplaysRecordedDeleteContentTypes(t *testing.T) {
 	for _, fixture := range fixtures {
 		require.Equalf(t, fixture.outcome, outcomes[fixture.subject], "%s", fixture.subject)
 	}
+}
+
+// TestTapeRerunDeleteContentTypesGolden generates the cross-language fixture
+// for a non-empty delete_content_types. Go's processor rerun golden and Rust's
+// two tape readers (bitmagnet-tape-rerun and tape_corpus) read these bytes.
+func TestTapeRerunDeleteContentTypesGolden(t *testing.T) {
+	source, err := yamlSourceProvider{rawSourceProvider: coreSourceProvider{}}.source()
+	require.NoError(t, err)
+	digest, err := EffectiveConfigDigest(source, "default")
+	require.NoError(t, err)
+
+	recorder := tape.NewRecorder(digest, 0, tape.Provenance{
+		Command: "go test ./internal/classifier -run TestTapeRerunDeleteContentTypesGolden " +
+			"-update-tape-rerun-delete-content-types",
+		Host:     "fixture",
+		Database: "none (fixtures, not a database)",
+		Notes:    "Generated cross-language fixture: classifications under a non-empty delete_content_types.",
+	})
+	recordDeleteContentTypesFixtures(t, recorder, crossLanguageDeleteContentTypesFixtures)
+
+	generatedAt := time.Date(2026, time.November, 5, 0, 0, 0, 0, time.UTC)
+	requireTapeGolden(t, recorder, tapeRerunDeleteContentTypesDir, generatedAt,
+		*updateTapeRerunDeleteContentTypes, "update-tape-rerun-delete-content-types")
 }

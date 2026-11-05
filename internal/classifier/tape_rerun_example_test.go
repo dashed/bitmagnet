@@ -156,28 +156,45 @@ func TestTapeRerunExampleGolden(t *testing.T) {
 	}
 
 	generatedAt := time.Date(2026, time.August, 12, 0, 0, 0, 0, time.UTC)
-	if *updateTapeRerunExample {
-		if err := recorder.Write(tapeRerunExampleDir, generatedAt); err != nil {
-			t.Fatalf("write tape rerun example: %v", err)
+	requireTapeGolden(t, recorder, tapeRerunExampleDir, generatedAt,
+		*updateTapeRerunExample, "update-tape-rerun-example")
+}
+
+// requireTapeGolden writes the recording to the committed fixture directory
+// when update is set, and otherwise requires the recording to reproduce the
+// committed tape, manifest and provenance byte for byte.
+func requireTapeGolden(
+	t *testing.T,
+	recorder *tape.Recorder,
+	dir string,
+	generatedAt time.Time,
+	update bool,
+	updateFlag string,
+) {
+	t.Helper()
+
+	if update {
+		if err := recorder.Write(dir, generatedAt); err != nil {
+			t.Fatalf("write %s: %v", dir, err)
 		}
 		return
 	}
 
 	actualDir := t.TempDir()
 	if err := recorder.Write(actualDir, generatedAt); err != nil {
-		t.Fatalf("write generated tape rerun example: %v", err)
+		t.Fatalf("write generated %s: %v", dir, err)
 	}
 	for _, name := range []string{tape.TapeFileName, tape.ManifestFileName, tape.ProvenanceFileName} {
-		expected, readErr := os.ReadFile(filepath.Join(tapeRerunExampleDir, name))
+		expected, readErr := os.ReadFile(filepath.Join(dir, name))
 		if readErr != nil {
-			t.Fatalf("read committed %s (regenerate with -update-tape-rerun-example): %v", name, readErr)
+			t.Fatalf("read committed %s (regenerate with -%s): %v", name, updateFlag, readErr)
 		}
 		actual, readErr := os.ReadFile(filepath.Join(actualDir, name))
 		if readErr != nil {
 			t.Fatalf("read generated %s: %v", name, readErr)
 		}
 		if !bytes.Equal(expected, actual) {
-			t.Errorf("tape rerun example %s differs (regenerate with -update-tape-rerun-example)", name)
+			t.Errorf("%s/%s differs (regenerate with -%s)", dir, name, updateFlag)
 		}
 	}
 }
