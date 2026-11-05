@@ -14,9 +14,12 @@ const METRICS_ADDR_ENV: &str = "BITMAGNET_METRICS_ADDR";
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 const REQUEST_BUFFER_SIZE: usize = 8 * 1024;
 /// A connection has 5 s to send its request, or it is closed unanswered, and
-/// 10 s to take its answer, or it is abandoned.
+/// 10 s to take its answer, or it is abandoned. A scrape waits 5 s at most
+/// for the asynchronous metrics, so it answers inside Prometheus' default
+/// 10 s scrape timeout.
 const TIMEOUTS: Timeouts = Timeouts {
     read: Duration::from_secs(5),
+    gather: Duration::from_secs(5),
     write: Duration::from_secs(10),
 };
 /// Where [`maybe_spawn_metrics_server_with_liveness`] serves its check.
@@ -206,8 +209,11 @@ pub async fn maybe_spawn_metrics_server(
 /// process registry with HTTP 200, matching Prometheus custom-collector
 /// failure semantics without caching stale data.
 ///
-/// Scrapes run the gatherer one at a time, so overlapping scrapes, abandoned
-/// ones included, never hold more than one of its database connections.
+/// Scrapes run the gatherer one at a time. A scrape waits 5 s at most for the
+/// families, including any wait behind another scrape's gather; past that it
+/// answers as on a gatherer error, and drops its gather if it had started
+/// one. Dropping a gather cancels it in this process only: a database query
+/// it ran may go on in the server, holding its connection, until it ends.
 pub async fn maybe_spawn_metrics_server_with_async_gatherer<G, Fut, E>(
     gatherer: G,
 ) -> crate::Result<Option<(tokio::task::JoinHandle<()>, SocketAddr)>>
@@ -273,19 +279,21 @@ where
     Ok(Some((handle, bound_addr)))
 }
 
-/// How long a connection may take to send its request, and to take its
-/// answer.
+/// How long a connection may take to send its request, a scrape may wait for
+/// the asynchronous metrics, and a client may take to read its answer.
 #[derive(Debug, Clone, Copy)]
 struct Timeouts {
     read: Duration,
+    gather: Duration,
     write: Duration,
 }
 
 /// What every connection of one listener is served with.
 struct Served<G> {
     gatherer: G,
-    /// Held while the gatherer runs, so scrapes gather one at a time. The
-    /// liveness check never waits on it.
+    /// Held while the gatherer runs, so scrapes gather one at a time. A
+    /// scrape waits on it within its gather timeout; the liveness check never
+    /// waits on it.
     gathering: tokio::sync::Mutex<()>,
     liveness: Option<Arc<LivenessCheck>>,
     timeouts: Timeouts,
@@ -341,7 +349,11 @@ where
     Fut: Future<Output = Result<Vec<prometheus::proto::MetricFamily>, E>>,
     E: Display,
 {
-    let Timeouts { read, write } = served.timeouts;
+    let Timeouts {
+        read,
+        gather,
+        write,
+    } = served.timeouts;
     let mut request = [0_u8; REQUEST_BUFFER_SIZE];
     let bytes_read = tokio::time::timeout(read, stream.read(&mut request))
         .await
@@ -355,14 +367,22 @@ where
 
     let (status_line, content_type, body) = match (target, served.liveness.as_deref()) {
         (Some("/" | "/metrics"), _) => {
-            let gathered = {
+            let gathered = tokio::time::timeout(gather, async {
                 let _gathering = served.gathering.lock().await;
                 (served.gatherer)().await
-            };
+            })
+            .await;
             let extra = match gathered {
-                Ok(families) => families,
-                Err(error) => {
+                Ok(Ok(families)) => families,
+                Ok(Err(error)) => {
                     tracing::warn!(%error, "failed to gather asynchronous metrics");
+                    Vec::new()
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        error = %format_args!("not gathered within {gather:?}"),
+                        "failed to gather asynchronous metrics"
+                    );
                     Vec::new()
                 }
             };
@@ -851,6 +871,111 @@ mod tests {
             }
             assert_eq!(gathers.calls.load(Ordering::SeqCst), 2);
             assert_eq!(gathers.most.load(Ordering::SeqCst), 1);
+
+            handle.abort();
+            assert!(handle.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    /// Scrapes behind a gather that never ends each answer within their
+    /// gather timeout, with the process registry alone, and the check
+    /// answers meanwhile.
+    #[test]
+    fn scrapes_behind_a_gather_that_never_ends_answer_within_the_gather_timeout() {
+        const METRIC_NAME: &str = "bitmagnet_common_metrics_gather_timeout_test_gauge";
+
+        register_int_gauge(METRIC_NAME, "Gather timeout test gauge.").set(13);
+        test_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("ephemeral listener binds");
+            let addr = listener
+                .local_addr()
+                .expect("bound listener has an address");
+            let started = Arc::new(tokio::sync::Notify::new());
+            let gathers = Arc::clone(&started);
+            let handle = spawn_metrics_listener(
+                listener,
+                move || {
+                    let started = Arc::clone(&gathers);
+                    async move {
+                        started.notify_one();
+                        std::future::pending::<
+                            Result<Vec<prometheus::proto::MetricFamily>, std::convert::Infallible>,
+                        >()
+                        .await
+                    }
+                },
+                Some(Arc::new(|| Ok("ok: idle\n".to_owned()))),
+                Timeouts {
+                    gather: Duration::from_millis(200),
+                    ..TIMEOUTS
+                },
+            );
+
+            let first = tokio::spawn(request(addr, "/metrics"));
+            started.notified().await;
+            // Eight more queue behind it. Each waits within its own bound, so
+            // the last answers as soon as the first.
+            let queued = tokio::time::Instant::now();
+            let scrapes: Vec<_> = (0..8)
+                .map(|_| tokio::spawn(request(addr, "/metrics")))
+                .collect();
+            let ok = tokio::time::timeout(Duration::from_secs(1), request(addr, LIVENESS_PATH))
+                .await
+                .expect("the check answers within 1 s while a gather never ends");
+            assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+            assert!(ok.ends_with("\r\n\r\nok: idle\n"), "{ok}");
+            for scrape in std::iter::once(first).chain(scrapes) {
+                let response = tokio::time::timeout_at(queued + Duration::from_secs(1), scrape)
+                    .await
+                    .expect("every scrape answers within 1 s, five gather timeouts")
+                    .expect("the scrape completes");
+                assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                assert!(
+                    response
+                        .lines()
+                        .any(|line| line == format!("{METRIC_NAME} 13")),
+                    "{response}"
+                );
+            }
+
+            handle.abort();
+            assert!(handle.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    /// The listener's own bound: a scrape whose gather never ends answers
+    /// after 5 s, inside Prometheus' default 10 s scrape timeout, with the
+    /// process registry alone.
+    #[test]
+    fn a_scrape_whose_gather_never_ends_answers_after_5_s() {
+        const METRIC_NAME: &str = "bitmagnet_common_metrics_gather_bound_test_gauge";
+
+        let _env_lock = ENV_LOCK.lock().expect("metrics env lock is not poisoned");
+        let _restore = MetricsAddrRestore::set("127.0.0.1:0");
+        register_int_gauge(METRIC_NAME, "Gather bound test gauge.").set(17);
+
+        test_runtime().block_on(async {
+            let (handle, addr) = maybe_spawn_metrics_server_with_async_gatherer(|| {
+                std::future::pending::<
+                    Result<Vec<prometheus::proto::MetricFamily>, std::convert::Infallible>,
+                >()
+            })
+            .await
+            .expect("ephemeral metrics listener binds")
+            .expect("configured metrics listener is enabled");
+
+            let started = tokio::time::Instant::now();
+            let response = tokio::time::timeout(Duration::from_secs(6), request(addr, "/metrics"))
+                .await
+                .expect("the scrape answers within 6 s");
+            let elapsed = started.elapsed();
+            assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            assert!(response
+                .lines()
+                .any(|line| line == format!("{METRIC_NAME} 17")));
 
             handle.abort();
             assert!(handle.await.unwrap_err().is_cancelled());

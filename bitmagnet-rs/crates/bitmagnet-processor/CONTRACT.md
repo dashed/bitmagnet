@@ -1453,6 +1453,47 @@ answer larger than its buffers, so the public path's 10 s is held by the
 constant alone (`TIMEOUTS`); the read timeout of the same constant is tested
 there.
 
+**A gather that never ended (2026-11-05, sole review round 2, low).**
+Behind the gather lock, every later scrape waited for as long as one gather
+hung, such as the batch worker's status query, which has no statement
+timeout: one parked task and socket per scrape, and no answer at all. A
+scrape now waits 5 s at most for the asynchronous metrics, its wait for the
+lock included (`TIMEOUTS.gather`). Past that it answers 200 with the
+process registry alone, as on a gatherer error, and warns `failed to gather
+asynchronous metrics` with `error="not gathered within 5s"`. 5 s is the
+read timeout's value and the most the ingest shadow allows its own gather,
+and it keeps the answer inside Prometheus' default 10 s scrape timeout,
+which our ServiceMonitors leave as it is; the write timeout's 10 s would
+answer after Prometheus has given up. `/livez` never waits on the lock.
+
+A scrape whose own gather runs out drops it, which cancels it in this
+process only. Its query goes on in the server, and sqlx holds its
+connection until the query ends, since it pings a connection it gets back.
+Under a hang that lasts, each later scrape can so hold one more of the
+pool's connections, up to the pool's size; before, the hung gather held one
+and every later scrape waited.
+
+Tests: behind a gather that never ends, with a 200 ms bound, the first
+scrape and eight queued behind it each answer 200 with the process registry
+within 1 s of the eight being sent, and `/livez` answers 200 within 1 s; on
+the public listener, a scrape whose gather never ends answers 200 with the
+process registry after no less than 5 s and within 6 s.
+
+Gates, for this fix and the panic text's (Milestone 14), on PostgreSQL 18.6
+at Goose head 36, with rustc 1.99.1:
+- fmt and workspace clippy (`-D warnings`) are clean;
+- `cargo test --workspace --locked`: 2,122 passed, 0 failed, 113 ignored;
+- `worker_pg` 73, `persist_pg` 2, `writer_load_pg` 1 and `queue_pg` 1 pass.
+
+Mutations: 5, all killed:
+- no gather timeout, killed by the queued scrapes' test alone;
+- the lock taken outside the timeout, so the eight queued scrapes answer one
+  bound after another;
+- the public listener's bound raised to an hour, killed by the public test
+  only (the queued scrapes' test, with its own bound, lets it live);
+- the public bound lowered to 1 s;
+- `/livez` taking the gather lock, killed by the earlier lock test.
+
 The optional move of the flags-off composition onto `spawn_blocking` is not
 done: production and the cutover run a live materializer, which composes
 there already, and no small test can tell the two apart.
