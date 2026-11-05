@@ -951,7 +951,7 @@ of:
 - `hint`: an explicit hint the writer refuses to decode, or a sourced hint without a live resolver (Milestone 10);
 - `ambiguous`: Go's pick among the torrent's associations depends on row order (Milestone 10);
 - `resolver`: an abstaining resolver failure;
-- `conflict`: `WriterLoadError::ConflictingReusableContent`;
+- `conflict`: `WriterLoadError::ConflictingReusableContent`, which no single snapshot produces since Milestone 14's NaN fix;
 - `unsupported`: any other loader or composer limit.
 
 Under organic admission `payload` should stay at 0, because SQL rejects those
@@ -1531,7 +1531,7 @@ for example `... payload: InfoHashes has 101 hashes, not 1 to 100`.
 | `payload`: the composition's workflow or flag backstops (`OrganicWorkflowUnsupported`, `OrganicFlagsUnsupported`, `UnsupportedFlag`, the explicit-admission checks) | unsupported | failed now, however many torrents | `job failed to process: unsupported process_torrent payload: <error>` |
 | `hint`: `AttachHintUnsupported` | deterministic, per torrent | carved out (below) | in a job with nothing else failed: `job failed to process: unsupported process_torrent job: hint: <error> (<column>)` |
 | `ambiguous`: `AmbiguousContentReuse`, `AmbiguousPreservedContentType` | deterministic, per torrent | carved out | as above, `ambiguous: <error>` |
-| `conflict`: `ConflictingReusableContent` | deterministic, whole job | split (below); a single-torrent job fails now | `job failed to process: unsupported process_torrent job: <error>` |
+| `conflict`: `ConflictingReusableContent`, which no single snapshot produces since the NaN fix (below) | deterministic, whole job | split (below); a single-torrent job fails now | `job failed to process: unsupported process_torrent job: <error>` |
 | `unsupported`: the loader bounds (sources per torrent and per job, content associations, the compressed blob, the job's file and byte budgets), blob and negative-value errors, an unknown content type, conflicting attached content, the classifier's own errors, every composer invariant, and a live composition on a runtime thread | deterministic, whole job | split; a single-torrent job fails now | as above |
 | a cancelled composition, a classify pool that cannot start | transient | Go's retry | `job failed to process: <error>` |
 | a database error (unchanged) | transient | Go's retry | `job failed to process: <error>` |
@@ -1685,7 +1685,7 @@ Gates:
   - A 401, from a search or from the key check, still abstains under sole, and the row is untouched.
   - A 401 backlog under sole: three jobs a latched 401 abstains, then a job behind them, with a 100 ms cool-off. With a list of 3 and a 2 s check interval, the worker claims the three, then the job behind (settled `retry`), then idles. Over two more intervals, past the cool-off, it claims none of them again: 3 abstentions, the three rows pending, one full-list warning. With a list of 2 and a 300 ms interval, over 1.5 s it claims the first two once each and the third once per interval, at most 8 claims in all, each one an abstention; the job behind stays pending; one warning.
   - A panic in the handler, from a TMDB transport whose message names a URL with `api_key=k1`: the job takes Go's retry path with `job handler panicked: TMDB request http://tmdb.invalid/3/configuration?api_key=<key>&language=en fell over`, where the sole worker stores `REDACTED` and the organic one `k1`. Nothing is written.
-  - A conflict split: a priority-10 job of two torrents whose source-backed associations reuse `tmdb:42`, whose popularity is NaN. The sole worker splits it (split `conflict` 1), writing nothing. Run alone, each torrent is persisted with its association to `tmdb:42`, asking TMDB nothing. Counts: `processed` 3; three jobs in all.
+  - Reused content with NaN floats: a priority-10 job of two torrents whose source-backed associations reuse `tmdb:42`, whose popularity and vote average are NaN. The organic worker and the sole worker each process it whole, attaching both torrents to `tmdb:42`, the NaN kept, and asking TMDB nothing. Counts: `processed` 1, no sole series; one job in all.
 - **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
   - fmt and workspace clippy (`-D warnings`) are clean;
   - `cargo test --workspace --locked`: 2,109 passed, 0 failed, 108 ignored;
@@ -1725,7 +1725,6 @@ Known differences from Go:
 
 Known limits:
 - **A redo after a failed settle can carve twice.** Go's retry job for carved torrents is published before the persist, on its own statement. If the job's settle then fails, the job is claimed again and its torrents carved again. While the first retry job is still pending, `ON CONFLICT DO NOTHING` keeps it. Once it has already failed, a second one is inserted and fails in turn: one extra failed row, and the carved and failed counters count those torrents twice. No torrent is lost. Go publishes its classifier failures' retry job the same way.
-- **A conflict needs a NaN.** The loader hydrates every reusable association's content from one row per key, so two torrents reusing one key can only conflict when that row compares unequal to itself: a NaN `popularity` or `vote_average` (`float8`, decoded to `f32`, where NaN differs from NaN). Such a job is split rather than processed whole, beside Go abstained and counted `conflict`; each torrent, run alone, is persisted as Go would. The split test above relies on it.
 
 **Review round (2026-11-05).** The sole review found one medium and three
 low issues, and three surviving mutants that were not equivalent. As the
@@ -1734,7 +1733,7 @@ lead decided:
 - **`--sole` took the organic default bound, 0 (low).** It now refuses to start without an explicit `--organic-max-priority` (see "The switch").
 - **A panic's text was stored unredacted (low).** The queue built `job handler panicked: <message>` after the worker's redaction. The worker now catches the panic itself (see "Redaction").
 - **A redo after a failed settle can carve twice (low).** As in Go; no change, recorded as a known limit above.
-- **Surviving mutants.** The TMDB configuration and the sole counters were wired inside `main()`: they are now `tmdb_config` and `sole_metrics`, and tested. The split counter's `reason` had no end-to-end test with `conflict`: the NaN split above. The fourth survivor, a disabled client that does not latch, is equivalent.
+- **Surviving mutants.** The TMDB configuration and the sole counters were wired inside `main()`: they are now `tmdb_config` and `sole_metrics`, and tested. The split counter's `reason` had no test with `conflict`: first a NaN split did it, end to end, and since the NaN fix (below) a unit test does. The fourth survivor, a disabled client that does not latch, is equivalent.
 
 Gates:
 - **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
@@ -1750,3 +1749,22 @@ Gates:
   - `--sole` without a bound is accepted; the TMDB configuration drops the key-check retry or the base URL; the sole counters are always or never registered;
   - a panic is left to the queue, caught but not redacted, or stored with another text;
   - the split counter's `reason` is fixed at `unsupported`.
+
+**NaN floats (2026-11-05, after the review round).** The loader hydrates
+every reusable association's content from one row per key, in one
+snapshot, so two torrents reusing a key could only conflict when that row
+compared unequal to itself: a NaN `popularity` or `vote_average`
+(PostgreSQL's `float8` stores `'NaN'`; decoded to `f32`, NaN differs from
+NaN under `Content`'s derived equality). Go reuses the row whatever it
+holds. Such a job was split under sole, and abstained as `conflict` beside
+Go. The `ConflictingReusableContent` check now compares the two copies field
+by field (`same_reusable_content`), as the derived equality does, except
+that NaN equals NaN; `0.0` still equals `-0.0`. Nothing else that compares
+`Content` changes. So such a job is processed whole, under every admission,
+and no single snapshot produces a conflict any more; the check stays, as an
+invariant.
+
+Gates:
+- **Unit** (`src/writer_load.rs`): two torrents' copies of one row agree as read, with NaN popularity, NaN vote average, both, and with `0.0` against `-0.0`; they conflict on NaN against a number, NaN against none, a number against none, two different numbers, a NaN copy with another field changed, and a different vote count.
+- **Unit** (`src/worker.rs`): a split is counted `processed` and by its reason, `conflict` twice and `unsupported` once, which kills the fixed-label mutant without a conflicting snapshot.
+- **Migration-backed** (`tests/worker_pg.rs`): the job reusing content with NaN floats, above, under the organic and the sole admission.

@@ -2098,6 +2098,48 @@ mod tests {
         );
     }
 
+    /// A split is counted `processed`, and by its refusal's reason: a
+    /// conflict, which no single snapshot produces, as well as an
+    /// unsupported job.
+    #[tokio::test]
+    async fn a_split_is_counted_by_its_reason() {
+        let registry = prometheus::Registry::new();
+        let jobs = register_worker_metrics(&registry).unwrap();
+        let sole = register_sole_metrics(&registry).unwrap();
+        let worker = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig::default(),
+        )
+        .with_metrics(jobs.clone())
+        .with_sole_metrics(sole.clone());
+        let job = DequeuedJob {
+            id: "job".to_owned(),
+            fingerprint: String::new(),
+            queue: bitmagnet_queue::PROCESS_TORRENT.to_owned(),
+            original_status: bitmagnet_queue::QueueJobStatus::Pending,
+            payload: String::new(),
+            retries: 0,
+            max_retries: 2,
+            priority: 0,
+        };
+        for reason in [
+            AbstainReason::Conflict,
+            AbstainReason::Unsupported,
+            AbstainReason::Conflict,
+        ] {
+            let notes = JobNotes::default();
+            let _ = notes.refused.set(reason);
+            let split = AdmittedConsumeOutcome::Split {
+                job: job.clone(),
+                children: Vec::new(),
+            };
+            assert!(!worker.observe(&split, &notes));
+        }
+        assert_eq!(sole.split.with_label_values(&["conflict"]).get(), 2);
+        assert_eq!(sole.split.with_label_values(&["unsupported"]).get(), 1);
+        assert_eq!(jobs.with_label_values(&["processed", ""]).get(), 3);
+    }
+
     #[test]
     fn handler_failures_carry_go_prefix() {
         assert_eq!(

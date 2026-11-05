@@ -7411,96 +7411,61 @@ async fn a_sole_worker_redacts_the_api_key_in_a_panic() {
     }
 }
 
-/// Two torrents whose source-backed associations reuse one content row
-/// conflict only if that row compares unequal to itself, as a NaN popularity
-/// does (`float8` stores it). The queue's only consumer splits the job,
-/// counted `conflict`, and each torrent then runs alone.
+/// Two torrents of a job reusing one content row whose popularity and vote
+/// average are NaN (`float8` stores it). Both copies are the same row, so the
+/// job is processed whole, beside Go and under sole, attaching both torrents
+/// to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_sole_worker_splits_a_job_whose_reused_content_conflicts() {
+async fn a_job_reusing_content_with_nan_floats_is_processed_whole() {
     let pool = connect().await;
-    seed_tmdb_fixture(&pool).await;
-    for hash in [HASH_LOCAL, HASH_UNKNOWN] {
-        seed_association(&pool, hash, "movie", Some("tmdb"), Some("42")).await;
-    }
-    sqlx::query(
-        "UPDATE content SET popularity = 'NaN' \
-         WHERE type = 'movie' AND source = 'tmdb' AND id = '42'",
-    )
-    .execute(&pool)
-    .await
-    .expect("a NaN popularity");
-    let id = enqueue_raw_at(
-        &pool,
-        &format!(r#"{{"InfoHashes":["{HASH_LOCAL}","{HASH_UNKNOWN}"]}}"#),
-        10,
-    )
-    .await;
-    let image_before = live_image(&pool).await;
-    let tmdb = FakeTmdb::new(Vec::new());
-    let (metrics, sole, registry) = sole_metrics();
-    let worker = sole_worker(&pool, &tmdb, 20)
-        .with_metrics(metrics.clone())
-        .with_sole_metrics(sole);
-
-    let outcome = worker.run_once().await.unwrap();
-    let AdmittedConsumeOutcome::Split { job, children } = outcome else {
-        panic!("expected a split, got {outcome:?}");
-    };
-    assert_eq!(job.id, id);
-    assert_eq!(children.len(), 2);
-    let expected = split_children(&[HASH_LOCAL, HASH_UNKNOWN]);
-    assert_eq!(
-        other_jobs(&pool, &id).await,
-        expected
-            .values()
-            .map(|job| (job.fingerprint.clone(), ("pending".to_owned(), 0, 2, 0)))
-            .collect()
-    );
-    assert_eq!(live_image(&pool).await, image_before);
-    assert_eq!(
-        sole_counts(&registry),
-        BTreeMap::from([("split/conflict".to_owned(), 1)])
-    );
-
-    // Each runs alone.
-    let mut settled = BTreeMap::new();
-    for _ in 0..2 {
-        match worker.run_once().await.unwrap() {
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
-                settled.insert(job.fingerprint, "processed".to_owned());
-            }
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error }) => {
-                settled.insert(job.fingerprint, error);
-            }
-            other => panic!("expected a settled child, got {other:?}"),
+    for sole in [false, true] {
+        seed_tmdb_fixture(&pool).await;
+        for hash in [HASH_LOCAL, HASH_UNKNOWN] {
+            seed_association(&pool, hash, "movie", Some("tmdb"), Some("42")).await;
         }
+        sqlx::query(
+            "UPDATE content SET popularity = 'NaN', vote_average = 'NaN' \
+             WHERE type = 'movie' AND source = 'tmdb' AND id = '42'",
+        )
+        .execute(&pool)
+        .await
+        .expect("NaN floats");
+        let id = enqueue_raw_at(
+            &pool,
+            &format!(r#"{{"InfoHashes":["{HASH_LOCAL}","{HASH_UNKNOWN}"]}}"#),
+            10,
+        )
+        .await;
+        let tmdb = FakeTmdb::new(Vec::new());
+        let (metrics, sole_counters, registry) = sole_metrics();
+        let worker = if sole {
+            sole_worker(&pool, &tmdb, 20).with_sole_metrics(sole_counters)
+        } else {
+            tmdb_worker_with(&pool, &tmdb, 1, organic_config(20))
+        }
+        .with_metrics(metrics.clone());
+
+        let outcome = worker.run_once().await.unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) if job.id == id
+            ),
+            "sole {sole}: {outcome:?}"
+        );
+        let image = live_image(&pool).await;
+        assert!(attached(&image, HASH_LOCAL, "\"42\""), "{image:#?}");
+        assert!(attached(&image, HASH_UNKNOWN, "\"42\""), "{image:#?}");
+        assert!(
+            image
+                .iter()
+                .any(|row| row.starts_with("content ") && row.contains("\"popularity\": \"NaN\"")),
+            "{image:#?}"
+        );
+        assert!(tmdb.asked().is_empty(), "{:?}", tmdb.asked());
+        assert_eq!(metrics.with_label_values(&["processed", ""]).get(), 1);
+        assert_eq!(sole_counts(&registry), BTreeMap::new());
+        assert_eq!(queue_job_count(&pool).await, 1);
     }
-    assert_eq!(
-        settled,
-        BTreeMap::from([
-            (
-                expected[HASH_LOCAL].fingerprint.clone(),
-                "processed".to_owned()
-            ),
-            (
-                expected[HASH_UNKNOWN].fingerprint.clone(),
-                "processed".to_owned()
-            ),
-        ])
-    );
-    let image = live_image(&pool).await;
-    assert!(attached(&image, HASH_LOCAL, "\"42\""), "{image:#?}");
-    assert!(attached(&image, HASH_UNKNOWN, "\"42\""), "{image:#?}");
-    assert!(tmdb.asked().is_empty(), "{:?}", tmdb.asked());
-    assert_eq!(metrics.with_label_values(&["processed", ""]).get(), 3);
-    assert_eq!(
-        sole_counts(&registry),
-        BTreeMap::from([("split/conflict".to_owned(), 1)])
-    );
-    assert!(matches!(
-        worker.run_once().await.unwrap(),
-        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
-    ));
-    assert_eq!(queue_job_count(&pool).await, 3);
 }
