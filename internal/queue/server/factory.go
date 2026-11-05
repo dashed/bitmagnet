@@ -41,6 +41,15 @@ func New(p Params) Result {
 					if err != nil {
 						return err
 					}
+					standby, err := selectStandbyQueues(
+						p.Handlers,
+						disabled,
+						p.Config.StandbyQueues,
+						p.Config.StandbyLag,
+					)
+					if err != nil {
+						return err
+					}
 					// pool, err := p.PgxPool.Get()
 					// if err != nil {
 					// 	return err
@@ -50,6 +59,7 @@ func New(p Params) Result {
 						return err
 					}
 					logDisabledQueues(logger, disabled)
+					logStandbyQueues(logger, p.Config.StandbyQueues, p.Config.StandbyLag)
 					handlers, err := realizeHandlers(enabled)
 					if err != nil {
 						return err
@@ -58,9 +68,11 @@ func New(p Params) Result {
 						stopped: stopped,
 						query:   query,
 						// pool:       pool,
-						handlers:   handlers,
-						gcInterval: time.Minute * 10,
-						logger:     logger,
+						handlers:      handlers,
+						standbyQueues: standby,
+						standbyLag:    p.Config.StandbyLag,
+						gcInterval:    time.Minute * 10,
+						logger:        logger,
 					}
 					// todo: Fix!
 					//nolint:contextcheck

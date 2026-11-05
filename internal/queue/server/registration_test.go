@@ -5,10 +5,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestResolveHandlersPreservesOrderAndDoesNotRealizeDisabled(t *testing.T) {
@@ -217,5 +219,139 @@ func testRegistration(name string, getCalls map[string]int) RegisteredHandler {
 
 			return handler.Handler{Queue: name}, nil
 		}),
+	}
+}
+
+func TestSelectStandbyQueuesReturnsTheStandbySet(t *testing.T) {
+	t.Parallel()
+
+	getCalls := make(map[string]int)
+	registrations := []RegisteredHandler{
+		testRegistration("first", getCalls),
+		testRegistration("standby", getCalls),
+		testRegistration("disabled", getCalls),
+	}
+
+	got, err := selectStandbyQueues(registrations, []string{"disabled"}, []string{"standby"}, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("selectStandbyQueues returned error: %v", err)
+	}
+
+	if want := map[string]struct{}{"standby": {}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("standby set = %v, want %v", got, want)
+	}
+
+	if len(getCalls) != 0 {
+		t.Fatalf("standby selection realized handler factories: %v", getCalls)
+	}
+}
+
+func TestSelectStandbyQueuesDefaultIsEmpty(t *testing.T) {
+	t.Parallel()
+
+	registrations := []RegisteredHandler{testRegistration("first", make(map[string]int))}
+	defaults := NewDefaultConfig()
+
+	got, err := selectStandbyQueues(registrations, nil, defaults.StandbyQueues, defaults.StandbyLag)
+	if err != nil {
+		t.Fatalf("selectStandbyQueues returned error: %v", err)
+	}
+
+	if len(got) != 0 {
+		t.Fatalf("default standby set = %v, want empty", got)
+	}
+}
+
+func TestSelectStandbyQueuesRejectsInvalidConfig(t *testing.T) {
+	t.Parallel()
+
+	const blank = "standby_queues contains a blank queue name"
+
+	tests := []struct {
+		name     string
+		disabled []string
+		standby  []string
+		lag      time.Duration
+		wantErr  string
+	}{
+		{name: "blank", standby: []string{""}, lag: time.Minute, wantErr: blank},
+		{name: "whitespace", standby: []string{" \t"}, lag: time.Minute, wantErr: blank},
+		{
+			name:    "duplicate",
+			standby: []string{"first", "first"},
+			lag:     time.Minute,
+			wantErr: `standby_queues contains duplicate queue "first"`,
+		},
+		{
+			name:    "unknown",
+			standby: []string{"missing"},
+			lag:     time.Minute,
+			wantErr: `standby_queues contains unknown queue "missing"`,
+		},
+		{
+			name:     "disabled and standby",
+			disabled: []string{"second"},
+			standby:  []string{"second"},
+			lag:      time.Minute,
+			wantErr:  `queue "second" is in both queue_server.disabled_queues and queue_server.standby_queues`,
+		},
+		{
+			name:    "zero lag",
+			standby: []string{"first"},
+			lag:     0,
+			wantErr: "standby_lag must be positive, got 0s",
+		},
+		{
+			name:    "negative lag",
+			standby: []string{"first"},
+			lag:     -time.Minute,
+			wantErr: "standby_lag must be positive, got -1m0s",
+		},
+		{name: "zero lag without standby queues", lag: 0, wantErr: "standby_lag must be positive"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			getCalls := make(map[string]int)
+			registrations := []RegisteredHandler{
+				testRegistration("first", getCalls),
+				testRegistration("second", getCalls),
+			}
+
+			_, err := selectStandbyQueues(registrations, tt.disabled, tt.standby, tt.lag)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("selectStandbyQueues error = %v, want containing %q", err, tt.wantErr)
+			}
+
+			if len(getCalls) != 0 {
+				t.Fatalf("handler factories were realized before validation failed: %v", getCalls)
+			}
+		})
+	}
+}
+
+func TestLogStandbyQueuesWritesOneLinePerQueue(t *testing.T) {
+	t.Parallel()
+
+	core, logs := observer.New(zap.InfoLevel)
+	logStandbyQueues(zap.New(core).Sugar(), []string{"process_torrent", "blob_migration"}, 15*time.Minute)
+
+	entries := logs.AllUntimed()
+	if len(entries) != 2 {
+		t.Fatalf("logged %d entries, want 2: %v", len(entries), entries)
+	}
+
+	for i, queueName := range []string{"process_torrent", "blob_migration"} {
+		entry := entries[i]
+		if entry.Level != zap.InfoLevel || entry.Message != "queue handler on standby" {
+			t.Fatalf("entry %d = %s %q, want info %q", i, entry.Level, entry.Message, "queue handler on standby")
+		}
+
+		want := map[string]any{"queue": queueName, "lag": "15m0s"}
+		if got := entry.ContextMap(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("entry %d fields = %v, want %v", i, got, want)
+		}
 	}
 }
