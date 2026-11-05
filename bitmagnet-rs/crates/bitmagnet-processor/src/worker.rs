@@ -119,6 +119,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -766,32 +767,34 @@ impl ProcessTorrentWorker {
     /// Run `job`; on a refusal, record its reason in `notes`.
     ///
     /// As the queue's only consumer, every error text it stores has its
-    /// `api_key` query values redacted ([`redact_api_key`]).
+    /// `api_key` query values redacted ([`redact_api_key`]), a panic's too:
+    /// the panic is caught here, with the queue's own text, rather than by
+    /// the queue, which stores what it catches as it is.
     async fn handle(
         &self,
         job: DequeuedJob,
         admission: ProcessTorrentAdmission,
         notes: &JobNotes,
     ) -> JobVerdict {
-        let verdict = match tokio::time::timeout(
-            self.config.job_timeout,
-            self.process(&job, admission, notes),
-        )
-        .await
-        {
-            Ok(Ok(verdict)) => verdict,
-            Ok(Err(Refusal::Abstain(reason, text))) => {
+        let processed = AssertUnwindSafe(self.process(&job, admission, notes)).catch_unwind();
+        let verdict = match tokio::time::timeout(self.config.job_timeout, processed).await {
+            Ok(Ok(Ok(verdict))) => verdict,
+            Ok(Ok(Err(Refusal::Abstain(reason, text)))) => {
                 let _ = notes.refused.set(reason);
                 JobVerdict::Abstain(text)
             }
-            Ok(Err(Refusal::Fail(reason, text))) => {
+            Ok(Ok(Err(Refusal::Fail(reason, text)))) => {
                 let _ = notes.refused.set(reason);
                 JobVerdict::FailNow(text)
             }
-            Ok(Err(Refusal::Split(reason, jobs))) => {
+            Ok(Ok(Err(Refusal::Split(reason, jobs)))) => {
                 let _ = notes.refused.set(reason);
                 JobVerdict::Split(jobs)
             }
+            Ok(Err(payload)) => JobVerdict::Fail(format!(
+                "job handler panicked: {}",
+                panic_message(&*payload)
+            )),
             Err(_) => JobVerdict::Fail(format!(
                 "job exceeded its {} timeout: context deadline exceeded",
                 go_duration(self.config.job_timeout)
@@ -1425,6 +1428,15 @@ fn redact_api_key(text: &str) -> String {
     }
     redacted.push_str(rest);
     redacted
+}
+
+/// A panic payload's text, as the queue renders it.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
 }
 
 /// `verdict` with the error it stores redacted ([`redact_api_key`]) for the

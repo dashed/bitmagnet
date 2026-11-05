@@ -3767,9 +3767,9 @@ fn tmdb_worker_with(
 
 /// [`tmdb_worker_with`] whose TMDB client retries a failed key check after
 /// `key_check_retry`, as the binary's does under `--sole`.
-fn tmdb_worker_retrying(
+fn tmdb_worker_retrying<T: Transport + 'static>(
     pool: &PgPool,
-    tmdb: &Arc<FakeTmdb>,
+    tmdb: &Arc<T>,
     parallelism: usize,
     worker_config: ProcessTorrentWorkerConfig,
     key_check_retry: Option<KeyCheckRetry>,
@@ -7361,4 +7361,146 @@ async fn a_sole_worker_past_its_exclusion_list_sleeps_instead_of_looping() {
     );
     assert_eq!(job_row(&pool, &behind).await.status, "pending");
     assert_eq!(capture.full_warnings(), 1, "{}", capture.text());
+}
+
+/// TMDB whose every request panics, naming a request URL with an API key, as
+/// a panic deep in an HTTP stack might.
+struct PanickingTmdb;
+
+#[async_trait]
+impl Transport for PanickingTmdb {
+    async fn execute(&self, _url: &Url) -> Result<HttpResponse, String> {
+        panic!("TMDB request http://tmdb.invalid/3/configuration?api_key=k1&language=en fell over")
+    }
+}
+
+/// A panic in the job's handler takes Go's retry path with the queue's text.
+/// The queue's only consumer stores it with the API key redacted, as every
+/// other error it stores; beside Go it is stored as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_sole_worker_redacts_the_api_key_in_a_panic() {
+    let pool = connect().await;
+    for (config, key) in [(organic_config(0), "k1"), (sole_config(0), "REDACTED")] {
+        seed_tmdb_fixture(&pool).await;
+        let id = enqueue_raw(&pool, &format!(r#"{{"InfoHashes":["{HASH_FOUND}"]}}"#)).await;
+        let image_before = live_image(&pool).await;
+        let worker = tmdb_worker_retrying(&pool, &Arc::new(PanickingTmdb), 1, config, None);
+        let outcome = worker.run_once().await.unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { job, .. })
+                    if job.id == id
+            ),
+            "{outcome:?}"
+        );
+        let row = job_row(&pool, &id).await;
+        assert_eq!(row.status, "retry");
+        assert_eq!(
+            row.error.as_deref(),
+            Some(
+                format!(
+                    "job handler panicked: TMDB request \
+                     http://tmdb.invalid/3/configuration?api_key={key}&language=en fell over"
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(live_image(&pool).await, image_before);
+    }
+}
+
+/// Two torrents whose source-backed associations reuse one content row
+/// conflict only if that row compares unequal to itself, as a NaN popularity
+/// does (`float8` stores it). The queue's only consumer splits the job,
+/// counted `conflict`, and each torrent then runs alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_sole_worker_splits_a_job_whose_reused_content_conflicts() {
+    let pool = connect().await;
+    seed_tmdb_fixture(&pool).await;
+    for hash in [HASH_LOCAL, HASH_UNKNOWN] {
+        seed_association(&pool, hash, "movie", Some("tmdb"), Some("42")).await;
+    }
+    sqlx::query(
+        "UPDATE content SET popularity = 'NaN' \
+         WHERE type = 'movie' AND source = 'tmdb' AND id = '42'",
+    )
+    .execute(&pool)
+    .await
+    .expect("a NaN popularity");
+    let id = enqueue_raw_at(
+        &pool,
+        &format!(r#"{{"InfoHashes":["{HASH_LOCAL}","{HASH_UNKNOWN}"]}}"#),
+        10,
+    )
+    .await;
+    let image_before = live_image(&pool).await;
+    let tmdb = FakeTmdb::new(Vec::new());
+    let (metrics, sole, registry) = sole_metrics();
+    let worker = sole_worker(&pool, &tmdb, 20)
+        .with_metrics(metrics.clone())
+        .with_sole_metrics(sole);
+
+    let outcome = worker.run_once().await.unwrap();
+    let AdmittedConsumeOutcome::Split { job, children } = outcome else {
+        panic!("expected a split, got {outcome:?}");
+    };
+    assert_eq!(job.id, id);
+    assert_eq!(children.len(), 2);
+    let expected = split_children(&[HASH_LOCAL, HASH_UNKNOWN]);
+    assert_eq!(
+        other_jobs(&pool, &id).await,
+        expected
+            .values()
+            .map(|job| (job.fingerprint.clone(), ("pending".to_owned(), 0, 2, 0)))
+            .collect()
+    );
+    assert_eq!(live_image(&pool).await, image_before);
+    assert_eq!(
+        sole_counts(&registry),
+        BTreeMap::from([("split/conflict".to_owned(), 1)])
+    );
+
+    // Each runs alone.
+    let mut settled = BTreeMap::new();
+    for _ in 0..2 {
+        match worker.run_once().await.unwrap() {
+            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
+                settled.insert(job.fingerprint, "processed".to_owned());
+            }
+            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error }) => {
+                settled.insert(job.fingerprint, error);
+            }
+            other => panic!("expected a settled child, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        settled,
+        BTreeMap::from([
+            (
+                expected[HASH_LOCAL].fingerprint.clone(),
+                "processed".to_owned()
+            ),
+            (
+                expected[HASH_UNKNOWN].fingerprint.clone(),
+                "processed".to_owned()
+            ),
+        ])
+    );
+    let image = live_image(&pool).await;
+    assert!(attached(&image, HASH_LOCAL, "\"42\""), "{image:#?}");
+    assert!(attached(&image, HASH_UNKNOWN, "\"42\""), "{image:#?}");
+    assert!(tmdb.asked().is_empty(), "{:?}", tmdb.asked());
+    assert_eq!(metrics.with_label_values(&["processed", ""]).get(), 3);
+    assert_eq!(
+        sole_counts(&registry),
+        BTreeMap::from([("split/conflict".to_owned(), 1)])
+    );
+    assert!(matches!(
+        worker.run_once().await.unwrap(),
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
+    ));
+    assert_eq!(queue_job_count(&pool).await, 3);
 }

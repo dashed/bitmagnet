@@ -1630,7 +1630,11 @@ retry path. A 401 and a disabled client still latch.
 **Redaction.** Under sole every stored error (`Fail` and `FailNow`) has the
 value of each `api_key` query parameter replaced by `REDACTED`, with Go's
 M2c pattern `([?&]api_key=)[^&#"\s]*`. The Rust client never renders a
-request URL, so this is a backstop.
+request URL, so this is a backstop. A panic in the job's handler is caught
+by the worker rather than by the queue, which stores what it catches as it
+is. It takes Go's retry path with the queue's text, `job handler panicked:
+<message>`, now redacted like any other error. Under the other admissions
+the text is stored as before.
 
 **Metrics.** `bitmagnet_process_torrent_worker_jobs_total` is unchanged: a
 job failed at once is `outcome="failed"`, and a split job, a job with
@@ -1680,6 +1684,8 @@ Gates:
   - Transient: a transport error whose text carries `api_key=test-key`, and a key check answering 500. The organic worker abstains; the sole worker settles retry, retry, then failed at max retries, each with Go's backoff and the same redacted error, making the failing call again on every run. No sole failure is counted. In a two-torrent job, the transport error fails only its torrent: the other is persisted and Go's retry job carries the failed hash.
   - A 401, from a search or from the key check, still abstains under sole, and the row is untouched.
   - A 401 backlog under sole: three jobs a latched 401 abstains, then a job behind them, with a 100 ms cool-off. With a list of 3 and a 2 s check interval, the worker claims the three, then the job behind (settled `retry`), then idles. Over two more intervals, past the cool-off, it claims none of them again: 3 abstentions, the three rows pending, one full-list warning. With a list of 2 and a 300 ms interval, over 1.5 s it claims the first two once each and the third once per interval, at most 8 claims in all, each one an abstention; the job behind stays pending; one warning.
+  - A panic in the handler, from a TMDB transport whose message names a URL with `api_key=k1`: the job takes Go's retry path with `job handler panicked: TMDB request http://tmdb.invalid/3/configuration?api_key=<key>&language=en fell over`, where the sole worker stores `REDACTED` and the organic one `k1`. Nothing is written.
+  - A conflict split: a priority-10 job of two torrents whose source-backed associations reuse `tmdb:42`, whose popularity is NaN. The sole worker splits it (split `conflict` 1), writing nothing. Run alone, each torrent is persisted with its association to `tmdb:42`, asking TMDB nothing. Counts: `processed` 3; three jobs in all.
 - **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
   - fmt and workspace clippy (`-D warnings`) are clean;
   - `cargo test --workspace --locked`: 2,109 passed, 0 failed, 108 ignored;
@@ -1716,3 +1722,31 @@ Known differences from Go:
 - **Failing now.** Go has no "fail now": every handler error takes its retries. Sole fails at once what no retry would change.
 - **Unsupported payloads.** Go may process a payload outside the organic admission (an upper-case hash, more than 100 hashes, a custom workflow or flags). Sole fails it. Go settles an empty `InfoHashes` as processed; sole fails it. The 7-day production census found no such payload.
 - **Error texts.** The texts of the resolver failures that abstain beside Go are Rust's own, not Go's.
+
+Known limits:
+- **A redo after a failed settle can carve twice.** Go's retry job for carved torrents is published before the persist, on its own statement. If the job's settle then fails, the job is claimed again and its torrents carved again. While the first retry job is still pending, `ON CONFLICT DO NOTHING` keeps it. Once it has already failed, a second one is inserted and fails in turn: one extra failed row, and the carved and failed counters count those torrents twice. No torrent is lost. Go publishes its classifier failures' retry job the same way.
+- **A conflict needs a NaN.** The loader hydrates every reusable association's content from one row per key, so two torrents reusing one key can only conflict when that row compares unequal to itself: a NaN `popularity` or `vote_average` (`float8`, decoded to `f32`, where NaN differs from NaN). Such a job is split rather than processed whole, beside Go abstained and counted `conflict`; each torrent, run alone, is persisted as Go would. The split test above relies on it.
+
+**Review round (2026-11-05).** The sole review found one medium and three
+low issues, and three surviving mutants that were not equivalent. As the
+lead decided:
+- **A 401 backlog could spin the loop (medium).** With Go off, an abstention chained straight to the next claim, and past `max_excluded` the list evicted rows the next claim took again, so the claims cycled without end and never reached the rows behind. Under sole an exclusion now lasts for the process and a full list idles instead (see "A 401" above).
+- **`--sole` took the organic default bound, 0 (low).** It now refuses to start without an explicit `--organic-max-priority` (see "The switch").
+- **A panic's text was stored unredacted (low).** The queue built `job handler panicked: <message>` after the worker's redaction. The worker now catches the panic itself (see "Redaction").
+- **A redo after a failed settle can carve twice (low).** As in Go; no change, recorded as a known limit above.
+- **Surviving mutants.** The TMDB configuration and the sole counters were wired inside `main()`: they are now `tmdb_config` and `sole_metrics`, and tested. The split counter's `reason` had no end-to-end test with `conflict`: the NaN split above. The fourth survivor, a disabled client that does not latch, is equivalent.
+
+Gates:
+- **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
+  - fmt and workspace clippy (`-D warnings`) are clean;
+  - `cargo test --workspace --locked`: 2,116 passed, 0 failed, 113 ignored;
+  - `worker_pg` 73, `persist_pg` 2, `writer_load_pg` 1 and `queue_pg` 1 pass.
+- The test with a list of 2 and three stuck jobs claimed 7 times in each of three runs, against its bound of 8; with the review's spinning loop, a 30 s interval saw more than 20 abstentions in 2 s.
+- **Mutations:** 20, all killed (the listener's four are in Milestone 13):
+  - under sole, an exclusion expires, or a full list evicts its oldest entry; the sole worker excludes as beside Go, or the worker beside Go as under sole;
+  - an abstention the list could not record does not sleep, every abstention sleeps, or the list records one entry past its cap;
+  - the full-list warning is never or always logged;
+  - an empty poll does not sleep (killed by the liveness test), or a failed poll does not sleep. The second survived the first run: the unit test above was added for it;
+  - `--sole` without a bound is accepted; the TMDB configuration drops the key-check retry or the base URL; the sole counters are always or never registered;
+  - a panic is left to the queue, caught but not redacted, or stored with another text;
+  - the split counter's `reason` is fixed at `unsupported`.
