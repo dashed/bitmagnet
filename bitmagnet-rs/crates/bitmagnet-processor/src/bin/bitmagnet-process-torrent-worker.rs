@@ -35,7 +35,7 @@ use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
     register_blocking_failure_metrics, register_progress_metrics, register_sole_metrics,
     register_tmdb_request_metrics, register_worker_metrics, CountingTransport, Materializer,
-    ProcessTorrentWorker, ProcessTorrentWorkerConfig,
+    ProcessTorrentWorker, ProcessTorrentWorkerConfig, SoleMetrics,
 };
 use bitmagnet_queue::{QueueStore, PROCESS_TORRENT};
 use bitmagnet_resolver::LiveContentResolver;
@@ -169,8 +169,8 @@ struct Args {
     /// Be the queue's only consumer: claim every payload up to
     /// `--organic-max-priority`, and carve out, split or fail what the worker
     /// cannot process instead of leaving it to Go. Requires
-    /// `--admit-organic`. For no priority bound, pass
-    /// `--organic-max-priority 2147483647`.
+    /// `--admit-organic` and an explicit `--organic-max-priority`: for no
+    /// priority bound, pass `2147483647`.
     #[arg(long, env = "BITMAGNET_PROCESS_TORRENT_WORKER_SOLE")]
     sole: bool,
 }
@@ -237,11 +237,8 @@ async fn main() -> Result<()> {
         Arc::new(blocking_manager.clone()),
         blocking_manager.max_flush_wait(),
     );
-    if args.sole {
-        worker = worker.with_sole_metrics(
-            register_sole_metrics(bitmagnet_common::metrics::registry())
-                .context("registering sole metrics")?,
-        );
+    if let Some(sole) = sole_metrics(&args, bitmagnet_common::metrics::registry())? {
+        worker = worker.with_sole_metrics(sole);
     }
     // Built armed `starting`: the loop must poll within the slack of `new`.
     let liveness = worker.liveness();
@@ -310,11 +307,7 @@ fn materializer(args: &Args, pool: &PgPool) -> Result<Materializer> {
         .context("--admit-flags-on requires a TMDB API key")?;
     // Go validates the key lazily, on the first TMDB call, and so does the
     // client: a process that never reaches TMDB never calls it.
-    let config = TmdbConfig {
-        base_url: args.tmdb_base_url.clone(),
-        key_check_retry: key_check_retry(args),
-        ..TmdbConfig::new(api_key.0.as_str())
-    };
+    let config = tmdb_config(args, api_key);
     // Counts every HTTP attempt by endpoint and outcome: each retry of a
     // transport error, and the key check, too.
     let requests = register_tmdb_request_metrics(bitmagnet_common::metrics::registry())
@@ -331,6 +324,24 @@ fn materializer(args: &Args, pool: &PgPool) -> Result<Materializer> {
     );
     Materializer::from_core_with_resolver(Arc::new(resolver), tokio::runtime::Handle::current())
         .context("compiling embedded classifier")
+}
+
+/// Go's TMDB defaults, with `--tmdb-base-url` and, with `--sole`, the key
+/// check's retry.
+fn tmdb_config(args: &Args, api_key: &TmdbApiKey) -> TmdbConfig {
+    TmdbConfig {
+        base_url: args.tmdb_base_url.clone(),
+        key_check_retry: key_check_retry(args),
+        ..TmdbConfig::new(api_key.0.as_str())
+    }
+}
+
+/// With `--sole`, the sole counters, registered on `registry`; without it,
+/// none.
+fn sole_metrics(args: &Args, registry: &prometheus::Registry) -> Result<Option<SoleMetrics>> {
+    args.sole
+        .then(|| register_sole_metrics(registry).context("registering sole metrics"))
+        .transpose()
 }
 
 fn validate_args(args: &Args) -> Result<()> {
@@ -388,6 +399,12 @@ fn validate_args(args: &Args) -> Result<()> {
     anyhow::ensure!(
         !args.sole || args.admit_organic,
         "--sole (or BITMAGNET_PROCESS_TORRENT_WORKER_SOLE) requires --admit-organic"
+    );
+    // The organic default, 0, would leave every job above priority 0 pending
+    // with no one to claim it.
+    anyhow::ensure!(
+        !args.sole || args.organic_max_priority.is_some(),
+        "--sole (or BITMAGNET_PROCESS_TORRENT_WORKER_SOLE) requires an explicit --organic-max-priority (or BITMAGNET_PROCESS_TORRENT_WORKER_ORGANIC_MAX_PRIORITY); pass 2147483647 for no bound"
     );
     anyhow::ensure!(
         args.expected_classifier_config_digest
@@ -457,8 +474,8 @@ mod tests {
     use bitmagnet_tmdb::KeyCheckRetry;
 
     use super::{
-        key_check_retry, organic_max_priority, pool_options, validate_args, worker_config, Args,
-        TmdbApiKey, DEFAULT_TMDB_BASE_URL,
+        key_check_retry, organic_max_priority, pool_options, sole_metrics, tmdb_config,
+        validate_args, worker_config, Args, TmdbApiKey, DEFAULT_TMDB_BASE_URL,
     };
 
     fn args() -> Args {
@@ -794,9 +811,9 @@ mod tests {
         assert!(printed.contains("<redacted>"), "{printed}");
     }
 
-    /// `--sole` needs the organic admission, and takes its bound unchanged:
-    /// 20, or none at all as `i32::MAX`. It alone turns the key-check retry
-    /// on.
+    /// `--sole` needs the organic admission and an explicit bound, which it
+    /// keeps: 0, 20, or none at all as `i32::MAX`. It alone turns the
+    /// key-check retry on, in the TMDB client's configuration too.
     #[test]
     fn sole_requires_the_organic_admission_and_keeps_its_bound() {
         let organic = Args {
@@ -805,27 +822,48 @@ mod tests {
         };
         assert!(!worker_config(&organic).sole);
         assert_eq!(key_check_retry(&organic), None);
-        for (priority, bound) in [(None, 0), (Some(20), 20), (Some(i32::MAX), i32::MAX)] {
+        let key = TmdbApiKey("dummy-key".to_owned());
+        let config = tmdb_config(&organic, &key);
+        assert_eq!(config.key_check_retry, None);
+        assert_eq!(config.base_url, DEFAULT_TMDB_BASE_URL);
+        let retry = Some(KeyCheckRetry {
+            initial: Duration::from_secs(15),
+            max: Duration::from_secs(300),
+        });
+        for bound in [0, 20, i32::MAX] {
             let sole = Args {
                 sole: true,
-                organic_max_priority: priority,
+                organic_max_priority: Some(bound),
+                tmdb_base_url: "http://127.0.0.1:8080/3".to_owned(),
                 ..Args {
                     admit_organic: true,
                     ..flags_on()
                 }
             };
-            assert!(validate_args(&sole).is_ok(), "{priority:?}");
+            assert!(validate_args(&sole).is_ok(), "{bound}");
             let config = worker_config(&sole);
             assert!(config.sole);
             assert_eq!(config.organic_max_priority, Some(bound));
-            assert_eq!(
-                key_check_retry(&sole),
-                Some(KeyCheckRetry {
-                    initial: Duration::from_secs(15),
-                    max: Duration::from_secs(300),
-                })
-            );
+            assert_eq!(key_check_retry(&sole), retry);
+            let config = tmdb_config(&sole, &key);
+            assert_eq!(config.key_check_retry, retry);
+            assert_eq!(config.base_url, "http://127.0.0.1:8080/3");
         }
+        // The organic default bound, 0, is not taken under sole.
+        let unbounded = Args {
+            sole: true,
+            ..Args {
+                admit_organic: true,
+                ..flags_on()
+            }
+        };
+        let error = validate_args(&unbounded)
+            .expect_err("sole without a bound")
+            .to_string();
+        assert!(
+            error.contains("requires an explicit --organic-max-priority"),
+            "{error}"
+        );
         for invalid in [
             Args {
                 sole: true,
@@ -856,5 +894,42 @@ mod tests {
         .expect("parse sole");
         assert!(parsed.sole);
         assert_eq!(organic_max_priority(&parsed), Some(i32::MAX));
+    }
+
+    /// The three sole counters are registered with `--sole` and only with
+    /// it.
+    #[test]
+    fn the_sole_counters_exist_only_with_sole() {
+        let names = |registry: &prometheus::Registry| {
+            registry
+                .gather()
+                .iter()
+                .map(|family| family.name().to_owned())
+                .filter(|name| name.contains("_sole_"))
+                .collect::<Vec<_>>()
+        };
+        let organic = Args {
+            admit_organic: true,
+            organic_max_priority: Some(20),
+            ..flags_on()
+        };
+        let registry = prometheus::Registry::new();
+        assert!(sole_metrics(&organic, &registry).unwrap().is_none());
+        assert_eq!(names(&registry), Vec::<String>::new());
+
+        let sole = Args {
+            sole: true,
+            ..organic
+        };
+        let registry = prometheus::Registry::new();
+        assert!(sole_metrics(&sole, &registry).unwrap().is_some());
+        assert_eq!(
+            names(&registry),
+            [
+                "bitmagnet_process_torrent_worker_sole_carved_torrents_total",
+                "bitmagnet_process_torrent_worker_sole_failed_jobs_total",
+                "bitmagnet_process_torrent_worker_sole_split_jobs_total",
+            ]
+        );
     }
 }

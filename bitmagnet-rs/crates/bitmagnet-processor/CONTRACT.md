@@ -1499,8 +1499,10 @@ lead's reading of the owner's decision; the owner can override it):
 - a 401 keeps abstaining (Q3).
 
 **The switch.** `--sole` (`BITMAGNET_PROCESS_TORRENT_WORKER_SOLE`) is off by
-default and requires `--admit-organic`. It takes the organic priority bound
-unchanged: `--organic-max-priority 20`, or `2147483647` for no bound. With it
+default and requires `--admit-organic` and an explicit organic priority
+bound, which it keeps: `--organic-max-priority 20`, or `2147483647` for no
+bound. Without one the worker refuses to start: the organic default, 0,
+would leave every job above priority 0 with no one to claim it. With it
 the worker's admission is `ProcessTorrentAdmission::Sole { max_priority }`
 (`ProcessTorrentWorkerConfig::sole`); without a live materializer or the
 bound it does nothing. Off, nothing changes: the same claim SQL, the same
@@ -1666,7 +1668,7 @@ Gates:
   - the loop's sleep, now decided with the poll: a failed poll is followed by the check interval's sleep, as an empty one is, so a 500 ms run at a 200 ms interval over an unreachable database polls at most 3 times.
 - **Unit** (`src/live.rs`): Milestone 8's table under the sole scope: the two 401 cases still abstain, the eight other abstaining cases fail only the torrent with the same error, and the rest are unchanged. Every `ResolveError` is classified both ways.
 - **Unit** (`bitmagnet-tmdb`): the backoff runs 15, 15, 30, 60, 120, 240, 300, 300 s; a failed key check is retried after its backoff and not before, then serves calls; a 401 latches with or without the retry.
-- **Unit** (the binary): `--sole` is off by default, requires `--admit-organic`, keeps the bound (0, 20 or `i32::MAX`), and alone turns on the key-check retry.
+- **Unit** (the binary): `--sole` is off by default, requires `--admit-organic` and an explicit bound, refusing to start without one, keeps the bound (0, 20 or `i32::MAX`), and alone turns on the key-check retry, in the TMDB client's configuration as well (`tmdb_config`, with the base URL). The three sole counters are registered with `--sole` and only with it (`sole_metrics`).
 - **Migration-backed** (`tests/worker_pg.rs`):
   - The sole claim on PostgreSQL 18.6: behind 100,000 rows at priority 30, with bound 20, it scans `queue_jobs_claim_idx` with `priority <= 20` (or `$2`) in the `Index Cond`, no `Sort` and no payload filter, and finds nothing in 9 buffers (custom) or 6 (generic). With 1,024 excluded rows within the bound, 50 buffers. With 20,000 rows within the bound, half of them upper-case, the plan is the same under bound 20 and `2147483647`. The claim takes the row Go would, whatever its payload; the organic claim skips it.
   - Over Milestone 9's 181 payload variants, `check_organic_payload` agrees with `ORGANIC_PAYLOAD_PREDICATE` on every one (33 admitted), and the sole claim takes all 181.
