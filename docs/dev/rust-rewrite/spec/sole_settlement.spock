@@ -19,14 +19,18 @@ const SPLIT_IS_ATOMIC: Bool;
 const SINGLE_FAILS: Bool;
 // The retry job is published before the rest are persisted and the job settles.
 const PUBLISH_FIRST: Bool;
+// The worker claims at most one job before `polled`. Only the trace models count this.
+const ONE_JOB_PER_POLL: Bool;
 
 // Good: persisted. Refused: a hint or association that is carved out. Flaky: each run may
 // fail it. TooBig: the loader refuses the whole job it is in.
+// Clashing: good alone, but two of them can't be persisted together, so their job is refused.
 type Kind =
     | Good
     | Refused
     | Flaky
     | TooBig
+    | Clashing
 
 type Phase =
     | Idle
@@ -42,9 +46,13 @@ struct State {
     // The active rows, pending or retry, by fingerprint, with the runs that failed so far.
     active: Map<Set<Torrent>, 0..=MAX_RETRIES>,
     phase: Phase,
+    // Every torrent that a producer's job named.
+    wanted: Set<Torrent>,
     persisted: Set<Torrent>,
     failed: Set<Torrent>,
     crashes: 0..=CRASHES,
+    // This poll has claimed its job.
+    claimed: Bool,
     // Torrents that a second failed row names. Only a rule reads it.
     failed_twice: Set<Torrent>,
 }
@@ -52,7 +60,7 @@ struct State {
 impl State {
     // One job of every torrent, and perhaps a job of one of them already pending.
     action init() -> State {
-        let kind = one_of(maps({t for t: Torrent}, {Good, Refused, Flaky, TooBig}));
+        let kind = one_of(maps({t for t: Torrent}, {Good, Refused, Flaky, TooBig, Clashing}));
         let extra = one_of({t for t: Torrent}.subsets());
         require extra.len() <= (if OVERLAP { 1 } else { 0 });
         let all_torrents = {t for t: Torrent};
@@ -61,10 +69,46 @@ impl State {
             kind,
             active: {j -> 0 for j in jobs},
             phase: Idle,
+            wanted: all_torrents,
             persisted: {},
             failed: {},
             crashes: 0,
+            claimed: false,
             failed_twice: {},
+        }
+    }
+
+    // For a trace: an empty queue, before the test's producer adds its jobs.
+    action empty_queue() -> State {
+        let kind = one_of(maps({t for t: Torrent}, {Good, Refused, Flaky, TooBig, Clashing}));
+        State {
+            kind,
+            active: {},
+            phase: Idle,
+            wanted: {},
+            persisted: {},
+            failed: {},
+            crashes: 0,
+            claimed: false,
+            failed_twice: {},
+        }
+    }
+
+    action enqueue(self, job: Set<Torrent>) -> State {
+        require job != {} && !(job in self.active.keys());
+        Self {
+            ..self,
+            active: self.active.update(job, 0),
+            wanted: self.wanted | job,
+        }
+    }
+
+    // One poll of the worker has returned, so it holds no claim.
+    action polled(self) -> State {
+        require self.phase == Idle;
+        Self {
+            ..self,
+            claimed: false,
         }
     }
 
@@ -82,6 +126,7 @@ impl State {
     fn fail(self, job: Set<Torrent>) -> State {
         Self {
             ..self,
+            claimed: ONE_JOB_PER_POLL,
             active: self.active.remove(job),
             phase: Idle,
             failed: self.failed | job,
@@ -94,6 +139,7 @@ impl State {
         if self.active[job] < MAX_RETRIES {
             Self {
                 ..self,
+                claimed: ONE_JOB_PER_POLL,
                 active: self.active.update(job, self.active[job] + 1),
                 phase: Idle,
             }
@@ -102,12 +148,19 @@ impl State {
         }
     }
 
-    // The loader refuses the whole job.
+    fn refused_whole(self, job: Set<Torrent>) -> Bool {
+        (
+            exists t in job {
+                self.kind[t] == TooBig
+            }
+        )
+        || {t for t in job if self.kind[t] == Clashing}.len() > 1
+    }
+
+    // The loader or the composer refuses the whole job.
     action split_or_fail(self, job: Set<Torrent>) -> State {
-        require self.phase == Idle && job in self.active.keys();
-        require exists t in job {
-            self.kind[t] == TooBig
-        };
+        require self.phase == Idle && job in self.active.keys() && !self.claimed;
+        require self.refused_whole(job);
         let children = {{t} for t in job};
         if job.len() == 1 && SINGLE_FAILS {
             self.fail(job)
@@ -115,11 +168,13 @@ impl State {
             // The inserts run first, while the job's own row is still active.
             Self {
                 ..self,
+                claimed: ONE_JOB_PER_POLL,
                 active: self.with_jobs(children).remove(job),
             }
         } else {
             Self {
                 ..self,
+                claimed: ONE_JOB_PER_POLL,
                 active: self.active.remove(job),
                 phase: Owed { jobs: children },
             }
@@ -127,10 +182,8 @@ impl State {
     }
 
     action classify(self, job: Set<Torrent>) -> State {
-        require self.phase == Idle && job in self.active.keys();
-        require all t in job {
-            self.kind[t] != TooBig
-        };
+        require self.phase == Idle && job in self.active.keys() && !self.claimed;
+        require !self.refused_whole(job);
         let refused = {t for t in job if self.kind[t] == Refused};
         let flaked = one_of({t for t in job if self.kind[t] == Flaky}.subsets());
         let bad = refused | flaked;
@@ -141,6 +194,7 @@ impl State {
         } else {
             Self {
                 ..self,
+                claimed: ONE_JOB_PER_POLL,
                 phase: Classified { job, bad },
             }
         }
@@ -219,9 +273,19 @@ impl State {
         any { self.work(), self.crash() }
     }
 
+    action traced(self) -> State {
+        any {
+            self.next(),
+            any job in {t for t: Torrent}.subsets() {
+                self.enqueue(job)
+            },
+            self.polled(),
+        }
+    }
+
     // Every torrent is persisted, named by a failed row, or in a job still to run.
     fn no_torrent_lost(self) -> Bool {
-        all t: Torrent {
+        all t in self.wanted {
             t in self.persisted
             || t in self.failed
             || self.is_owed(t)
@@ -244,12 +308,16 @@ impl State {
     // A torrent fails for its own reason, never for a neighbour's.
     fn good_torrents_never_fail(self) -> Bool {
         all t in self.failed {
-            self.kind[t] != Good
+            !(self.kind[t] in {Good, Clashing})
         }
     }
 
     fn fails_once(self) -> Bool {
         self.failed_twice == {}
+    }
+
+    fn only_for_traces(self) -> Bool {
+        false
     }
 
     fn queue_drains() -> Temporal {
@@ -265,6 +333,7 @@ model sole_worker {
     const SPLIT_IS_ATOMIC = true;
     const SINGLE_FAILS = true;
     const PUBLISH_FIRST = true;
+    const ONE_JOB_PER_POLL = false;
     init = State::init;
     next = State::next;
     invariants = [
@@ -313,4 +382,39 @@ model no_redo_fails_once {
     ..known_limit_carved_twice;
     const CRASHES = 0;
     expect = ok;
+}
+
+// What check-traces.sh checks the real worker's runs against. The recorder sees the database
+// between polls, so what the worker does within one is hidden. `spock check` stops at the
+// first states here (`only_for_traces`), which `spock trace` doesn't read.
+model traces {
+    ..sole_worker;
+    type Torrent = {a, found, local, unknown};
+    const ONE_JOB_PER_POLL = true;
+    const CRASHES = 1;
+    init = State::empty_queue;
+    next = State::traced;
+    properties = [];
+    fairness = [];
+    constraints = [State::only_for_traces];
+    hidden = [
+        State::split_or_fail,
+        State::classify,
+        State::publish,
+        State::persist,
+        State::settle,
+        State::insert_owed,
+        State::crash,
+    ];
+}
+
+// Broken workers, which the recorded runs must not match (check-traces.sh).
+model traces_split_a_single_torrent {
+    ..traces;
+    const SINGLE_FAILS = false;
+}
+
+model traces_publish_after_the_settle {
+    ..traces;
+    const PUBLISH_FIRST = false;
 }

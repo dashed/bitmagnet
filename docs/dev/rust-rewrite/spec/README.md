@@ -25,9 +25,26 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
   `ON CONFLICT DO NOTHING` skips the insert and the torrent is lost. Such a job must fail instead.
 - **Publishing the retry job after the settle:** a crash between the two loses the carved torrents.
 
+## Checking the real worker
+
+With `SPOCK_TRACE_DIR` set, the sole-mode tests in `worker_pg.rs` record what the database holds
+after each poll: the active jobs and their failed runs, the torrents that failed jobs name, and the
+torrents whose associations changed. `check-traces.sh` then asks whether `sole_settlement.spock`
+allows each run.
+
+```sh
+SPOCK_TRACE_DIR=/tmp/traces cargo test -p bitmagnet-processor --test worker_pg -- \
+  --ignored --test-threads=1
+docs/dev/rust-rewrite/spec/check-traces.sh /tmp/traces
+```
+
+The script also checks that models of broken workers refuse some of the runs. Without that, a
+recording too partial to show a rule would pass unnoticed. CI runs both in the PostgreSQL job.
+
 ## What the models leave out
 
-- They check the design, not the code: nothing here runs the Rust or the Go.
+- `spock check` checks the design, not the code. The recorded runs check the Rust worker, but only
+  on the cases those tests set up. Nothing here runs the Go.
 - Time is not modelled, so neither is the choice of the 15-minute standby lag.
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist never
   fails, and there is one worker and no Go beside it.
