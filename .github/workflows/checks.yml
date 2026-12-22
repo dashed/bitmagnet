@@ -22,6 +22,11 @@ jobs:
       - name: Run linters
         run: |
           nix develop --ignore-environment --keep HOME . --command task lint
+      # golangci-lint v2.1.6 is built with Go 1.24 and panics on a newer Go's
+      # standard library, so don't use whichever Go the runner image ships.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
       # Adding golang-ci lint as a separate step as the Nix package is currently broken
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v8
