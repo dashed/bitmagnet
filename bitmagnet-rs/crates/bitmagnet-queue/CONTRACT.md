@@ -221,6 +221,31 @@ byte-identical. A handler may return
 then rolls back and the row is left byte-identical and unlocked. A panic is
 always a failure, never an abstention.
 
+Every admission's claim transaction starts with `SET LOCAL lock_timeout =
+'30s'`, as a statement of its own, so the claim SQL above is unchanged. A
+claim or settle that waits on a lock longer, as behind `queue_jobs` held
+`ACCESS EXCLUSIVE`, fails as a database error (SQLSTATE `55P03`) and rolls
+back, instead of waiting for as long as the lock is held; the worker counts
+the poll as an error and polls again. Go's claim sets no lock timeout. The
+setting ends with the transaction, so the handler's own statements, on
+other connections, are unaffected.
+
+`ProcessTorrentAdmission::Sole { max_priority }`
+(`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is for a worker that is the queue's only
+consumer: Go's claim, bounded by `priority <= $2`, with no payload predicate,
+so it takes every due row in Go's order on `queue_jobs_claim_idx`. Its handler
+may return `JobVerdict::FailNow`, which settles the row `failed` with its
+text whatever retries it has left; the claim's retry increment still applies.
+It may also return `JobVerdict::Split(jobs)`: each job is inserted with
+`insert_job_idempotent`'s statement (`insert_job_idempotent_with_executor`),
+an active-fingerprint conflict accepted, on the claim transaction, which then
+settles the row `processed` (`AdmittedConsumeOutcome::Split`, one receipt per
+job). The inserts and the settle commit together, so a crash between them
+leaves the row to be claimed again and no job behind; a failed insert is a
+database error and rolls the claim back. Go has neither verdict, and no other
+admission's worker returns them. The processor's Milestone 14 says when the
+worker uses them.
+
 Still outstanding before Go queue retirement: guarded single-consumer deployment
 wiring for the batch image, bounded multi-worker orchestration for queues that
 require concurrency greater than one, terminal-row cleanup ownership handoff,

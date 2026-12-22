@@ -85,12 +85,18 @@ defaults:
     working-directory: bitmagnet-rs
 
 jobs:
+  # The jobs that run cargo tests and lints pin Rust with RUSTUP_TOOLCHAIN,
+  # because bitmagnet-rs/rust-toolchain.toml names the moving "stable" channel
+  # and would override the version the install step picks. A new stable can move
+  # the Unicode tables that goclass_all_scalars measures. Bump both together.
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt
       - run: cargo fmt --all --check
@@ -98,9 +104,11 @@ jobs:
   clippy:
     name: clippy
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
       - uses: arduino/setup-protoc@v3
@@ -114,9 +122,11 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
@@ -1016,6 +1026,7 @@ jobs:
         ports:
           - 5432:5432
     env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
       # sslmode=disable: the alpine PG service speaks plaintext on localhost, and
       # goose (lib/pq) otherwise defaults to sslmode=require.
       BITMAGNET_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
@@ -1063,7 +1074,7 @@ jobs:
             "$BITMAGNET_GRAPHQL_MUTATION_TEST_ADMIN_DATABASE_URL" up
           "$(go env GOPATH)/bin/goose" -dir migrations postgres \
             "$BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_ADMIN_DATABASE_URL" up
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}

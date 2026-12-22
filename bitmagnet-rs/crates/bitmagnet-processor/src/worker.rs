@@ -51,6 +51,49 @@
 //! Each abstention is counted with a `reason` label: `payload`, `hint`,
 //! `ambiguous`, `resolver`, `conflict`, or `unsupported`.
 //!
+//! With [`ProcessTorrentWorkerConfig::sole`] the worker is the queue's only
+//! consumer ([`ProcessTorrentAdmission::Sole`]): it claims every due row up
+//! to the organic bound, whatever its payload, since no one else will. It
+//! still abstains only on a TMDB 401, which needs a new key. Nothing short of
+//! a restart clears the client's 401 latch, so such a job stays excluded from
+//! the worker's claims for the life of the process, and the next claim
+//! follows at once. A full exclusion list forgets nothing: an abstention it
+//! cannot record makes the loop sleep a check interval, as after an empty
+//! poll, so a backlog larger than the list is claimed once per interval, not
+//! in a loop. Otherwise it
+//! keeps Go's granularity, the torrent, for what it cannot process, and
+//! settles `failed` at once, with Go's handler prefix and an explicit cause,
+//! what no retry would change, rather than wait for a consumer that is not
+//! there:
+//!
+//! - **Carved out.** A torrent whose hint or associations it cannot
+//!   reproduce is carved out of the job before classification, as Go fails a
+//!   single torrent. The rest are persisted, and the carved hashes go into
+//!   Go's retry job with any other failed torrent. A job whose failures are
+//!   all carved torrents fails at once: `unsupported process_torrent job:`,
+//!   then one `<reason>: <refusal>` line per torrent (reasons `hint`,
+//!   `ambiguous`).
+//! - **Split.** A job the loader or composer refuses whole, for a limit or
+//!   condition that a retry would meet again (conflicting content, a job
+//!   budget, another loader bound, a composer invariant), is replaced by one
+//!   job per distinct torrent, Go's retry-job shape, in the claim
+//!   transaction, and settles `processed`. A single-torrent job fails at
+//!   once instead: `unsupported process_torrent job: <error>` (reasons
+//!   `conflict`, `unsupported`).
+//! - **Unsupported payload.** A payload outside the organic admission
+//!   ([`check_organic_payload`]), including more than 100 hashes, one that
+//!   does not decode, or one whose workflow or flags the composition refuses
+//!   fails at once: `unsupported process_torrent payload: <why>` (reason
+//!   `payload`).
+//!
+//! Database errors, a cancelled composition, and resolver failures take Go's
+//! retry path instead: the resolver failures per torrent, as answered TMDB
+//! statuses do (see the `live` module). A failed TMDB key check is retried
+//! after a backoff rather than latched (`bitmagnet_tmdb::KeyCheckRetry`).
+//! Every error the worker stores in this mode has any `api_key` query value
+//! replaced by `REDACTED`, as Go's does. Carved torrents, split jobs, and
+//! jobs failed at once are counted by reason ([`register_sole_metrics`]).
+//!
 //! A failed whole-torrent block fails the attempt with Go's text, `blocking
 //! whole-torrent deletes failed`, which names no cause. The worker logs the
 //! cause with the job's ID, the failed step, and the SQLSTATE, and counts the
@@ -67,30 +110,40 @@
 //! Go's `serverHandler`, it logs `error handling job`, waits one check
 //! interval, and polls again; the claim transaction rolls back, so the row is
 //! claimed again once the database recovers.
+//!
+//! Beside the counters, the worker exports when its last poll completed and
+//! when it last settled a job, and how long each job took from its claim
+//! ([`register_progress_metrics`]). Its loop also keeps a liveness check
+//! ([`ProcessTorrentWorker::liveness`]): each wait arms a deadline from its own
+//! bound, so the check goes stale only when the loop is stuck outside them.
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bitmagnet_blocking::{BlockingFinalizeOutcome, BlockingFinalizer, BlockingStoreOp};
 use bitmagnet_queue::{
-    AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, ProcessTorrentAdmission,
-    ProcessTorrentParams, QueuePgError, QueueStore,
+    ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict,
+    ProcessTorrentAdmission, ProcessTorrentParams, QueueJob, QueuePgError, QueueStore,
 };
 use futures::FutureExt;
-use prometheus::IntCounterVec;
+use prometheus::{Gauge, HistogramVec, IntCounterVec};
 
-use crate::writer_plan::load_live_writer_plan;
+use crate::liveness::{WorkerLiveness, WorkerPhase};
+use crate::writer_plan::{load_live_writer_plan, split_jobs};
 use crate::{
-    check_payload_key_set, load_writer_plan, persist_writer_plan, BlockingFailure, BlockingManager,
-    LoadError, MaterializeError, Materializer, PersistWriterPlanError, WriterLoadError,
-    WriterPlanError,
+    check_organic_payload, check_payload_key_set, load_writer_plan, persist_writer_plan,
+    BlockingFailure, BlockingManager, CarveReason, LoadError, MaterializeError, Materializer,
+    PersistWriterPlanError, WriterFailures, WriterLoadError, WriterPlanError,
 };
 
 /// Why the worker left a claimed job to Go: the `reason` label of
-/// `outcome="abstained"`.
+/// `outcome="abstained"`. As the queue's only consumer, why it failed or
+/// split one: the `reason` label of the sole counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AbstainReason {
     /// The payload has a key outside Go's key set, does not decode, or its
@@ -142,15 +195,60 @@ impl AbstainReason {
             _ => Self::Unsupported,
         }
     }
+
+    /// The sole-failure counter's `class`: whether the payload or the job
+    /// cannot be processed.
+    const fn sole_class(self) -> &'static str {
+        match self {
+            Self::Payload => SOLE_UNSUPPORTED,
+            Self::Hint | Self::Ambiguous | Self::Resolver | Self::Conflict | Self::Unsupported => {
+                SOLE_DETERMINISTIC
+            }
+        }
+    }
+}
+
+impl From<CarveReason> for AbstainReason {
+    fn from(reason: CarveReason) -> Self {
+        match reason {
+            CarveReason::Hint => Self::Hint,
+            CarveReason::Ambiguous => Self::Ambiguous,
+        }
+    }
+}
+
+/// A claimed job the worker does not process whole.
+#[derive(Debug)]
+enum Refusal {
+    /// Leave it to Go: the claim rolls back.
+    Abstain(AbstainReason, String),
+    /// As the queue's only consumer, settle it failed now with this text.
+    Fail(AbstainReason, String),
+    /// As the queue's only consumer, replace it with these single-torrent
+    /// jobs and settle it processed.
+    Split(AbstainReason, Vec<QueueJob>),
+}
+
+impl Refusal {
+    /// The queue's only consumer fails a payload outside what it serves.
+    fn unsupported_payload(job: &DequeuedJob, error: &dyn std::fmt::Display) -> Self {
+        tracing::warn!(job_id = %job.id, %error, "failing unsupported process_torrent payload");
+        Self::Fail(
+            AbstainReason::Payload,
+            format!("{GO_HANDLER_ERROR_PREFIX}unsupported process_torrent payload: {error}"),
+        )
+    }
 }
 
 /// Go's `handler.JobTimeout(time.Second*60*10)` for `process_torrent`.
 pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 /// Go's `handler.New` default `CheckInterval`.
 pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-/// How long an abstained job stays excluded from this worker's claims.
+/// How long an abstained job stays excluded from this worker's claims, beside
+/// Go; as the queue's only consumer, for the life of the process.
 pub const DEFAULT_ABSTAIN_COOLOFF: Duration = Duration::from_secs(600);
-/// Upper bound on remembered abstentions; the oldest is forgotten first.
+/// Upper bound on remembered abstentions. Beside Go the oldest is forgotten
+/// first; the queue's only consumer forgets none.
 pub const DEFAULT_MAX_EXCLUDED: usize = 1_024;
 /// How long an in-flight job may keep running after shutdown is requested.
 ///
@@ -169,8 +267,33 @@ pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 /// Shutdown then takes at most the job's 20-second grace or one timed flush in
 /// flight, then the final flush: 35 of the deployment's 60 seconds.
 pub const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
+/// What the liveness check allows beyond each wait's own bound (see
+/// [`ProcessTorrentWorkerConfig::liveness_slack`]).
+pub const DEFAULT_LIVENESS_SLACK: Duration = Duration::from_secs(60);
+/// The job-duration histogram's buckets, in seconds. A 100-torrent job
+/// without TMDB settles in tens of milliseconds, TMDB adds round trips of up
+/// to seconds, and a job is cut at the 600 s timeout: one that hits it settles
+/// just after, in the last bucket.
+pub const JOB_DURATION_BUCKETS: [f64; 17] = [
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+    900.0,
+];
 
 const GO_HANDLER_ERROR_PREFIX: &str = "job failed to process: ";
+
+/// The sole-failure `class` of a payload outside what the worker serves.
+const SOLE_UNSUPPORTED: &str = "unsupported";
+/// The sole-failure `class` of a job a retry would refuse again.
+const SOLE_DETERMINISTIC: &str = "deterministic";
+
+/// What a claimed job's handler noted for the poll's counters.
+#[derive(Default)]
+struct JobNotes {
+    /// Why the job was refused, if it was.
+    refused: OnceLock<AbstainReason>,
+    /// The torrents carved out of the job, by reason, if it was persisted.
+    carved: OnceLock<Vec<CarveReason>>,
+}
 
 /// Runtime knobs for [`ProcessTorrentWorker`].
 #[derive(Debug, Clone)]
@@ -191,8 +314,21 @@ pub struct ProcessTorrentWorkerConfig {
     /// instead of the explicit flags-on ones
     /// ([`ProcessTorrentAdmission::Organic`]). Ignored without one.
     pub organic_max_priority: Option<i32>,
+    /// With a live materializer and `organic_max_priority`, be the queue's
+    /// only consumer: claim every payload up to that priority, and fail a job
+    /// it cannot process instead of abstaining
+    /// ([`ProcessTorrentAdmission::Sole`]). Off by default; ignored without
+    /// both.
+    pub sole: bool,
     /// How long a timed or shutdown flush may run ([`DEFAULT_FLUSH_TIMEOUT`]).
     pub flush_timeout: Duration,
+    /// What the liveness check allows beyond each wait's own bound: the
+    /// claim, settle and rollback statements, which have no client-side
+    /// bound, and scheduling. The check goes stale once a wait outlives its
+    /// bound by this much: a claim past the pool's acquire timeout, a job past
+    /// the job timeout, an idle sleep past its poll, or a flush past the flush
+    /// timeout ([`DEFAULT_LIVENESS_SLACK`]).
+    pub liveness_slack: Duration,
 }
 
 impl Default for ProcessTorrentWorkerConfig {
@@ -205,7 +341,9 @@ impl Default for ProcessTorrentWorkerConfig {
             max_excluded: DEFAULT_MAX_EXCLUDED,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             organic_max_priority: None,
+            sole: false,
             flush_timeout: DEFAULT_FLUSH_TIMEOUT,
+            liveness_slack: DEFAULT_LIVENESS_SLACK,
         }
     }
 }
@@ -218,9 +356,42 @@ pub struct ProcessTorrentWorker {
     blocking_manager: Arc<dyn BlockingManager>,
     config: ProcessTorrentWorkerConfig,
     excluded: Mutex<VecDeque<(String, Instant)>>,
+    /// The queue's only consumer has warned that its exclusion list is full.
+    excluded_full: AtomicBool,
     metrics: Option<IntCounterVec>,
+    sole: Option<SoleMetrics>,
     blocking_failures: Option<IntCounterVec>,
+    progress: Option<ProgressMetrics>,
     timed_flush: Option<TimedFlush>,
+    liveness: Arc<WorkerLiveness>,
+}
+
+/// The worker's progress gauges and job-duration histogram: see
+/// [`register_progress_metrics`].
+#[derive(Clone)]
+pub struct ProgressMetrics {
+    last_poll: Gauge,
+    last_settled: Gauge,
+    job_duration: HistogramVec,
+}
+
+impl ProgressMetrics {
+    /// A poll completed; `job` is its job's outcome label, claimed at
+    /// `claimed`, if it had one.
+    fn observe(&self, job: Option<&str>, claimed: Instant) {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64());
+        if let Some(outcome) = job {
+            self.job_duration
+                .with_label_values(&[outcome])
+                .observe(claimed.elapsed().as_secs_f64());
+            if outcome != ABSTAINED {
+                self.last_settled.set(now);
+            }
+        }
+        self.last_poll.set(now);
+    }
 }
 
 /// A timed or shutdown flush of the blocking manager that failed or was
@@ -270,16 +441,29 @@ impl ProcessTorrentWorker {
         blocking_manager: Arc<dyn BlockingManager>,
         config: ProcessTorrentWorkerConfig,
     ) -> Self {
+        let liveness = Arc::new(WorkerLiveness::new(config.liveness_slack));
         Self {
             store,
             materializer: Arc::new(materializer),
             blocking_manager,
             config,
             excluded: Mutex::new(VecDeque::new()),
+            excluded_full: AtomicBool::new(false),
             metrics: None,
+            sole: None,
             blocking_failures: None,
+            progress: None,
             timed_flush: None,
+            liveness,
         }
+    }
+
+    /// The poll loop's liveness, for the binary's `/livez`. It starts armed
+    /// as `starting`, so the loop must begin within the liveness slack of
+    /// [`Self::new`].
+    #[must_use]
+    pub fn liveness(&self) -> Arc<WorkerLiveness> {
+        Arc::clone(&self.liveness)
     }
 
     /// Flush `finalizer`, the worker's blocking manager, every `every` (the
@@ -310,6 +494,14 @@ impl ProcessTorrentWorker {
         self
     }
 
+    /// Count what the worker carves out, splits, and fails at once as the
+    /// queue's only consumer (see [`register_sole_metrics`]).
+    #[must_use]
+    pub fn with_sole_metrics(mut self, sole: SoleMetrics) -> Self {
+        self.sole = Some(sole);
+        self
+    }
+
     /// Count whole-torrent blocking failures by `op` and `sqlstate_class`
     /// (see [`register_blocking_failure_metrics`]).
     #[must_use]
@@ -318,8 +510,16 @@ impl ProcessTorrentWorker {
         self
     }
 
-    /// The payloads this worker claims: flags-on or organic ones only with a
-    /// live materializer.
+    /// Record each poll's and settle's time and each job's duration (see
+    /// [`register_progress_metrics`]).
+    #[must_use]
+    pub fn with_progress_metrics(mut self, progress: ProgressMetrics) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    /// The payloads this worker claims: flags-on, organic or every one only
+    /// with a live materializer.
     #[must_use]
     pub fn admission(&self) -> ProcessTorrentAdmission {
         match (
@@ -328,6 +528,9 @@ impl ProcessTorrentWorker {
         ) {
             (false, _) => ProcessTorrentAdmission::FlagsOff,
             (true, None) => ProcessTorrentAdmission::FlagsOffOrOn,
+            (true, Some(max_priority)) if self.config.sole => {
+                ProcessTorrentAdmission::Sole { max_priority }
+            }
             (true, Some(max_priority)) => ProcessTorrentAdmission::Organic { max_priority },
         }
     }
@@ -335,24 +538,65 @@ impl ProcessTorrentWorker {
     /// Claim, run, and settle at most one admitted job.
     ///
     /// A database error is logged and counted before it is returned.
+    ///
+    /// The liveness check is armed `claiming` for the pool's acquire timeout,
+    /// then `job` for the job timeout once a job is claimed, naming the job,
+    /// whose claim is logged at info.
     pub async fn run_once(&self) -> Result<AdmittedConsumeOutcome, QueuePgError> {
+        self.poll().await.0
+    }
+
+    /// [`Self::run_once`], and whether the loop sleeps before the next poll:
+    /// after an empty or failed poll, or an abstention the queue's only
+    /// consumer could not exclude.
+    async fn poll(&self) -> (Result<AdmittedConsumeOutcome, QueuePgError>, bool) {
+        let started = Instant::now();
+        self.liveness.arm(
+            WorkerPhase::Claiming,
+            self.store.pool().options().get_acquire_timeout(),
+        );
         let excluded = self.excluded_ids();
         let admission = self.admission();
-        let abstained = OnceLock::new();
+        let notes = JobNotes::default();
+        let claimed = OnceLock::new();
         let outcome = self
             .store
             .consume_admitted_process_torrent_with(admission, &excluded, |job| {
-                self.handle(job, admission, &abstained)
+                let _ = claimed.set(Instant::now());
+                self.liveness.arm_job(&job.id, self.config.job_timeout);
+                tracing::info!(
+                    job_id = %job.id,
+                    priority = job.priority,
+                    retries = job.retries,
+                    "claimed process_torrent job"
+                );
+                self.handle(job, admission, &notes)
             })
             .await;
-        match &outcome {
-            Ok(outcome) => self.observe(outcome, abstained.get().copied()),
+        let sleep = match &outcome {
+            Ok(outcome) => {
+                let unexcluded = self.observe(outcome, &notes);
+                unexcluded
+                    || matches!(
+                        outcome,
+                        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
+                    )
+            }
             Err(error) => {
                 tracing::error!(%error, "error handling process_torrent job");
                 self.count("error");
+                true
             }
+        };
+        if let Some(progress) = &self.progress {
+            // A job past its deadline settles without running its handler:
+            // its duration runs from the poll's start.
+            progress.observe(
+                outcome.as_ref().ok().and_then(job_outcome),
+                claimed.get().copied().unwrap_or(started),
+            );
         }
-        outcome
+        (outcome, sleep)
     }
 
     /// Poll until `shutdown` resolves.
@@ -360,7 +604,9 @@ impl ProcessTorrentWorker {
     /// The loop self-chains after a claim. When no admitted job was eligible
     /// or the attempt failed with a database error it sleeps `check_interval`,
     /// like Go's `serverHandler.start`, moved by a uniform draw within
-    /// `±check_jitter` (none by default). Errors never end the loop.
+    /// `±check_jitter` (none by default). So it does after an abstention the
+    /// queue's only consumer could not exclude, its exclusion list being
+    /// full. Errors never end the loop.
     ///
     /// A job in flight when `shutdown` resolves gets `shutdown_grace` to
     /// settle. After that it is dropped, which rolls back its claim
@@ -375,6 +621,9 @@ impl ProcessTorrentWorker {
     /// job holds, and never cut short by `shutdown`, only by the flush timeout.
     /// One in flight at shutdown completes or times out, then this returns
     /// without claiming another job.
+    ///
+    /// The idle sleep arms the liveness check `idle` until its poll, and
+    /// again after each flush it runs, which arms `flushing`.
     pub async fn run_until<S>(&self, shutdown: S)
     where
         S: Future<Output = ()>,
@@ -393,17 +642,14 @@ impl ProcessTorrentWorker {
             if self.flush_if_due(&mut flush_at).await && (&mut shutdown).now_or_never().is_some() {
                 return;
             }
-            let run = self.run_once();
+            let run = self.poll();
             tokio::pin!(run);
-            let outcome = tokio::select! {
+            let (_, sleep) = tokio::select! {
                 biased;
-                outcome = &mut run => outcome,
+                polled = &mut run => polled,
                 () = &mut shutdown => return self.drain(run).await,
             };
-            if matches!(
-                outcome,
-                Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)) | Err(_)
-            ) {
+            if sleep {
                 // A timed flush due while idle runs without moving the poll.
                 let poll_at = tokio::time::Instant::now()
                     + jittered(
@@ -411,6 +657,7 @@ impl ProcessTorrentWorker {
                         self.config.check_jitter,
                         &mut rng,
                     );
+                self.liveness.arm_until(WorkerPhase::Idle, Some(poll_at));
                 loop {
                     tokio::select! {
                         biased;
@@ -418,6 +665,12 @@ impl ProcessTorrentWorker {
                         () = tokio::time::sleep_until(poll_at) => break,
                         () = sleep_until_some(flush_at) => {
                             self.flush_if_due(&mut flush_at).await;
+                            // Back to the sleep, whose end the flush may have
+                            // passed.
+                            self.liveness.arm_until(
+                                WorkerPhase::Idle,
+                                Some(poll_at.max(tokio::time::Instant::now())),
+                            );
                         }
                     }
                 }
@@ -479,11 +732,14 @@ impl ProcessTorrentWorker {
     /// or the process exits. If the timeout lands after a `COMMIT` the server
     /// completes, the next flush adds the same hashes again, which the filter
     /// absorbs.
+    ///
+    /// Arms the liveness check `flushing` for the flush timeout.
     async fn finalize_within_timeout(
         &self,
         finalizer: &dyn BlockingFinalizer,
     ) -> Result<BlockingFinalizeOutcome, FlushError> {
         let limit = self.config.flush_timeout;
+        self.liveness.arm(WorkerPhase::Flushing, limit);
         tokio::time::timeout(limit, finalizer.finalize())
             .await
             .map_err(|_| FlushError::TimedOut(limit))?
@@ -493,7 +749,7 @@ impl ProcessTorrentWorker {
     /// Let the in-flight `run` settle within `shutdown_grace`, else drop it.
     async fn drain<F>(&self, run: Pin<&mut F>)
     where
-        F: Future<Output = Result<AdmittedConsumeOutcome, QueuePgError>>,
+        F: Future,
     {
         // `run_once` has already logged and counted a database error.
         if tokio::time::timeout(self.config.shutdown_grace, run)
@@ -508,46 +764,82 @@ impl ProcessTorrentWorker {
         );
     }
 
-    /// Run `job`; on an abstention, record its reason in `abstained`.
+    /// Run `job`; on a refusal, record its reason in `notes`.
+    ///
+    /// As the queue's only consumer, every error text it stores has its
+    /// `api_key` query values redacted ([`redact_api_key`]). A panic's text
+    /// is redacted under every admission: the panic is caught here, with the
+    /// queue's own text, rather than by the queue, which stores what it
+    /// catches as it is, and Go has no such text to keep.
     async fn handle(
         &self,
         job: DequeuedJob,
         admission: ProcessTorrentAdmission,
-        abstained: &OnceLock<AbstainReason>,
+        notes: &JobNotes,
     ) -> JobVerdict {
-        match tokio::time::timeout(self.config.job_timeout, self.process(&job, admission)).await {
-            Ok(Ok(verdict)) => verdict,
-            Ok(Err((reason, text))) => {
-                let _ = abstained.set(reason);
+        let processed = AssertUnwindSafe(self.process(&job, admission, notes)).catch_unwind();
+        let verdict = match tokio::time::timeout(self.config.job_timeout, processed).await {
+            Ok(Ok(Ok(verdict))) => verdict,
+            Ok(Ok(Err(Refusal::Abstain(reason, text)))) => {
+                let _ = notes.refused.set(reason);
                 JobVerdict::Abstain(text)
             }
+            Ok(Ok(Err(Refusal::Fail(reason, text)))) => {
+                let _ = notes.refused.set(reason);
+                JobVerdict::FailNow(text)
+            }
+            Ok(Ok(Err(Refusal::Split(reason, jobs)))) => {
+                let _ = notes.refused.set(reason);
+                JobVerdict::Split(jobs)
+            }
+            Ok(Err(payload)) => JobVerdict::Fail(redact_api_key(&format!(
+                "job handler panicked: {}",
+                panic_message(&*payload)
+            ))),
             Err(_) => JobVerdict::Fail(format!(
                 "job exceeded its {} timeout: context deadline exceeded",
                 go_duration(self.config.job_timeout)
             )),
-        }
+        };
+        redacted_for(admission, verdict)
     }
 
-    /// The job's verdict, or why and how it is abstained.
+    /// The job's verdict, or why and how it is refused. The torrents carved
+    /// out of a persisted job are recorded in `notes`.
     async fn process(
         &self,
         job: &DequeuedJob,
         admission: ProcessTorrentAdmission,
-    ) -> Result<JobVerdict, (AbstainReason, String)> {
+        notes: &JobNotes,
+    ) -> Result<JobVerdict, Refusal> {
+        let sole = matches!(admission, ProcessTorrentAdmission::Sole { .. });
         // serde ignores a key it does not know, where Go may bind it, so the
-        // keys are checked first, under every admission.
-        if let Err(error) = check_payload_key_set(&job.payload) {
+        // keys are checked first, under every admission. The queue's only
+        // consumer claims any payload, so it checks the whole organic
+        // admission, keys included, and fails a payload outside it.
+        if sole {
+            if let Err(error) = check_organic_payload(&job.payload) {
+                return Err(Refusal::unsupported_payload(job, &error));
+            }
+        } else if let Err(error) = check_payload_key_set(&job.payload) {
             tracing::info!(job_id = %job.id, %error, "abstaining from process_torrent payload outside Go's key set");
-            return Err((AbstainReason::Payload, format!("payload: {error}")));
+            return Err(Refusal::Abstain(
+                AbstainReason::Payload,
+                format!("payload: {error}"),
+            ));
         }
         // Go's decoder is more lenient than serde (a `0x` hash prefix, JSON
         // null for a slice, case-insensitive keys), so a payload serde rejects
         // may be one Go processes. Leave it to Go rather than spend a retry.
         let params: ProcessTorrentParams = match serde_json::from_str(&job.payload) {
             Ok(params) => params,
+            Err(error) if sole => return Err(Refusal::unsupported_payload(job, &error)),
             Err(error) => {
                 tracing::info!(job_id = %job.id, %error, "abstaining from undecodable process_torrent payload");
-                return Err((AbstainReason::Payload, format!("payload: {error}")));
+                return Err(Refusal::Abstain(
+                    AbstainReason::Payload,
+                    format!("payload: {error}"),
+                ));
             }
         };
         let pool = self.store.pool();
@@ -567,11 +859,12 @@ impl ProcessTorrentWorker {
                     error = %failure.error,
                     "abstaining from process_torrent job after a content resolver failure"
                 );
-                return Err((
+                return Err(Refusal::Abstain(
                     AbstainReason::Resolver,
                     format!("content resolver: {failure}"),
                 ));
             }
+            Err(error) if sole => return sole_plan_failure(job, &params, &error),
             Err(error) => {
                 let reason = AbstainReason::of(&error);
                 tracing::info!(
@@ -581,25 +874,36 @@ impl ProcessTorrentWorker {
                     detail = error.abstain_detail(),
                     "abstaining from unsupported process_torrent job"
                 );
-                return Err((reason, error.to_string()));
+                return Err(Refusal::Abstain(reason, error.to_string()));
             }
         };
-        Ok(
-            match persist_writer_plan(pool, &plan, &self.store, self.blocking_manager.as_ref())
-                .await
-            {
-                Ok(receipt) => {
-                    tracing::debug!(
+        match persist_writer_plan(pool, &plan, &self.store, self.blocking_manager.as_ref()).await {
+            Ok(receipt) => {
+                tracing::debug!(
+                    job_id = %job.id,
+                    persisted = receipt.persisted,
+                    retry = ?receipt.retry,
+                    "process_torrent job persisted"
+                );
+                let carved = plan.failures().carved_reasons();
+                if !carved.is_empty() {
+                    tracing::info!(
                         job_id = %job.id,
-                        persisted = receipt.persisted,
+                        carved = carved.len(),
                         retry = ?receipt.retry,
-                        "process_torrent job persisted"
+                        "carved unsupported torrents out of process_torrent job into its retry job"
                     );
-                    JobVerdict::Complete
+                    let _ = notes.carved.set(carved);
                 }
-                Err(error) => self.persist_failure(&job.id, &error),
-            },
-        )
+                Ok(JobVerdict::Complete)
+            }
+            Err(PersistWriterPlanError::AllFailed { failures })
+                if sole && failures.all_carved() =>
+            {
+                Err(sole_carved_failure(job, &failures))
+            }
+            Err(error) => Ok(self.persist_failure(&job.id, &error)),
+        }
     }
 
     /// Go's handler failure for a persist error. A blocking failure's cause,
@@ -666,23 +970,89 @@ impl ProcessTorrentWorker {
         true
     }
 
+    /// The ids this worker's next claim skips. Beside Go an exclusion expires
+    /// after the cool-off, so Go can claim the row meanwhile. The queue's only
+    /// consumer abstains only on a 401, which latches for the process, so its
+    /// exclusions never expire.
     fn excluded_ids(&self) -> Vec<String> {
         let mut excluded = self.excluded.lock().expect("exclusion list lock");
-        let now = Instant::now();
-        while excluded
-            .front()
-            .is_some_and(|(_, at)| now.duration_since(*at) >= self.config.abstain_cooloff)
-        {
-            excluded.pop_front();
+        if !self.is_sole() {
+            let now = Instant::now();
+            while excluded
+                .front()
+                .is_some_and(|(_, at)| now.duration_since(*at) >= self.config.abstain_cooloff)
+            {
+                excluded.pop_front();
+            }
         }
         excluded.iter().map(|(id, _)| id.clone()).collect()
     }
 
-    fn observe(&self, outcome: &AdmittedConsumeOutcome, abstained: Option<AbstainReason>) {
+    /// Exclude the abstained `job` from this worker's claims, and whether it
+    /// was. Beside Go a full list forgets its oldest entry. The queue's only
+    /// consumer forgets none: a forgotten row is the first one its next claim
+    /// would take, so the claims would cycle over the backlog without end. It
+    /// leaves the job unexcluded instead, and warns the first time its list
+    /// is full.
+    fn exclude(&self, job: &DequeuedJob) -> bool {
+        let mut excluded = self.excluded.lock().expect("exclusion list lock");
+        if !self.is_sole() {
+            excluded.push_back((job.id.clone(), Instant::now()));
+            while excluded.len() > self.config.max_excluded {
+                excluded.pop_front();
+            }
+            return true;
+        }
+        let recorded = excluded.len() < self.config.max_excluded;
+        if recorded {
+            excluded.push_back((job.id.clone(), Instant::now()));
+        }
+        if excluded.len() >= self.config.max_excluded
+            && !self.excluded_full.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                max_excluded = self.config.max_excluded,
+                "process_torrent exclusion list is full; each further abstention is followed by a check interval's sleep"
+            );
+        }
+        recorded
+    }
+
+    fn is_sole(&self) -> bool {
+        matches!(self.admission(), ProcessTorrentAdmission::Sole { .. })
+    }
+
+    /// Count and log `outcome`, and exclude an abstained job. `true` when the
+    /// abstained job could not be excluded.
+    fn observe(&self, outcome: &AdmittedConsumeOutcome, notes: &JobNotes) -> bool {
+        let refused = notes.refused.get().copied();
         let label = match outcome {
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return,
+            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return false,
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
                 tracing::info!(job_id = %job.id, retries = job.retries, "process_torrent job processed");
+                if let (Some(carved), Some(sole)) = (notes.carved.get(), &self.sole) {
+                    for reason in carved {
+                        sole.carved.with_label_values(&[reason.label()]).inc();
+                    }
+                }
+                "processed"
+            }
+            AdmittedConsumeOutcome::Split { job, children } => {
+                let inserted = children
+                    .iter()
+                    .filter(|child| matches!(child, ActiveJobInsertReceipt::Inserted { .. }))
+                    .count();
+                tracing::info!(
+                    job_id = %job.id,
+                    retries = job.retries,
+                    jobs = children.len(),
+                    inserted,
+                    "process_torrent job split into single-torrent jobs"
+                );
+                // Only a refusal as the queue's only consumer splits a job.
+                if let (Some(reason), Some(sole)) = (refused, &self.sole) {
+                    sole.split.with_label_values(&[reason.label()]).inc();
+                }
                 "processed"
             }
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { job, delay }) => {
@@ -691,22 +1061,25 @@ impl ProcessTorrentWorker {
             }
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error }) => {
                 tracing::error!(job_id = %job.id, retries = job.retries, %error, "process_torrent job failed");
+                // Only a refusal as the queue's only consumer settles failed
+                // with a reason.
+                if let (Some(reason), Some(sole)) = (refused, &self.sole) {
+                    sole.failed
+                        .with_label_values(&[reason.sole_class(), reason.label()])
+                        .inc();
+                }
                 "failed"
             }
             AdmittedConsumeOutcome::Abstained { job, .. } => {
-                let mut excluded = self.excluded.lock().expect("exclusion list lock");
-                excluded.push_back((job.id.clone(), Instant::now()));
-                while excluded.len() > self.config.max_excluded {
-                    excluded.pop_front();
-                }
-                drop(excluded);
+                let excluded = self.exclude(job);
                 // Only the handler abstains, and it always records why.
-                let reason = abstained.unwrap_or(AbstainReason::Unsupported);
+                let reason = refused.unwrap_or(AbstainReason::Unsupported);
                 self.count_reason("abstained", reason.label());
-                return;
+                return !excluded;
             }
         };
         self.count(label);
+        false
     }
 
     fn count(&self, outcome: &str) {
@@ -733,6 +1106,146 @@ pub fn register_worker_metrics(
     )?;
     registry.register(Box::new(counter.clone()))?;
     Ok(counter)
+}
+
+/// The counters of what the worker, as the queue's only consumer, does with
+/// what it cannot process: see [`register_sole_metrics`].
+#[derive(Clone)]
+pub struct SoleMetrics {
+    failed: IntCounterVec,
+    carved: IntCounterVec,
+    split: IntCounterVec,
+}
+
+/// Register the counters of what the worker does as the queue's only
+/// consumer with what it cannot process, with every label set at zero:
+///
+/// - `bitmagnet_process_torrent_worker_sole_carved_torrents_total{reason}`:
+///   torrents carved out of a job that was then persisted, their hashes
+///   published in Go's retry job; `hint` or `ambiguous`.
+/// - `bitmagnet_process_torrent_worker_sole_split_jobs_total{reason}`: jobs
+///   replaced by one job per torrent and settled processed; `conflict` or
+///   `unsupported`.
+/// - `bitmagnet_process_torrent_worker_sole_failed_jobs_total{class,reason}`:
+///   jobs settled failed at once. Class `unsupported`, reason `payload`: the
+///   payload is outside what the worker serves. Class `deterministic`,
+///   reason `hint` or `ambiguous` (every failed torrent was carved out; the
+///   first one's reason), `conflict` or `unsupported` (a single-torrent job
+///   refused whole): a retry would meet the same refusal.
+///
+/// A split job is also counted `outcome="processed"`, and a job failed at
+/// once `outcome="failed"`, by [`register_worker_metrics`]'s counter.
+pub fn register_sole_metrics(
+    registry: &prometheus::Registry,
+) -> Result<SoleMetrics, prometheus::Error> {
+    let failed = IntCounterVec::new(
+        prometheus::Opts::new(
+            "bitmagnet_process_torrent_worker_sole_failed_jobs_total",
+            "process_torrent jobs the Rust worker, as the queue's only consumer, settled failed at once rather than leave to Go, by class (unsupported = payload outside what it serves, deterministic = a refusal a retry would meet again) and reason (payload, hint, ambiguous, conflict, unsupported)",
+        ),
+        &["class", "reason"],
+    )?;
+    for reason in [
+        AbstainReason::Payload,
+        AbstainReason::Hint,
+        AbstainReason::Ambiguous,
+        AbstainReason::Conflict,
+        AbstainReason::Unsupported,
+    ] {
+        failed.with_label_values(&[reason.sole_class(), reason.label()]);
+    }
+    let carved = IntCounterVec::new(
+        prometheus::Opts::new(
+            "bitmagnet_process_torrent_worker_sole_carved_torrents_total",
+            "torrents the Rust worker, as the queue's only consumer, carved out of a process_torrent job it then persisted, publishing them in Go's retry job, by reason (hint, ambiguous)",
+        ),
+        &["reason"],
+    )?;
+    for reason in [CarveReason::Hint, CarveReason::Ambiguous] {
+        carved.with_label_values(&[reason.label()]);
+    }
+    let split = IntCounterVec::new(
+        prometheus::Opts::new(
+            "bitmagnet_process_torrent_worker_sole_split_jobs_total",
+            "process_torrent jobs the Rust worker, as the queue's only consumer, could not process whole and replaced with one job per torrent, settling them processed, by reason (conflict, unsupported)",
+        ),
+        &["reason"],
+    )?;
+    for reason in [AbstainReason::Conflict, AbstainReason::Unsupported] {
+        split.with_label_values(&[reason.label()]);
+    }
+    for counter in [&failed, &carved, &split] {
+        registry.register(Box::new(counter.clone()))?;
+    }
+    Ok(SoleMetrics {
+        failed,
+        carved,
+        split,
+    })
+}
+
+/// The job-duration `outcome` of an abstained job, whose claim rolls back.
+const ABSTAINED: &str = "abstained";
+/// Every job-duration `outcome`: the three settles, then an abstention.
+const JOB_OUTCOMES: [&str; 4] = ["processed", "retry", "failed", ABSTAINED];
+
+/// The job-duration `outcome` of a poll that claimed a job.
+fn job_outcome(outcome: &AdmittedConsumeOutcome) -> Option<&'static str> {
+    let [processed, retry, failed, abstained] = JOB_OUTCOMES;
+    match outcome {
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => None,
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })
+        | AdmittedConsumeOutcome::Split { .. } => Some(processed),
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. }) => Some(retry),
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { .. }) => Some(failed),
+        AdmittedConsumeOutcome::Abstained { .. } => Some(abstained),
+    }
+}
+
+/// Register the worker's progress metrics in `registry`, the histogram with
+/// every `outcome` at zero, so all are scraped before the first job:
+///
+/// - `bitmagnet_process_torrent_worker_last_poll_timestamp_seconds`: when the
+///   last poll completed, whatever it found;
+/// - `bitmagnet_process_torrent_worker_last_settled_job_timestamp_seconds`:
+///   when a job was last settled as processed, retry or failed;
+/// - `bitmagnet_process_torrent_worker_job_duration_seconds{outcome}`: each
+///   claimed job's time from its claim to its settle, or to its abstention's
+///   rollback ([`JOB_DURATION_BUCKETS`]).
+///
+/// Both gauges are Unix seconds, and 0 until their first event. A job
+/// dropped at shutdown, or whose settle fails with a database error, rolls
+/// back unobserved: it is claimed and observed again later.
+pub fn register_progress_metrics(
+    registry: &prometheus::Registry,
+) -> Result<ProgressMetrics, prometheus::Error> {
+    let last_poll = Gauge::new(
+        "bitmagnet_process_torrent_worker_last_poll_timestamp_seconds",
+        "Unix time the Rust process_torrent worker's last poll completed, whatever its outcome: a settled or abstained job, nothing to claim, or a database error; 0 before the first",
+    )?;
+    let last_settled = Gauge::new(
+        "bitmagnet_process_torrent_worker_last_settled_job_timestamp_seconds",
+        "Unix time the Rust process_torrent worker last settled a job as processed, retry or failed; 0 before the first",
+    )?;
+    let job_duration = HistogramVec::new(
+        prometheus::HistogramOpts::new(
+            "bitmagnet_process_torrent_worker_job_duration_seconds",
+            "Seconds from a process_torrent job's claim by the Rust worker to its settle (processed, retry, failed) or its abstention's rollback (abstained); a job past its deadline, which never runs, from the poll's start",
+        )
+        .buckets(JOB_DURATION_BUCKETS.to_vec()),
+        &["outcome"],
+    )?;
+    for outcome in JOB_OUTCOMES {
+        job_duration.with_label_values(&[outcome]);
+    }
+    registry.register(Box::new(last_poll.clone()))?;
+    registry.register(Box::new(last_settled.clone()))?;
+    registry.register(Box::new(job_duration.clone()))?;
+    Ok(ProgressMetrics {
+        last_poll,
+        last_settled,
+        job_duration,
+    })
 }
 
 /// The `op` and `sqlstate_class` label of a failure that names neither.
@@ -811,6 +1324,134 @@ async fn sleep_until_some(at: Option<tokio::time::Instant>) {
 
 fn go_handler_failure(error: &dyn std::fmt::Display) -> JobVerdict {
     JobVerdict::Fail(format!("{GO_HANDLER_ERROR_PREFIX}{error}"))
+}
+
+/// How the queue's only consumer settles a plan error other than a database
+/// error or a resolver abstention, all of which occur before any mutation.
+///
+/// A cancelled composition, or a classify pool that could not start, says
+/// nothing about the job: it takes Go's retry path. A payload the composition
+/// refuses is unsupported. Every other error is a limit or invariant the
+/// loader or composer would meet again on the same rows, so a retry cannot
+/// help. A job for more than one torrent is split into one job per torrent
+/// (`params`' distinct hashes), since the cause may be one torrent or the
+/// torrents together; a single-torrent job fails now.
+fn sole_plan_failure(
+    job: &DequeuedJob,
+    params: &ProcessTorrentParams,
+    error: &WriterPlanError,
+) -> Result<JobVerdict, Refusal> {
+    if matches!(
+        error,
+        WriterPlanError::CompositionCancelled
+            | WriterPlanError::Materialize(MaterializeError::ClassifyPool(_))
+    ) {
+        tracing::warn!(job_id = %job.id, %error, "process_torrent composition did not run");
+        return Ok(go_handler_failure(error));
+    }
+    let reason = AbstainReason::of(error);
+    if reason == AbstainReason::Payload {
+        return Err(Refusal::unsupported_payload(job, error));
+    }
+    match split_jobs(params) {
+        Ok(jobs) if jobs.len() > 1 => {
+            tracing::warn!(
+                job_id = %job.id,
+                %error,
+                reason = reason.label(),
+                detail = error.abstain_detail(),
+                jobs = jobs.len(),
+                "splitting unsupported process_torrent job into single-torrent jobs"
+            );
+            return Err(Refusal::Split(reason, jobs));
+        }
+        Ok(_) => {}
+        Err(split_error) => {
+            tracing::warn!(job_id = %job.id, error = %split_error, "cannot split process_torrent job");
+        }
+    }
+    tracing::warn!(
+        job_id = %job.id,
+        %error,
+        reason = reason.label(),
+        detail = error.abstain_detail(),
+        "failing unsupported process_torrent job"
+    );
+    Err(Refusal::Fail(
+        reason,
+        format!("{GO_HANDLER_ERROR_PREFIX}unsupported process_torrent job: {error}"),
+    ))
+}
+
+/// The queue's only consumer fails a job whose every failed torrent it
+/// carved out, which leaves nothing to persist: a retry would carve each
+/// again. The error names each torrent's reason and refusal, one per line.
+/// The counted reason is the first torrent's.
+fn sole_carved_failure(job: &DequeuedJob, failures: &WriterFailures) -> Refusal {
+    let reason = failures
+        .carved_reasons()
+        .first()
+        .map_or(AbstainReason::Unsupported, |reason| (*reason).into());
+    tracing::warn!(
+        job_id = %job.id,
+        error = %failures,
+        reason = reason.label(),
+        "failing process_torrent job whose every torrent is unsupported"
+    );
+    Refusal::Fail(
+        reason,
+        format!("{GO_HANDLER_ERROR_PREFIX}unsupported process_torrent job: {failures}"),
+    )
+}
+
+/// `text` with the value of each `api_key` query parameter replaced by
+/// `REDACTED`, as Go's `tmdb.redactAPIKey` does: its pattern
+/// `([?&]api_key=)[^&#"\s]*` replaced by `${1}REDACTED`. The Rust client
+/// never renders a request URL, so this is a backstop.
+pub(crate) fn redact_api_key(text: &str) -> String {
+    const KEY: &str = "api_key=";
+    let mut redacted = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(KEY) {
+        let value = at + KEY.len();
+        let after_key = &rest[value..];
+        if !(rest[..at].ends_with('?') || rest[..at].ends_with('&')) {
+            redacted.push_str(&rest[..value]);
+            rest = after_key;
+            continue;
+        }
+        let end = after_key
+            .find(|c: char| matches!(c, '&' | '#' | '"') || c.is_ascii_whitespace())
+            .unwrap_or(after_key.len());
+        redacted.push_str(&rest[..value]);
+        redacted.push_str("REDACTED");
+        rest = &after_key[end..];
+    }
+    redacted.push_str(rest);
+    redacted
+}
+
+/// A panic payload's text, as the queue renders it.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
+/// `verdict` with the error it stores redacted ([`redact_api_key`]) for the
+/// queue's only consumer; unchanged under any other admission.
+fn redacted_for(admission: ProcessTorrentAdmission, verdict: JobVerdict) -> JobVerdict {
+    match (admission, verdict) {
+        (ProcessTorrentAdmission::Sole { .. }, JobVerdict::Fail(error)) => {
+            JobVerdict::Fail(redact_api_key(&error))
+        }
+        (ProcessTorrentAdmission::Sole { .. }, JobVerdict::FailNow(error)) => {
+            JobVerdict::FailNow(redact_api_key(&error))
+        }
+        (_, verdict) => verdict,
+    }
 }
 
 /// Only database transport/query failures are retried as Go would retry them.
@@ -1081,10 +1722,35 @@ mod tests {
             ProcessTorrentAdmission::FlagsOff,
             ProcessTorrentAdmission::FlagsOffOrOn,
             ProcessTorrentAdmission::Organic { max_priority: 0 },
+            ProcessTorrentAdmission::Sole { max_priority: 0 },
         ] {
             for (payload, text) in &refused {
-                match worker.process(&job(payload.clone()), admission).await {
-                    Err((AbstainReason::Payload, abstained)) => {
+                match (
+                    worker
+                        .process(&job(payload.clone()), admission, &JobNotes::default())
+                        .await,
+                    admission,
+                ) {
+                    (
+                        Err(Refusal::Fail(AbstainReason::Payload, failed)),
+                        ProcessTorrentAdmission::Sole { .. },
+                    ) => {
+                        // The queue's only consumer fails it, with the same
+                        // cause.
+                        let why = text.strip_prefix("payload: ").expect("payload text");
+                        assert_eq!(
+                            failed,
+                            format!(
+                                "job failed to process: unsupported process_torrent payload: {why}"
+                            ),
+                            "{payload}"
+                        );
+                    }
+                    (Err(Refusal::Abstain(AbstainReason::Payload, abstained)), _) => {
+                        assert!(
+                            !matches!(admission, ProcessTorrentAdmission::Sole { .. }),
+                            "{payload}"
+                        );
                         assert_eq!(abstained, *text, "{admission:?} {payload}");
                     }
                     other => panic!("{admission:?} {payload}: {other:?}"),
@@ -1094,12 +1760,385 @@ mod tests {
             let control = format!(r#"{{{explicit},"InfoHashes":["{hash}"]}}"#);
             assert!(
                 matches!(
-                    worker.process(&job(control), admission).await,
+                    worker.process(&job(control), admission, &JobNotes::default()).await,
                     Ok(JobVerdict::Fail(ref error)) if error.starts_with(GO_HANDLER_ERROR_PREFIX)
                 ),
                 "{admission:?}"
             );
         }
+    }
+
+    /// Go's `TestRedactAPIKey` cases, plus a key the pattern must leave alone
+    /// mid-word and a run of values.
+    #[test]
+    fn the_api_key_redaction_matches_gos_pattern() {
+        for (text, redacted) in [
+            (
+                "https://api.themoviedb.org/3/search/movie?api_key=abc123&query=x",
+                "https://api.themoviedb.org/3/search/movie?api_key=REDACTED&query=x",
+            ),
+            (
+                "https://h/3/movie/1?append_to_response=credits&api_key=abc123",
+                "https://h/3/movie/1?append_to_response=credits&api_key=REDACTED",
+            ),
+            (
+                "https://h/3/x?api_key=a%26b%22c&query=x",
+                "https://h/3/x?api_key=REDACTED&query=x",
+            ),
+            (
+                "https://h/3/x?api_key=&query=x",
+                "https://h/3/x?api_key=REDACTED&query=x",
+            ),
+            (
+                "https://h/3/x?api_key=abc123#top",
+                "https://h/3/x?api_key=REDACTED#top",
+            ),
+            (
+                r#"Get "http://h/3/x?api_key=abc123&query=x": dial tcp: connection refused, Attempt 2"#,
+                r#"Get "http://h/3/x?api_key=REDACTED&query=x": dial tcp: connection refused, Attempt 2"#,
+            ),
+            (
+                "a?api_key=k1 b?api_key=k2",
+                "a?api_key=REDACTED b?api_key=REDACTED",
+            ),
+            (
+                "https://h/3/x?my_api_key=k1&api_keys=k2&xapi_key=k3",
+                "https://h/3/x?my_api_key=k1&api_keys=k2&xapi_key=k3",
+            ),
+            ("?api_key=k1\tx", "?api_key=REDACTED\tx"),
+            ("&api_key=k1?api_key=k2", "&api_key=REDACTED"),
+            ("api_key=k1 ?API_KEY=k2", "api_key=k1 ?API_KEY=k2"),
+            ("no key at all", "no key at all"),
+        ] {
+            assert_eq!(redact_api_key(text), redacted, "{text}");
+        }
+    }
+
+    /// Only the queue's only consumer redacts, and only the errors it stores.
+    #[test]
+    fn only_a_sole_worker_redacts_its_stored_errors() {
+        let text = "job failed to process: Get \"http://h/3/x?api_key=k1\": timeout";
+        let redacted = "job failed to process: Get \"http://h/3/x?api_key=REDACTED\": timeout";
+        let sole = ProcessTorrentAdmission::Sole { max_priority: 0 };
+        for (admission, verdict, expected) in [
+            (
+                sole,
+                JobVerdict::Fail(text.to_owned()),
+                JobVerdict::Fail(redacted.to_owned()),
+            ),
+            (
+                sole,
+                JobVerdict::FailNow(text.to_owned()),
+                JobVerdict::FailNow(redacted.to_owned()),
+            ),
+            (
+                sole,
+                JobVerdict::Abstain(text.to_owned()),
+                JobVerdict::Abstain(text.to_owned()),
+            ),
+            (sole, JobVerdict::Complete, JobVerdict::Complete),
+            (
+                ProcessTorrentAdmission::Organic { max_priority: 0 },
+                JobVerdict::Fail(text.to_owned()),
+                JobVerdict::Fail(text.to_owned()),
+            ),
+            (
+                ProcessTorrentAdmission::FlagsOffOrOn,
+                JobVerdict::Fail(text.to_owned()),
+                JobVerdict::Fail(text.to_owned()),
+            ),
+            (
+                ProcessTorrentAdmission::FlagsOff,
+                JobVerdict::Fail(text.to_owned()),
+                JobVerdict::Fail(text.to_owned()),
+            ),
+        ] {
+            assert_eq!(redacted_for(admission, verdict), expected, "{admission:?}");
+        }
+    }
+
+    /// As the queue's only consumer, a plan error that says nothing about the
+    /// job takes Go's retry path; a refused payload fails as unsupported, and
+    /// every other limit fails a single-torrent job now with its own text and
+    /// splits a job for more torrents into one job per torrent.
+    #[test]
+    fn a_sole_worker_fails_or_splits_a_deterministic_plan_error() {
+        let job = DequeuedJob {
+            id: "job".to_owned(),
+            fingerprint: String::new(),
+            queue: bitmagnet_queue::PROCESS_TORRENT.to_owned(),
+            original_status: bitmagnet_queue::QueueJobStatus::Pending,
+            payload: String::new(),
+            retries: 0,
+            max_retries: 2,
+            priority: 0,
+        };
+        let hash = "a1".repeat(20);
+        let other = "b2".repeat(20);
+        let params = |hashes: &[&str]| ProcessTorrentParams {
+            classify_mode: 1,
+            info_hashes: hashes
+                .iter()
+                .map(|hash| bitmagnet_queue::ProtocolId::from_hex(hash).expect("fixture hash"))
+                .collect(),
+            ..ProcessTorrentParams::default()
+        };
+        let one = params(&[&hash]);
+        // Duplicates of one torrent are still one torrent.
+        let same = params(&[&hash, &hash]);
+        let two = params(&[&other, &hash, &other]);
+        let retried = [
+            WriterPlanError::CompositionCancelled,
+            WriterPlanError::Materialize(MaterializeError::ClassifyPool(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .spawn_handler(|_| Err(std::io::Error::other("no threads")))
+                    .build()
+                    .expect_err("a pool without threads"),
+            )),
+        ];
+        for error in retried {
+            let text = format!("{GO_HANDLER_ERROR_PREFIX}{error}");
+            for params in [&one, &two] {
+                match sole_plan_failure(&job, params, &error) {
+                    Ok(JobVerdict::Fail(failed)) => assert_eq!(failed, text),
+                    other => panic!("{error}: {other:?}"),
+                }
+            }
+        }
+        let payload = "job failed to process: unsupported process_torrent payload: ";
+        let deterministic = "job failed to process: unsupported process_torrent job: ";
+        let failed = [
+            (
+                WriterPlanError::OrganicWorkflowUnsupported,
+                AbstainReason::Payload,
+                payload,
+            ),
+            (
+                WriterPlanError::OrganicFlagsUnsupported,
+                AbstainReason::Payload,
+                payload,
+            ),
+            (
+                WriterPlanError::Materialize(MaterializeError::UnsupportedFlag {
+                    name: "tmdb_enabled".to_owned(),
+                    value: serde_json::Value::Null,
+                }),
+                AbstainReason::Payload,
+                payload,
+            ),
+            (
+                WriterPlanError::AttachHintUnsupported {
+                    info_hash: hash.clone(),
+                    detail: "fixture",
+                },
+                AbstainReason::Hint,
+                deterministic,
+            ),
+            (
+                WriterPlanError::AmbiguousContentReuse {
+                    info_hash: hash.clone(),
+                },
+                AbstainReason::Ambiguous,
+                deterministic,
+            ),
+            (
+                WriterPlanError::AmbiguousPreservedContentType {
+                    info_hash: hash.clone(),
+                },
+                AbstainReason::Ambiguous,
+                deterministic,
+            ),
+            (
+                WriterPlanError::Load(WriterLoadError::ConflictingReusableContent {
+                    key: "movie:tmdb:1".to_owned(),
+                }),
+                AbstainReason::Conflict,
+                deterministic,
+            ),
+            (
+                WriterPlanError::Load(WriterLoadError::RequestTooLarge {
+                    actual: 101,
+                    limit: 100,
+                }),
+                AbstainReason::Unsupported,
+                deterministic,
+            ),
+            (
+                WriterPlanError::Load(WriterLoadError::Load(LoadError::JobBudgetExceeded {
+                    resource: "files",
+                    actual: 300_001,
+                    limit: 300_000,
+                })),
+                AbstainReason::Unsupported,
+                deterministic,
+            ),
+            (
+                WriterPlanError::LiveCompositionOnRuntimeThread,
+                AbstainReason::Unsupported,
+                deterministic,
+            ),
+            (
+                WriterPlanError::FailureLedgerMismatch,
+                AbstainReason::Unsupported,
+                deterministic,
+            ),
+        ];
+        let split = split_jobs(&two).expect("split jobs");
+        assert_eq!(
+            split
+                .iter()
+                .map(|job| job.payload.as_str())
+                .collect::<Vec<_>>(),
+            [
+                format!(
+                    r#"{{"ClassifyMode":1,"ClassifierWorkflow":"default","InfoHashes":["{other}"]}}"#
+                ),
+                format!(
+                    r#"{{"ClassifyMode":1,"ClassifierWorkflow":"default","InfoHashes":["{hash}"]}}"#
+                ),
+            ]
+        );
+        for (error, reason, prefix) in failed {
+            let text = format!("{prefix}{error}");
+            for (params, many) in [(&one, false), (&same, false), (&two, true)] {
+                match (sole_plan_failure(&job, params, &error), many) {
+                    // A payload fails, however many torrents it names.
+                    (Err(Refusal::Fail(refused, failed)), _) if prefix == payload => {
+                        assert_eq!((refused, failed), (reason, text.clone()));
+                    }
+                    (Err(Refusal::Fail(refused, failed)), false) => {
+                        assert_eq!((refused, failed), (reason, text.clone()));
+                    }
+                    (Err(Refusal::Split(refused, jobs)), true) => {
+                        assert_eq!((refused, &jobs), (reason, &split), "{error}");
+                    }
+                    other => panic!("{error} {params:?}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// A job whose every failed torrent was carved out fails now, naming
+    /// each torrent's reason and refusal; the first one's reason is counted.
+    #[test]
+    fn a_sole_worker_fails_a_job_whose_every_failure_is_carved_now() {
+        let job = DequeuedJob {
+            id: "job".to_owned(),
+            fingerprint: String::new(),
+            queue: bitmagnet_queue::PROCESS_TORRENT.to_owned(),
+            original_status: bitmagnet_queue::QueueJobStatus::Pending,
+            payload: String::new(),
+            retries: 0,
+            max_retries: 2,
+            priority: 0,
+        };
+        let failures = WriterFailures::from_causes(vec![
+            crate::WriterFailureCause::Carved {
+                info_hash: "a".to_owned(),
+                reason: CarveReason::Ambiguous,
+                error: "ambiguous a".to_owned(),
+            },
+            crate::WriterFailureCause::Carved {
+                info_hash: "b".to_owned(),
+                reason: CarveReason::Hint,
+                error: "hinted b (episodes)".to_owned(),
+            },
+        ]);
+        match sole_carved_failure(&job, &failures) {
+            Refusal::Fail(reason, text) => assert_eq!(
+                (reason, text.as_str()),
+                (
+                    AbstainReason::Ambiguous,
+                    "job failed to process: unsupported process_torrent job: ambiguous: \
+                     ambiguous a\nhint: hinted b (episodes)"
+                )
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(AbstainReason::from(CarveReason::Hint), AbstainReason::Hint);
+    }
+
+    /// The sole counters start every label set at zero, and a payload is the
+    /// only `unsupported` class.
+    #[test]
+    fn sole_outcomes_are_counted_by_reason() {
+        let registry = prometheus::Registry::new();
+        let sole = register_sole_metrics(&registry).expect("register");
+        let exposition = prometheus::TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        let series: Vec<_> = exposition
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        assert_eq!(
+            series,
+            [
+                r#"bitmagnet_process_torrent_worker_sole_carved_torrents_total{reason="ambiguous"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_carved_torrents_total{reason="hint"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="ambiguous"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="conflict"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="hint"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="unsupported"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="unsupported",reason="payload"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_split_jobs_total{reason="conflict"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_split_jobs_total{reason="unsupported"} 0"#,
+            ],
+            "{exposition}"
+        );
+        assert_eq!(AbstainReason::Resolver.sole_class(), SOLE_DETERMINISTIC);
+        sole.failed
+            .with_label_values(&["unsupported", "payload"])
+            .inc();
+        assert_eq!(
+            sole.failed
+                .with_label_values(&["unsupported", "payload"])
+                .get(),
+            1
+        );
+    }
+
+    /// A split is counted `processed`, and by its refusal's reason: a
+    /// conflict, which no single snapshot produces, as well as an
+    /// unsupported job.
+    #[tokio::test]
+    async fn a_split_is_counted_by_its_reason() {
+        let registry = prometheus::Registry::new();
+        let jobs = register_worker_metrics(&registry).unwrap();
+        let sole = register_sole_metrics(&registry).unwrap();
+        let worker = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig::default(),
+        )
+        .with_metrics(jobs.clone())
+        .with_sole_metrics(sole.clone());
+        let job = DequeuedJob {
+            id: "job".to_owned(),
+            fingerprint: String::new(),
+            queue: bitmagnet_queue::PROCESS_TORRENT.to_owned(),
+            original_status: bitmagnet_queue::QueueJobStatus::Pending,
+            payload: String::new(),
+            retries: 0,
+            max_retries: 2,
+            priority: 0,
+        };
+        for reason in [
+            AbstainReason::Conflict,
+            AbstainReason::Unsupported,
+            AbstainReason::Conflict,
+        ] {
+            let notes = JobNotes::default();
+            let _ = notes.refused.set(reason);
+            let split = AdmittedConsumeOutcome::Split {
+                job: job.clone(),
+                children: Vec::new(),
+            };
+            assert!(!worker.observe(&split, &notes));
+        }
+        assert_eq!(sole.split.with_label_values(&["conflict"]).get(), 2);
+        assert_eq!(sole.split.with_label_values(&["unsupported"]).get(), 1);
+        assert_eq!(jobs.with_label_values(&["processed", ""]).get(), 3);
     }
 
     #[test]
@@ -1285,8 +2324,16 @@ mod tests {
     }
 
     fn idle_worker_with(config: ProcessTorrentWorkerConfig) -> ProcessTorrentWorker {
+        unreachable_worker(Duration::from_millis(20), config)
+    }
+
+    /// A worker whose every poll fails once `acquire_timeout` runs out.
+    fn unreachable_worker(
+        acquire_timeout: Duration,
+        config: ProcessTorrentWorkerConfig,
+    ) -> ProcessTorrentWorker {
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(Duration::from_millis(20))
+            .acquire_timeout(acquire_timeout)
             .connect_lazy("postgres://postgres@127.0.0.1:1/unreachable")
             .expect("lazy pool");
         ProcessTorrentWorker::new(
@@ -1665,6 +2712,28 @@ mod tests {
         );
     }
 
+    /// A failed poll is followed by the check interval's sleep, as an empty
+    /// one is, not by another poll at once.
+    #[tokio::test]
+    async fn a_failed_poll_sleeps_the_check_interval() {
+        let registry = prometheus::Registry::new();
+        let jobs = register_worker_metrics(&registry).unwrap();
+        let worker = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_millis(200),
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        )
+        .with_metrics(jobs.clone());
+        worker
+            .run_until(tokio::time::sleep(Duration::from_millis(500)))
+            .await;
+        // Polls at about 0, 200 and 400 ms.
+        let errors = jobs.with_label_values(&["error", ""]).get();
+        assert!((1..=3).contains(&errors), "{errors}");
+    }
+
     /// Shutdown does not cut a timed flush short or start another: the loop
     /// returns once the flush in flight completes, after exactly one call.
     #[tokio::test]
@@ -1701,5 +2770,381 @@ mod tests {
             .await
             .expect("the loop returns once the flush completes");
         assert_eq!(finalizer.calls(), 1);
+    }
+
+    /// The progress metrics start at zero, with every job outcome's histogram
+    /// series present and its buckets reaching past the job timeout. Each
+    /// claimed job maps to its outcome, and an empty poll to none.
+    #[test]
+    fn the_progress_metrics_start_at_zero_with_every_outcome() {
+        let registry = prometheus::Registry::new();
+        register_progress_metrics(&registry).unwrap();
+        let exposition = prometheus::TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        let lines = exposition.lines().collect::<Vec<_>>();
+        for gauge in [
+            "bitmagnet_process_torrent_worker_last_poll_timestamp_seconds 0",
+            "bitmagnet_process_torrent_worker_last_settled_job_timestamp_seconds 0",
+        ] {
+            assert!(lines.contains(&gauge), "{exposition}");
+        }
+        for outcome in ["processed", "retry", "failed", "abstained"] {
+            let count = format!(
+                "bitmagnet_process_torrent_worker_job_duration_seconds_count{{outcome=\"{outcome}\"}} 0"
+            );
+            assert!(lines.contains(&count.as_str()), "{exposition}");
+            let bounds = lines
+                .iter()
+                .filter(|line| {
+                    line.starts_with(
+                        "bitmagnet_process_torrent_worker_job_duration_seconds_bucket{",
+                    ) && line.contains(&format!("outcome=\"{outcome}\""))
+                })
+                .map(|line| {
+                    assert!(line.ends_with("} 0"), "{line}");
+                    line.split("le=\"")
+                        .nth(1)
+                        .unwrap()
+                        .split('"')
+                        .next()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                bounds,
+                [
+                    "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "20",
+                    "30", "60", "120", "300", "600", "900", "+Inf"
+                ],
+                "{outcome}"
+            );
+        }
+
+        let job = DequeuedJob {
+            id: "job".to_owned(),
+            fingerprint: String::new(),
+            queue: bitmagnet_queue::PROCESS_TORRENT.to_owned(),
+            original_status: bitmagnet_queue::QueueJobStatus::Pending,
+            payload: String::new(),
+            retries: 0,
+            max_retries: 2,
+            priority: 0,
+        };
+        for (outcome, label) in [
+            (ConsumeOutcome::Empty, None),
+            (
+                ConsumeOutcome::Processed { job: job.clone() },
+                Some("processed"),
+            ),
+            (
+                ConsumeOutcome::RetryScheduled {
+                    job: job.clone(),
+                    delay: Duration::from_secs(16),
+                },
+                Some("retry"),
+            ),
+            (
+                ConsumeOutcome::Failed {
+                    job: job.clone(),
+                    error: "boom".to_owned(),
+                },
+                Some("failed"),
+            ),
+        ] {
+            assert_eq!(
+                job_outcome(&AdmittedConsumeOutcome::Settled(outcome)),
+                label
+            );
+        }
+        assert_eq!(
+            job_outcome(&AdmittedConsumeOutcome::Abstained {
+                job,
+                reason: "hint".to_owned(),
+            }),
+            Some("abstained")
+        );
+    }
+
+    fn unix_now() -> f64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    }
+
+    /// Every poll stamps the last-poll gauge, failed ones included; with no
+    /// job claimed, nothing is settled or timed.
+    #[tokio::test]
+    async fn an_idle_loop_stamps_every_poll_and_times_no_job() {
+        let registry = prometheus::Registry::new();
+        let jobs = register_worker_metrics(&registry).unwrap();
+        let progress = register_progress_metrics(&registry).unwrap();
+        let worker = idle_worker(Duration::from_millis(30))
+            .with_metrics(jobs.clone())
+            .with_progress_metrics(progress.clone());
+
+        let before = unix_now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.run_until(tokio::time::sleep(Duration::from_millis(300))),
+        )
+        .await
+        .expect("the loop stops at shutdown");
+        let after = unix_now();
+
+        let polls = jobs.with_label_values(&["error", ""]).get();
+        assert!(polls >= 4, "{polls} polls");
+        // Stamped by a late poll, not only the first.
+        let last_poll = progress.last_poll.get();
+        assert!(
+            (before + 0.1..=after).contains(&last_poll),
+            "{before} {last_poll} {after}"
+        );
+        assert_eq!(progress.last_settled.get(), 0.0);
+        for outcome in JOB_OUTCOMES {
+            assert_eq!(
+                progress
+                    .job_duration
+                    .with_label_values(&[outcome])
+                    .get_sample_count(),
+                0,
+                "{outcome}"
+            );
+        }
+    }
+
+    /// Run `worker`'s loop for `span` while another task checks its liveness
+    /// every 5 ms; every check, in order.
+    async fn liveness_while_running(
+        worker: &ProcessTorrentWorker,
+        span: Duration,
+    ) -> Vec<Result<String, String>> {
+        let liveness = worker.liveness();
+        let sampler = tokio::spawn(async move {
+            let mut checks = Vec::new();
+            let end = tokio::time::Instant::now() + span;
+            while tokio::time::Instant::now() < end {
+                checks.push(liveness.check());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            checks
+        });
+        tokio::time::timeout(
+            span + Duration::from_secs(5),
+            worker.run_until(tokio::time::sleep(span)),
+        )
+        .await
+        .expect("the loop stops at shutdown");
+        sampler.await.expect("the sampler ends")
+    }
+
+    fn stale_checks(checks: &[Result<String, String>]) -> Vec<&str> {
+        checks
+            .iter()
+            .filter_map(|check| check.as_ref().err().map(String::as_str))
+            .collect()
+    }
+
+    fn saw(checks: &[Result<String, String>], prefix: &str) -> bool {
+        checks
+            .iter()
+            .any(|check| check.as_ref().is_ok_and(|text| text.starts_with(prefix)))
+    }
+
+    /// The loop stays live through each wait that keeps to its own bound: a
+    /// claim that waits out the pool's acquire timeout, an idle sleep much
+    /// longer than the slack, and timed flushes during it, each further apart
+    /// than its timeout plus the slack.
+    #[tokio::test]
+    async fn the_loop_stays_live_through_slow_claims_long_sleeps_and_flushes() {
+        let slack = Duration::from_millis(150);
+        // Each failed poll waits out a 600 ms acquire timeout: four times the
+        // slack, so only the claim's own bound covers it.
+        let slow_claims = unreachable_worker(
+            Duration::from_millis(600),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_millis(50),
+                liveness_slack: slack,
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        );
+        let checks = liveness_while_running(&slow_claims, Duration::from_millis(1_500)).await;
+        assert!(stale_checks(&checks).is_empty(), "{checks:?}");
+        assert!(saw(&checks, "ok: claiming"), "{checks:?}");
+
+        // One poll, then an idle sleep of 1 s, over six times the slack.
+        let sleeper = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_secs(1),
+                liveness_slack: slack,
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        );
+        let checks = liveness_while_running(&sleeper, Duration::from_millis(1_500)).await;
+        assert!(stale_checks(&checks).is_empty(), "{checks:?}");
+        assert!(saw(&checks, "ok: idle"), "{checks:?}");
+
+        // Flushes 300 ms apart during that sleep: each flush's own deadline
+        // (20 ms plus the slack) lapses long before the next one.
+        let finalizer = Arc::new(ScriptedFinalizer::default());
+        let flusher = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_secs(1),
+                flush_timeout: Duration::from_millis(20),
+                liveness_slack: slack,
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        )
+        .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(300));
+        let checks = liveness_while_running(&flusher, Duration::from_millis(1_500)).await;
+        assert!(finalizer.calls() >= 3, "{} flushes", finalizer.calls());
+        assert!(stale_checks(&checks).is_empty(), "{checks:?}");
+        assert!(saw(&checks, "ok: idle"), "{checks:?}");
+    }
+
+    /// A timed flush still waiting within its flush timeout keeps the loop
+    /// live, however long that is beside the slack and the idle sleep.
+    #[tokio::test]
+    async fn a_flush_within_its_timeout_stays_live() {
+        let finalizer = Arc::new(ScriptedFinalizer {
+            hold: true,
+            ..ScriptedFinalizer::default()
+        });
+        let worker = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_millis(200),
+                flush_timeout: Duration::from_secs(5),
+                liveness_slack: Duration::from_millis(100),
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        )
+        .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(50));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let sampler = {
+            let liveness = worker.liveness();
+            let finalizer = Arc::clone(&finalizer);
+            tokio::spawn(async move {
+                finalizer.entered.notified().await;
+                // 600 ms held: past the idle poll plus the slack (300 ms).
+                let mut held = Vec::new();
+                for _ in 0..120 {
+                    held.push(liveness.check());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                finalizer.release.notify_one();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let after = liveness.check();
+                stop.send(()).unwrap();
+                (held, after)
+            })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.run_until(async {
+                let _ = stopped.await;
+            }),
+        )
+        .await
+        .expect("the loop stops once the flush is released");
+        let (held, after) = sampler.await.unwrap();
+        assert!(
+            held.iter().all(|check| check
+                .as_ref()
+                .is_ok_and(|text| text.starts_with("ok: flushing"))),
+            "{held:?}"
+        );
+        assert!(after.is_ok(), "{after:?}");
+    }
+
+    /// A finalizer that blocks its thread on its first call, where no timeout
+    /// can cut it short.
+    struct ThreadBlockingFinalizer {
+        block: Duration,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl BlockingFinalizer for ThreadBlockingFinalizer {
+        async fn finalize(
+            &self,
+        ) -> Result<BlockingFinalizeOutcome, bitmagnet_blocking::BlockingError> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::thread::sleep(self.block);
+            }
+            Ok(BlockingFinalizeOutcome::NothingPending)
+        }
+    }
+
+    /// A wait that outlives its own bound by the slack turns the check stale,
+    /// naming the phase, and the check is live again once the loop moves on.
+    /// Here a flush blocks its thread for 600 ms, past its 50 ms timeout and
+    /// the 100 ms slack.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_past_its_bound_is_stale_until_the_loop_moves_on() {
+        let finalizer = Arc::new(ThreadBlockingFinalizer {
+            block: Duration::from_millis(600),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let worker = unreachable_worker(
+            Duration::from_millis(1),
+            ProcessTorrentWorkerConfig {
+                check_interval: Duration::from_secs(3_600),
+                flush_timeout: Duration::from_millis(50),
+                liveness_slack: Duration::from_millis(100),
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        )
+        .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(50));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let sampler = {
+            let liveness = worker.liveness();
+            tokio::spawn(async move {
+                let mut checks = Vec::new();
+                for _ in 0..200 {
+                    checks.push(liveness.check());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                stop.send(()).unwrap();
+                checks
+            })
+        };
+        // The loop runs on this thread; the sampler on the runtime's workers.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.run_until(async {
+                let _ = stopped.await;
+            }),
+        )
+        .await
+        .expect("the loop stops at shutdown");
+        let checks = sampler.await.unwrap();
+
+        let stale = stale_checks(&checks);
+        assert!(!stale.is_empty(), "{checks:?}");
+        assert!(
+            stale
+                .iter()
+                .all(|text| text.starts_with("stale: flushing, progress overdue by ")),
+            "{stale:?}"
+        );
+        // Live, then stale while blocked, then live: one stale stretch.
+        let flips = checks
+            .windows(2)
+            .filter(|pair| pair[0].is_ok() != pair[1].is_ok())
+            .count();
+        assert_eq!(flips, 2, "{checks:?}");
+        assert!(checks.first().unwrap().is_ok(), "{checks:?}");
+        assert!(
+            checks
+                .last()
+                .unwrap()
+                .as_ref()
+                .is_ok_and(|text| text.starts_with("ok: idle")),
+            "{checks:?}"
+        );
     }
 }

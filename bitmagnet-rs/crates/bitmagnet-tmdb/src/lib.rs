@@ -65,7 +65,7 @@ mod status_text;
 #[cfg(test)]
 mod tls_stub;
 
-pub use client::{ApiKey, TmdbClient, TmdbConfig};
+pub use client::{ApiKey, KeyCheckRetry, TmdbClient, TmdbConfig};
 pub use error::TmdbError;
 pub use request::TmdbRequestSpec;
 pub use transport::{HttpResponse, ReqwestTransport, RetryPolicy, Transport};

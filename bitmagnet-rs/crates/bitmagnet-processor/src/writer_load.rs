@@ -139,23 +139,7 @@ async fn hydrate_reusable_content_associations(
     connection: &mut PgConnection,
     loaded: &mut [LoadedTorrent],
 ) -> Result<BTreeSet<String>, WriterLoadError> {
-    let mut base_contents = BTreeMap::<ContentPersistenceKey, Content>::new();
-    let mut selected = BTreeMap::<String, ContentPersistenceKey>::new();
-
-    for torrent in loaded.iter() {
-        let Some((key, content)) = selected_reusable_content(torrent)? else {
-            continue;
-        };
-        if let Some(previous) = base_contents.insert(key.clone(), content.clone()) {
-            if &previous != content {
-                return Err(WriterLoadError::ConflictingReusableContent {
-                    key: render_content_key(&key),
-                });
-            }
-        }
-        selected.insert(torrent.info_hash.clone(), key);
-    }
-
+    let (mut base_contents, selected) = select_reusable_contents(loaded)?;
     if base_contents.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -210,6 +194,89 @@ async fn hydrate_reusable_content_associations(
     }
 
     Ok(selected.into_keys().collect())
+}
+
+/// Each key's content, then each loaded torrent's key.
+type ReusableContents = (
+    BTreeMap<ContentPersistenceKey, Content>,
+    BTreeMap<String, ContentPersistenceKey>,
+);
+
+/// Each loaded torrent's reusable content key, and each key's content, on
+/// which every torrent reusing the key must agree.
+fn select_reusable_contents(loaded: &[LoadedTorrent]) -> Result<ReusableContents, WriterLoadError> {
+    let mut base_contents = BTreeMap::<ContentPersistenceKey, Content>::new();
+    let mut selected = BTreeMap::<String, ContentPersistenceKey>::new();
+    for torrent in loaded {
+        let Some((key, content)) = selected_reusable_content(torrent)? else {
+            continue;
+        };
+        if let Some(previous) = base_contents.insert(key.clone(), content.clone()) {
+            if !same_reusable_content(&previous, content) {
+                return Err(WriterLoadError::ConflictingReusableContent {
+                    key: render_content_key(&key),
+                });
+            }
+        }
+        selected.insert(torrent.info_hash.clone(), key);
+    }
+    Ok((base_contents, selected))
+}
+
+/// Whether two torrents' copies of one reusable content row agree: `Content`'s
+/// derived equality, except that a NaN float equals a NaN. PostgreSQL stores
+/// `'NaN'` in a `float8` column, and one row read twice is the same row; with
+/// NaN unequal to itself, two torrents reusing it would conflict. `0.0` still
+/// equals `-0.0`, as under the derived equality. Every field is named, so a
+/// new one cannot go uncompared.
+fn same_reusable_content(a: &Content, b: &Content) -> bool {
+    let Content {
+        content_type,
+        source,
+        id,
+        title,
+        release_date,
+        release_year,
+        adult,
+        original_language,
+        original_title,
+        overview,
+        runtime,
+        popularity,
+        vote_average,
+        vote_count,
+        created_at,
+        updated_at,
+        tsv,
+        collections,
+        attributes,
+    } = a;
+    *content_type == b.content_type
+        && *source == b.source
+        && *id == b.id
+        && *title == b.title
+        && *release_date == b.release_date
+        && *release_year == b.release_year
+        && *adult == b.adult
+        && *original_language == b.original_language
+        && *original_title == b.original_title
+        && *overview == b.overview
+        && *runtime == b.runtime
+        && same_float(*popularity, b.popularity)
+        && same_float(*vote_average, b.vote_average)
+        && *vote_count == b.vote_count
+        && *created_at == b.created_at
+        && *updated_at == b.updated_at
+        && *tsv == b.tsv
+        && *collections == b.collections
+        && *attributes == b.attributes
+}
+
+fn same_float(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a == b || (a.is_nan() && b.is_nan()),
+        (a, b) => a.is_none() && b.is_none(),
+    }
 }
 
 fn selected_reusable_content(
@@ -701,12 +768,12 @@ pub enum WriterLoadError {
 #[cfg(test)]
 mod tests {
     use super::{
-        associate_loaded_torrents, optional_nonnegative_u64, selected_reusable_content,
-        validate_content_association_cardinality, validate_request_cardinality,
-        validate_source_cardinality, WriterLoadError, WriterPersistenceSnapshots,
-        CONTENT_ATTRIBUTES_SQL, CONTENT_COLLECTION_LINKS_SQL, MAX_CONTENT_ATTRIBUTES_PER_CONTENT,
-        MAX_REQUESTED_TORRENTS, MAX_SOURCES_PER_TORRENT, MAX_TOTAL_CONTENT_ATTRIBUTES,
-        MAX_TOTAL_SOURCES, SOURCE_SNAPSHOTS_SQL,
+        associate_loaded_torrents, optional_nonnegative_u64, select_reusable_contents,
+        selected_reusable_content, validate_content_association_cardinality,
+        validate_request_cardinality, validate_source_cardinality, WriterLoadError,
+        WriterPersistenceSnapshots, CONTENT_ATTRIBUTES_SQL, CONTENT_COLLECTION_LINKS_SQL,
+        MAX_CONTENT_ATTRIBUTES_PER_CONTENT, MAX_REQUESTED_TORRENTS, MAX_SOURCES_PER_TORRENT,
+        MAX_TOTAL_CONTENT_ATTRIBUTES, MAX_TOTAL_SOURCES, SOURCE_SNAPSHOTS_SQL,
     };
     use crate::{LoadedTorrent, TorrentSnapshot};
     use bitmagnet_classifier::{ClassifierInput, InputContent, InputHint};
@@ -885,6 +952,84 @@ mod tests {
             selected_reusable_content(&new_content),
             Err(WriterLoadError::ReusableContentIncomplete { .. })
         ));
+    }
+
+    /// Two torrents reusing one content row agree on it, NaN floats
+    /// included; a copy that differs in any field, or in a float's presence
+    /// or value, conflicts. `0.0` and `-0.0` agree, as under `==`.
+    #[test]
+    fn reusable_copies_of_one_row_agree_even_with_nan_floats() {
+        let pair = |edit: &dyn Fn(&mut Content, bool)| {
+            let mut torrents = [reusable_loaded(), reusable_loaded()];
+            torrents[1].info_hash = HASH_B.to_owned();
+            for (second, torrent) in torrents.iter_mut().enumerate() {
+                edit(
+                    torrent.classifier_input.contents[0]
+                        .content
+                        .as_mut()
+                        .unwrap(),
+                    second == 1,
+                );
+            }
+            select_reusable_contents(&torrents)
+        };
+        type Edit = fn(&mut Content, bool);
+        let agreeing: [(&str, Edit); 5] = [
+            ("as read", |_, _| {}),
+            ("NaN popularity", |content, _| {
+                content.popularity = Some(f32::NAN);
+            }),
+            ("NaN vote average", |content, _| {
+                content.vote_average = Some(f32::NAN);
+            }),
+            ("both NaN", |content, _| {
+                content.popularity = Some(f32::NAN);
+                content.vote_average = Some(f32::NAN);
+            }),
+            ("signed zeros", |content, second| {
+                content.popularity = Some(if second { -0.0 } else { 0.0 });
+                content.vote_average = Some(if second { 0.0 } else { -0.0 });
+            }),
+        ];
+        for (name, edit) in agreeing {
+            let (contents, selected) =
+                pair(&edit).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(contents.len(), 1, "{name}");
+            assert_eq!(selected.len(), 2, "{name}");
+        }
+        let conflicting: [(&str, Edit); 6] = [
+            ("NaN and a number", |content, second| {
+                content.popularity = Some(if second { f32::NAN } else { 1.5 });
+            }),
+            ("NaN and none", |content, second| {
+                content.vote_average = second.then_some(f32::NAN);
+            }),
+            ("a number and none", |content, second| {
+                content.popularity = second.then_some(1.5);
+            }),
+            ("two numbers", |content, second| {
+                content.vote_average = Some(if second { 7.5 } else { 7.25 });
+            }),
+            ("NaN, then another field", |content, second| {
+                content.popularity = Some(f32::NAN);
+                if second {
+                    content.title.push('!');
+                }
+            }),
+            ("the vote count", |content, second| {
+                content.vote_count = second.then_some(3);
+            }),
+        ];
+        for (name, edit) in conflicting {
+            assert!(
+                matches!(
+                    pair(&edit),
+                    Err(WriterLoadError::ConflictingReusableContent { ref key })
+                        if key == "movie:tmdb:42"
+                ),
+                "{name}"
+            );
+        }
     }
 
     #[test]

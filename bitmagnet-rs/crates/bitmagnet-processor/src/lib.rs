@@ -31,12 +31,14 @@ use serde_json::Value;
 mod blocking_manager_adapter;
 mod compare;
 mod live;
+mod liveness;
 /// The read-only loader that hydrates a classifier input from the database.
 ///
 /// Public so a parity harness can reuse the REAL hint synthesis
 /// (`load::effective_hint`) instead of hand-copying it. A second copy of that
 /// logic is exactly the drift this work exists to catch.
 pub mod load;
+mod panic_hook;
 mod persist;
 mod runtime;
 mod shadow;
@@ -53,7 +55,9 @@ pub use compare::{
     TorrentComparison,
 };
 pub use live::ResolverFailure;
+pub use liveness::{WorkerLiveness, WorkerPhase};
 pub use load::{load_torrents, LoadError};
+pub use panic_hook::install_redacting_panic_hook;
 pub use persist::{
     persist_write_set, BlockingFailure, BlockingManager, BoxError, ContentPersistence,
     ContentPersistenceKey, PersistError, TorrentContentPersistence,
@@ -64,13 +68,16 @@ pub use runtime::{
 pub use shadow::{
     read_live_snapshot, LiveSnapshot, LiveTorrentSnapshot, LiveTorrentState, ShadowReadError,
 };
-pub use supported_subset::{check_payload_key_set, PayloadKeySetError};
+pub use supported_subset::{
+    check_organic_payload, check_payload_key_set, OrganicPayloadError, PayloadKeySetError,
+};
 pub use tmdb_requests::{register_tmdb_request_metrics, CountingTransport};
 pub use worker::{
-    register_blocking_failure_metrics, register_worker_metrics, FlushError, ProcessTorrentWorker,
-    ProcessTorrentWorkerConfig, ShutdownFlushError, DEFAULT_ABSTAIN_COOLOFF,
-    DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT, DEFAULT_MAX_EXCLUDED,
-    DEFAULT_SHUTDOWN_GRACE,
+    register_blocking_failure_metrics, register_progress_metrics, register_sole_metrics,
+    register_worker_metrics, FlushError, ProcessTorrentWorker, ProcessTorrentWorkerConfig,
+    ProgressMetrics, ShutdownFlushError, SoleMetrics, DEFAULT_ABSTAIN_COOLOFF,
+    DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT, DEFAULT_LIVENESS_SLACK,
+    DEFAULT_MAX_EXCLUDED, DEFAULT_SHUTDOWN_GRACE, JOB_DURATION_BUCKETS,
 };
 pub use writer_compare::{
     WriterCompareError, WriterComparison, WriterDriftField, WriterRowComparison,
@@ -78,8 +85,8 @@ pub use writer_compare::{
 pub use writer_load::{load_writer_torrents, WriterLoadError, WriterLoadedTorrent};
 pub use writer_plan::{
     compose_writer_plan, load_writer_plan, persist_writer_plan, validate_supported_params,
-    PersistWriterPlanError, PersistWriterPlanReceipt, RetryPublishReceipt, RetryPublisher,
-    WriterFailureCause, WriterFailures, WriterPlan, WriterPlanError,
+    CarveReason, PersistWriterPlanError, PersistWriterPlanReceipt, RetryPublishReceipt,
+    RetryPublisher, WriterFailureCause, WriterFailures, WriterPlan, WriterPlanError,
 };
 pub use writer_projection::{
     project_torrent_persistence, project_unattached_persistence, TorrentSnapshot,

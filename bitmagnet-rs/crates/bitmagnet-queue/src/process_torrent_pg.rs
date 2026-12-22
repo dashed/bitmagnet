@@ -36,6 +36,13 @@
 //! resolves to `default` and whose attach flags, explicit or inherited from
 //! the core defaults, the live classifier resolves. It runs on Go's own
 //! `queue_jobs_claim_idx`, with the bound checked on the index tuples.
+//!
+//! A worker that is the queue's only consumer claims every due row up to the
+//! bound instead, whatever its payload ([`ProcessTorrentAdmission::Sole`]).
+//! Its handler then settles a payload it cannot process as failed at once
+//! ([`JobVerdict::FailNow`]), so no row waits for a consumer that is not
+//! there. A job it cannot process whole it may instead replace with one job
+//! per torrent ([`JobVerdict::Split`]).
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -48,7 +55,16 @@ use crate::pg::{
     panic_message, parse_status, to_u32, ConsumeOutcome, DequeuedJob, DEADLINE_ERROR,
     GENERIC_SETTLE_FAILED_SQL, GENERIC_SETTLE_PROCESSED_SQL, GENERIC_SETTLE_RETRY_SQL,
 };
-use crate::{QueueJobStatus, QueuePgError, QueueStore};
+use crate::producer_pg::insert_job_idempotent_with_executor;
+use crate::{ActiveJobInsertReceipt, QueueJob, QueueJobStatus, QueuePgError, QueueStore};
+
+/// The first statement of every admitted claim transaction. A claim or
+/// settle that waits on a lock, such as `queue_jobs` held `ACCESS EXCLUSIVE`,
+/// then fails as a database error after 30 s instead of waiting for as long
+/// as the lock is held. `LOCAL` ends it with the transaction, so it never
+/// reaches the handler's statements on other connections, nor this
+/// connection's next user.
+const CLAIM_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '30s'";
 
 /// Go's claim with the fixed supported-subset admission predicate.
 ///
@@ -204,6 +220,27 @@ FOR UPDATE SKIP LOCKED \
 LIMIT 1"
 );
 
+/// Go's own claim with `priority <= $2`, whatever the payload. `$1` is the
+/// exclusion list.
+///
+/// It is [`ORGANIC_PROCESS_TORRENT_CLAIM_SQL`] without the payload predicate,
+/// so it runs on `queue_jobs_claim_idx` the same way, its bound checked on the
+/// index tuples, and never reads a payload to choose a row.
+///
+/// Public only so the migration-backed plan test can `EXPLAIN` it.
+pub const SOLE_PROCESS_TORRENT_CLAIM_SQL: &str = "\
+SELECT id, fingerprint, queue, status::text AS status, payload::text AS payload, \
+       retries::bigint AS retries, max_retries::bigint AS max_retries, priority, \
+       deadline IS NOT NULL AND deadline < clock_timestamp() AS deadline_exceeded \
+FROM queue_jobs \
+WHERE queue = 'process_torrent' AND status IN ('pending','retry') \
+  AND run_after <= clock_timestamp() \
+  AND priority <= $2 \
+  AND id <> ALL($1::text[]) \
+ORDER BY (status = 'retry'), priority, run_after \
+FOR UPDATE SKIP LOCKED \
+LIMIT 1";
+
 /// Which payloads an admitted claim takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessTorrentAdmission {
@@ -219,6 +256,11 @@ pub enum ProcessTorrentAdmission {
     /// Not a superset of [`Self::FlagsOffOrOn`]: an explicit payload above
     /// the bound stays with Go.
     Organic { max_priority: i32 },
+    /// Every payload at a priority of at most `max_priority`
+    /// ([`SOLE_PROCESS_TORRENT_CLAIM_SQL`]), for a worker that is the queue's
+    /// only consumer. The handler serves the [`Self::Organic`] payloads and
+    /// fails the rest.
+    Sole { max_priority: i32 },
 }
 
 impl ProcessTorrentAdmission {
@@ -229,6 +271,16 @@ impl ProcessTorrentAdmission {
             Self::FlagsOff => ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
             Self::FlagsOffOrOn => ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL,
             Self::Organic { .. } => ORGANIC_PROCESS_TORRENT_CLAIM_SQL,
+            Self::Sole { .. } => SOLE_PROCESS_TORRENT_CLAIM_SQL,
+        }
+    }
+
+    /// The claim's priority bound, `$2`; the explicit claims have none.
+    #[must_use]
+    pub const fn max_priority(self) -> Option<i32> {
+        match self {
+            Self::FlagsOff | Self::FlagsOffOrOn => None,
+            Self::Organic { max_priority } | Self::Sole { max_priority } => Some(max_priority),
         }
     }
 }
@@ -241,6 +293,21 @@ pub enum JobVerdict {
     /// The job failed with this exact error text; settle it through Go's
     /// retry/failed lifecycle.
     Fail(String),
+    /// The job can never succeed: settle it failed now, with this exact error
+    /// text, whatever retries it has left. Go has no such verdict; only a
+    /// worker that is the queue's only consumer gives it
+    /// ([`ProcessTorrentAdmission::Sole`]), for a job no consumer will
+    /// process.
+    FailNow(String),
+    /// The job is replaced by these jobs. Each is inserted as
+    /// [`QueueStore::insert_job_idempotent`] inserts it, accepting an active
+    /// fingerprint, but in the claim transaction, which then settles the job
+    /// `processed`. The inserts and the settle commit together or not at all,
+    /// so a crash between them leaves the job to be claimed again and no
+    /// replacement behind. Go has no such verdict; only the queue's only
+    /// consumer gives it ([`ProcessTorrentAdmission::Sole`]), for a job it
+    /// cannot process whole, with one job per torrent.
+    Split(Vec<QueueJob>),
     /// The handler cannot reproduce Go for this job and has caused no side
     /// effect. Roll back the claim and leave the row to another worker.
     Abstain(String),
@@ -253,6 +320,12 @@ pub enum AdmittedConsumeOutcome {
     Settled(ConsumeOutcome),
     /// The handler abstained; the row was left untouched and unlocked.
     Abstained { job: DequeuedJob, reason: String },
+    /// The handler split the job ([`JobVerdict::Split`]): its replacements
+    /// were inserted, one receipt each in order, and it settled `processed`.
+    Split {
+        job: DequeuedJob,
+        children: Vec<ActiveJobInsertReceipt>,
+    },
 }
 
 impl QueueStore {
@@ -262,7 +335,11 @@ impl QueueStore {
     /// [`QueueStore::consume_one`]. The handler's error text is stored verbatim,
     /// so callers own Go's `job failed to process: ` wrapping. A panic is
     /// recorded as a failure, never as an abstention, because the handler may
-    /// already have caused side effects.
+    /// already have caused side effects. A failed replacement insert is a
+    /// database error: the claim rolls back with whatever was inserted.
+    ///
+    /// The claim transaction's statements wait at most 30 s for a lock: a
+    /// longer wait is a database error, and the claim rolls back.
     pub async fn consume_admitted_process_torrent<H, Fut>(
         &self,
         excluded_ids: &[String],
@@ -292,8 +369,11 @@ impl QueueStore {
         Fut: Future<Output = JobVerdict>,
     {
         let mut tx = self.pool().begin().await?;
+        sqlx::query(CLAIM_LOCK_TIMEOUT_SQL)
+            .execute(&mut *tx)
+            .await?;
         let mut claim = sqlx::query(admission.claim_sql()).bind(excluded_ids);
-        if let ProcessTorrentAdmission::Organic { max_priority } = admission {
+        if let Some(max_priority) = admission.max_priority() {
             claim = claim.bind(max_priority);
         }
         let row = claim.fetch_optional(&mut *tx).await?;
@@ -316,8 +396,11 @@ impl QueueStore {
         };
         let deadline_exceeded: bool = row.try_get("deadline_exceeded")?;
 
+        // Replacement jobs the handler split the job into.
+        let mut children = None;
+        // The error, and whether it fails the job whatever retries it has left.
         let handler_error = if deadline_exceeded {
-            Some(DEADLINE_ERROR.to_owned())
+            Some((DEADLINE_ERROR.to_owned(), false))
         } else {
             if original_status == QueueJobStatus::Retry {
                 job.retries = job.retries.saturating_add(1);
@@ -337,7 +420,12 @@ impl QueueStore {
             };
             match verdict {
                 JobVerdict::Complete => None,
-                JobVerdict::Fail(error) => Some(error),
+                JobVerdict::Fail(error) => Some((error, false)),
+                JobVerdict::FailNow(error) => Some((error, true)),
+                JobVerdict::Split(jobs) => {
+                    children = Some(jobs);
+                    None
+                }
                 JobVerdict::Abstain(reason) => {
                     tx.rollback().await?;
                     // Report the row as it still is: the retry increment above
@@ -350,8 +438,8 @@ impl QueueStore {
             }
         };
 
-        let outcome = if let Some(error) = handler_error {
-            if job.retries < job.max_retries {
+        let outcome = if let Some((error, now)) = handler_error {
+            if job.retries < job.max_retries && !now {
                 let delay = calculate_backoff(job.retries);
                 let delay_seconds = i64::try_from(delay.as_secs()).unwrap_or(i64::MAX);
                 sqlx::query(GENERIC_SETTLE_RETRY_SQL)
@@ -361,7 +449,7 @@ impl QueueStore {
                     .bind(delay_seconds)
                     .execute(&mut *tx)
                     .await?;
-                ConsumeOutcome::RetryScheduled { job, delay }
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { job, delay })
             } else {
                 sqlx::query(GENERIC_SETTLE_FAILED_SQL)
                     .bind(&job.id)
@@ -369,18 +457,28 @@ impl QueueStore {
                     .bind(&error)
                     .execute(&mut *tx)
                     .await?;
-                ConsumeOutcome::Failed { job, error }
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error })
             }
         } else {
+            let mut receipts = Vec::new();
+            for child in children.iter().flatten() {
+                receipts.push(insert_job_idempotent_with_executor(&mut *tx, child).await?);
+            }
             sqlx::query(GENERIC_SETTLE_PROCESSED_SQL)
                 .bind(&job.id)
                 .bind(i64::from(job.retries))
                 .execute(&mut *tx)
                 .await?;
-            ConsumeOutcome::Processed { job }
+            match children {
+                Some(_) => AdmittedConsumeOutcome::Split {
+                    job,
+                    children: receipts,
+                },
+                None => AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }),
+            }
         };
         tx.commit().await?;
-        Ok(AdmittedConsumeOutcome::Settled(outcome))
+        Ok(outcome)
     }
 }
 
@@ -418,6 +516,22 @@ mod tests {
         );
     }
 
+    /// The sole claim is the organic one without its payload predicate: the
+    /// same select list, bound, exclusion, order and locking.
+    #[test]
+    fn the_sole_claim_is_the_organic_claim_without_its_payload_predicate() {
+        assert_eq!(
+            SOLE_PROCESS_TORRENT_CLAIM_SQL,
+            ORGANIC_PROCESS_TORRENT_CLAIM_SQL.replacen(
+                &format!(" AND {ORGANIC_PAYLOAD_PREDICATE}"),
+                "",
+                1
+            )
+        );
+        assert!(!SOLE_PROCESS_TORRENT_CLAIM_SQL.contains("payload @>"));
+        assert!(!SOLE_PROCESS_TORRENT_CLAIM_SQL.contains("CASE"));
+    }
+
     #[test]
     fn each_admission_has_its_own_claim() {
         assert_eq!(
@@ -432,5 +546,25 @@ mod tests {
             ProcessTorrentAdmission::Organic { max_priority: 0 }.claim_sql(),
             ORGANIC_PROCESS_TORRENT_CLAIM_SQL
         );
+        assert_eq!(
+            ProcessTorrentAdmission::Sole { max_priority: 0 }.claim_sql(),
+            SOLE_PROCESS_TORRENT_CLAIM_SQL
+        );
+        for (admission, bound) in [
+            (ProcessTorrentAdmission::FlagsOff, None),
+            (ProcessTorrentAdmission::FlagsOffOrOn, None),
+            (
+                ProcessTorrentAdmission::Organic { max_priority: 4 },
+                Some(4),
+            ),
+            (ProcessTorrentAdmission::Sole { max_priority: 20 }, Some(20)),
+        ] {
+            assert_eq!(admission.max_priority(), bound, "{admission:?}");
+            assert_eq!(
+                admission.claim_sql().contains("priority <= $2"),
+                bound.is_some(),
+                "{admission:?}"
+            );
+        }
     }
 }

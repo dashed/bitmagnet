@@ -27,6 +27,12 @@
 //! - an undecodable body or a disabled client, whose Go text is Go's own;
 //! - a local search query error, whose Go text is the driver's.
 //!
+//! A worker that is the queue's only consumer has no one to leave a job to.
+//! Its compositions ([`ResolveScope::sole`]) abstain only on a 401, which
+//! needs a new key; every other failure fails just its torrent, with Rust's
+//! own text, which the transport keeps free of the request URL and so of the
+//! key. The torrent then takes Go's retry path like an answered status.
+//!
 //! [`AbstainingResolver`] wraps the live resolver and records the first
 //! abstaining error of a composition in its [`ResolveScope`]; the materializer
 //! then returns [`crate::MaterializeError::ResolverFailed`] rather than a
@@ -86,9 +92,30 @@ impl fmt::Display for ResolverFailure {
 pub(crate) struct ResolveScope {
     failure: Mutex<Option<ResolverFailure>>,
     stopped: AtomicBool,
+    /// The composition's worker is the queue's only consumer
+    /// ([`sole_abstains`]).
+    sole: bool,
 }
 
 impl ResolveScope {
+    /// The scope of a composition whose worker is the queue's only consumer:
+    /// only a 401 abstains ([`sole_abstains`]).
+    pub(crate) fn sole() -> Self {
+        Self {
+            sole: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether `error` abstains this composition.
+    fn abstains(&self, error: &ResolveError) -> bool {
+        if self.sole {
+            sole_abstains(error)
+        } else {
+            abstains(error)
+        }
+    }
+
     /// Fail every later resolver call of this composition at once.
     ///
     /// The first abstaining failure stops it, because the composition will be
@@ -195,7 +222,7 @@ impl AbstainingResolver {
         slot.scope.admit(&slot.info_hash, call)?;
         let result = request.await;
         if let Err(error) = &result {
-            if abstains(error) {
+            if slot.scope.abstains(error) {
                 slot.scope.record(&slot.info_hash, call, error);
             }
         }
@@ -211,6 +238,22 @@ impl AbstainingResolver {
 /// module docs for the rest.
 pub(crate) fn abstains(error: &ResolveError) -> bool {
     !matches!(error, ResolveError::TmdbStatus { status, .. } if *status != 401)
+}
+
+/// [`abstains`] for a worker that is the queue's only consumer: only a 401,
+/// answered or latched at key validation, abstains, since it needs a new key
+/// and a restart, and so do the calls a resolver cannot serve at all. Every
+/// other failure fails just its torrent, which then takes Go's retry path: a
+/// transport error or timeout, an unrenderable status, an undecodable body, a
+/// failed key validation, which the client retries after a backoff, and a
+/// local search error.
+pub(crate) fn sole_abstains(error: &ResolveError) -> bool {
+    matches!(
+        error,
+        ResolveError::TmdbStatus { status: 401, .. }
+            | ResolveError::Unsupported(_)
+            | ResolveError::TapeMiss(_)
+    )
 }
 
 #[async_trait]
@@ -530,6 +573,15 @@ mod tests {
         case: &Case,
         torrents: &[LoadedTorrent],
     ) -> (Result<MaterializedWriterOutput, String>, Vec<String>) {
+        materialize_in(case, torrents, super::ResolveScope::default)
+    }
+
+    /// [`materialize`] with each composition's resolver scope from `scope`.
+    fn materialize_in(
+        case: &Case,
+        torrents: &[LoadedTorrent],
+        scope: fn() -> super::ResolveScope,
+    ) -> (Result<MaterializedWriterOutput, String>, Vec<String>) {
         let runtime = runtime();
         let transport = Arc::new(ScriptedTransport {
             responses: case.responses.clone(),
@@ -558,7 +610,7 @@ mod tests {
             let hashes: Vec<&str> = torrents.iter().map(|t| t.info_hash.as_str()).collect();
             results.push(
                 materializer
-                    .materialize_borrowed_with_failures(&flags_on(&hashes), torrents)
+                    .materialize_scoped(&flags_on(&hashes), torrents, &Arc::new(scope()))
                     .map_err(|error| match error {
                         MaterializeError::ResolverFailed(ResolverFailure {
                             info_hash,
@@ -579,11 +631,12 @@ mod tests {
         (serial, asked)
     }
 
-    #[test]
-    fn answered_statuses_fail_only_the_torrent_and_every_other_error_abstains() {
+    /// Each resolver outcome of one movie torrent's classification, and how
+    /// its composition ends for a worker beside Go.
+    fn resolver_cases() -> Vec<Case> {
         let failed =
             |status: &str| Expected::Failed(format!("{BY_SEARCH}: TMDB request failed: {status}"));
-        let cases = [
+        vec![
             case("search answers nothing"),
             Case {
                 responses: vec![("/movie/42", status(404, "{}"))],
@@ -714,7 +767,12 @@ mod tests {
                 asked: None,
                 ..case("local search failure")
             },
-        ];
+        ]
+    }
+
+    #[test]
+    fn answered_statuses_fail_only_the_torrent_and_every_other_error_abstains() {
+        let cases = resolver_cases();
         for case in &cases {
             let torrent = movie_torrent(MOVIE, "Some Movie 1999 1080p BluRay x264-GRP", case.hint);
             let (result, asked) = materialize(case, std::slice::from_ref(&torrent));
@@ -763,6 +821,130 @@ mod tests {
                     case.name
                 );
             }
+        }
+    }
+
+    /// As the queue's only consumer, a composition abstains only on a 401,
+    /// answered or latched at key validation. Every other failure that
+    /// abstains beside Go fails just the torrent, with the same error in the
+    /// classifier's text, so it takes Go's retry path.
+    #[test]
+    fn a_sole_composition_abstains_only_on_a_401() {
+        let mut failed_alone = 0;
+        for case in &resolver_cases() {
+            let torrent = movie_torrent(MOVIE, "Some Movie 1999 1080p BluRay x264-GRP", case.hint);
+            let (result, asked) = materialize_in(
+                case,
+                std::slice::from_ref(&torrent),
+                super::ResolveScope::sole,
+            );
+            match &case.expected {
+                Expected::Abstained(call, error) if error.contains(" 401 ") => {
+                    assert_eq!(
+                        result,
+                        Err(format!("{MOVIE} {call}: {error}")),
+                        "{}",
+                        case.name
+                    );
+                }
+                Expected::Abstained(_, error) => {
+                    failed_alone += 1;
+                    let output = result.unwrap_or_else(|error| panic!("{}: {error}", case.name));
+                    assert!(
+                        output.write_set.torrent_contents.is_empty(),
+                        "{}",
+                        case.name
+                    );
+                    assert_eq!(
+                        output.write_set.failed_info_hashes,
+                        [MOVIE],
+                        "{}",
+                        case.name
+                    );
+                    let [failure] = output.classifier_failures.as_slice() else {
+                        panic!("{}: {:?}", case.name, output.classifier_failures);
+                    };
+                    assert_eq!(failure.info_hash, MOVIE, "{}", case.name);
+                    assert!(
+                        failure.rendered_error.starts_with("runtime error at Path ")
+                            && failure.rendered_error.ends_with(&format!(": {error}")),
+                        "{}: {}",
+                        case.name,
+                        failure.rendered_error
+                    );
+                }
+                Expected::Resolved => {
+                    let output = result.unwrap_or_else(|error| panic!("{}: {error}", case.name));
+                    assert_eq!(output.write_set.torrent_contents.len(), 1, "{}", case.name);
+                    assert!(output.classifier_failures.is_empty(), "{}", case.name);
+                }
+                Expected::Failed(rendered_error) => {
+                    let output = result.unwrap_or_else(|error| panic!("{}: {error}", case.name));
+                    assert_eq!(
+                        output.write_set.failed_info_hashes,
+                        [MOVIE],
+                        "{}",
+                        case.name
+                    );
+                    assert_eq!(
+                        output.classifier_failures[0].rendered_error, *rendered_error,
+                        "{}",
+                        case.name
+                    );
+                }
+            }
+            if let Some(path) = case.asked {
+                assert!(
+                    asked.iter().any(|asked| asked.ends_with(path)),
+                    "{}: TMDB was never asked for {path}: {asked:?}",
+                    case.name
+                );
+            }
+        }
+        // Key validation's 500 and 404, the disabled client, the timeout, both
+        // unrenderable reason phrases, the undecodable body and the local
+        // search failure.
+        assert_eq!(failed_alone, 8);
+    }
+
+    /// Beside Go every resolver failure but an answered status other than 401
+    /// abstains; as the only consumer only a 401 and a call no resolver can
+    /// serve do.
+    #[test]
+    fn the_sole_scope_abstains_on_a_401_and_an_unservable_call_only() {
+        let status = |status: u16| ResolveError::TmdbStatus {
+            status,
+            status_line: format!("{status} Fixture"),
+        };
+        for (error, beside_go, sole) in [
+            (status(401), true, true),
+            (status(404), false, false),
+            (status(500), false, false),
+            (
+                ResolveError::Tmdb("operation timed out".to_owned()),
+                true,
+                false,
+            ),
+            (
+                ResolveError::LocalSearch("connection refused".to_owned()),
+                true,
+                false,
+            ),
+            (ResolveError::Unsupported("fixture".to_owned()), true, true),
+            (ResolveError::TapeMiss("fixture".to_owned()), true, true),
+        ] {
+            assert_eq!(super::abstains(&error), beside_go, "{error}");
+            assert_eq!(super::sole_abstains(&error), sole, "{error}");
+            assert_eq!(
+                super::ResolveScope::default().abstains(&error),
+                beside_go,
+                "{error}"
+            );
+            assert_eq!(
+                super::ResolveScope::sole().abstains(&error),
+                sole,
+                "{error}"
+            );
         }
     }
 

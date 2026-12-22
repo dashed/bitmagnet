@@ -53,11 +53,11 @@ pub use pg::{
 pub use process_torrent_pg::{
     AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission,
     ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL, ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
-    ORGANIC_PAYLOAD_PREDICATE, ORGANIC_PROCESS_TORRENT_CLAIM_SQL,
+    ORGANIC_PAYLOAD_PREDICATE, ORGANIC_PROCESS_TORRENT_CLAIM_SQL, SOLE_PROCESS_TORRENT_CLAIM_SQL,
 };
 pub use producer_pg::{
-    insert_jobs_strict_with_executor, prepare_pg_queue_job_values, ActiveJobInsertReceipt,
-    PgQueueJobValues, PreparedQueueJob,
+    insert_job_idempotent_with_executor, insert_jobs_strict_with_executor,
+    prepare_pg_queue_job_values, ActiveJobInsertReceipt, PgQueueJobValues, PreparedQueueJob,
 };
 pub use status_pg::{
     IngestShadowStatusSnapshot, ProcessTorrentBatchStatusCount,

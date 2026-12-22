@@ -951,7 +951,7 @@ of:
 - `hint`: an explicit hint the writer refuses to decode, or a sourced hint without a live resolver (Milestone 10);
 - `ambiguous`: Go's pick among the torrent's associations depends on row order (Milestone 10);
 - `resolver`: an abstaining resolver failure;
-- `conflict`: `WriterLoadError::ConflictingReusableContent`;
+- `conflict`: `WriterLoadError::ConflictingReusableContent`, which no single snapshot produces since Milestone 14's NaN fix;
 - `unsupported`: any other loader or composer limit.
 
 Under organic admission `payload` should stay at 0, because SQL rejects those
@@ -1272,3 +1272,584 @@ Gates:
 Known differences from Go:
 - **Malformed `:status`.** Go accepts any `:status` that `strconv.Atoi` parses, such as `0599` or `+200`, and stores it as sent. The h2 crate refuses anything but three digits, so Rust sees a transport error and abstains. TMDB sends three digits.
 - **Refused streams.** Go transparently retries a request whose stream a GOAWAY left unprocessed. If hyper surfaces such a stream as an error, it is a transport error: retried, then abstained.
+
+## Milestone 13: progress metrics and loop liveness
+
+The job counters say how jobs ended, not when the loop last moved. A loop
+stuck on a claim statement that never returns, a job past its timeout that
+never yields, or a timer that never fires leaves them flat, which looks like
+an empty queue. The pod's TCP probes still pass, because the metrics listener
+is a separate task. This milestone adds when the loop last moved, how long
+each job takes, and a liveness check that follows the loop. None of it
+touches what a job writes. The review fixes below add one statement to the
+claim transaction: a lock timeout.
+
+**Metrics** (`register_progress_metrics`; the binary registers them in the
+shared registry):
+- `bitmagnet_process_torrent_worker_last_poll_timestamp_seconds`, a gauge: the Unix time the last poll completed, whatever it found. That can be a settled or abstained job, nothing to claim, or a database error.
+- `bitmagnet_process_torrent_worker_last_settled_job_timestamp_seconds`, a gauge: the Unix time a job was last settled as processed, retry or failed. An abstention rolls its claim back, so it does not move this gauge.
+- `bitmagnet_process_torrent_worker_job_duration_seconds{outcome}`, a histogram: each claimed job's time from its claim to its settle, or to its abstention's rollback. `outcome` is `processed`, `retry`, `failed` or `abstained`, and all four series exist at zero before the first job.
+  - The buckets are 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 300, 600 and 900 s (`JOB_DURATION_BUCKETS`). A 100-torrent job without TMDB settles in tens of milliseconds, TMDB round trips add up to seconds, and a job cut at the 600 s timeout settles just after it, in the 900 bucket.
+  - A job past its deadline settles without its handler running, so its time runs from the poll's start.
+  - An empty poll is not timed.
+
+Both gauges are 0 until their first event. A job dropped at shutdown, or one
+whose settle fails with a database error, rolls back unobserved. It is claimed
+and observed again later.
+
+**Liveness** (`src/liveness.rs`). The loop waits on one thing at a time, and
+each wait has its own bound. Before each wait the loop arms a deadline: the
+end of that wait, plus `--liveness-slack-seconds` (default 60). The slack
+covers the claim, settle and rollback statements, which have no client-side
+bound, and scheduling. The claim transaction bounds their lock waits at 30 s
+on the server (below), within the default slack.
+
+| phase | armed | deadline |
+|---|---|---|
+| `starting` | when the worker is built | built + slack |
+| `claiming` | before each poll | poll start + the pool's acquire timeout + slack |
+| `job` | when the poll claims a job, naming it | claim + job timeout + slack |
+| `idle` | after an empty or failed poll | the next poll + slack |
+| `idle` again | after each flush while idle | the later of the next poll and now, + slack |
+| `flushing` | before each timed or shutdown flush | flush start + flush timeout + slack |
+
+While a job runs the loop is only awaiting it, so the claim is the progress.
+The job timeout ends the job, and the slack covers its settle. Under flags-on
+and organic admission the composition runs on `spawn_blocking`, so the timeout
+ends the job on time. Shutdown needs no phase of its own: the grace never
+extends a job past its timeout, and the final flush arms `flushing`. So the
+check goes stale only when a wait outlives its own bound by the slack:
+- a claim or settle statement that never returns;
+- a job past its timeout that never yields;
+- a timer that never fires;
+- a loop stuck between waits.
+
+It is live again as soon as the loop arms its next wait.
+
+**The endpoint.** `bitmagnet_common::metrics::maybe_spawn_metrics_server_with_liveness`
+serves the check at `GET /livez` on the metrics listener
+(`BITMAGNET_METRICS_ADDR`), beside the unchanged `/` and `/metrics`:
+- live: `200 OK`, `text/plain; charset=utf-8`, for example `ok: idle, progress due within 187s`;
+- stale: `503 Service Unavailable`, for example `stale: claiming, progress overdue by 12s`, and the worker logs it at error once per request;
+- each body is one line naming the phase, in whole seconds;
+- in `job` it names the job too, for example `stale: job <id>, progress overdue by 3s`, and the error log carries `job_id`.
+
+Only a binary that opts in serves the path. Every other listener sharing
+`bitmagnet-common::metrics` still answers `/livez` with its old 404, and so
+does any other path (`/livez/`, `/livez?verbose`). The worker now binds the
+listener once the worker is built, armed `starting`: after the PostgreSQL
+connect and the Goose check, as before, and now also after the classifier
+compiles. Its first poll follows at once.
+
+**Production numbers**: an acquire timeout of 5 s, a 127 s interval ± 30 s,
+a 600 s job timeout, a 20 s shutdown grace, the 15 s flush timeout
+(`DEFAULT_FLUSH_TIMEOUT`), a timed flush every 300 s (the blocking manager's
+`max_flush_wait`), and the default slack of 60 s:
+
+| phase | stale after |
+|---|---|
+| `claiming` | 65 s from the poll's start |
+| `job` | 660 s from the claim |
+| `idle` | at most 217 s after the poll ended (157 + 60) |
+| `flushing` | 75 s from the flush's start |
+
+A kubelet `httpGet` probe every 30 s with `failureThreshold: 3` restarts the
+container at most 90 s after the check goes stale. The worst cases are:
+- a job wedge: 750 s after its claim;
+- an idle-loop wedge: 307 s after the last poll;
+- a claim wedge: 155 s after the poll started;
+- a flush wedge: 165 s after the flush started.
+
+The old TCP probe caught none of these. A database that stalls one statement
+for longer than the acquire timeout plus the slack also restarts the worker,
+which is harmless because the claim rolls back. Raise the slack if such stalls
+are expected. A lock wait is not such a stall: the claim's lock timeout ends
+it at 30 s as a counted error, and the loop polls again.
+
+Gates:
+- **Unit** (`bitmagnet-common`, `src/metrics.rs`):
+  - opted in, `/livez` answers 200 or 503 with the check's body, as plain text with its length;
+  - `/metrics` is unchanged, whatever the check says;
+  - `/livez/`, `/livez?verbose` and `/healthz` answer 404;
+  - a listener that did not opt in answers `/livez` with the old 404.
+- **Unit** (`src/liveness.rs`):
+  - a phase is live through its end plus the slack, and stale 1 ms later, with the overdue time in the text;
+  - re-arming moves the deadline either way;
+  - `new` and `arm` time the bound from when they are called;
+  - a deadline past any representable instant never goes stale.
+- **Unit** (`src/worker.rs`):
+  - the metrics start at 0 with all four outcomes and the 17 buckets, and each consume outcome maps to its label, with an empty poll unlabelled;
+  - an idle loop over an unreachable pool stamps every failed poll and times no job;
+  - with a 150 ms slack, the loop stays live through three waits that each outlast the slack:
+    - claims that wait out a 600 ms acquire timeout;
+    - a 1 s idle sleep;
+    - timed flushes every 300 ms during that sleep;
+  - a timed flush held for 600 ms, past the idle poll plus the slack but within its 5 s flush timeout, is `ok: flushing` throughout;
+  - a flush that blocks its thread for 600 ms against a 50 ms timeout and a 100 ms slack goes stale once, as `stale: flushing, progress overdue by …`, then is `ok: idle`. Live, stale, live: exactly two flips.
+- **Unit** (the binary): the slack defaults to 60 s, reaches the config, and 0 is refused.
+- **Migration-backed** (`tests/worker_pg.rs`):
+  - One test drives the jobs one at a time: an empty poll, a processed job, an abstained job (a sourced hint), a retry, a failure at max retries, and an expired deadline.
+    - Each poll moves the poll gauge.
+    - Only the three settles move the settled gauge.
+    - Each job lands in its outcome's histogram, with its time no longer than its poll.
+    - The histogram counts (processed 1, retry 2, failed 1, abstained 1) equal the job counters.
+  - Another test stalls a job behind a lock on `torrent_contents`, with a 1.5 s job timeout and a 300 ms slack.
+    - The check stays `ok: job` throughout, then `ok` once the job settles as a retry with Go's timeout text.
+    - Its time falls between the 1 s and 2.5 s buckets.
+    - Next, `queue_jobs` is held `ACCESS EXCLUSIVE` behind a 100 ms acquire timeout. The claim goes `stale: claiming` no sooner than 400 ms (100 + 300), and recovers to `ok: idle` once the lock is released.
+  - Both passed 10 of 10 repeated runs. The unit liveness tests passed 20 of 20, and 10 of 10 beside eight CPU spinners on four cores.
+- **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
+  - fmt and workspace clippy (`-D warnings`) are clean;
+  - `cargo test --workspace --locked`: 2,093 passed, 0 failed, 97 ignored;
+  - `worker_pg` 57, `persist_pg` 2 and `writer_load_pg` 1 pass.
+- **Mutations:** 21, all killed:
+  - the claim is not armed, or is armed without the acquire timeout;
+  - the idle sleep is not armed, or not re-armed after a flush;
+  - the flush is not armed;
+  - the job is not armed;
+  - there is no slack;
+  - the check is never stale;
+  - `starting` has no deadline;
+  - a stale check answers 200;
+  - `/livez` matches any path;
+  - `/livez` is served without opting in;
+  - the poll gauge moves only on `Ok` polls;
+  - an abstention moves the settled gauge;
+  - an empty poll is timed;
+  - a retry is labelled `failed`;
+  - the outcomes are not pre-registered;
+  - the last bucket moves from 900 s to 600.5 s;
+  - a job's time is near zero, as if timed from its settle;
+  - the slack flag is ignored;
+  - the slack flag is not validated.
+
+  No unit test claims a job, so three are killed only by `worker_pg`: the
+  unarmed job, the abstention that moves the settled gauge, and the job time
+  near zero.
+
+Known limits:
+- **Flags-off composition.** It runs on the runtime thread, so a job there past its timeout holds the loop until the composition returns. Past the slack, the check goes stale.
+- **Older images.** An image from before this milestone answers `/livez` with 404, so an `httpGet` probe on it would restart it in a loop.
+
+**Review fixes (2026-11-05).** The s0 review found one medium and two low
+issues:
+- **A silent client held the listener (medium).** `bitmagnet-common::metrics` awaited each connection inline, and its request read had no timeout, so a client that connected and sent nothing held `/livez` and `/metrics` for as long as it stayed open. Each connection now runs on a task of its own (the gatherer and the check behind an `Arc`), and one that sends no request within 5 s is closed unanswered. Every answer is byte-identical, for the worker and for every other binary on the shared listener.
+- **The stale check did not name the job (low).** `job` now carries the claimed job's id: the check's text names it (`ok: job <id>, …`, `stale: job <id>, …`), and so does the stale check's error log, as `job_id`. Every claim is logged at info: `claimed process_torrent job job_id=… priority=… retries=…`.
+- **A claim could wait on a lock for ever (low).** The admitted claim transaction now starts with `SET LOCAL lock_timeout = '30s'`, as a statement of its own; every claim SQL text is unchanged. A claim or settle behind a lock, such as `queue_jobs` held `ACCESS EXCLUSIVE` by a migration, fails after 30 s with SQLSTATE `55P03`. The poll is counted as an error, the claim rolls back, and the loop polls again after its interval, instead of waiting until the liveness check restarts the container. `LOCAL` ends with the transaction, so the handler's statements and the connection's next user keep their own setting. Go's claim sets no lock timeout; its claim waits as long as the lock is held.
+
+A second s0 review, of those fixes, found two latent listener issues, fixed
+in a later commit:
+- **Gathers ran concurrently.** Since connections run concurrently, so did their gathers. An asynchronous gatherer that queries the database, such as the batch worker's on its 2-connection pool, could have overlapping scrapes, abandoned ones included, starve its pool. Scrapes now run the gatherer one at a time, behind a mutex; `/livez` never waits on it.
+- **The answer's write had no timeout.** A client that does not take its answer within 10 s is abandoned, and the listener's `failed to serve metrics connection` warning logs it.
+
+Tests: two overlapping scrapes never gather at once, and `/livez` answers
+200 within 1 s while a gather is blocked; an answer the client never takes,
+over a 64-byte pipe, is abandoned after the write timeout.
+
+Mutations: 4; 3 killed: no gather lock, `/livez` taking the gather lock, and
+no write timeout. The fourth survives: the public listener's write timeout
+raised to an hour. No test blocks a write on a real socket, which takes an
+answer larger than its buffers, so the public path's 10 s is held by the
+constant alone (`TIMEOUTS`); the read timeout of the same constant is tested
+there.
+
+**A gather that never ended (2026-11-05, sole review round 2, low).**
+Behind the gather lock, every later scrape waited for as long as one gather
+hung, such as the batch worker's status query, which has no statement
+timeout: one parked task and socket per scrape, and no answer at all. A
+scrape now waits 5 s at most for the asynchronous metrics, its wait for the
+lock included (`TIMEOUTS.gather`). Past that it answers 200 with the
+process registry alone, as on a gatherer error, and warns `failed to gather
+asynchronous metrics` with `error="not gathered within 5s"`. 5 s is the
+read timeout's value and the most the ingest shadow allows its own gather,
+and it keeps the answer inside Prometheus' default 10 s scrape timeout,
+which our ServiceMonitors leave as it is; the write timeout's 10 s would
+answer after Prometheus has given up. `/livez` never waits on the lock.
+
+A scrape whose own gather runs out drops it, which cancels it in this
+process only. Its query goes on in the server, and sqlx holds its
+connection until the query ends, since it pings a connection it gets back.
+Under a hang that lasts, each later scrape can so hold one more of the
+pool's connections, up to the pool's size; before, the hung gather held one
+and every later scrape waited.
+
+Tests: behind a gather that never ends, with a 200 ms bound, the first
+scrape and eight queued behind it each answer 200 with the process registry
+within 1 s of the eight being sent, and `/livez` answers 200 within 1 s; on
+the public listener, a scrape whose gather never ends answers 200 with the
+process registry after no less than 5 s and within 6 s.
+
+Gates, for this fix and the panic text's (Milestone 14), on PostgreSQL 18.6
+at Goose head 36, with rustc 1.99.1:
+- fmt and workspace clippy (`-D warnings`) are clean;
+- `cargo test --workspace --locked`: 2,122 passed, 0 failed, 113 ignored;
+- `worker_pg` 73, `persist_pg` 2, `writer_load_pg` 1 and `queue_pg` 1 pass.
+
+Mutations: 5, all killed:
+- no gather timeout, killed by the queued scrapes' test alone;
+- the lock taken outside the timeout, so the eight queued scrapes answer one
+  bound after another;
+- the public listener's bound raised to an hour, killed by the public test
+  only (the queued scrapes' test, with its own bound, lets it live);
+- the public bound lowered to 1 s;
+- `/livez` taking the gather lock, killed by the earlier lock test.
+
+The optional move of the flags-off composition onto `spawn_blocking` is not
+done: production and the cutover run a live materializer, which composes
+there already, and no small test can tell the two apart.
+
+Gates:
+- **Unit** (`bitmagnet-common`): with a silent connection open, `/livez` answers 200 within 1 s, and the silent one is closed unanswered within the 5 s read timeout plus 1 s; on a listener with a 100 ms read timeout, a silent connection is closed unanswered no sooner than 100 ms.
+- **Unit** (`src/liveness.rs`): `job` names its job in both texts, and the stale check's error line carries `job_id`; the next phase drops the name.
+- **Migration-backed** (`tests/worker_pg.rs`):
+  - the stalled-job liveness test now requires `ok: job <its id>, `;
+  - a new test holds `queue_jobs` `ACCESS EXCLUSIVE`: the poll fails with `55P03` after at least 30 s (30.2 s), counted as an error, with the row unchanged. Once the lock is released the job is processed, and the claim's info line is the poll's first line. An empty poll on a one-connection pool leaves that connection's `lock_timeout` as it found it.
+- **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
+  - fmt and workspace clippy (`-D warnings`) are clean;
+  - `cargo test --workspace --locked`: 2,112 passed, 0 failed, 109 ignored;
+  - `worker_pg` 69, `persist_pg` 2, `writer_load_pg` 1 and `queue_pg` 1 pass.
+- **Mutations:** 12, all killed:
+  - each connection is served inline on the accept loop;
+  - the request read has no timeout;
+  - the public listener's read timeout is an hour;
+  - the text drops the job's id;
+  - the stale log drops `job_id`;
+  - a later phase keeps the job's id;
+  - the claim arms `job` without its id (killed only by `worker_pg`);
+  - no claim log;
+  - no lock timeout;
+  - the lock timeout is set for the session, not the transaction;
+  - the lock timeout is 60 s;
+  - the lock timeout is set after the claim.
+
+## Milestone 14: sole mode (`--sole`)
+
+Beside Go, the worker leaves Go every job it cannot reproduce: it abstains,
+and the row waits for Go's worker. Once Rust is the queue's only consumer
+there is no one to wait for. The owner's decision (2026-11-05): when Rust is
+the only consumer, an unsupported payload and a deterministic abstention
+settle `failed` with an explicit error, and a transient failure takes Go's
+retry path, so no row stays pending for ever.
+
+How it applies to jobs of several torrents was settled the same day (the
+lead's reading of the owner's decision; the owner can override it):
+- a torrent the worker cannot reproduce is carved out and the rest are
+  persisted, as Go fails a single torrent (Q1);
+- a job refused whole is split into one job per torrent, and a payload of
+  more than 100 hashes stays an unsupported payload (Q2);
+- a 401 keeps abstaining (Q3).
+
+**The switch.** `--sole` (`BITMAGNET_PROCESS_TORRENT_WORKER_SOLE`) is off by
+default and requires `--admit-organic` and an explicit organic priority
+bound, which it keeps: `--organic-max-priority 20`, or `2147483647` for no
+bound. Without one the worker refuses to start: the organic default, 0,
+would leave every job above priority 0 with no one to claim it. With it
+the worker's admission is `ProcessTorrentAdmission::Sole { max_priority }`
+(`ProcessTorrentWorkerConfig::sole`); without a live materializer or the
+bound it does nothing. Off, nothing changes: the same claim SQL, the same
+key-set check, the same abstentions, and stored errors are not rewritten.
+
+**The claim** (`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is the organic claim without
+its payload predicate: the same select list, `priority <= $2` bound,
+exclusion list, `ORDER BY (status = 'retry'), priority, run_after` and
+`FOR UPDATE SKIP LOCKED`. It runs on Go's `queue_jobs_claim_idx` with the
+bound in the `Index Cond` and never reads a payload to choose a row.
+
+**The payload.** The worker checks the raw payload against the organic
+admission itself (`check_organic_payload`), before serde. It accepts exactly
+what `ORGANIC_PAYLOAD_PREDICATE` admits: the key set (Milestone 11), a
+workflow that is empty or `default`, `ClassifyMode` 0 or 1, and 1 to 100
+`InfoHashes` of 40 lowercase hexadecimal digits. The first field outside is
+named, never its value. A payload it refuses, or one serde cannot decode,
+settles `failed` at once (`JobVerdict::FailNow`), whatever retries it has
+left, with `job failed to process: unsupported process_torrent payload: <why>`,
+for example `... payload: InfoHashes has 101 hashes, not 1 to 100`.
+
+**Every other refusal**, under sole:
+
+| beside Go | class | under sole | stored error |
+|---|---|---|---|
+| `payload`: the composition's workflow or flag backstops (`OrganicWorkflowUnsupported`, `OrganicFlagsUnsupported`, `UnsupportedFlag`, the explicit-admission checks) | unsupported | failed now, however many torrents | `job failed to process: unsupported process_torrent payload: <error>` |
+| `hint`: `AttachHintUnsupported` | deterministic, per torrent | carved out (below) | in a job with nothing else failed: `job failed to process: unsupported process_torrent job: hint: <error> (<column>)` |
+| `ambiguous`: `AmbiguousContentReuse`, `AmbiguousPreservedContentType` | deterministic, per torrent | carved out | as above, `ambiguous: <error>` |
+| `conflict`: `ConflictingReusableContent`, which no single snapshot produces since the NaN fix (below) | deterministic, whole job | split (below); a single-torrent job fails now | `job failed to process: unsupported process_torrent job: <error>` |
+| `unsupported`: the loader bounds (sources per torrent and per job, content associations, the compressed blob, the job's file and byte budgets), blob and negative-value errors, an unknown content type, conflicting attached content, the classifier's own errors, every composer invariant, and a live composition on a runtime thread | deterministic, whole job | split; a single-torrent job fails now | as above |
+| a cancelled composition, a classify pool that cannot start | transient | Go's retry | `job failed to process: <error>` |
+| a database error (unchanged) | transient | Go's retry | `job failed to process: <error>` |
+| a resolver failure other than a 401: a transport error or timeout, an unrenderable status, an undecodable body, a failed key check, a disabled client, a local search error | transient, per torrent | as an answered status (Milestone 8): the torrent goes into Go's retry job, or into the job's error when every torrent failed | `job failed to process: <path>: TMDB request failed: <Rust's text>` |
+| a 401, answered or at key validation | — | abstained, as before | — |
+
+Go's retry path is Go's handler error, unchanged: `retries` counts a retry
+row's claim, then the job is retried after Go's backoff through `run_after`
+until `retries` reaches `max_retries`, and then fails with the last error.
+
+Deterministic means a retry meets the same refusal on the same rows: the
+loader reads one repeatable-read snapshot, so an invariant failure is a Rust
+bug, not a race.
+
+**Carving out** (Q1). Go classifies each torrent on its own: one it cannot
+classify goes into its retry job, and the rest are persisted. Under sole the
+composer does the same with a torrent whose hint or associations it cannot
+reproduce. These are judged per torrent before classification
+(`index_or_carve_loaded_torrents`), so a carved torrent costs no TMDB call,
+writes nothing and deletes nothing. The others are classified and persisted
+as usual. Each carved torrent is a `WriterFailureCause::Carved` with its
+reason (`CarveReason`, `hint` or `ambiguous`) and the refusal in the
+writer's own words, which names the hash (and a hint's column) and holds no
+upstream text. Go's ledger order holds: the missing hashes, then the carved
+torrents in request order, then the classifier failures. So Go's retry job,
+`max_retries` 2, priority 0, due now, `ON CONFLICT DO NOTHING`, carries
+them, published before the persist as Milestone 8's is. When every failure
+in a job is a carved torrent (the retry job's second run, or a job of one
+such torrent), there is nothing to persist and no retry would change it: the
+job fails now with `unsupported process_torrent job:` and one
+`<reason>: <refusal>` line per torrent. When the failures mix carved
+torrents with missing hashes or transient failures, the job takes Go's
+retry path as any all-failed job does, and its error lists every failure.
+Beside Go nothing is carved: the first such torrent still abstains the
+whole job.
+
+**Splitting** (Q2). A refusal the loader or composer makes for the whole
+job cannot be pinned on one torrent: two torrents' content conflicts, or a
+job budget. A loader bound that one torrent trips (its sources, its blob,
+its file count) also refuses the whole load. Under sole a job of more than
+one distinct torrent is then replaced by one job per distinct torrent, in
+request order, each Go's retry-job shape for its hash (`split_jobs`), and
+settles `processed`. Each then runs alone: the torrents the job could not
+hold together are persisted, and one that still trips a limit fails now
+with its own error. The jobs are inserted on the claim transaction
+(`JobVerdict::Split`), with `insert_job_idempotent`'s `ON CONFLICT DO
+NOTHING` for one already pending, and commit with the `processed` settle
+or not at all. A crash between the two leaves the original row to be
+claimed again and no job behind, so no torrent is processed twice. A job
+of one torrent (duplicates included) fails now instead. More than 100
+hashes is an unsupported payload, failed before the loader (above).
+
+A per-torrent loader bound is split rather than carved: carving it would
+change the shared loader, which aborts on the first such torrent for every
+admission. The outcome is the same, every other torrent persisted and the
+offending one failed with its error, one job later.
+
+**Stored error length.** Go does not cap a stored error:
+`internal/queue/server/server.go` stores `jobErr.Error()` as it is, into
+`queue_jobs.error`, a `text` column. Neither does the worker. A failed
+row's error is at most one line per torrent, so at most 100 lines.
+
+**A 401** (Q3) needs a new key and a restart, not a retry, and stays the
+domain of the `BitmagnetProcessTorrentWorkerTmdbKeyRejected` alert. It is
+the one deliberate exception to "no row stays pending for ever": failing
+every job during a key outage would lose them all. Until Go is off, Go's
+standby claims such a row after its 15-minute lag; after that the rows
+wait for the key fix.
+
+Nothing short of a restart clears a 401: the TMDB client's fail-fast latch
+is only ever set, and a key check that answers 401, or a disabled client,
+has no retry (the key-check retry below skips both). So under sole an
+abstained job stays excluded from the worker's claims for the life of the
+process; the cool-off (`abstain_cooloff`) applies only beside Go, where it
+lets Go claim the row meanwhile. Nor does the exclusion list forget an
+entry under sole. A forgotten row is the first one the next claim takes,
+so with more stuck rows than the list holds the claims would cycle over
+them without end and never reach the rows behind. Instead, an abstention a
+full list cannot record makes the loop sleep a check interval, with its
+jitter, as after an empty poll, and the worker warns once, when the list
+first fills (`process_torrent exclusion list is full; ...`). Any other
+abstention chains straight to the next claim, as before. With the default
+1,024 entries, a larger backlog of 401s is claimed one row per check
+interval, the same first unrecorded row each time, and the rows behind it
+wait for the key fix as well; the restart that fix needs empties the list.
+Beside Go nothing changes: an exclusion expires after the cool-off, and a
+full list forgets its oldest entry.
+
+**The key check** (gap 3). Under `--sole` the TMDB client retries a failed
+key validation after a backoff (`TmdbConfig::key_check_retry`,
+`KeyCheckRetry`): 15 s after the first failure, doubling to at most 5 min,
+instead of failing every later call for the life of the process. Calls
+inside the backoff fail with the latched error, so their torrents take Go's
+retry path. A 401 and a disabled client still latch.
+
+**Redaction.** Under sole every stored error (`Fail` and `FailNow`) has the
+value of each `api_key` query parameter replaced by `REDACTED`, with Go's
+M2c pattern `([?&]api_key=)[^&#"\s]*`. The Rust client never renders a
+request URL, so this is a backstop. A panic in the job's handler is caught
+by the worker rather than by the queue, which stores what it catches as it
+is. It takes Go's retry path with the queue's text, `job handler panicked:
+<message>`, redacted under every admission, beside Go too: Go has no such
+text, so there is no parity to keep, and a job failed at max retries logs
+its stored error at error, which reaches the log store. Beside Go any other
+error is stored as before. What a panic prints is redacted too, under
+every admission: the binary's first act is to install a panic hook
+(`install_redacting_panic_hook`) that prints Rust's default report with
+each `api_key` value redacted, since its stderr goes to the log store.
+
+**Metrics.** `bitmagnet_process_torrent_worker_jobs_total` is unchanged: a
+job failed at once is `outcome="failed"`, and a split job, a job with
+carved torrents, and each job split out are `outcome="processed"` when they
+settle so. Under sole the binary also registers three counters
+(`register_sole_metrics`), every label set at zero:
+- `bitmagnet_process_torrent_worker_sole_carved_torrents_total{reason}`,
+  `hint` or `ambiguous`: torrents carved out of a job that was then
+  persisted, so they went into its retry job;
+- `bitmagnet_process_torrent_worker_sole_split_jobs_total{reason}`,
+  `conflict` or `unsupported`: jobs split into one job per torrent;
+- `bitmagnet_process_torrent_worker_sole_failed_jobs_total{class,reason}`:
+  jobs failed now. `unsupported`/`payload` for a payload; `deterministic`/
+  `hint` or `ambiguous` for a job whose every failure was carved (the first
+  torrent's reason), and `conflict` or `unsupported` for a single-torrent
+  job refused whole.
+
+One torrent that cannot be reproduced, among others, so counts once as
+carved and then once as a failed job, its retry job's. A transient failure
+is not counted in any of them.
+
+Gates:
+- **Unit** (`bitmagnet-queue`): the sole claim is the organic one with the predicate removed, and only the organic and sole admissions bind `priority <= $2`.
+- **Unit** (`src/writer_plan.rs`):
+  - carving sets aside only a hint or association refusal, with its reason and refusal; without it the first such torrent refuses the job, as before; a hash loaded twice is a duplicate however each copy went, and any other refusal still refuses the job;
+  - a sole composition of a carved hint, a carved ambiguity, a missing hash and a classifiable torrent persists the one torrent; its ledger is the missing hash, then the carved torrents in request order, and so is its retry job; a job of only carved torrents has no retry job and is `all_carved`, one with a missing hash too is not; a carved torrent must have been requested; the organic and flags-on admissions, and a materializer that cannot serve sole, refuse the job at the hint;
+  - a split is Go's retry job for each distinct torrent, in request order: priority 0, `max_retries` 2, due now, the resolved workflow.
+- **Unit** (`src/supported_subset.rs`): `check_organic_payload` accepts each organic producer shape, including 100 hashes, and names the field of each refusal: an extra key, a null `ClassifierFlags`, a custom or null workflow, `ClassifyMode` 2, `1.0`, `-1` or null, `InfoHashes` missing, null, a string, empty or 101 long, and an upper-case, `0x`-prefixed, short, null or numeric hash.
+- **Unit** (`src/worker.rs`):
+  - under sole, each key-set refusal fails as `unsupported process_torrent payload` with the same cause, before any database access; under the three other admissions it still abstains;
+  - each plan error maps to its class and text, as in the table: a payload error fails however many torrents the job names, every other deterministic error fails a job of one torrent (duplicates included) and splits a job of more, and the transient ones take the retry path either way;
+  - a job whose every failure is carved fails now, one `<reason>: <refusal>` line per torrent, counted under the first one's reason;
+  - the redaction passes Go's `TestRedactAPIKey` cases, and only a sole worker's `Fail` and `FailNow` are redacted;
+  - the three sole counters start with every label set at zero;
+  - the loop's sleep, now decided with the poll: a failed poll is followed by the check interval's sleep, as an empty one is, so a 500 ms run at a 200 ms interval over an unreachable database polls at most 3 times.
+- **Unit** (`src/live.rs`): Milestone 8's table under the sole scope: the two 401 cases still abstain, the eight other abstaining cases fail only the torrent with the same error, and the rest are unchanged. Every `ResolveError` is classified both ways.
+- **Unit** (`bitmagnet-tmdb`): the backoff runs 15, 15, 30, 60, 120, 240, 300, 300 s; a failed key check is retried after its backoff and not before, then serves calls; a 401 latches with or without the retry.
+- **Unit** (the binary): `--sole` is off by default, requires `--admit-organic` and an explicit bound, refusing to start without one, keeps the bound (0, 20 or `i32::MAX`), and alone turns on the key-check retry, in the TMDB client's configuration as well (`tmdb_config`, with the base URL). The three sole counters are registered with `--sole` and only with it (`sole_metrics`).
+- **Migration-backed** (`tests/worker_pg.rs`):
+  - The sole claim on PostgreSQL 18.6: behind 100,000 rows at priority 30, with bound 20, it scans `queue_jobs_claim_idx` with `priority <= 20` (or `$2`) in the `Index Cond`, no `Sort` and no payload filter, and finds nothing in 9 buffers (custom) or 6 (generic). With 1,024 excluded rows within the bound, 50 buffers. With 20,000 rows within the bound, half of them upper-case, the plan is the same under bound 20 and `2147483647`. The claim takes the row Go would, whatever its payload; the organic claim skips it.
+  - Over Milestone 9's 181 payload variants, `check_organic_payload` agrees with `ORGANIC_PAYLOAD_PREDICATE` on every one (33 admitted), and the sole claim takes all 181.
+  - Unsupported payloads: an upper-case and a `0x` hash, 101 and 0 hashes, an extra key, a custom workflow, an extra flag, a non-boolean flag and `ClassifyMode` 2. The organic worker claims none of them. The sole worker fails each at once with its field, retries 0, and a retry row with retries left fails too. Counts: `failed` 10 and `unsupported`/`payload` 10; no TMDB request, no write, no new job.
+  - Deterministic abstentions, one torrent each: a hint Go's scan rejects, and two reusable associations. The organic worker abstains each and leaves the row as it was; the sole worker carves the torrent out and fails the job at once with its reason and refusal. Counts: failed `deterministic` `hint` and `ambiguous` 1 each; no TMDB request, no write, no new job.
+  - Carving out: a priority-10 job of those two torrents, one local attach and one TMDB finds. The sole worker persists the two, leaves the carved torrents' associations as they were, and publishes Go's retry job for the carved two in request order: its fingerprint and payload are `NewQueueJob`'s, pending, retries 0, `max_retries` 2, priority 0, due. That job then fails at once naming both (`hint: ...` then `ambiguous: ...`), and nothing is written. Counts: `processed` 1, `failed` 1, carved `hint` and `ambiguous` 1 each, failed `deterministic`/`hint` 1; two jobs in all.
+  - Splitting what the loader refuses: a priority-10 job of four hashes (three distinct), one of them with 1,025 sources. The sole worker settles it processed with three inserted jobs, Go's retry job for each torrent at priority 0, writing nothing and asking TMDB nothing. Run alone, the two the loader admits are persisted, and the third fails with `torrent <hash> has 1025 source rows, above the 1024-row limit`. Counts: `processed` 3, `failed` 1, split `unsupported` 1, failed `deterministic`/`unsupported` 1; four jobs in all.
+  - The split commits with its settle or not at all, on a two-torrent job whose found hint conflicts with the other's local attach. A trigger fails the `processed` settle after the inserts: the poll is a database error, the row is as it was, and no job was inserted. Without the trigger, with one replacement already pending, the split inserts the other and keeps that one (`Inserted`, `ExistingActiveFingerprint`). Each torrent is then processed exactly once, both attached, three jobs in all.
+  - Transient: a transport error whose text carries `api_key=test-key`, and a key check answering 500. The organic worker abstains; the sole worker settles retry, retry, then failed at max retries, each with Go's backoff and the same redacted error, making the failing call again on every run. No sole failure is counted. In a two-torrent job, the transport error fails only its torrent: the other is persisted and Go's retry job carries the failed hash.
+  - A 401, from a search or from the key check, still abstains under sole, and the row is untouched.
+  - A 401 backlog under sole: three jobs a latched 401 abstains, then a job behind them, with a 100 ms cool-off. With a list of 3 and a 2 s check interval, the worker claims the three, then the job behind (settled `retry`), then idles. Over two more intervals, past the cool-off, it claims none of them again: 3 abstentions, the three rows pending, one full-list warning. With a list of 2 and a 300 ms interval, over 1.5 s it claims the first two once each and the third once per interval, at most 8 claims in all, each one an abstention; the job behind stays pending; one warning.
+  - A panic in the handler, from a TMDB transport whose message names a URL with `api_key=k1`: the job takes Go's retry path with `job handler panicked: TMDB request http://tmdb.invalid/3/configuration?api_key=<key>&language=en fell over`, stored with `REDACTED` by the organic and the sole worker alike (the organic one stored `k1` until the panic text was redacted under every admission, below). Nothing is written.
+  - Reused content with NaN floats: a priority-10 job of two torrents whose source-backed associations reuse `tmdb:42`, whose popularity and vote average are NaN. The organic worker and the sole worker each process it whole, attaching both torrents to `tmdb:42`, the NaN kept, and asking TMDB nothing. Counts: `processed` 1, no sole series; one job in all.
+- **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
+  - fmt and workspace clippy (`-D warnings`) are clean;
+  - `cargo test --workspace --locked`: 2,109 passed, 0 failed, 108 ignored;
+  - `worker_pg` 68, `persist_pg` 2, `writer_load_pg` 1 and `bitmagnet-queue`'s `queue_pg` 1 pass.
+- **Mutations**, carving and splitting: 24, all killed:
+  - carving never or always on, or off the sole admission;
+  - carved torrents before the missing hashes, in load order rather than request order, also counted missing, left out of the failed set, unrequested, or a duplicate of an indexed one;
+  - a carved hint without its column;
+  - `all_carved` true when any failure is carved, or an all-carved job taking the retry path;
+  - a carve reason mislabelled, carved torrents not counted, or an all-carved job counted `unsupported`;
+  - never splitting, splitting a single torrent, splitting a refused payload, or keeping duplicate hashes;
+  - a republished job keeping the job's priority;
+  - the split's inserts outside the claim transaction, dropped, or without `ON CONFLICT DO NOTHING`; the job left unsettled; a split not counted.
+- **Mutations**, the rest of sole: 27; 26 killed:
+  - the sole claim keeps the payload predicate, or has no bound;
+  - `FailNow` takes the retry path;
+  - the worker ignores `sole`;
+  - the sole worker checks only the key set;
+  - a sole refusal abstains, or a sole plan error takes the abstain path;
+  - a deterministic error takes the retry path, or a cancelled composition fails now;
+  - a payload is counted `deterministic`, or a sole failure is not counted;
+  - no redaction, redaction off sole too, or a value cut at `%`;
+  - the payload check accepts upper-case hashes, 101 or 0 hashes, any mode, or any workflow;
+  - the composition uses the default scope, the sole scope abstains as beside Go, or a 401 fails only its torrent;
+  - a failed key check always latches;
+  - the binary never turns on the key-check retry, accepts `--sole` alone, or drops it.
+
+  One survived, and is equivalent: retrying the key check after a 401 makes
+  no request, because the client's fail-fast gate already refuses every call
+  after a 401. Only the warning log differs.
+
+Known differences from Go:
+- **Granularity.** Go processes the torrents sole carves out, and the jobs it splits, whole. Sole fails a carved torrent through one more job, its retry job, and runs a split job as one job per torrent. Every other torrent is processed as Go would; a split one's is one job later.
+- **Failing now.** Go has no "fail now": every handler error takes its retries. Sole fails at once what no retry would change.
+- **Unsupported payloads.** Go may process a payload outside the organic admission (an upper-case hash, more than 100 hashes, a custom workflow or flags). Sole fails it. Go settles an empty `InfoHashes` as processed; sole fails it. The 7-day production census found no such payload.
+- **Error texts.** The texts of the resolver failures that abstain beside Go are Rust's own, not Go's.
+
+Known limits:
+- **A redo after a failed settle can carve twice.** Go's retry job for carved torrents is published before the persist, on its own statement. If the job's settle then fails, the job is claimed again and its torrents carved again. While the first retry job is still pending, `ON CONFLICT DO NOTHING` keeps it. Once it has already failed, a second one is inserted and fails in turn: one extra failed row, and the carved and failed counters count those torrents twice. No torrent is lost. Go publishes its classifier failures' retry job the same way.
+
+**Review round (2026-11-05).** The sole review found one medium and three
+low issues, and three surviving mutants that were not equivalent. As the
+lead decided:
+- **A 401 backlog could spin the loop (medium).** With Go off, an abstention chained straight to the next claim, and past `max_excluded` the list evicted rows the next claim took again, so the claims cycled without end and never reached the rows behind. Under sole an exclusion now lasts for the process and a full list idles instead (see "A 401" above).
+- **`--sole` took the organic default bound, 0 (low).** It now refuses to start without an explicit `--organic-max-priority` (see "The switch").
+- **A panic's text was stored unredacted (low).** The queue built `job handler panicked: <message>` after the worker's redaction. The worker now catches the panic itself (see "Redaction").
+- **A redo after a failed settle can carve twice (low).** As in Go; no change, recorded as a known limit above.
+- **Surviving mutants.** The TMDB configuration and the sole counters were wired inside `main()`: they are now `tmdb_config` and `sole_metrics`, and tested. The split counter's `reason` had no test with `conflict`: first a NaN split did it, end to end, and since the NaN fix (below) a unit test does. The fourth survivor, a disabled client that does not latch, is equivalent.
+
+Gates:
+- **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
+  - fmt and workspace clippy (`-D warnings`) are clean;
+  - `cargo test --workspace --locked`: 2,116 passed, 0 failed, 113 ignored;
+  - `worker_pg` 73, `persist_pg` 2, `writer_load_pg` 1 and `queue_pg` 1 pass.
+- The test with a list of 2 and three stuck jobs claimed 7 times in each of three runs, against its bound of 8; with the review's spinning loop, a 30 s interval saw more than 20 abstentions in 2 s.
+- **Mutations:** 20, all killed (the listener's four are in Milestone 13):
+  - under sole, an exclusion expires, or a full list evicts its oldest entry; the sole worker excludes as beside Go, or the worker beside Go as under sole;
+  - an abstention the list could not record does not sleep, every abstention sleeps, or the list records one entry past its cap;
+  - the full-list warning is never or always logged;
+  - an empty poll does not sleep (killed by the liveness test), or a failed poll does not sleep. The second survived the first run: the unit test above was added for it;
+  - `--sole` without a bound is accepted; the TMDB configuration drops the key-check retry or the base URL; the sole counters are always or never registered;
+  - a panic is left to the queue, caught but not redacted, or stored with another text;
+  - the split counter's `reason` is fixed at `unsupported`.
+
+**NaN floats (2026-11-05, after the review round).** The loader hydrates
+every reusable association's content from one row per key, in one
+snapshot, so two torrents reusing a key could only conflict when that row
+compared unequal to itself: a NaN `popularity` or `vote_average`
+(PostgreSQL's `float8` stores `'NaN'`; decoded to `f32`, NaN differs from
+NaN under `Content`'s derived equality). Go reuses the row whatever it
+holds. Such a job was split under sole, and abstained as `conflict` beside
+Go. The `ConflictingReusableContent` check now compares the two copies field
+by field (`same_reusable_content`), as the derived equality does, except
+that NaN equals NaN; `0.0` still equals `-0.0`. Nothing else that compares
+`Content` changes. So such a job is processed whole, under every admission,
+and no single snapshot produces a conflict any more; the check stays, as an
+invariant.
+
+Gates:
+- **Unit** (`src/writer_load.rs`): two torrents' copies of one row agree as read, with NaN popularity, NaN vote average, both, and with `0.0` against `-0.0`; they conflict on NaN against a number, NaN against none, a number against none, two different numbers, a NaN copy with another field changed, and a different vote count.
+- **Unit** (`src/worker.rs`): a split is counted `processed` and by its reason, `conflict` twice and `unsupported` once, which kills the fixed-label mutant without a conflicting snapshot.
+- **Migration-backed** (`tests/worker_pg.rs`): the job reusing content with NaN floats, above, under the organic and the sole admission.
+
+**The panic hook (2026-11-05, after the review round).** Catching a panic
+in the handler redacts the stored error, but Rust's default panic hook
+still printed the raw message to stderr, and from there to the log store.
+The binary now installs `install_redacting_panic_hook` first, before the
+runtime is built, under every admission: stderr is no parity surface. Its
+report has the default hook's shape, `thread '<name>' panicked at
+<file>:<line>:<column>:`, the message, then the backtrace when
+`RUST_BACKTRACE` asks for one or, on the first panic, the note on how to
+get one. The location, message and backtrace pass through
+`redact_api_key`. It leaves out the default hook's OS thread id, and its
+backtrace is the full one rather than the default short one. The hook is
+installed by `runtime()`, which builds the runtime `main` runs on, so no
+`main` can run without it. No other binary builds a TMDB client, so no
+other installs the hook: outside this binary a `TmdbClient` is built only
+in tests.
+
+Gates, for the NaN fix and the hook:
+- **Unit** (`src/panic_hook.rs`): the test runs itself as a child process, which installs the hook and panics with `...configuration?api_key=k1&language=en fell over`. The child's stderr has `' panicked at crates/bitmagnet-processor/src/panic_hook.rs:`, then the message with `api_key=REDACTED`, then the backtrace note; `k1` is on neither of its streams.
+- **Unit** (the binary): likewise, a child process panics inside the runtime `runtime()` builds, and prints the key redacted and never `k1`.
+- **Regression**, on PostgreSQL 18.6 at Goose head 36, with rustc 1.99.1:
+  - fmt and workspace clippy (`-D warnings`) are clean;
+  - `cargo test --workspace --locked`: 2,120 passed, 0 failed, 113 ignored;
+  - `worker_pg` 73, `persist_pg` 2, `writer_load_pg` 1 and `queue_pg` 1 pass.
+- **Mutations:** 15, all killed:
+  - NaN unequal to NaN again, in the unit test and, separately, in `worker_pg`; floats compared bitwise, which parts `0.0` from `-0.0`; a float's presence ignored; the derived equality restored; no conflict check at all; the title, or the vote count, left uncompared;
+  - the split counter's `reason` fixed at `unsupported`, now killed by the unit test;
+  - the hook not installed, its report not redacted, without the location, or without the backtrace note;
+  - `runtime()` not installing the hook. This one survived while `main` installed the hook itself, which no test runs; the hook moved into `runtime()`, and the binary's test above kills it.
+
+**A panic's text beside Go (2026-11-05, sole review round 2).** Beside Go,
+the organic admission (today's live canary) stored a handler panic's text
+unredacted in `queue_jobs.error`, and a job failed at max retries logs that
+error at error, so a key in it reached the log store. The worker now
+redacts the panic text it builds under every admission (see "Redaction").
+The panic test now expects `api_key=REDACTED` under both admissions
+(`a_panic_is_stored_with_its_api_key_redacted`). Its gates ran with the
+gather bound's (Milestone 13). Mutation: 1, killed: the panic text redacted
+under sole only again, killed by that test.
