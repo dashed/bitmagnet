@@ -1,0 +1,252 @@
+// Who serves the process_torrent queue while it moves from Go to the Rust worker.
+//
+// Code: Go's handler modes (internal/queue/server, QUEUE_SERVER_DISABLED_QUEUES and
+// QUEUE_SERVER_STANDBY_QUEUES) and the worker's admissions (bitmagnet-processor/CONTRACT.md,
+// Milestones 9 and 14). Order and guards: issue #16 and the deployment role's installs.
+//
+// Each switch is one step here. go_off_vs_rollback.spock splits the two that can race.
+
+type Job;
+
+// How many switches the operator makes before leaving things alone.
+const SWITCHES: Nat;
+// The role refuses a switch that would leave the queue without a full consumer.
+const GUARDED: Bool;
+// The pinned worker image reads the sole switch; an older one ignores it.
+const IMAGE_READS_SOLE: Bool;
+
+// Plain: both sides process it. GoOnly: the worker can't reproduce Go for it.
+// NeedsTmdb: needs a TMDB key that is accepted.
+type Kind =
+    | Plain
+    | GoOnly
+    | NeedsTmdb
+
+type Status =
+    | Absent
+    | Waiting
+    | Processed
+    | Failed
+
+type Go =
+    | On
+    | Standby
+    | Off
+
+type Rust =
+    | Down
+    | Organic
+    | Sole
+
+struct State {
+    go: Go,
+    // What the deployment asks for, which the guards read, and what runs.
+    rust_set: Rust,
+    rust: Rust,
+    key_ok: Bool,
+    kind: Map<Job, Kind>,
+    job: Map<Job, Status>,
+    switches: 0..=SWITCHES,
+    // Jobs the worker failed that a running Go handler would have processed.
+    #taken_from_go: Set<Job>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            go: On,
+            rust_set: Organic,
+            rust: Organic,
+            key_ok: true,
+            kind: {j -> Plain for j: Job},
+            job: {j -> Absent for j: Job},
+            switches: 0,
+            #taken_from_go: {},
+        }
+    }
+
+    action arrive(self, j: Job) -> State {
+        require self.job[j] == Absent;
+        let k = one_of({Plain, GoOnly, NeedsTmdb});
+        Self {
+            ..self,
+            kind: self.kind.update(j, k),
+            job: self.job.update(j, Waiting),
+        }
+    }
+
+    // On claims a due job; Standby claims it once it is overdue by the lag.
+    // Go shares the TMDB key, so a rejected key fails the job after its retries.
+    action go_settles(self, j: Job) -> State {
+        require self.go != Off && self.job[j] == Waiting;
+        let to = if self.kind[j] == NeedsTmdb && !self.key_ok { Failed } else { Processed };
+        Self {
+            ..self,
+            job: self.job.update(j, to),
+        }
+    }
+
+    // A job the worker abstains on stays Waiting, so abstaining is no step.
+    action rust_settles(self, j: Job) -> State {
+        require self.rust != Down && self.job[j] == Waiting;
+        require self.kind[j] == NeedsTmdb ==> self.key_ok;
+        require self.kind[j] == GoOnly ==> self.rust == Sole;
+        if self.kind[j] == GoOnly {
+            Self {
+                ..self,
+                job: self.job.update(j, Failed),
+                #taken_from_go:
+                    if self.go != Off { self.#taken_from_go | {j} } else { self.#taken_from_go },
+            }
+        } else {
+            Self {
+                ..self,
+                job: self.job.update(j, Processed),
+            }
+        }
+    }
+
+    action switch_go(self, to: Go) -> State {
+        require self.switches < SWITCHES && self.go != to;
+        require (GUARDED && to == Off) ==> self.rust_set == Sole;
+        Self {
+            ..self,
+            go: to,
+            switches: self.switches + 1,
+        }
+    }
+
+    // An install, a rollback (Down) or a handback's second half (Organic).
+    action switch_rust(self, to: Rust) -> State {
+        require self.switches < SWITCHES && self.rust_set != to;
+        require (GUARDED && to != Sole) ==> self.go != Off;
+        let runs = if to == Sole && !IMAGE_READS_SOLE { Organic } else { to };
+        Self {
+            ..self,
+            rust_set: to,
+            rust: runs,
+            switches: self.switches + 1,
+        }
+    }
+
+    action key_rejected(self) -> State {
+        require self.key_ok && self.switches < SWITCHES;
+        Self {
+            ..self,
+            key_ok: false,
+            switches: self.switches + 1,
+        }
+    }
+
+    // A new key and a worker restart: nothing less clears a 401.
+    action key_fixed(self) -> State {
+        require !self.key_ok;
+        Self {
+            ..self,
+            key_ok: true,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any j: Job { self.arrive(j), self.go_settles(j), self.rust_settles(j) },
+            any to in {On, Standby, Off} {
+                self.switch_go(to)
+            },
+            any to in {Down, Organic, Sole} {
+                self.switch_rust(to)
+            },
+            self.key_rejected(),
+            self.key_fixed(),
+        }
+    }
+
+    // Some consumer settles every kind of job.
+    fn queue_is_served(self) -> Bool {
+        self.go != Off || self.rust == Sole
+    }
+
+    fn sole_leaves_go_its_jobs(self) -> Bool {
+        self.#taken_from_go == {}
+    }
+
+    fn every_job_settles() -> Temporal {
+        all j: Job {
+            leads_to(fn(s: State) { s.job[j] == Waiting }, fn(s: State) { s.job[j] != Waiting })
+        }
+    }
+
+    fn go_runs() -> Fairness {
+        all j: Job {
+            weakly_fair(fn(s: State) { s.go_settles(j) })
+        }
+    }
+
+    fn rust_runs() -> Fairness {
+        all j: Job {
+            weakly_fair(fn(s: State) { s.rust_settles(j) })
+        }
+    }
+}
+
+model guarded_rollout {
+    type Job = {j1, j2};
+    const SWITCHES = 5;
+    const GUARDED = true;
+    const IMAGE_READS_SOLE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::queue_is_served];
+    properties = [State::every_job_settles];
+    fairness = [
+        State::go_runs,
+        State::rust_runs,
+        weakly_fair(fn(s: State) { s.key_fixed() }),
+    ];
+    deadlock = false;
+}
+
+// Turning Go off first, or taking the worker out of sole first on the way back.
+model bug_wrong_order {
+    ..guarded_rollout;
+    const GUARDED = false;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::queue_is_served);
+}
+
+model bug_wrong_order_strands_a_job {
+    ..guarded_rollout;
+    const GUARDED = false;
+    invariants = [];
+    expect = property(State::every_job_settles);
+}
+
+// An image that ignores the switch passes a guard that reads only the setting.
+model bug_image_ignores_sole {
+    ..guarded_rollout;
+    const IMAGE_READS_SOLE = false;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::queue_is_served);
+}
+
+// The accepted exception (Q3): with Go off, a rejected key nobody replaces strands jobs.
+model known_limit_key_never_fixed {
+    ..guarded_rollout;
+    invariants = [];
+    fairness = [
+        State::go_runs,
+        State::rust_runs,
+    ];
+    expect = property(State::every_job_settles);
+}
+
+// The accepted cost of sole mode: it starts at the worker's switch, not when Go goes off.
+model known_limit_sole_beside_go {
+    ..guarded_rollout;
+    invariants = [State::sole_leaves_go_its_jobs];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::sole_leaves_go_its_jobs);
+}

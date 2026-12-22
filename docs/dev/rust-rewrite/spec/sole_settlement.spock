@@ -1,0 +1,316 @@
+// How a sole worker settles a job of several torrents: carving out, splitting, retrying.
+//
+// Code: bitmagnet-processor/CONTRACT.md, Milestone 14; worker.rs (process, sole_plan_failure),
+// writer_plan.rs (persist_writer_plan, split_jobs) and bitmagnet-queue process_torrent_pg.rs
+// (the claim transaction).
+//
+// A job is the set of torrents it names, which is also its fingerprint: queue_jobs allows one
+// active row per fingerprint, and an insert that meets one does nothing.
+
+type Torrent;
+
+const MAX_RETRIES: Nat;
+const CRASHES: Nat;
+// A job of one of the torrents may already be pending beside the first.
+const OVERLAP: Bool;
+// A split inserts its jobs in the transaction that settles the job.
+const SPLIT_IS_ATOMIC: Bool;
+// A refused job of one torrent fails instead of being split.
+const SINGLE_FAILS: Bool;
+// The retry job is published before the rest are persisted and the job settles.
+const PUBLISH_FIRST: Bool;
+
+// Good: persisted. Refused: a hint or association that is carved out. Flaky: each run may
+// fail it. TooBig: the loader refuses the whole job it is in.
+type Kind =
+    | Good
+    | Refused
+    | Flaky
+    | TooBig
+
+type Phase =
+    | Idle
+    // Claimed and classified; `bad` could not be classified, the rest can be persisted.
+    | Classified { job: Set<Torrent>, bad: Set<Torrent> }
+    | Published { job: Set<Torrent>, bad: Set<Torrent> }
+    | Persisted { job: Set<Torrent>, bad: Set<Torrent> }
+    // Only when a split isn't atomic, or a publish comes last: the job has settled already.
+    | Owed { jobs: Set<Set<Torrent>> }
+
+struct State {
+    kind: Map<Torrent, Kind>,
+    // The active rows, pending or retry, by fingerprint, with the runs that failed so far.
+    active: Map<Set<Torrent>, 0..=MAX_RETRIES>,
+    phase: Phase,
+    persisted: Set<Torrent>,
+    failed: Set<Torrent>,
+    crashes: 0..=CRASHES,
+    // Torrents that a second failed row names. Only a rule reads it.
+    failed_twice: Set<Torrent>,
+}
+
+impl State {
+    // One job of every torrent, and perhaps a job of one of them already pending.
+    action init() -> State {
+        let kind = one_of(maps({t for t: Torrent}, {Good, Refused, Flaky, TooBig}));
+        let extra = one_of({t for t: Torrent}.subsets());
+        require extra.len() <= (if OVERLAP { 1 } else { 0 });
+        let all_torrents = {t for t: Torrent};
+        let jobs = if extra == {} { {all_torrents} } else { {all_torrents, extra} };
+        State {
+            kind,
+            active: {j -> 0 for j in jobs},
+            phase: Idle,
+            persisted: {},
+            failed: {},
+            crashes: 0,
+            failed_twice: {},
+        }
+    }
+
+    // INSERT .. ON CONFLICT DO NOTHING, against the rows active now.
+    fn with_jobs(self, jobs: Set<Set<Torrent>>) -> Map<Set<Torrent>, 0..=MAX_RETRIES> {
+        {
+            j -> if j in self.active.keys() {
+                self.active[j]
+            } else {
+                0
+            } for j in self.active.keys() | jobs
+        }
+    }
+
+    fn fail(self, job: Set<Torrent>) -> State {
+        Self {
+            ..self,
+            active: self.active.remove(job),
+            phase: Idle,
+            failed: self.failed | job,
+            failed_twice: self.failed_twice | (self.failed & job),
+        }
+    }
+
+    // Go's retry path: another run while there are retries left, then failed.
+    fn retry_or_fail(self, job: Set<Torrent>) -> State {
+        if self.active[job] < MAX_RETRIES {
+            Self {
+                ..self,
+                active: self.active.update(job, self.active[job] + 1),
+                phase: Idle,
+            }
+        } else {
+            self.fail(job)
+        }
+    }
+
+    // The loader refuses the whole job.
+    action split_or_fail(self, job: Set<Torrent>) -> State {
+        require self.phase == Idle && job in self.active.keys();
+        require exists t in job {
+            self.kind[t] == TooBig
+        };
+        let children = {{t} for t in job};
+        if job.len() == 1 && SINGLE_FAILS {
+            self.fail(job)
+        } else if SPLIT_IS_ATOMIC {
+            // The inserts run first, while the job's own row is still active.
+            Self {
+                ..self,
+                active: self.with_jobs(children).remove(job),
+            }
+        } else {
+            Self {
+                ..self,
+                active: self.active.remove(job),
+                phase: Owed { jobs: children },
+            }
+        }
+    }
+
+    action classify(self, job: Set<Torrent>) -> State {
+        require self.phase == Idle && job in self.active.keys();
+        require all t in job {
+            self.kind[t] != TooBig
+        };
+        let refused = {t for t in job if self.kind[t] == Refused};
+        let flaked = one_of({t for t in job if self.kind[t] == Flaky}.subsets());
+        let bad = refused | flaked;
+        if bad == job && flaked == {} {
+            self.fail(job)
+        } else if bad == job {
+            self.retry_or_fail(job)
+        } else {
+            Self {
+                ..self,
+                phase: Classified { job, bad },
+            }
+        }
+    }
+
+    // On a statement of its own, before the persist.
+    action publish(self) -> State {
+        require let Classified { job, bad } = self.phase;
+        require PUBLISH_FIRST;
+        let jobs = if bad == {} { {} } else { {bad} };
+        Self {
+            ..self,
+            active: self.with_jobs(jobs),
+            phase: Published { job, bad },
+        }
+    }
+
+    action persist(self) -> State {
+        let ready = one_of(self.ready_to_persist());
+        let (job, bad) = ready;
+        Self {
+            ..self,
+            persisted: self.persisted | (job - bad),
+            phase: Persisted { job, bad },
+        }
+    }
+
+    fn ready_to_persist(self) -> Set<(Set<Torrent>, Set<Torrent>)> {
+        match self.phase {
+            Published { job, bad } => ({(job, bad)}),
+            Classified { job, bad } => if PUBLISH_FIRST { {} } else { {(job, bad)} },
+            _ => ({}),
+        }
+    }
+
+    action settle(self) -> State {
+        require let Persisted { job, bad } = self.phase;
+        let left = if PUBLISH_FIRST || bad == {} { Idle } else { Owed { jobs: {bad} } };
+        Self {
+            ..self,
+            active: self.active.remove(job),
+            phase: left,
+        }
+    }
+
+    action insert_owed(self) -> State {
+        require let Owed { jobs } = self.phase;
+        Self {
+            ..self,
+            active: self.with_jobs(jobs),
+            phase: Idle,
+        }
+    }
+
+    // A crash, or a settle that fails: the claim rolls back, what was committed stays.
+    action crash(self) -> State {
+        require self.phase != Idle && self.crashes < CRASHES;
+        Self {
+            ..self,
+            phase: Idle,
+            crashes: self.crashes + 1,
+        }
+    }
+
+    action work(self) -> State {
+        any {
+            any job in self.active.keys() { self.split_or_fail(job), self.classify(job) },
+            self.publish(),
+            self.persist(),
+            self.settle(),
+            self.insert_owed(),
+        }
+    }
+
+    action next(self) -> State {
+        any { self.work(), self.crash() }
+    }
+
+    // Every torrent is persisted, named by a failed row, or in a job still to run.
+    fn no_torrent_lost(self) -> Bool {
+        all t: Torrent {
+            t in self.persisted
+            || t in self.failed
+            || self.is_owed(t)
+            || exists job in self.active.keys() {
+                t in job
+            }
+        }
+    }
+
+    // Owed only in the worker's memory: a crash forgets it, so it counts until then.
+    fn is_owed(self, t: Torrent) -> Bool {
+        match self.phase {
+            Owed { jobs } => exists job in jobs {
+                t in job
+            },
+            _ => false,
+        }
+    }
+
+    // A torrent fails for its own reason, never for a neighbour's.
+    fn good_torrents_never_fail(self) -> Bool {
+        all t in self.failed {
+            self.kind[t] != Good
+        }
+    }
+
+    fn fails_once(self) -> Bool {
+        self.failed_twice == {}
+    }
+
+    fn queue_drains() -> Temporal {
+        eventually(fn(s: State) { s.active == {} && s.phase == Idle })
+    }
+}
+
+model sole_worker {
+    type Torrent = {t1, t2, t3};
+    const MAX_RETRIES = 2;
+    const CRASHES = 2;
+    const OVERLAP = true;
+    const SPLIT_IS_ATOMIC = true;
+    const SINGLE_FAILS = true;
+    const PUBLISH_FIRST = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_torrent_lost,
+        State::good_torrents_never_fail,
+    ];
+    properties = [State::queue_drains];
+    fairness = [weakly_fair(fn(s: State) { s.work() })];
+    deadlock = false;
+}
+
+model bug_split_outside_the_settle {
+    ..sole_worker;
+    const SPLIT_IS_ATOMIC = false;
+    invariants = [State::no_torrent_lost];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::no_torrent_lost);
+}
+
+// The job's own row blocks the insert of a job with its fingerprint, then settles.
+model bug_split_a_single_torrent {
+    ..bug_split_outside_the_settle;
+    const SPLIT_IS_ATOMIC = true;
+    const SINGLE_FAILS = false;
+}
+
+model bug_publish_after_the_settle {
+    ..bug_split_outside_the_settle;
+    const SPLIT_IS_ATOMIC = true;
+    const PUBLISH_FIRST = false;
+}
+
+// CONTRACT.md's known limit: a redo after a failed settle can carve a torrent twice.
+model known_limit_carved_twice {
+    ..sole_worker;
+    const OVERLAP = false;
+    invariants = [State::fails_once];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::fails_once);
+}
+
+// Only a redo does that: without a crash, a torrent is in at most one failed row.
+model no_redo_fails_once {
+    ..known_limit_carved_twice;
+    const CRASHES = 0;
+    expect = ok;
+}
