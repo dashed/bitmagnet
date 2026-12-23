@@ -1,5 +1,5 @@
 //! The reader beside the `spock` binary: on the runs that `worker_pg` recorded, it must say
-//! what `docs/dev/rust-rewrite/spec/check-traces.sh` says.
+//! what `docs/dev/rust-rewrite/spec/campaigns.txt` says.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use bitmagnet_commit_trace::reader::{Reader, Reason, Recording, Verdict};
 use serde_json::Value;
 
 /// Where `SPOCK_TRACE_DIR` has the runs that are recorded after each poll.
-const FOLDER: &str = "";
+const FOLDER: &str = "sole_settlement";
 
 const fn model(model: &'static str) -> Reader {
     Reader {

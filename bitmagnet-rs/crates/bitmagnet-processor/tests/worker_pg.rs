@@ -6562,10 +6562,11 @@ async fn a_sole_worker_fails_a_deterministic_abstention_at_once() {
 }
 
 /// Records what a sole worker leaves in the database after each poll, for
-/// `docs/dev/rust-rewrite/spec/check-traces.sh` to check against the model of
-/// sole mode. It writes `<run>.jsonl` under `SPOCK_TRACE_DIR`, and nothing
-/// when that is unset. The torrents' kinds are the fixture's; everything else
-/// is read from the database, never from the worker's outcome.
+/// `docs/dev/rust-rewrite/spec/campaigns.py traces` to check against the model
+/// of sole mode. It writes `sole_settlement/<run>.jsonl` under
+/// `SPOCK_TRACE_DIR`, and nothing when that is unset. The torrents' kinds are
+/// the fixture's; everything else is read from the database, never from the
+/// worker's outcome.
 struct SpecTrace {
     file: Option<std::fs::File>,
     /// Each torrent's associations before the first job.
@@ -6582,9 +6583,10 @@ impl SpecTrace {
                 seeded: BTreeMap::new(),
             };
         };
-        let dir = std::path::PathBuf::from(dir);
+        let dir = std::path::Path::new(&dir).join("sole_settlement");
         std::fs::create_dir_all(&dir).expect("create SPOCK_TRACE_DIR");
-        let file = std::fs::File::create(dir.join(format!("{run}.jsonl"))).expect("create trace");
+        let file = std::fs::File::create_new(dir.join(format!("{run}.jsonl")))
+            .expect("record into a SPOCK_TRACE_DIR without this run");
         let mut seeded = BTreeMap::new();
         for (info_hash, _) in kinds {
             seeded.insert(*info_hash, associations(pool, info_hash).await);
