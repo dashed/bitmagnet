@@ -101,6 +101,18 @@
 - Apply production engineering standards to CI and tooling.
 - Keep the simplest design that enforces the required guarantees.
 
+## Verify behavior across the whole lifecycle
+
+- Identify the affected promise, its authoritative module, all writers and the observable effects. Name the lifecycle that reaches the change, even when the changed function is pure.
+- Reuse the smallest existing Spock specification, TLA+ statechart and Ephyra campaign that cover the promise. For each layer, state what it checks or why it adds no useful evidence here.
+- Specify the permitted and refused outcomes independently of implementation logic. A solution that refuses every valid operation must fail. State safety and progress obligations separately.
+- Model the baseline, proposed change and a deliberately broken variant under the same rules. Use native Everystate to explore the actual event order. Record bounds, guard sources, writers and assumptions. Include the shortest counterexample and a successful path.
+- Before replay, record predictions. Drive those steps through the actual entry point on both revisions when possible. Observe post-commit state and external effects independently. Investigate mismatches before changing either expectation.
+- Use Ephyra to generate and shrink inputs or operation histories against the real implementation. Preserve the failing seed and minimized sequence. Retain a deterministic regression.
+- Check observed histories against the relevant Spock and Everystate models. Require meaningful coverage, permitted and refused cases, and independently read final state. A malformed trace, missing checker, skipped test or empty run cannot satisfy a negative test.
+- Demonstrate that a historical failure or representative implementation mutation fails for the intended reason. Repair the shared owner, close bypasses and rerun the same checks.
+- Report the exact commands, what ran, uncovered paths, and remaining assumptions. Distinguish model results, observed implementation conformance and production evidence. Keep real integration tests for effects outside the model.
+
 ## Key Components
 
 - **WebUI Integration**: UI is built with `npm run build` in the webui folder, which creates files in `webui/dist/`. These files are embedded in the Go binary during compilation via the `//go:embed` directive in `webui/embed.go`. This means:
