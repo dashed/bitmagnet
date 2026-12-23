@@ -90,8 +90,9 @@ url = "2"
 figment = { version = "0.10", features = ["yaml", "env"] }
 
 # Database. NOTE: sqlx 0.7+ split the combined `runtime-tokio-rustls` feature
-# into separate `runtime-*` and `tls-*` features.
-sqlx = { version = "0.9", default-features = false, features = [
+# into separate `runtime-*` and `tls-*` features. Before 0.9.1, a `BEGIN` that was
+# cut off could make a later write on its connection disappear.
+sqlx = { version = "0.9.1", default-features = false, features = [
     "postgres",
     "runtime-tokio",
     "tls-rustls",
