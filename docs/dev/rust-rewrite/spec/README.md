@@ -18,6 +18,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `sole_settlement.spock` | Can carving, splitting, a retry or a crash lose a torrent, or fail a good one? | No, with 3 torrents and up to 2 crashes |
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? | Yes, while both skip locked rows |
+| `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 
 ## What the broken variants show
 
@@ -83,6 +84,32 @@ things come from the workers: which of them settled a job, and which jobs the wo
 
 The `bug_` tests misconfigure one side and must fail. They mean something only when `both_workers`
 passes in the same run, because a broken worker fails all four.
+
+### Two jobs for one torrent
+
+Each worker reads a torrent and its rows in `torrent_contents`, classifies it, and then writes: it
+deletes the rows it saw and inserts its own. The claim locks the job, and nothing locks the torrent.
+So if the torrent changes between the two reads, it can end with two rows:
+
+1. One worker claims a job and reads the torrent.
+2. An import adds a hint to the torrent, and queues a job for it.
+3. The other worker claims that job, reads the hint, and writes its row.
+4. The first worker writes the row for what it read. It has not seen the new row, so both stay.
+
+One Go process alone is safe, because it runs one `process_torrent` job at a time. So is one worker.
+The torrent keeps both rows until it is processed again. If both rows have a content match, the
+worker cannot tell which one Go would reuse, and can refuse that job.
+
+`drive-both-workers.sh same-torrent` takes the steps of `same_torrent.spock` with the real workers,
+which stop at their first request to TMDB, between the read and the write. They match the model, two
+rows included, and `known_limit_the_real_workers_leave_two_rows` keeps that on record. The model
+also says what a fix needs:
+
+- **Both workers have to change.** With one of them, there are still two rows.
+- **To keep one row,** a write has to lock the torrent and delete all its other rows, not only those
+  it saw. The older answer can still win.
+- **To keep the newer answer too,** a worker has to lock the torrent before it reads, until it has
+  written.
 
 ## The worker's loop
 
@@ -184,11 +211,11 @@ longer needed. The model has two limits to keep in mind:
 - `spock check` checks the design, not the code. The recorded runs check the Rust worker, but only
   on the cases those tests set up. In `queue_standby.spock` the worker beside Go is a stand-in that
   takes the same row locks.
-- `both_workers.spock` has three jobs of one torrent each, no two for the same torrent. Its driven
-  runs interleave whole steps: a claim, the work and a settle. TMDB knows no title there, and "down"
+- `both_workers.spock` has three jobs of one torrent each, and `same_torrent.spock` one torrent, whose
+  jobs all succeed. Their driven runs interleave whole steps: a claim, the work and a settle. TMDB knows no title there, and "down"
   is an error that the driver returns. In the model, a worker that hangs keeps its job locked. Its
   10-minute job timeout, which the model leaves out, ends that.
-- Only the two queue models have time, in whole ticks. Whether 15 minutes is the right lag is not
+- Only `queue_standby.spock` and `both_workers.spock` have time, in whole ticks. Whether 15 minutes is the right lag is not
   modelled.
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist never
   fails, and there is one worker and no Go beside it.

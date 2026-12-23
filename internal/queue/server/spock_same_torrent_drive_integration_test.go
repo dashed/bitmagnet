@@ -1,0 +1,210 @@
+//go:build integration
+
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"gorm.io/gorm"
+)
+
+// sameTorrentDrive takes the steps of same_torrent.spock with the two real workers. Every job is
+// for one torrent, and each worker stops between its read of the torrent and its write.
+type sameTorrentDrive struct {
+	*bothDrive
+}
+
+// The one torrent, named like a job so that torrentArrives can add it.
+const sameTorrent = "same"
+
+// sameTorrentKinds are the content types that a hint gives the torrent, and their names in the
+// spec. The classifier asks TMDB for both.
+var sameTorrentKinds = map[string]string{"Movie": "movie", "Show": "tv_show"}
+
+func (d *sameTorrentDrive) answer(request driveRequest) (map[string]any, error) {
+	var err error
+
+	switch request.Op {
+	case driveReset:
+		if err = d.reset(); err == nil {
+			err = d.torrentArrives(sameTorrent)
+		}
+
+		if err == nil {
+			err = d.hint(d.db, "Movie")
+		}
+	case driveStep:
+		err = d.step(request.Action, request.Args)
+	default:
+		err = fmt.Errorf("unknown op %q", request.Op)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return d.state()
+}
+
+func (d *sameTorrentDrive) step(action string, args []json.RawMessage) error {
+	action = strings.TrimPrefix(action, "State::")
+
+	if action == "import" {
+		var job, kind string
+		if err := unmarshalArgs(args, &job, &kind); err != nil {
+			return err
+		}
+
+		return d.importHint(job, kind)
+	}
+
+	var worker string
+	if err := unmarshalArgs(args, &worker); err != nil {
+		return err
+	}
+
+	switch action + " " + worker {
+	case "reads Go":
+		return d.goSide.poll()
+	case "writes Go":
+		return d.goSide.finish(true)
+	case "reads Rust":
+		return d.rustAnswers("poll")
+	case "writes Rust":
+		return d.rustAnswers("finish up")
+	default:
+		return fmt.Errorf("unknown step %q of %q", action, worker)
+	}
+}
+
+// importHint does what the importer does for a torrent that exists: the hint and the job commit
+// together.
+func (d *sameTorrentDrive) importHint(job, kind string) error {
+	payload, err := d.goSide.work.Payload(bothInfoHash(sameTorrent))
+	if err != nil {
+		return err
+	}
+
+	now := time.Now()
+
+	return d.db.Transaction(func(tx *gorm.DB) error {
+		if err := d.hint(tx, kind); err != nil {
+			return err
+		}
+
+		return tx.Exec(
+			`INSERT INTO queue_jobs
+			 (id, fingerprint, queue, status, payload, max_retries, run_after, archival_duration, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			job, job, driveQueue, model.QueueJobStatusPending, payload, driveMaxRetries,
+			now.Add(-time.Second), model.Duration(7*24*time.Hour), now,
+		).Error
+	})
+}
+
+func (*sameTorrentDrive) hint(tx *gorm.DB, kind string) error {
+	contentType, ok := sameTorrentKinds[kind]
+	if !ok {
+		return fmt.Errorf("unknown kind %q", kind)
+	}
+
+	now := time.Now()
+
+	return tx.Exec(
+		`INSERT INTO torrent_hints (info_hash, content_type, created_at, updated_at)
+		 VALUES (decode(?, 'hex'), ?, ?, ?)
+		 ON CONFLICT (info_hash) DO UPDATE SET content_type = excluded.content_type,
+		                                       updated_at = excluded.updated_at`,
+		bothInfoHash(sameTorrent), contentType, now, now,
+	).Error
+}
+
+// state reads all of it back from PostgreSQL, but for which worker has which claim. What a worker
+// has read is its own, so `read` and `saw` are left for spock to infer.
+func (d *sameTorrentDrive) state() (map[string]any, error) {
+	var jobs []model.QueueJob
+	if err := d.db.Order("id").Find(&jobs).Error; err != nil {
+		return nil, err
+	}
+
+	waiting, done := []string{}, []string{}
+
+	for _, job := range jobs {
+		switch job.Status {
+		case model.QueueJobStatusPending:
+			waiting = append(waiting, job.ID)
+		case model.QueueJobStatusProcessed:
+			done = append(done, job.ID)
+		default:
+			return nil, fmt.Errorf("job %s is %s: %s", job.ID, job.Status, job.Error.String)
+		}
+	}
+
+	claimed := [][2]any{}
+
+	locked, err := d.locked()
+	if err != nil {
+		return nil, err
+	}
+
+	for _, job := range locked {
+		if job == d.goSide.held {
+			claimed = append(claimed, [2]any{"Go", job})
+		} else {
+			claimed = append(claimed, [2]any{"Rust", job})
+		}
+	}
+
+	if d.rust.held != (len(locked) > 0 && (d.goSide.held == "" || len(locked) == 2)) {
+		return nil, errors.New("a worker works on a job that it has not locked")
+	}
+
+	kinds, err := d.kinds("torrent_hints")
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := d.kinds("torrent_contents")
+	if err != nil {
+		return nil, err
+	}
+
+	return map[string]any{
+		"kind":    kinds[0],
+		"rows":    rows,
+		"waiting": waiting,
+		"done":    done,
+		"claimed": claimed,
+	}, nil
+}
+
+func (d *sameTorrentDrive) kinds(table string) ([]string, error) {
+	var contentTypes []string
+	if err := d.db.Raw(
+		"SELECT content_type FROM "+table+" WHERE info_hash = decode(?, 'hex') ORDER BY 1",
+		bothInfoHash(sameTorrent),
+	).Scan(&contentTypes).Error; err != nil {
+		return nil, err
+	}
+
+	kinds := []string{}
+
+	for _, contentType := range contentTypes {
+		for kind, name := range sameTorrentKinds {
+			if name == contentType {
+				kinds = append(kinds, kind)
+			}
+		}
+	}
+
+	if len(kinds) != len(contentTypes) || table == "torrent_hints" && len(kinds) != 1 {
+		return nil, fmt.Errorf("%s has content types %q", table, contentTypes)
+	}
+
+	return kinds, nil
+}

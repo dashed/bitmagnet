@@ -98,6 +98,12 @@ func serveDrive(t *testing.T, answer func(driveRequest) (map[string]any, error))
 	}
 }
 
+// The requests, besides "quit", that serveDrive leaves to its caller.
+const (
+	driveReset = "reset"
+	driveStep  = "step"
+)
+
 type driveRequest struct {
 	Op     string            `json:"op"`
 	Action string            `json:"action"`
@@ -126,9 +132,9 @@ func (d *queueDrive) answer(request driveRequest) (map[string]any, error) {
 	var err error
 
 	switch request.Op {
-	case "reset":
+	case driveReset:
 		err = d.reset()
-	case "step":
+	case driveStep:
 		err = d.step(request.Action, request.Args)
 	default:
 		err = fmt.Errorf("unknown op %q", request.Op)
