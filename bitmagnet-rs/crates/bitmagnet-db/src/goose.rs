@@ -22,6 +22,13 @@ pub const GOOSE_VERSION_HISTORY_SQL: &str = "SELECT id, version_id, is_applied\
 \nFROM goose_db_version\
 \nORDER BY id DESC";
 
+/// The newest migration in the repository's `migrations/`. A test here fails when
+/// a migration is added without changing it, so other tests need no number of
+/// their own.
+///
+/// It is not a requirement: each program states the version it needs.
+pub const NEWEST_MIGRATION: i64 = 37;
+
 /// The migration version Goose considers to be the current applied head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GooseAppliedHead {
@@ -119,6 +126,20 @@ mod tests {
             version,
             is_applied,
         }
+    }
+
+    #[test]
+    fn newest_migration_is_the_last_file_in_migrations() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../migrations");
+        let newest = std::fs::read_dir(dir)
+            .expect("read migrations/")
+            .filter_map(|entry| {
+                let name = entry.expect("list migrations/").file_name();
+                let (number, rest) = name.to_str()?.split_once('_')?;
+                rest.ends_with(".sql").then(|| number.parse::<i64>().ok())?
+            })
+            .max();
+        assert_eq!(newest, Some(NEWEST_MIGRATION));
     }
 
     #[test]
