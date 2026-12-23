@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"github.com/bitmagnet-io/bitmagnet/internal/spockdrive"
 	"gorm.io/gorm"
 )
 
@@ -26,11 +27,11 @@ const sameTorrent = "same"
 // spec. The classifier asks TMDB for both.
 var sameTorrentKinds = map[string]string{"Movie": "movie", "Show": "tv_show"}
 
-func (d *sameTorrentDrive) answer(request driveRequest) (map[string]any, error) {
+func (d *sameTorrentDrive) answer(request spockdrive.Request) (map[string]any, error) {
 	var err error
 
 	switch request.Op {
-	case driveReset:
+	case spockdrive.Reset:
 		if err = d.reset(); err == nil {
 			err = d.torrentArrives(sameTorrent)
 		}
@@ -38,7 +39,7 @@ func (d *sameTorrentDrive) answer(request driveRequest) (map[string]any, error) 
 		if err == nil {
 			err = d.hint(d.db, "Movie")
 		}
-	case driveStep:
+	case spockdrive.Step:
 		err = d.step(request.Action, request.Args)
 	default:
 		err = fmt.Errorf("unknown op %q", request.Op)
@@ -56,7 +57,7 @@ func (d *sameTorrentDrive) step(action string, args []json.RawMessage) error {
 
 	if action == "import" {
 		var job, kind string
-		if err := unmarshalArgs(args, &job, &kind); err != nil {
+		if err := spockdrive.Args(args, &job, &kind); err != nil {
 			return err
 		}
 
@@ -64,7 +65,7 @@ func (d *sameTorrentDrive) step(action string, args []json.RawMessage) error {
 	}
 
 	var worker string
-	if err := unmarshalArgs(args, &worker); err != nil {
+	if err := spockdrive.Args(args, &worker); err != nil {
 		return err
 	}
 
