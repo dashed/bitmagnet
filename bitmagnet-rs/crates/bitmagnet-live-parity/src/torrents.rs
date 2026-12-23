@@ -18,7 +18,7 @@ const MB: u64 = 1_000_000;
 /// than the letter it lower-cases to.
 #[rustfmt::skip]
 const EXTENSIONS: &[&str] = &[
-    "k", "kar", "mkv", "mp4", "avi", "iso", "ts", "mp3", "flac", "m4b", "dsf", "ape", "cbz",
+    "k", "kar", "mkv", "mp4", "avi", "iso", "ts", "mp3", "flac", "m4b", "m4b", "dsf", "ape", "cbz",
     "epub", "pdf", "jpg", "png", "exe", "bin", "srt", "nfo", "txt", "unknownext",
 ];
 
@@ -126,20 +126,14 @@ fn name() -> BoxGen<Pieces> {
         .boxed()
 }
 
+/// Most often a threshold or its neighbour, where an off-by-one shows.
 fn size() -> BoxGen<u64> {
-    gens::one_of(vec![
-        gens::pick_from(vec![
-            0,
-            1,
-            50 * MB,
-            50 * MB + 1,
-            100 * MB,
-            100 * MB + 1,
-            4_294_967_296,
-            1_000_000_000_000,
-        ])
-        .boxed(),
-        gens::int(0..=300 * MB).boxed(),
+    let limits = vec![0, 1, 50 * MB, 50 * MB + 1, 100 * MB, 100 * MB + 1];
+    let large = vec![4_294_967_296, 1_000_000_000_000];
+    gens::frequency(vec![
+        (6, gens::pick_from(limits).boxed()),
+        (1, gens::pick_from(large).boxed()),
+        (2, gens::int(0..=300 * MB).boxed()),
     ])
     .boxed()
 }

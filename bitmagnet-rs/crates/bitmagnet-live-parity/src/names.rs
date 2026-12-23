@@ -272,6 +272,21 @@ pub fn release_name_with(keywords: &[&str]) -> BoxGen<Pieces> {
     gens::frequency(vec![(3, any_order.boxed()), (1, typical.boxed())]).boxed()
 }
 
+/// A search query: operators, quotes and parentheses between words.
+pub fn search_query() -> BoxGen<Pieces> {
+    const SYNTAX: &[&str] = &[
+        "\"", "\"", "(", ")", "|", "&", ".", "!", "*", " ", " ", "+", "-",
+    ];
+    let syntax = gens::pick_from(SYNTAX.iter().map(|s| (*s).to_string()).collect());
+    let word = piece.with_shrink(|piece: &String, visit| shrink_piece(piece, visit));
+    gens::vec(gens::frequency(vec![
+        (2, syntax.boxed()),
+        (1, word.boxed()),
+    ]))
+    .len(0..=12)
+    .boxed()
+}
+
 /// Free text: runs of unusual characters between words.
 pub fn free_text() -> BoxGen<Pieces> {
     let odd = |g: &mut Source| -> String { (0..g.int(1..=6usize)).map(|_| any_char(g)).collect() };

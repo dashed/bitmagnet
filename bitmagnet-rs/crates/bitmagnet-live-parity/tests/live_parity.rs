@@ -11,7 +11,7 @@
 //! `EPHYRA_TESTS` changes the number of inputs, `EPHYRA_SEED` the inputs.
 
 use bitmagnet_classifier::{Classifier, ClassifierInput};
-use bitmagnet_live_parity::names::{free_text, release_name, Pieces};
+use bitmagnet_live_parity::names::{self, free_text, release_name, Pieces};
 use bitmagnet_live_parity::oracle::{go, Request};
 use bitmagnet_live_parity::torrents::{flags, torrent, Torrent, CONTENT_TYPES};
 use bitmagnet_release::{parse_video_content, ContentType};
@@ -142,7 +142,7 @@ where
     T: Default + PartialEq + std::fmt::Debug + Sync + serde::de::DeserializeOwned,
 {
     let empty = T::default();
-    let input = gens::one_of(vec![release_name(), free_text()]);
+    let input = gens::one_of(vec![release_name(), free_text(), names::search_query()]);
     let report = check(&config(name), input, |pieces: Pieces| {
         let text = pieces.concat();
         let expected: T = go(&Request {
