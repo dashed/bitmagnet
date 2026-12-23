@@ -3,13 +3,12 @@
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
 use tonic::{Request, Response, Status};
 
-use tantivy::{Index, IndexReader, IndexWriter, TantivyError};
+use tantivy::{Index, IndexReader, IndexWriter};
 
 use crate::pathsearch::document::PathDocument;
 use crate::pathsearch::prefix::PrefixIndex;
@@ -21,6 +20,7 @@ use crate::proto::{
     HealthCheckRequest, PathCandidatesRequest, PathCandidatesResponse, PathSearchHealth,
     SuggestRequest, SuggestResponse, Suggestion as ProtoSuggestion,
 };
+use crate::writer::SharedWriter;
 
 const DEFAULT_SUGGEST_LIMIT: usize = 10;
 const MAX_SUGGEST_LIMIT: usize = 50;
@@ -33,46 +33,13 @@ pub enum PathSearchMutation<'a> {
     Delete(&'a [u8]),
 }
 
-enum WriterState {
-    Writable(Box<IndexWriter>),
-    // Tantivy reconstructs its writer during rollback. If that reconstruction
-    // fails, the old writer may be killed or lockless and must never be reused.
-    Unwritable(TantivyError),
-}
-
-fn rollback_or_disable_writer(
-    state: &mut WriterState,
-    writer_writable: &AtomicBool,
-    apply_error: TantivyError,
-    rollback: impl FnOnce(&mut IndexWriter) -> tantivy::Result<()>,
-) -> TantivyError {
-    let rollback_result = match state {
-        WriterState::Writable(writer) => rollback(writer),
-        WriterState::Unwritable(error) => return error.clone(),
-    };
-
-    match rollback_result {
-        Ok(()) => apply_error,
-        Err(rollback_error) => {
-            let fatal_error = TantivyError::InternalError(format!(
-                "pathsearch writer transaction failed ({apply_error}); rollback also failed \
-                 ({rollback_error}); writer is disabled until restart"
-            ));
-            *state = WriterState::Unwritable(fatal_error.clone());
-            writer_writable.store(false, Ordering::Release);
-            fatal_error
-        }
-    }
-}
-
 /// Pathsearch gRPC entry point.
 #[derive(Clone)]
 pub struct PathSearchServer {
     index: Index,
     reader: IndexReader,
     fields: Fields,
-    writer: Arc<Mutex<WriterState>>,
-    writer_writable: Arc<AtomicBool>,
+    writer: SharedWriter,
     #[cfg(test)]
     explicit_commit_count: Arc<AtomicUsize>,
     #[cfg(test)]
@@ -100,8 +67,7 @@ impl PathSearchServer {
             index,
             reader,
             fields,
-            writer: Arc::new(Mutex::new(WriterState::Writable(Box::new(writer)))),
-            writer_writable: Arc::new(AtomicBool::new(true)),
+            writer: SharedWriter::new(writer),
             #[cfg(test)]
             explicit_commit_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
@@ -153,45 +119,19 @@ impl PathSearchServer {
     /// # Errors
     /// Returns Tantivy write/reload failures.
     pub async fn upsert_document(&self, doc: &PathDocument) -> tantivy::Result<()> {
-        let committed = self
-            .apply_writer_transaction(|writer| {
-                indexer::upsert(writer, &self.fields, doc)?;
-                Ok(true)
-            })
-            .await?;
-        if committed {
-            self.reload_reader()?;
-        }
-        Ok(())
+        self.commit(|writer| indexer::upsert(writer, &self.fields, doc))
+            .await
     }
 
-    async fn apply_writer_transaction(
+    /// Makes `changes` in one commit, or none of them, and shows them to searches.
+    async fn commit(
         &self,
-        apply: impl FnOnce(&mut IndexWriter) -> tantivy::Result<bool>,
-    ) -> tantivy::Result<bool> {
-        let mut state = self.writer.lock().await;
-        let apply_result = match &mut *state {
-            WriterState::Writable(writer) => (|| {
-                let changed = apply(writer)?;
-                if changed {
-                    writer.commit()?;
-                    #[cfg(test)]
-                    self.explicit_commit_count.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(changed)
-            })(),
-            WriterState::Unwritable(error) => return Err(error.clone()),
-        };
-
-        match apply_result {
-            Ok(committed) => Ok(committed),
-            Err(apply_error) => Err(rollback_or_disable_writer(
-                &mut state,
-                &self.writer_writable,
-                apply_error,
-                |writer| writer.rollback().map(|_| ()),
-            )),
-        }
+        changes: impl FnOnce(&IndexWriter) -> tantivy::Result<()>,
+    ) -> tantivy::Result<()> {
+        self.writer.commit(changes).await?;
+        #[cfg(test)]
+        self.explicit_commit_count.fetch_add(1, Ordering::Relaxed);
+        self.reload_reader()
     }
 
     fn reload_reader(&self) -> tantivy::Result<()> {
@@ -206,16 +146,11 @@ impl PathSearchServer {
     /// # Errors
     /// Returns Tantivy commit/reload failures.
     pub async fn delete_info_hash(&self, info_hash: &[u8]) -> tantivy::Result<()> {
-        let committed = self
-            .apply_writer_transaction(|writer| {
-                indexer::delete(writer, &self.fields, info_hash);
-                Ok(true)
-            })
-            .await?;
-        if committed {
-            self.reload_reader()?;
-        }
-        Ok(())
+        self.commit(|writer| {
+            indexer::delete(writer, &self.fields, info_hash);
+            Ok(())
+        })
+        .await
     }
 
     /// Apply one incremental follow batch as a single visible index update.
@@ -234,30 +169,26 @@ impl PathSearchServer {
         &self,
         mutations: impl IntoIterator<Item = PathSearchMutation<'a>>,
     ) -> tantivy::Result<()> {
-        let committed = self
-            .apply_writer_transaction(|writer| {
-                let mut changed = false;
-                let mut tombstones = Vec::new();
-                for mutation in mutations {
-                    match mutation {
-                        PathSearchMutation::Replace(document) => {
-                            indexer::upsert(writer, &self.fields, &document)?;
-                            changed = true;
-                        }
-                        PathSearchMutation::Delete(info_hash) => tombstones.push(info_hash),
-                    }
-                }
-                for info_hash in tombstones {
-                    indexer::delete(writer, &self.fields, info_hash);
-                    changed = true;
-                }
-                Ok(changed)
-            })
-            .await?;
-        if committed {
-            self.reload_reader()?;
+        let mut mutations = mutations.into_iter().peekable();
+        if mutations.peek().is_none() {
+            return Ok(());
         }
-        Ok(())
+        self.commit(|writer| {
+            let mut tombstones = Vec::new();
+            for mutation in mutations {
+                match mutation {
+                    PathSearchMutation::Replace(document) => {
+                        indexer::upsert(writer, &self.fields, &document)?;
+                    }
+                    PathSearchMutation::Delete(info_hash) => tombstones.push(info_hash),
+                }
+            }
+            for info_hash in tombstones {
+                indexer::delete(writer, &self.fields, info_hash);
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Update the externally reported follow watermark.
@@ -336,7 +267,7 @@ impl PathSearchService for PathSearchServer {
             doc_count: self.reader.searcher().num_docs(),
             index_bytes: dir_size(self.index_path.as_deref()),
             watermark_epoch: self.watermark_epoch.load(Ordering::Relaxed),
-            writable: self.writer_writable.load(Ordering::Acquire),
+            writable: self.writer.is_writable(),
             suggest_ready: self.prefix.as_ref().is_some_and(|index| !index.is_empty()),
             suggest_entries: self.prefix.as_ref().map_or(0, |index| index.len() as u64),
         }))
@@ -345,16 +276,17 @@ impl PathSearchService for PathSearchServer {
 
 #[cfg(test)]
 mod tests {
-    use super::{rollback_or_disable_writer, PathSearchMutation, PathSearchServer};
+    use super::{PathSearchMutation, PathSearchServer};
     use crate::pathsearch::document::PathDocument;
-    use crate::pathsearch::indexer;
     use crate::pathsearch::prefix::{PrefixIndex, PrefixIndexBuilder, PrefixIndexConfig};
+    use crate::pathsearch::schema::{build_schema, register_tokenizer, Fields};
     use crate::proto::path_search_health::ServingStatus;
     use crate::proto::path_search_service_server::PathSearchService;
     use crate::proto::{HealthCheckRequest, PathCandidatesRequest, SuggestRequest};
+    use crate::writer::testing::FlakyDirectory;
     use std::sync::atomic::Ordering as AtomicOrdering;
     use std::sync::Arc;
-    use tantivy::TantivyError;
+    use tantivy::Index;
     use tempfile::TempDir;
     use tonic::{Code, Request};
 
@@ -555,75 +487,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_rollback_discards_partial_work_and_allows_replay() {
-        let server = PathSearchServer::in_ram().expect("server");
-        let apply_error = TantivyError::SystemError("synthetic apply failure".to_owned());
-
-        let returned = server
-            .apply_writer_transaction(|writer| {
-                indexer::upsert(writer, &server.fields, &doc(1, "Uncommitted.Release.mkv"))?;
-                Err(apply_error.clone())
-            })
-            .await
-            .expect_err("synthetic apply failure must roll back");
-        assert_eq!(returned.to_string(), apply_error.to_string());
-
-        let unrelated = [9; 20];
-        server
-            .apply_follow_batch([PathSearchMutation::Delete(&unrelated)])
-            .await
-            .expect("writer remains usable after rollback");
-        assert_eq!(
-            server.reader.searcher().num_docs(),
-            0,
-            "the later commit must not publish rolled-back partial work"
-        );
-
-        server
-            .apply_follow_batch([PathSearchMutation::Replace(doc(
-                1,
-                "Uncommitted.Release.mkv",
-            ))])
-            .await
-            .expect("replay succeeds");
-        assert_eq!(server.reader.searcher().num_docs(), 1);
-    }
-
-    #[tokio::test]
-    async fn rollback_failure_preserves_both_errors_and_permanently_disables_writer() {
-        let server = PathSearchServer::in_ram().expect("server");
-        let apply_error = TantivyError::SystemError("synthetic apply failure".to_owned());
-        let rollback_error = TantivyError::SystemError("synthetic rollback failure".to_owned());
-
-        // Tantivy's failure points require its optional `failpoints` Cargo
-        // feature. Inject the rollback result at our recovery boundary instead,
-        // so this test remains deterministic without changing workspace features.
-        let returned = {
-            let mut state = server.writer.lock().await;
-            rollback_or_disable_writer(
-                &mut state,
-                &server.writer_writable,
-                apply_error,
-                |_writer| Err(rollback_error),
-            )
+    async fn health_reports_a_writer_that_could_not_roll_back() {
+        let directory = FlakyDirectory::default();
+        let index = Index::builder()
+            .schema(build_schema())
+            .open_or_create(directory.clone())
+            .expect("create the index");
+        register_tokenizer(&index).expect("register the tokenizer");
+        let fields = Fields::from_schema(&index.schema()).expect("fields");
+        let server = PathSearchServer::new(index, fields, 64 << 20, 1, None).expect("server");
+        let is_writable = async || {
+            let health = server.health_check(Request::new(HealthCheckRequest {}));
+            health.await.expect("health").into_inner().writable
         };
-        let message = returned.to_string();
-        assert!(message.contains("synthetic apply failure"));
-        assert!(message.contains("synthetic rollback failure"));
-        assert!(message.contains("writer is disabled until restart"));
 
-        let health = server
-            .health_check(Request::new(HealthCheckRequest {}))
-            .await
-            .expect("health")
-            .into_inner();
-        assert!(!health.writable);
+        directory.fails_writes.store(true, AtomicOrdering::SeqCst);
+        let document = doc(1, "Must.Not.Commit.mkv");
+        let write = || server.upsert_document(&document);
+        write().await.expect_err("the disk is full");
+        assert!(is_writable().await);
 
-        let retry = server
-            .apply_follow_batch([PathSearchMutation::Replace(doc(1, "Must.Not.Commit.mkv"))])
-            .await
-            .expect_err("a failed rollback permanently disables this writer");
-        assert_eq!(retry.to_string(), message);
+        directory.fails_reads.store(true, AtomicOrdering::SeqCst);
+        write().await.expect_err("the disk is broken");
+        assert!(!is_writable().await);
         assert_eq!(server.reader.searcher().num_docs(), 0);
     }
 

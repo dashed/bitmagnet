@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use bitmagnet_db::ChangeSource;
@@ -24,6 +25,7 @@ pub(crate) const LAG: i64 = 1;
 /// What a tick's planned error or kill does to the refresh of a page.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Failure {
+    /// The commit cannot write to the disk.
     BeforeCommit,
     /// The commit is on disk, and the follower gets an error.
     AnswerLost,
@@ -172,10 +174,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn set_mode(dir: &Path, mode: u32) {
+    let mode = std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(dir, mode).expect("change the directory's mode");
+}
+
 /// The real index, with a planned failure in one of its refreshes.
 #[derive(Clone)]
 struct Flaky<I> {
     index: I,
+    /// Where the index is.
+    dir: PathBuf,
     failure: Arc<Mutex<Option<(u32, Failure)>>>,
     killed: Arc<Notify>,
     events: Arc<Mutex<Vec<Event>>>,
@@ -206,8 +215,11 @@ impl<I: Subject> FollowedIndex for Flaky<I> {
     async fn refresh(&self, pool: &PgPool, info_hashes: &[InfoHash]) -> anyhow::Result<Refreshed> {
         let due = self.due();
         if due == Some(Failure::BeforeCommit) {
+            set_mode(&self.dir, 0o555);
+            let failed = self.index.refresh(pool, info_hashes).await;
+            set_mode(&self.dir, 0o755);
             self.saw(Event::PageFailed);
-            anyhow::bail!("planned: the refresh fails");
+            return Err(failed.expect_err("the index is written without a disk"));
         }
         let done = match self.index.refresh(pool, info_hashes).await {
             Ok(done) => done,
@@ -272,8 +284,10 @@ impl<I: Subject> Lane<I> {
     /// End the process, if it runs, and start it again.
     pub(crate) fn start(&mut self) {
         self.stop();
+        let dir = self.dir.path().join("index");
         let flaky = Flaky {
-            index: I::open(&self.dir.path().join("index")),
+            index: I::open(&dir),
+            dir,
             failure: Arc::default(),
             killed: Arc::default(),
             events: Arc::default(),
