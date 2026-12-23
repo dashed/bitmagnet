@@ -1,0 +1,345 @@
+// What one import stream saves, and what it tells its caller.
+//
+// Code: internal/importer (Import, flushLocked, persistItems, Close). Each step here is one
+// that the import's lock makes whole. import_close/ImportClose.tla covers who holds the lock,
+// and what a cancel does to a sender that waits.
+//
+// A group is one transaction: the sources of its items, the torrents, their links, and one
+// process_torrent job. A link refers to its source, so PostgreSQL refuses a link without one.
+
+type Source;
+
+// Torrents for each source, and items in a full group.
+const PER_SOURCE: Nat;
+const GROUP: Nat;
+
+type Item = (Source, Nat);
+
+// When the stream notes that a source exists, so that later groups don't create it.
+type Notes =
+    | Never
+    | AtCommit
+    | BeforeCommit;
+
+const NOTES: Notes;
+// Close saves the last group, which is seldom full.
+const CLOSE_SAVES: Bool;
+// Close tells the caller about groups that failed.
+const CLOSE_TELLS: Bool;
+
+type Answer =
+    | NotYet
+    | Saved
+    | Failed;
+
+struct State {
+    // Whether a transaction fails after its source rows are written.
+    broken: Bool,
+    cancelled: Bool,
+    open: Bool,
+    // What Import took.
+    accepted: Set<Item>,
+    // In memory: taken, and in no transaction yet.
+    buffer: Set<Item>,
+    noted: Set<Source>,
+    // Committed.
+    sources: Set<Source>,
+    links: Set<Item>,
+    jobs: Set<Set<Item>>,
+    // What the stream says about its groups that failed.
+    reported: Set<Item>,
+    answer: Answer,
+    // Items of calls that never return. No step here adds one. The driver reports what it sees.
+    stuck: Set<Item>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            broken: false,
+            cancelled: false,
+            open: true,
+            accepted: {},
+            buffer: {},
+            noted: {},
+            sources: {},
+            links: {},
+            jobs: {},
+            reported: {},
+            answer: NotYet,
+            stuck: {},
+        }
+    }
+
+    fn items() -> Set<Item> {
+        {(source, n) for source: Source, n in 0..PER_SOURCE}
+    }
+
+    fn sources_of(items: Set<Item>) -> Set<Source> {
+        {source for (source, _) in items}
+    }
+
+    // One group's transaction, with whatever the buffer holds.
+    fn flush(self) -> State {
+        let named = State::sources_of(self.buffer);
+        let present = self.sources | (named - self.noted);
+        if self.buffer == {} {
+            self
+        } else if !self.broken && !self.cancelled && named <= present {
+            Self {
+                ..self,
+                buffer: {},
+                noted: if NOTES == Never { {} } else { self.noted | named },
+                sources: present,
+                links: self.links | self.buffer,
+                jobs: self.jobs | {self.buffer},
+            }
+        } else {
+            Self {
+                ..self,
+                buffer: {},
+                noted: if NOTES == BeforeCommit { self.noted | named } else { self.noted },
+                reported: self.reported | self.buffer,
+            }
+        }
+    }
+
+    fn can_take(self, item: Item) -> Bool {
+        self.open && !(item in self.buffer) && !(item in self.links)
+    }
+
+    // Import, with one item. A torrent whose group failed can be sent again.
+    action accept(self, item: Item) -> State {
+        require self.can_take(item);
+        let s = Self {
+            ..self,
+            buffer: self.buffer | {item},
+            accepted: self.accepted | {item},
+        };
+        if s.buffer.len() >= GROUP { s.flush() } else { s }
+    }
+
+    // Import, once the stream is closed.
+    action refuse(self, item: Item) -> State {
+        require !self.open;
+        self
+    }
+
+    // The sender pauses, and the timer saves what there is.
+    action pause(self) -> State {
+        require self.open && self.buffer != {};
+        self.flush()
+    }
+
+    fn end(self) -> State {
+        let s = if CLOSE_SAVES {
+            self.flush()
+        } else {
+            Self {
+                ..self,
+                buffer: {},
+            }
+        };
+        Self {
+            ..s,
+            open: false,
+        }
+    }
+
+    action cancel(self) -> State {
+        require self.open;
+        let s = Self {
+            ..self,
+            cancelled: true,
+        };
+        s.end()
+    }
+
+    // A full group waits in the database, a second sender waits for the stream, and then the
+    // context ends. The second item may still get in, or meet a closed stream.
+    action cancel_during_a_save(self, last: Item, waiting: Item) -> State {
+        require self.can_take(last) && self.can_take(waiting) && last != waiting;
+        require self.buffer.len() + 1 == GROUP;
+        let late = one_of({{}, {waiting}});
+        let first = Self {
+            ..self,
+            cancelled: true,
+            buffer: self.buffer | {last},
+            accepted: self.accepted | {last} | late,
+        };
+        let failed = first.flush();
+        let second = Self {
+            ..failed,
+            buffer: late,
+        };
+        second.end()
+    }
+
+    // It can be called again, and answers the same.
+    action close(self) -> State {
+        let s = if self.open { self.end() } else { self };
+        Self {
+            ..s,
+            answer: if CLOSE_TELLS && s.reported != {} { Failed } else { Saved },
+        }
+    }
+
+    action storage_breaks(self) -> State {
+        require self.open && !self.broken;
+        Self {
+            ..self,
+            broken: true,
+        }
+    }
+
+    action storage_works(self) -> State {
+        require self.open && self.broken;
+        Self {
+            ..self,
+            broken: false,
+        }
+    }
+
+    action stream(self) -> State {
+        any {
+            any source: Source,
+            n in 0..PER_SOURCE {
+                self.accept((source, n))
+            },
+            self.pause(),
+            self.storage_breaks(),
+            self.storage_works(),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.stream(),
+            any item in State::items() {
+                self.refuse(item)
+            },
+            any last in State::items(),
+            waiting in State::items() {
+                self.cancel_during_a_save(last, waiting)
+            },
+            self.cancel(),
+            self.close(),
+        }
+    }
+
+    // Every accepted item is saved, reported, or still waits in an open stream.
+    fn every_item_has_an_outcome(self) -> Bool {
+        self.accepted <= self.links | self.reported | self.buffer
+        && (self.open || self.buffer == {})
+    }
+
+    // A group fails only for a reason of its own. An earlier group's rollback is none.
+    fn only_a_fault_fails_a_group(self, next: State) -> Bool {
+        next.reported != self.reported ==> self.broken || next.cancelled
+    }
+
+    fn a_good_answer_means_saved(self) -> Bool {
+        self.answer == Saved ==> self.accepted <= self.links
+    }
+
+    fn a_saved_group_is_whole(self) -> Bool {
+        State::sources_of(self.links) <= self.sources
+        && self.links == {item for job in self.jobs, item in job}
+    }
+}
+
+// Go now: each group creates the sources it names, unless they exist.
+model import_stream {
+    type Source = {a, b};
+    const PER_SOURCE = 2;
+    const GROUP = 2;
+    const NOTES = Never;
+    const CLOSE_SAVES = true;
+    const CLOSE_TELLS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::every_item_has_an_outcome,
+        State::a_good_answer_means_saved,
+        State::a_saved_group_is_whole,
+    ];
+    step_properties = [State::only_a_fault_fails_a_group];
+    symmetry = [Source];
+    deadlock = false;
+}
+
+// A note made after the commit is as good, as long as nobody deletes a source.
+model notes_at_commit {
+    ..import_stream;
+    const NOTES = AtCommit;
+}
+
+// Go before: a group that is rolled back leaves its source noted, and the next one fails.
+model bug_notes_before_the_commit {
+    ..import_stream;
+    const NOTES = BeforeCommit;
+    expect = step_property(State::only_a_fault_fails_a_group);
+}
+
+model bug_close_drops_the_last_group {
+    ..import_stream;
+    const CLOSE_SAVES = false;
+    expect = invariant(State::every_item_has_an_outcome);
+}
+
+model bug_close_hides_a_failure {
+    ..import_stream;
+    const CLOSE_TELLS = false;
+    expect = invariant(State::a_good_answer_means_saved);
+}
+
+// The same, without its end, so that a driven run gets further.
+model open_stream {
+    ..import_stream;
+    next = State::stream;
+}
+
+// spock picks each step, and drive-go-importer.sh takes it with the real importer on PostgreSQL.
+test go_importer {
+    model = import_stream;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-go-importer.sh";
+    seeds = 200;
+    steps = 20;
+    strategy = random;
+}
+
+test go_importer_while_open {
+    ..go_importer;
+    model = open_stream;
+    seeds = 60;
+}
+
+// Broken on purpose, so the test must fail. A source is skipped after its group was rolled back:
+test bug_notes_before_the_commit {
+    ..go_importer_while_open;
+    args = ["notes-before-the-commit"];
+    expect = diverges;
+}
+
+// The importer before #54. A cancel during a save leaves a sender blocked for good:
+test bug_hands_over_with_the_lock {
+    ..go_importer;
+    args = ["hands-over-with-the-lock"];
+    shrink = false;
+    expect = diverges;
+}
+
+// Refusing every item breaks none of the rules above, so the test must see it:
+test bug_refuses_everything {
+    ..go_importer;
+    args = ["refuses-everything"];
+    expect = refused_enabled;
+}
+
+test bug_drops_the_last_group {
+    ..go_importer;
+    args = ["drops-the-last-group"];
+    expect = diverges;
+}

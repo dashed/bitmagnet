@@ -17,16 +17,19 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_ownership.spock` | Does some consumer settle every kind of job through the rollout and back, in any order the guards allow? | Yes, once a rejected TMDB key is replaced |
 | `sole_settlement.spock` | Can carving, splitting, a retry or a crash lose a torrent, or fail a good one? | No, with 3 torrents and up to 2 crashes |
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
-| `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? | Yes, while both skip locked rows |
+| `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
+| `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 
 ## What the broken variants show
 
 - **Go off before sole, or sole off before Go is back:** the queue has no full consumer.
 - **A worker image that ignores the sole switch:** a guard that reads only the setting passes, and
   the queue is still not served. Check the worker's startup line.
+- **A sole worker with a priority bound:** once Go is off, a job above the bound is never claimed. It
+  never fails either, so nothing reports it.
 - **Split jobs inserted outside the settling transaction:** a crash between the two loses every torrent.
 - **Splitting a job of one torrent:** the new job has the fingerprint of the row being settled, so
   `ON CONFLICT DO NOTHING` skips the insert and the torrent is lost. Such a job must fail instead.
@@ -50,6 +53,55 @@ docs/dev/rust-rewrite/spec/check-traces.sh /tmp/traces
 
 The script also checks that models of broken workers refuse some of the runs. Without that, a
 recording too partial to show a rule would pass unnoticed. CI runs both in the PostgreSQL job.
+
+## Checking each commit of the worker
+
+Those recordings show what is in the database between two polls. They leave out processed rows, and
+one poll can commit several times, so a job whose row is gone looks like one that was settled.
+`worker_pg/committed_effects.rs` records the same worker commit by commit, and asks the model
+`commits` in `sole_settlement.spock`, in which every step that writes is a line of the trace. One
+split succeeds. The `COMMIT` of another fails, and it succeeds at the next poll, beside a child that
+is queued already.
+
+The commands above run this too. Afterwards come the tests of the parts it is made of. One compares
+the reader with what `check-traces.sh` expects of the older runs in `/tmp/traces`:
+
+```sh
+SPOCK_TRACE_DIR=/tmp/traces cargo test -p bitmagnet-commit-trace \
+  --test observer_pg --test recorded -- --ignored --test-threads=1
+```
+
+The parts are in `bitmagnet-commit-trace`, which only tests use:
+
+- **`observer`** knows no queue. Triggers in the test database copy each write inside its own
+  transaction, so a rollback leaves no copy. The last thing a transaction does is to take the next
+  number from a row that stays locked until it has committed, so the numbers are the commit order. A
+  sequence, which a rollback does not turn back, counts the writes that were undone. While a
+  transaction is still open, its outcome is reported as unknown.
+- **`process_torrent`** puts rows in the model's terms: which torrents a job names from its payload,
+  what became of each row by its id, and whether a torrent has the content that the test expects.
+- **`reader`** gives the trace to `spock_trace`, and compares its last state with what a new
+  connection reads. A run can conform, be refused at a line for a reason, end before the database
+  does, or be no trace at all, and these are different answers.
+
+| Spoilt on purpose | Answer |
+| --- | --- |
+| The settle deletes the job's row | Refused at the split: `rows` |
+| One child is not inserted | Refused at the split: `active`, `rows` |
+| A torrent gets another film | Refused at the persist: `misfiled`, `persisted` |
+| The last commit is cut off | The model allows it. The database ends elsewhere |
+| A field is missing or has a bad value | Malformed, not refused |
+
+The first three are done by a trigger beneath the real worker, which reports success each time. To
+check another program, write its projection and use the other two parts as they are.
+
+What this does not show:
+
+- The worker's own state, such as a claim that is held. No line gives it, so Spock fills it in, and
+  the test lists these fields. A commit that failed a job could be two steps and is not named.
+- Columns that the model does not have, such as `error`, `priority` or the content's title. The test
+  compares the new jobs' rows with Go's itself.
+- A race between two commits: the observer lets only one through at a time.
 
 ## Driving the real Go queue server
 
@@ -85,7 +137,29 @@ which torrents have their content row, and each job's status, retries and `run_a
 things come from the workers: which of them settled a job, and which jobs the worker has refused.
 
 The `bug_` tests misconfigure one side and must fail. They mean something only when `both_workers`
-passes in the same run, because a broken worker fails all four.
+and `sole_worker` pass in the same run, because a broken worker fails them all.
+
+### The worker alone
+
+`sole_worker` is the end of the rollout: Go is off, and the real worker runs in its sole mode. It
+must take a due job at any priority, and fail and retry a job where beside Go it would refuse it.
+`bug_not_sole` runs the same steps with the settings it has beside Go, and must fail: that worker
+leaves the jobs above its bound, and the ones it refuses, to a Go that is no longer there.
+
+### The handoff
+
+`handoff` moves the queue from one to the other. In any order that the install guards allow, Spock
+puts Go on standby, turns it off or turns it on again, and makes the worker sole or puts it back
+beside Go, up to six times in a run. Jobs keep arriving meanwhile, and the worker can be replaced
+while it has a job. Each side gets its own setting: `QUEUE_SERVER_STANDBY_QUEUES` and
+`QUEUE_SERVER_DISABLED_QUEUES`, read by the code that starts Go's handlers, and the worker's `sole`.
+
+There are two guards: Go goes off only when the worker is sole, and the worker leaves sole only when
+Go is not off. Without them the model leaves a job that nobody takes, after one move.
+
+The driver says which settings it asked for, so it is the queue that shows whether they took effect.
+After Go is turned off, Spock still has it poll, and it must take nothing. Two tests get a side that
+ignores its setting, and must fail: `bug_go_ignores_off` and `bug_worker_ignores_sole`.
 
 ### Two jobs for one torrent
 
@@ -144,6 +218,37 @@ next request.
 The model leaves out changed flags and pages that overlap only in part. Those give different
 fingerprints, so they don't conflict. A torrent that arrives between the two batches shifts the pages
 after it, so Go's limit matters most when a request is repeated soon.
+
+### Driving the real batch worker
+
+For each step that `spock test` picks from the `driven` models, `drive-batch-worker.sh` has the real
+code take it, on a copy of the migrated database:
+
+- **The batch jobs:** the program `bitmagnet-process-torrent-batch`, in a process of its own. A
+  trigger in the copy holds it between its insert and its settle. From there a step lets it settle, or
+  kills it with SIGKILL.
+- **The page jobs:** the queue's own claim and settle. The handler is a stand-in that only reads the
+  torrents, so the driver can see whether a job started after a request.
+- **A failed insert:** a trigger raises an error, and the worker's own retry follows.
+
+The driver decides which job is due, by moving `run_after`. After every step it reads the state back:
+each batch job with its failures, each page's payload, flags and priority, which rows are locked, and
+whether an insert changed a job that was waiting. Every state must also satisfy `nothing_is_dropped`.
+
+A test passes the model's bounds to the driver (`kills=1 failures=1`), because the real worker has
+none. Spock also asks for steps that the model forbids, one in ten, and the worker must refuse them.
+
+`bug_strict_insert` is the insert as it was before migration 37, and `bug_resets_active` starts a
+waiting job over. Both must fail. `known_limit_a_running_job_is_enough_for_real` shows in the real
+worker what skipping gives up.
+
+```sh
+export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
+spock test docs/dev/rust-rewrite/spec/batch_queue.spock
+```
+
+The worker polls once a second, so a run takes about 7 seconds. Groups of seeds can run at the same
+time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
 
 ## The worker's loop
 
@@ -269,6 +374,85 @@ and one that takes every success for silence. `each_commit_can_fail_or_go_unhear
 `worker_pg/lost_replies.rs` does each case once with TMDB content and a tag, and compares all rows
 with a run in which nothing went wrong.
 
+## An import stream
+
+`POST /import` reads items and saves them in groups of 100, each with one job. This part exists only
+in Go, and [#40](https://github.com/dashed/bitmagnet/issues/40) decides whether it is ported. The
+models and the driver are meant to serve a Rust version too.
+
+`import_stream.spock` has what a group writes and what the caller is told. Its broken variant
+`bug_notes_before_the_commit` is the code before
+[#55](https://github.com/dashed/bitmagnet/issues/55): the stream remembered a new source before the
+commit, so after a rollback the next group didn't create it, and failed too.
+
+`import_close/ImportClose.tla` has the lock, the sender, a cancel, the pause that saves a partly
+filled group, and `Close`. `Owner = FALSE` is the code before
+[#54](https://github.com/dashed/bitmagnet/issues/54). There, the sender held the lock and handed each
+item to a loop. The shortest way to block it:
+
+1. A sender takes the lock.
+2. The context ends, and the loop turns to `Close`, which waits for the lock.
+3. The sender waits for the loop to take its item.
+
+Now whoever holds the lock takes items in, saves a group or closes the import, and waits only for the
+database.
+
+```sh
+docs/dev/rust-rewrite/spec/worker_loop/check.sh docs/dev/rust-rewrite/spec/import_close ImportClose 11
+```
+
+| Rule | Before | Now |
+| --- | --- | --- |
+| Every call returns, also after a cancel | **No** | Holds |
+| When `Close` returns, each accepted item is saved or reported | Only after `Drain` | Holds |
+| Nothing of an import keeps running after its caller | **No,** after a bad line | Holds |
+| An item is saved or reported without another call | Holds without a cancel | Holds |
+| Without a cancel or a fault, everything is saved | Holds after `Drain` | Holds |
+
+`bug_patched_sender_close_without_drain` is a smaller patch, where a cancel only frees the sender.
+It still needs `Drain`.
+
+`drive-go-importer.sh` takes the steps of `import_stream.spock` with the real importer, and the
+database must match after each. It calls what the timer calls, instead of waiting for it. For
+`cancel_during_a_save` it holds a group in PostgreSQL, lets a second sender wait for the lock, and
+then ends the context.
+
+```sh
+POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' \
+  spock test docs/dev/rust-rewrite/spec --filter import_stream
+```
+
+Four `bug_` tests must fail:
+
+- `bug_hands_over_with_the_lock` has the old way of taking items in, kept in
+  `hand_over_integration_test.go`. The second sender never returns.
+- `bug_notes_before_the_commit` skips a source whose group was rolled back.
+- `bug_refuses_everything` breaks none of the rules, and is caught because the model allows the step.
+- `bug_drops_the_last_group` closes without saving what is in memory.
+
+The importer's code from before both fixes was driven once in the same way, and the model rejects it
+for each of the two.
+
+Neither model sees that the timer fires, that a job's torrents are in random order, or that the
+database leaves the caller's context alone once the import is closed. The Go tests check these.
+
+`TestGeneratedImports` runs seeded streams with up to three senders, faults, a cancel and a `Close`
+at any moment. Ephyra has no Go side, so this uses a small generator of its own, which does not
+shrink. `IMPORT_SEED` picks the streams and `IMPORT_TESTS` their number.
+
+```sh
+POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' \
+  go test -race -tags integration ./internal/importer/...
+```
+
+Two things are left as they were:
+
+- **A disconnect doesn't cancel an import.** The server doesn't pass the end of a request on to its
+  handlers, so what has arrived is saved.
+- **A group still fails if a waiting job names the same torrents in the same order.** The job's order
+  is random, so in practice that takes a group of one or a few torrents. A stream whose last group is
+  one torrent fails there if it is sent again too soon.
+
 ## Comparing whole jobs with Go
 
 The models say who runs a job and when. What a job writes has no model, because there Go's own code
@@ -327,8 +511,12 @@ longer needed. The model has two limits to keep in mind:
   jobs all succeed. Their driven runs interleave whole steps: a claim, the work and a settle. TMDB knows no title there, and "down"
   is an error that the driver returns. In the model, a worker that hangs keeps its job locked. Its
   10-minute job timeout, which the model leaves out, ends that.
+- `batch_queue.spock` has two batches over the same four pages, and one batch worker. Its driven runs
+  kill the worker between its insert and its settle, not in the middle of a statement.
 - Only `queue_standby.spock` and `both_workers.spock` have time, in whole ticks. Whether 15 minutes is the right lag is not
   modelled.
+- In `both_workers.spock` a move is one step, and Go moves only between its jobs. The guards are the
+  model's: no run asks the real installs to refuse a move.
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist never
   fails, and there is one worker and no Go beside it.
 - `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
@@ -337,5 +525,10 @@ longer needed. The model has two limits to keep in mind:
 - `lost_replies.spock` has one worker, and one job that a producer queued. Its connections break at a
   commit, and the server notices at once. If the network fails without closing them, PostgreSQL keeps
   the locks until it notices, which isn't tested. Jobs that only delete are left out.
+- `import_stream.spock` has two sources with two torrents each and groups of two, and one fault, which
+  strikes after the sources are written. It leaves out a commit whose answer is lost
+  ([#52](https://github.com/dashed/bitmagnet/issues/52)): such a group is reported as failed and may be
+  saved. `ImportClose.tla` has one caller, four items, groups of two and calls of up to three items.
+  Both assume that a transaction ends.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
   made up. It generates no job of more than three torrents, and only short file lists.
