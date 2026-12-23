@@ -76,6 +76,27 @@ model same_torrent::driven_two_rust_workers                               ok
 model same_torrent::driven_two_rust_workers_keep_one_row                  invariant State::at_most_one_row
 model same_torrent::driven_two_rust_workers_keep_the_current_row          invariant State::the_row_is_current
 
+model stale_results::stale_results                                       ok
+model stale_results::stopped_before_it_ends                              ok
+model stale_results::one_more_job                                        ok
+model stale_results::every_job_ends                                      ok
+model stale_results::the_strong_lock                                     ok
+model stale_results::bug_a_source_puts_a_torrent_back                    invariant State::no_needless_rerun
+model stale_results::bug_never_looks_again                               invariant State::the_rows_are_current
+model stale_results::bug_the_strong_lock_never_looks_again               invariant State::the_rows_are_current
+model stale_results::bug_looks_before_the_mark                           invariant State::the_rows_are_current
+model stale_results::bug_looks_only_at_the_saved                         invariant State::the_rows_are_current
+model stale_results::bug_does_not_look_after_a_failure                   invariant State::the_rows_are_current
+model stale_results::bug_does_not_look_if_it_puts_back                   invariant State::the_rows_are_current
+model stale_results::bug_never_compares                                  invariant State::at_most_one_row
+model stale_results::bug_compares_without_locks                          invariant State::at_most_one_row
+model stale_results::bug_ignores_hints                                   invariant State::the_rows_are_current
+model stale_results::bug_puts_all_back                                   invariant State::no_needless_rerun
+model stale_results::bug_puts_back_every_time                            invariant State::no_needless_rerun
+model stale_results::bug_drops_the_changed                               invariant State::the_rows_are_current
+model stale_results::bug_inserts_before_it_settles                       invariant State::the_rows_are_current
+model stale_results::bug_forgets_the_request                             invariant State::a_rematch_stays_one
+
 model sole_settlement::sole_worker                                        ok
 model sole_settlement::bug_split_outside_the_settle                       invariant State::no_torrent_lost
 model sole_settlement::bug_split_a_single_torrent                         invariant State::no_torrent_lost

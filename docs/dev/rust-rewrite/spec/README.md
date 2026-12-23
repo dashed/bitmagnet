@@ -19,6 +19,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? And with both in Rust? | **No,** and no. See [below](#two-jobs-for-one-torrent) |
+| `stale_results.spock` | Two Rust workers have jobs that share torrents. Does each torrent end with the row for what it is now, without running the others again? | Yes, in the design for #48. The code is not there yet. See [below](#two-jobs-for-one-torrent). |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
@@ -269,6 +270,22 @@ written since, by anyone, it writes nothing and the job runs again from the new 
 torrent keeps one row, the current one. No job fails because its torrent was busy, and a job runs
 at most once more for each time that the torrent was written. If the job counts such a run as a
 failure, it can fail for good. If it ends instead, the torrent can be left without its row.
+
+`stale_results.spock` has the plan for jobs of several torrents. A worker saves the torrents that
+are unchanged, and the others go into a new job, which takes the old one's place. Comparing before
+the write is not enough for that, because the queue refuses a job if an identical one is active:
+
+1. The first worker has a job for one torrent. It has compared the torrent, and is about to write.
+2. An import changes this torrent and another one, and queues a job for both.
+3. The second worker runs that job. It can't save the first torrent, and puts it back. The queue
+   refuses the new job, because the first worker's is identical and still active.
+4. The first worker writes what it read, and its job ends. Nobody classifies the torrent again.
+
+So the transaction that takes a job out of the queue looks at the job's torrents once more, after it
+has marked the job as done. Whoever was refused was refused before the mark, so the look sees that
+change. Whoever comes later waits for the commit, and is not refused. The look covers every torrent
+of the job, and also a job that has failed for good. The same goes for the job that the torrents get
+for which TMDB failed: if it is refused, the active one reads them later, or looks at them.
 
 ## A batch that meets a waiting job
 

@@ -1,0 +1,705 @@
+// Two Rust workers whose jobs share torrents, while imports and others write the same torrents.
+//
+// Code: bitmagnet-processor worker.rs, writer_plan.rs and persist.rs, bitmagnet-blocking versions.rs,
+// and bitmagnet-queue claim.rs.
+//
+// A worker reads the torrents of its job, asks TMDB, and only then writes. It saves or deletes a
+// torrent only if nobody has written it since. The others go into a new job, which takes the old
+// one's place in the transaction that settles it. same_torrent.spock compares this with other ways
+// to treat such a job, and has the pair of Go and Rust. What a late flush deletes is in
+// delete_jobs.spock.
+//
+// The queue refuses a job if an identical one is active, also if a worker has that one and has
+// already read its torrents. So the transaction that takes a job out of the queue looks at the
+// torrents once more, after it has marked the job as done. Whoever was refused was refused before
+// the mark. Whoever comes later waits for the commit.
+
+type Torrent;
+
+type Worker =
+    | First
+    | Second
+
+// What a torrent is classified as. It stands for all that a classification depends on.
+type Kind =
+    | Movie
+    | Show
+    | Banned
+
+// What a job asks for. The queue takes no second one that is active and the same.
+struct Job {
+    torrents: Set<Torrent>,
+    rematch: Bool,
+}
+
+type Step =
+// It has read the torrents, and asks TMDB.
+    | Asking
+    // It has locked and compared the torrents in `good`, and is about to commit.
+    | Writing
+    // What it had to write is committed.
+    | Written
+    // No torrent of the job could be classified.
+    | AllFailed
+    // The job is marked, and the transaction that does it is open.
+    | Ending
+
+// A worker's job, and what the worker knows.
+struct Work {
+    job: Job,
+    step: Step,
+    // The torrents that it found, and their rows in torrent_contents.
+    read: Map<Torrent, Kind>,
+    saw: Map<Torrent, Set<Kind>>,
+    // The torrents that were written since, by anyone, and by others than the workers.
+    changed: Set<Torrent>,
+    outdated: Set<Torrent>,
+    // What it saves or deletes, and what it puts back.
+    good: Set<Torrent>,
+    put_back: Set<Torrent>,
+    // Whether the job fails for good.
+    failed: Bool,
+}
+
+// What the code could get wrong when it writes.
+type Mistake =
+    | NoMistake
+    // It saves what it read, as before.
+    | NeverCompares
+    // It compares before it has the locks, or without them.
+    | ComparesWithoutLocks
+    // It does not see that a hint has changed.
+    | IgnoresHints
+    // One changed torrent puts back the whole job.
+    | PutsAllBack
+    // Nothing is ever good enough.
+    | PutsBackEveryTime
+    | DropsTheChanged
+    // It inserts the new job while the old one is active, which refuses the same job.
+    | InsertsBeforeItSettles
+    | ForgetsTheRequest
+
+// When the transaction that ends a job looks at the torrents once more.
+type Look =
+    | AfterTheMark
+    // Also: in the statement that marks the job, which sees what was there when it started.
+    | BeforeTheMark
+    | OnlyAtTheSaved
+    | NotAfterAFailure
+    | NotIfItPutsBack
+    | Never
+
+// How a worker locks a torrent that it saves. FOR UPDATE keeps everybody else from writing the
+// torrent, its hint and its sources. FOR NO KEY UPDATE lets in a hint or a source. A torrent to
+// delete is always locked FOR UPDATE.
+type Lock =
+    | ForUpdate
+    | ForNoKeyUpdate
+
+const MISTAKE: Mistake;
+const LOOK: Look;
+const LOCK: Lock;
+// Jobs that come from outside, and how often something else writes a torrent.
+const ASKED: Nat;
+const TOUCHES: Nat;
+const SOURCES: Nat;
+// How often TMDB fails for some torrents, and how often a job runs again when it fails for all.
+const FAILURES: Nat;
+const MAX_RETRIES: Nat;
+// How often a worker is stopped after it has written, and before it ends the job.
+const CRASHES: Nat;
+
+struct State {
+    // What a classification of the torrent gives now, the torrents that are deleted, and the rows
+    // in torrent_contents.
+    kind: Map<Torrent, Kind>,
+    gone: Set<Torrent>,
+    rows: Map<Torrent, Set<Kind>>,
+    // The active jobs, and how often each has failed.
+    jobs: Map<Job, 0..=MAX_RETRIES>,
+    work: Map<Worker, Work>,
+    // The torrents to which an open transaction adds a source.
+    sources: Set<Torrent>,
+    asked: 0..=ASKED,
+    touches: 0..=TOUCHES,
+    sources_added: 0..=SOURCES,
+    failures: 0..=FAILURES,
+    crashes: 0..=CRASHES,
+    // Only rules read these. The torrents that a job named, those of a job that failed for good and
+    // that nobody has written since it read them, those that somebody asked to match again and that
+    // has not been done, and those that were put back though nobody wrote them.
+    #named: Set<Torrent>,
+    #given_up: Set<Torrent>,
+    #owed: Set<Torrent>,
+    #needless: Set<Torrent>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            kind: {t -> Movie for t: Torrent},
+            gone: {},
+            rows: {t -> {} for t: Torrent},
+            jobs: {},
+            work: {},
+            sources: {},
+            asked: 0,
+            touches: 0,
+            sources_added: 0,
+            failures: 0,
+            crashes: 0,
+            #named: {},
+            #given_up: {},
+            #owed: {},
+            #needless: {},
+        }
+    }
+
+    // What the workers know, after someone else than a worker has written these torrents.
+    fn after_a_write(self, torrents: Set<Torrent>) -> Map<Worker, Work> {
+        {
+            w -> Work {
+                ..self.work[w],
+                changed: self.work[w].changed | (torrents & self.work[w].job.torrents),
+                outdated: self.work[w].outdated | (torrents & self.work[w].job.torrents),
+            } for w in self.work.keys()
+        }
+    }
+
+    fn to_delete(self, w: Worker) -> Set<Torrent> {
+        {t for t in self.work[w].good if self.work[w].read[t] == Banned}
+    }
+
+    // The torrents that a worker has locked, and those that it has locked FOR UPDATE.
+    fn locked(self) -> Set<Torrent> {
+        {
+            t for t: Torrent if MISTAKE != ComparesWithoutLocks
+            && exists w in self.work.keys() {
+                self.work[w].step == Writing && t in self.work[w].good
+            }
+        }
+    }
+
+    fn locked_out(self) -> Set<Torrent> {
+        {
+            t for t in self.locked() if LOCK == ForUpdate
+            || exists w in self.work.keys() {
+                self.work[w].step == Writing && t in self.to_delete(w)
+            }
+        }
+    }
+
+    // The torrents, their hints and the job commit together, or none of them.
+    action import(self, torrents: Set<Torrent>, kind: Kind) -> State {
+        let job = Job { torrents, rematch: false, };
+        require self.asked < ASKED && torrents != {} && !(job in self.jobs.keys());
+        require torrents & self.locked_out() == {};
+        Self {
+            ..self,
+            kind: {t -> if t in torrents { kind } else { self.kind[t] } for t: Torrent},
+            gone: self.gone - torrents,
+            jobs: self.jobs.update(job, 0),
+            work: self.after_a_write(if MISTAKE == IgnoresHints { {} } else { torrents }),
+            asked: self.asked + 1,
+            #named: self.#named | torrents,
+            #given_up: self.#given_up - torrents,
+        }
+    }
+
+    // Somebody asks to match these again, whatever they were matched with before.
+    action ask_to_rematch(self, torrents: Set<Torrent>) -> State {
+        let job = Job { torrents, rematch: true, };
+        require self.asked < ASKED && torrents != {} && !(job in self.jobs.keys());
+        Self {
+            ..self,
+            jobs: self.jobs.update(job, 0),
+            asked: self.asked + 1,
+            #named: self.#named | torrents,
+            #given_up: self.#given_up - torrents,
+            #owed: self.#owed | torrents,
+        }
+    }
+
+    // The torrent's row is written, and what it is stays the same. That waits for a worker's lock.
+    action touch(self, t: Torrent) -> State {
+        require self.touches < TOUCHES && !(t in self.gone) && !(t in self.locked());
+        Self {
+            ..self,
+            work: self.after_a_write({t}),
+            touches: self.touches + 1,
+        }
+    }
+
+    // The crawler has found the torrent once more. That changes nothing it is classified by.
+    action source_comes(self, t: Torrent) -> State {
+        require self.sources_added < SOURCES && !(t in self.sources) && !(t in self.gone);
+        require !(t in self.locked_out());
+        Self {
+            ..self,
+            sources: self.sources | {t},
+            sources_added: self.sources_added + 1,
+        }
+    }
+
+    action source_is_there(self, t: Torrent) -> State {
+        require t in self.sources;
+        Self {
+            ..self,
+            sources: self.sources - {t},
+        }
+    }
+
+    action reads(self, w: Worker) -> State {
+        require !(w in self.work.keys());
+        let free = self.jobs.keys() - {self.work[v].job for v in self.work.keys()};
+        require free != {};
+        let job = one_of(free);
+        let found = job.torrents - self.gone;
+        Self {
+            ..self,
+            work:
+                self.work.update(
+                    w,
+                    Work {
+                        job,
+                        step: Asking,
+                        read: {t -> self.kind[t] for t in found},
+                        saw: {t -> self.rows[t] for t in found},
+                        changed: {},
+                        outdated: {},
+                        good: {},
+                        put_back: {},
+                        failed: false,
+                    },
+                ),
+        }
+    }
+
+    // Which of these torrents the worker saves or deletes. One that somebody is writing counts as
+    // changed, because the worker does not wait for a lock.
+    fn good(self, w: Worker, torrents: Set<Torrent>) -> Set<Torrent> {
+        let work = self.work[w];
+        let needs_all = {t for t in torrents if LOCK == ForUpdate || work.read[t] == Banned};
+        let changed = work.changed | self.locked() | (self.sources & needs_all);
+        match MISTAKE {
+            NeverCompares => torrents,
+            PutsAllBack => if torrents & changed == {} { torrents } else { {} },
+            PutsBackEveryTime => ({}),
+            _ => torrents - changed,
+        }
+    }
+
+    // The worker has its answers from TMDB, except for the torrents in `failed`. If it has none,
+    // the job fails. Otherwise the failed ones and those that it did not find get a job of their
+    // own first. Then it locks the others, compares them, and writes what is good.
+    action compares(self, w: Worker, failed: Set<Torrent>) -> State {
+        require w in self.work.keys() && self.work[w].step == Asking;
+        let work = self.work[w];
+        require failed - work.read.keys() == {};
+        require failed == {} || self.failures < FAILURES;
+        let answered = work.read.keys() - failed;
+        let failures = if failed == {} { self.failures } else { self.failures + 1 };
+        if answered == {} {
+            Self {
+                ..self,
+                failures,
+                work:
+                    self.work.update(
+                        w,
+                        Work {
+                            ..work,
+                            step: AllFailed,
+                        }
+                    ),
+            }
+        } else {
+            let good = self.good(w, answered);
+            let put_back = answered - good;
+            let excused = work.changed | self.locked() | {
+                t for t in self.sources if t in put_back && work.read[t] == Banned
+            };
+            let retry = Job { torrents: work.job.torrents - answered, rematch: work.job.rematch, };
+            // Nobody marks a job in the meantime: that would only make this wait.
+            require !(retry in self.marked());
+            Self {
+                ..self,
+                failures,
+                jobs: self.with(self.jobs, retry),
+                // An identical job that is active, and has already done it, will do.
+                #owed: self.#owed - self.done_by(retry),
+                work:
+                    self.work.update(
+                        w,
+                        Work {
+                            ..work,
+                            step: if good == {} { Written } else { Writing },
+                            good,
+                            put_back,
+                        },
+                    ),
+                #needless: self.#needless | (put_back - excused),
+            }
+        }
+    }
+
+    // The active jobs after somebody has tried to insert one.
+    fn with(self, jobs: Map<Job, 0..=MAX_RETRIES>, job: Job) -> Map<Job, 0..=MAX_RETRIES> {
+        if job.torrents == {} || job in jobs.keys() { jobs } else { jobs.update(job, 0) }
+    }
+
+    fn done_by(self, job: Job) -> Set<Torrent> {
+        {
+            t for t: Torrent if exists w in self.work.keys() {
+                self.work[w].job == job
+                && self.work[w].step in {Written, Ending}
+                && t in self.work[w].good
+            }
+        }
+    }
+
+    // The jobs that a transaction has marked and not yet committed. An insert of the same job waits.
+    fn marked(self) -> Set<Job> {
+        {
+            self.work[w].job for w in self.work.keys() if self.work[w].step == Ending
+            && LOOK != BeforeTheMark
+        }
+    }
+
+    // What it saves takes the place of the rows that it saw.
+    action commits(self, w: Worker) -> State {
+        require w in self.work.keys() && self.work[w].step == Writing;
+        let work = self.work[w];
+        let deleted = self.to_delete(w);
+        let saved = work.good - deleted;
+        Self {
+            ..self,
+            gone: self.gone | deleted,
+            rows:
+                {
+                    t -> if t in deleted {
+                        {}
+                    } else if t in saved {
+                        (self.rows[t] - work.saw[t]) | {work.read[t]}
+                    } else {
+                        self.rows[t]
+                    } for t: Torrent
+                },
+            work:
+                {
+                    v -> if v == w {
+                        Work {
+                            ..work,
+                            step: Written,
+                        }
+                    } else {
+                        Work {
+                            ..self.work[v],
+                            changed: self.work[v].changed | (work.good & self.work[v].job.torrents),
+                        }
+                    } for v in self.work.keys()
+                },
+            #owed: self.#owed - if work.job.rematch { work.good } else { deleted },
+        }
+    }
+
+    // A job in which everything failed runs again, while it may.
+    action fails(self, w: Worker) -> State {
+        require w in self.work.keys() && self.work[w].step == AllFailed;
+        let job = self.work[w].job;
+        require self.jobs[job] < MAX_RETRIES;
+        Self {
+            ..self,
+            jobs: self.jobs.update(job, self.jobs[job] + 1),
+            work: self.work.remove(w),
+        }
+    }
+
+    // The torrents that were written since the job read them, or came since.
+    fn late(self, w: Worker) -> Set<Torrent> {
+        let work = self.work[w];
+        let looked_at = match LOOK {
+            Never => ({}),
+            OnlyAtTheSaved => if work.failed {
+                work.job.torrents
+            } else {
+                work.good - self.to_delete(w)
+            },
+            NotAfterAFailure => if work.failed { {} } else { work.job.torrents },
+            NotIfItPutsBack => if work.put_back == {} { work.job.torrents } else { {} },
+            _ => work.job.torrents,
+        };
+        work.outdated & looked_at
+    }
+
+    // The job is done, or has failed for good. It is marked as that, which nobody sees yet.
+    action marks(self, w: Worker) -> State {
+        require w in self.work.keys();
+        let work = self.work[w];
+        require work.step == Written
+        || (work.step == AllFailed && self.jobs[work.job] == MAX_RETRIES);
+        let seen = if LOOK == BeforeTheMark { self.late(w) } else { {} };
+        Self {
+            ..self,
+            work:
+                self.work.update(
+                    w,
+                    Work {
+                        ..work,
+                        step: Ending,
+                        put_back: work.put_back | seen,
+                        failed: work.step == AllFailed,
+                    },
+                ),
+        }
+    }
+
+    // It looks at the torrents, inserts the new job, and commits.
+    action ends(self, w: Worker) -> State {
+        require w in self.work.keys() && self.work[w].step == Ending;
+        let work = self.work[w];
+        let late = if LOOK == BeforeTheMark { {} } else { self.late(w) };
+        let next = Job {
+            torrents:
+                if MISTAKE == DropsTheChanged { {} } else { (work.put_back | late) - self.gone },
+            rematch: work.job.rematch && MISTAKE != ForgetsTheRequest,
+        };
+        require !(next in self.marked() - {work.job});
+        let refused = MISTAKE == InsertsBeforeItSettles && next == work.job;
+        let left = self.jobs.remove(work.job);
+        let given_up = if work.failed { work.job.torrents - work.outdated } else { {} };
+        Self {
+            ..self,
+            jobs: if refused { left } else { self.with(left, next) },
+            work: self.work.remove(w),
+            #given_up: self.#given_up | given_up,
+            #owed: self.#owed - if work.job.rematch { given_up } else { {} },
+        }
+    }
+
+    // What it wrote is committed, and the job is as it was.
+    action crashes_before_it_ends(self, w: Worker) -> State {
+        require w in self.work.keys() && self.crashes < CRASHES;
+        require self.work[w].step in {Written, Ending};
+        Self {
+            ..self,
+            work: self.work.remove(w),
+            crashes: self.crashes + 1,
+        }
+    }
+
+    action works(self, w: Worker) -> State {
+        any {
+            self.reads(w),
+            self.compares(w, {}),
+            self.commits(w),
+            self.fails(w),
+            self.marks(w),
+            self.ends(w),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any w: Worker { self.works(w), self.crashes_before_it_ends(w), },
+            any w: Worker,
+            failed in {t for t: Torrent}.subsets() {
+                self.compares(w, failed)
+            },
+            any torrents in {t for t: Torrent}.subsets(),
+            kind: Kind {
+                self.import(torrents, kind)
+            },
+            any torrents in {t for t: Torrent}.subsets() {
+                self.ask_to_rematch(torrents)
+            },
+            any t: Torrent { self.touch(t), self.source_comes(t), self.source_is_there(t), },
+        }
+    }
+
+    fn at_most_one_row(self) -> Bool {
+        all t: Torrent,
+        a in self.rows[t],
+        b in self.rows[t] {
+            a == b
+        }
+    }
+
+    // With every job done, each torrent that one of them named has the row for what it is now, or is
+    // deleted. Unless its job failed for good, and nobody has written the torrent since.
+    fn the_rows_are_current(self) -> Bool {
+        self.jobs == {}
+        ==> all t in self.#named - self.#given_up - self.gone {
+            self.kind[t] in self.rows[t]
+        }
+    }
+
+    fn a_rematch_stays_one(self) -> Bool {
+        self.jobs == {} ==> self.#owed - self.gone == {}
+    }
+
+    // Only a torrent that somebody has written, or is writing, is classified again. So a busy
+    // neighbour costs a torrent nothing, and a job ends once its torrents are left alone.
+    fn no_needless_rerun(self) -> Bool {
+        self.#needless == {}
+    }
+
+    fn every_job_ends() -> Temporal {
+        eventually(always(fn(s: State) { s.jobs == {} }))
+    }
+}
+
+model stale_results {
+    type Torrent = {a, b};
+    const MISTAKE = NoMistake;
+    const LOOK = AfterTheMark;
+    const LOCK = ForNoKeyUpdate;
+    const ASKED = 2;
+    const TOUCHES = 1;
+    const SOURCES = 1;
+    const FAILURES = 1;
+    const MAX_RETRIES = 0;
+    const CRASHES = 0;
+    init = State::init;
+    next = State::next;
+    symmetry = [Torrent];
+    invariants = [
+        State::at_most_one_row,
+        State::the_rows_are_current,
+        State::a_rematch_stays_one,
+        State::no_needless_rerun,
+    ];
+    deadlock = false;
+    expect = ok;
+}
+
+model stopped_before_it_ends {
+    ..stale_results;
+    const SOURCES = 0;
+    const FAILURES = 0;
+    const CRASHES = 1;
+}
+
+model one_more_job {
+    ..stale_results;
+    const ASKED = 3;
+    const TOUCHES = 0;
+    const SOURCES = 0;
+    const FAILURES = 0;
+}
+
+model every_job_ends {
+    ..stale_results;
+    const SOURCES = 0;
+    const MAX_RETRIES = 1;
+    symmetry = [];
+    invariants = [];
+    properties = [State::every_job_ends];
+    fairness = [
+        weakly_fair(fn(s: State) { s.works(First) }),
+        weakly_fair(fn(s: State) { s.works(Second) }),
+    ];
+}
+
+// With a look after the mark the stronger lock is right too, but then a new source puts a torrent
+// back.
+model the_strong_lock {
+    ..one_more_job;
+    const LOCK = ForUpdate;
+}
+
+model bug_a_source_puts_a_torrent_back {
+    ..stale_results;
+    const LOCK = ForUpdate;
+    expect = invariant(State::no_needless_rerun);
+}
+
+// Neither lock is enough alone. A torrent is put back into a job that is active already, and the
+// worker that has that job has compared it before.
+model bug_never_looks_again {
+    ..one_more_job;
+    const LOOK = Never;
+    expect = invariant(State::the_rows_are_current);
+}
+
+model bug_the_strong_lock_never_looks_again {
+    ..bug_never_looks_again;
+    const LOCK = ForUpdate;
+    const TOUCHES = 1;
+}
+
+model bug_looks_before_the_mark {
+    ..stale_results;
+    const LOOK = BeforeTheMark;
+    const SOURCES = 0;
+    const TOUCHES = 0;
+    invariants = [State::the_rows_are_current];
+    expect = invariant(State::the_rows_are_current);
+}
+
+model bug_looks_only_at_the_saved {
+    ..stale_results;
+    const LOOK = OnlyAtTheSaved;
+    expect = invariant(State::the_rows_are_current);
+}
+
+model bug_does_not_look_after_a_failure {
+    ..bug_looks_only_at_the_saved;
+    const LOOK = NotAfterAFailure;
+}
+
+// Three torrents, because the job that another worker inserts must be the same as the split one.
+model bug_does_not_look_if_it_puts_back {
+    ..stale_results;
+    type Torrent = {a, b, c};
+    const SOURCES = 0;
+    const LOOK = NotIfItPutsBack;
+    expect = invariant(State::the_rows_are_current);
+}
+
+model bug_never_compares {
+    ..stale_results;
+    const MISTAKE = NeverCompares;
+    expect = invariant(State::at_most_one_row);
+}
+
+model bug_compares_without_locks {
+    ..stale_results;
+    const MISTAKE = ComparesWithoutLocks;
+    expect = invariant(State::at_most_one_row);
+}
+
+model bug_ignores_hints {
+    ..stale_results;
+    const MISTAKE = IgnoresHints;
+    expect = invariant(State::the_rows_are_current);
+}
+
+model bug_puts_all_back {
+    ..stale_results;
+    const MISTAKE = PutsAllBack;
+    expect = invariant(State::no_needless_rerun);
+}
+
+model bug_puts_back_every_time {
+    ..stale_results;
+    const MISTAKE = PutsBackEveryTime;
+    expect = invariant(State::no_needless_rerun);
+}
+
+model bug_drops_the_changed {
+    ..stale_results;
+    const MISTAKE = DropsTheChanged;
+    expect = invariant(State::the_rows_are_current);
+}
+
+model bug_inserts_before_it_settles {
+    ..stale_results;
+    const MISTAKE = InsertsBeforeItSettles;
+    expect = invariant(State::the_rows_are_current);
+}
+
+model bug_forgets_the_request {
+    ..stale_results;
+    const MISTAKE = ForgetsTheRequest;
+    expect = invariant(State::a_rematch_stays_one);
+}
