@@ -54,10 +54,14 @@ type importer struct {
 var ErrImportClosed = errors.New("import closed")
 
 func (i importer) New(ctx context.Context, info Info) ActiveImport {
+	// database/sql can read a query's context after the query. The caller's may be in use again by
+	// then: gin recycles the ones it gives to handlers.
+	ctx, release := context.WithCancel(ctx)
 	ai := &activeImport{
 		importer: i,
 		mutex:    &sync.RWMutex{},
 		ctx:      ctx,
+		release:  release,
 		info:     info,
 	}
 
@@ -115,6 +119,7 @@ type activeImport struct {
 	importer
 	mutex   *sync.RWMutex
 	ctx     context.Context
+	release context.CancelFunc
 	info    Info
 	stopped bool
 	// Saves a partly filled group when no item has come for maxWaitTime.
@@ -316,6 +321,7 @@ func (i *activeImport) Close() error {
 	i.timer.Stop()
 	i.unwatch()
 	i.flushLocked()
+	i.release()
 
 	return i.errors.OrNil()
 }

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -230,6 +231,32 @@ func TestGroupsAreSaved(t *testing.T) {
 }
 
 // Close must not answer while an item that Import took is on its way to a group.
+// recycledContext is like gin's: it never ends, and it is given to another request afterwards.
+type recycledContext struct {
+	context.Context
+	reads *atomic.Int32
+}
+
+func (c recycledContext) Err() error {
+	c.reads.Add(1)
+	return c.Context.Err()
+}
+
+func TestTheCallersContextIsLeftAlone(t *testing.T) {
+	f := newFixture(t, 2, never)
+	ctx := recycledContext{context.Background(), &atomic.Int32{}}
+	ai := f.importer.New(ctx, Info{ID: "import"})
+
+	for n := range 10 {
+		require.NoError(t, ai.Import(testItem(n, "s")))
+	}
+
+	require.NoError(t, ai.Close())
+	// database/sql reads a context in a goroutine of its own.
+	time.Sleep(200 * time.Millisecond)
+	require.Zero(t, ctx.reads.Load())
+}
+
 func TestCloseSavesWhatImportTook(t *testing.T) {
 	const imports = 50
 
