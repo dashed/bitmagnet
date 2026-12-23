@@ -1,7 +1,7 @@
 // How a sole worker settles a job of several torrents: carving out, splitting, retrying.
 //
 // Code: bitmagnet-processor/CONTRACT.md, Milestone 14; worker.rs (process, sole_plan_failure),
-// writer_plan.rs (persist_writer_plan, split_jobs) and bitmagnet-queue process_torrent_pg.rs
+// writer_plan.rs (persist_writer_plan, split_jobs) and bitmagnet-queue claim.rs
 // (the claim transaction).
 //
 // A job is the set of torrents it names, which is also its fingerprint: queue_jobs allows one

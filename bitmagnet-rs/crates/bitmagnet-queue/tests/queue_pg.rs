@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use bitmagnet_queue::pg::MirrorBootstrap;
 use bitmagnet_queue::{
-    fingerprint, new_queue_job, ActiveJobInsertReceipt, ConsumeOutcome, Consumer, ConsumerConfig,
-    MirrorConfig, MirrorIneligibleReason, PreparedQueueJob, ProtocolId, QueueJobOptions,
-    QueueJobStatus, QueuePgError, QueueStore, ShadowJobEnvelopeV1, PROCESS_TORRENT,
-    PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW, SHADOW_JOB_ENVELOPE_VERSION,
+    fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome,
+    Consumer, ConsumerConfig, JobVerdict, MirrorConfig, MirrorIneligibleReason, PreparedQueueJob,
+    ProcessTorrentAdmission, ProtocolId, QueueJobOptions, QueueJobStatus, QueuePgError, QueueStore,
+    ShadowJobEnvelopeV1, PROCESS_TORRENT, PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
+    SHADOW_JOB_ENVELOPE_VERSION,
 };
 use chrono::Utc;
 use prometheus::Encoder as _;
@@ -116,12 +117,13 @@ fn assert_queue_database_code(error: QueuePgError, expected: &str) {
     assert_database_code(error, expected);
 }
 
-#[tokio::test]
-#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at disposable goose-36 PostgreSQL"]
-async fn queue_runtime_matches_go_contract() {
-    let database_url = std::env::var("BITMAGNET_QUEUE_TEST_DATABASE_URL")
-        .expect("BITMAGNET_QUEUE_TEST_DATABASE_URL must be set for ignored gate");
-    let pool = PgPool::connect(&database_url)
+fn database_url() -> String {
+    std::env::var("BITMAGNET_QUEUE_TEST_DATABASE_URL")
+        .expect("BITMAGNET_QUEUE_TEST_DATABASE_URL must be set for ignored gate")
+}
+
+async fn connect() -> PgPool {
+    let pool = PgPool::connect(&database_url())
         .await
         .expect("connect disposable PostgreSQL");
     let database_name = sqlx::query_scalar::<_, String>("SELECT current_database()")
@@ -132,6 +134,88 @@ async fn queue_runtime_matches_go_contract() {
         database_name, TEST_DATABASE_NAME,
         "ignored queue gate refuses a database without its exact disposable-name sentinel"
     );
+    pool
+}
+
+/// Whichever way a job is claimed, a claim behind a lock on `queue_jobs` gives
+/// up after the claim transaction's 30 s: a database error, not a consumer that
+/// hangs for as long as the lock is held. The jobs are untouched, and each is
+/// claimed and settled once the lock is gone.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at disposable goose-36 PostgreSQL"]
+async fn every_kind_of_claim_gives_up_on_a_held_lock() {
+    const QUEUES: [&str; 4] = [
+        "another_queue",
+        PROCESS_TORRENT_SHADOW,
+        PROCESS_TORRENT_BATCH,
+        PROCESS_TORRENT,
+    ];
+    let pool = connect().await;
+    reset(&pool).await;
+    let store = QueueStore::new(pool.clone());
+    for queue in QUEUES {
+        seed(&pool, queue, queue, "pending", 0, -1, 0, 1, "{}").await;
+    }
+    let claim = |queue: &'static str| {
+        let store = store.clone();
+        async move {
+            if queue == PROCESS_TORRENT {
+                let admission = ProcessTorrentAdmission::Sole { max_priority: 0 };
+                store
+                    .consume_admitted_process_torrent_with(admission, &[], |_| async {
+                        JobVerdict::Complete
+                    })
+                    .await
+                    .map(|outcome| match outcome {
+                        AdmittedConsumeOutcome::Settled(outcome) => outcome,
+                        other => panic!("not settled: {other:?}"),
+                    })
+            } else {
+                store
+                    .consume_one(queue, |_| async { Ok::<(), String>(()) })
+                    .await
+            }
+        }
+    };
+
+    let mut lock = pool.begin().await.expect("begin lock holder");
+    sqlx::query("LOCK TABLE queue_jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .expect("lock queue_jobs");
+    let started = std::time::Instant::now();
+    let blocked = futures::future::join_all(QUEUES.map(|queue| {
+        let claim = tokio::time::timeout(Duration::from_secs(40), claim(queue));
+        async move { (queue, claim.await, started.elapsed()) }
+    }))
+    .await;
+    lock.rollback().await.expect("release the lock");
+
+    let hung: Vec<_> = blocked
+        .iter()
+        .filter(|(_, result, _)| result.is_err())
+        .map(|(queue, ..)| *queue)
+        .collect();
+    assert!(hung.is_empty(), "still waiting after 40 s: {hung:?}");
+    for (queue, result, waited) in blocked {
+        let Ok(Err(QueuePgError::Database(error))) = result else {
+            panic!("{queue}: expected a database error, got {result:?}");
+        };
+        assert_database_code(error, "55P03");
+        assert!(waited >= Duration::from_secs(29), "{queue}: {waited:?}");
+    }
+    for queue in QUEUES {
+        match claim(queue).await {
+            Ok(ConsumeOutcome::Processed { job }) => assert_eq!(job.id, queue),
+            other => panic!("{queue}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at disposable goose-36 PostgreSQL"]
+async fn queue_runtime_matches_go_contract() {
+    let pool = connect().await;
     let store = QueueStore::new(pool.clone());
 
     // Terminal-row cleanup uses Go's strict status, cutoff, and null
@@ -920,7 +1004,7 @@ async fn queue_runtime_matches_go_contract() {
 
     let lifecycle_pool = PgPoolOptions::new()
         .max_connections(2)
-        .connect(&database_url)
+        .connect(&database_url())
         .await
         .expect("connect two-connection lifecycle pool");
     let lifecycle_store = QueueStore::new(lifecycle_pool);
@@ -1280,7 +1364,7 @@ async fn queue_runtime_matches_go_contract() {
         );
     }
 
-    let batch_options = PgConnectOptions::from_str(&database_url)
+    let batch_options = PgConnectOptions::from_str(&database_url())
         .expect("parse PostgreSQL URL")
         .username("bitmagnet_queue_batch_test")
         .password("queue-batch-test-password");
@@ -2777,7 +2861,7 @@ async fn queue_runtime_matches_go_contract() {
     .await
     .expect("grant reviewed shadow capabilities");
 
-    let shadow_options = PgConnectOptions::from_str(&database_url)
+    let shadow_options = PgConnectOptions::from_str(&database_url())
         .expect("parse PostgreSQL URL")
         .username("bitmagnet_queue_shadow_test")
         .password("queue-shadow-test-password");
