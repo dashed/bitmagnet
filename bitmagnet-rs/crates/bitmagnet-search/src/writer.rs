@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use tantivy::{Directory, IndexWriter, TantivyError};
 use tokio::sync::{Mutex, MutexGuard};
-use tracing::error;
+use tracing::{error, warn};
 
 /// Says that a commit is on disk. Only [`commit`] makes one.
 #[derive(Debug)]
@@ -30,6 +30,23 @@ pub fn commit(writer: &mut IndexWriter) -> tantivy::Result<OnDisk> {
     writer.commit()?;
     writer.index().directory().sync_directory()?;
     Ok(OnDisk(()))
+}
+
+/// Deletes what an interrupted commit has left. A writer that begins from the last commit
+/// needs this first.
+///
+/// Tantivy names a file of deletions by its segment and by the number of operations up to
+/// the commit. The same work, done again, gets the same name, and Tantivy refuses to write
+/// a file that exists. So without this, every retry could fail.
+///
+/// A file can still be there afterwards: the disk does not delete it, a merge that began
+/// before the rollback still runs, or a power cut has lost the entry in Tantivy's own list
+/// of its files. A retry then fails, which lists the file, and its rollback comes here again.
+pub(crate) fn clean_up(writer: &IndexWriter) {
+    // The next commit may work all the same. If it does not, its rollback comes here again.
+    if let Err(error) = writer.garbage_collect_files().wait() {
+        warn!(%error, "cannot delete what an interrupted commit has left");
+    }
 }
 
 enum State {
@@ -131,6 +148,7 @@ impl Transaction<'_> {
             return cause;
         };
         let Err(rollback_error) = writer.rollback() else {
+            clean_up(writer);
             return cause;
         };
         let fatal = TantivyError::InternalError(format!(
@@ -155,26 +173,92 @@ impl Drop for Transaction<'_> {
 #[cfg(test)]
 pub(crate) mod testing {
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Condvar, Mutex};
 
-    use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
+    use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
     use tantivy::directory::{
-        Directory, FileHandle, RamDirectory, WatchCallback, WatchHandle, WritePtr,
+        Directory, DirectoryLock, FileHandle, Lock, MmapDirectory, RamDirectory, WatchCallback,
+        WatchHandle, WritePtr,
     };
 
+    /// Stops each merge when it has some of its files.
+    #[derive(Debug, Default)]
+    pub(crate) struct Merges {
+        state: Mutex<(bool, Vec<PathBuf>)>,
+        changed: Condvar,
+    }
+
+    impl Merges {
+        const FILES: usize = 3;
+
+        pub(crate) fn hold(&self) {
+            self.state.lock().unwrap().0 = true;
+        }
+
+        pub(crate) fn release(&self) {
+            self.state.lock().unwrap().0 = false;
+            self.changed.notify_all();
+        }
+
+        /// Waits for a merge, and returns its files.
+        pub(crate) fn files(&self) -> Vec<PathBuf> {
+            let state = self.state.lock().unwrap();
+            let is_early = |state: &mut (bool, Vec<PathBuf>)| state.1.len() < Self::FILES;
+            self.changed.wait_while(state, is_early).unwrap().1.clone()
+        }
+
+        fn opened(&self, path: &Path) {
+            let is_merge = |name: &str| name.starts_with("merge_thread");
+            if !std::thread::current().name().is_some_and(is_merge) {
+                return;
+            }
+            let mut state = self.state.lock().unwrap();
+            state.1.push(path.to_owned());
+            self.changed.notify_all();
+            let waits = |state: &mut (bool, Vec<PathBuf>)| state.0 && state.1.len() >= Self::FILES;
+            drop(self.changed.wait_while(state, waits).unwrap());
+        }
+    }
+
     /// A directory that fails on demand, as a full or broken disk does.
-    #[derive(Debug, Clone, Default)]
+    #[derive(Debug, Clone)]
     pub(crate) struct FlakyDirectory {
-        files: RamDirectory,
+        files: Box<dyn Directory>,
+        pub(crate) merges: Arc<Merges>,
         pub(crate) fails_writes: Arc<AtomicBool>,
         pub(crate) fails_reads: Arc<AtomicBool>,
         /// The first sync is 1, and 0 is none.
         pub(crate) fails_the_sync: Arc<AtomicU64>,
+        /// Fails a commit in its last step.
+        pub(crate) fails_the_rename: Arc<AtomicBool>,
+        pub(crate) fails_deletes: Arc<AtomicBool>,
+    }
+
+    impl Default for FlakyDirectory {
+        fn default() -> Self {
+            Self::over(Box::new(RamDirectory::default()))
+        }
     }
 
     impl FlakyDirectory {
+        pub(crate) fn on_disk(path: &Path) -> Self {
+            Self::over(Box::new(MmapDirectory::open(path).expect("a directory")))
+        }
+
+        fn over(files: Box<dyn Directory>) -> Self {
+            Self {
+                files,
+                merges: Arc::default(),
+                fails_writes: Arc::default(),
+                fails_reads: Arc::default(),
+                fails_the_sync: Arc::default(),
+                fails_the_rename: Arc::default(),
+                fails_deletes: Arc::default(),
+            }
+        }
+
         fn write(&self) -> io::Result<()> {
             if self.fails_writes.load(Ordering::SeqCst) {
                 return Err(io::Error::other("the disk is full"));
@@ -189,6 +273,11 @@ pub(crate) mod testing {
         }
 
         fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+            if self.fails_deletes.load(Ordering::SeqCst) {
+                let io_error = Arc::new(io::Error::other("the disk deletes nothing"));
+                let filepath = path.to_owned();
+                return Err(DeleteError::IoError { io_error, filepath });
+            }
             self.files.delete(path)
         }
 
@@ -199,7 +288,9 @@ pub(crate) mod testing {
         fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
             self.write()
                 .map_err(|error| OpenWriteError::wrap_io_error(error, path.to_owned()))?;
-            self.files.open_write(path)
+            let file = self.files.open_write(path)?;
+            self.merges.opened(path);
+            Ok(file)
         }
 
         fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
@@ -212,6 +303,9 @@ pub(crate) mod testing {
 
         fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
             self.write()?;
+            if path == Path::new("meta.json") && self.fails_the_rename.load(Ordering::SeqCst) {
+                return Err(io::Error::other("the disk does not rename"));
+            }
             self.files.atomic_write(path, data)
         }
 
@@ -229,31 +323,46 @@ pub(crate) mod testing {
         fn watch(&self, watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
             self.files.watch(watch_callback)
         }
+
+        fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
+            self.files.acquire_lock(lock)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    use tantivy::schema::{Schema, TEXT};
-    use tantivy::{doc, Index, IndexWriter, TantivyError};
+    use tantivy::collector::DocSetCollector;
+    use tantivy::query::AllQuery;
+    use tantivy::schema::{Schema, STORED, TEXT};
+    use tantivy::{doc, Directory as _, Index, IndexWriter, TantivyDocument, TantivyError, Term};
 
     use super::testing::FlakyDirectory;
     use super::SharedWriter;
 
     fn open() -> (FlakyDirectory, Index, SharedWriter) {
         let directory = FlakyDirectory::default();
+        let index = index_in(&directory);
+        let writer = start(&index);
+        (directory, index, writer)
+    }
+
+    fn index_in(directory: &FlakyDirectory) -> Index {
         let mut schema = Schema::builder();
-        schema.add_text_field("text", TEXT);
-        let index = Index::builder()
+        schema.add_text_field("text", TEXT | STORED);
+        Index::builder()
             .schema(schema.build())
             .open_or_create(directory.clone())
-            .expect("create the index");
-        let writer = index
-            .writer_with_num_threads(1, 15_000_000)
-            .expect("writer");
-        (directory, index, SharedWriter::new(writer))
+            .expect("create the index")
+    }
+
+    fn start(index: &Index) -> SharedWriter {
+        let writer = index.writer_with_num_threads(1, 15_000_000);
+        SharedWriter::new(writer.expect("writer"))
     }
 
     fn add(writer: &IndexWriter) -> tantivy::Result<()> {
@@ -289,6 +398,107 @@ mod tests {
         assert!(writer.is_writable());
         writer.commit(add).await.expect("the disk syncs again");
         assert_eq!(documents(&index), 2);
+    }
+
+    /// Like a refreshed torrent. The deletion is written to a file of its own.
+    fn replace(writer: &IndexWriter) -> tantivy::Result<()> {
+        let text = writer.index().schema().get_field("text")?;
+        writer.delete_term(Term::from_field_text(text, "other"));
+        writer.add_document(doc!(text => "other")).map(|_| ())
+    }
+
+    fn two(writer: &IndexWriter) -> tantivy::Result<()> {
+        replace(writer)?;
+        add(writer)
+    }
+
+    /// The disk does not rename, then it only does not delete, and then it works again.
+    #[tokio::test]
+    async fn what_an_interrupted_commit_left_does_not_stop_the_next_ones() {
+        let (directory, index, writer) = open();
+        writer.commit(two).await.expect("the first commit");
+        directory.fails_deletes.store(true, Ordering::SeqCst);
+        directory.fails_the_rename.store(true, Ordering::SeqCst);
+        // The first writer has committed, and its numbers are higher than after a rollback.
+        for _ in 0..2 {
+            writer.commit(replace).await.expect_err("no rename");
+        }
+        directory.fails_the_rename.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            let refused = writer.commit(replace).await.expect_err("the file is there");
+            assert!(refused.to_string().contains(".del"), "{refused}");
+        }
+        directory.fails_deletes.store(false, Ordering::SeqCst);
+        let refused = writer.commit(replace).await;
+        refused.expect_err("only the rollback after this one cleans up");
+        writer.commit(replace).await.expect("the same work");
+        assert_eq!(documents(&index), 2);
+    }
+
+    /// The writer before the rollback may still merge. Its files stay, and so does what the
+    /// interrupted commit left, until the merge ends.
+    #[tokio::test]
+    async fn the_clean_up_takes_no_file_from_a_merge_or_a_search() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let directory = FlakyDirectory::on_disk(dir.path());
+        let index = index_in(&directory);
+        let writer = start(&index);
+        writer.commit(two).await.expect("two documents");
+        for _ in 0..6 {
+            writer.commit(add).await.expect("a segment");
+        }
+        directory.merges.hold();
+        writer
+            .commit(add)
+            .await
+            .expect("the eighth, which begins a merge");
+        drop(writer);
+
+        let ended = Arc::new(AtomicBool::new(false));
+        let searches = std::thread::spawn({
+            let (index, ended) = (index.clone(), Arc::clone(&ended));
+            move || {
+                let mut searches = 0;
+                while !ended.load(Ordering::SeqCst) {
+                    // A new reader opens every file, and each document is read.
+                    let searcher = index.reader().expect("reader").searcher();
+                    let found = searcher
+                        .search(&AllQuery, &DocSetCollector)
+                        .expect("search");
+                    for &document in &found {
+                        let document = searcher.doc::<TantivyDocument>(document);
+                        document.expect("a document");
+                    }
+                    assert_eq!(found.len(), 9);
+                    searches += 1;
+                }
+                searches
+            }
+        });
+
+        let writer = start(&index);
+        directory.fails_the_rename.store(true, Ordering::SeqCst);
+        writer.commit(replace).await.expect_err("no rename");
+        directory.fails_the_rename.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            writer.commit(replace).await.expect_err("the file is there");
+        }
+        for file in directory.merges.files() {
+            assert!(
+                directory.exists(&file).expect("a file"),
+                "{}",
+                file.display()
+            );
+        }
+        directory.merges.release();
+        let mut attempts = 0;
+        while writer.commit(replace).await.is_err() {
+            attempts += 1;
+            assert!(attempts < 1000, "it is stopped for good");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ended.store(true, Ordering::SeqCst);
+        assert!(searches.join().expect("the searches") > 0);
     }
 
     #[tokio::test]

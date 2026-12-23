@@ -17,7 +17,7 @@ use sqlx::{PgPool, Row};
 use tokio::sync::Notify;
 use tonic::Request;
 
-use super::disk::{self, Disk, Syncs};
+use super::disk::{self, Commits, Disk};
 use super::fixture::*;
 
 /// The lag of every follower here, in seconds.
@@ -28,6 +28,8 @@ pub(crate) const LAG: i64 = 1;
 pub(crate) enum Failure {
     /// The commit cannot write to the disk.
     BeforeCommit,
+    /// The commit has written its files, and fails in its last step.
+    AtTheRename,
     /// The commit is made, and the sync after it fails.
     SyncFails,
     /// The commit is on disk, and the follower gets an error.
@@ -225,12 +227,20 @@ impl<I: Subject> FollowedIndex for Flaky<I> {
             self.saw(Event::PageFailed);
             return Err(failed.expect_err("the index is written without a disk"));
         }
-        if due == Some(Failure::SyncFails) {
-            self.disk.set_syncs(Syncs::Fail);
+        let planned = match due {
+            Some(Failure::AtTheRename) => Some((Commits::FailAtTheRename, Event::PageFailed)),
+            Some(Failure::SyncFails) => {
+                let page = Event::PageUnanswered(info_hashes.to_vec());
+                Some((Commits::FailAtTheSync, page))
+            }
+            _ => None,
+        };
+        if let Some((commits, event)) = planned {
+            self.disk.set_commits(commits);
             let failed = self.index.refresh(pool, info_hashes).await;
-            self.disk.set_syncs(Syncs::Work);
-            self.saw(Event::PageUnanswered(info_hashes.to_vec()));
-            return Err(failed.expect_err("a failed sync is reported"));
+            self.disk.set_commits(Commits::Work);
+            self.saw(event);
+            return Err(failed.expect_err("the index reports the failure"));
         }
         let done = match self.index.refresh(pool, info_hashes).await {
             Ok(done) => done,
@@ -326,23 +336,31 @@ impl<I: Subject> Lane<I> {
     }
 
     /// Until the next start.
-    pub(crate) fn set_syncs(&self, syncs: Syncs) {
+    pub(crate) fn set_commits(&self, commits: Commits) {
         self.running
             .as_ref()
             .expect("running")
             .0
             .disk
-            .set_syncs(syncs);
+            .set_commits(commits);
     }
 
     /// End the process and lose what was not synced, except the watermark. Then start again.
-    pub(crate) fn cut_power(&mut self) {
+    pub(crate) fn cut_power(&mut self, forgets_the_last_list: bool) {
+        self.lose_power(forgets_the_last_list);
+        self.start();
+    }
+
+    /// The same without the start.
+    pub(crate) fn lose_power(&mut self, forgets_the_last_list: bool) {
         self.stop();
+        if forgets_the_last_list {
+            disk::forget_the_last_list(self.dir.path()).expect("the list of the sync before");
+        }
         let dir = tempfile::tempdir().expect("a directory for what is left");
         disk::after_a_power_cut(self.dir.path(), dir.path()).expect("an index that was synced");
         self.config.watermark_file = dir.path().join("watermark");
         self.dir = dir;
-        self.start();
     }
 
     pub(crate) fn index(&self) -> &I {

@@ -10,7 +10,7 @@ use bitmagnet_search::pathsearch::PathSearchServer;
 use bitmagnet_search::SearchServer;
 use sqlx::PgPool;
 
-use super::disk::Syncs;
+use super::disk::{self, Commits};
 use super::fixture::*;
 use super::lane::*;
 
@@ -101,25 +101,25 @@ async fn a_deletion_pruned_before_it_is_read_needs_a_new_index() {
 #[tokio::test]
 #[ignore = "requires BITMAGNET_SEARCH_TEST_DATABASE_URL, a disposable migrated database"]
 async fn a_power_cut_takes_back_nothing_that_the_watermark_covers() {
-    async fn keeps_the_torrent<I: Subject>(syncs: Syncs) -> bool {
+    async fn keeps_the_torrent<I: Subject>(commits: Commits) -> bool {
         let pool = empty_database().await;
         let mut lane = four_torrents::<I>(&pool).await;
-        lane.set_syncs(syncs);
+        lane.set_commits(commits);
         put_torrent(&pool, 5, "new5", BEGIN + 10).await;
         lane.tick(BEGIN + 20, Trouble::None).await;
         set_content_type(&pool, 5, Some("movie"), BEGIN + 20).await;
         lane.tick(BEGIN + 30, Trouble::None).await;
         assert!(is_equal(&lane, &pool).await, "{}", I::NAME);
 
-        lane.cut_power();
+        lane.cut_power(false);
         assert_eq!(lane.watermark(), BEGIN + 30 - LAG, "{}", I::NAME);
         lane.tick(BEGIN + 40, Trouble::None).await;
         is_equal(&lane, &pool).await
     }
-    assert!(keeps_the_torrent::<SearchServer>(Syncs::Work).await);
-    assert!(keeps_the_torrent::<PathSearchServer>(Syncs::Work).await);
-    assert!(!keeps_the_torrent::<SearchServer>(Syncs::Skipped).await);
-    assert!(!keeps_the_torrent::<PathSearchServer>(Syncs::Skipped).await);
+    assert!(keeps_the_torrent::<SearchServer>(Commits::Work).await);
+    assert!(keeps_the_torrent::<PathSearchServer>(Commits::Work).await);
+    assert!(!keeps_the_torrent::<SearchServer>(Commits::SkipTheSync).await);
+    assert!(!keeps_the_torrent::<PathSearchServer>(Commits::SkipTheSync).await);
 }
 
 /// Searches will find the commit, but it is not on disk for certain. So the watermark waits,
@@ -137,11 +137,92 @@ async fn a_failed_sync_is_a_failed_commit() {
         assert_eq!(lane.watermark(), before, "{}", I::NAME);
         lane.tick(BEGIN + 20, Trouble::None).await;
         assert_eq!(lane.watermark(), BEGIN + 20 - LAG, "{}", I::NAME);
-        lane.cut_power();
+        lane.cut_power(false);
         assert!(is_equal(&lane, &pool).await, "{} lost it", I::NAME);
     }
     waits::<SearchServer>().await;
     waits::<PathSearchServer>().await;
+}
+
+/// How many ticks without trouble it takes until the watermark is at the last window's end.
+async fn ticks_to_the_end<I: Subject>(lane: &mut Lane<I>, now: i64) -> Option<usize> {
+    for ticks in 1..=20 {
+        lane.tick(now, Trouble::None).await;
+        if lane.watermark() == now - LAG {
+            return Some(ticks);
+        }
+    }
+    None
+}
+
+/// A commit that ends before its last step leaves files of deletions. The same work gets the
+/// same names for them, and Tantivy writes no file twice. So these files must go, or the
+/// follower would be stopped for good.
+///
+/// Usually they are gone when the next tick begins. A power cut can keep a file and lose that
+/// Tantivy had listed it. Then each such file costs one more tick: it fails, which lists it.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_SEARCH_TEST_DATABASE_URL, a disposable migrated database"]
+async fn interrupted_commits_do_not_stop_the_follower() {
+    /// Changes torrents 1 and 2, which are in two segments, in a commit that is interrupted.
+    async fn interrupt<I: Subject>(lane: &mut Lane<I>, pool: &PgPool, now: i64, times: usize) {
+        put_torrent(pool, 1, &format!("ver{now}a"), now - 1 - LAG).await;
+        lane.tick(now - 1, Trouble::None).await;
+        put_torrent(pool, 1, &format!("ver{now}b"), now - LAG).await;
+        put_torrent(pool, 2, &format!("ver{now}b"), now - LAG).await;
+        // A new writer counts from the last commit, and so will the one after it. One that has
+        // already committed counts from one more, so its names would not come back.
+        lane.start();
+        for _ in 0..times {
+            lane.tick(now, Trouble::Refresh(0, Failure::AtTheRename))
+                .await;
+        }
+        assert_eq!(lane.watermark(), now - 1 - LAG, "{}", I::NAME);
+    }
+
+    async fn goes_on<I: Subject>() {
+        let pool = empty_database().await;
+        let mut lane = four_torrents::<I>(&pool).await;
+        let left = |lane: &Lane<I>| disk::left_deletions(&lane.dir.path().join("index")).unwrap();
+
+        // The disk is full for a while.
+        let now = BEGIN + 20;
+        interrupt(&mut lane, &pool, now, 3).await;
+        assert_eq!(
+            ticks_to_the_end(&mut lane, now).await,
+            Some(1),
+            "{}",
+            I::NAME
+        );
+
+        // The process ends before it can clean up.
+        let now = BEGIN + 30;
+        interrupt(&mut lane, &pool, now, 1).await;
+        lane.lose_power(false);
+        assert_eq!(left(&lane), (2, 0), "{}", I::NAME);
+        lane.start();
+        assert_eq!(
+            ticks_to_the_end(&mut lane, now).await,
+            Some(1),
+            "{}",
+            I::NAME
+        );
+
+        let now = BEGIN + 40;
+        interrupt(&mut lane, &pool, now, 1).await;
+        lane.lose_power(true);
+        assert_eq!(left(&lane), (0, 2), "{}", I::NAME);
+        lane.start();
+        assert_eq!(
+            ticks_to_the_end(&mut lane, now).await,
+            Some(3),
+            "{}",
+            I::NAME
+        );
+        assert!(is_equal(&lane, &pool).await, "{}", I::NAME);
+    }
+    goes_on::<PathSearchServer>().await;
+    goes_on::<SearchServer>().await;
 }
 
 /// The index and the watermark that the real backfill leaves, with a follower on them.

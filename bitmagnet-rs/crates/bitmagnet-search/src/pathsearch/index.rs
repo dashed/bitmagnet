@@ -7,6 +7,7 @@ use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy};
 
 use crate::index::open_directory;
 use crate::pathsearch::schema::{build_schema, register_tokenizer};
+use crate::writer::clean_up;
 
 /// Default writer heap for production path-bag ingest.
 pub const DEFAULT_WRITER_HEAP_BYTES: usize = 2 * 1024 * 1024 * 1024;
@@ -40,7 +41,10 @@ pub fn reader(index: &Index) -> tantivy::Result<IndexReader> {
 /// # Errors
 /// Returns the Tantivy writer allocation error, including writer-lock conflicts.
 pub fn writer(index: &Index, heap_bytes: usize, threads: usize) -> tantivy::Result<IndexWriter> {
-    index.writer_with_num_threads(threads.max(1), heap_bytes.max(256 * 1024 * 1024))
+    let heap_bytes = heap_bytes.max(256 * 1024 * 1024);
+    let writer = index.writer_with_num_threads(threads.max(1), heap_bytes)?;
+    clean_up(&writer);
+    Ok(writer)
 }
 
 #[cfg(test)]

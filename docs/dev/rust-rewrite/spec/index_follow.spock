@@ -92,6 +92,9 @@ type Failure =
 // PostgreSQL does not answer, or the index does not commit.
     | ReadFails
     | CommitFails
+    // The files of the commit are written, and its last step fails. They must not be in the way
+    // when the next tick does the same work.
+    | RenameFails
     // The index has the batch, a power cut may take it back, and the follower gets an error.
     | SyncFails
     // The index has the batch, and the follower gets an error.
@@ -542,8 +545,18 @@ impl State {
                 self.fail(how)
             },
             self.restart(),
-            // The driver always loses what it can, except for the watermark.
-            self.cut_power(false, self.watermark),
+        }
+    }
+
+    // The driver loses what it can, except for the watermark. Before the first window there is
+    // nothing to lose, and a cut would use up a failure.
+    action drive_with_cuts(self) -> State {
+        any {
+            self.drive(),
+            any keeps_the_commit: Bool {
+                require !keeps_the_commit && (self.phase != Idle || self.watermark > 0);
+                self.cut_power(keeps_the_commit, self.watermark)
+            },
         }
     }
 
@@ -741,6 +754,20 @@ model driven_path {
     const WITH_CONTENTS = false;
 }
 
+// A sync that fails, or an error in a tick, and then a power cut.
+model driven_cuts {
+    ..driven;
+    const TORRENTS = 2;
+    const FAILURES = 2;
+    next = State::drive_with_cuts;
+}
+
+model driven_path_cuts {
+    ..driven_cuts;
+    const BATCH = 2;
+    const WITH_CONTENTS = false;
+}
+
 model driven_late {
     ..driven_longer;
     const LATE = 2;
@@ -798,6 +825,38 @@ test path_follower {
         "batch=2",
         "changes=3",
         "failures=1",
+        "late=1"
+    ];
+}
+
+test main_follower_power_cuts {
+    ..main_follower;
+    model = driven_cuts;
+    args = [
+        "index=main",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=2",
+        "batch=1",
+        "changes=3",
+        "failures=2",
+        "late=1"
+    ];
+}
+
+test path_follower_power_cuts {
+    ..main_follower;
+    model = driven_path_cuts;
+    args = [
+        "index=path",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=2",
+        "batch=2",
+        "changes=3",
+        "failures=2",
         "late=1"
     ];
 }

@@ -5,10 +5,11 @@
 //! What is real: the follower, in a process of its own, which is killed with
 //! `SIGKILL`; PostgreSQL, whose trigger records the deletions; and the Tantivy index
 //! and the watermark file, on disk. The errors are real too: a table is missing, or a
-//! directory cannot be written. Only a lost answer and a failed sync are made up.
+//! directory cannot be written. Only a lost answer is made up, and a commit whose last step
+//! or whose sync fails.
 //! What stands in: the driver sets the clock and the time of each change. The follower
 //! stops where it asks its index to refresh a batch, and goes on when spock says so. The
-//! index lies on a [`Disk`], which fails that sync, and which can lose what was not synced
+//! index lies on a [`Disk`], which fails those two, and which can lose what was not synced
 //! when the driver cuts the power.
 //!
 //! Every reply is read back: the rows from PostgreSQL, the watermark from its file, and
@@ -34,7 +35,7 @@ use bitmagnet_search::pathsearch::watermark::{read_watermark, write_watermark};
 use bitmagnet_search::pathsearch::{self, PathSearchServer};
 use bitmagnet_search::proto::{Pagination, PathCandidatesRequest, SearchRequest};
 use bitmagnet_search::{index, query, Fields, SearchServer};
-use disk::{Disk, Syncs};
+use disk::{Commits, Disk};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions as _, PgPool, Row as _};
@@ -153,12 +154,12 @@ impl Setup {
         self.lag - i64::from(self.bug == "short-lag")
     }
 
-    /// How the syncs after a commit go.
-    fn syncs(&self) -> Syncs {
+    /// How the commits go.
+    fn commits(&self) -> Commits {
         if self.bug == "skips-the-sync" {
-            Syncs::Skipped
+            Commits::SkipTheSync
         } else {
-            Syncs::Work
+            Commits::Work
         }
     }
 
@@ -199,7 +200,7 @@ async fn follow<I: Opens>(setup: &Setup) -> Result<()> {
         ..FollowConfig::default()
     };
     let disk = Disk::open(&setup.dir)?;
-    disk.set_syncs(setup.syncs());
+    disk.set_commits(setup.commits());
     let index = I::open_on(disk.clone())?;
     // The sources are a constant of the index, so the follower without one is another type.
     if setup.bug == "ignores-contents" {
@@ -311,15 +312,17 @@ impl<I: FollowedIndex, const ALL_SOURCES: bool> FollowedIndex for Gated<I, ALL_S
             let found = bitmagnet_db::read_torrents_with_files(pool, &info_hashes).await?;
             info_hashes = found.iter().map(|torrent| torrent.info_hash).collect();
         }
-        if request == "fail the sync" {
-            self.disk.set_syncs(Syncs::Fail);
+        match request.as_str() {
+            "fail the rename" => self.disk.set_commits(Commits::FailAtTheRename),
+            "fail the sync" => self.disk.set_commits(Commits::FailAtTheSync),
+            _ => {}
         }
         let done = self.index.refresh(pool, &info_hashes).await;
-        self.disk.set_syncs(self.setup.syncs());
+        self.disk.set_commits(self.setup.commits());
         let done = done?;
         match request.as_str() {
-            // If the index does not report a failed sync, the follower must be seen to go on.
-            "go" | "fail the sync" => Ok(done),
+            // If the index does not report a failure, the follower must be seen to go on.
+            "go" | "fail the rename" | "fail the sync" => Ok(done),
             "lose the answer" => bail!("the answer is lost"),
             "wait for the kill" => {
                 answer(&json!("committed"))?;
@@ -724,6 +727,10 @@ impl Drive {
                 std::fs::remove_dir(&blocker)?;
                 self.hear(&reply?)?;
             }
+            "RenameFails" => {
+                let reply = self.process.ask("fail the rename")?;
+                self.hear(&reply)?;
+            }
             "SyncFails" => {
                 let reply = self.process.ask("fail the sync")?;
                 self.hear(&reply)?;
@@ -757,7 +764,9 @@ impl Drive {
     }
 
     fn cut_power(&mut self) -> Result<bool> {
-        if self.failures >= self.setup.failures {
+        // The model has no cut before the first window either.
+        let has_begun = !self.asked.is_empty() || self.watermark()? > 0;
+        if self.failures >= self.setup.failures || !has_begun {
             return Ok(false);
         }
         self.process.kill()?;

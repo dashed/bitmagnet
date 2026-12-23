@@ -26,18 +26,24 @@ const COMMIT: &str = "meta.json";
 /// Tantivy commits and cleans up on this thread of its own.
 const TANTIVYS_THREAD: &str = "segment_updater";
 
-/// What happens to a sync that follows a commit.
+/// Tantivy deletes only the files that this one lists.
+const MANAGED: &str = ".managed.json";
+
+/// What happens to the commits.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Syncs {
+pub(crate) enum Commits {
     Work,
-    Fail,
-    /// The first one reports success and does nothing, as if the code had none.
-    Skipped,
+    /// They fail in their last step, when their files are written.
+    FailAtTheRename,
+    /// They are made, and the syncs after that fail.
+    FailAtTheSync,
+    /// They are made, and the sync after that does nothing, as if the code had none.
+    SkipTheSync,
 }
 
 #[derive(Debug)]
 struct State {
-    syncs: Syncs,
+    commits: Commits,
     /// Whether there was a commit, and no sync since.
     has_unsynced_commit: bool,
     is_cleaning_up: bool,
@@ -59,7 +65,7 @@ impl Disk {
             files: MmapDirectory::open(dir.join("index"))?,
             dir: dir.to_owned(),
             state: Arc::new(Mutex::new(State {
-                syncs: Syncs::Work,
+                commits: Commits::Work,
                 has_unsynced_commit: false,
                 is_cleaning_up: false,
             })),
@@ -70,9 +76,9 @@ impl Disk {
         Ok(disk)
     }
 
-    pub(crate) fn set_syncs(&self, syncs: Syncs) {
+    pub(crate) fn set_commits(&self, commits: Commits) {
         let mut state = self.state();
-        state.syncs = syncs;
+        state.commits = commits;
         state.has_unsynced_commit = false;
     }
 
@@ -115,6 +121,47 @@ pub(crate) fn synced(dir: &Path) -> Option<PathBuf> {
         .max_by_key(|path| number_of(Some(path)))
 }
 
+/// Tantivy lists a new file with a rename, and syncs that together with the file's own
+/// name. A power cut before the sync can keep the file, and not that it is listed. This
+/// makes it so for the files that came with the last sync.
+#[allow(dead_code)] // The driver has no such power cut.
+pub(crate) fn forget_the_last_list(dir: &Path) -> io::Result<()> {
+    let last = synced(dir).ok_or(io::ErrorKind::NotFound)?;
+    let before = dir.join(format!("synced.{}", number_of(Some(&last)) - 1));
+    if !before.join(MANAGED).exists() {
+        return Ok(());
+    }
+    std::fs::remove_file(last.join(MANAGED))?;
+    std::fs::hard_link(before.join(MANAGED), last.join(MANAGED))
+}
+
+/// The files of deletions in the index `dir` that the last commit does not use: those that
+/// Tantivy lists, and those that it does not.
+#[allow(dead_code)] // The driver only sees what they do.
+pub(crate) fn left_deletions(dir: &Path) -> anyhow::Result<(usize, usize)> {
+    let used = Index::open_in_dir(dir)?.load_metas()?;
+    let used = |name: &str| {
+        let mut files = used
+            .segments
+            .iter()
+            .flat_map(|segment| segment.list_files());
+        files.any(|file| file == Path::new(name))
+    };
+    let listed: Vec<String> = serde_json::from_slice(&std::fs::read(dir.join(MANAGED))?)?;
+    let mut left = (0, 0);
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".del") && !used(&name) {
+            if listed.contains(&name) {
+                left.0 += 1;
+            } else {
+                left.1 += 1;
+            }
+        }
+    }
+    Ok(left)
+}
+
 /// Makes `to` what a power cut leaves of `from`, whose process has ended: the index with
 /// the names that were synced, and the watermark file as it is. That one may be on
 /// another filesystem, so it can survive a commit that was made before it.
@@ -127,11 +174,14 @@ pub(crate) fn after_a_power_cut(from: &Path, to: &Path) -> io::Result<()> {
 
 impl Directory for Disk {
     fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
-        self.files.atomic_write(path, data)?;
         if path == Path::new(COMMIT) {
-            self.state().has_unsynced_commit = true;
+            let mut state = self.state();
+            if state.commits == Commits::FailAtTheRename {
+                return Err(io::Error::other("planned: the rename fails"));
+            }
+            state.has_unsynced_commit = true;
         }
-        Ok(())
+        self.files.atomic_write(path, data)
     }
 
     fn delete(&self, path: &Path) -> Result<(), DeleteError> {
@@ -145,11 +195,11 @@ impl Directory for Disk {
             state.is_cleaning_up = false;
             return Err(io::Error::other("planned: the sync of the clean-up fails"));
         }
-        match state.syncs {
-            Syncs::Fail if state.has_unsynced_commit => {
+        match state.commits {
+            Commits::FailAtTheSync if state.has_unsynced_commit => {
                 return Err(io::Error::other("planned: the sync fails"));
             }
-            Syncs::Skipped if state.has_unsynced_commit => {}
+            Commits::SkipTheSync if state.has_unsynced_commit => {}
             _ => {
                 self.files.sync_directory()?;
                 self.keep_names()?;

@@ -532,6 +532,15 @@ before it returns. The servers and both backfills use it, and a backfill cannot 
 without what it returns. A sync that fails is a commit that failed: the watermark stays, and the next
 tick does the work again. A killed process loses nothing either way.
 
+To do the work again must also be possible. A commit that ends before its last step, by a kill, a
+power cut or a full disk, leaves files of deletions. The same work can need the same names again, and
+Tantivy refuses to write a file that exists. Before, every retry could fail that way, even after a
+restart. Now the writer deletes what is left after each rollback and at each start, and the next tick
+does the work. Some ticks can fail before that:
+
+- one for each such file that Tantivy no longer lists, which a power cut can cause
+- those while the disk deletes nothing, or while a merge from before the rollback runs, and one more
+
 `index_follow.spock` has the changes, the windows and the pages. Its `bug_` models show why the parts
 are needed:
 
@@ -547,8 +556,9 @@ are needed:
 | No sync after a commit | A power cut takes back a commit that the watermark covers |
 
 `index_follow/IndexFollow.tla` has the loop: errors, lost answers, a kill at any step, a restart, a
-watermark file that cannot be read, and an operator who sets it back. Its header lists who writes
-each variable in the code.
+watermark file that cannot be read, an operator who sets it back, and what an interrupted commit
+leaves. If that stays, as before, the backlog may never end. Its header lists who writes each
+variable in the code.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py charts
@@ -567,12 +577,13 @@ now and the ones that a power cut would leave. Each must be what the model says.
 The follower runs in a process of its own, with pages of one or two rows. A kill is a `SIGKILL`, and
 the next process opens the same files. PostgreSQL fails because a table is missing, and a commit or
 the watermark because the file cannot be written. Not real are the clock, which the driver sets, a
-lost answer, a failed sync, and a power cut. For the last two the index lies on a directory
-(`tests/support/disk.rs`) that keeps the names of its last sync. After a power cut the next process
-gets only those, with the watermark as it was. This is the outcome that loses the most names. The
-contents of a file, which Tantivy syncs itself, are never lost here.
+lost answer, a commit that fails in its last step or in its sync, and a power cut. For the last three
+the index lies on a directory (`tests/support/disk.rs`) that keeps the names of its last sync. After
+a power cut the next process gets only those, with the watermark as it was. This is the outcome that
+loses the most names. The contents of a file, which Tantivy syncs itself, are never lost here.
 
-The drive found one more bug. Tantivy's writer stops its indexing threads for a commit, and starts
+The drive found two more bugs. One is the retry that could never work, above: a sync that failed, a
+power cut, and the next tick failed too. The other was in the writer. Tantivy's writer stops its indexing threads for a commit, and starts
 none again when one of them failed. After one commit on a full disk, the main server answered every
 write with success, applied the deletions and dropped the documents, and its watermark moved on.
 Both servers now write through `bitmagnet-search/src/writer.rs`, which rolls back whatever is not
@@ -581,6 +592,7 @@ committed, as only the path server did.
 | Test | The follower | Must |
 | --- | --- | --- |
 | `main_follower`, `main_follower_longer`, `path_follower` | As it is | Agree at every step |
+| `main_follower_power_cuts`, `path_follower_power_cuts` | As it is, with two failures or power cuts in a run | Agree at every step |
 | `before_a_large_window_is_refused` | Fails a window with more deletions than a page, as before | Be caught |
 | `before_a_classification_is_ignored` | Does not read `torrent_contents`, as before | Be caught |
 | `before_the_sync_is_skipped` | Does not sync after a commit, as before | Be caught |
@@ -606,7 +618,8 @@ same time. A driver must not run as root, who can write to any file.
   nothing.
 - `loop_model` records what the loop does with a generated backlog, and asks Everystate whether
   `IndexFollowTrace.tla` allows it. Four altered runs must be refused at the altered step.
-- `cases` has the power cut, a sync that fails, the limits below, and what an operator does about them.
+- `cases` has the power cut, a sync that fails, what an interrupted commit leaves, the limits below,
+  and what an operator does about them.
 
 ```sh
 cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
@@ -721,6 +734,8 @@ longer needed. The model has two limits to keep in mind:
   changes and two failures, on a clock of six ticks. PostgreSQL can change between two pages
   of a window, as in the code. The power cut has two torrents, three changes and two failures. It keeps
   or loses the whole last commit, and may set the watermark back to any earlier one. `IndexFollow.tla`
-  has three windows of up to two pages, or one window of four, and no power cut.
+  has three windows of up to two pages, or one window of four. A power cut there leaves up to two
+  files that are not listed, and takes back nothing: that is for the Spock model. It assumes that a
+  merge ends.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
   made up. It generates no job of more than three torrents, and only short file lists.

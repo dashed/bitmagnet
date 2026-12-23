@@ -9,6 +9,7 @@ use tantivy::{Directory, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyE
 
 use crate::schema::build_schema;
 use crate::tokenizer::{analyzer, TOKENIZER_NAME};
+use crate::writer::clean_up;
 
 /// Writer heap, split across the writer's worker threads. 256 MiB is Tantivy's
 /// usual sweet spot for sustained ingest without over-frequent segment flushes.
@@ -114,7 +115,9 @@ pub fn reader(index: &Index) -> tantivy::Result<IndexReader> {
 /// Returns a [`tantivy::TantivyError`] if the writer cannot be allocated (e.g.
 /// the index lock is already held).
 pub fn writer(index: &Index) -> tantivy::Result<IndexWriter> {
-    index.writer(WRITER_HEAP_BYTES)
+    let writer = index.writer(WRITER_HEAP_BYTES)?;
+    clean_up(&writer);
+    Ok(writer)
 }
 
 #[cfg(test)]

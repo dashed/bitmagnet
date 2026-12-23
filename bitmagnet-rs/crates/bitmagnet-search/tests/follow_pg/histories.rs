@@ -38,8 +38,9 @@ enum Op {
     Tick(i64, Trouble),
     /// The process is killed between two ticks, and starts again.
     Restart,
-    /// The same, and what was not synced is lost.
-    CutPower,
+    /// The same, and what was not synced is lost. With `true`, a file that was synced may
+    /// be missing in Tantivy's list.
+    CutPower(bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +55,7 @@ fn history(g: &mut Source) -> History {
     let torrent = || gens::int(1..=TORRENTS);
     let failure = gens::pick_from(vec![
         Failure::BeforeCommit,
+        Failure::AtTheRename,
         Failure::SyncFails,
         Failure::AnswerLost,
         Failure::Killed,
@@ -88,7 +90,7 @@ fn history(g: &mut Source) -> History {
             BoxGen::new((gens::int(0..=3i64), trouble).map(|(later, how)| Op::Tick(later, how))),
         ),
         (1, BoxGen::new(gens::constant(Op::Restart))),
-        (2, BoxGen::new(gens::constant(Op::CutPower))),
+        (2, BoxGen::new(gens::bool().map(Op::CutPower))),
     ]);
     History {
         batch_size: g.draw(&gens::int(1..=3usize)),
@@ -256,9 +258,9 @@ async fn run(history: &History) -> Result<Vec<Event>, String> {
                 lanes.path.start();
                 lanes.check(&pool, &changed).await?;
             }
-            Op::CutPower => {
-                lanes.main.cut_power();
-                lanes.path.cut_power();
+            Op::CutPower(forgets) => {
+                lanes.main.cut_power(*forgets);
+                lanes.path.cut_power(*forgets);
                 lanes.check(&pool, &changed).await?;
             }
         }
@@ -301,8 +303,8 @@ fn every_history_ends_in_a_clean_rebuild() {
         .no_regressions();
     let report = check(&config, history.with_shrink(shrink), |history: History| {
         classify(has_a_large_deletion(&history), "a deletion of many batches");
-        let has = |wanted: Op| history.ops.contains(&wanted);
-        classify(has(Op::CutPower), "a power cut");
+        let has = |wanted: fn(&Op) -> bool| history.ops.iter().any(wanted);
+        classify(has(|op| matches!(op, Op::CutPower(_))), "a power cut");
         match block_on(run(&history)) {
             Ok(events) => {
                 // Memory is bounded by a page, whatever the window holds.
