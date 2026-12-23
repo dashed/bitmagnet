@@ -34,8 +34,8 @@ how it must end. The last step of a job compares that with what the tools report
 
 **To add a model, a `test` block, a chart or an Ephyra property, add its line to `campaigns.txt`.**
 Without it the job fails, and prints the line and the section that it goes in. A `drive-*.sh` that no
-`test` block starts fails the job too. A pull request that takes a line out, or changes one, gets a
-warning that shows it.
+`test` block starts fails the job too, and so does a `traces_...` model that no `trace` line names. A
+pull request that takes a line out, or changes one, gets a warning that shows it.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers

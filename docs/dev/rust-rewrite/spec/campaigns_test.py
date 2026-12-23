@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 import campaigns
@@ -90,8 +91,8 @@ def verdict(reports, wanted=LIST):
         yield from campaigns.from_spock_test(reports["test"])
 
     with tempfile.TemporaryDirectory() as scratch:
-        campaigns.LIST = Path(scratch) / "campaigns.txt"
-        campaigns.LIST.write_text(wanted)
+        listed = Path(scratch) / "campaigns.txt"
+        listed.write_text(wanted)
         kept = Path(scratch) / "kept"
         (kept / "tests").mkdir(parents=True)
         saved, broken = campaigns.collect(results())
@@ -99,7 +100,8 @@ def verdict(reports, wanted=LIST):
         if reports["ephyra"] is not None:
             (kept / "ephyra.jsonl").write_text(reports["ephyra"])
         (kept / "tests" / "worker_pg.txt").write_text(reports["worker_pg"])
-        with contextlib.redirect_stdout(io.StringIO()) as printed:
+        with (mock.patch.object(campaigns, "LIST", listed),
+              contextlib.redirect_stdout(io.StringIO()) as printed):
             code = campaigns.verdict("job", kept)
         return code, printed.getvalue()
 
@@ -207,22 +209,28 @@ class Verdict(unittest.TestCase):
             with self.assertRaises(campaigns.NoVerdict):
                 campaigns.undone(recorded, "a")
 
+    def test_every_model_for_recorded_runs_needs_a_line(self):
+        names = [line.removeprefix("trace ") for line in campaigns.expected("trace")]
+        self.assertEqual(list(campaigns.unused_controls(names)), [])
+        control = "::traces_split_a_single_torrent"
+        names = [name for name in names if not name.endswith(control)]
+        self.assertEqual(list(campaigns.unused_controls(names)), [f"sole_settlement{control}"])
+
     def test_a_line_taken_out_or_changed_shows(self):
         def git(*command):
             identity = ("-c", "user.name=t", "-c", "user.email=t@example.com")
             subprocess.run(["git", *identity, *command], cwd=scratch, check=True)
 
         with tempfile.TemporaryDirectory() as scratch:
-            campaigns.SPEC, spec = Path(scratch), campaigns.SPEC
-            campaigns.LIST = campaigns.SPEC / "campaigns.txt"
+            listed = Path(scratch) / "campaigns.txt"
             git("init", "-q")
             for text in LIST, LIST.replace("model sole", "# ").replace("in 300 runs", "in 1 runs"):
-                campaigns.LIST.write_text(text)
+                listed.write_text(text)
                 git("add", ".")
                 git("commit", "-q", "-m", "a list")
-            with contextlib.redirect_stdout(io.StringIO()) as printed:
+            with (mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=listed),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
                 campaigns.no_longer_expected()
-            campaigns.SPEC = spec
         self.assertEqual(printed.getvalue().splitlines(), [
             "::warning::job no longer expects: model sole_settlement::traces  ok in only 0 states",
             "::warning::job no longer expects: driver queue_standby::go_queue_server  ok in 300 runs",

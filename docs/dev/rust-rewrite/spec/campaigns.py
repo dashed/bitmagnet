@@ -161,6 +161,14 @@ def undone(recorded, field):
     return "".join(json.dumps(line) + "\n" for line in [*others, last])
 
 
+def unused_controls(names):
+    """The models for recorded runs, `traces` and `traces_...`, that no `trace` line names."""
+    for spec in sorted(SPEC.glob("*.spock")):
+        for model in re.findall(r"^model (traces(?:_\w+)?) ", spec.read_text(), re.M):
+            if not any(re.fullmatch(rf"{spec.stem}/.+::{model}", name) for name in names):
+                yield f"{spec.stem}::{model}"
+
+
 def traces():
     directory = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("SPOCK_TRACE_DIR")
     if not directory:
@@ -180,6 +188,8 @@ def traces():
                 recorded = altered
             command = (SPOCK, "trace", SPEC / f"{spec}.spock", recorded, "--model", model, "--json")
             yield from from_spock_trace(name, run(*command, verdicts=(12, 13, 14, 150)))
+    if unused := ", ".join(unused_controls(names)):
+        raise NoVerdict(f"no `trace` line in {LIST.name} checks a recorded run against {unused}")
 
 
 def drivers():
