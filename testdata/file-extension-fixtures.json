@@ -91,6 +91,20 @@
       "blob_e": "avi",
       "expected_extension": "mp4",
       "note": "defensive: even a WRONG non-empty blob_e must be ignored in favour of the path-derived value"
+    },
+    {
+      "name": "kelvin_sign_lowercases_to_k",
+      "path": "x.K",
+      "blob_e": "k",
+      "expected_extension": "k",
+      "note": "U+212A lower-cases to ASCII k; the extension is shorter in bytes than the text it stands for"
+    },
+    {
+      "name": "dotted_capital_i_lowercases_to_i",
+      "path": "a.avİ",
+      "blob_e": "avi",
+      "expected_extension": "avi",
+      "note": "U+0130 lower-cases to a single i in Go and in PostgreSQL (en_US.utf8), without a combining dot"
     }
   ]
 }

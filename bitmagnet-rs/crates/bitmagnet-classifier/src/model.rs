@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 
-use regex::Regex;
 use serde::Deserialize;
 use std::sync::OnceLock;
 
@@ -341,23 +340,6 @@ pub struct ClassifierInput {
     /// every subject of the flags-off corpus.
     #[serde(default)]
     pub contents: Vec<InputContent>,
-}
-
-fn file_extension_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    // Mirrors `fileExtensionRegex` (`torrent_files.go:33`). Applied to the
-    // lowercased path.
-    RE.get_or_init(|| Regex::new(r"[^/.]\.([a-z0-9]+)$").unwrap())
-}
-
-/// Port of `model.FileExtensionFromPath` — the single-file / per-file
-/// extension derivation. Returns the lowercase extension without the dot.
-#[must_use]
-pub(crate) fn file_extension_from_path(path: &str) -> Option<String> {
-    let lower = path.to_lowercase();
-    file_extension_regex()
-        .captures(&lower)
-        .map(|c| c[1].to_string())
 }
 
 fn extension_to_file_type() -> &'static BTreeMap<&'static str, FileType> {
