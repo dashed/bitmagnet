@@ -1,7 +1,7 @@
 //! The [`SearchServer`]: bitmagnet's `tonic` [`SearchService`] implementation.
 //!
-//! Write RPCs (`IndexDocument`, `BatchIndex`, `DeleteDocument`) drive the single
-//! Tantivy [`IndexWriter`], serialized behind a [`tokio::sync::Mutex`]. Read
+//! Write RPCs (`IndexDocument`, `BatchIndex`, `DeleteDocument`) and the follow loop
+//! each run a transaction on the one [`SharedWriter`]. Read
 //! RPCs (`Search`, `GetFacets`) are delegated to [`crate::query::run_search`]
 //! and [`crate::facets::run_facets`], whose bodies the read path fills in.
 //! `HealthCheck` reports the live document count from the reader.
@@ -10,10 +10,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
 use tonic::{Request, Response, Status, Streaming};
 
-use tantivy::{Index, IndexReader, IndexWriter};
+use tantivy::{Index, IndexReader};
 
 use crate::index;
 use crate::indexer;
@@ -25,6 +24,7 @@ use crate::proto::{
     IndexDocumentResponse, SearchRequest, SearchResponse, TorrentDocument,
 };
 use crate::schema::{build_schema, Fields};
+use crate::writer::SharedWriter;
 
 /// All current main-search documents for one torrent, used by the in-process
 /// follow loop to supersede stale classifications atomically.
@@ -37,15 +37,14 @@ pub struct TorrentDocumentReplacement {
 /// gRPC entry point for the search sidecar.
 ///
 /// Cheap to [`Clone`] (tonic clones the service per connection): the index and
-/// reader are `Arc`-backed and the writer is shared behind an `Arc<Mutex<_>>`,
-/// so every clone drives the same single writer.
+/// reader are `Arc`-backed, and every clone drives the same single writer.
 #[derive(Clone)]
 pub struct SearchServer {
     index: Index,
     reader: IndexReader,
     fields: Fields,
     /// Tantivy allows one writer per index; all ingest funnels through this.
-    writer: Arc<Mutex<IndexWriter>>,
+    writer: SharedWriter,
     watermark_epoch: Arc<AtomicI64>,
 }
 
@@ -63,7 +62,7 @@ impl SearchServer {
             index,
             reader,
             fields,
-            writer: Arc::new(Mutex::new(writer)),
+            writer: SharedWriter::new(writer),
             watermark_epoch: Arc::new(AtomicI64::new(0)),
         })
     }
@@ -102,29 +101,26 @@ impl SearchServer {
     /// `info_hash`, then adds the current `torrent_contents` documents for that
     /// torrent. This is the supersession rule the follow contract needs: if a
     /// re-crawl drops a classification row, the stale document is removed even
-    /// though there is no new `doc_id` for it. `deleted_info_hashes` are applied
-    /// after replacements, matching the tombstone phase of the 00024 window.
+    /// though there is no new `doc_id` for it. A torrent that is gone has a
+    /// replacement without documents.
     ///
     /// # Errors
     /// Returns Tantivy write/commit/reload failures.
     pub async fn apply_follow_batch(
         &self,
         replacements: &[TorrentDocumentReplacement],
-        deleted_info_hashes: &[Vec<u8>],
     ) -> tantivy::Result<()> {
-        {
-            let mut writer = self.writer.lock().await;
-            for replacement in replacements {
-                indexer::delete(&writer, &self.fields, &replacement.info_hash);
-                for document in &replacement.documents {
-                    indexer::upsert(&writer, &self.fields, document)?;
+        self.writer
+            .commit(|writer| {
+                for replacement in replacements {
+                    indexer::delete(writer, &self.fields, &replacement.info_hash);
+                    for document in &replacement.documents {
+                        indexer::upsert(writer, &self.fields, document)?;
+                    }
                 }
-            }
-            for info_hash in deleted_info_hashes {
-                indexer::delete(&writer, &self.fields, info_hash);
-            }
-            writer.commit()?;
-        }
+                Ok(())
+            })
+            .await?;
         self.reader.reload()?;
         Ok(())
     }
@@ -139,6 +135,13 @@ impl SearchServer {
     #[must_use]
     pub fn watermark_epoch(&self) -> i64 {
         self.watermark_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Whether the index still takes changes. If not, only a restart helps. Searches go
+    /// on, so the health check still says that it serves.
+    #[must_use]
+    pub fn is_writable(&self) -> bool {
+        self.writer.is_writable()
     }
 }
 
@@ -158,11 +161,10 @@ impl SearchService for SearchServer {
             .document
             .ok_or_else(|| Status::invalid_argument("index_document: missing `document`"))?;
 
-        {
-            let mut writer = self.writer.lock().await;
-            indexer::upsert(&writer, &self.fields, &document).map_err(internal)?;
-            writer.commit().map_err(internal)?;
-        }
+        self.writer
+            .commit(|writer| indexer::upsert(writer, &self.fields, &document))
+            .await
+            .map_err(internal)?;
         // Make the commit visible immediately (OnCommitWithDelay would lag).
         self.reader.reload().map_err(internal)?;
 
@@ -177,27 +179,27 @@ impl SearchService for SearchServer {
         let mut indexed_count: u64 = 0;
         let mut error_count: u64 = 0;
 
-        {
-            // Hold the writer for the whole stream: a backfill is one big batch
-            // and there is only one writer anyway. Commit once at the end.
-            let mut writer = self.writer.lock().await;
-            while let Some(req) = stream.message().await? {
-                match req.document {
-                    Some(document) => match indexer::upsert(&writer, &self.fields, &document) {
-                        Ok(()) => indexed_count += 1,
-                        Err(error) => {
-                            tracing::warn!(%error, "batch_index: skipping document");
-                            error_count += 1;
-                        }
-                    },
-                    None => {
-                        tracing::warn!("batch_index: request without a document");
+        // Hold the writer for the whole stream: a backfill is one big batch
+        // and there is only one writer anyway. Commit once at the end. A stream that
+        // breaks off is rolled back.
+        let transaction = self.writer.begin().await.map_err(internal)?;
+        while let Some(req) = stream.message().await? {
+            let writer = transaction.writer().map_err(internal)?;
+            match req.document {
+                Some(document) => match indexer::upsert(writer, &self.fields, &document) {
+                    Ok(()) => indexed_count += 1,
+                    Err(error) => {
+                        tracing::warn!(%error, "batch_index: skipping document");
                         error_count += 1;
                     }
+                },
+                None => {
+                    tracing::warn!("batch_index: request without a document");
+                    error_count += 1;
                 }
             }
-            writer.commit().map_err(internal)?;
         }
+        transaction.commit().map_err(internal)?;
         self.reader.reload().map_err(internal)?;
 
         Ok(Response::new(BatchIndexResponse {
@@ -217,11 +219,13 @@ impl SearchService for SearchServer {
             ));
         }
 
-        {
-            let mut writer = self.writer.lock().await;
-            indexer::delete(&writer, &self.fields, &info_hash);
-            writer.commit().map_err(internal)?;
-        }
+        self.writer
+            .commit(|writer| {
+                indexer::delete(writer, &self.fields, &info_hash);
+                Ok(())
+            })
+            .await
+            .map_err(internal)?;
         self.reader.reload().map_err(internal)?;
 
         Ok(Response::new(DeleteDocumentResponse { ok: true }))
@@ -277,6 +281,9 @@ mod tests {
         ContentType, DeleteDocumentRequest, HealthCheckRequest, IndexDocumentRequest,
         SearchRequest, TorrentDocument,
     };
+    use crate::schema::{build_schema, Fields};
+    use crate::writer::testing::FlakyDirectory;
+    use std::sync::atomic::Ordering;
     use tonic::Request;
 
     fn doc(info_hash: Vec<u8>, name: &str) -> TorrentDocument {
@@ -372,6 +379,41 @@ mod tests {
         assert_eq!(count(&server).await, 1);
     }
 
+    /// A disk that was full for one commit. Whoever writes next must get what the answer says.
+    #[tokio::test]
+    async fn a_write_after_a_failed_commit_is_not_lost() {
+        let directory = FlakyDirectory::default();
+        let index = tantivy::IndexBuilder::new()
+            .schema(build_schema())
+            .open_or_create(directory.clone())
+            .expect("create the index");
+        crate::index::register_tokenizer(&index);
+        let fields = Fields::from_schema(&index.schema()).expect("fields");
+        let server = SearchServer::new(index, fields).expect("server");
+        let write = |name: &str| {
+            server.index_document(Request::new(IndexDocumentRequest {
+                document: Some(doc(vec![1; 20], name)),
+            }))
+        };
+        write("first").await.expect("the disk has room");
+
+        directory.fails_writes.store(true, Ordering::SeqCst);
+        write("second").await.expect_err("the disk is full");
+        assert_eq!(search_total(&server, "first").await, 1);
+
+        directory.fails_writes.store(false, Ordering::SeqCst);
+        write("third").await.expect("the disk has room again");
+        assert_eq!(count(&server).await, 1);
+        assert_eq!(search_total(&server, "third").await, 1);
+        assert!(server.is_writable());
+
+        directory.fails_writes.store(true, Ordering::SeqCst);
+        directory.fails_reads.store(true, Ordering::SeqCst);
+        write("fourth").await.expect_err("the disk is broken");
+        assert!(!server.is_writable());
+        assert_eq!(search_total(&server, "third").await, 1);
+    }
+
     #[tokio::test]
     async fn index_document_without_document_is_invalid_argument() {
         let server = SearchServer::in_ram().expect("in-ram server");
@@ -403,13 +445,10 @@ mod tests {
         removed.content_id = "removed".to_owned();
 
         server
-            .apply_follow_batch(
-                &[TorrentDocumentReplacement {
-                    info_hash: info_hash.clone(),
-                    documents: vec![kept.clone(), removed],
-                }],
-                &[],
-            )
+            .apply_follow_batch(&[TorrentDocumentReplacement {
+                info_hash: info_hash.clone(),
+                documents: vec![kept.clone(), removed],
+            }])
             .await
             .expect("initial follow batch");
         assert_eq!(count(&server).await, 2);
@@ -419,13 +458,10 @@ mod tests {
         // supersession deletes by torrent-level info_hash before re-adding A;
         // a delete-by-new-doc_ids-only implementation would leave B behind.
         server
-            .apply_follow_batch(
-                &[TorrentDocumentReplacement {
-                    info_hash,
-                    documents: vec![kept],
-                }],
-                &[],
-            )
+            .apply_follow_batch(&[TorrentDocumentReplacement {
+                info_hash,
+                documents: vec![kept],
+            }])
             .await
             .expect("superseding follow batch");
 
