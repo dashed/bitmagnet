@@ -476,7 +476,7 @@ pub(crate) async fn load_live_writer_plan(
     validate_supported_params(params, admission)?;
     let loaded = load_writer_torrents(pool, params).await?;
     let scope = Arc::new(match admission {
-        ProcessTorrentAdmission::Sole { .. } => ResolveScope::sole(),
+        ProcessTorrentAdmission::Sole => ResolveScope::sole(),
         _ => ResolveScope::default(),
     });
     let _stop = StopOnDrop(Arc::clone(&scope));
@@ -542,7 +542,7 @@ fn compose_writer_plan_in(
     validate_supported_params(params, admission)?;
     // The queue's only consumer carves a torrent it cannot reproduce out of
     // the job, as Go fails a single torrent, rather than refuse the job.
-    let carve = matches!(admission, ProcessTorrentAdmission::Sole { .. });
+    let carve = matches!(admission, ProcessTorrentAdmission::Sole);
     let (indexed, carved) = index_or_carve_loaded_torrents(loaded, materializer.is_live(), carve)?;
     reject_unrequested_loaded_torrents(params, indexed.keys().chain(carved.keys()))?;
     let uncarved;
@@ -801,7 +801,7 @@ pub fn validate_supported_params(
     admission: ProcessTorrentAdmission,
 ) -> Result<(), WriterPlanError> {
     let live = match admission {
-        ProcessTorrentAdmission::Organic { .. } | ProcessTorrentAdmission::Sole { .. } => {
+        ProcessTorrentAdmission::Organic { .. } | ProcessTorrentAdmission::Sole => {
             return if !has_organic_workflow(params) {
                 Err(WriterPlanError::OrganicWorkflowUnsupported)
             } else if has_only_boolean_attach_flags(params) {
@@ -2076,7 +2076,7 @@ mod tests {
             runtime.handle().clone(),
         )
         .expect("compile core classifier");
-        let sole = ProcessTorrentAdmission::Sole { max_priority: 0 };
+        let sole = ProcessTorrentAdmission::Sole;
         let compose = |hashes: &[&str], loaded: &[WriterLoadedTorrent], admission| {
             let mut params = supported_params();
             params.info_hashes = hashes

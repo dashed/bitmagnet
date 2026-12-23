@@ -15,18 +15,29 @@ const MAX_RETRIES: Nat;
 const HORIZON: Nat;
 // The worker leaves jobs above this priority to Go.
 const RUST_MAX_PRIORITY: Nat;
-// Go's mode at the start, and whether it runs at all.
+// How each of them runs at the start.
 const START: Mode;
-const GO: Bool;
+const RUST_START: Admission;
+// How often the operator moves Go or the worker during the rollout, or back.
+const MOVES: Nat;
+// An install refuses a move that leaves the queue to a worker that is not sole.
+const GUARDED: Bool;
 // Connections break, and processes restart.
 const FAULTS: Bool;
 // What the design relies on. Each is true in the code, and a `bug_` model turns one off.
 const GO_SKIPS_LOCKED: Bool;
 const RUST_SKIPS_LOCKED: Bool;
 
+// Off: Go runs no handler for the queue (QUEUE_SERVER_DISABLED_QUEUES).
 type Mode =
     | Active
     | Standby
+    | Off
+
+// A sole worker takes every job, and fails what it would refuse beside Go.
+type Admission =
+    | BesideGo
+    | Sole
 
 type Status =
     | Pending
@@ -40,6 +51,8 @@ type Worker =
 
 struct State {
     mode: Mode,
+    admission: Admission,
+    moves: 0..=MOVES,
     // The queue's rows.
     status: Map<Job, Status>,
     priority: Map<Job, 0..=2>,
@@ -63,6 +76,8 @@ impl State {
     action init() -> State {
         State {
             mode: START,
+            admission: RUST_START,
+            moves: 0,
             status: {},
             priority: {},
             retries: {},
@@ -141,7 +156,8 @@ impl State {
 
     fn go_can_claim(self) -> Set<Job> {
         {
-            j for j in self.overdue.keys() if self.overdue[j] >= self.lag()
+            j for j in self.overdue.keys() if self.mode != Off
+            && self.overdue[j] >= self.lag()
             && (GO_SKIPS_LOCKED ==> !(j in self.rust))
         }
     }
@@ -149,7 +165,7 @@ impl State {
     fn rust_can_claim(self) -> Set<Job> {
         {
             j for j in self.overdue.keys() if self.overdue[j] >= 0
-            && self.priority[j] <= RUST_MAX_PRIORITY
+            && (self.admission == Sole || self.priority[j] <= RUST_MAX_PRIORITY)
             && !(j in self.refused)
             && (RUST_SKIPS_LOCKED ==> !(j in self.go))
         }
@@ -178,7 +194,7 @@ impl State {
     }
 
     action go_polls(self) -> State {
-        require GO && self.go == {};
+        require self.go == {};
         let jobs = self.first_of(self.go_can_claim());
         if jobs == {} {
             self
@@ -210,7 +226,7 @@ impl State {
     }
 
     action go_restarts(self, mode: Mode) -> State {
-        require FAULTS && self.go == {} && mode != self.mode;
+        require FAULTS && self.go == {} && self.mode != Off && mode != self.mode;
         Self {
             ..self,
             mode,
@@ -236,12 +252,13 @@ impl State {
         }
     }
 
-    // When TMDB is down the worker refuses the job, so it does not use up a retry.
+    // When TMDB is down the worker refuses the job, so it does not use up a retry. A sole worker has
+    // nobody to leave it to, and fails it as Go does.
     action rust_finishes(self, works: Bool) -> State {
         require self.rust != {};
         let j = one_of(self.rust);
-        if works {
-            self.settle(j, Rust, true)
+        if works || self.admission == Sole {
+            self.settle(j, Rust, works)
         } else {
             Self {
                 ..self,
@@ -271,6 +288,30 @@ impl State {
         }
     }
 
+    // The operator changes Go's settings, which restarts it. No job of its own is running then.
+    action switch_go(self, to: Mode) -> State {
+        require self.moves < MOVES && self.go == {} && to != self.mode;
+        require (GUARDED && to == Off) ==> self.admission == Sole;
+        Self {
+            ..self,
+            mode: to,
+            moves: self.moves + 1,
+        }
+    }
+
+    // .. or the worker's, perhaps in the middle of a job. The old process is killed.
+    action switch_rust(self, to: Admission) -> State {
+        require self.moves < MOVES && to != self.admission;
+        require (GUARDED && to != Sole) ==> self.mode != Off;
+        Self {
+            ..self,
+            admission: to,
+            rust: {},
+            refused: {},
+            moves: self.moves + 1,
+        }
+    }
+
     action go_works(self) -> State {
         any {
             self.go_polls(),
@@ -289,7 +330,8 @@ impl State {
         }
     }
 
-    action next(self) -> State {
+    // Everything but Go.
+    action next_alone(self) -> State {
         any {
             any j: Job,
             priority in {0, 1, 2},
@@ -301,17 +343,41 @@ impl State {
                 self.torrent_arrives(j)
             },
             self.tick(),
-            self.go_works(),
             self.rust_works(),
+            self.rust_loses_its_claim(),
+            self.rust_is_killed(),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.next_alone(),
+            self.go_works(),
             any works: Bool {
                 self.go_loses_its_claim(works)
             },
             any mode in {Active, Standby} {
                 self.go_restarts(mode)
             },
-            self.rust_loses_its_claim(),
-            self.rust_is_killed(),
         }
+    }
+
+    // The rollout and the way back, while jobs come and go.
+    action next_with_moves(self) -> State {
+        any {
+            self.next(),
+            any to in {Active, Standby, Off} {
+                self.switch_go(to)
+            },
+            any to in {BesideGo, Sole} {
+                self.switch_rust(to)
+            },
+        }
+    }
+
+    // Whatever waits, someone will take it: also what is above the bound, or fails.
+    fn every_job_is_in_reach(self) -> Bool {
+        self.overdue.keys() != {} ==> self.mode != Off || self.admission == Sole
     }
 
     fn one_worker_per_job(self) -> Bool {
@@ -358,7 +424,9 @@ model both {
     const HORIZON = 1;
     const RUST_MAX_PRIORITY = 1;
     const START = Active;
-    const GO = true;
+    const RUST_START = BesideGo;
+    const MOVES = 0;
+    const GUARDED = true;
     const FAULTS = true;
     const GO_SKIPS_LOCKED = true;
     const RUST_SKIPS_LOCKED = true;
@@ -422,8 +490,53 @@ model known_limit_a_hung_worker_keeps_its_job {
 // above the priority bound waits for ever.
 model known_limit_the_worker_beside_go_is_not_enough_alone {
     ..every_job_settles_beside_active_go;
-    const GO = false;
+    const START = Off;
     expect = property(State::every_job_settles);
+}
+
+// .. and why it is enough: a sole worker settles every job, at any priority.
+model a_sole_worker_settles_every_job {
+    ..known_limit_the_worker_beside_go_is_not_enough_alone;
+    const RUST_START = Sole;
+    next = State::next_alone;
+    expect = ok;
+}
+
+// With crashes, outages and lost connections it still settles each job once, and written.
+model a_sole_worker_settles_each_job_once {
+    ..both;
+    const START = Off;
+    const RUST_START = Sole;
+    next = State::next_alone;
+}
+
+// The switch itself, there and back, with jobs in flight, crashes and outages.
+model handoff {
+    ..both;
+    const MOVES = 4;
+    next = State::next_with_moves;
+    invariants = [
+        State::one_worker_per_job,
+        State::each_job_settles_once,
+        State::processed_means_written,
+        State::failed_means_out_of_retries,
+        State::every_job_is_in_reach,
+    ];
+}
+
+// .. after which every job settles, wherever the operator stops.
+model every_job_settles_after_a_handoff {
+    ..every_job_settles_beside_active_go;
+    const MOVES = 3;
+    next = State::next_with_moves;
+}
+
+// Go goes off before the worker is sole, or the worker leaves sole before Go is back.
+model bug_unguarded_handoff {
+    ..handoff;
+    const GUARDED = false;
+    invariants = [State::every_job_is_in_reach];
+    expect = invariant(State::every_job_is_in_reach);
 }
 
 // What the tests below steer the real code through.
@@ -446,23 +559,73 @@ test both_workers {
     strategy = random;
 }
 
+// Rollout step 6: Go is off, and the real worker is sole.
+model driven_alone {
+    ..driven;
+    const START = Off;
+    const RUST_START = Sole;
+    next = State::next_alone;
+}
+
+test sole_worker {
+    ..both_workers;
+    model = driven_alone;
+    args = ["sole"];
+}
+
+// The worker that runs beside Go is not enough: it leaves the jobs above its priority bound, and
+// the ones it refuses.
+test bug_not_sole {
+    ..sole_worker;
+    args = ["sole", "ignores-sole"];
+    expect = diverges;
+}
+
+// The rollout from step 5 on, and back: Go goes on standby, the worker goes sole, Go goes off, in
+// any order that the guards allow, while the real workers have jobs in hand.
+model driven_handoff {
+    ..handoff;
+    const LAG = 3;
+    const HORIZON = 3;
+    const MOVES = 6;
+}
+
+test handoff {
+    ..both_workers;
+    model = driven_handoff;
+}
+
+// The deployment asks for a sole worker, and the worker does not listen:
+test bug_worker_ignores_sole {
+    ..handoff;
+    args = ["beside-go", "ignores-sole"];
+    expect = diverges;
+}
+
+// .. or it turns Go's handler off, and Go does not:
+test bug_go_ignores_off {
+    ..handoff;
+    args = ["beside-go", "ignores-off"];
+    expect = diverges;
+}
+
 // Misconfigured on purpose, so the test must fail. Go's lag one tick short:
 test bug_short_lag {
     ..both_workers;
-    args = ["short-lag"];
+    args = ["beside-go", "short-lag"];
     expect = diverges;
 }
 
 // A worker with a higher priority bound takes jobs that are Go's alone:
 test bug_high_priority_bound {
     ..both_workers;
-    args = ["high-priority-bound"];
+    args = ["beside-go", "high-priority-bound"];
     expect = diverges;
 }
 
 // A worker that remembers no refusal claims the refused job again:
 test bug_forgets_refusals {
     ..both_workers;
-    args = ["forgets-refusals"];
+    args = ["beside-go", "forgets-refusals"];
     expect = diverges;
 }
