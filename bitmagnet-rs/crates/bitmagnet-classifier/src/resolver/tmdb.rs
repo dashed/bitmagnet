@@ -595,11 +595,27 @@ const SOURCE_TVDB: &str = "tvdb";
 /// Go propagates this as a hard error out of the transformer, which becomes an
 /// `error` outcome for the classification — NOT an unmatched fallthrough — so it
 /// is modelled as an error here too.
+///
+/// The text is Go's `time.ParseError`, since it ends up in the job's error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("invalid TMDB date {value:?}: {reason}")]
+#[error("parsing time {}{detail}", go_time_quote(value))]
 pub struct DateParseError {
     pub value: String,
-    pub reason: &'static str,
+    detail: String,
+}
+
+/// Go `time.quote`, which escapes every byte outside printable ASCII.
+fn go_time_quote(value: &str) -> String {
+    let mut quoted = String::from("\"");
+    for byte in value.bytes() {
+        match byte {
+            b'"' | b'\\' => quoted.extend(['\\', char::from(byte)]),
+            b' '..=0x7f => quoted.push(char::from(byte)),
+            _ => quoted.push_str(&format!("\\x{byte:02x}")),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Go `model.NewDateFromIsoString` — `time.Parse` with the layout `2006-01-02`.
@@ -609,41 +625,49 @@ pub struct DateParseError {
 /// does the same. Accepting a date Go rejects would attach content Go errored
 /// on, which is a divergence the tape cannot see — the tape records the API
 /// response, and both sides decode the same bytes.
+///
+/// It also stops at the same error as Go: the month's range is checked as soon
+/// as it is read, the day's only once nothing follows it.
 fn parse_iso_date(value: &str) -> Result<Date, DateParseError> {
-    let invalid = |reason| DateParseError {
+    let invalid = |detail: String| DateParseError {
         value: value.to_owned(),
-        reason,
+        detail,
     };
-
-    let bytes = value.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return Err(invalid("expected exactly YYYY-MM-DD"));
+    let mut rest = value;
+    let mut fields = [0_u16; 3];
+    for (field, (separator, layout)) in [("", "2006"), ("-", "01"), ("-", "02")]
+        .into_iter()
+        .enumerate()
+    {
+        let cannot_parse = |rest: &str, part: &str| {
+            invalid(format!(
+                " as \"2006-01-02\": cannot parse {} as \"{part}\"",
+                go_time_quote(rest)
+            ))
+        };
+        rest = rest
+            .strip_prefix(separator)
+            .ok_or_else(|| cannot_parse(rest, separator))?;
+        // `str::parse` would accept a leading `+`; the layout's digits do not.
+        let digits = rest
+            .get(..layout.len())
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .ok_or_else(|| cannot_parse(rest, layout))?;
+        fields[field] = digits.parse().map_err(|_| cannot_parse(rest, layout))?;
+        rest = &rest[layout.len()..];
+        if field == 1 && !(1..=12).contains(&fields[1]) {
+            return Err(invalid(": month out of range".to_owned()));
+        }
     }
-
-    // `str::parse` would accept a leading `+`; the layout's digit fields do not.
-    let digits = |range: std::ops::Range<usize>| {
-        bytes[range.clone()]
-            .iter()
-            .all(u8::is_ascii_digit)
-            .then(|| value[range].parse::<u16>().ok())
-            .flatten()
-    };
-
-    let (Some(year), Some(month), Some(day)) = (digits(0..4), digits(5..7), digits(8..10)) else {
-        return Err(invalid("expected exactly YYYY-MM-DD"));
-    };
-
-    let month = u8::try_from(month).map_err(|_| invalid("month out of range"))?;
-    let day = u8::try_from(day).map_err(|_| invalid("day out of range"))?;
-
-    if month == 0 || month > 12 {
-        return Err(invalid("month out of range"));
+    if !rest.is_empty() {
+        return Err(invalid(format!(": extra text: {}", go_time_quote(rest))));
     }
-
+    let [year, month, day] = fields;
+    // Both have two digits.
+    let (month, day) = (month as u8, day as u8);
     if day == 0 || day > days_in_month(year, month) {
-        return Err(invalid("day out of range"));
+        return Err(invalid(": day out of range".to_owned()));
     }
-
     Ok(Date { year, month, day })
 }
 
@@ -901,6 +925,61 @@ pub fn external_source(content_type: ContentType, source: &str) -> Option<&'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go's own answers: `time.Parse("2006-01-02", value)`.
+    #[test]
+    fn a_bad_date_has_gos_error() {
+        for (value, error) in [
+            (
+                "1999-13-45",
+                r#"parsing time "1999-13-45": month out of range"#,
+            ),
+            (
+                "1999-00-10",
+                r#"parsing time "1999-00-10": month out of range"#,
+            ),
+            (
+                "1999-02-30",
+                r#"parsing time "1999-02-30": day out of range"#,
+            ),
+            (
+                "1999-01-00",
+                r#"parsing time "1999-01-00": day out of range"#,
+            ),
+            (
+                "1999",
+                r#"parsing time "1999" as "2006-01-02": cannot parse "" as "-""#,
+            ),
+            (
+                "1999-1-02",
+                r#"parsing time "1999-1-02" as "2006-01-02": cannot parse "1-02" as "01""#,
+            ),
+            (
+                "1999-01-2",
+                r#"parsing time "1999-01-2" as "2006-01-02": cannot parse "2" as "02""#,
+            ),
+            (
+                "+999-01-02",
+                r#"parsing time "+999-01-02" as "2006-01-02": cannot parse "+999-01-02" as "2006""#,
+            ),
+            (
+                "é999-01-02",
+                r#"parsing time "\xc3\xa9999-01-02" as "2006-01-02": cannot parse "\xc3\xa9999-01-02" as "2006""#,
+            ),
+            (
+                "1999-01-02T00",
+                r#"parsing time "1999-01-02T00": extra text: "T00""#,
+            ),
+            (
+                "\"x",
+                r#"parsing time "\"x" as "2006-01-02": cannot parse "\"x" as "2006""#,
+            ),
+        ] {
+            let parsed = parse_iso_date(value).map_err(|error| error.to_string());
+            assert_eq!(parsed, Err(error.to_owned()), "{value}");
+        }
+        assert_eq!(parse_iso_date("0000-01-01").map(|date| date.year), Ok(0));
+    }
 
     /// An absent `external_ids` (no `append_to_response`) must decode to the
     /// zero value, as Go's `encoding/json` does — not fail.
