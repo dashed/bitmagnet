@@ -1,0 +1,496 @@
+// What a process_torrent job leaves behind when one of its commits fails, or succeeds and the
+// worker never gets the reply. `spock test` picks how each commit ends, and the real sole worker
+// makes them on PostgreSQL (drive-lost-replies.sh, tests/worker_pg/lost_replies.rs).
+//
+// A job has up to four commits, each on its own: it publishes a retry job for the torrents that
+// failed, writes the filter of blocked torrents, persists the rest, and settles. The worker can't
+// tell a commit that failed from one whose reply was lost: its connection is gone either way.
+//
+// sole_settlement.spock has what this leaves out: splitting, refused hints, a retry job that is
+// published late. A job here has a torrent to classify beside each one to delete, since a job that
+// only deletes is a matter of its own.
+//
+// Code: bitmagnet-processor writer_plan.rs (persist_writer_plan), persist.rs, worker.rs,
+// bitmagnet-queue claim.rs, and bitmagnet-blocking (block, flush_locked).
+
+type Torrent;
+
+const MAX_RETRIES: Nat;
+// Jobs that a producer queues.
+const PRODUCED: Nat;
+// Commits that fail or go unheard, and workers that are killed.
+const FAULTS: Nat;
+// What the worker makes of a commit whose reply it did not get, and of one that it did.
+const TAKES_SILENCE_FOR_SUCCESS: Bool;
+const TAKES_SUCCESS_FOR_SILENCE: Bool;
+
+// Plain: it is classified. Banned: the classifier deletes it. Gone: the database hasn't got it.
+type Kind =
+    | Plain
+    | Banned
+    | Gone
+
+type End =
+    | Acknowledged
+    // The connection broke before the server got the COMMIT.
+    | RolledBack
+    // The server committed, and the connection broke before the reply arrived.
+    | ReplyLost
+
+// The commit that the worker is about to make.
+type At =
+    | Idle
+    | Publishing
+    | Flushing
+    | Persisting
+    // Settling the job as processed, or as failed: for now, or for good.
+    | Completing
+    | Failing
+
+// What the worker reported when its last poll ended.
+type Report =
+    | Nothing
+    | Settled
+    | Error
+
+struct State {
+    torrent: Map<Torrent, Kind>,
+    // The torrents that are classified, and those that a worker deleted.
+    written: Set<Torrent>,
+    deleted: Set<Torrent>,
+    // The active jobs, by the torrents they name, with the runs that failed so far. Then how
+    // many jobs for the same torrents have ended.
+    jobs: Map<Set<Torrent>, 0..=MAX_RETRIES>,
+    processed: Map<Set<Torrent>, Nat>,
+    failed: Map<Set<Torrent>, Nat>,
+    at: At,
+    claimed: Set<Torrent>,
+    report: Report,
+    // The persisted filter, and the hashes that the worker still has to add to it. It does that
+    // at its first block, and then only every 5 minutes, which is after the end of a run here.
+    filter: Set<Torrent>,
+    buffer: Set<Torrent>,
+    has_flushed: Bool,
+    produced: 0..=PRODUCED,
+    faults: 0..=FAULTS,
+    // Only rules read these. The torrents that some job named:
+    #wanted: Set<Torrent>,
+    // the faults before the worker's last claim:
+    #faults_before: Nat,
+    // the torrents of jobs that failed a run in which nothing went wrong:
+    #let_down: Set<Torrent>,
+    // and the hashes that were only in a killed worker's memory.
+    #forgotten: Set<Torrent>,
+}
+
+fn one_more(counts: Map<Set<Torrent>, Nat>, job: Set<Torrent>) -> Map<Set<Torrent>, Nat> {
+    counts.update(job, if job in counts.keys() { counts[job] + 1 } else { 1 })
+}
+
+impl State {
+    action init() -> State {
+        let torrent = one_of(maps({t for t: Torrent}, {Plain, Banned, Gone}));
+        State {
+            torrent,
+            written: {},
+            deleted: {},
+            jobs: {},
+            processed: {},
+            failed: {},
+            at: Idle,
+            claimed: {},
+            report: Nothing,
+            filter: {},
+            buffer: {},
+            has_flushed: false,
+            produced: 0,
+            faults: 0,
+            #wanted: {},
+            #faults_before: 0,
+            #let_down: {},
+            #forgotten: {},
+        }
+    }
+
+    fn are(self, kind: Kind, job: Set<Torrent>) -> Set<Torrent> {
+        {t for t in job if self.torrent[t] == kind}
+    }
+
+    action enqueue(self, job: Set<Torrent>) -> State {
+        require self.at == Idle && self.produced < PRODUCED;
+        require job != {} && !(job in self.jobs.keys());
+        require self.are(Banned, job) == {} || self.are(Plain, job) != {};
+        Self {
+            ..self,
+            jobs: self.jobs.update(job, 0),
+            produced: self.produced + 1,
+            #wanted: self.#wanted | job,
+        }
+    }
+
+    // The crawler finds a torrent that a job may have asked for already.
+    action arrive(self, t: Torrent) -> State {
+        require self.at == Idle && self.torrent[t] == Gone && !(t in self.deleted);
+        Self {
+            ..self,
+            torrent: self.torrent.update(t, Plain),
+        }
+    }
+
+    // The worker claims a job that is due, and works up to its first commit.
+    action poll(self, job: Set<Torrent>) -> State {
+        require self.at == Idle && job in self.jobs.keys();
+        let polled = Self {
+            ..self,
+            claimed: job,
+            report: Nothing,
+            #faults_before: self.faults,
+        };
+        if self.are(Gone, job) == {} {
+            polled.block()
+        } else if self.are(Gone, job) == job {
+            polled.fail()
+        } else {
+            Self {
+                ..polled,
+                at: Publishing,
+            }
+        }
+    }
+
+    fn block(self) -> State {
+        let banned = self.are(Banned, self.claimed);
+        Self {
+            ..self,
+            at: if banned != {} && !self.has_flushed { Flushing } else { Persisting },
+            buffer: self.buffer | banned,
+        }
+    }
+
+    fn fail(self) -> State {
+        Self {
+            ..self,
+            at: Failing,
+        }
+    }
+
+    // Whether the worker takes the commit for done.
+    fn believes(self, end: End) -> Bool {
+        if end == Acknowledged { !TAKES_SUCCESS_FOR_SILENCE } else { TAKES_SILENCE_FOR_SUCCESS }
+    }
+
+    action ends(self, end: End) -> State {
+        require end == Acknowledged || self.faults < FAULTS;
+        Self {
+            ..self,
+            faults: if end == Acknowledged { self.faults } else { self.faults + 1 },
+        }
+    }
+
+    // The missing torrents get a job of their own, unless it is active already.
+    action publish(self, end: End) -> State {
+        require self.at == Publishing;
+        let s = self.ends(end);
+        let retry = s.are(Gone, s.claimed);
+        let left = if end == RolledBack || retry in s.jobs.keys() {
+            s
+        } else {
+            Self {
+                ..s,
+                jobs: s.jobs.update(retry, 0),
+            }
+        };
+        if left.believes(end) { left.block() } else { left.fail() }
+    }
+
+    fn delete(self, torrents: Set<Torrent>) -> State {
+        let gone = {t for t in torrents if self.torrent[t] != Gone};
+        Self {
+            ..self,
+            torrent: {t -> if t in gone { Gone } else { self.torrent[t] } for t: Torrent},
+            written: self.written - gone,
+            deleted: self.deleted | gone,
+        }
+    }
+
+    // The flush deletes the torrents that it blocks.
+    action flush(self, end: End) -> State {
+        require self.at == Flushing;
+        let s = self.ends(end);
+        let left = if end == RolledBack {
+            s
+        } else {
+            Self {
+                ..s.delete(s.buffer),
+                filter: s.filter | s.buffer,
+            }
+        };
+        if left.believes(end) {
+            Self {
+                ..left,
+                at: Persisting,
+                buffer: {},
+                has_flushed: true,
+            }
+        } else {
+            left.fail()
+        }
+    }
+
+    action persist(self, end: End) -> State {
+        require self.at == Persisting;
+        let s = self.ends(end);
+        let left = if end == RolledBack {
+            s
+        } else {
+            Self {
+                ..s.delete(s.are(Banned, s.claimed)),
+                written: s.written | s.are(Plain, s.claimed),
+            }
+        };
+        if left.believes(end) {
+            Self {
+                ..left,
+                at: Completing,
+            }
+        } else {
+            left.fail()
+        }
+    }
+
+    fn settled(self) -> State {
+        let job = self.claimed;
+        if self.at == Completing {
+            Self {
+                ..self,
+                jobs: self.jobs.remove(job),
+                processed: one_more(self.processed, job),
+            }
+        } else if self.jobs[job] < MAX_RETRIES {
+            Self {
+                ..self,
+                jobs: self.jobs.update(job, self.jobs[job] + 1),
+            }
+        } else {
+            Self {
+                ..self,
+                jobs: self.jobs.remove(job),
+                failed: one_more(self.failed, job),
+            }
+        }
+    }
+
+    // The claim ends with it. If it rolls back, the job is as it was before.
+    action settle(self, end: End) -> State {
+        require self.at in {Completing, Failing};
+        let s = self.ends(end);
+        let left = if end == RolledBack { s } else { s.settled() };
+        let nothing_wrong = self.faults == self.#faults_before
+        && self.are(Gone, self.claimed) != self.claimed;
+        Self {
+            ..left,
+            at: Idle,
+            claimed: {},
+            report: if s.believes(end) { Settled } else { Error },
+            #let_down:
+                if self.at == Failing && nothing_wrong {
+                    self.#let_down | self.claimed
+                } else {
+                    self.#let_down
+                },
+        }
+    }
+
+    // The worker is killed, and another one starts.
+    action kill(self) -> State {
+        require self.faults < FAULTS && (self.at != Idle || self.buffer != {});
+        Self {
+            ..self,
+            at: Idle,
+            claimed: {},
+            report: Nothing,
+            buffer: {},
+            has_flushed: false,
+            faults: self.faults + 1,
+            #forgotten: self.#forgotten | self.buffer,
+        }
+    }
+
+    action commit(self, end: End) -> State {
+        any { self.publish(end), self.flush(end), self.persist(end), self.settle(end) }
+    }
+
+    action work(self) -> State {
+        any {
+            any job in self.jobs.keys() {
+                self.poll(job)
+            },
+            self.commit(Acknowledged),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.work(),
+            any end in {RolledBack, ReplyLost} {
+                self.commit(end)
+            },
+            self.kill(),
+            any job in {t for t: Torrent}.subsets() {
+                self.enqueue(job)
+            },
+            any t: Torrent {
+                self.arrive(t)
+            },
+        }
+    }
+
+    // A torrent that a job named is classified, deleted, in an active job, or named by a failed
+    // one.
+    fn nothing_is_lost(self) -> Bool {
+        all t in self.#wanted {
+            t in self.written
+            || t in self.deleted
+            || exists job in self.jobs.keys() | self.failed.keys() {
+                t in job
+            }
+        }
+    }
+
+    // A run fails because of a fault, or because none of the job's torrents is there. A job has
+    // MAX_RETRIES + 1 runs before it fails for good.
+    fn no_run_fails_for_nothing(self) -> Bool {
+        self.#let_down == {}
+    }
+
+    // Only a kill forgets a hash, never a lost reply.
+    fn deletions_are_blocked(self) -> Bool {
+        self.deleted <= self.filter | self.buffer | self.#forgotten
+    }
+
+    fn no_deleted_torrent_fails(self) -> Bool {
+        all job in self.failed.keys() {
+            job & self.deleted == {}
+        }
+    }
+
+    fn jobs_end() -> Temporal {
+        always(eventually(fn(s: State) { s.jobs == {} && s.at == Idle }))
+    }
+}
+
+model lost_replies {
+    type Torrent = {a, b, c};
+    const MAX_RETRIES = 2;
+    const PRODUCED = 1;
+    const FAULTS = 3;
+    const TAKES_SILENCE_FOR_SUCCESS = false;
+    const TAKES_SUCCESS_FOR_SILENCE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::nothing_is_lost,
+        State::no_run_fails_for_nothing,
+        State::deletions_are_blocked,
+    ];
+    symmetry = [Torrent];
+    deadlock = false;
+}
+
+model jobs_end_once_faults_stop {
+    ..lost_replies;
+    const FAULTS = 2;
+    symmetry = [];
+    invariants = [];
+    properties = [State::jobs_end];
+    fairness = [weakly_fair(fn(s: State) { s.work() })];
+}
+
+// A worker that forgets the retry. If the commit had failed, its torrents are in no job.
+model bug_takes_silence_for_success {
+    ..lost_replies;
+    const TAKES_SILENCE_FOR_SUCCESS = true;
+    expect = invariant(State::nothing_is_lost);
+}
+
+// A worker that finds every reply unclear redoes good jobs until they fail, without any fault.
+model bug_takes_success_for_silence {
+    ..lost_replies;
+    const FAULTS = 0;
+    const TAKES_SUCCESS_FOR_SILENCE = true;
+    expect = invariant(State::no_run_fails_for_nothing);
+}
+
+// A job that runs again after it has deleted a torrent finds it missing, and puts it into a retry
+// job, which fails. Nothing is lost, but the failed row names a torrent that is gone on purpose.
+// Go does this too.
+model known_limit_a_deleted_torrent_fails {
+    ..lost_replies;
+    const FAULTS = 1;
+    invariants = [State::no_deleted_torrent_fails];
+    expect = invariant(State::no_deleted_torrent_fails);
+}
+
+model without_a_fault_no_deleted_torrent_fails {
+    ..known_limit_a_deleted_torrent_fails;
+    const FAULTS = 0;
+    expect = ok;
+}
+
+test real_worker {
+    model = lost_replies;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-lost-replies.sh";
+    // A seed picks what each torrent is, so these have every mix twice.
+    seeds = 54;
+    steps = 40;
+    strategy = random;
+}
+
+// Broken on purpose, so the tests must fail. A worker that takes a commit whose reply is missing
+// for done:
+test bug_real_worker_takes_silence_for_success {
+    ..real_worker;
+    args = ["takes-silence-for-success"];
+    expect = diverges;
+}
+
+// One that takes no reply for an answer:
+test bug_real_worker_takes_success_for_silence {
+    ..real_worker;
+    args = ["takes-success-for-silence"];
+    expect = diverges;
+}
+
+// A database that has committed what the run calls rolled back:
+test bug_a_failed_commit_is_there {
+    ..real_worker;
+    args = ["commits-what-failed"];
+    expect = diverges;
+}
+
+// The real worker must not fit the broken designs either.
+model takes_silence_for_success {
+    ..lost_replies;
+    const TAKES_SILENCE_FOR_SUCCESS = true;
+    invariants = [];
+}
+
+test forgets_no_retry {
+    ..real_worker;
+    model = takes_silence_for_success;
+    expect = diverges;
+}
+
+model takes_success_for_silence {
+    ..lost_replies;
+    const TAKES_SUCCESS_FOR_SILENCE = true;
+    invariants = [];
+}
+
+test believes_a_reply {
+    ..real_worker;
+    model = takes_success_for_silence;
+    expect = diverges;
+}

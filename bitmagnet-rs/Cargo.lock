@@ -1141,6 +1141,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bitmagnet-blocking",
+ "bitmagnet-bloom",
  "bitmagnet-classifier",
  "bitmagnet-common",
  "bitmagnet-content-search",
