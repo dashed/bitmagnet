@@ -1607,12 +1607,23 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     )
     .with_progress_metrics(progress);
     let liveness = stalling.liveness();
+    // The check names the claimed job.
+    let named = format!("ok: job {id}, ");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let observe = async {
         wait_until_a_handler_is_stalled(&pool).await;
+        // For as long as the job is the one it names, however slowly this runs.
+        let since = std::time::Instant::now();
         let mut stalled = Vec::new();
-        for _ in 0..50 {
-            stalled.push(liveness.check());
+        let mut live_for = Duration::ZERO;
+        loop {
+            let check = liveness.check();
+            let names_it = check.as_ref().is_ok_and(|text| text.starts_with(&named));
+            stalled.push(check);
+            if !names_it {
+                break;
+            }
+            live_for = since.elapsed();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // The timeout fails the job, and it settles as a retry.
@@ -1626,9 +1637,9 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let after = liveness.check();
         stop.send(()).expect("worker is still running");
-        (stalled, after)
+        (stalled, live_for, after)
     };
-    let ((), (stalled, after)) = tokio::time::timeout(Duration::from_secs(20), async {
+    let ((), (stalled, live_for, after)) = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(
             stalling.run_until(async {
                 let _ = stopped.await;
@@ -1638,13 +1649,10 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     })
     .await
     .expect("the stalled job times out and the worker stops");
-    // The check names the claimed job.
-    let named = format!("ok: job {id}, ");
+    assert!(stalled.iter().all(Result::is_ok), "{stalled:?}");
     assert!(
-        stalled
-            .iter()
-            .all(|check| check.as_ref().is_ok_and(|text| text.starts_with(&named))),
-        "{stalled:?}"
+        live_for > Duration::from_millis(100) + slack,
+        "live for {live_for:?}: {stalled:?}"
     );
     assert!(after.is_ok(), "{after:?}");
     let row = job_row(&pool, &id).await;
