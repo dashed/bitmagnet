@@ -144,6 +144,37 @@ The model leaves out changed flags and pages that overlap only in part. Those gi
 fingerprints, so they don't conflict. A torrent that arrives between the two batches shifts the pages
 after it, so Go's limit matters most when a request is repeated soon.
 
+### Driving the real batch worker
+
+For each step that `spock test` picks from the `driven` models, `drive-batch-worker.sh` has the real
+code take it, on a copy of the migrated database:
+
+- **The batch jobs:** the program `bitmagnet-process-torrent-batch`, in a process of its own. A
+  trigger in the copy holds it between its insert and its settle. From there a step lets it settle, or
+  kills it with SIGKILL.
+- **The page jobs:** the queue's own claim and settle. The handler is a stand-in that only reads the
+  torrents, so the driver can see whether a job started after a request.
+- **A failed insert:** a trigger raises an error, and the worker's own retry follows.
+
+The driver decides which job is due, by moving `run_after`. After every step it reads the state back:
+each batch job with its failures, each page's payload, flags and priority, which rows are locked, and
+whether an insert changed a job that was waiting. Every state must also satisfy `nothing_is_dropped`.
+
+A test passes the model's bounds to the driver (`kills=1 failures=1`), because the real worker has
+none. Spock also asks for steps that the model forbids, one in ten, and the worker must refuse them.
+
+`bug_strict_insert` is the insert as it was before migration 37, and `bug_resets_active` starts a
+waiting job over. Both must fail. `known_limit_a_running_job_is_enough_for_real` shows in the real
+worker what skipping gives up.
+
+```sh
+export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
+spock test docs/dev/rust-rewrite/spec/batch_queue.spock
+```
+
+The worker polls once a second, so a run takes about 7 seconds. Groups of seeds can run at the same
+time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
+
 ## The worker's loop
 
 `worker_loop/WorkerLoop.tla` models what the worker does between and around jobs: polls, the
@@ -288,6 +319,8 @@ longer needed. The model has two limits to keep in mind:
   jobs all succeed. Their driven runs interleave whole steps: a claim, the work and a settle. TMDB knows no title there, and "down"
   is an error that the driver returns. In the model, a worker that hangs keeps its job locked. Its
   10-minute job timeout, which the model leaves out, ends that.
+- `batch_queue.spock` has two batches over the same four pages, and one batch worker. Its driven runs
+  kill the worker between its insert and its settle, not in the middle of a statement.
 - Only `queue_standby.spock` and `both_workers.spock` have time, in whole ticks. Whether 15 minutes is the right lag is not
   modelled.
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist never

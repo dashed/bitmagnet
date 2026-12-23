@@ -53,6 +53,12 @@ ephyra = "=0.0.1"
 # Captures the abstain guard's log lines, which the parity harness reads.
 tracing-subscriber.workspace = true
 
+# A program that `spock test` talks to on stdin and stdout.
+[[test]]
+name = "batch_drive"
+path = "tests/batch_drive.rs"
+harness = false
+
 [[bin]]
 name = "bitmagnet-ingest-shadow"
 path = "src/bin/bitmagnet-ingest-shadow.rs"
