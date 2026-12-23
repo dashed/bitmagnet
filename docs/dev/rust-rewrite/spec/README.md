@@ -482,8 +482,8 @@ export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhos
 spock test docs/dev/rust-rewrite/spec/index_follow.spock
 ```
 
-The database must be migrated. The driver empties it, and takes no other name. It must not run as root,
-who can write to any file.
+The database must be migrated. Each driver works in a copy of its own, so the tests can run at the
+same time. A driver must not run as root, who can write to any file.
 
 `bitmagnet-search/tests/follow_pg` runs the real loop on PostgreSQL, with an index on disk:
 
@@ -508,6 +508,13 @@ cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
 - **A deletion that is pruned before a follower reads it** leaves its documents in that index.
   `bitmagnet-parquet merge-base` prunes, and does not look at the followers' watermarks.
 - **A change to `content` alone,** such as a new title, is not followed.
+- **An index whose rollback fails too** takes no more changes until its server is restarted. Searches
+  go on, so the main server still reports that it serves. Its gauge `search_writable` is 0, its
+  watermark ages, and Go turns to PostgreSQL after `SEARCH_MAX_STALENESS`. The path server's health
+  check has `writable`.
+- **A main index written by an older image** may lack documents. If a commit ever failed there and the
+  server kept running, rebuild the index with the backfill. The error is in the server's log if the
+  follower made the commit, and in Go's if Go did.
 
 `search_follow_watermark_age_seconds` shows the main index's lag, and both health checks have the
 watermark. A backlog drains by itself. To apply changes again, stop the server and write an older

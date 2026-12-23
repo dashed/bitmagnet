@@ -178,11 +178,17 @@ fn register_search_metrics(metrics_enabled: bool, server: &SearchServer) {
     if !metrics_enabled {
         return;
     }
-    let server = server.clone();
+    let followed = server.clone();
     register_computed_gauge(
         "search_follow_watermark_age_seconds",
         "Seconds since the main-search follow watermark.",
-        move || watermark_age_seconds(current_epoch(), server.watermark_epoch()),
+        move || watermark_age_seconds(current_epoch(), followed.watermark_epoch()),
+    );
+    let written = server.clone();
+    register_computed_gauge(
+        "search_writable",
+        "1 while the main-search index takes changes, 0 once only a restart helps.",
+        move || f64::from(u8::from(written.is_writable())),
     );
 }
 
@@ -311,6 +317,7 @@ mod tests {
         server.set_watermark_epoch(0);
         let second = metric_value(&gather_text(), METRIC_NAME);
         assert!(second > 1_000_000_000.0, "the updated atomic is re-read");
+        assert_eq!(metric_value(&gather_text(), "search_writable"), 1.0);
     }
 
     fn metric_value(text: &str, name: &str) -> f64 {

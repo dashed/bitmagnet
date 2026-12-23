@@ -136,6 +136,13 @@ impl SearchServer {
     pub fn watermark_epoch(&self) -> i64 {
         self.watermark_epoch.load(Ordering::Relaxed)
     }
+
+    /// Whether the index still takes changes. If not, only a restart helps. Searches go
+    /// on, so the health check still says that it serves.
+    #[must_use]
+    pub fn is_writable(&self) -> bool {
+        self.writer.is_writable()
+    }
 }
 
 /// Map a Tantivy error into a gRPC internal-error status.
@@ -397,6 +404,13 @@ mod tests {
         directory.fails_writes.store(false, Ordering::SeqCst);
         write("third").await.expect("the disk has room again");
         assert_eq!(count(&server).await, 1);
+        assert_eq!(search_total(&server, "third").await, 1);
+        assert!(server.is_writable());
+
+        directory.fails_writes.store(true, Ordering::SeqCst);
+        directory.fails_reads.store(true, Ordering::SeqCst);
+        write("fourth").await.expect_err("the disk is broken");
+        assert!(!server.is_writable());
         assert_eq!(search_total(&server, "third").await, 1);
     }
 
