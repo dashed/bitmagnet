@@ -1093,6 +1093,9 @@ jobs:
       # These #[ignore]d tests connect to migrated, sentinel-named writer
       # databases. They truncate and seed tables, so both remain disposable.
       - name: Run live-PG (ignored) tests
+        env:
+          # worker_pg's sole-mode tests record their runs here.
+          SPOCK_TRACE_DIR: ${{ runner.temp }}/spock-traces
         run: |
           cargo test -p bitmagnet-db -- --ignored
           cargo test -p bitmagnet-dht-crawler --test pipeline_pg -- --ignored --test-threads=1
@@ -1100,6 +1103,12 @@ jobs:
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
+      - name: Check the Spock models, and the worker's recorded runs against them
+        working-directory: ${{ github.workspace }}
+        run: |
+          npm install --global spock-cli@0.18.0
+          spock check docs/dev/rust-rewrite/spec
+          docs/dev/rust-rewrite/spec/check-traces.sh "$RUNNER_TEMP/spock-traces"
       - name: Run GraphQL PostgreSQL read parity
         working-directory: ${{ github.workspace }}
         run: |
