@@ -230,6 +230,26 @@ class Verdict(unittest.TestCase):
         self.assertEqual(list(campaigns.from_test_binary("importer.test", go)), [
             ("test importer.test::TestA", "ok", ""), ("test importer.test::TestB", "skipped", "")])
 
+    def test_a_driver_without_a_report_does_not_hide_the_others(self):
+        passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
+        listed = [{"spec": "s.spock", "name": name, "entry": "drive-a.sh"} for name in ("b", "a")]
+        with tempfile.TemporaryDirectory() as scratch:
+            spock = Path(scratch) / "spock"
+            spock.write_text(f"""#!/bin/sh
+case "$*" in
+  *--list*) echo '{json.dumps(listed)}' ;;
+  *"--test a "*) echo '{json.dumps([passes | {"name": "a"}])}' ;;
+  *) exit 150 ;;
+esac
+""")
+            spock.chmod(0o755)
+            (Path(scratch) / "drive-b.sh").touch()
+            with mock.patch.multiple(campaigns, SPEC=Path(scratch), SPOCK=spock):
+                results, broken = campaigns.collect(campaigns.drivers())
+        self.assertEqual([result[:2] for result in results], [("driver s::a", "ok in 300 runs")])
+        self.assertIn("no `test` block starts drive-b.sh; ", broken[0])
+        self.assertIn("s.spock --test b --json` gave no report (exit 150)", broken[0])
+
     def test_a_line_taken_out_or_changed_shows(self):
         def git(*command):
             identity = ("-c", "user.name=t", "-c", "user.email=t@example.com")

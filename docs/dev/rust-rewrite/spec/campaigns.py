@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SPEC = Path(__file__).resolve().parent
@@ -211,12 +212,24 @@ def traces():
 
 
 def drivers():
-    report = run(SPOCK, "test", "--json", str(SPEC), verdicts=(1,))
-    yield from from_spock_test(report)
-    started = {Path(test["entry"]).name for test in json.loads(report)}
-    for script in sorted(SPEC.glob("drive-*.sh")):
-        if script.name not in started:
-            raise NoVerdict(f"no `test` block starts {script.name}")
+    tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
+    started = {Path(test["entry"]).name for test in tests}
+    broken = [f"no `test` block starts {script.name}"
+              for script in sorted(SPEC.glob("drive-*.sh")) if script.name not in started]
+
+    def drive(test):
+        return run(SPOCK, "test", test["spec"], "--test", test["name"], "--json", verdicts=(1,))
+
+    # Each driver has a database of its own and waits for what it needs to see, not for a time. So
+    # they can run at once, and a machine that is too slow gives an error and no other verdict.
+    with ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
+        for report in [pool.submit(drive, test) for test in tests]:
+            try:
+                yield from from_spock_test(report.result())
+            except NoVerdict as error:
+                broken.append(str(error))
+    if broken:
+        raise NoVerdict("; ".join(broken))
 
 
 # The list, and the comparison.
