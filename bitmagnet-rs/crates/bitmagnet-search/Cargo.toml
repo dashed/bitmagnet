@@ -50,6 +50,10 @@ tokio-stream = { version = "0.1", features = ["net"] }
 # byte-for-byte parity of the `TokenizeFlat` port.
 serde_json = { workspace = true }
 tempfile = "3"
+# tests/follow_pg: the follow loop on a real PostgreSQL.
+ephyra = "=0.0.1"
+sqlx.workspace = true
+tracing-subscriber.workspace = true
 
 [[bin]]
 name = "bitmagnet-pathsearch"
