@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use anyhow::Context;
-use tantivy::directory::MmapDirectory;
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy};
 
+use crate::index::open_directory;
 use crate::pathsearch::schema::{build_schema, register_tokenizer};
 
 /// Default writer heap for production path-bag ingest.
@@ -17,10 +17,7 @@ pub const DEFAULT_WRITER_HEAP_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// Returns an error if the directory cannot be created/opened or if an existing
 /// index schema is incompatible with the pathsearch schema.
 pub fn open_or_create(path: &Path) -> anyhow::Result<Index> {
-    std::fs::create_dir_all(path)
-        .with_context(|| format!("creating pathsearch index dir {}", path.display()))?;
-    let dir = MmapDirectory::open(path)
-        .with_context(|| format!("opening pathsearch index dir {}", path.display()))?;
+    let dir = open_directory(path)?;
     let index = Index::open_or_create(dir, build_schema())
         .with_context(|| format!("opening or creating pathsearch index at {}", path.display()))?;
     register_tokenizer(&index).context("registering pathsearch tokenizer")?;
