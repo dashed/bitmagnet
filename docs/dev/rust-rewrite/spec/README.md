@@ -449,24 +449,23 @@ docs/dev/rust-rewrite/spec/worker_loop/check.sh docs/dev/rust-rewrite/spec/index
 
 ### Driving the real followers
 
-The `test` blocks in `index_follow.spock` have Spock pick the steps, and the real follower take them:
-torrents are written, classified and deleted, all at once or one by one; time passes; a tick starts,
-and asks its index to refresh a batch; that fails, loses its answer, or the process is killed. It
-can also be killed between two ticks.
-After each step the driver (`bitmagnet-search/tests/follow_drive.rs`) reads back the rows from
-PostgreSQL, the watermark from its file, and the documents with the server's own search. Each must be
-what the model says.
+The `test` blocks in `index_follow.spock` have Spock pick the steps, and the real follower take
+them: torrents are written, classified and deleted, all at once or one by one; time passes; a tick
+starts, and asks its index to refresh a batch; that fails, loses its answer, or the process is
+killed. It can also be killed between two ticks. After each step the driver
+(`bitmagnet-search/tests/follow_drive.rs`) reads back the rows from PostgreSQL, the watermark from
+its file, and the documents with the server's own search. Each must be what the model says.
 
 The follower runs in a process of its own, with pages of one or two rows. A kill is a `SIGKILL`, and
-the next process opens the same files. PostgreSQL fails because a table is missing, and a commit or the
-watermark because the file cannot be written. Two things are not real: the clock, which the driver
-sets, and the lost answer.
+the next process opens the same files. PostgreSQL fails because a table is missing, and a commit or
+the watermark because the file cannot be written. Two things are not real: the clock, which the
+driver sets, and the lost answer.
 
-The drive found one more bug. Tantivy's writer stops its indexing threads for a
-commit, and starts none again when one of them failed. After one commit on a full disk, the main server
-answered every write with success, applied the deletions and dropped the documents, and its watermark
-moved on. Both servers now write through `bitmagnet-search/src/writer.rs`, which rolls back whatever is
-not committed, as only the path server did.
+The drive found one more bug. Tantivy's writer stops its indexing threads for a commit, and starts
+none again when one of them failed. After one commit on a full disk, the main server answered every
+write with success, applied the deletions and dropped the documents, and its watermark moved on.
+Both servers now write through `bitmagnet-search/src/writer.rs`, which rolls back whatever is not
+committed, as only the path server did.
 
 | Test | The follower | Must |
 | --- | --- | --- |
