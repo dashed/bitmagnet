@@ -40,6 +40,8 @@ const (
 	// Starts each line that the Rust worker's driver writes.
 	bothRustReply = "@beside-go "
 	bothTimeout   = 30 * time.Second
+	// One side's connections. Another run on the same server has a database of its own.
+	bothConnections = " FROM pg_stat_activity WHERE datname = current_database() AND application_name = ?"
 )
 
 // Ways to misconfigure a worker on purpose, for the tests that must fail.
@@ -48,7 +50,8 @@ const (
 	bothShortLag          = "short-lag"
 	bothHighPriorityBound = "high-priority-bound"
 	bothForgetsRefusals   = "forgets-refusals"
-	// Not a mistake: the steps of same_torrent.spock.
+	// Not mistakes: the worker without Go, and the steps of same_torrent.spock.
+	bothSole        = "sole"
 	bothSameTorrent = "same-torrent"
 )
 
@@ -71,7 +74,7 @@ func TestSpockDriveBoth(t *testing.T) {
 	switch variant {
 	case "":
 		t.Skip("SPOCK_DRIVE_BOTH not set, run by spock test")
-	case bothFaithful, bothShortLag, bothHighPriorityBound, bothForgetsRefusals, bothSameTorrent:
+	case bothFaithful, bothShortLag, bothHighPriorityBound, bothForgetsRefusals, bothSole, bothSameTorrent:
 	default:
 		t.Fatalf("unknown SPOCK_DRIVE_BOTH %q", variant)
 	}
@@ -355,7 +358,7 @@ func (d *bothDrive) killRust() error {
 	d.rust.kill()
 	clear(d.refused)
 
-	return d.awaitNone("SELECT count(*) FROM pg_stat_activity WHERE application_name = ?", bothRust)
+	return d.awaitNone("SELECT count(*)"+bothConnections, bothRust)
 }
 
 // rustAnswers sends the worker a command and notes what it says became of the job. What happens
@@ -405,7 +408,7 @@ func (d *bothDrive) rustAnswers(command string, before ...func() error) error {
 func (d *bothDrive) breakClaim(application string) error {
 	var broken int64
 
-	const open = "FROM pg_stat_activity WHERE application_name = ? AND state = 'idle in transaction'"
+	const open = bothConnections + " AND state = 'idle in transaction'"
 	if err := d.db.Raw("SELECT count(pg_terminate_backend(pid)) "+open, application).Scan(&broken).Error; err != nil {
 		return err
 	}
@@ -766,6 +769,7 @@ func (r *rustSide) start() error {
 		"BITMAGNET_BESIDE_GO_DATABASE_URL="+r.dsn,
 		fmt.Sprintf("BITMAGNET_BESIDE_GO_MAX_PRIORITY=%d", maxPriority),
 		fmt.Sprintf("BITMAGNET_BESIDE_GO_MAX_EXCLUDED=%d", maxExcluded),
+		fmt.Sprintf("BITMAGNET_BESIDE_GO_SOLE=%t", r.variant == bothSole),
 	)
 	r.process.Stderr = os.Stderr
 

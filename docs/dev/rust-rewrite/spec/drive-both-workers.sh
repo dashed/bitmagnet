@@ -4,6 +4,7 @@
 # POSTGRES_DSN names a PostgreSQL server. The driver uses a database of its own there.
 #
 #   drive-both-workers.sh [short-lag | high-priority-bound | forgets-refusals]    # misconfigure it
+#   drive-both-workers.sh sole                                                    # the worker alone
 #   drive-both-workers.sh same-torrent                                            # same_torrent.spock
 set -euo pipefail
 

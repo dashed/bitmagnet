@@ -515,7 +515,7 @@ impl Drive {
         self.make_due(PROCESS_TORRENT, id.as_deref()).await?;
         let store = self.store.clone();
         Ok(tokio::spawn(async move {
-            let admission = ProcessTorrentAdmission::Sole { max_priority: 20 };
+            let admission = ProcessTorrentAdmission::Sole;
             store
                 .consume_admitted_process_torrent_with(admission, &[], |job| handler(job.payload))
                 .await

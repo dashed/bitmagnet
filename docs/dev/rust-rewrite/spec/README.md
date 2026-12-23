@@ -17,7 +17,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_ownership.spock` | Does some consumer settle every kind of job through the rollout and back, in any order the guards allow? | Yes, once a rejected TMDB key is replaced |
 | `sole_settlement.spock` | Can carving, splitting, a retry or a crash lose a torrent, or fail a good one? | No, with 3 torrents and up to 2 crashes |
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
-| `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? | Yes, while both skip locked rows |
+| `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
@@ -27,6 +27,8 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 - **Go off before sole, or sole off before Go is back:** the queue has no full consumer.
 - **A worker image that ignores the sole switch:** a guard that reads only the setting passes, and
   the queue is still not served. Check the worker's startup line.
+- **A sole worker with a priority bound:** once Go is off, a job above the bound is never claimed. It
+  never fails either, so nothing reports it.
 - **Split jobs inserted outside the settling transaction:** a crash between the two loses every torrent.
 - **Splitting a job of one torrent:** the new job has the fingerprint of the row being settled, so
   `ON CONFLICT DO NOTHING` skips the insert and the torrent is lost. Such a job must fail instead.
@@ -134,7 +136,14 @@ which torrents have their content row, and each job's status, retries and `run_a
 things come from the workers: which of them settled a job, and which jobs the worker has refused.
 
 The `bug_` tests misconfigure one side and must fail. They mean something only when `both_workers`
-passes in the same run, because a broken worker fails all four.
+and `sole_worker` pass in the same run, because a broken worker fails them all.
+
+### The worker alone
+
+`sole_worker` is the end of the rollout: Go is off, and the real worker runs in its sole mode. It
+must take a due job at any priority, and fail and retry a job where beside Go it would refuse it.
+`bug_not_sole` runs the same steps with the settings it has beside Go, and must fail: that worker
+leaves the jobs above its bound, and the ones it refuses, to a Go that is no longer there.
 
 ### Two jobs for one torrent
 

@@ -5071,27 +5071,31 @@ async fn explain_organic_claim(
     max_priority: i32,
     generic: bool,
 ) -> String {
-    explain_bounded_claim(
+    explain_claim_with(
         pool,
         ORGANIC_PROCESS_TORRENT_CLAIM_SQL,
         options,
         excluded,
-        max_priority,
+        Some(max_priority),
         generic,
     )
     .await
 }
 
 /// [`explain_organic_claim`] of `claim_sql`, which takes the organic claim's
-/// parameters.
-async fn explain_bounded_claim(
+/// parameters, or only the first without a bound.
+async fn explain_claim_with(
     pool: &PgPool,
     claim_sql: &str,
     options: &str,
     excluded: &[String],
-    max_priority: i32,
+    max_priority: Option<i32>,
     generic: bool,
 ) -> String {
+    let (types, bound) = match max_priority {
+        Some(max_priority) => ("text[], integer", format!(", {max_priority}")),
+        None => ("text[]", String::new()),
+    };
     let mut tx = pool.begin().await.expect("begin plan transaction");
     let plan: Vec<String> = if generic {
         sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
@@ -5099,7 +5103,7 @@ async fn explain_bounded_claim(
             .await
             .expect("force a generic plan");
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "PREPARE organic_claim(text[], integer) AS {claim_sql}"
+            "PREPARE organic_claim({types}) AS {claim_sql}"
         )))
         .execute(&mut *tx)
         .await
@@ -5111,7 +5115,7 @@ async fn explain_bounded_claim(
             .collect::<Vec<_>>()
             .join(",");
         let plan = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN ({options}) EXECUTE organic_claim(ARRAY[{excluded}]::text[], {max_priority})"
+            "EXPLAIN ({options}) EXECUTE organic_claim(ARRAY[{excluded}]::text[]{bound})"
         )))
         .fetch_all(&mut *tx)
         .await
@@ -5123,11 +5127,14 @@ async fn explain_bounded_claim(
             .expect("deallocate the organic claim");
         plan
     } else {
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        let explain = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN ({options}) {claim_sql}"
         )))
-        .bind(excluded)
-        .bind(max_priority)
+        .bind(excluded);
+        match max_priority {
+            Some(max_priority) => explain.bind(max_priority),
+            None => explain,
+        }
         .fetch_all(&mut *tx)
         .await
         .expect("explain the custom organic claim")
@@ -5136,22 +5143,29 @@ async fn explain_bounded_claim(
     plan.join("\n")
 }
 
-/// The organic claim walks Go's `queue_jobs_claim_idx` in claim order and
-/// checks its bound on the index tuples.
+/// The organic claim also checks its bound on the index tuples.
 fn assert_organic_claim_plan(plan: &str, generic: bool) {
+    assert_claim_index_plan(plan, generic);
+    assert!(
+        index_cond(plan).contains("priority <="),
+        "the organic claim must check its bound on the index tuples:\n{plan}"
+    );
+}
+
+fn index_cond(plan: &str) -> &str {
+    plan.lines()
+        .find(|line| line.trim_start().starts_with("Index Cond:"))
+        .unwrap_or_else(|| panic!("the claim has no Index Cond:\n{plan}"))
+}
+
+/// The claim walks Go's `queue_jobs_claim_idx` in claim order.
+fn assert_claim_index_plan(plan: &str, generic: bool) {
     let kind = if generic { "generic" } else { "custom" };
     assert!(
         plan.contains("Index Scan using queue_jobs_claim_idx on queue_jobs"),
-        "the {kind} organic claim must scan Go's queue_jobs_claim_idx:\n{plan}"
+        "the {kind} claim must scan Go's queue_jobs_claim_idx:\n{plan}"
     );
-    let index_cond = plan
-        .lines()
-        .find(|line| line.trim_start().starts_with("Index Cond:"))
-        .unwrap_or_else(|| panic!("the {kind} organic claim has no Index Cond:\n{plan}"));
-    assert!(
-        index_cond.contains("priority <="),
-        "the {kind} organic claim must check its bound on the index tuples:\n{plan}"
-    );
+    let _ = index_cond(plan);
     for index in [ADMITTED_CLAIM_INDEX, ADMITTED_FLAGS_ON_CLAIM_INDEX] {
         assert!(!plan.contains(index), "{plan}");
     }
@@ -6074,22 +6088,22 @@ async fn case_variant_and_extra_keys_are_claimed_under_no_admission() {
 
 // -- Sole mode (M14) -------------------------------------------------------
 
-/// A worker configuration for the queue's only consumer, claiming every
-/// payload up to `max_priority`.
-fn sole_config(max_priority: i32) -> ProcessTorrentWorkerConfig {
+/// A worker configuration for the queue's only consumer. The organic bound it
+/// is given must have no effect.
+fn sole_config() -> ProcessTorrentWorkerConfig {
     ProcessTorrentWorkerConfig {
         sole: true,
-        ..organic_config(max_priority)
+        ..organic_config(0)
     }
 }
 
 /// The binary's sole worker over `tmdb`, without the key check's waits.
-fn sole_worker(pool: &PgPool, tmdb: &Arc<FakeTmdb>, max_priority: i32) -> ProcessTorrentWorker {
+fn sole_worker(pool: &PgPool, tmdb: &Arc<FakeTmdb>) -> ProcessTorrentWorker {
     tmdb_worker_retrying(
         pool,
         tmdb,
         1,
-        sole_config(max_priority),
+        sole_config(),
         Some(KeyCheckRetry {
             initial: Duration::ZERO,
             max: Duration::ZERO,
@@ -6135,44 +6149,29 @@ fn sole_counts(registry: &prometheus::Registry) -> BTreeMap<String, u64> {
 
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn sole_admission_needs_a_live_materializer_and_the_organic_bound() {
+async fn sole_admission_needs_a_live_materializer_and_no_bound() {
     let pool = connect().await;
     let tmdb = FakeTmdb::new(Vec::new());
-    assert_eq!(
-        tmdb_worker_with(&pool, &tmdb, 1, sole_config(20)).admission(),
-        ProcessTorrentAdmission::Sole { max_priority: 20 }
-    );
-    assert_eq!(
-        tmdb_worker_with(&pool, &tmdb, 1, sole_config(i32::MAX)).admission(),
-        ProcessTorrentAdmission::Sole {
-            max_priority: i32::MAX
-        }
-    );
-    // Without the bound, or without a live materializer, the switch does
-    // nothing.
-    assert_eq!(
-        tmdb_worker_with(
-            &pool,
-            &tmdb,
-            1,
-            ProcessTorrentWorkerConfig {
-                sole: true,
-                ..fast_config()
-            }
-        )
-        .admission(),
-        ProcessTorrentAdmission::FlagsOffOrOn
-    );
-    assert_eq!(
-        worker(&pool, sole_config(20)).admission(),
-        ProcessTorrentAdmission::FlagsOff
-    );
+    for organic_max_priority in [None, Some(0), Some(20)] {
+        let config = ProcessTorrentWorkerConfig {
+            organic_max_priority,
+            ..sole_config()
+        };
+        assert_eq!(
+            tmdb_worker_with(&pool, &tmdb, 1, config.clone()).admission(),
+            ProcessTorrentAdmission::Sole
+        );
+        assert_eq!(
+            worker(&pool, config).admission(),
+            ProcessTorrentAdmission::FlagsOff
+        );
+    }
     assert!(!ProcessTorrentWorkerConfig::default().sole);
 }
 
-/// The sole claim walks Go's claim index like the organic one, with no
-/// payload filter at all, so a backlog above the bound costs it nothing, and
-/// the first row in Go's order is taken whatever its payload.
+/// The sole claim walks Go's claim index like the organic one, with neither a
+/// payload filter nor a bound: the first row in Go's order is taken, whatever
+/// its payload and its priority.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn sole_claim_runs_on_gos_claim_index_whatever_the_payload() {
@@ -6190,73 +6189,54 @@ async fn sole_claim_runs_on_gos_claim_index_whatever_the_payload() {
         );
     };
     let assert_sole_plan = |plan: &str, generic: bool| {
-        assert_organic_claim_plan(plan, generic);
+        assert_claim_index_plan(plan, generic);
+        assert!(!plan.contains("priority <="), "{plan}");
         assert!(!plan.contains("payload"), "{plan}");
     };
-    // A backlog above sole's bound of 20.
-    seed_ready_jobs(&pool, "above", 100_000, 30, BATCH_PAYLOAD_SQL).await;
-    for generic in [false, true] {
-        let explain = |options| {
-            explain_bounded_claim(
-                &pool,
-                SOLE_PROCESS_TORRENT_CLAIM_SQL,
-                options,
-                &[],
-                20,
-                generic,
-            )
-        };
-        let _warm = explain("ANALYZE, BUFFERS").await;
-        let plan = explain("ANALYZE, BUFFERS").await;
-        assert_sole_plan(&plan, generic);
+    let explain = |options, excluded, generic| {
+        explain_claim_with(
+            &pool,
+            SOLE_PROCESS_TORRENT_CLAIM_SQL,
+            options,
+            excluded,
+            None,
+            generic,
+        )
+    };
+    let assert_finds_one = |plan: &str| {
         assert!(
             plan.lines()
                 .next()
-                .is_some_and(|line| line.contains("rows=0")),
+                .is_some_and(|line| line.contains("rows=1")),
             "{plan}"
         );
-        report(
-            "(a) no row within 20 behind 100k at priority 30",
-            generic,
-            &plan,
-        );
+    };
+    // The highest priority a producer uses is 20.
+    seed_ready_jobs(&pool, "above", 100_000, 30, BATCH_PAYLOAD_SQL).await;
+    for generic in [false, true] {
+        let _warm = explain("ANALYZE, BUFFERS", &[], generic).await;
+        let plan = explain("ANALYZE, BUFFERS", &[], generic).await;
+        assert_sole_plan(&plan, generic);
+        assert_finds_one(&plan);
+        report("(a) 100k at priority 30", generic, &plan);
     }
 
-    // 1,024 rows within the bound, every one excluded.
+    // 1,024 rows before them, every one excluded.
     seed_ready_jobs(&pool, "excluded", 1_024, 0, DHT_PAYLOAD_SQL).await;
     let excluded: Vec<String> = sqlx::query_scalar("SELECT id FROM queue_jobs WHERE priority = 0")
         .fetch_all(&pool)
         .await
         .expect("read the excluded ids");
     for generic in [false, true] {
-        let explain = |options| {
-            explain_bounded_claim(
-                &pool,
-                SOLE_PROCESS_TORRENT_CLAIM_SQL,
-                options,
-                &excluded,
-                20,
-                generic,
-            )
-        };
-        let _warm = explain("ANALYZE, BUFFERS").await;
-        let plan = explain("ANALYZE, BUFFERS").await;
+        let _warm = explain("ANALYZE, BUFFERS", &excluded, generic).await;
+        let plan = explain("ANALYZE, BUFFERS", &excluded, generic).await;
         assert_sole_plan(&plan, generic);
-        assert!(
-            plan.lines()
-                .next()
-                .is_some_and(|line| line.contains("rows=0")),
-            "{plan}"
-        );
-        report(
-            "(b) as (a) plus 1,024 excluded rows within the bound",
-            generic,
-            &plan,
-        );
+        assert_finds_one(&plan);
+        report("(b) as (a) plus 1,024 excluded rows", generic, &plan);
     }
 
-    // A backlog within the bound, half of it outside the organic admission
-    // (upper-case hashes), under the bound of 20 and under none.
+    // A backlog of which half is outside the organic admission (upper-case
+    // hashes).
     seed_ready_jobs(&pool, "dht", 10_000, 0, DHT_PAYLOAD_SQL).await;
     seed_ready_jobs(
         &pool,
@@ -6266,24 +6246,10 @@ async fn sole_claim_runs_on_gos_claim_index_whatever_the_payload() {
         "jsonb_build_object('InfoHashes', jsonb_build_array(upper(lpad(to_hex(n), 40, 'a'))))",
     )
     .await;
-    for max_priority in [20, i32::MAX] {
-        for generic in [false, true] {
-            let plan = explain_bounded_claim(
-                &pool,
-                SOLE_PROCESS_TORRENT_CLAIM_SQL,
-                "COSTS OFF",
-                &[],
-                max_priority,
-                generic,
-            )
-            .await;
-            assert_sole_plan(&plan, generic);
-            report(
-                &format!("20k rows within the bound of {max_priority}"),
-                generic,
-                &plan,
-            );
-        }
+    for generic in [false, true] {
+        let plan = explain("COSTS OFF", &[], generic).await;
+        assert_sole_plan(&plan, generic);
+        report("20k rows at priority 0", generic, &plan);
     }
 
     // The claim takes the row Go would, whatever its payload: the oldest
@@ -6298,7 +6264,7 @@ async fn sole_claim_runs_on_gos_claim_index_whatever_the_payload() {
     .expect("age an upper-case row");
     let store = QueueStore::new(pool.clone());
     for (admission, expected) in [
-        (ProcessTorrentAdmission::Sole { max_priority: 20 }, true),
+        (ProcessTorrentAdmission::Sole, true),
         (ProcessTorrentAdmission::Organic { max_priority: 20 }, false),
     ] {
         let outcome = store
@@ -6356,7 +6322,7 @@ async fn the_sole_payload_check_admits_exactly_what_the_organic_claim_does() {
             .into_iter()
             .collect();
     assert_eq!(organic, admitted);
-    let sole = probe_claims(&pool, ProcessTorrentAdmission::Sole { max_priority: 0 }).await;
+    let sole = probe_claims(&pool, ProcessTorrentAdmission::Sole).await;
     assert_eq!(
         sole.iter().cloned().collect::<BTreeSet<_>>(),
         ids.iter().cloned().collect::<BTreeSet<_>>()
@@ -6454,7 +6420,7 @@ async fn a_sole_worker_fails_a_payload_outside_the_organic_admission_at_once() {
     ));
 
     let (metrics, sole, registry) = sole_metrics();
-    let worker = sole_worker(&pool, &tmdb, 0)
+    let worker = sole_worker(&pool, &tmdb)
         .with_metrics(metrics.clone())
         .with_sole_metrics(sole);
     let mut failed = BTreeMap::new();
@@ -6540,7 +6506,7 @@ async fn a_sole_worker_fails_a_deterministic_abstention_at_once() {
     );
 
     let (metrics, sole, registry) = sole_metrics();
-    let worker = sole_worker(&pool, &tmdb, 0)
+    let worker = sole_worker(&pool, &tmdb)
         .with_metrics(metrics.clone())
         .with_sole_metrics(sole);
     let mut failed = BTreeMap::new();
@@ -6771,7 +6737,7 @@ async fn a_sole_worker_carves_out_the_torrents_it_cannot_reproduce() {
     );
     let tmdb = FakeTmdb::new(found_answers());
     let (metrics, sole, registry) = sole_metrics();
-    let worker = sole_worker(&pool, &tmdb, 20)
+    let worker = sole_worker(&pool, &tmdb)
         .with_metrics(metrics.clone())
         .with_sole_metrics(sole);
 
@@ -6905,7 +6871,7 @@ async fn a_sole_worker_carves_again_after_a_failed_settle() {
     trace.enqueued(&pool).await;
     let before = job_row(&pool, &id).await;
     let tmdb = FakeTmdb::new(vec![]);
-    let worker = sole_worker(&pool, &tmdb, 20);
+    let worker = sole_worker(&pool, &tmdb);
 
     // The settle fails after the publish and the persist.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -7084,7 +7050,7 @@ async fn a_sole_worker_splits_a_job_the_loader_refuses_whole() {
     let image_before = live_image(&pool).await;
     let tmdb = FakeTmdb::new(found_answers());
     let (metrics, sole, registry) = sole_metrics();
-    let worker = sole_worker(&pool, &tmdb, 20)
+    let worker = sole_worker(&pool, &tmdb)
         .with_metrics(metrics.clone())
         .with_sole_metrics(sole);
 
@@ -7213,7 +7179,7 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
         ("/movie/42", answer(200, None, DETAILS_42)),
     ]);
     let (metrics, sole, registry) = sole_metrics();
-    let worker = sole_worker(&pool, &tmdb, 0)
+    let worker = sole_worker(&pool, &tmdb)
         .with_metrics(metrics.clone())
         .with_sole_metrics(sole);
     let before = job_row(&pool, &id).await;
@@ -7372,7 +7338,7 @@ async fn a_sole_worker_retries_a_resolver_failure_then_fails_it_at_max_retries()
         let asked_beside_go = tmdb.count(failing);
 
         let (metrics, sole, registry) = sole_metrics();
-        let worker = sole_worker(&pool, &tmdb, 0)
+        let worker = sole_worker(&pool, &tmdb)
             .with_metrics(metrics.clone())
             .with_sole_metrics(sole);
         let expected_error =
@@ -7456,7 +7422,7 @@ async fn a_sole_worker_fails_only_the_torrent_a_transport_error_hits() {
     )
     .await;
     trace.enqueued(&pool).await;
-    let outcome = sole_worker(&pool, &tmdb, 0).run_once().await.unwrap();
+    let outcome = sole_worker(&pool, &tmdb).run_once().await.unwrap();
     trace.polled(&pool).await;
     assert!(
         matches!(&outcome, AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) if job.id == id),
@@ -7485,7 +7451,7 @@ async fn a_sole_worker_still_abstains_on_a_tmdb_401() {
         let id = enqueue_raw(&pool, &format!(r#"{{"InfoHashes":["{HASH_UNKNOWN}"]}}"#)).await;
         let before = job_row(&pool, &id).await;
         let (metrics, sole, registry) = sole_metrics();
-        let worker = sole_worker(&pool, &tmdb, 0)
+        let worker = sole_worker(&pool, &tmdb)
             .with_metrics(metrics.clone())
             .with_sole_metrics(sole);
         let outcome = worker.run_once().await.unwrap();
@@ -7537,7 +7503,7 @@ fn sole_401_worker(
             max_excluded,
             abstain_cooloff: Duration::from_millis(100),
             check_interval,
-            ..sole_config(0)
+            ..sole_config()
         },
         Some(KeyCheckRetry {
             initial: Duration::ZERO,
@@ -7688,7 +7654,7 @@ impl Transport for PanickingTmdb {
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn a_panic_is_stored_with_its_api_key_redacted() {
     let pool = connect().await;
-    for config in [organic_config(0), sole_config(0)] {
+    for config in [organic_config(0), sole_config()] {
         seed_tmdb_fixture(&pool).await;
         let id = enqueue_raw(&pool, &format!(r#"{{"InfoHashes":["{HASH_FOUND}"]}}"#)).await;
         let image_before = live_image(&pool).await;
@@ -7744,7 +7710,7 @@ async fn a_job_reusing_content_with_nan_floats_is_processed_whole() {
         let tmdb = FakeTmdb::new(Vec::new());
         let (metrics, sole_counters, registry) = sole_metrics();
         let worker = if sole {
-            sole_worker(&pool, &tmdb, 20).with_sole_metrics(sole_counters)
+            sole_worker(&pool, &tmdb).with_sole_metrics(sole_counters)
         } else {
             tmdb_worker_with(&pool, &tmdb, 1, organic_config(20))
         }
