@@ -67,6 +67,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
+| When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its three programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
@@ -340,8 +341,40 @@ do, in `one_loop`. This is what the programs do:
 | Flush of the blocking filter | has none | has none | on a timer between jobs, and before it exits. If the last one fails, it exits with 1 |
 | Health check | none | none | `/livez` |
 
-Bold is what `one_loop` does not allow. The rest of the differences belong to the queues.
-`batch_today` is the batch worker as it is.
+Bold is what `one_loop` does not allow. The rest of the differences belong to the queues. A model
+that ends in `_today` is a program as it is.
+
+### Driving the real queue workers
+
+For each step that `spock test` picks, `drive-queue-worker.sh` has one of the real programs take it,
+in a process of its own, with a real `SIGTERM` or `SIGKILL`. The driver treats the three alike. It
+stops them only from outside:
+
+- All three handlers read `torrents`, which the driver has locked until the job may go on.
+- The program reaches PostgreSQL through a proxy. It can break a connection, leave a claim without an
+  answer, hold the `COMMIT` of a job, and lose the answer to it.
+- Only the job that Spock named is due. After a stop every job is, so a worker that still claims is
+  caught.
+
+The rows, who has them locked, and the exit status are read from PostgreSQL and the process.
+
+| Test | Result |
+| --- | --- |
+| `batch_worker_today`, `ingest_shadow_today` | The programs do what the table says |
+| `process_torrent_worker` | It does what one loop has to, as long as its claims are answered |
+| `known_bug_batch_ends_on_an_error`, `known_bug_ingest_shadow_ends_on_an_error` | Refused at the error |
+| `known_bug_batch_waits_for_its_job` | Refused when the time that a stop gives is over: the worker still runs |
+| `known_bug_ingest_shadow_dies_of_a_stop` | Refused at the stop |
+| `known_bug_process_torrent_claims_after_a_stop` | Breaks the rule `takes_nothing_after_a_stop` |
+| `bug_batch_is_restarted_at_once` | Refused at the error: with a supervisor that starts it again at once, it polls without a pause |
+| `bug_process_torrent_refuses_everything` | Refused at the first job that it does not take |
+
+```sh
+export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
+spock test docs/dev/rust-rewrite/spec/queue_worker.spock
+```
+
+In the runs the interval is 1 second, and a stop gives a job 8 seconds.
 
 ## Driving the real worker through deletions
 
@@ -710,6 +743,12 @@ longer needed. The model has two limits to keep in mind:
   10-minute job timeout, which the model leaves out, ends that.
 - `batch_queue.spock` has two batches over the same four pages, and one batch worker. Its driven runs
   kill the worker between its insert and its settle, not in the middle of a statement.
+- `queue_worker.spock` has two jobs, two stops, one kill, two errors and one claim that hangs. A pause
+  is a step without a length, and the driver measures the real one. The driven programs run one at a
+  time. The timed flush, the last flush and the health check are not in it, and the programs are not
+  process 1 of a container, where a signal that nothing handles is ignored. When a program ends while
+  a query of it waits for a lock, the driver ends that query. PostgreSQL alone notices it only when
+  the query ends, and the job stays locked until then.
 - Only `queue_standby.spock` and `both_workers.spock` have time, in whole ticks. Whether 15 minutes is the right lag is not
   modelled.
 - In `both_workers.spock` a move is one step, and Go moves only between its jobs. The guards are the

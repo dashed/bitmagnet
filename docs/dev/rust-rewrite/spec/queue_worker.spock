@@ -12,6 +12,8 @@ type Job;
 // How often each of these happens at most.
 const STOPS: Nat;
 const KILLS: Nat;
+// Failing polls, and errors during a job.
+const BAD_POLLS: Nat;
 const ERRORS: Nat;
 const STALLS: Nat;
 // Each of these is wrong. The comment says who does it today.
@@ -57,8 +59,11 @@ struct State {
     stopping: Bool,
     // It polled twice with less than its interval in between, after an error.
     hurried: Bool,
+    // It took a job after it was told to stop.
+    late: Bool,
     stops: 0..=STOPS,
     kills: 0..=KILLS,
+    bad_polls: 0..=BAD_POLLS,
     errors: 0..=ERRORS,
     stalls: 0..=STALLS,
 }
@@ -71,8 +76,10 @@ impl State {
             worker: Idle,
             stopping: false,
             hurried: false,
+            late: false,
             stops: 0,
             kills: 0,
+            bad_polls: 0,
             errors: 0,
             stalls: 0,
         }
@@ -170,12 +177,12 @@ impl State {
 
     // The claims of an idle worker fail, two in a row.
     action polls_fail(self) -> State {
-        require self.worker == Idle && self.errors < ERRORS;
+        require self.worker == Idle && self.bad_polls < BAD_POLLS;
         Self {
             ..self,
             worker: self.after_an_error(),
             hurried: POLLS_AT_ONCE,
-            errors: self.errors + 1,
+            bad_polls: self.bad_polls + 1,
         }
     }
 
@@ -219,6 +226,7 @@ impl State {
         }
     }
 
+    // A claim that hung may take a job after all, although the worker has been told to stop.
     action answer(self) -> State {
         require self.worker == Polling;
         any {
@@ -226,19 +234,19 @@ impl State {
                 ..self,
                 worker: self.goes_on(),
             },
-            self.claim_late(),
+            any job in self.taken_late() {
+                Self {
+                    ..self,
+                    rows: self.rows.update(job, Taken),
+                    worker: Working { job },
+                    late: true,
+                }
+            },
         }
     }
 
-    // The claim that hung takes a job after all, although the worker has been told to stop.
-    action claim_late(self) -> State {
-        require WAITS_FOR_A_CLAIM && self.stopping;
-        let job = one_of(self.waiting());
-        Self {
-            ..self,
-            rows: self.rows.update(job, Taken),
-            worker: Working { job },
-        }
+    fn taken_late(self) -> Set<Job> {
+        if WAITS_FOR_A_CLAIM && self.stopping { self.waiting() } else { {} }
     }
 
     // ---- The end of a process
@@ -374,8 +382,8 @@ impl State {
         self.its_job() <= {j for j in self.rows.keys() if self.rows[j] == Taken}
     }
 
-    fn takes_nothing_after_a_stop(self, next: State) -> Bool {
-        self.stopping && next.stopping ==> next.its_job() <= self.its_job()
+    fn takes_nothing_after_a_stop(self) -> Bool {
+        !self.late
     }
 
     // A stop by itself takes no job away. Only its grace does, or a job that has none.
@@ -420,6 +428,7 @@ model one_loop {
     type Job = {a, b};
     const STOPS = 2;
     const KILLS = 1;
+    const BAD_POLLS = 1;
     const ERRORS = 2;
     const STALLS = 1;
     const ENDS_ON_ERROR = false;
@@ -433,10 +442,10 @@ model one_loop {
     invariants = [
         State::no_error_ends_it,
         State::waits_after_an_error,
+        State::takes_nothing_after_a_stop,
         State::a_locked_row_has_a_claim,
     ];
     step_properties = [
-        State::takes_nothing_after_a_stop,
         State::a_stop_leaves_the_job,
         State::counts_only_failures,
         State::a_processed_job_stays_so,
@@ -469,6 +478,7 @@ model one_loop_gets_everything_done {
 // For real workers that have a bug in what is left out.
 model one_loop_without_errors {
     ..one_loop;
+    const BAD_POLLS = 0;
     const ERRORS = 0;
 }
 
@@ -480,6 +490,22 @@ model one_loop_without_stops {
 model one_loop_without_stalls {
     ..one_loop;
     const STALLS = 0;
+}
+
+// Short runs of these get as far as a COMMIT whose answer is lost, or that a stop does not wait for.
+model one_loop_with_errors {
+    ..one_loop_without_stalls;
+    const STOPS = 0;
+    const KILLS = 0;
+    const ERRORS = 4;
+}
+
+model one_loop_with_stops {
+    ..one_loop_without_stalls;
+    const STOPS = 6;
+    const KILLS = 0;
+    const BAD_POLLS = 0;
+    const ERRORS = 0;
 }
 
 // ---- Loops that are wrong, each in one way.
@@ -505,7 +531,7 @@ model bug_dies_of_a_stop {
 model bug_claims_after_a_stop {
     ..one_loop;
     const WAITS_FOR_A_CLAIM = true;
-    expect = step_property(State::takes_nothing_after_a_stop);
+    expect = invariant(State::takes_nothing_after_a_stop);
 }
 
 model bug_polls_at_once {
@@ -528,6 +554,150 @@ model batch_today {
     const WAITS_FOR_ITS_JOB = true;
     invariants = [
         State::waits_after_an_error,
+        State::takes_nothing_after_a_stop,
         State::a_locked_row_has_a_claim,
     ];
+}
+
+model batch_with_errors_today {
+    ..batch_today;
+    const STOPS = 0;
+    const KILLS = 0;
+    const ERRORS = 4;
+    const STALLS = 0;
+}
+
+model ingest_shadow_today {
+    ..batch_today;
+    const DIES_OF_A_STOP = true;
+    step_properties = [
+        State::counts_only_failures,
+        State::a_processed_job_stays_so,
+    ];
+}
+
+// Smaller, so that a short run gets to what is wrong.
+model process_torrent_today {
+    ..one_loop;
+    type Job = {a};
+    const STOPS = 1;
+    const KILLS = 0;
+    const BAD_POLLS = 0;
+    const ERRORS = 0;
+    const WAITS_FOR_A_CLAIM = true;
+    expect = invariant(State::takes_nothing_after_a_stop);
+}
+
+// ---- The real workers
+
+// The batch worker does what batch_today says.
+test batch_worker_today {
+    model = batch_today;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-queue-worker.sh";
+    args = ["batch", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=1"];
+    seeds = 4;
+    steps = 20;
+    strategy = random;
+    disabled_every = 10;
+    // It has no grace to end.
+    coverage = partial;
+}
+
+// That is not what one loop has to do. It ends on an error:
+test known_bug_batch_ends_on_an_error {
+    ..batch_worker_today;
+    model = one_loop;
+    shrink = false;
+    expect = diverges;
+}
+
+// And it goes on with its job, however long that takes:
+test known_bug_batch_waits_for_its_job {
+    ..known_bug_batch_ends_on_an_error;
+    model = one_loop_without_errors;
+    args = ["batch", "stops=2", "kills=1", "polls=0", "errors=0", "stalls=1"];
+    expect = refused_enabled;
+}
+
+// A supervisor that starts it again at once makes it poll without a pause:
+test bug_batch_is_restarted_at_once {
+    ..known_bug_batch_ends_on_an_error;
+    args = ["batch", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=1", "restarted-at-once"];
+}
+
+test batch_worker_with_errors_today {
+    ..batch_worker_today;
+    model = batch_with_errors_today;
+    args = ["batch", "stops=0", "kills=0", "polls=1", "errors=4", "stalls=0"];
+    strategy = coverage;
+    seeds = 2;
+}
+
+test ingest_shadow_today {
+    ..batch_worker_today;
+    model = ingest_shadow_today;
+    args = ["ingest-shadow", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=1"];
+}
+
+test known_bug_ingest_shadow_ends_on_an_error {
+    ..known_bug_batch_ends_on_an_error;
+    model = one_loop_without_stops;
+    args = ["ingest-shadow", "stops=0", "kills=1", "polls=1", "errors=2", "stalls=1"];
+    strategy = coverage;
+}
+
+test known_bug_ingest_shadow_dies_of_a_stop {
+    ..known_bug_batch_ends_on_an_error;
+    model = one_loop_without_errors;
+    args = ["ingest-shadow", "stops=2", "kills=1", "polls=0", "errors=0", "stalls=1"];
+    strategy = coverage;
+}
+
+// The process_torrent worker already does all that one loop has to, unless its claim hangs.
+test process_torrent_worker {
+    ..batch_worker_today;
+    model = one_loop_without_stalls;
+    args = ["process-torrent", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=0"];
+}
+
+test process_torrent_worker_with_errors {
+    ..process_torrent_worker;
+    model = one_loop_with_errors;
+    args = ["process-torrent", "stops=0", "kills=0", "polls=1", "errors=4", "stalls=0"];
+    strategy = coverage;
+}
+
+test process_torrent_worker_with_stops {
+    ..process_torrent_worker;
+    model = one_loop_with_stops;
+    args = ["process-torrent", "stops=6", "kills=0", "polls=0", "errors=0", "stalls=0"];
+    strategy = coverage;
+}
+
+// Then it takes a job after the stop:
+test known_bug_process_torrent_claims_after_a_stop {
+    ..batch_worker_today;
+    model = process_torrent_today;
+    args = ["process-torrent", "stops=1", "kills=0", "polls=0", "errors=0", "stalls=1"];
+    seeds = 30;
+    shrink = false;
+    expect = invariant(State::takes_nothing_after_a_stop);
+}
+
+// The jobs are of a kind that this worker leaves to Go:
+test bug_process_torrent_refuses_everything {
+    ..process_torrent_worker;
+    args = [
+        "process-torrent",
+        "stops=2",
+        "kills=1",
+        "polls=1",
+        "errors=2",
+        "stalls=0",
+        "refuses-everything"
+    ];
+    shrink = false;
+    expect = refused_enabled;
 }
