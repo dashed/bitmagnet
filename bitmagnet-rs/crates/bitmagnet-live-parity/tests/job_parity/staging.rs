@@ -20,6 +20,8 @@ pub(crate) fn staged(g: &mut Source) -> Staged {
     let scenario = scenario(g);
     let scenario = if g.bool_with(0.1) {
         clash(g, scenario)
+    } else if g.bool_with(0.03) {
+        delete_beside_a_failure(g, scenario)
     } else {
         scenario
     };
@@ -52,6 +54,20 @@ pub(crate) fn shrink_staged(
             around: staged.around,
         })
     })
+}
+
+/// A scenario whose job has nothing to classify: it deletes its torrents, and
+/// names one more, which is gone. Go does nothing then.
+fn delete_beside_a_failure(g: &mut Source, mut scenario: Scenario) -> Scenario {
+    if scenario.torrents.is_empty() {
+        let doomed = torrent(g, &scenario.titles);
+        scenario.torrents.push(doomed);
+    }
+    for torrent in &mut scenario.torrents {
+        torrent.banned = true;
+    }
+    scenario.job.missing = scenario.job.missing.or(Some(g.bool()));
+    scenario
 }
 
 /// A scenario in which two torrents of one title disagree about it: one finds it

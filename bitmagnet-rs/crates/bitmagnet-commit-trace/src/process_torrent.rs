@@ -250,7 +250,8 @@ impl Recorder {
         &self.image
     }
 
-    /// Whether every commit so far has a line. If not, [`Self::finish`] is an error.
+    /// Whether every commit so far has a line. If not, no more are written, and every later call
+    /// is a [`RecordError::NotWhole`].
     #[must_use]
     pub fn is_whole(&self) -> bool {
         self.whole
@@ -334,14 +335,10 @@ impl Recorder {
             jobs,
             polls,
             undecided,
-            whole,
             ..
         } = self;
         let history = observer.history().await?;
         let end = state(&history.end, &torrents, &before, &jobs)?;
-        if !whole {
-            return Err(RecordError::NotWhole);
-        }
         let run = Run {
             recording: Recording {
                 lines: trace.lines(),
@@ -362,17 +359,21 @@ impl Recorder {
     }
 
     /// Writes a line for each of `commits`. Returns whether one of them settled a job, or put one
-    /// off. If one has no words in the model, the lines end there, and [`Self::image`] still
-    /// follows all of them.
+    /// off. If one has no words in the model, the lines end there for good, since a file with a
+    /// gap would look like a whole run. [`Self::image`] still follows all of them.
     fn record_all(&mut self, commits: &[Commit]) -> Result<bool, RecordError> {
-        let mut settled = Ok(false);
+        let mut settled = if self.whole {
+            Ok(false)
+        } else {
+            Err(RecordError::NotWhole)
+        };
         for commit in commits {
             self.image.apply(commit).map_err(ObserverError::from)?;
             if let Ok(before) = settled {
                 settled = self.record(commit).map(|now| before || now);
             }
         }
-        self.whole &= settled.is_ok();
+        self.whole = settled.is_ok();
         settled
     }
 

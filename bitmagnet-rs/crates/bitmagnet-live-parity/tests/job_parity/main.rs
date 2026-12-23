@@ -471,11 +471,11 @@ fn go_and_the_worker_commit_the_same() {
     );
     println!("{report}");
     report.assert_passed();
-    for label in REACHED {
-        let seen = report.labels.get(*label).copied().unwrap_or_default();
-        assert!(seen * 100 >= report.tests, "{label}: {seen} jobs");
-    }
     let count = |label: &str| report.labels.get(label).copied().unwrap_or_default();
+    let rarest = REACHED.iter().map(|label| (count(label), label)).min();
+    let (seen, label) = rarest.expect("a label");
+    println!("the rarest is {label:?}: {seen} jobs");
+    assert!(seen * 100 >= report.tests, "{label}: {seen} jobs");
     let replayed = count("replayed by Spock");
     println!("{} jobs: {replayed} replayed by Spock", report.tests);
     for reason in settlement::EXCLUSIONS {

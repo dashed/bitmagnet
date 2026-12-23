@@ -522,6 +522,8 @@ impl Sides {
             Err(RecordError::DeletionNotCovered { .. }) if expected.excluded == Some(DELETES) => {
                 BTreeSet::new()
             }
+            // The commit that has no words was judged when it came.
+            Err(RecordError::NotWhole) => BTreeSet::new(),
             Err(error @ (RecordError::Row { .. } | RecordError::DeletionNotCovered { .. })) => {
                 objections.push(Objection::NoWords(error.to_string()));
                 BTreeSet::new()

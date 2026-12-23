@@ -735,14 +735,10 @@ async fn a_deletion_is_not_covered_and_a_skipped_one_is_refused() {
             drop(stage.worker);
             stage.worker_pool.close().await;
             stage.producer.close().await;
-            let error = stage.recorder.finish().await.expect_err("no run");
+            let run = stage.recorder.finish().await;
             assert!(
-                match &error {
-                    RecordError::NotWhole => alone,
-                    RecordError::DeletionNotCovered { .. } => !alone,
-                    _ => false,
-                },
-                "{job:?}: {error:?}"
+                matches!(run, Err(RecordError::NotWhole)),
+                "{job:?}: {run:?}"
             );
         }
     }

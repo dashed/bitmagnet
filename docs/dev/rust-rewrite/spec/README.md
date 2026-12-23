@@ -592,8 +592,8 @@ says what must happen, and the test works it out from the request, before the wo
 - **Failed for good:** only where each torrent is refused by itself.
 
 The rows are read on a new connection, not taken from the worker's answer. A tenth of the jobs
-get two torrents that can't be saved together, since chance makes almost none. In some, a child is
-already waiting, or the first `COMMIT` fails.
+get two torrents that can't be saved together, since chance makes almost none, and a few only delete,
+beside a torrent that is gone. In some, a child is already waiting, or the first `COMMIT` fails.
 
 The same run is also recorded [commit by commit](#checking-each-commit-of-the-worker) and must be a
 run of the model `generated`, or of `generated_beside_go`. A job is left out only if the worker had
