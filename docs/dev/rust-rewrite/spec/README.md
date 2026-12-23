@@ -25,6 +25,64 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 
+## What CI has to run
+
+A tool can pass although it checked less than it should: `spock test` passes without a `test` block,
+Cargo and Go pass when a filter matches nothing, and `spock trace` accepts a recording that stops
+early. So `campaigns.txt` lists each model, chart, driver, recorded run and generated campaign, and
+how it must end. The last step of a job compares that with what the tools reported, and fails if
+
+- a line did not run, or ended in another way: another rule, another step, fewer runs
+- something ran that has no line, or ran twice
+- a tool or a recording was missing or broken
+
+**To add a model, a `test` block, a chart or an Ephyra property, add its line to `campaigns.txt`.**
+Without it the job fails, and prints the line and the section that it goes in. A `drive-*.sh` that no
+`test` block starts fails the job too, and so does a model for recorded runs (one that ends with 0
+states) that no `trace` line names. A pull request that takes a line out, or changes one, gets a
+warning that shows it.
+
+`campaigns.py drivers` runs as many `test` blocks at once as there are processors. So a driver needs a
+database of its own, and must wait for what it has to see, not for a time.
+
+```sh
+docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
+docs/dev/rust-rewrite/spec/campaigns_test.py      # the verdict on real reports with one thing wrong
+```
+
+Both the command for a kind and the last step of the job print the lines that are missing, ready to
+paste, with the section they go in. First check that each ended as you meant it to. One line has to be
+written by hand: a recorded run against a broken model, `trace SPEC/RUN::MODEL  END`. If the end is a
+guess, the output shows the real one. A test needs a line if its module or Go package has one in the
+list, and an Ephyra property always does. When a branch changes a number, its line changes too.
+
+In these two jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
+
+| Contract | Code it is about | Model or generator | Driver or reader | What runs it |
+| --- | --- | --- | --- | --- |
+| Go on standby | `internal/queue/server` | `queue_standby.spock` | `drive-go-queue.sh`, `spock_drive_integration_test.go` | `campaigns.py drivers` |
+| Both workers, the worker alone, the handoff, and one torrent | `internal/queue/server`, `internal/processor`, `bitmagnet-queue`, `bitmagnet-processor` | `both_workers.spock`, `same_torrent.spock` | `drive-both-workers.sh`, `spock_both_drive_integration_test.go`, `worker_pg/beside_go.rs` | `campaigns.py drivers` |
+| A sole worker, after each poll and commit by commit | `bitmagnet-processor` | `sole_settlement.spock` | `SpecTrace` in `worker_pg.rs`, `worker_pg/committed_effects.rs`, `bitmagnet-commit-trace` | `cargo test --test worker_pg`, then `campaigns.py traces` and `cargo test -p bitmagnet-commit-trace` |
+| The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
+| Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
+| Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
+| Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
+| Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
+| An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
+| The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
+
+A change to any of these files, or to a migration, starts both jobs whole. There is no selection
+within a job.
+
+What this does not show:
+
+- A test that no step runs. A new Ephyra test needs its step in the workflow before it can be missed.
+- A single test that is gone from a module or a Go package of which `campaigns.txt` lists none.
+- Where a driver that must diverge does so. `spock test` 0.18 reports only that it did, and after how
+  many steps, which the job prints. It must have taken at least one step first.
+- That a recorded run is complete, beyond its number of lines.
+
 ## What the broken variants show
 
 - **Go off before sole, or sole off before Go is back:** the queue has no full consumer.
@@ -47,17 +105,20 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 
 With `SPOCK_TRACE_DIR` set, the sole-mode tests in `worker_pg.rs` record what the database holds
 after each poll: the active jobs and their failed runs, the torrents that failed jobs name, the
-torrents that are gone, and those whose associations changed. `check-traces.sh` then asks whether
+torrents that are gone, and those whose associations changed. `campaigns.py traces` then asks whether
 `sole_settlement.spock` allows each run.
 
 ```sh
 SPOCK_TRACE_DIR=/tmp/traces cargo test -p bitmagnet-processor --test worker_pg -- \
   --ignored --test-threads=1
-docs/dev/rust-rewrite/spec/check-traces.sh /tmp/traces
+docs/dev/rust-rewrite/spec/campaigns.py traces /tmp/traces
 ```
 
-The script also checks that models of broken workers refuse some of the runs. Without that, a
-recording too partial to show a rule would pass unnoticed. CI runs both in the PostgreSQL job.
+It also checks that models of broken workers refuse some of the runs, and that the model of the
+worker refuses a run in which one fact was changed. Without that, a recording too partial to show a
+rule would pass unnoticed. CI runs both in the PostgreSQL job. A run is recorded once: the tests fail
+if the folder already holds it, so an old recording cannot stand in for a new one. Those that record
+each commit write over the old one.
 
 ## Checking each commit of the worker
 
@@ -69,11 +130,11 @@ split succeeds. The `COMMIT` of another fails, and it succeeds at the next poll,
 is queued already.
 
 The commands above run this too. Afterwards come the tests of the parts it is made of. One compares
-the reader with what `check-traces.sh` expects of the older runs in `/tmp/traces`:
+the reader with what `campaigns.txt` expects of the older runs in `/tmp/traces`:
 
 ```sh
 SPOCK_TRACE_DIR=/tmp/traces cargo test -p bitmagnet-commit-trace \
-  --test observer_pg --test recorded -- --ignored --test-threads=1
+  --test reader --test observer_pg --test recorded -- --include-ignored --test-threads=1
 ```
 
 The parts are in `bitmagnet-commit-trace`, which only tests use:
@@ -295,7 +356,7 @@ exclusion list, the timed flush of blocked hashes, shutdown, a kill and a restar
 who writes each variable in the code.
 
 ```sh
-docs/dev/rust-rewrite/spec/worker_loop/check.sh
+docs/dev/rust-rewrite/spec/campaigns.py charts
 ```
 
 | Rule | In the model |
@@ -446,7 +507,7 @@ Now whoever holds the lock takes items in, saves a group or closes the import, a
 database.
 
 ```sh
-docs/dev/rust-rewrite/spec/worker_loop/check.sh docs/dev/rust-rewrite/spec/import_close ImportClose 11
+docs/dev/rust-rewrite/spec/campaigns.py charts
 ```
 
 | Rule | Before | Now |
@@ -530,7 +591,7 @@ watermark file that cannot be read, and an operator who sets it back. Its header
 each variable in the code.
 
 ```sh
-docs/dev/rust-rewrite/spec/worker_loop/check.sh docs/dev/rust-rewrite/spec/index_follow IndexFollow 6
+docs/dev/rust-rewrite/spec/campaigns.py charts
 ```
 
 ### Driving the real followers
