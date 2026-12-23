@@ -47,7 +47,8 @@ const (
 	bothShortLag          = "short-lag"
 	bothHighPriorityBound = "high-priority-bound"
 	bothForgetsRefusals   = "forgets-refusals"
-	// Not a mistake: the steps of same_torrent.spock.
+	// Not mistakes: the worker without Go, and the steps of same_torrent.spock.
+	bothSole        = "sole"
 	bothSameTorrent = "same-torrent"
 )
 
@@ -70,7 +71,7 @@ func TestSpockDriveBoth(t *testing.T) {
 	switch variant {
 	case "":
 		t.Skip("SPOCK_DRIVE_BOTH not set, run by spock test")
-	case bothFaithful, bothShortLag, bothHighPriorityBound, bothForgetsRefusals, bothSameTorrent:
+	case bothFaithful, bothShortLag, bothHighPriorityBound, bothForgetsRefusals, bothSole, bothSameTorrent:
 	default:
 		t.Fatalf("unknown SPOCK_DRIVE_BOTH %q", variant)
 	}
@@ -765,6 +766,7 @@ func (r *rustSide) start() error {
 		"BITMAGNET_BESIDE_GO_DATABASE_URL="+r.dsn,
 		fmt.Sprintf("BITMAGNET_BESIDE_GO_MAX_PRIORITY=%d", maxPriority),
 		fmt.Sprintf("BITMAGNET_BESIDE_GO_MAX_EXCLUDED=%d", maxExcluded),
+		fmt.Sprintf("BITMAGNET_BESIDE_GO_SOLE=%t", r.variant == bothSole),
 	)
 	r.process.Stderr = os.Stderr
 

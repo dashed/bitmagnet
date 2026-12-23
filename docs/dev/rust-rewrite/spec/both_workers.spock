@@ -15,6 +15,8 @@ const MAX_RETRIES: Nat;
 const HORIZON: Nat;
 // The worker leaves jobs above this priority to Go.
 const RUST_MAX_PRIORITY: Nat;
+// The worker is sole: it takes every job, and fails what it would refuse beside Go.
+const RUST_SOLE: Bool;
 // Go's mode at the start, and whether it runs at all.
 const START: Mode;
 const GO: Bool;
@@ -149,7 +151,7 @@ impl State {
     fn rust_can_claim(self) -> Set<Job> {
         {
             j for j in self.overdue.keys() if self.overdue[j] >= 0
-            && self.priority[j] <= RUST_MAX_PRIORITY
+            && (RUST_SOLE || self.priority[j] <= RUST_MAX_PRIORITY)
             && !(j in self.refused)
             && (RUST_SKIPS_LOCKED ==> !(j in self.go))
         }
@@ -210,7 +212,7 @@ impl State {
     }
 
     action go_restarts(self, mode: Mode) -> State {
-        require FAULTS && self.go == {} && mode != self.mode;
+        require GO && FAULTS && self.go == {} && mode != self.mode;
         Self {
             ..self,
             mode,
@@ -236,12 +238,13 @@ impl State {
         }
     }
 
-    // When TMDB is down the worker refuses the job, so it does not use up a retry.
+    // When TMDB is down the worker refuses the job, so it does not use up a retry. A sole worker has
+    // nobody to leave it to, and fails it as Go does.
     action rust_finishes(self, works: Bool) -> State {
         require self.rust != {};
         let j = one_of(self.rust);
-        if works {
-            self.settle(j, Rust, true)
+        if works || RUST_SOLE {
+            self.settle(j, Rust, works)
         } else {
             Self {
                 ..self,
@@ -289,7 +292,8 @@ impl State {
         }
     }
 
-    action next(self) -> State {
+    // Everything but Go.
+    action next_alone(self) -> State {
         any {
             any j: Job,
             priority in {0, 1, 2},
@@ -301,16 +305,22 @@ impl State {
                 self.torrent_arrives(j)
             },
             self.tick(),
-            self.go_works(),
             self.rust_works(),
+            self.rust_loses_its_claim(),
+            self.rust_is_killed(),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.next_alone(),
+            self.go_works(),
             any works: Bool {
                 self.go_loses_its_claim(works)
             },
             any mode in {Active, Standby} {
                 self.go_restarts(mode)
             },
-            self.rust_loses_its_claim(),
-            self.rust_is_killed(),
         }
     }
 
@@ -357,6 +367,7 @@ model both {
     const MAX_RETRIES = 1;
     const HORIZON = 1;
     const RUST_MAX_PRIORITY = 1;
+    const RUST_SOLE = false;
     const START = Active;
     const GO = true;
     const FAULTS = true;
@@ -426,6 +437,22 @@ model known_limit_the_worker_beside_go_is_not_enough_alone {
     expect = property(State::every_job_settles);
 }
 
+// .. and why it is enough: a sole worker settles every job, at any priority.
+model a_sole_worker_settles_every_job {
+    ..known_limit_the_worker_beside_go_is_not_enough_alone;
+    const RUST_SOLE = true;
+    next = State::next_alone;
+    expect = ok;
+}
+
+// With crashes, outages and lost connections it still settles each job once, and written.
+model a_sole_worker_settles_each_job_once {
+    ..both;
+    const GO = false;
+    const RUST_SOLE = true;
+    next = State::next_alone;
+}
+
 // What the tests below steer the real code through.
 model driven {
     ..both;
@@ -444,6 +471,28 @@ test both_workers {
     seeds = 100;
     steps = 40;
     strategy = random;
+}
+
+// Rollout step 6: Go is off, and the real worker is sole.
+model driven_alone {
+    ..driven;
+    const GO = false;
+    const RUST_SOLE = true;
+    next = State::next_alone;
+}
+
+test sole_worker {
+    ..both_workers;
+    model = driven_alone;
+    args = ["sole"];
+}
+
+// The worker that runs beside Go is not enough: it leaves the jobs above its priority bound, and
+// the ones it refuses.
+test bug_not_sole {
+    ..sole_worker;
+    args = ["faithful"];
+    expect = diverges;
 }
 
 // Misconfigured on purpose, so the test must fail. Go's lag one tick short:
