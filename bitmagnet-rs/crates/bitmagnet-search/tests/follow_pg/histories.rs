@@ -17,6 +17,7 @@ use ephyra::prelude::*;
 use ephyra::{gens, TestResult};
 use sqlx::PgPool;
 
+use super::disk::Disk;
 use super::fixture::*;
 use super::lane::*;
 
@@ -36,6 +37,8 @@ enum Op {
     Tick(Trouble),
     /// The process is killed between two ticks, and starts again.
     Restart,
+    /// The same, and what was not synced is lost.
+    CutPower,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +53,7 @@ fn history(g: &mut Source) -> History {
     let torrent = || gens::int(1..=TORRENTS);
     let failure = gens::pick_from(vec![
         Failure::BeforeCommit,
+        Failure::SyncFails,
         Failure::AnswerLost,
         Failure::Killed,
     ]);
@@ -80,6 +84,7 @@ fn history(g: &mut Source) -> History {
         (4, BoxGen::new(gens::int(1..=3i64).map(Op::PassTime))),
         (4, BoxGen::new(trouble.map(Op::Tick))),
         (1, BoxGen::new(gens::constant(Op::Restart))),
+        (2, BoxGen::new(gens::constant(Op::CutPower))),
     ]);
     History {
         batch_size: g.draw(&gens::int(1..=3usize)),
@@ -149,17 +154,19 @@ async fn check_end<I: Subject>(
     }
 
     let clean = lane.dir.path().join("clean");
+    let index = clean.join("index");
     let output = Command::new(I::BACKFILL)
         .args(["--postgres-dsn", &database_url(), "--index-path"])
-        .arg(&clean)
+        .arg(&index)
         .arg("--watermark-file")
-        .arg(lane.dir.path().join("clean-watermark"))
+        .arg(clean.join("watermark"))
         .output()
         .expect("run the backfill");
     if !output.status.success() {
         return Err(format!("{}: the backfill failed: {output:?}", I::NAME));
     }
-    let rebuilt = I::open(&clean).finds(torrents).await;
+    let clean = Disk::open(&clean).expect("the clean index");
+    let rebuilt = I::open(clean).finds(torrents).await;
     if finds != rebuilt {
         return Err(format!(
             "{}: finds {finds:?}, a clean one {rebuilt:?}",
@@ -240,6 +247,11 @@ async fn run(history: &History) -> Result<Vec<Event>, String> {
             Op::Restart => {
                 lanes.main.start();
                 lanes.path.start();
+                lanes.check(&pool, &changed).await?;
+            }
+            Op::CutPower => {
+                lanes.main.cut_power();
+                lanes.path.cut_power();
                 lanes.check(&pool, &changed).await?;
             }
         }

@@ -10,6 +10,7 @@ use bitmagnet_search::pathsearch::PathSearchServer;
 use bitmagnet_search::SearchServer;
 use sqlx::PgPool;
 
+use super::disk::Syncs;
 use super::fixture::*;
 use super::lane::*;
 
@@ -92,6 +93,57 @@ async fn a_deletion_pruned_before_it_is_read_needs_a_new_index() {
     assert!(is_equal(&rebuilt, &pool).await);
 }
 
+/// The watermark survives, on another filesystem perhaps, and nothing before it is lost.
+/// Without a sync after the commit, the same steps lose a torrent for good.
+///
+/// It is a new torrent, which is classified later. The last commit then replaces no document
+/// in either index, so Tantivy deletes no file. After a deletion it syncs the directory.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_SEARCH_TEST_DATABASE_URL, a disposable migrated database"]
+async fn a_power_cut_takes_back_nothing_that_the_watermark_covers() {
+    async fn keeps_the_torrent<I: Subject>(syncs: Syncs) -> bool {
+        let pool = empty_database().await;
+        let mut lane = four_torrents::<I>(&pool).await;
+        lane.set_syncs(syncs);
+        put_torrent(&pool, 5, "new5", BEGIN + 10).await;
+        lane.tick(BEGIN + 20, Trouble::None).await;
+        set_content_type(&pool, 5, Some("movie"), BEGIN + 20).await;
+        lane.tick(BEGIN + 30, Trouble::None).await;
+        assert!(is_equal(&lane, &pool).await, "{}", I::NAME);
+
+        lane.cut_power();
+        assert_eq!(lane.watermark(), BEGIN + 30 - LAG, "{}", I::NAME);
+        lane.tick(BEGIN + 40, Trouble::None).await;
+        is_equal(&lane, &pool).await
+    }
+    assert!(keeps_the_torrent::<SearchServer>(Syncs::Work).await);
+    assert!(keeps_the_torrent::<PathSearchServer>(Syncs::Work).await);
+    assert!(!keeps_the_torrent::<SearchServer>(Syncs::Skipped).await);
+    assert!(!keeps_the_torrent::<PathSearchServer>(Syncs::Skipped).await);
+}
+
+/// Searches will find the commit, but it is not on disk for certain. So the watermark waits,
+/// and the next tick does the work again with the same writer.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_SEARCH_TEST_DATABASE_URL, a disposable migrated database"]
+async fn a_failed_sync_is_a_failed_commit() {
+    async fn waits<I: Subject>() {
+        let pool = empty_database().await;
+        let mut lane = four_torrents::<I>(&pool).await;
+        let before = lane.watermark();
+        put_torrent(&pool, 1, "new1", BEGIN + 10).await;
+        lane.tick(BEGIN + 20, Trouble::Refresh(0, Failure::SyncFails))
+            .await;
+        assert_eq!(lane.watermark(), before, "{}", I::NAME);
+        lane.tick(BEGIN + 20, Trouble::None).await;
+        assert_eq!(lane.watermark(), BEGIN + 20 - LAG, "{}", I::NAME);
+        lane.cut_power();
+        assert!(is_equal(&lane, &pool).await, "{} lost it", I::NAME);
+    }
+    waits::<SearchServer>().await;
+    waits::<PathSearchServer>().await;
+}
+
 /// The index and the watermark that the real backfill leaves, with a follower on them.
 /// It needs a directory that no server has used: a stopped one may still create a lock file,
 /// because Tantivy's reader does not wait for the thread that reloads it.
@@ -149,7 +201,7 @@ async fn a_spoiled_watermark_stops_the_start() {
     lane.stop();
     let file = lane.dir.path().join("watermark");
     std::fs::write(&file, "").expect("spoil the file");
-    let index = <SearchServer as Subject>::open(&lane.dir.path().join("index"));
+    let index = SearchServer::open(&lane.dir.path().join("index")).expect("open the index");
     let config = FollowConfig {
         watermark_file: file.clone(),
         ..small_pages()

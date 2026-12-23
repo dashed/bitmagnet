@@ -1,4 +1,5 @@
-//! The one writer of an index, which a server's requests and its follower share.
+//! The one writer of an index, which a server's requests and its follower share, and the
+//! one [`commit`], which the backfills use too.
 //!
 //! Every change is a [`Transaction`]: it is committed as a whole, or rolled back. The
 //! writer must not go on without the rollback. Tantivy's `commit` stops the indexing
@@ -8,9 +9,28 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tantivy::{IndexWriter, TantivyError};
+use tantivy::{Directory, IndexWriter, TantivyError};
 use tokio::sync::{Mutex, MutexGuard};
 use tracing::error;
+
+/// Says that a commit is on disk. Only [`commit`] makes one.
+#[derive(Debug)]
+pub struct OnDisk(());
+
+/// Commits, and returns when the commit is on disk.
+///
+/// Tantivy commits with a rename, and does not sync the directory after it. A watermark
+/// that is written next, perhaps on another filesystem, could then reach the disk first.
+/// After a power cut, nobody would index the lost changes again.
+///
+/// # Errors
+/// Returns the error of the commit or of the sync. If the sync failed, searches find the
+/// changes all the same, and no rollback takes them back. Make them again.
+pub fn commit(writer: &mut IndexWriter) -> tantivy::Result<OnDisk> {
+    writer.commit()?;
+    writer.index().directory().sync_directory()?;
+    Ok(OnDisk(()))
+}
 
 enum State {
     Writable(Box<IndexWriter>),
@@ -88,7 +108,7 @@ impl Transaction<'_> {
 
     pub(crate) fn commit(mut self) -> tantivy::Result<()> {
         let committed = match &mut *self.state {
-            State::Writable(writer) => writer.commit(),
+            State::Writable(writer) => commit(writer),
             State::Unwritable(error) => Err(error.clone()),
         };
         match committed {
@@ -136,7 +156,7 @@ impl Drop for Transaction<'_> {
 pub(crate) mod testing {
     use std::io;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
     use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
@@ -150,6 +170,8 @@ pub(crate) mod testing {
         files: RamDirectory,
         pub(crate) fails_writes: Arc<AtomicBool>,
         pub(crate) fails_reads: Arc<AtomicBool>,
+        /// The first sync is 1, and 0 is none.
+        pub(crate) fails_the_sync: Arc<AtomicU64>,
     }
 
     impl FlakyDirectory {
@@ -194,6 +216,13 @@ pub(crate) mod testing {
         }
 
         fn sync_directory(&self) -> io::Result<()> {
+            let number = self.fails_the_sync.load(Ordering::SeqCst);
+            if number > 0 {
+                self.fails_the_sync.store(number - 1, Ordering::SeqCst);
+            }
+            if number == 1 {
+                return Err(io::Error::other("the disk does not sync"));
+            }
             self.files.sync_directory()
         }
 
@@ -247,6 +276,19 @@ mod tests {
         writer.commit(add).await.expect("the disk has room again");
         assert_eq!(documents(&index), 1);
         assert!(writer.is_writable());
+    }
+
+    #[tokio::test]
+    async fn a_failed_sync_is_a_failed_commit_and_the_writer_goes_on() {
+        let (directory, index, writer) = open();
+        // Tantivy syncs once itself, before it commits.
+        directory.fails_the_sync.store(2, Ordering::SeqCst);
+        let failed = writer.commit(add).await;
+        failed.expect_err("the commit may not be on disk");
+        assert_eq!(documents(&index), 1, "no rollback takes it back");
+        assert!(writer.is_writable());
+        writer.commit(add).await.expect("the disk syncs again");
+        assert_eq!(documents(&index), 2);
     }
 
     #[tokio::test]
