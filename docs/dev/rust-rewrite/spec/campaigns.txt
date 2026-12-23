@@ -17,6 +17,11 @@ model batch_queue::one_batch_drops_nothing                                ok
 model batch_queue::known_limit_a_redo_fails                               invariant State::no_batch_job_fails
 model batch_queue::bug_no_next_chunk                                      invariant State::nothing_is_dropped
 model batch_queue::bug_settles_before_the_insert                          invariant State::nothing_is_dropped
+model batch_queue::skips_active_and_inserts_fail                          ok
+model batch_queue::known_limit_failing_every_time_drops_the_rest          invariant State::nothing_is_dropped
+model batch_queue::driven                                                 ok
+model batch_queue::driven_alone                                           ok
+model batch_queue::driven_slow_pages                                      invariant State::every_page_is_read_again
 
 model both_workers::both                                                  ok
 model both_workers::bug_go_takes_a_locked_job                             invariant State::one_worker_per_job
@@ -26,6 +31,13 @@ model both_workers::every_job_settles_beside_go_on_standby                ok
 model both_workers::known_limit_a_hung_worker_keeps_its_job               property State::every_job_settles
 model both_workers::known_limit_the_worker_beside_go_is_not_enough_alone  property State::every_job_settles
 model both_workers::driven                                                ok
+model both_workers::a_sole_worker_settles_every_job                       ok
+model both_workers::a_sole_worker_settles_each_job_once                   ok
+model both_workers::handoff                                               ok
+model both_workers::every_job_settles_after_a_handoff                     ok
+model both_workers::bug_unguarded_handoff                                 invariant State::every_job_is_in_reach
+model both_workers::driven_alone                                          ok
+model both_workers::driven_handoff                                        ok
 
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
@@ -33,6 +45,8 @@ model queue_ownership::bug_wrong_order_strands_a_job                      proper
 model queue_ownership::bug_image_ignores_sole                             invariant State::queue_is_served
 model queue_ownership::known_limit_key_never_fixed                        property State::every_job_settles
 model queue_ownership::known_limit_sole_beside_go                         invariant State::sole_leaves_go_its_jobs
+model queue_ownership::bug_sole_has_a_priority_bound                      invariant State::every_job_is_in_reach
+model queue_ownership::bug_sole_has_a_priority_bound_strands_a_job        property State::every_job_settles
 
 model queue_standby::standby                                              ok
 model queue_standby::standby_without_the_worker                           ok
@@ -62,6 +76,15 @@ model sole_settlement::no_redo_fails_once                                 ok
 model sole_settlement::traces                                             ok in only 0 states
 model sole_settlement::traces_split_a_single_torrent                      ok in only 0 states
 model sole_settlement::traces_publish_after_the_settle                    ok in only 0 states
+model sole_settlement::rows_agree                                         ok
+model sole_settlement::commits                                            ok in only 0 states
+
+model import_stream::import_stream                                        ok
+model import_stream::notes_at_commit                                      ok
+model import_stream::bug_notes_before_the_commit                          step_property State::only_a_fault_fails_a_group
+model import_stream::bug_close_drops_the_last_group                       invariant State::every_item_has_an_outcome
+model import_stream::bug_close_hides_a_failure                            invariant State::a_good_answer_means_saved
+model import_stream::open_stream                                          ok
 
 # everystate, for each configuration of a chart
 chart worker_loop/WorkerLoop                              ok
@@ -76,11 +99,28 @@ chart worker_loop/known_limit_full_list_blocks_the_queue  liveness GoodJobsSettl
 chart worker_loop/known_limit_kill_loses_a_hash           invariant NeverLosesAHash
 chart worker_loop/two_blocking_jobs                       ok
 
+chart import_close/before_without_a_cancel                      ok
+chart import_close/before_without_faults                        ok
+chart import_close/bug_admits_after_close                       liveness ItemsGetAnOutcome
+chart import_close/bug_before_a_cancel_blocks_the_sender        liveness CallsReturn
+chart import_close/bug_before_an_unclosed_import_keeps_running  liveness NothingKeepsRunning
+chart import_close/bug_before_close_without_drain               invariant SuccessMeansSaved
+chart import_close/bug_close_drops_the_last_group               invariant SuccessMeansSaved
+chart import_close/bug_no_save_in_a_pause                       liveness ItemsGetAnOutcome
+chart import_close/bug_patched_sender_close_without_drain       invariant SuccessMeansSaved
+chart import_close/owner                                        ok
+chart import_close/owner_without_faults                         ok
+
 # spock test: the real workers take the steps that spock picks.
 driver both_workers::both_workers                                 ok in 100 runs
 driver both_workers::bug_short_lag                                diverges
 driver both_workers::bug_high_priority_bound                      diverges
 driver both_workers::bug_forgets_refusals                         diverges
+driver both_workers::sole_worker                                  ok in 100 runs
+driver both_workers::bug_not_sole                                 diverges
+driver both_workers::handoff                                      ok in 100 runs
+driver both_workers::bug_worker_ignores_sole                      diverges
+driver both_workers::bug_go_ignores_off                           diverges
 
 driver queue_standby::go_queue_server                             ok in 300 runs
 driver queue_standby::bug_short_lag                               diverges
@@ -89,9 +129,22 @@ driver queue_standby::bug_worker_without_a_lock                   diverges
 driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
 driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
 
-# spock trace: the runs of the real worker that worker_pg records, against `traces` in the spec that
-# their folder names, and against models of broken workers. In RUN~FIELD, the last step of the run
-# leaves FIELD as it was.
+driver batch_queue::batch_worker                                  ok in 12 runs
+driver batch_queue::batch_worker_alone                            ok in 12 runs
+driver batch_queue::bug_strict_insert                             diverges
+driver batch_queue::bug_resets_active                             refused_enabled
+driver batch_queue::known_limit_a_running_job_is_enough_for_real  invariant(State::every_page_is_read_again)
+
+driver import_stream::go_importer                                 ok in 200 runs
+driver import_stream::go_importer_while_open                      ok in 60 runs
+driver import_stream::bug_notes_before_the_commit                 diverges
+driver import_stream::bug_hands_over_with_the_lock                diverges
+driver import_stream::bug_refuses_everything                      refused_enabled
+driver import_stream::bug_drops_the_last_group                    diverges
+
+# spock trace: the runs of the real worker that worker_pg records, against models in the spec that
+# their folder names. A run whose name starts with a model's is checked against that model, and any
+# other against `traces`. In RUN~FIELD, the last step of the run leaves FIELD as it was.
 trace sole_settlement/carve::traces                                     matches all 4 lines
 trace sole_settlement/redo::traces                                      matches all 6 lines
 trace sole_settlement/retry-key-check-500::traces                       matches all 5 lines
@@ -108,14 +161,61 @@ trace sole_settlement/transport-error::traces_publish_after_the_settle  invarian
 trace sole_settlement/split~persisted::traces                           diverges at line 6
 trace sole_settlement/transport-error~persisted::traces                  diverges at line 3
 
+# One line for each commit. The last three runs are of workers made to lose or misplace a row.
+trace sole_settlement/commits-split::commits                            matches all 13 lines
+trace sole_settlement/commits-rollback::commits                         matches all 14 lines
+trace sole_settlement/commits-to-spoil::commits                         matches all 13 lines
+trace sole_settlement/commits-refusal::commits                          matches all 3 lines
+trace sole_settlement/commits-lost-reply::commits                       matches all 4 lines
+trace sole_settlement/commits-missing-parent::commits                   diverges at line 3
+trace sole_settlement/commits-missing-child::commits                    diverges at line 3
+trace sole_settlement/commits-wrong-association::commits                diverges at line 10
+
 # Ephyra, against the real code
 generated worker_loop  passed 60 tests
 generated job_parity   passed 1500 tests
 
-# Tests with a verdict of their own. Every test in the module of one that is listed needs a line.
+# Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
+# needs a line. A skipped one ran no test.
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
 test worker_pg::worker_loop::an_altered_run_is_refused           ok
 test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
+test worker_pg::committed_effects::every_commit_of_a_split_is_a_step_of_the_model  ok
+test worker_pg::committed_effects::a_job_that_is_given_back_leaves_no_commit  ok
+test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
+test worker_pg::committed_effects::a_worker_that_loses_or_misplaces_something_is_refused  ok
+test worker_pg::committed_effects::a_cut_or_malformed_run_is_told_from_a_refused_one  ok
+
+test reader::a_good_run_conforms                                                      ok
+test reader::each_refusal_has_its_own_reason                                          ok
+test reader::a_run_that_stops_early_ends_elsewhere                                    ok
+test reader::what_is_no_trace_is_not_refused                                          ok
+test reader::a_model_that_is_not_there_is_no_verdict                                  ok
+test reader::a_campaign_without_runs_fails                                            ok
+test reader::a_campaign_that_misses_a_step_fails                                      ok
+
+test recorded::the_reader_agrees_with_the_binary_on_the_recorded_runs                 ok
+
+test observer_pg::overlapping_transactions_are_in_commit_order                        ok
+test observer_pg::what_was_rolled_back_is_counted_and_not_committed                   ok
+test observer_pg::an_open_transaction_is_unknown_until_it_ends                        ok
+test observer_pg::a_writer_with_other_settings_leaves_the_same_rows                   ok
+test observer_pg::a_write_that_was_not_recorded_is_found_out                          ok
+test observer_pg::it_runs_only_where_it_may_and_cleans_up                             ok
+
+test importer.test::TestGroupsAreSaved                                                ok
+test importer.test::TestTheCallersContextIsLeftAlone                                  ok
+test importer.test::TestCloseSavesWhatImportTook                                      ok
+test importer.test::TestCancelWhileASenderWaits                                       ok
+test importer.test::TestARolledBackSourceIsCreatedAgain                               ok
+test importer.test::TestGeneratedImports                                              ok
+test importer.test::TestSpockDrive                                                    skipped
+
+test httpserver.test::TestImport                                                      ok
+test httpserver.test::TestARepeatedImport                                             ok
+test httpserver.test::TestABadLineClosesTheImport                                     ok
+test httpserver.test::TestAClashDoesNotFailTheNextGroup                               ok
+test httpserver.test::TestADisconnectEndsTheImport                                    ok
 
 [live-go-parity]
 

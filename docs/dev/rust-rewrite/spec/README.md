@@ -39,9 +39,6 @@ Without it the job fails, and prints the line and the section that it goes in. A
 states) that no `trace` line names. A pull request that takes a line out, or changes one, gets a
 warning that shows it.
 
-`campaigns.py drivers` runs as many `test` blocks at once as there are processors. So a driver needs a
-database of its own, and must wait for what it has to see, not for a time.
-
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
 docs/dev/rust-rewrite/spec/campaigns_test.py      # the verdict on real reports with one thing wrong

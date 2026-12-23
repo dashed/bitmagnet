@@ -211,10 +211,24 @@ class Verdict(unittest.TestCase):
 
     def test_every_model_for_recorded_runs_needs_a_line(self):
         names = [line.removeprefix("trace ") for line in campaigns.expected("trace")]
-        self.assertEqual(list(campaigns.unused_controls(names)), [])
+        self.assertEqual(campaigns.unused(names), [])
         control = "::traces_split_a_single_torrent"
         names = [name for name in names if not name.endswith(control)]
-        self.assertEqual(list(campaigns.unused_controls(names)), [f"sole_settlement{control}"])
+        self.assertEqual(campaigns.unused(names), [f"sole_settlement{control}"])
+
+    def test_a_new_recording_is_read_with_the_model_of_its_kind(self):
+        for run, model in ("new", "traces"), ("commits-new", "commits"):
+            name = campaigns.its_model(Path("sole_settlement") / f"{run}.jsonl")
+            self.assertEqual(name, f"sole_settlement/{run}::{model}")
+
+    def test_the_tests_of_cargo_and_of_go(self):
+        rust = "test a ... ok\ntest b - should panic ... ok\ntest m::c ... FAILED\n"
+        self.assertEqual(list(campaigns.from_test_binary("reader", rust)), [
+            ("test reader::a", "ok", ""), ("test reader::b", "ok", ""),
+            ("test reader::m::c", "FAILED", "")])
+        go = "--- PASS: TestA (0.1s)\n    --- PASS: TestA/one (0.1s)\n--- SKIP: TestB (0.00s)\n"
+        self.assertEqual(list(campaigns.from_test_binary("importer.test", go)), [
+            ("test importer.test::TestA", "ok", ""), ("test importer.test::TestB", "skipped", "")])
 
     def test_a_line_taken_out_or_changed_shows(self):
         def git(*command):
@@ -259,10 +273,10 @@ class TestBinaries(unittest.TestCase):
             (rust, none, 0, (1, True, ["worker_pg.txt"])),
             (rust, "test result: FAILED. 1 passed; 1 failed", 101, (101, False, ["worker_pg.txt"])),
             ("rust_out", "a doctest", 0, (0, False, ["rust_out.txt"])),
-            (go, "=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS", 0, (0, False, [])),
-            (go, "=== RUN   TestA\n--- SKIP: TestA (0.00s)\nPASS", 0, (1, True, [])),
-            (go, "testing: warning: no tests to run\nPASS", 0, (1, True, [])),
-            (go, "--- FAIL: TestA (0.00s)\nFAIL", 1, (1, False, [])),
+            (go, "=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS", 0, (0, False, ["server.test.txt"])),
+            (go, "=== RUN   TestA\n--- SKIP: TestA (0.00s)\nPASS", 0, (1, True, ["server.test.txt"])),
+            (go, "testing: warning: no tests to run\nPASS", 0, (1, True, ["server.test.txt"])),
+            (go, "--- FAIL: TestA (0.00s)\nFAIL", 1, (1, False, ["server.test.txt"])),
         ]:
             with self.subTest(prints):
                 self.assertEqual(self.ran(name, prints, code), want)

@@ -111,7 +111,12 @@ def from_ephyra(text):
 
 
 def from_test_binary(name, text):
-    for test, ended in re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", text, re.M):
+    """`name` is the binary's: `worker_pg` of Cargo, or `importer.test` of Go."""
+    ends = r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)"
+    results = re.findall(ends, text, re.M)
+    results += [(test, {"PASS": "ok", "SKIP": "skipped"}.get(ended, ended))
+                for ended, test in re.findall(r"^--- (PASS|FAIL|SKIP): (\S+)", text, re.M)]
+    for test, ended in results:
         yield f"test {name}::{test}", ended, ""
 
 
@@ -161,12 +166,24 @@ def undone(recorded, field):
     return "".join(json.dumps(line) + "\n" for line in [*others, last])
 
 
-def unused_controls(names):
-    """The models for recorded runs, `traces` and `traces_...`, that no `trace` line names."""
-    for spec in sorted(SPEC.glob("*.spock")):
-        for model in re.findall(r"^model (traces(?:_\w+)?) ", spec.read_text(), re.M):
-            if not any(re.fullmatch(rf"{spec.stem}/.+::{model}", name) for name in names):
-                yield f"{spec.stem}::{model}"
+def trace_models():
+    """The models that `spock check` explores nothing of, as only recorded runs are for them."""
+    return [line.removeprefix("model ") for line, ended in expected("model").items()
+            if ended == holds(0)]
+
+
+def its_model(run):
+    """The good model for a recording: the one that its name starts with, or else `traces`."""
+    spec, name = run.parent.name, run.stem
+    own = [model for model in trace_models()
+           if model.startswith(f"{spec}::") and name.startswith(f"{model.split('::')[1]}-")]
+    return f"{spec}/{name}::{own[0].split('::')[1] if own else 'traces'}"
+
+
+def unused(names):
+    """The models for recorded runs that no `trace` line names."""
+    named = {re.sub(r"/.*::", "::", name) for name in names}
+    return [model for model in trace_models() if model not in named]
 
 
 def traces():
@@ -174,7 +191,7 @@ def traces():
     if not directory:
         raise NoVerdict("no folder of recorded runs is given")
     directory = Path(directory)
-    names = {f"{run.parent.name}/{run.stem}::traces" for run in directory.glob("*/*.jsonl")}
+    names = {its_model(run) for run in directory.glob("*/*.jsonl")}
     names |= {line.removeprefix("trace ") for line in expected("trace")}
     with tempfile.TemporaryDirectory() as scratch:
         for name in sorted(names):
@@ -188,8 +205,9 @@ def traces():
                 recorded = altered
             command = (SPOCK, "trace", SPEC / f"{spec}.spock", recorded, "--model", model, "--json")
             yield from from_spock_trace(name, run(*command, verdicts=(12, 13, 14, 150)))
-    if unused := ", ".join(unused_controls(names)):
-        raise NoVerdict(f"no `trace` line in {LIST.name} checks a recorded run against {unused}")
+    if unused(names):
+        raise NoVerdict(f"no `trace` line in {LIST.name} checks a recorded run against "
+                        + ", ".join(unused(names)))
 
 
 def drivers():
