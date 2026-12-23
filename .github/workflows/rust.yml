@@ -1151,7 +1151,7 @@ jobs:
           npm install --global spock-cli@0.18.0
           spock check docs/dev/rust-rewrite/spec
           docs/dev/rust-rewrite/spec/check-traces.sh "$RUNNER_TEMP/spock-traces"
-      - name: Run the Go queue server's PostgreSQL tests, and drive it through its Spock model
+      - name: Run the Go queue server's PostgreSQL tests, and drive it and the Rust worker through their Spock models
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/queue/server

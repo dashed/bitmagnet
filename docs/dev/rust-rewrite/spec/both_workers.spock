@@ -1,0 +1,468 @@
+// The Go queue server and the Rust worker on one queue, as production runs them.
+//
+// Code: internal/queue/server (handleJob) with the real process_torrent handler, and
+// ProcessTorrentWorker::run_once in the organic admission. The `test` blocks run both against
+// one PostgreSQL database, one step at a time (spock_both_drive_integration_test.go).
+//
+// queue_standby.spock covers Go's side in more detail: the claims counter and the lag.
+// A tick is 5 minutes, so Go's default lag is 3.
+
+type Job;
+
+const LAG: Nat;
+const MAX_RETRIES: Nat;
+// Jobs stop ageing here, to keep the check finite.
+const HORIZON: Nat;
+// The worker leaves jobs above this priority to Go.
+const RUST_MAX_PRIORITY: Nat;
+// Go's mode at the start, and whether it runs at all.
+const START: Mode;
+const GO: Bool;
+// Connections break, and processes restart.
+const FAULTS: Bool;
+// What the design relies on. Each is true in the code, and a `bug_` model turns one off.
+const GO_SKIPS_LOCKED: Bool;
+const RUST_SKIPS_LOCKED: Bool;
+
+type Mode =
+    | Active
+    | Standby
+
+type Status =
+    | Pending
+    | Retry
+    | Processed
+    | Failed
+
+type Worker =
+    | Go
+    | Rust
+
+struct State {
+    mode: Mode,
+    // The queue's rows.
+    status: Map<Job, Status>,
+    priority: Map<Job, 0..=2>,
+    retries: Map<Job, 0..=MAX_RETRIES>,
+    // Whole ticks since run_after, for the rows still to run. -1 is not due yet.
+    overdue: Map<Job, -1..=HORIZON>,
+    // The jobs whose torrent the database has, and those whose torrent has its content row.
+    torrents: Set<Job>,
+    written: Set<Job>,
+    // The row that each has locked while it works on it.
+    go: Set<Job>,
+    rust: Set<Job>,
+    // Jobs the worker refused. It leaves them to Go until it restarts.
+    refused: Set<Job>,
+    // Who last reported a job's final status, and how often anyone did.
+    settled_by: Map<Job, Worker>,
+    settles: Map<Job, Nat>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            mode: START,
+            status: {},
+            priority: {},
+            retries: {},
+            overdue: {},
+            torrents: {},
+            written: {},
+            go: {},
+            rust: {},
+            refused: {},
+            settled_by: {},
+            settles: {},
+        }
+    }
+
+    action enqueue(self, j: Job, priority: Int, due: Bool, has_torrent: Bool) -> State {
+        require !(j in self.status.keys());
+        Self {
+            ..self,
+            status: self.status.update(j, Pending),
+            priority: self.priority.update(j, priority),
+            retries: self.retries.update(j, 0),
+            overdue: self.overdue.update(j, if due { 0 } else { -1 }),
+            torrents: if has_torrent { self.torrents | {j} } else { self.torrents },
+            settles: self.settles.update(j, 0),
+        }
+    }
+
+    // The crawler adds a torrent that a job is already asking for.
+    action torrent_arrives(self, j: Job) -> State {
+        require j in self.status.keys() && !(j in self.torrents);
+        Self {
+            ..self,
+            torrents: self.torrents | {j},
+        }
+    }
+
+    action tick(self) -> State {
+        Self {
+            ..self,
+            overdue:
+                {
+                    j -> if self.overdue[j] < HORIZON {
+                        self.overdue[j] + 1
+                    } else {
+                        self.overdue[j]
+                    } for j in self.overdue.keys()
+                },
+        }
+    }
+
+    fn lag(self) -> Int {
+        if self.mode == Standby { LAG } else { 0 }
+    }
+
+    // ORDER BY status = 'retry', priority, run_after. Both claims have it.
+    fn comes_before(self, a: Job, b: Job) -> Bool {
+        let retry_a = self.status[a] == Retry;
+        let retry_b = self.status[b] == Retry;
+        if retry_a != retry_b {
+            retry_b
+        } else if self.priority[a] != self.priority[b] {
+            self.priority[a] < self.priority[b]
+        } else {
+            self.overdue[a] > self.overdue[b]
+        }
+    }
+
+    // Two jobs that differ by less than a tick may go in either order.
+    fn first_of(self, jobs: Set<Job>) -> Set<Job> {
+        {
+            a for a in jobs if all b in jobs {
+                !self.comes_before(b, a)
+            }
+        }
+    }
+
+    fn go_can_claim(self) -> Set<Job> {
+        {
+            j for j in self.overdue.keys() if self.overdue[j] >= self.lag()
+            && (GO_SKIPS_LOCKED ==> !(j in self.rust))
+        }
+    }
+
+    fn rust_can_claim(self) -> Set<Job> {
+        {
+            j for j in self.overdue.keys() if self.overdue[j] >= 0
+            && self.priority[j] <= RUST_MAX_PRIORITY
+            && !(j in self.refused)
+            && (RUST_SKIPS_LOCKED ==> !(j in self.go))
+        }
+    }
+
+    // The end of a claim transaction. The next run after a failure is not due yet.
+    fn settle(self, j: Job, by: Worker, works: Bool) -> State {
+        let runs = if self.status[j] == Retry { self.retries[j] + 1 } else { self.retries[j] };
+        let to = if works { Processed } else if runs < MAX_RETRIES { Retry } else { Failed };
+        Self {
+            ..self,
+            go: if by == Go { {} } else { self.go },
+            rust: if by == Rust { {} } else { self.rust },
+            status: self.status.update(j, to),
+            retries: self.retries.update(j, runs),
+            overdue: if to == Retry { self.overdue.update(j, -1) } else { self.overdue.remove(j) },
+            written: if works { self.written | {j} } else { self.written },
+            settled_by: if to == Retry { self.settled_by } else { self.settled_by.update(j, by) },
+            settles:
+                if to == Retry {
+                    self.settles
+                } else {
+                    self.settles.update(j, self.settles[j] + 1)
+                },
+        }
+    }
+
+    action go_polls(self) -> State {
+        require GO && self.go == {};
+        let jobs = self.first_of(self.go_can_claim());
+        if jobs == {} {
+            self
+        } else {
+            let j = one_of(jobs);
+            Self {
+                ..self,
+                go: {j},
+            }
+        }
+    }
+
+    // `works` is false when something the job needs is down. A job without its torrent fails too.
+    action go_finishes(self, works: Bool) -> State {
+        require self.go != {};
+        let j = one_of(self.go);
+        self.settle(j, Go, works && j in self.torrents)
+    }
+
+    // The claim's connection breaks while Go works. What it wrote stays, and the row is as it was.
+    action go_loses_its_claim(self, works: Bool) -> State {
+        require FAULTS && self.go != {};
+        let j = one_of(self.go);
+        Self {
+            ..self,
+            go: {},
+            written: if works && j in self.torrents { self.written | {j} } else { self.written },
+        }
+    }
+
+    action go_restarts(self, mode: Mode) -> State {
+        require FAULTS && self.go == {} && mode != self.mode;
+        Self {
+            ..self,
+            mode,
+        }
+    }
+
+    // A job without its torrent fails at once, since there is nothing to classify.
+    action rust_polls(self) -> State {
+        require self.rust == {};
+        let jobs = self.first_of(self.rust_can_claim());
+        if jobs == {} {
+            self
+        } else {
+            let j = one_of(jobs);
+            if j in self.torrents {
+                Self {
+                    ..self,
+                    rust: {j},
+                }
+            } else {
+                self.settle(j, Rust, false)
+            }
+        }
+    }
+
+    // When TMDB is down the worker refuses the job, so it does not use up a retry.
+    action rust_finishes(self, works: Bool) -> State {
+        require self.rust != {};
+        let j = one_of(self.rust);
+        if works {
+            self.settle(j, Rust, true)
+        } else {
+            Self {
+                ..self,
+                rust: {},
+                refused: self.refused | {j},
+            }
+        }
+    }
+
+    action rust_loses_its_claim(self) -> State {
+        require FAULTS && self.rust != {};
+        let j = one_of(self.rust);
+        Self {
+            ..self,
+            rust: {},
+            written: self.written | {j},
+        }
+    }
+
+    // kill -9, then a new process. One with no job and no refusals loses nothing.
+    action rust_is_killed(self) -> State {
+        require FAULTS && (self.rust != {} || self.refused != {});
+        Self {
+            ..self,
+            rust: {},
+            refused: {},
+        }
+    }
+
+    action go_works(self) -> State {
+        any {
+            self.go_polls(),
+            any works: Bool {
+                self.go_finishes(works)
+            },
+        }
+    }
+
+    action rust_works(self) -> State {
+        any {
+            self.rust_polls(),
+            any works: Bool {
+                self.rust_finishes(works)
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any j: Job,
+            priority in {0, 1, 2},
+            due: Bool,
+            has_torrent: Bool {
+                self.enqueue(j, priority, due, has_torrent)
+            },
+            any j: Job {
+                self.torrent_arrives(j)
+            },
+            self.tick(),
+            self.go_works(),
+            self.rust_works(),
+            any works: Bool {
+                self.go_loses_its_claim(works)
+            },
+            any mode in {Active, Standby} {
+                self.go_restarts(mode)
+            },
+            self.rust_loses_its_claim(),
+            self.rust_is_killed(),
+        }
+    }
+
+    fn one_worker_per_job(self) -> Bool {
+        (self.go & self.rust) == {}
+    }
+
+    fn each_job_settles_once(self) -> Bool {
+        all j in self.settles.keys() {
+            self.settles[j] <= 1
+        }
+    }
+
+    fn processed_means_written(self) -> Bool {
+        all j in self.status.keys() {
+            self.status[j] == Processed ==> j in self.written
+        }
+    }
+
+    // Whoever ran it, a job fails for good only after every retry.
+    fn failed_means_out_of_retries(self) -> Bool {
+        all j in self.status.keys() {
+            self.status[j] == Failed ==> self.retries[j] == MAX_RETRIES
+        }
+    }
+
+    fn every_job_settles() -> Temporal {
+        all j: Job {
+            leads_to(
+                fn(s: State) {
+                    j in s.overdue.keys()
+                },
+                fn(s: State) {
+                    !(j in s.overdue.keys())
+                },
+            )
+        }
+    }
+}
+
+model both {
+    type Job = {j1, j2};
+    const LAG = 1;
+    const MAX_RETRIES = 1;
+    const HORIZON = 1;
+    const RUST_MAX_PRIORITY = 1;
+    const START = Active;
+    const GO = true;
+    const FAULTS = true;
+    const GO_SKIPS_LOCKED = true;
+    const RUST_SKIPS_LOCKED = true;
+    init = State::init;
+    next = State::next;
+    symmetry = [Job];
+    invariants = [
+        State::one_worker_per_job,
+        State::each_job_settles_once,
+        State::processed_means_written,
+        State::failed_means_out_of_retries,
+    ];
+    deadlock = false;
+}
+
+model bug_go_takes_a_locked_job {
+    ..both;
+    const GO_SKIPS_LOCKED = false;
+    expect = invariant(State::one_worker_per_job);
+}
+
+model bug_rust_takes_a_locked_job {
+    ..both;
+    const RUST_SKIPS_LOCKED = false;
+    invariants = [State::each_job_settles_once];
+    expect = invariant(State::each_job_settles_once);
+}
+
+// The two divide the work: every job settles, also those the worker refuses or may not take.
+model every_job_settles_beside_active_go {
+    ..both;
+    const FAULTS = false;
+    symmetry = [];
+    invariants = [];
+    properties = [State::every_job_settles];
+    fairness = [
+        weakly_fair(fn(s: State) { s.tick() }),
+        weakly_fair(fn(s: State) { s.go_works() }),
+        weakly_fair(fn(s: State) { s.rust_works() }),
+    ];
+}
+
+// The same with Go on standby, as in rollout step 5.
+model every_job_settles_beside_go_on_standby {
+    ..every_job_settles_beside_active_go;
+    const START = Standby;
+}
+
+// A worker that hangs keeps its job locked, so not even Go can take it. In the code its
+// 10-minute job timeout ends that.
+model known_limit_a_hung_worker_keeps_its_job {
+    ..every_job_settles_beside_active_go;
+    fairness = [
+        weakly_fair(fn(s: State) { s.tick() }),
+        weakly_fair(fn(s: State) { s.go_works() }),
+    ];
+    expect = property(State::every_job_settles);
+}
+
+// Why step 6 needs the sole admission: without Go, a refused job waits for a restart, and one
+// above the priority bound waits for ever.
+model known_limit_the_worker_beside_go_is_not_enough_alone {
+    ..every_job_settles_beside_active_go;
+    const GO = false;
+    expect = property(State::every_job_settles);
+}
+
+// What the tests below steer the real code through.
+model driven {
+    ..both;
+    type Job = {j1, j2, j3};
+    const LAG = 3;
+    const HORIZON = 3;
+}
+
+// spock picks each step, and drive-both-workers.sh takes it with the real handleJob and the real
+// worker on PostgreSQL.
+test both_workers {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-both-workers.sh";
+    seeds = 100;
+    steps = 40;
+    strategy = random;
+}
+
+// Misconfigured on purpose, so the test must fail. Go's lag one tick short:
+test bug_short_lag {
+    ..both_workers;
+    args = ["short-lag"];
+    expect = diverges;
+}
+
+// A worker with a higher priority bound takes jobs that are Go's alone:
+test bug_high_priority_bound {
+    ..both_workers;
+    args = ["high-priority-bound"];
+    expect = diverges;
+}
+
+// A worker that remembers no refusal claims the refused job again:
+test bug_forgets_refusals {
+    ..both_workers;
+    args = ["forgets-refusals"];
+    expect = diverges;
+}

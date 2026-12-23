@@ -1,0 +1,809 @@
+//go:build integration
+
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/url"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
+	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+const (
+	// RUST_MAX_PRIORITY in both_workers.spock.
+	bothMaxPriority = 1
+	// HORIZON in the `driven` model of both_workers.spock.
+	bothHorizon = 3
+	// Names the claims' connections, so that the driver can break them.
+	bothGoClaims = "drive-go-claims"
+	bothRust     = "drive-rust"
+	// Starts each line that the Rust worker's driver writes.
+	bothRustReply = "@beside-go "
+	bothTimeout   = 30 * time.Second
+)
+
+// Ways to misconfigure a worker on purpose, for the tests that must fail.
+const (
+	bothFaithful          = "faithful"
+	bothShortLag          = "short-lag"
+	bothHighPriorityBound = "high-priority-bound"
+	bothForgetsRefusals   = "forgets-refusals"
+)
+
+// ProcessTorrent is Go's real process_torrent handler, and a payload that asks it for one torrent.
+type ProcessTorrent struct {
+	Handler handler.Func
+	Payload func(infoHash string) (string, error)
+}
+
+// NewProcessTorrent builds it for a database. process_torrent_integration_test.go sets it from
+// outside this package, which the processor's queue handler imports.
+var NewProcessTorrent func(t *testing.T, dsn string) ProcessTorrent
+
+// TestSpockDriveBoth isn't a test of its own. `spock test` starts it through
+// docs/dev/rust-rewrite/spec/drive-both-workers.sh and names the steps of both_workers.spock.
+func TestSpockDriveBoth(t *testing.T) {
+	variant := os.Getenv("SPOCK_DRIVE_BOTH")
+
+	switch variant {
+	case "":
+		t.Skip("SPOCK_DRIVE_BOTH not set, run by spock test")
+	case bothFaithful, bothShortLag, bothHighPriorityBound, bothForgetsRefusals:
+	default:
+		t.Fatalf("unknown SPOCK_DRIVE_BOTH %q", variant)
+	}
+
+	query := newIntegrationQuery(t)
+
+	var name string
+	if err := query.QueueJob.UnderlyingDB().Raw("SELECT current_database()").Scan(&name).Error; err != nil {
+		t.Fatalf("read the database's name: %v", err)
+	}
+
+	d := &bothDrive{
+		variant: variant,
+		db:      query.QueueJob.UnderlyingDB(),
+		goSide:  &goSide{claims: openDriveQuery(t, driveDSN(t, name, bothGoClaims))},
+		rust:    &rustSide{variant: variant, dsn: driveDSN(t, name, bothRust)},
+	}
+	d.goSide.work = NewProcessTorrent(t, driveDSN(t, name, "drive-go-work"))
+
+	defer d.rust.kill()
+
+	serveDrive(t, d.answer)
+}
+
+func driveDSN(t *testing.T, database, application string) string {
+	t.Helper()
+
+	dsn, err := url.Parse(os.Getenv("POSTGRES_DSN"))
+	if err != nil {
+		t.Fatalf("parse POSTGRES_DSN: %v", err)
+	}
+
+	dsn.Path = "/" + database
+	values := dsn.Query()
+	values.Set("application_name", application)
+	dsn.RawQuery = values.Encode()
+
+	return dsn.String()
+}
+
+func openDriveQuery(t *testing.T, dsn string) *dao.Query {
+	t.Helper()
+
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open %s: %v", bothGoClaims, err)
+	}
+
+	t.Cleanup(func() {
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	return dao.Use(db)
+}
+
+// bothDrive is one queue with its two real consumers, and the passing of time.
+type bothDrive struct {
+	variant string
+	db      *gorm.DB
+	goSide  *goSide
+	rust    *rustSide
+
+	mode    string
+	refused map[string]bool
+	settles map[string][]string
+}
+
+func (d *bothDrive) answer(request driveRequest) (map[string]any, error) {
+	var err error
+
+	switch request.Op {
+	case "reset":
+		err = d.reset()
+	case "step":
+		err = d.step(request.Action, request.Args)
+	default:
+		err = fmt.Errorf("unknown op %q", request.Op)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return d.state()
+}
+
+// reset also has to work after a step that broke the rules, such as two claims of one job. It keeps
+// the Rust process when it can, since a new one compiles the classifier again.
+func (d *bothDrive) reset() error {
+	if d.goSide.held != "" {
+		if err := d.breakClaim(bothGoClaims); err != nil {
+			return err
+		}
+
+		// The claim is gone, so this ends with an error of no interest.
+		_ = d.goSide.finish(false)
+	}
+
+	if d.rust.held || len(d.refused) > 0 {
+		if err := d.killRust(); err != nil {
+			return err
+		}
+	}
+
+	for _, table := range []string{"queue_jobs", "torrent_contents", "torrents"} {
+		if err := d.exec("DELETE FROM " + table); err != nil {
+			return err
+		}
+	}
+
+	d.refused, d.settles = map[string]bool{}, map[string][]string{}
+
+	return d.goRestarts("Active")
+}
+
+func (d *bothDrive) step(action string, args []json.RawMessage) error {
+	switch strings.TrimPrefix(action, "State::") {
+	case "enqueue":
+		var (
+			job             string
+			priority        int
+			due, hasTorrent bool
+		)
+
+		if err := unmarshalArgs(args, &job, &priority, &due, &hasTorrent); err != nil {
+			return err
+		}
+
+		if hasTorrent {
+			if err := d.torrentArrives(job); err != nil {
+				return err
+			}
+		}
+
+		return d.enqueue(job, priority, due)
+	case "torrent_arrives":
+		var job string
+		if err := unmarshalArgs(args, &job); err != nil {
+			return err
+		}
+
+		return d.torrentArrives(job)
+	case "tick":
+		return d.tick()
+	case "go_polls":
+		return d.goSide.poll()
+	case "go_finishes":
+		return d.withWorks(args, d.goFinishes)
+	case "go_loses_its_claim":
+		return d.withWorks(args, d.goLosesItsClaim)
+	case "go_restarts":
+		var mode string
+		if err := unmarshalArgs(args, &mode); err != nil {
+			return err
+		}
+
+		return d.goRestarts(mode)
+	case "rust_polls":
+		return d.rustAnswers("poll")
+	case "rust_finishes":
+		return d.withWorks(args, d.rustFinishes)
+	case "rust_loses_its_claim":
+		return d.rustLosesItsClaim()
+	case "rust_is_killed":
+		return d.rustIsKilled()
+	default:
+		return fmt.Errorf("unknown action %q", action)
+	}
+}
+
+func (*bothDrive) withWorks(args []json.RawMessage, step func(bool) error) error {
+	var works bool
+	if err := unmarshalArgs(args, &works); err != nil {
+		return err
+	}
+
+	return step(works)
+}
+
+func (d *bothDrive) goRestarts(mode string) error {
+	config := NewDefaultConfig()
+	if mode == "Standby" {
+		config.StandbyQueues = []string{driveQueue}
+	}
+
+	if d.variant == bothShortLag {
+		config.StandbyLag -= driveTick
+	}
+
+	d.mode = mode
+
+	return d.goSide.restart(config)
+}
+
+func (d *bothDrive) goFinishes(works bool) error {
+	job := d.goSide.held
+
+	if err := d.goSide.finish(works); err != nil {
+		return err
+	}
+
+	var status model.QueueJobStatus
+	if err := d.db.Raw("SELECT status FROM queue_jobs WHERE id = ?", job).Scan(&status).Error; err != nil {
+		return err
+	}
+
+	// handleJob reports only whether it processed the job, so a failure is read from the row.
+	if status == model.QueueJobStatusProcessed || status == model.QueueJobStatusFailed {
+		d.settles[job] = append(d.settles[job], "Go")
+	}
+
+	return nil
+}
+
+// goLosesItsClaim breaks the connection of Go's claim, then lets the work end.
+func (d *bothDrive) goLosesItsClaim(works bool) error {
+	job, ticks := d.goSide.held, d.goSide.heldTicks
+
+	if err := d.breakClaim(bothGoClaims); err != nil {
+		return err
+	}
+
+	if err := d.goSide.finish(works); err == nil {
+		d.settles[job] = append(d.settles[job], "Go")
+	}
+
+	return d.age(ticks, "id = ?", job)
+}
+
+func (d *bothDrive) rustFinishes(works bool) error {
+	if works {
+		return d.rustAnswers("finish up")
+	}
+
+	return d.rustAnswers("finish down")
+}
+
+// rustLosesItsClaim breaks the connection of the worker's claim, then lets the work end.
+func (d *bothDrive) rustLosesItsClaim() error {
+	return d.rustAnswers("finish up", func() error { return d.breakClaim(bothRust) })
+}
+
+// rustIsKilled ends the process with SIGKILL. The next step starts a new one.
+func (d *bothDrive) rustIsKilled() error {
+	job, ticks, err := d.rustHolds()
+	if err != nil {
+		return err
+	}
+
+	if err := d.killRust(); err != nil {
+		return err
+	}
+
+	return d.age(ticks, "id = ?", job)
+}
+
+// killRust returns once PostgreSQL has noticed, and so has rolled the worker's claim back.
+func (d *bothDrive) killRust() error {
+	d.rust.kill()
+	clear(d.refused)
+
+	return d.awaitNone("SELECT count(*) FROM pg_stat_activity WHERE application_name = ?", bothRust)
+}
+
+// rustAnswers sends the worker a command and notes what it says became of the job. What happens
+// before the command happens after the driver has read which row the worker has locked.
+func (d *bothDrive) rustAnswers(command string, before ...func() error) error {
+	job, ticks, err := d.rustHolds()
+	if err != nil {
+		return err
+	}
+
+	for _, happens := range before {
+		if err := happens(); err != nil {
+			return err
+		}
+	}
+
+	reply, err := d.rust.ask(command)
+	if err != nil {
+		return err
+	}
+
+	switch reply.Outcome {
+	case "holds", "empty":
+		return nil
+	case "processed", "failed":
+		d.settles[reply.Job] = append(d.settles[reply.Job], "Rust")
+
+		return nil
+	case "retry":
+		return nil
+	case "abstained":
+		d.refused[reply.Job] = true
+
+		return d.age(ticks, "id = ?", job)
+	case "error":
+		if command == "poll" {
+			return fmt.Errorf("the worker's poll failed: %s", reply.Error)
+		}
+
+		return d.age(ticks, "id = ?", job)
+	default:
+		return fmt.Errorf("unexpected outcome %q", reply.Outcome)
+	}
+}
+
+// breakClaim closes the one connection of an application that has a transaction open.
+func (d *bothDrive) breakClaim(application string) error {
+	var broken int64
+
+	const open = "FROM pg_stat_activity WHERE application_name = ? AND state = 'idle in transaction'"
+	if err := d.db.Raw("SELECT count(pg_terminate_backend(pid)) "+open, application).Scan(&broken).Error; err != nil {
+		return err
+	}
+
+	if broken != 1 {
+		return fmt.Errorf("%s has %d open claims, want 1", application, broken)
+	}
+
+	return d.awaitNone("SELECT count(*) "+open, application)
+}
+
+func (d *bothDrive) awaitNone(count string, args ...any) error {
+	for deadline := time.Now().Add(bothTimeout); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		var left int64
+		if err := d.db.Raw(count, args...).Scan(&left).Error; err != nil {
+			return err
+		}
+
+		if left == 0 {
+			return nil
+		}
+	}
+
+	return errors.New("a connection did not close")
+}
+
+func (d *bothDrive) enqueue(job string, priority int, due bool) error {
+	payload, err := d.goSide.work.Payload(bothInfoHash(job))
+	if err != nil {
+		return err
+	}
+
+	now := time.Now()
+	runAfter := now.Add(driveTick / 2)
+
+	if due {
+		runAfter = now.Add(-driveTick / 2)
+	}
+
+	return d.exec(
+		`INSERT INTO queue_jobs
+		 (id, fingerprint, queue, status, payload, priority, max_retries, run_after, archival_duration, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		job, job, driveQueue, model.QueueJobStatusPending, payload, priority, driveMaxRetries, runAfter,
+		model.Duration(7*24*time.Hour), now,
+	)
+}
+
+// bothInfoHash gives each job a torrent of its own.
+func bothInfoHash(job string) string {
+	return fmt.Sprintf("%040x", job)
+}
+
+func (d *bothDrive) torrentArrives(job string) error {
+	now := time.Now()
+
+	if err := d.exec(
+		`INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at)
+		 VALUES (decode(?, 'hex'), 'Synthetic Story 1999 1080p BluRay x264.mkv', 4000000000, false, 'single', ?, ?)`,
+		bothInfoHash(job), now, now,
+	); err != nil {
+		return err
+	}
+
+	return d.exec(
+		`INSERT INTO torrents_torrent_sources (source, info_hash, created_at, updated_at)
+		 VALUES ('dht', decode(?, 'hex'), ?, ?)`,
+		bothInfoHash(job), now, now,
+	)
+}
+
+// tick moves run_after back, except on rows that a claim has locked: those catch up afterwards.
+func (d *bothDrive) tick() error {
+	locked, err := d.locked()
+	if err != nil {
+		return err
+	}
+
+	if d.goSide.held != "" {
+		d.goSide.heldTicks++
+	}
+
+	if d.rust.held {
+		d.rust.heldTicks++
+	}
+
+	return d.age(1, "NOT id = ANY(string_to_array(?, ','))", strings.Join(locked, ","))
+}
+
+func (d *bothDrive) age(ticks int, where string, args ...any) error {
+	return d.exec(
+		"UPDATE queue_jobs SET run_after = run_after - ? * interval '1 second' WHERE "+where,
+		append([]any{(time.Duration(ticks) * driveTick).Seconds()}, args...)...,
+	)
+}
+
+// exec fails rather than wait for a row that a worker has locked.
+func (d *bothDrive) exec(sql string, args ...any) error {
+	return d.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SET LOCAL lock_timeout = '5s'").Error; err != nil {
+			return err
+		}
+
+		return tx.Exec(sql, args...).Error
+	})
+}
+
+// locked asks PostgreSQL which rows a claim holds, rather than either worker.
+func (d *bothDrive) locked() ([]string, error) {
+	var ids []string
+	err := d.db.Raw(
+		`WITH free AS (SELECT id FROM queue_jobs FOR UPDATE SKIP LOCKED)
+		 SELECT id FROM queue_jobs WHERE id NOT IN (SELECT id FROM free) ORDER BY id`,
+	).Scan(&ids).Error
+
+	return ids, err
+}
+
+// rustHolds is the locked row that isn't Go's, and how long it has been locked.
+func (d *bothDrive) rustHolds() (job string, ticks int, err error) {
+	locked, err := d.locked()
+	if err != nil || !d.rust.held {
+		return "", 0, err
+	}
+
+	for _, id := range locked {
+		if id != d.goSide.held {
+			return id, d.rust.heldTicks, nil
+		}
+	}
+
+	return "", 0, errors.New("the worker works on a job that it has not locked")
+}
+
+// state reads the queue, its locks and what was written back from PostgreSQL.
+func (d *bothDrive) state() (map[string]any, error) {
+	var jobs []model.QueueJob
+	if err := d.db.Order("id").Find(&jobs).Error; err != nil {
+		return nil, err
+	}
+
+	locked, err := d.locked()
+	if err != nil {
+		return nil, err
+	}
+
+	goHolds, rustHolds := []string{}, []string{}
+
+	for _, id := range locked {
+		if id == d.goSide.held {
+			goHolds = append(goHolds, id)
+		} else {
+			rustHolds = append(rustHolds, id)
+		}
+	}
+
+	if d.goSide.held != "" && len(goHolds) == 0 {
+		return nil, errors.New("Go works on a job that it has not locked")
+	}
+
+	if d.rust.held != (len(rustHolds) == 1) {
+		return nil, fmt.Errorf("the worker holds a job: %v, but it has locked %v", d.rust.held, rustHolds)
+	}
+
+	now := time.Now()
+	status, priority, retries, overdue := [][2]any{}, [][2]any{}, [][2]any{}, [][2]any{}
+	settles, settledBy := [][2]any{}, [][2]any{}
+	refused, torrents, written := []string{}, []string{}, []string{}
+
+	for _, job := range jobs {
+		name, waiting, err := driveStatus(job.Status)
+		if err != nil {
+			return nil, err
+		}
+
+		status = append(status, [2]any{job.ID, name})
+		priority = append(priority, [2]any{job.ID, job.Priority})
+		retries = append(retries, [2]any{job.ID, job.Retries})
+		by := d.settles[job.ID]
+		settles = append(settles, [2]any{job.ID, len(by)})
+
+		if len(by) > 0 {
+			settledBy = append(settledBy, [2]any{job.ID, by[len(by)-1]})
+		}
+
+		if d.refused[job.ID] {
+			refused = append(refused, job.ID)
+		}
+
+		if waiting {
+			ticks := int(math.Floor(float64(now.Sub(job.RunAfter)) / float64(driveTick)))
+
+			switch {
+			case job.ID == d.goSide.held:
+				ticks += d.goSide.heldTicks
+			case slices.Contains(rustHolds, job.ID):
+				ticks += d.rust.heldTicks
+			}
+
+			overdue = append(overdue, [2]any{job.ID, min(ticks, bothHorizon)})
+		}
+
+		var rows struct{ Torrents, Contents int }
+		if err := d.db.Raw(
+			`SELECT (SELECT count(*) FROM torrents WHERE info_hash = decode(@hash, 'hex')) AS torrents,
+			        (SELECT count(*) FROM torrent_contents WHERE info_hash = decode(@hash, 'hex')) AS contents`,
+			map[string]any{"hash": bothInfoHash(job.ID)},
+		).Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+
+		if rows.Contents > 1 {
+			return nil, fmt.Errorf("the torrent of %s has %d content rows", job.ID, rows.Contents)
+		}
+
+		if rows.Torrents == 1 {
+			torrents = append(torrents, job.ID)
+		}
+
+		if rows.Contents == 1 {
+			written = append(written, job.ID)
+		}
+	}
+
+	return map[string]any{
+		"mode":       d.mode,
+		"status":     status,
+		"priority":   priority,
+		"retries":    retries,
+		"overdue":    overdue,
+		"torrents":   torrents,
+		"written":    written,
+		"go":         goHolds,
+		"rust":       rustHolds,
+		"refused":    refused,
+		"settled_by": settledBy,
+		"settles":    settles,
+	}, nil
+}
+
+// goSide is Go's queue server with its real handler, which waits for the driver before it works.
+type goSide struct {
+	claims  *dao.Query
+	work    ProcessTorrent
+	handler serverHandler
+
+	entered chan string
+	works   chan bool
+	done    chan error
+
+	held      string
+	heldTicks int
+}
+
+func (g *goSide) restart(config Config) error {
+	g.entered, g.works, g.done = make(chan string), make(chan bool), make(chan error, 1)
+
+	var err error
+	g.handler, err = driveServerHandler(g.claims, config, []RegisteredHandler{{
+		Name: driveQueue,
+		Handler: lazy.New(func() (handler.Handler, error) {
+			return handler.New(driveQueue, func(ctx context.Context, job model.QueueJob) error {
+				g.entered <- job.ID
+
+				if !<-g.works {
+					return errors.New("the step says that something is down")
+				}
+
+				return g.work.Handler(ctx, job)
+			}), nil
+		}),
+	}}, newJobsClaimedTotal())
+
+	return err
+}
+
+func (g *goSide) poll() error {
+	go func() {
+		_, _, err := g.handler.handleJob(context.Background())
+		g.done <- err
+	}()
+
+	select {
+	case g.held = <-g.entered:
+		g.heldTicks = 0
+
+		return nil
+	case err := <-g.done:
+		return err
+	case <-time.After(bothTimeout):
+		return errors.New("Go's poll neither claimed a job nor ended")
+	}
+}
+
+func (g *goSide) finish(works bool) error {
+	g.works <- works
+	g.held, g.heldTicks = "", 0
+
+	select {
+	case err := <-g.done:
+		return err
+	case <-time.After(bothTimeout):
+		return errors.New("Go's job did not end")
+	}
+}
+
+// rustSide is the process that runs the real worker: tests/worker_pg/beside_go.rs.
+type rustSide struct {
+	variant string
+	dsn     string
+
+	process *exec.Cmd
+	in      io.WriteCloser
+	replies chan rustReply
+
+	held      bool
+	heldTicks int
+}
+
+type rustReply struct {
+	Outcome string `json:"outcome"`
+	Job     string `json:"job"`
+	Error   string `json:"error"`
+}
+
+func (r *rustSide) start() error {
+	maxPriority, maxExcluded := bothMaxPriority, 1_024
+
+	switch r.variant {
+	case bothHighPriorityBound:
+		maxPriority++
+	case bothForgetsRefusals:
+		maxExcluded = 0
+	}
+
+	r.process = exec.Command(
+		os.Getenv("SPOCK_DRIVE_RUST"), "--ignored", "--exact", "beside_go::drive", "--nocapture",
+	)
+	r.process.Env = append(
+		os.Environ(),
+		"BITMAGNET_BESIDE_GO_DATABASE_URL="+r.dsn,
+		fmt.Sprintf("BITMAGNET_BESIDE_GO_MAX_PRIORITY=%d", maxPriority),
+		fmt.Sprintf("BITMAGNET_BESIDE_GO_MAX_EXCLUDED=%d", maxExcluded),
+	)
+	r.process.Stderr = os.Stderr
+
+	out, err := r.process.StdoutPipe()
+	if err != nil {
+		return err
+	}
+
+	if r.in, err = r.process.StdinPipe(); err != nil {
+		return err
+	}
+
+	if err := r.process.Start(); err != nil {
+		return err
+	}
+
+	replies := make(chan rustReply, 1)
+	r.replies = replies
+
+	go func() {
+		defer close(replies)
+
+		for lines := bufio.NewScanner(out); lines.Scan(); {
+			// libtest writes the start of its own line before the first reply.
+			_, line, isReply := strings.Cut(lines.Text(), bothRustReply)
+			if !isReply {
+				continue
+			}
+
+			var reply rustReply
+			if err := json.Unmarshal([]byte(line), &reply); err != nil {
+				reply = rustReply{Outcome: "unreadable", Error: line}
+			}
+
+			replies <- reply
+		}
+	}()
+
+	if ready, err := r.reply(); err != nil || ready.Outcome != "ready" {
+		return fmt.Errorf("the worker did not start: %v %w", ready, err)
+	}
+
+	return nil
+}
+
+func (r *rustSide) ask(command string) (rustReply, error) {
+	if r.process == nil {
+		if err := r.start(); err != nil {
+			return rustReply{}, err
+		}
+	}
+
+	if _, err := fmt.Fprintln(r.in, command); err != nil {
+		return rustReply{}, err
+	}
+
+	reply, err := r.reply()
+	r.held, r.heldTicks = reply.Outcome == "holds", 0
+
+	return reply, err
+}
+
+func (r *rustSide) reply() (rustReply, error) {
+	select {
+	case reply, open := <-r.replies:
+		if !open {
+			return rustReply{}, errors.New("the worker's process ended")
+		}
+
+		return reply, nil
+	case <-time.After(bothTimeout):
+		return rustReply{}, errors.New("the worker did not answer")
+	}
+}
+
+func (r *rustSide) kill() {
+	if r.process != nil {
+		_ = r.process.Process.Kill()
+		_ = r.process.Wait()
+	}
+
+	r.process, r.held, r.heldTicks = nil, false, 0
+}
