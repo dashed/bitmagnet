@@ -313,7 +313,7 @@ impl Change {
     }
 }
 
-fn changes() -> [Change; 7] {
+fn changes() -> [Change; 8] {
     let untouched = kept(1);
     let came_back = Left {
         audited: true,
@@ -345,6 +345,17 @@ fn changes() -> [Change; 7] {
                     ..came_back
                 },
             ],
+        },
+        // Every column is as [`seed_torrent`] wrote it, its timestamps too.
+        Change {
+            name: "deleted, and back exactly as it was",
+            sql: &[
+                "DELETE FROM torrents WHERE info_hash = decode($1, 'hex')",
+                "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, \
+                 updated_at) VALUES (decode($1, 'hex'), 'Synthetic paedo marker.txt', 1000, false, \
+                 'single', '2024-01-02 03:04:05.123456+00', '2024-01-02 03:04:05.123456+00')",
+            ],
+            left: [came_back, DELETED],
         },
         Change {
             name: "an importer's hint",
@@ -442,6 +453,56 @@ async fn target(pool: &PgPool, info_hash: &str) -> DeleteTarget {
     }
 }
 
+/// Not even with every column as it was, and without any other row to tell by.
+/// Nobody else changes it: vacuuming freezes and moves a row, but keeps its `xmin`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_torrent_that_comes_back_never_has_a_version_from_before() {
+    let pool = connect().await;
+    reset(&pool).await;
+    seed_torrent(&pool, HASH_A, BANNED_NAME, 1_000).await;
+    let row = "SELECT to_jsonb(t)::text FROM torrents t";
+    let columns: String = sqlx::query_scalar(row)
+        .fetch_one(&pool)
+        .await
+        .expect("read");
+    let mut seen = vec![target(&pool, HASH_A).await.version];
+    let mut connection = pool.acquire().await.expect("connect");
+    // Not the generated columns.
+    let back = "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, \
+                updated_at) SELECT info_hash, name, size, private, files_status, created_at, \
+                updated_at FROM kept";
+    let gone = "DELETE FROM torrents";
+    let transactions = [
+        vec![gone.to_owned(), back.to_owned()],
+        vec![format!("{gone}; {back}")],
+    ];
+    sqlx::raw_sql("CREATE TEMP TABLE kept AS SELECT * FROM torrents")
+        .execute(&mut *connection)
+        .await
+        .expect("keep the row");
+    for transaction in transactions {
+        for sql in transaction {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&mut *connection)
+                .await
+                .expect("delete it or bring it back");
+        }
+        let now: String = sqlx::query_scalar(row)
+            .fetch_one(&pool)
+            .await
+            .expect("read");
+        assert_eq!(now, columns);
+        let version = target(&pool, HASH_A).await.version;
+        assert!(!seen.contains(&version), "{version:?} in {seen:?}");
+        for vacuum in ["VACUUM (FREEZE) torrents", "VACUUM (FULL, FREEZE) torrents"] {
+            sqlx::raw_sql(vacuum).execute(&pool).await.expect("vacuum");
+            assert_eq!(target(&pool, HASH_A).await.version, version, "{vacuum}");
+        }
+        seen.push(version);
+    }
+}
+
 /// A manager whose next hashes wait: its first call has flushed.
 async fn waiting_manager(pool: &PgPool) -> PersistentBlockingManager {
     let manager = PersistentBlockingManager::new(pool.clone());
@@ -511,7 +572,7 @@ async fn a_flush_waits_for_a_write_and_then_looks_at_what_it_left() {
         (change.sql.iter()).any(|sql| sql.contains(" torrents SET ") || sql.contains(" torrents W"))
     };
     let changes: Vec<Change> = changes().into_iter().filter(writes).collect();
-    assert_eq!(changes.len(), 4, "those that write the torrent's own row");
+    assert_eq!(changes.len(), 5, "those that write the torrent's own row");
     for change in changes {
         for commits in [true, false] {
             let name = format!("{}, committed: {commits}", change.name);

@@ -1914,12 +1914,17 @@ exactly the torrents that it deletes, or the kernel refuses it
 - **No torrent:** it is gone as wanted. The hash is blocked, and the job settles.
 - **New seeders or sources** do not count. The classifier does not read them.
 
+A version does not repeat. `xmin` is the id of the transaction that wrote the row, so a
+torrent that was deleted and imported again has another version, even if every column and
+timestamp is as it was. Vacuuming keeps it. It could only repeat after 2^32 transactions,
+or if the server lost commits, as after a failover or a restore, while a hash waits.
+
 The check stands before the block, so that a job whose torrent has changed leaves
 nothing behind.
 
 **A hash that waits** (#34). The blocking manager holds hashes until its next flush,
-for up to `max_flush_wait`, and longer if a flush fails. Two rules hold for what a
-job hands over:
+for up to `max_flush_wait`. It holds them longer if a flush fails, or if a flush is
+committed and its reply is lost. Two rules hold for what a job hands over:
 
 1. A flush never deletes a torrent that was written after it was classified.
 2. A flush never blocks a torrent that is there. The crawler would pass it over from

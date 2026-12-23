@@ -13,10 +13,12 @@ type Torrent;
 const MAX_RETRIES: Nat;
 // Jobs that can wait at once.
 const JOBS: Nat;
-// How often someone else writes a torrent, a commit of a deletion fails, and a settle fails.
+// How often someone else writes a torrent, a commit of a deletion fails, a settle fails, and the
+// reply to a flush is lost.
 const CHANGES: Nat;
 const FAILED_COMMITS: Nat;
 const FAILED_SETTLES: Nat;
+const LOST_REPLIES: Nat;
 // Each job that deletes flushes at once. Otherwise its hashes wait in the worker's memory for the
 // timed flush. A hash whose flush failed waits in either case.
 const FLUSHES: Bool;
@@ -76,6 +78,7 @@ struct State {
     changes: 0..=CHANGES,
     failed_commits: 0..=FAILED_COMMITS,
     failed_settles: 0..=FAILED_SETTLES,
+    lost_replies: 0..=LOST_REPLIES,
     // Torrents that some job named since anyone else wrote them; those deleted for what they no
     // longer were; those that a flush blocked although they are there; and those that failed
     // although nothing was wrong with them. Only rules read these.
@@ -104,6 +107,7 @@ impl State {
             changes: 0,
             failed_commits: 0,
             failed_settles: 0,
+            lost_replies: 0,
             wanted: {},
             wrongly_deleted: {},
             wrongly_blocked: {},
@@ -133,14 +137,14 @@ impl State {
         }
     }
 
-    // Someone else writes a torrent: the same again, another one, or none. A crawler can bring back
-    // one that is gone. Left out: a change to a torrent that a job is classifying (#48), and one
-    // that comes back when its hash is in the filter already.
+    // Someone else writes a torrent: the same again, another one, or none. An import can bring back
+    // one that is gone, also when its hash is in the filter already. Left out: a change to a torrent
+    // that a job is classifying (#48).
     action change(self, t: Torrent, kind: Kind) -> State {
         require self.changes < CHANGES && kind != Broken;
         require self.torrent[t] != Gone || kind != Gone;
         require match self.worker {
-            Idle => !(t in self.filter),
+            Idle => true,
             Reading => t in self.claimed && self.read[t] == Banned,
             Settling => false,
         };
@@ -333,6 +337,19 @@ impl State {
         }
     }
 
+    // It is committed, but the worker doesn't hear of it, and still has the hashes.
+    action lose_a_flush(self) -> State {
+        require self.worker == Idle && self.lost_replies < LOST_REPLIES;
+        // The driver catches the commit of a deletion.
+        require self.there(self.buffer) - self.stale != {};
+        Self {
+            ..self.flushed(),
+            buffer: self.buffer,
+            stale: self.stale,
+            lost_replies: self.lost_replies + 1,
+        }
+    }
+
     action settle(self) -> State {
         require self.worker == Settling;
         let settled = Self {
@@ -379,9 +396,13 @@ impl State {
         }
     }
 
-    // The way to a good torrent that a flush could delete: hashes wait, with or without a failure,
-    // one of their torrents changes, may be classified, and then comes the flush. `next` allows
-    // this too, but random runs seldom come across it.
+    action next_or_lost(self) -> State {
+        any { self.next(), self.lose_a_flush(), }
+    }
+
+    // The way to a good torrent that could be deleted: a torrent changes while a job deletes it, or
+    // while its hash waits, with or without a failure or a lost reply. It may be classified, and
+    // then comes the flush. Random runs of `next_or_lost` seldom come across it.
     action next_to_a_late_flush(self) -> State {
         any {
             self.work(),
@@ -393,7 +414,7 @@ impl State {
                     self.enqueue(job)
                 }
             },
-            any t in self.buffer,
+            any t in self.buffer | self.claimed,
             kind in {Banned, Plain} {
                 self.change(t, kind)
             },
@@ -402,6 +423,7 @@ impl State {
                 require self.stale != {};
                 self.flush()
             },
+            self.lose_a_flush(),
         }
     }
 
@@ -460,12 +482,13 @@ model delete_jobs {
     const CHANGES = 1;
     const FAILED_COMMITS = 0;
     const FAILED_SETTLES = 1;
+    const LOST_REPLIES = 1;
     const FLUSHES = true;
     const FLUSH = Careful;
     const DELETES_ALONE = true;
     const RECHECKS = true;
     init = State::init;
-    next = State::next;
+    next = State::next_or_lost;
     invariants = [
         State::nothing_is_skipped,
         State::deletes_what_it_read,
@@ -483,8 +506,10 @@ model delete_jobs {
 // use up a job's runs, so a good torrent can fail.
 model driven {
     ..delete_jobs;
+    next = State::next;
     const CHANGES = 2;
     const FAILED_COMMITS = 1;
+    const LOST_REPLIES = 0;
     invariants = [
         State::nothing_is_skipped,
         State::deletes_what_it_read,
@@ -506,12 +531,14 @@ model driven_without_a_flush {
 model late_flush_after_a_failure {
     ..driven;
     const FAILED_SETTLES = 0;
+    const LOST_REPLIES = 1;
     next = State::next_to_a_late_flush;
 }
 
 model late_flush {
     ..driven_without_a_flush;
     const FAILED_SETTLES = 0;
+    const LOST_REPLIES = 1;
     next = State::next_to_a_late_flush;
 }
 
@@ -523,7 +550,8 @@ model bug_delete_needs_a_neighbour {
 }
 
 model bug_no_second_look {
-    ..driven;
+    ..late_flush_after_a_failure;
+    const FAILED_COMMITS = 0;
     const RECHECKS = false;
     expect = invariant(State::deletes_what_it_read);
 }
@@ -539,6 +567,7 @@ model bug_a_flush_deletes_what_is_there {
 model bug_a_flush_deletes_what_came_back {
     ..bug_a_flush_deletes_what_is_there;
     const FAILED_COMMITS = 0;
+    const LOST_REPLIES = 0;
 }
 
 model bug_a_flush_blocks_what_it_keeps {
@@ -610,7 +639,7 @@ test is_not_as_before {
 }
 
 test looks_twice {
-    ..delete_worker;
+    ..late_flush_after_a_failure_spares_what_came_since;
     model = bug_no_second_look;
     expect = diverges;
 }

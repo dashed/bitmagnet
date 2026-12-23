@@ -260,11 +260,13 @@ time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
 
 In `delete_jobs.spock`, jobs name torrents that the classifier deletes, classifies or fails on, in
 any mix. A torrent can be renamed, deleted or brought back while a job runs, and also between jobs,
-while its hash waits in the worker's memory for a flush. A deletion, a flush and a settle can fail.
+while its hash waits in the worker's memory for a flush. A deletion, a flush and a settle can fail,
+and a flush can be committed without the worker hearing of it.
 
 `drive-delete-worker.sh` has the real sole worker take the steps that `spock test` picks, on
 PostgreSQL. The driver stops the worker from outside, with a table lock and a trigger, once it has
-read a job's torrents and once it wants to settle. It calls the timed flush itself, between jobs.
+read a job's torrents and once it wants to settle. It calls the timed flush itself, between jobs, and
+for a lost reply it gives up on the flush while the commit waits for a lock.
 After every step it reads the torrents, the jobs, the audit rows and the blocking filter from the
 database. TMDB is a stand-in that always fails.
 
@@ -277,8 +279,10 @@ The URL names a migrated database that nothing else is connected to. The driver 
 
 - `delete_worker` and `delete_worker_without_a_flush` must match the model: with a flush in every job
   that deletes, and with hashes that wait. 27 seeds give the three torrents every mix of kinds.
-- `a_failed_deletion_spares_what_came_after` must match too. It aims at one order of steps: a
-  deletion fails, the torrent becomes a good one and is classified, and then comes a flush.
+- `late_flush_spares_what_came_since` and `late_flush_after_a_failure_spares_what_came_since` must
+  match too. They aim at the steps that random runs seldom take in this order: hashes wait, because
+  no flush was due, one failed, or its reply was lost. A torrent is renamed or comes back, may be
+  classified, and then comes the flush.
 - `bug_deletes_nothing` and `bug_needs_a_neighbour` break the deletion in the database, and must
   fail. The second is Go's rule, and the worker's before
   [#47](https://github.com/dashed/bitmagnet/issues/47).
@@ -527,8 +531,8 @@ longer needed. The model has two limits to keep in mind:
   the code a torrent can still change between them. There is one worker and no Go beside it.
 - `delete_jobs.spock` has three torrents and one job at a time. A torrent changes between the read and
   the write or between two jobs, not between the last check and the deletion, nor during a flush.
-  `worker_pg` has tests for those. A torrent that comes back after its hash is in the filter is left
-  out: the crawler goes on passing it over, because the filter can't forget.
+  `worker_pg` has tests for those. The model has no rule for a torrent that comes back after its hash
+  is in the filter: the crawler goes on passing it over, because the filter can't forget.
 - `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
