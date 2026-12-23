@@ -1,8 +1,8 @@
-// How a sole worker settles a job of several torrents: carving out, splitting, retrying.
+// How a sole worker settles a job of several torrents: carving out, splitting, retrying, deleting.
 //
 // Code: bitmagnet-processor/CONTRACT.md, Milestone 14; worker.rs (process, sole_plan_failure),
-// writer_plan.rs (persist_writer_plan, split_jobs) and bitmagnet-queue claim.rs
-// (the claim transaction).
+// writer_plan.rs (persist_writer_plan, split_jobs), persist.rs (refuse_changed_targets) and
+// bitmagnet-queue claim.rs (the claim transaction).
 //
 // A job is the set of torrents it names, which is also its fingerprint: queue_jobs allows one
 // active row per fingerprint, and an insert that meets one does nothing.
@@ -19,6 +19,13 @@ const SPLIT_IS_ATOMIC: Bool;
 const SINGLE_FAILS: Bool;
 // The retry job is published before the rest are persisted and the job settles.
 const PUBLISH_FIRST: Bool;
+// A torrent to delete is work, whatever its neighbours do. Go deletes it only beside one that
+// is persisted.
+const DELETES_ALONE: Bool;
+// The write refuses a torrent to delete that has changed since it was read.
+const RECHECKS: Bool;
+// How often a torrent to delete can change.
+const CHANGES: Nat;
 // The worker claims at most one job before `polled`. Only the trace models count this.
 const ONE_JOB_PER_POLL: Bool;
 // Remember every row that a job has had (`rows`). Only the trace models do.
@@ -27,12 +34,14 @@ const KEEP_ROWS: Bool;
 // Good: persisted. Refused: a hint or association that is carved out. Flaky: each run may
 // fail it. TooBig: the loader refuses the whole job it is in.
 // Clashing: good alone, but two of them can't be persisted together, so their job is refused.
+// Doomed: the classifier deletes it.
 type Kind =
     | Good
     | Refused
     | Flaky
     | TooBig
     | Clashing
+    | Doomed
 
 // What became of a row of queue_jobs. Nothing here makes a row `Missing`: it is what a
 // recorder reports for a row that was there and is gone, so that it can't pass for settled.
@@ -44,9 +53,10 @@ type Row =
 
 type Phase =
     | Idle
-    // Claimed and classified; `bad` could not be classified, the rest can be persisted.
-    | Classified { job: Set<Torrent>, bad: Set<Torrent> }
-    | Published { job: Set<Torrent>, bad: Set<Torrent> }
+    // Claimed and classified; `bad` could not be classified, `doomed` are to be deleted, and
+    // the rest can be persisted.
+    | Classified { job: Set<Torrent>, bad: Set<Torrent>, doomed: Set<Torrent> }
+    | Published { job: Set<Torrent>, bad: Set<Torrent>, doomed: Set<Torrent> }
     | Persisted { job: Set<Torrent>, bad: Set<Torrent> }
     // Only when a split isn't atomic, or a publish comes last: the job has settled already.
     | Owed { jobs: Set<Set<Torrent>> }
@@ -59,12 +69,16 @@ struct State {
     // Every torrent that a producer's job named.
     wanted: Set<Torrent>,
     persisted: Set<Torrent>,
+    deleted: Set<Torrent>,
     failed: Set<Torrent>,
     crashes: 0..=CRASHES,
+    changes: 0..=CHANGES,
     // This poll has claimed its job.
     claimed: Bool,
     // Torrents that a second failed row names. Only a rule reads it.
     failed_twice: Set<Torrent>,
+    // Torrents deleted for what they no longer were. Only a rule reads it.
+    wrongly_deleted: Set<Torrent>,
     // The rows of each fingerprint, oldest first, if KEEP_ROWS.
     rows: Map<Set<Torrent>, Seq<Row>>,
     // Torrents whose content is neither what it was before nor what their job should give
@@ -75,7 +89,9 @@ struct State {
 impl State {
     // One job of every torrent, and perhaps a job of one of them already pending.
     action init() -> State {
-        let kind = one_of(maps({t for t: Torrent}, {Good, Refused, Flaky, TooBig, Clashing}));
+        let kind = one_of(
+            maps({t for t: Torrent}, {Good, Refused, Flaky, TooBig, Clashing, Doomed})
+        );
         let extra = one_of({t for t: Torrent}.subsets());
         require extra.len() <= (if OVERLAP { 1 } else { 0 });
         let all_torrents = {t for t: Torrent};
@@ -86,10 +102,13 @@ impl State {
             phase: Idle,
             wanted: all_torrents,
             persisted: {},
+            deleted: {},
             failed: {},
             crashes: 0,
+            changes: 0,
             claimed: false,
             failed_twice: {},
+            wrongly_deleted: {},
             rows: if KEEP_ROWS { {j -> [Active] for j in jobs} } else { {} },
             misfiled: {},
         }
@@ -97,17 +116,22 @@ impl State {
 
     // For a trace: an empty queue, before the test's producer adds its jobs.
     action empty_queue() -> State {
-        let kind = one_of(maps({t for t: Torrent}, {Good, Refused, Flaky, TooBig, Clashing}));
+        let kind = one_of(
+            maps({t for t: Torrent}, {Good, Refused, Flaky, TooBig, Clashing, Doomed})
+        );
         State {
             kind,
             active: {},
             phase: Idle,
             wanted: {},
             persisted: {},
+            deleted: {},
             failed: {},
             crashes: 0,
+            changes: 0,
             claimed: false,
             failed_twice: {},
+            wrongly_deleted: {},
             rows: {},
             misfiled: {},
         }
@@ -234,62 +258,111 @@ impl State {
         {t for t in job if self.kind[t] == Flaky}
     }
 
-    // Some of the job can be persisted. Nothing is written yet.
+    // A torrent that is gone is missing when a later run asks for it.
+    fn missing(self, job: Set<Torrent>) -> Set<Torrent> {
+        job & self.deleted
+    }
+
+    fn doomed(self, job: Set<Torrent>) -> Set<Torrent> {
+        {t for t in job - self.deleted if self.kind[t] == Doomed}
+    }
+
+    // The torrents to delete that are no reason to write anything.
+    fn not_work(self, job: Set<Torrent>) -> Set<Torrent> {
+        if DELETES_ALONE { {} } else { self.doomed(job) }
+    }
+
+    // Some of the job can be persisted or deleted. Nothing is written yet.
     action classify(self, job: Set<Torrent>) -> State {
         require self.phase == Idle && job in self.active.keys() && !self.claimed;
         require !self.refused_whole(job);
         let flaked = one_of(self.flaky(job).subsets());
-        let bad = self.refused_alone(job) | flaked;
-        require bad != job;
+        let bad = self.missing(job) | self.refused_alone(job) | flaked;
+        require bad | self.not_work(job) != job;
         Self {
             ..self,
             claimed: ONE_JOB_PER_POLL,
-            phase: Classified { job, bad },
+            phase: Classified { job, bad, doomed: self.doomed(job) },
         }
     }
 
-    // None of it can.
+    // Nothing of it can be written: the job fails, at once or after its retries. If nothing
+    // failed either, it is processed with nothing done, as in Go.
     action reject(self, job: Set<Torrent>) -> State {
         require self.phase == Idle && job in self.active.keys() && !self.claimed;
         require !self.refused_whole(job);
-        require self.refused_alone(job) | self.flaky(job) == job;
-        if self.flaky(job) == {} { self.fail(job) } else { self.retry_or_fail(job) }
+        let refused = self.refused_alone(job);
+        let bad = self.missing(job) | refused | self.flaky(job);
+        require bad | self.not_work(job) == job;
+        if bad == {} {
+            Self {
+                ..self.end(job, Processed),
+                claimed: ONE_JOB_PER_POLL,
+            }
+        } else if bad == refused {
+            self.fail(job)
+        } else {
+            self.retry_or_fail(job)
+        }
+    }
+
+    // A crawler or an importer writes a torrent that was to be deleted, or it is deleted and
+    // comes back. The classifier would now keep it.
+    action change(self, t: Torrent) -> State {
+        require self.changes < CHANGES && self.kind[t] == Doomed && !(t in self.deleted);
+        Self {
+            ..self,
+            kind: self.kind.update(t, Good),
+            changes: self.changes + 1,
+        }
     }
 
     // On a statement of its own, before the persist.
     action publish(self) -> State {
-        require let Classified { job, bad } = self.phase;
+        require let Classified { job, bad, doomed } = self.phase;
         require PUBLISH_FIRST && bad != {} && !(bad in self.active.keys());
         Self {
             ..self.insert({bad}),
-            phase: Published { job, bad },
+            phase: Published { job, bad, doomed },
         }
     }
 
     // Nothing was carved out, or a job for it is waiting already: nothing is written.
     action publish_nothing(self) -> State {
-        require let Classified { job, bad } = self.phase;
+        require let Classified { job, bad, doomed } = self.phase;
         require PUBLISH_FIRST && (bad == {} || bad in self.active.keys());
         Self {
             ..self,
-            phase: Published { job, bad },
+            phase: Published { job, bad, doomed },
         }
     }
 
     action persist(self) -> State {
         let ready = one_of(self.ready_to_persist());
-        let (job, bad) = ready;
-        Self {
-            ..self,
-            persisted: self.persisted | (job - bad),
-            phase: Persisted { job, bad },
+        let (job, bad, doomed) = ready;
+        let changed = {t for t in doomed if self.kind[t] != Doomed};
+        if RECHECKS && changed != {} {
+            // Nothing is written, and the next run reads the job's torrents again.
+            self.retry_or_fail(job)
+        } else {
+            Self {
+                ..self,
+                persisted: self.persisted | (job - bad - doomed),
+                deleted: self.deleted | doomed,
+                phase: Persisted { job, bad },
+                wrongly_deleted: self.wrongly_deleted | changed,
+            }
         }
     }
 
-    fn ready_to_persist(self) -> Set<(Set<Torrent>, Set<Torrent>)> {
+    fn ready_to_persist(self) -> Set<(Set<Torrent>, Set<Torrent>, Set<Torrent>)> {
         match self.phase {
-            Published { job, bad } => ({(job, bad)}),
-            Classified { job, bad } => if PUBLISH_FIRST { {} } else { {(job, bad)} },
+            Published { job, bad, doomed } => ({(job, bad, doomed)}),
+            Classified { job, bad, doomed } => if PUBLISH_FIRST {
+                {}
+            } else {
+                {(job, bad, doomed)}
+            },
             _ => ({}),
         }
     }
@@ -340,7 +413,13 @@ impl State {
     }
 
     action next(self) -> State {
-        any { self.work(), self.crash() }
+        any {
+            self.work(),
+            self.crash(),
+            any t: Torrent {
+                self.change(t)
+            },
+        }
     }
 
     action traced(self) -> State {
@@ -353,10 +432,11 @@ impl State {
         }
     }
 
-    // Every torrent is persisted, named by a failed row, or in a job still to run.
+    // Every torrent is persisted, deleted, named by a failed row, or in a job still to run.
     fn no_torrent_lost(self) -> Bool {
         all t in self.wanted {
             t in self.persisted
+            || t in self.deleted
             || t in self.failed
             || self.is_owed(t)
             || exists job in self.active.keys() {
@@ -375,11 +455,20 @@ impl State {
         }
     }
 
-    // A torrent fails for its own reason, never for a neighbour's.
+    // A torrent fails for its own reason, never for a neighbour's. One to delete has such a
+    // reason only once it is gone.
     fn good_torrents_never_fail(self) -> Bool {
         all t in self.failed {
-            !(self.kind[t] in {Good, Clashing})
+            !(self.kind[t] in {Good, Clashing}) && (self.kind[t] != Doomed || t in self.deleted)
         }
+    }
+
+    fn deletes_what_it_read(self) -> Bool {
+        self.wrongly_deleted == {}
+    }
+
+    fn deleted_never_fail(self) -> Bool {
+        self.deleted & self.failed == {}
     }
 
     fn fails_once(self) -> Bool {
@@ -409,6 +498,7 @@ impl State {
         ==> self.active == next.active
         && self.rows == next.rows
         && self.persisted == next.persisted
+        && self.deleted == next.deleted
         && self.failed == next.failed
     }
 
@@ -418,6 +508,17 @@ impl State {
 
     fn queue_drains() -> Temporal {
         eventually(fn(s: State) { s.active == {} && s.phase == Idle })
+    }
+
+    // A worker that refuses every deletion is safe, and breaks this.
+    fn doomed_are_deleted() -> Temporal {
+        eventually(
+            fn(s: State) {
+                all t: Torrent {
+                    s.kind[t] != Doomed || t in s.deleted
+                }
+            }
+        )
     }
 }
 
@@ -429,6 +530,9 @@ model sole_worker {
     const SPLIT_IS_ATOMIC = true;
     const SINGLE_FAILS = true;
     const PUBLISH_FIRST = true;
+    const DELETES_ALONE = true;
+    const RECHECKS = true;
+    const CHANGES = 1;
     const ONE_JOB_PER_POLL = false;
     const KEEP_ROWS = false;
     init = State::init;
@@ -436,8 +540,12 @@ model sole_worker {
     invariants = [
         State::no_torrent_lost,
         State::good_torrents_never_fail,
+        State::deletes_what_it_read,
     ];
-    properties = [State::queue_drains];
+    properties = [
+        State::queue_drains,
+        State::doomed_are_deleted,
+    ];
     fairness = [weakly_fair(fn(s: State) { s.work() })];
     deadlock = false;
 }
@@ -464,6 +572,46 @@ model bug_publish_after_the_settle {
     const PUBLISH_FIRST = false;
 }
 
+// Go, and the worker before #47: a job whose torrents are all to be deleted is processed with
+// nothing done.
+model bug_delete_needs_a_neighbour {
+    ..bug_split_outside_the_settle;
+    const SPLIT_IS_ATOMIC = true;
+    const DELETES_ALONE = false;
+}
+
+// The same worker with a neighbour that fails: the torrent to delete fails with it.
+model bug_delete_fails_with_its_neighbour {
+    ..bug_delete_needs_a_neighbour;
+    invariants = [State::good_torrents_never_fail];
+    expect = invariant(State::good_torrents_never_fail);
+}
+
+model bug_deletes_a_changed_torrent {
+    ..bug_split_outside_the_settle;
+    const SPLIT_IS_ATOMIC = true;
+    const RECHECKS = false;
+    invariants = [State::deletes_what_it_read];
+    expect = invariant(State::deletes_what_it_read);
+}
+
+// CONTRACT.md's known limit: a redo after a failed settle misses the torrent it deleted, and
+// that ends in a failed row.
+model known_limit_deleted_then_missing {
+    ..sole_worker;
+    const OVERLAP = false;
+    invariants = [State::deleted_never_fail];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::deleted_never_fail);
+}
+
+model no_redo_misses_nothing {
+    ..known_limit_deleted_then_missing;
+    const CRASHES = 0;
+    expect = ok;
+}
+
 // CONTRACT.md's known limit: a redo after a failed settle can carve a torrent twice.
 model known_limit_carved_twice {
     ..sole_worker;
@@ -474,10 +622,12 @@ model known_limit_carved_twice {
     expect = invariant(State::fails_once);
 }
 
-// Only a redo does that: without a crash, a torrent is in at most one failed row.
+// Only a redo does that, after a crash or a refused deletion. Without one, a torrent is in at
+// most one failed row.
 model no_redo_fails_once {
     ..known_limit_carved_twice;
     const CRASHES = 0;
+    const CHANGES = 0;
     expect = ok;
 }
 
@@ -497,7 +647,7 @@ model rows_agree {
     fairness = [];
 }
 
-// What check-traces.sh checks the real worker's runs against. The recorder sees the database
+// What `campaigns.py traces` checks the real worker's runs against. The recorder sees the database
 // between polls, so what the worker does within one is hidden. `spock check` stops at the
 // first states here (`only_for_traces`), which `spock trace` doesn't read.
 model traces {
@@ -524,19 +674,37 @@ model traces {
     ];
 }
 
-// Broken workers, which the recorded runs must not match (check-traces.sh).
+// Broken workers, which the recorded runs must not match (campaigns.txt). They have no rules, so
+// that only a mismatch with the run can refuse it.
+// With rules, the broken worker would break one between two lines, whatever the run says.
 model traces_split_a_single_torrent {
     ..traces;
     const SINGLE_FAILS = false;
+    invariants = [];
 }
 
 model traces_publish_after_the_settle {
     ..traces;
     const PUBLISH_FIRST = false;
+    invariants = [];
+}
+
+model traces_delete_needs_a_neighbour {
+    ..traces;
+    const DELETES_ALONE = false;
+    invariants = [];
+}
+
+model traces_deletes_a_changed_torrent {
+    ..traces;
+    const RECHECKS = false;
+    invariants = [];
 }
 
 // The same runs, seen commit by commit (bitmagnet-commit-trace). Each step that writes is a
-// line of its own, and so is a rollback. Only what writes nothing is hidden.
+// line of its own, and so is a rollback. Only what writes nothing is hidden. A deletion is not
+// covered: the worker can commit it apart from the rest, with the blocking filter, and `persist`
+// is one step. The recorder refuses to record one.
 model commits {
     ..traces;
     hidden = [

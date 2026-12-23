@@ -15,12 +15,72 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | Spec | Question | Answer in the model |
 | --- | --- | --- |
 | `queue_ownership.spock` | Does some consumer settle every kind of job through the rollout and back, in any order the guards allow? | Yes, once a rejected TMDB key is replaced |
-| `sole_settlement.spock` | Can carving, splitting, a retry or a crash lose a torrent, or fail a good one? | No, with 3 torrents and up to 2 crashes |
+| `sole_settlement.spock` | Can carving, splitting, a retry or a crash lose a torrent, fail a good one, skip a deletion or delete a torrent that changed? | No, with 3 torrents, up to 2 crashes and 1 change |
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
+| `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust, until a flush of the blocking filter fails. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
+| `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
+
+## What CI has to run
+
+A tool can pass although it checked less than it should: `spock test` passes without a `test` block,
+Cargo and Go pass when a filter matches nothing, and `spock trace` accepts a recording that stops
+early. So `campaigns.txt` lists each model, chart, driver, recorded run and generated campaign, and
+how it must end. The last step of a job compares that with what the tools reported, and fails if
+
+- a line did not run, or ended in another way: another rule, another step, fewer runs
+- something ran that has no line, or ran twice
+- a tool or a recording was missing or broken
+
+**To add a model, a `test` block, a chart or an Ephyra property, add its line to `campaigns.txt`.**
+Without it the job fails, and prints the line and the section that it goes in. A `drive-*.sh` that no
+`test` block starts fails the job too, and so does a model for recorded runs (one that ends with 0
+states) that no `trace` line names. A pull request that takes a line out, or changes one, gets a
+warning that shows it.
+
+`campaigns.py drivers` runs as many `test` blocks at once as there are processors. So a driver needs a
+database of its own, and must wait for what it has to see, not for a time.
+
+```sh
+docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
+docs/dev/rust-rewrite/spec/campaigns_test.py      # the verdict on real reports with one thing wrong
+```
+
+Both the command for a kind and the last step of the job print the lines that are missing, ready to
+paste, with the section they go in. First check that each ended as you meant it to. One line has to be
+written by hand: a recorded run against a broken model, `trace SPEC/RUN::MODEL  END`. If the end is a
+guess, the output shows the real one. A test needs a line if its module or Go package has one in the
+list, and an Ephyra property always does. When a branch changes a number, its line changes too.
+
+In these two jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
+
+| Contract | Code it is about | Model or generator | Driver or reader | What runs it |
+| --- | --- | --- | --- | --- |
+| Go on standby | `internal/queue/server` | `queue_standby.spock` | `drive-go-queue.sh`, `spock_drive_integration_test.go` | `campaigns.py drivers` |
+| Both workers, the worker alone, the handoff, and one torrent | `internal/queue/server`, `internal/processor`, `bitmagnet-queue`, `bitmagnet-processor` | `both_workers.spock`, `same_torrent.spock` | `drive-both-workers.sh`, `spock_both_drive_integration_test.go`, `worker_pg/beside_go.rs` | `campaigns.py drivers` |
+| A sole worker, after each poll and commit by commit | `bitmagnet-processor` | `sole_settlement.spock` | `SpecTrace` in `worker_pg.rs`, `worker_pg/committed_effects.rs`, `bitmagnet-commit-trace` | `cargo test --test worker_pg`, then `campaigns.py traces` and `cargo test -p bitmagnet-commit-trace` |
+| The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
+| Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
+| Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
+| Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
+| Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
+| An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
+| The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
+
+A change to any of these files, or to a migration, starts both jobs whole. There is no selection
+within a job.
+
+What this does not show:
+
+- A test that no step runs. A new Ephyra test needs its step in the workflow before it can be missed.
+- A single test that is gone from a module or a Go package of which `campaigns.txt` lists none.
+- Where a driver that must diverge does so. `spock test` 0.18 reports only that it did, and after how
+  many steps, which the job prints. It must have taken at least one step first.
+- That a recorded run is complete, beyond its number of lines.
 
 ## What the broken variants show
 
@@ -36,22 +96,28 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
   should have, or is working on.
 - **Either side claiming a row the other has locked:** both work on the job, and it settles twice.
 - **Publishing the retry job after the settle:** a crash between the two loses the carved torrents.
+- **A deletion that needs a classified neighbour, as in Go:** a job that only deletes ends as
+  processed with nothing done. Beside a torrent that fails, the deletion fails too.
+- **Deleting without a second look:** a torrent that was renamed since it was read is deleted.
 
 ## Checking the real worker
 
 With `SPOCK_TRACE_DIR` set, the sole-mode tests in `worker_pg.rs` record what the database holds
-after each poll: the active jobs and their failed runs, the torrents that failed jobs name, and the
-torrents whose associations changed. `check-traces.sh` then asks whether `sole_settlement.spock`
-allows each run.
+after each poll: the active jobs and their failed runs, the torrents that failed jobs name, the
+torrents that are gone, and those whose associations changed. `campaigns.py traces` then asks whether
+`sole_settlement.spock` allows each run.
 
 ```sh
 SPOCK_TRACE_DIR=/tmp/traces cargo test -p bitmagnet-processor --test worker_pg -- \
   --ignored --test-threads=1
-docs/dev/rust-rewrite/spec/check-traces.sh /tmp/traces
+docs/dev/rust-rewrite/spec/campaigns.py traces /tmp/traces
 ```
 
-The script also checks that models of broken workers refuse some of the runs. Without that, a
-recording too partial to show a rule would pass unnoticed. CI runs both in the PostgreSQL job.
+It also checks that models of broken workers refuse some of the runs, and that the model of the
+worker refuses a run in which one fact was changed. Without that, a recording too partial to show a
+rule would pass unnoticed. CI runs both in the PostgreSQL job. A run is recorded once: the tests fail
+if the folder already holds it, so an old recording cannot stand in for a new one. Those that record
+each commit write over the old one.
 
 ## Checking each commit of the worker
 
@@ -63,11 +129,11 @@ split succeeds. The `COMMIT` of another fails, and it succeeds at the next poll,
 is queued already.
 
 The commands above run this too. Afterwards come the tests of the parts it is made of. One compares
-the reader with what `check-traces.sh` expects of the older runs in `/tmp/traces`:
+the reader with what `campaigns.txt` expects of the older runs in `/tmp/traces`:
 
 ```sh
 SPOCK_TRACE_DIR=/tmp/traces cargo test -p bitmagnet-commit-trace \
-  --test observer_pg --test recorded -- --ignored --test-threads=1
+  --test reader --test observer_pg --test recorded -- --include-ignored --test-threads=1
 ```
 
 The parts are in `bitmagnet-commit-trace`, which only tests use:
@@ -96,6 +162,9 @@ check another program, write its projection and use the other two parts as they 
 
 What this does not show:
 
+- A deletion. The worker can commit it before the rest of the job, and in the model both are one
+  step. The recorder stops with an error when a torrent's row is gone, so such a run never
+  conforms. `delete_jobs.spock` and the runs that are recorded after each poll cover deletions.
 - The worker's own state, such as a claim that is held. No line gives it, so Spock fills it in, and
   the test lists these fields. A commit that failed a job could be two steps and is not named.
 - Columns that the model does not have, such as `error`, `priority` or the content's title. The test
@@ -249,6 +318,36 @@ spock test docs/dev/rust-rewrite/spec/batch_queue.spock
 The worker polls once a second, so a run takes about 7 seconds. Groups of seeds can run at the same
 time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
 
+## Driving the real worker through deletions
+
+In `delete_jobs.spock`, jobs name torrents that the classifier deletes, classifies or fails on, in
+any mix. While a job runs, a torrent can be renamed, deleted or brought back, a commit of a deletion
+can fail, and so can the settle.
+
+`drive-delete-worker.sh` has the real sole worker take the steps that `spock test` picks, on
+PostgreSQL. The driver stops the worker from outside, with a table lock and a trigger, once it has
+read a job's torrents and once it wants to settle. After every step it reads the torrents, the jobs,
+the audit rows and the blocking filter from the database. TMDB is a stand-in that always fails.
+
+```sh
+BITMAGNET_PROCESSOR_TEST_DATABASE_URL=postgres://... \
+  spock test docs/dev/rust-rewrite/spec/delete_jobs.spock
+```
+
+The URL names a migrated database that nothing else is connected to. The driver works in a copy.
+
+- `delete_worker` and `delete_worker_without_a_flush` must match the model: with every block written
+  to the filter at once, and with none written before the end. 27 seeds give the three torrents
+  every mix of kinds.
+- `bug_deletes_nothing` and `bug_needs_a_neighbour` break the deletion in the database, and must
+  fail. The second is Go's rule, and the worker's before
+  [#47](https://github.com/dashed/bitmagnet/issues/47).
+- `is_not_as_before` and `looks_twice` hold the unbroken worker against models without the fix, and
+  must fail too.
+- `known_limit_the_real_worker_deletes_later` finds the limit that the model has: the worker keeps a
+  hash whose flush failed. If the torrent is renamed and classified after that, the next flush still
+  deletes it.
+
 ## The worker's loop
 
 `worker_loop/WorkerLoop.tla` models what the worker does between and around jobs: polls, the
@@ -256,12 +355,13 @@ exclusion list, the timed flush of blocked hashes, shutdown, a kill and a restar
 who writes each variable in the code.
 
 ```sh
-docs/dev/rust-rewrite/spec/worker_loop/check.sh
+docs/dev/rust-rewrite/spec/campaigns.py charts
 ```
 
 | Rule | In the model |
 | --- | --- |
 | A deleted torrent's hash is in the filter or on its way there | Holds, unless the process is killed or its last flush fails, as in Go |
+| A job that deletes a torrent is processed only once the torrent is gone | Holds |
 | An exit that reports success leaves no hash in memory | Holds |
 | The loop sleeps before it takes a job that it has just refused | Holds |
 | No poll after a stop, and a stop always ends the loop | Holds |
@@ -328,7 +428,7 @@ cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
 
 - `the_workers_loop_follows_its_model` runs 60 generated schedules. `EPHYRA_SEED` picks others, and
   a failure prints an `EPHYRA_REPLAY` token.
-- `the_hard_cases_follow_the_model` runs six fixed ones, and fails if a run misses its hard case.
+- `the_hard_cases_follow_the_model` runs eight fixed ones, and fails if a run misses its hard case.
 - `an_altered_run_is_refused` changes four recorded runs. Each must be refused at the altered step.
 
 It found that the worker beside Go forgot the oldest entry of a full exclusion list and polled at
@@ -359,7 +459,7 @@ Now whoever holds the lock takes items in, saves a group or closes the import, a
 database.
 
 ```sh
-docs/dev/rust-rewrite/spec/worker_loop/check.sh docs/dev/rust-rewrite/spec/import_close ImportClose 11
+docs/dev/rust-rewrite/spec/campaigns.py charts
 ```
 
 | Rule | Before | Now |
@@ -414,6 +514,113 @@ Two things are left as they were:
   is random, so in practice that takes a group of one or a few torrents. A stream whose last group is
   one torrent fails there if it is sent again too soon.
 
+## The followers of the search indexes
+
+The two Tantivy servers, `bitmagnet-search` and `bitmagnet-pathsearch`, follow PostgreSQL with one
+loop (`bitmagnet-search/src/follow.rs`). Its watermark is a time in a file, and promises that the
+index has every change up to then. Only `Follower::follow_window` moves it: it reads the rows of a
+window that name changed torrents, in pages by time and hash, and has the index rebuild those
+torrents, a batch at a time, from what PostgreSQL holds now. When no page is left, the watermark moves.
+
+Before, a window with more deletions than the read limit was refused and tried again, forever. The
+path server had a loop of its own, which did so at exactly the limit.
+
+`index_follow.spock` has the changes, the windows and the pages. Its `bug_` models show why the parts
+are needed:
+
+| Design | What breaks |
+| --- | --- |
+| A window with more deletions than a page is refused | The index never catches up |
+| Such a window is cut to its first page | The other deletions are never applied |
+| Only the first batch of a page is refreshed | The others are never applied |
+| The next page starts after a time, not after a row | Deletions with the same time are skipped |
+| A deletion row removes documents without a look at PostgreSQL | A torrent that came back is not found |
+| The watermark moves before the pages are in the index | An error or a kill in between loses them |
+| A new row in `torrent_contents` is not a change | A late classification never reaches the index |
+
+`index_follow/IndexFollow.tla` has the loop: errors, lost answers, a kill at any step, a restart, a
+watermark file that cannot be read, and an operator who sets it back. Its header lists who writes
+each variable in the code.
+
+```sh
+docs/dev/rust-rewrite/spec/campaigns.py charts
+```
+
+### Driving the real followers
+
+The `test` blocks in `index_follow.spock` have Spock pick the steps, and the real follower take
+them: torrents are written, classified and deleted, all at once or one by one; time passes; a tick
+starts, and asks its index to refresh a batch; that fails, loses its answer, or the process is
+killed. It can also be killed between two ticks. After each step the driver
+(`bitmagnet-search/tests/follow_drive.rs`) reads back the rows from PostgreSQL, the watermark from
+its file, and the documents with the server's own search. Each must be what the model says.
+
+The follower runs in a process of its own, with pages of one or two rows. A kill is a `SIGKILL`, and
+the next process opens the same files. PostgreSQL fails because a table is missing, and a commit or
+the watermark because the file cannot be written. Two things are not real: the clock, which the
+driver sets, and the lost answer.
+
+The drive found one more bug. Tantivy's writer stops its indexing threads for a commit, and starts
+none again when one of them failed. After one commit on a full disk, the main server answered every
+write with success, applied the deletions and dropped the documents, and its watermark moved on.
+Both servers now write through `bitmagnet-search/src/writer.rs`, which rolls back whatever is not
+committed, as only the path server did.
+
+| Test | The follower | Must |
+| --- | --- | --- |
+| `main_follower`, `main_follower_longer`, `path_follower` | As it is | Agree at every step |
+| `before_a_large_window_is_refused` | Fails a window with more deletions than a page, as before | Be caught |
+| `before_a_classification_is_ignored` | Does not read `torrent_contents`, as before | Be caught |
+| `bug_saves_first` | Moves the watermark before the pages | Be caught |
+| `bug_keeps_dead_documents` | Refreshes only the torrents that PostgreSQL still has | Be caught |
+| `bug_short_lag` | Reads up to a time that is closer to now | Be caught |
+| `known_limit_a_late_commit_for_real` | As it is, with a commit as late as the lag | Break the promise |
+
+```sh
+export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable'
+spock test docs/dev/rust-rewrite/spec/index_follow.spock
+```
+
+The database must be migrated. Each driver works in a copy of its own, so the tests can run at the
+same time. A driver must not run as root, who can write to any file.
+
+`bitmagnet-search/tests/follow_pg` runs the real loop on PostgreSQL, with an index on disk:
+
+- `loop_pg` runs the loop as the servers do, with a limit of two, over two ticks and a restart.
+- `histories` has Ephyra pick changes with equal times, errors, lost answers, kills and restarts. After
+  each tick, a search must find what PostgreSQL has for every torrent that the watermark covers. At
+  the end, both indexes must equal the ones that the real backfills build from nothing.
+- `loop_model` records what the loop does with a generated backlog, and asks Everystate whether
+  `IndexFollowTrace.tla` allows it. Four altered runs must be refused at the altered step.
+- `cases` has the limits below, and what an operator does about them.
+
+```sh
+cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
+```
+
+`EPHYRA_SEED` picks other histories, and `BITMAGNET_SEARCH_HISTORIES` sets how many.
+
+### Limits, and a lagging index
+
+- **A commit later than the lag** (30 seconds) is missed until the torrent changes again. A row has
+  the time at which its transaction began, so this includes a deletion that takes longer than that.
+- **A deletion that is pruned before a follower reads it** leaves its documents in that index.
+  `bitmagnet-parquet merge-base` prunes, and does not look at the followers' watermarks.
+- **A change to `content` alone,** such as a new title, is not followed.
+- **An index whose rollback fails too** takes no more changes until its server is restarted. Searches
+  go on, so the main server still reports that it serves. Its gauge `search_writable` is 0, its
+  watermark ages, and Go turns to PostgreSQL after `SEARCH_MAX_STALENESS`. The path server's health
+  check has `writable`.
+- **A main index written by an older image** may lack documents. If a commit ever failed there and the
+  server kept running, rebuild the index with the backfill. The error is in the server's log if the
+  follower made the commit, and in Go's if Go did.
+
+`search_follow_watermark_age_seconds` shows the main index's lag, and both health checks have the
+watermark. A backlog drains by itself. To apply changes again, stop the server and write an older
+time into the watermark file: that costs a read and a commit per page. If deletions since then have
+been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
+watermark from which the server goes on.
+
 ## Comparing whole jobs with Go
 
 The models say who runs a job and when. What a job writes has no model, because there Go's own code
@@ -446,7 +653,11 @@ BITMAGNET_JOB_ORACLE=/tmp/joboracle \
 `EPHYRA_TESTS` sets the number of jobs and `EPHYRA_SEED` picks others. CI runs 1,500 of them in the
 PostgreSQL job.
 
-One difference is left as it is: Go cuts a film's runtime to 16 bits, and the worker stores what TMDB
+One difference is intended. If a job classifies no torrent, Go ignores its deletions, and the worker
+does not. When Go has done that, `undo_go_skips_lone_deletes` runs Go again with one more torrent
+that it classifies, and the worker must match that. Nothing else about such a job is excepted.
+
+One more difference is left as it is: Go cuts a film's runtime to 16 bits, and the worker stores what TMDB
 says, so they differ above 65,535 minutes.
 
 Production runs an older Go release line (`go-queue-handoff-p0-342b86e0`). With `databasetest` and
@@ -478,8 +689,11 @@ longer needed. The model has two limits to keep in mind:
   modelled.
 - In `both_workers.spock` a move is one step, and Go moves only between its jobs. The guards are the
   model's: no run asks the real installs to refuse a move.
-- `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist never
-  fails, and there is one worker and no Go beside it.
+- `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist
+  fails only when a torrent to delete has changed. The check and the deletion are one step there; in
+  the code a torrent can still change between them. There is one worker and no Go beside it.
+- `delete_jobs.spock` has three torrents and one job at a time, and a torrent changes only between the
+  read and the write. A change between the last check and the deletion is not in it.
 - `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
@@ -488,5 +702,8 @@ longer needed. The model has two limits to keep in mind:
   ([#52](https://github.com/dashed/bitmagnet/issues/52)): such a group is reported as failed and may be
   saved. `ImportClose.tla` has one caller, four items, groups of two and calls of up to three items.
   Both assume that a transaction ends.
+- `index_follow.spock` has three torrents with three changes and one failure, or one torrent with five
+  changes and two failures, on a clock of six ticks. PostgreSQL can change between two pages
+  of a window, as in the code. `IndexFollow.tla` has three windows of up to two pages, or one window of four.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
   made up. It generates no job of more than three torrents, and only short file lists.

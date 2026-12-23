@@ -56,11 +56,19 @@ fn schema_mismatch_rebuild_message(path: &Path) -> String {
         "the on-disk search index at {} was built with an incompatible schema. \
          No in-place migration is supported: delete the index directory, remove \
          the follow watermark file (default: {}/watermark, or the explicit \
-         --watermark-file/BITMAGNET_SEARCH_WATERMARK_FILE path if set) so follow \
-         re-seeds, and run a full backfill before starting bitmagnet-search",
+         --watermark-file/BITMAGNET_SEARCH_WATERMARK_FILE path if set), and run a \
+         full backfill, which writes a new one, before starting bitmagnet-search",
         path.display(),
         path.display()
     )
+}
+
+/// Whether the index holds nothing, so that a backfill builds all of it.
+///
+/// # Errors
+/// Returns a [`tantivy::TantivyError`] if the index's list of segments cannot be read.
+pub fn is_empty(index: &Index) -> tantivy::Result<bool> {
+    Ok(index.searchable_segment_metas()?.is_empty())
 }
 
 /// Register the bitmagnet tokenizer (the `TokenizeFlat` port) under

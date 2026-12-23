@@ -21,6 +21,7 @@ const TABLES: &[&str] = &[
     "content_attributes",
     "content_collections",
     "content_collections_content",
+    "deleted_torrents",
     "queue_jobs",
     "torrent_contents",
     "torrent_files",
@@ -52,6 +53,7 @@ pub(crate) async fn seed(pool: &PgPool, scenario: &Scenario) {
     for sql in [
         "DELETE FROM queue_jobs",
         "DELETE FROM torrents",
+        "DELETE FROM deleted_torrents",
         "DELETE FROM content",
         "DELETE FROM content_collections",
     ] {
@@ -322,7 +324,7 @@ pub(crate) async fn read(pool: &PgPool, job: &str) -> Committed {
 /// The row without what differs between any two runs: a generated id, and the
 /// exact time of a write. Whether it was written now or before is kept.
 fn comparable(mut row: Value) -> String {
-    for column in ["created_at", "updated_at", "run_after"] {
+    for column in ["created_at", "updated_at", "run_after", "deleted_at"] {
         if let Some(Value::String(time)) = row.get_mut(column) {
             if !time.starts_with("2024-01-02T03:04:05.123456") {
                 *time = "now".to_owned();
