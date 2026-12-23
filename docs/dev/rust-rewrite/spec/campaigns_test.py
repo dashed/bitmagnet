@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""The verdict that campaigns.py gives on reports of the real tools, and on the same reports with
+one thing wrong. The reports are cut down to what campaigns.py reads. Needs no tool."""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+import campaigns
+
+LIST = """
+[job]
+model queue_standby::standby  ok
+model queue_standby::bug_standby_ignores_the_lag  invariant State::standby_waits_for_the_lag
+model sole_settlement::traces  ok in only 0 states
+chart worker_loop/WorkerLoop  ok
+chart worker_loop/known_limit_full_list_blocks_the_queue  liveness GoodJobsSettle
+driver queue_standby::go_queue_server  ok in 300 runs
+driver queue_standby::bug_short_lag  diverges
+trace sole_settlement/split::traces  matches all 6 lines
+trace sole_settlement/split::traces_split_a_single_torrent  invariant State::no_torrent_lost at line 4
+trace sole_settlement/split~persisted::traces  diverges at line 6
+generated worker_loop  passed 60 tests
+test worker_pg::worker_loop::an_altered_run_is_refused  ok
+
+[another job]
+generated classification  passed 20000 tests
+"""
+
+SPOCK_CHECK = """\
+{"spec":"spec/queue_standby.spock","model":"standby","outcome":{"kind":"ok"},"distinct":35019,"seconds":3.4,"expected":"ok","passed":true}
+{"spec":"spec/queue_standby.spock","model":"bug_standby_ignores_the_lag","outcome":{"kind":"invariant","name":"State::standby_waits_for_the_lag"},"distinct":21,"seconds":0.1,"expected":"invariant(State::standby_waits_for_the_lag)","passed":true}
+{"spec":"spec/sole_settlement.spock","model":"traces","outcome":{"kind":"ok"},"distinct":0,"seconds":0.1,"expected":"ok","passed":true}
+"""
+SPOCK_TEST = """[
+{"spec":"spec/queue_standby.spock","name":"go_queue_server","entry":"spec/drive-go-queue.sh","passed":true,"expected":"ok","actual":"ok","seeds_run":300,"failed_seed":null,"seconds":20.1,"actions_covered":7,"actions_total":7},
+{"spec":"spec/queue_standby.spock","name":"bug_short_lag","entry":"spec/drive-go-queue.sh","passed":true,"expected":"diverges","actual":"diverges","seeds_run":1,"failed_seed":0,"original_steps":35,"shrunk_steps":21,"seconds":2.2,"actions_covered":7,"actions_total":7}
+]"""
+EVERYSTATE = '{"status":"ok","generated":113018,"distinct":28758,"queue":0,"depth":33}'
+# It does not name the property that failed.
+EVERYSTATE_LIVENESS = '{"status":"liveness","generated":733,"distinct":248,"queue":0,"depth":18}'
+TRACE = '{"outcome":{"kind":"matches"},"matched":6}'
+TRACE_BROKEN = '{"outcome":{"kind":"invariant","name":"State::no_torrent_lost","line":4},"matched":3}'
+TRACE_ALTERED = '{"outcome":{"kind":"diverges","line":6},"matched":5}'
+EPHYRA = '{"name":"worker_loop","status":"Passed","seed":20261223,"tests":60,"labels":{"a job settles":58}}\n'
+WORKER_PG = """
+running 2 tests
+test a_sole_worker_splits_a_job_the_loader_refuses_whole ... ok
+test worker_loop::an_altered_run_is_refused ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 274.67s
+"""
+
+
+def reports():
+    return {
+        "check": SPOCK_CHECK,
+        "test": SPOCK_TEST,
+        "chart": EVERYSTATE,
+        "chart liveness": EVERYSTATE_LIVENESS,
+        "trace": TRACE,
+        "trace broken": TRACE_BROKEN,
+        "trace altered": TRACE_ALTERED,
+        "ephyra": EPHYRA,
+        "worker_pg": WORKER_PG,
+    }
+
+
+def verdict(reports, wanted=LIST):
+    """The exit code and the output of `campaigns.py verdict` for a job that got these reports."""
+
+    def results():
+        yield from campaigns.from_spock_check(reports["check"])
+        yield from campaigns.from_everystate("worker_loop/WorkerLoop", ["A", "B"], reports["chart"])
+        limit = "worker_loop/known_limit_full_list_blocks_the_queue"
+        yield from campaigns.from_everystate(limit, ["GoodJobsSettle"], reports["chart liveness"])
+        for name, report in (
+            ("split::traces", "trace"),
+            ("split::traces_split_a_single_torrent", "trace broken"),
+            ("split~persisted::traces", "trace altered"),
+        ):
+            yield from campaigns.from_spock_trace(f"sole_settlement/{name}", reports[report])
+        yield from campaigns.from_spock_test(reports["test"])
+
+    with tempfile.TemporaryDirectory() as scratch:
+        listed = Path(scratch) / "campaigns.txt"
+        listed.write_text(wanted)
+        kept = Path(scratch) / "kept"
+        (kept / "tests").mkdir(parents=True)
+        saved, broken = campaigns.collect(results())
+        (kept / "all.json").write_text(json.dumps({"results": saved, "broken": broken}))
+        if reports["ephyra"] is not None:
+            (kept / "ephyra.jsonl").write_text(reports["ephyra"])
+        (kept / "tests" / "worker_pg.txt").write_text(reports["worker_pg"])
+        with (mock.patch.object(campaigns, "LIST", listed),
+              contextlib.redirect_stdout(io.StringIO()) as printed):
+            code = campaigns.verdict("job", kept)
+        return code, printed.getvalue()
+
+
+# What is wrong, the report it is in, the text there, what it says instead, the exit code, and a
+# line that the job must print.
+CASES = [
+    ("a driver is gone", "test", SPOCK_TEST, SPOCK_TEST.replace("go_queue_server", "other"), 2,
+     "DID NOT RUN driver queue_standby::go_queue_server, which must end with `ok in 300 runs`"),
+    ("a driver is new", "test", "go_queue_server", "batch_worker", 2,
+     "campaigns.txt, under [job]:\n"
+     "driver queue_standby::batch_worker  ok in 300 runs"),
+    ("a driver took fewer seeds", "test", '"seeds_run":300', '"seeds_run":1', 1,
+     "WRONG END   driver queue_standby::go_queue_server: `ok in 1 runs`, not `ok in 300 runs`"),
+    ("a broken driver failed before a step", "test", '"failed_seed":0,"original_steps":35,"shrunk_steps":21,"seconds":2.2,"actions_covered":7',
+     '"failed_seed":0,"seconds":2.2,"actions_covered":0', 1,
+     "WRONG END   driver queue_standby::bug_short_lag: `diverges before its first step`, not `diverges`"),
+    ("a driver died", "test", '"passed":true,"expected":"diverges","actual":"diverges"',
+     '"passed":false,"detail":"driver exited before responding","expected":"diverges","actual":"error"', 2,
+     "NO VERDICT  driver queue_standby::bug_short_lag: error, but its `expect` is diverges: "
+     "driver exited before responding"),
+    ("spock test was killed", "test", SPOCK_TEST, "", 2, "NO VERDICT  a report could not be read: JSONDecodeError"),
+    ("a new driver fails", "test", '"name":"bug_short_lag","entry":"spec/drive-go-queue.sh","passed":true,"expected":"diverges","actual":"diverges"',
+     '"name":"new","entry":"spec/drive-go-queue.sh","passed":false,"detail":"why","expected":"ok","actual":"diverges"', 2,
+     "NO LINE     driver queue_standby::new: `diverges, but its `expect` is ok: why`"),
+    ("a model is gone", "check", SPOCK_CHECK.splitlines(True)[1], "", 2,
+     "DID NOT RUN model queue_standby::bug_standby_ignores_the_lag"),
+    ("a model breaks another rule", "check", '"name":"State::standby_waits_for_the_lag"',
+     '"name":"State::other"', 1, "`invariant State::other`, not `invariant State::standby_waits"),
+    ("a model explores next to nothing", "check", '"distinct":35019', '"distinct":1', 1,
+     "model queue_standby::standby: `ok in only 1 states`, not `ok`"),
+    ("a model does not compile", "check", '{"kind":"ok"},"distinct":0,"seconds":0.1,"expected":"ok","passed":true',
+     '{"kind":"error","message":"no such field"},"distinct":0,"seconds":0.1,"expected":null,"passed":false', 2,
+     "NO VERDICT  model sole_settlement::traces: error no such field"),
+    ("a chart breaks another property", "chart liveness", '"liveness"', '"liveness","name":"StopsWhenTold"', 1,
+     "`liveness StopsWhenTold`, not `liveness GoodJobsSettle`"),
+    ("a recording was cut short", "trace", '"matched":6', '"matched":1', 1,
+     "trace sole_settlement/split::traces: `matches all 1 lines`, not `matches all 6 lines`"),
+    ("a recording is malformed", "trace", '{"kind":"matches"}',
+     '{"kind":"error","message":"expected a JSON object on each line"}', 2,
+     "NO VERDICT  trace sole_settlement/split::traces: error expected a JSON object on each line"),
+    ("a broken model refuses for another reason", "trace broken",
+     '{"kind":"invariant","name":"State::no_torrent_lost","line":4}', '{"kind":"diverges","line":2}', 1,
+     "`diverges at line 2`, not `invariant State::no_torrent_lost at line 4`"),
+    ("an altered recording is refused too early", "trace altered", '"line":6', '"line":2', 1,
+     "`diverges at line 2`, not `diverges at line 6`"),
+    ("an altered recording is accepted", "trace altered", TRACE_ALTERED, TRACE, 1,
+     "`matches all 6 lines`, not `diverges at line 6`"),
+    ("Ephyra generated nothing", "ephyra", '"tests":60', '"tests":0', 1,
+     "generated worker_loop: `passed 0 tests`, not `passed 60 tests`"),
+    ("Ephyra ran out of time", "ephyra", '"status":"Passed","seed":20261223,"tests":60', '"status":"TimedOut","seed":20261223,"tests":53', 2,
+     "NO VERDICT  generated worker_loop: error TimedOut after 53 tests"),
+    ("Ephyra found a failure", "ephyra", '"status":"Passed","seed":20261223,"tests":60', '"status":"Failed","seed":20261223,"tests":7', 1,
+     "WRONG END   generated worker_loop: `failed 7 tests`, not `passed 60 tests`"),
+    ("Ephyra ran twice", "ephyra", EPHYRA, EPHYRA * 2, 2, "RAN TWICE   generated worker_loop"),
+    ("Ephyra never ran", "ephyra", EPHYRA, None, 2, "DID NOT RUN generated worker_loop"),
+    ("the filter matched nothing", "worker_pg", WORKER_PG, "running 0 tests\n", 2,
+     "DID NOT RUN test worker_pg::worker_loop::an_altered_run_is_refused"),
+    ("a test was skipped", "worker_pg", "is_refused ... ok", "is_refused ... ignored", 1,
+     "`ignored`, not `ok`"),
+    ("a test beside a listed one is new", "worker_pg", "test a_sole_worker_splits",
+     "test worker_loop::splits", 2, "test worker_pg::worker_loop::splits_a_job"),
+]
+
+
+class Verdict(unittest.TestCase):
+    maxDiff = None
+
+    def test_the_reports_as_they_are(self):
+        code, printed = verdict(reports())
+        self.assertEqual(code, 0, printed)
+        self.assertIn("Holds: 7\n", printed)
+        self.assertIn("Refused, as it must be: 4\n", printed)
+        self.assertIn("Known limits: 1\n  chart worker_loop/known_limit_", printed)
+        self.assertNotIn("a_sole_worker_splits", printed)
+
+    def test_one_thing_wrong(self):
+        for name, report, old, new, want_code, want in CASES:
+            with self.subTest(name):
+                altered = reports()
+                self.assertEqual(altered[report].count(old), 1)
+                altered[report] = altered[report].replace(old, new) if new is not None else None
+                code, printed = verdict(altered)
+                self.assertIn(want, printed)
+                self.assertEqual(code, want_code, printed)
+
+    def test_a_job_without_a_section_runs_nothing_that_is_expected(self):
+        code, printed = verdict(reports(), LIST.replace("[job]", "[renamed]"))
+        self.assertEqual(code, 2)
+        self.assertIn("NO LINE", printed)
+
+    def test_a_missing_tool_is_no_verdict(self):
+        results, broken = campaigns.collect(campaigns.version("/nonexistent/spock"))
+        self.assertEqual((results, len(broken)), ([], 1))
+        self.assertIn("did not start", broken[0])
+
+
+    def test_an_altered_recording_is_one_field_away(self):
+        lines = ['{"state":{"a":1,"b":1}}', '{"action":"x","state":{"a":1,"b":2}}']
+        with tempfile.TemporaryDirectory() as scratch:
+            recorded = Path(scratch) / "run.jsonl"
+            recorded.write_text("\n".join(lines))
+            altered = campaigns.undone(recorded, "b").splitlines()
+            self.assertEqual([json.loads(line)["state"]["b"] for line in altered], [1, 1])
+            with self.assertRaises(campaigns.NoVerdict):
+                campaigns.undone(recorded, "a")
+
+    def test_every_model_for_recorded_runs_needs_a_line(self):
+        names = [line.removeprefix("trace ") for line in campaigns.expected("trace")]
+        self.assertEqual(campaigns.unused(names), [])
+        control = "::traces_split_a_single_torrent"
+        names = [name for name in names if not name.endswith(control)]
+        self.assertEqual(campaigns.unused(names), [f"sole_settlement{control}"])
+
+    def test_a_new_recording_is_read_with_the_model_of_its_kind(self):
+        for run, model in ("new", "traces"), ("commits-new", "commits"):
+            name = campaigns.its_model(Path("sole_settlement") / f"{run}.jsonl")
+            self.assertEqual(name, f"sole_settlement/{run}::{model}")
+
+    def test_the_tests_of_cargo_and_of_go(self):
+        rust = "test a ... ok\ntest b - should panic ... ok\ntest m::c ... FAILED\n"
+        self.assertEqual(list(campaigns.from_test_binary("reader", rust)), [
+            ("test reader::a", "ok", ""), ("test reader::b", "ok", ""),
+            ("test reader::m::c", "FAILED", "")])
+        go = "--- PASS: TestA (0.1s)\n    --- PASS: TestA/one (0.1s)\n--- SKIP: TestB (0.00s)\n"
+        self.assertEqual(list(campaigns.from_test_binary("importer.test", go)), [
+            ("test importer.test::TestA", "ok", ""), ("test importer.test::TestB", "skipped", "")])
+
+    def test_a_driver_without_a_report_does_not_hide_the_others(self):
+        passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
+        listed = [{"spec": "s.spock", "name": name, "entry": "drive-a.sh"} for name in ("b", "a")]
+        with tempfile.TemporaryDirectory() as scratch:
+            spock = Path(scratch) / "spock"
+            spock.write_text(f"""#!/bin/sh
+case "$*" in
+  *--list*) echo '{json.dumps(listed)}' ;;
+  *"--test a "*) echo '{json.dumps([passes | {"name": "a"}])}' ;;
+  *) exit 150 ;;
+esac
+""")
+            spock.chmod(0o755)
+            (Path(scratch) / "drive-b.sh").touch()
+            with mock.patch.multiple(campaigns, SPEC=Path(scratch), SPOCK=spock):
+                results, broken = campaigns.collect(campaigns.drivers())
+        self.assertEqual([result[:2] for result in results], [("driver s::a", "ok in 300 runs")])
+        self.assertIn("no `test` block starts drive-b.sh; ", broken[0])
+        self.assertIn("s.spock --test b --json` gave no report (exit 150)", broken[0])
+
+    def test_a_line_taken_out_or_changed_shows(self):
+        def git(*command):
+            identity = ("-c", "user.name=t", "-c", "user.email=t@example.com")
+            subprocess.run(["git", *identity, *command], cwd=scratch, check=True)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            listed = Path(scratch) / "campaigns.txt"
+            git("init", "-q")
+            for text in LIST, LIST.replace("model sole", "# ").replace("in 300 runs", "in 1 runs"):
+                listed.write_text(text)
+                git("add", ".")
+                git("commit", "-q", "-m", "a list")
+            with (mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=listed),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                campaigns.no_longer_expected()
+        self.assertEqual(printed.getvalue().splitlines(), [
+            "::warning::job no longer expects: model sole_settlement::traces  ok in only 0 states",
+            "::warning::job no longer expects: driver queue_standby::go_queue_server  ok in 300 runs",
+        ])
+
+
+class TestBinaries(unittest.TestCase):
+    """ran.sh, on stand-ins that print what a test binary of Cargo or Go prints."""
+
+    def ran(self, name, prints, code=0):
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = Path(scratch) / name
+            binary.write_text(f"#!/bin/sh\ncat <<'EOF'\n{prints}\nEOF\nexit {code}\n")
+            binary.chmod(0o755)
+            done = subprocess.run(
+                [campaigns.SPEC / "ran.sh", binary, "--ignored"],
+                env=os.environ | {"CAMPAIGNS": scratch}, capture_output=True, text=True)
+            kept = [file.name for file in Path(scratch).glob("tests/*")]
+            return done.returncode, "NO TEST RAN" in done.stdout, kept
+
+    def test_it_fails_when_nothing_ran(self):
+        none = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 78 filtered out"
+        rust, go = "worker_pg-7646659738e172a8", "server.test"
+        for name, prints, code, want in [
+            (rust, WORKER_PG, 0, (0, False, ["worker_pg.txt"])),
+            (rust, none, 0, (1, True, ["worker_pg.txt"])),
+            (rust, "test result: FAILED. 1 passed; 1 failed", 101, (101, False, ["worker_pg.txt"])),
+            ("rust_out", "a doctest", 0, (0, False, ["rust_out.txt"])),
+            (go, "=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS", 0, (0, False, ["server.test.txt"])),
+            (go, "=== RUN   TestA\n--- SKIP: TestA (0.00s)\nPASS", 0, (1, True, ["server.test.txt"])),
+            (go, "testing: warning: no tests to run\nPASS", 0, (1, True, ["server.test.txt"])),
+            (go, "--- FAIL: TestA (0.00s)\nFAIL", 1, (1, False, ["server.test.txt"])),
+        ]:
+            with self.subTest(prints):
+                self.assertEqual(self.ran(name, prints, code), want)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,6 +5,7 @@
 //! `torrent_contents`. What the worker says it did is only compared with that.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -155,7 +156,8 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// If the database refuses, or a job's work could not be told from what is there.
+    /// If the database refuses, a job's work could not be told from what is there, or the run has
+    /// a file already.
     pub async fn start(
         run: &str,
         url: &str,
@@ -183,7 +185,13 @@ impl Recorder {
             trace: match std::env::var_os(TRACE_DIR_ENV) {
                 Some(dir) if !dir.is_empty() => {
                     let dir = PathBuf::from(dir).join("sole_settlement");
-                    Trace::to_file(dir.join(format!("{run}.jsonl")))?
+                    let file = dir.join(format!("{run}.jsonl"));
+                    // `to_file` would replace an earlier run, and nothing would check that one.
+                    if file.exists() {
+                        let why = format!("{} is there already", file.display());
+                        return Err(std::io::Error::new(ErrorKind::AlreadyExists, why).into());
+                    }
+                    Trace::to_file(file)?
                 }
                 _ => Trace::new(),
             },
