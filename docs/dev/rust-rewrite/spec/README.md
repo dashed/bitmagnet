@@ -379,8 +379,8 @@ two refused jobs and a list of one.
 
 A `process_torrent` job in the Rust worker has up to four commits, each on its own. If the
 connection breaks at one of them, the worker can't know whether PostgreSQL committed. It treats
-both cases as a failure, so the job runs again, or its claim ends as PostgreSQL left it. That is safe
-because each commit can be repeated:
+both cases as a failure, so the job runs again, or its claim ends as PostgreSQL left it. Each commit
+can be repeated, so every torrent of the job is still written, deleted or named by a job:
 
 | Commit | If it failed | If it succeeded and the reply was lost |
 | --- | --- | --- |
@@ -389,14 +389,20 @@ because each commit can be repeated:
 | Persist the other torrents | The job runs again and writes them | The job runs again and writes the same |
 | Settle the job | The claim rolls back, and the job runs again | The job has settled |
 
-What is left over is noise:
+What can be left over:
 
 - **A failed job for a deleted torrent.** A job that runs again after it deleted a torrent finds it
-  missing, and publishes a retry job for it. That one fails after its three runs.
-  `known_limit_a_deleted_torrent_fails` is this case. Go deletes before it settles too.
+  missing, and publishes a retry job for it, which fails after its three runs. If the job has nothing
+  else to write, it fails itself. `known_limit_a_deleted_torrent_fails` is this case. Go deletes before
+  it settles too.
 - **A second retry job.** If the first one has ended when the job runs again, another is published.
 - **Used-up runs.** A fault before the settle costs the job one of its three runs. After three, a good
   job is `failed`. Its row names the torrents until the queue deletes it, after 7 days.
+- **A second deletion, which can take a torrent that should stay.** After the filter's lost reply the
+  worker still has the hashes, and its next flush deletes those torrents again. If an import has
+  brought one back by then, under a name that the classifier keeps, it is deleted all the same.
+  `known_limit_the_real_worker_deletes_again` shows this on the real worker. A flush that fails has
+  [the same limit](#driving-the-real-worker-through-deletions).
 
 `drive-lost-replies.sh` has the real sole worker take the steps that `spock test` picks. A proxy
 between it and PostgreSQL holds each commit and lets it succeed, roll back or succeed unheard. A step
@@ -413,8 +419,8 @@ and one that takes every success for silence. `each_commit_can_fail_or_go_unhear
 `worker_pg/lost_replies.rs` does each case once with TMDB content and a tag, and compares all rows
 with a run in which nothing went wrong. There, the `observer` of
 [the commit recorder](#checking-each-commit-of-the-worker) says which transactions really committed,
-and it must agree with the proxy. The recorder's `reader` isn't used, since `sole_settlement.spock`
-has no persist that fails and no torrent that is deleted.
+and it must agree with the proxy. The recorder's `reader` isn't used, since it doesn't cover
+deletions.
 
 ## An import stream
 
@@ -680,7 +686,8 @@ longer needed. The model has two limits to keep in mind:
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
 - `lost_replies.spock` has one worker, and one job that a producer queued. Its connections break at a
   commit, and the server notices at once. If the network fails without closing them, PostgreSQL keeps
-  the locks until it notices, which isn't tested. Jobs that only delete are left out.
+  the locks until it notices, which isn't tested. No torrent changes while a job runs, so the second
+  look before a deletion never refuses one here. `delete_jobs.spock` has that.
 - `import_stream.spock` has two sources with two torrents each and groups of two, and one fault, which
   strikes after the sources are written. It leaves out a commit whose answer is lost
   ([#52](https://github.com/dashed/bitmagnet/issues/52)): such a group is reported as failed and may be

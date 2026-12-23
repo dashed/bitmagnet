@@ -7,8 +7,8 @@
 // tell a commit that failed from one whose reply was lost: its connection is gone either way.
 //
 // sole_settlement.spock has what this leaves out: splitting, refused hints, a retry job that is
-// published late. A job here has a torrent to classify beside each one to delete, since a job that
-// only deletes is a matter of its own.
+// published late. delete_jobs.spock has torrents that change while a job runs, or after a flush
+// that failed.
 //
 // Code: bitmagnet-processor writer_plan.rs (persist_writer_plan), persist.rs, worker.rs,
 // bitmagnet-queue claim.rs, and bitmagnet-blocking (block, flush_locked).
@@ -20,6 +20,9 @@ const MAX_RETRIES: Nat;
 const PRODUCED: Nat;
 // Commits that fail or go unheard, and workers that are killed.
 const FAULTS: Nat;
+// Whether a deleted torrent can come back, as one that is classified. The crawler asks the filter
+// first, but an import does not.
+const RETURNS: Bool;
 // What the worker makes of a commit whose reply it did not get, and of one that it did.
 const TAKES_SILENCE_FOR_SUCCESS: Bool;
 const TAKES_SUCCESS_FOR_SILENCE: Bool;
@@ -79,8 +82,10 @@ struct State {
     #faults_before: Nat,
     // the torrents of jobs that failed a run in which nothing went wrong:
     #let_down: Set<Torrent>,
-    // and the hashes that were only in a killed worker's memory.
+    // the hashes that were only in a killed worker's memory:
     #forgotten: Set<Torrent>,
+    // and the torrents that a flush deleted although they were to be classified.
+    #wrongly_deleted: Set<Torrent>,
 }
 
 fn one_more(counts: Map<Set<Torrent>, Nat>, job: Set<Torrent>) -> Map<Set<Torrent>, Nat> {
@@ -109,6 +114,7 @@ impl State {
             #faults_before: 0,
             #let_down: {},
             #forgotten: {},
+            #wrongly_deleted: {},
         }
     }
 
@@ -119,7 +125,6 @@ impl State {
     action enqueue(self, job: Set<Torrent>) -> State {
         require self.at == Idle && self.produced < PRODUCED;
         require job != {} && !(job in self.jobs.keys());
-        require self.are(Banned, job) == {} || self.are(Plain, job) != {};
         Self {
             ..self,
             jobs: self.jobs.update(job, 0),
@@ -128,9 +133,9 @@ impl State {
         }
     }
 
-    // The crawler finds a torrent that a job may have asked for already.
+    // The crawler finds a torrent that a job may have asked for already, or an import has it.
     action arrive(self, t: Torrent) -> State {
-        require self.at == Idle && self.torrent[t] == Gone && !(t in self.deleted);
+        require self.at == Idle && self.torrent[t] == Gone && (RETURNS || !(t in self.deleted));
         Self {
             ..self,
             torrent: self.torrent.update(t, Plain),
@@ -321,7 +326,10 @@ impl State {
 
     action flush(self) -> State {
         require self.may_end({Flushing}, Acknowledged);
-        self.flushed(Acknowledged)
+        Self {
+            ..self.flushed(Acknowledged),
+            #wrongly_deleted: self.#wrongly_deleted | self.are(Plain, self.buffer),
+        }
     }
 
     action flush_fails(self) -> State {
@@ -331,7 +339,10 @@ impl State {
 
     action flush_goes_unheard(self) -> State {
         require self.may_end({Flushing}, ReplyLost);
-        self.flushed(ReplyLost)
+        Self {
+            ..self.flushed(ReplyLost),
+            #wrongly_deleted: self.#wrongly_deleted | self.are(Plain, self.buffer),
+        }
     }
 
     action persist(self) -> State {
@@ -400,6 +411,23 @@ impl State {
         }
     }
 
+    // The way to the second limit below, which random steps of `next` seldom take.
+    action next_after_a_lost_flush(self) -> State {
+        any {
+            self.work(),
+            self.flush_goes_unheard(),
+            any t: Torrent {
+                {
+                    require self.torrent[t] == Banned;
+                    self.enqueue({t})
+                }
+            },
+            any t in self.deleted {
+                self.arrive(t)
+            },
+        }
+    }
+
     action next(self) -> State {
         any {
             self.work(),
@@ -444,6 +472,12 @@ impl State {
         self.deleted <= self.filter | self.buffer | self.#forgotten
     }
 
+    // This looks one step after the flush. Spock never asks the real worker for a step that breaks a
+    // rule, and the worker has to match that flush first.
+    fn only_banned_torrents_are_deleted(self) -> Bool {
+        self.#wrongly_deleted == {} || self.at == Persisting
+    }
+
     fn no_deleted_torrent_fails(self) -> Bool {
         all job in self.failed.keys() {
             job & self.deleted == {}
@@ -460,6 +494,7 @@ model lost_replies {
     const MAX_RETRIES = 2;
     const PRODUCED = 1;
     const FAULTS = 3;
+    const RETURNS = false;
     const TAKES_SILENCE_FOR_SUCCESS = false;
     const TAKES_SUCCESS_FOR_SILENCE = false;
     init = State::init;
@@ -468,6 +503,7 @@ model lost_replies {
         State::nothing_is_lost,
         State::no_run_fails_for_nothing,
         State::deletions_are_blocked,
+        State::only_banned_torrents_are_deleted,
     ];
     symmetry = [Torrent];
     deadlock = false;
@@ -513,6 +549,19 @@ model without_a_fault_no_deleted_torrent_fails {
     expect = ok;
 }
 
+// A worker that hasn't heard that its flush succeeded keeps the hashes, and its next flush deletes
+// the torrents again. If one has come back and is classified by then, it goes too. In
+// delete_jobs.spock the same follows from a flush that failed.
+model known_limit_a_lost_flush_deletes_again {
+    ..lost_replies;
+    const PRODUCED = 2;
+    const FAULTS = 1;
+    const RETURNS = true;
+    next = State::next_after_a_lost_flush;
+    invariants = [State::only_banned_torrents_are_deleted];
+    expect = invariant(State::only_banned_torrents_are_deleted);
+}
+
 test real_worker {
     model = lost_replies;
     mode = drive;
@@ -522,6 +571,13 @@ test real_worker {
     seeds = 54;
     steps = 40;
     strategy = random;
+}
+
+// The second limit above, on the real worker.
+test known_limit_the_real_worker_deletes_again {
+    ..real_worker;
+    model = known_limit_a_lost_flush_deletes_again;
+    expect = invariant(State::only_banned_torrents_are_deleted);
 }
 
 // Broken on purpose, so the tests must fail. A worker that takes a commit whose reply is missing
