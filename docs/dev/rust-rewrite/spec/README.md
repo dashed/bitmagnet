@@ -290,13 +290,16 @@ Four `bug_` tests must fail:
 The importer's code from before both fixes was driven once in the same way, and the model rejects it
 for each of the two.
 
+Neither model sees that the timer fires, that a job's torrents are in random order, or that the
+database leaves the caller's context alone once the import is closed. The Go tests check these.
+
 `TestGeneratedImports` runs seeded streams with up to three senders, faults, a cancel and a `Close`
 at any moment. Ephyra has no Go side, so this uses a small generator of its own, which does not
 shrink. `IMPORT_SEED` picks the streams and `IMPORT_TESTS` their number.
 
 ```sh
 POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' \
-  go test -tags integration ./internal/importer/...
+  go test -race -tags integration ./internal/importer/...
 ```
 
 Two things are left as they were:
