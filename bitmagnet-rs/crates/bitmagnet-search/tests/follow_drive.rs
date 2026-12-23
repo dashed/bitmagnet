@@ -206,8 +206,10 @@ async fn tick_on_request<I: FollowedIndex>(
             .with_context(|| format!("not a tick: {request}"))?
             .parse()?;
         let file = setup.watermark_file();
-        if setup.bug == "saves-first" {
-            write_watermark(&file, now - setup.lag)?;
+        let upto = now - setup.lag;
+        // Only forward. A watermark set back is another bug, and would be caught in its place.
+        if setup.bug == "saves-first" && read_watermark(&file)?.is_some_and(|at| at < upto) {
+            write_watermark(&file, upto)?;
         }
         if setup.bug != "refuses-a-large-window" || !is_too_large(pool, setup, now).await? {
             follower.step(now).await;
