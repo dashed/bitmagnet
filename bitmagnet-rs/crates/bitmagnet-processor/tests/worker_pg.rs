@@ -49,6 +49,8 @@ mod committed_effects;
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
 mod lost_replies;
+#[path = "worker_pg/same_torrent.rs"]
+mod same_torrent;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
 
@@ -89,6 +91,50 @@ async fn reset(pool: &PgPool) {
 
 /// Seed one torrent with deterministic timestamps and one source row, so the
 /// writer projection (seeders/leechers/published_at) is reproducible.
+/// A copy of the test database for one driver, so that other tests can use the original.
+struct DatabaseCopy {
+    options: PgConnectOptions,
+    admin: sqlx::PgConnection,
+    drop: String,
+}
+
+impl DatabaseCopy {
+    async fn new(prefix: &str) -> Self {
+        let mut url: Url = std::env::var(TEST_DATABASE_URL)
+            .expect("a migrated database")
+            .parse()
+            .expect("its URL");
+        let from = url.path().trim_start_matches('/').to_owned();
+        let copy = format!("{prefix}_{}", std::process::id());
+        url.set_path("/postgres");
+        let mut admin = <sqlx::PgConnection as sqlx::Connection>::connect(url.as_str())
+            .await
+            .expect("connect to copy the database");
+        let drop = format!(r#"DROP DATABASE IF EXISTS "{copy}" WITH (FORCE)"#);
+        let create = format!(r#"CREATE DATABASE "{copy}" TEMPLATE "{from}""#);
+        for sql in [&drop, &create] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+                .execute(&mut admin)
+                .await
+                .expect("copy the database");
+        }
+        url.set_path(&format!("/{copy}"));
+        let options = PgConnectOptions::from_str(url.as_str()).expect("the copy's URL");
+        Self {
+            options,
+            admin,
+            drop,
+        }
+    }
+
+    async fn drop(mut self) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(self.drop))
+            .execute(&mut self.admin)
+            .await
+            .expect("drop the copy");
+    }
+}
+
 async fn seed_torrent(pool: &PgPool, info_hash: &str, name: &str, size: i64) {
     sqlx::query(
         "INSERT INTO torrents \

@@ -732,28 +732,8 @@ async fn drive() {
         .open(replies)
         .expect("open the way back to spock");
     let variant = std::env::var(DRIVE_VARIANT).expect("a variant");
-    let mut url: Url = std::env::var(TEST_DATABASE_URL)
-        .expect("a migrated database")
-        .parse()
-        .expect("its URL");
-    let from = url.path().trim_start_matches('/').to_owned();
-    let copy = format!("bitmagnet_lost_replies_{}", std::process::id());
-    url.set_path("/postgres");
-    let mut admin = PgConnection::connect(url.as_str())
-        .await
-        .expect("connect to copy the database");
-    let drop = format!(r#"DROP DATABASE IF EXISTS "{copy}" WITH (FORCE)"#);
-    let create = format!(r#"CREATE DATABASE "{copy}" TEMPLATE "{from}""#);
-    for sql in [&drop, &create] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
-            .execute(&mut admin)
-            .await
-            .expect("copy the database");
-    }
-    url.set_path(&format!("/{copy}"));
-
-    let options = PgConnectOptions::from_str(url.as_str()).expect("the copy's URL");
-    let mut drive = Drive::start(options, &variant).await;
+    let copy = DatabaseCopy::new("bitmagnet_lost_replies").await;
+    let mut drive = Drive::start(copy.options.clone(), &variant).await;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.expect("a request")).expect("JSON");
         let took = match request["op"].as_str() {
@@ -773,8 +753,5 @@ async fn drive() {
         let reply = json!({ "outcome": outcome, "state": drive.state().await });
         writeln!(replies, "{reply}").expect("reply");
     }
-    sqlx::raw_sql(sqlx::AssertSqlSafe(drop))
-        .execute(&mut admin)
-        .await
-        .expect("drop the copy");
+    copy.drop().await;
 }

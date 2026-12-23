@@ -1,4 +1,4 @@
-// Two jobs for the same torrent, one with Go and one with the Rust worker.
+// Two jobs for the same torrent, one with Go and one with the Rust worker, or both with Rust.
 //
 // Code: processor.Process and persist in internal/processor, and load_writer_torrents and
 // persist_write_set in bitmagnet-processor. Both read the torrent and its content rows, classify,
@@ -13,10 +13,20 @@ type Job;
 type Worker =
     | Go
     | Rust
+    | OtherRust
 
 type Kind =
     | Movie
     | Show
+
+// What a worker does with a job whose torrent was written after it read it.
+type WhenChanged =
+// It fails the run, and the third time the job, as a deletion does.
+    | FailsTheRun
+    // It ends the job, and counts on another one.
+    | EndsTheJob
+    // It leaves the job to be run again from the start, as if this run had not been.
+    | RunsAgain
 
 // Who runs.
 const WORKERS: Set<Worker>;
@@ -25,6 +35,13 @@ const WORKERS: Set<Worker>;
 const DELETES_ALL_OTHERS: Set<Worker>;
 // Who also takes a lock on the torrent before it reads, and keeps it until it has written.
 const LOCKS_BEFORE_READING: Set<Worker>;
+// Who writes only if nobody has written the torrent since it was read, and who never writes.
+const COMPARES: Set<Worker>;
+const REFUSES_ALL: Set<Worker>;
+const WHEN_CHANGED: WhenChanged;
+const MAX_RETRIES: Nat;
+// How often something writes the torrent without a job for it, such as a backfill.
+const TOUCHES: Nat;
 
 struct State {
     // What a classification of the torrent gives now.
@@ -37,19 +54,57 @@ struct State {
     claimed: Map<Worker, Job>,
     read: Map<Worker, Kind>,
     saw: Map<Worker, Set<Kind>>,
+    // The workers whose torrent has been written since they read it.
+    changed: Set<Worker>,
+    // The runs of each job that failed, and the jobs that failed for good.
+    tries: Map<Job, Nat>,
+    failed: Set<Job>,
+    touches: 0..=TOUCHES,
+    // Only a rule reads these: how often each job has run, and how often the torrent was written.
+    #runs: Map<Job, Nat>,
+    #writes: Nat,
 }
 
 impl State {
     action init() -> State {
-        State { kind: Movie, rows: {}, waiting: {}, done: {}, claimed: {}, read: {}, saw: {}, }
+        State {
+            kind: Movie,
+            rows: {},
+            waiting: {},
+            done: {},
+            claimed: {},
+            read: {},
+            saw: {},
+            changed: {},
+            tries: {},
+            failed: {},
+            touches: 0,
+            #runs: {},
+            #writes: 0,
+        }
     }
 
     action import(self, j: Job, kind: Kind) -> State {
-        require !(j in self.waiting) && !(j in self.done);
+        require !(j in self.waiting) && !(j in self.done) && !(j in self.failed);
         Self {
             ..self,
             kind,
             waiting: self.waiting | {j},
+            changed: self.claimed.keys(),
+            tries: self.tries.update(j, 0),
+            #runs: self.#runs.update(j, 0),
+            #writes: self.#writes + 1,
+        }
+    }
+
+    // The torrent's row is written, and what it is stays the same.
+    action touch(self) -> State {
+        require self.touches < TOUCHES;
+        Self {
+            ..self,
+            changed: self.claimed.keys(),
+            touches: self.touches + 1,
+            #writes: self.#writes + 1,
         }
     }
 
@@ -78,21 +133,67 @@ impl State {
                 claimed: self.claimed.update(w, j),
                 read: self.read.update(w, self.kind),
                 saw: self.saw.update(w, self.rows),
+                #runs: self.#runs.update(j, self.#runs[j] + 1),
             }
         }
     }
 
     action writes(self, w: Worker) -> State {
         require w in self.claimed.keys();
+        let gives_way = w in REFUSES_ALL || w in COMPARES && w in self.changed;
+        let after = if gives_way { self.gives_way(w) } else { self.saves(w) };
+        Self {
+            ..after,
+            #writes: self.#writes + if gives_way { 0 } else { 1 },
+        }
+    }
+
+    fn saves(self, w: Worker) -> State {
         let kept = if w in DELETES_ALL_OTHERS { {} } else { self.rows - self.saw[w] };
         Self {
-            ..self,
+            ..self.lets_go(w),
             rows: kept | {self.read[w]},
             waiting: self.waiting - {self.claimed[w]},
             done: self.done | {self.claimed[w]},
+            changed: self.claimed.keys() - {w},
+        }
+    }
+
+    fn gives_way(self, w: Worker) -> State {
+        let j = self.claimed[w];
+        match WHEN_CHANGED {
+            FailsTheRun => {
+                if self.tries[j] < MAX_RETRIES {
+                    Self {
+                        ..self.lets_go(w),
+                        tries: self.tries.update(j, self.tries[j] + 1),
+                    }
+                } else {
+                    Self {
+                        ..self.lets_go(w),
+                        waiting: self.waiting - {j},
+                        failed: self.failed | {j},
+                    }
+                }
+            }
+            EndsTheJob => {
+                Self {
+                    ..self.lets_go(w),
+                    waiting: self.waiting - {j},
+                    done: self.done | {j},
+                }
+            }
+            RunsAgain => self.lets_go(w),
+        }
+    }
+
+    fn lets_go(self, w: Worker) -> State {
+        Self {
+            ..self,
             claimed: self.claimed.remove(w),
             read: self.read.remove(w),
             saw: self.saw.remove(w),
+            changed: self.changed - {w},
         }
     }
 
@@ -102,10 +203,51 @@ impl State {
             kind in {Movie, Show} {
                 self.import(j, kind)
             },
-            any w in {Go, Rust} {
+            any w in WORKERS {
                 self.reads(w)
             },
-            any w in {Go, Rust} {
+            any w in WORKERS {
+                self.writes(w)
+            },
+            self.touch(),
+        }
+    }
+
+    // The way to an older answer that deletes the current row. That row was there before, so the
+    // worker with the older answer has seen it. Random runs of `next` seldom come across it.
+    action next_to_an_older_answer(self) -> State {
+        let late = OtherRust in self.claimed.keys();
+        any {
+            any j: Job,
+            kind in {Movie, Show} {
+                {
+                    require kind != self.kind;
+                    require self.unclaimed() == {} && !(Rust in self.claimed.keys());
+                    self.import(j, kind)
+                }
+            },
+            {
+                require late || self.done == {};
+                self.reads(Rust)
+            },
+            {
+                require self.done != {} && !(Rust in self.claimed.keys());
+                self.reads(OtherRust)
+            },
+            self.writes(Rust),
+            {
+                require self.unclaimed() == {} && !(Rust in self.claimed.keys());
+                self.writes(OtherRust)
+            },
+        }
+    }
+
+    action works(self) -> State {
+        any {
+            any w in WORKERS {
+                self.reads(w)
+            },
+            any w in WORKERS {
                 self.writes(w)
             },
         }
@@ -122,6 +264,22 @@ impl State {
     fn the_row_is_current(self) -> Bool {
         self.waiting == {} && self.done != {} ==> self.kind in self.rows
     }
+
+    // No run goes wrong here. The torrent is only written while a job is busy with it.
+    fn no_job_fails(self) -> Bool {
+        self.failed == {}
+    }
+
+    // A job runs once, and once more at most for each time that the torrent was written.
+    fn each_run_has_a_cause(self) -> Bool {
+        all j in self.#runs.keys() {
+            self.#runs[j] <= 1 + self.#writes
+        }
+    }
+
+    fn every_job_ends() -> Temporal {
+        eventually(always(fn(s: State) { s.waiting == {} }))
+    }
 }
 
 // What production runs until Go stops.
@@ -130,6 +288,11 @@ model known_limit_two_rows_for_one_torrent {
     const WORKERS = {Go, Rust};
     const DELETES_ALL_OTHERS = {};
     const LOCKS_BEFORE_READING = {};
+    const COMPARES = {};
+    const REFUSES_ALL = {};
+    const WHEN_CHANGED = RunsAgain;
+    const MAX_RETRIES = 2;
+    const TOUCHES = 0;
     init = State::init;
     next = State::next;
     symmetry = [Job];
@@ -185,6 +348,63 @@ model both_lock_before_reading {
     expect = ok;
 }
 
+// Two Rust workers as they are leave two rows as well.
+model known_limit_two_rust_workers {
+    ..known_limit_two_rows_for_one_torrent;
+    const WORKERS = {Rust, OtherRust};
+}
+
+// What #48 asks for. A result is written only if the torrent is still what was read, and
+// otherwise the job runs again.
+model a_changed_torrent_runs_again {
+    ..known_limit_two_rust_workers;
+    type Job = {j1, j2, j3};
+    const COMPARES = {Rust, OtherRust};
+    const TOUCHES = 2;
+    invariants = [
+        State::at_most_one_row,
+        State::the_row_is_current,
+        State::no_job_fails,
+        State::each_run_has_a_cause,
+    ];
+    properties = [State::every_job_ends];
+    fairness = [weakly_fair(fn(s: State) { s.works() })];
+    symmetry = [];
+    expect = ok;
+}
+
+model bug_a_change_fails_the_run {
+    ..a_changed_torrent_runs_again;
+    const WHEN_CHANGED = FailsTheRun;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::no_job_fails);
+}
+
+model bug_a_change_ends_the_job {
+    ..a_changed_torrent_runs_again;
+    const WHEN_CHANGED = EndsTheJob;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::the_row_is_current);
+}
+
+model bug_one_of_them_does_not_compare {
+    ..a_changed_torrent_runs_again;
+    const COMPARES = {Rust};
+    properties = [];
+    fairness = [];
+    expect = invariant(State::at_most_one_row);
+}
+
+model bug_nothing_is_ever_written {
+    ..a_changed_torrent_runs_again;
+    const REFUSES_ALL = {Rust, OtherRust};
+    properties = [];
+    fairness = [];
+    expect = invariant(State::each_run_has_a_cause);
+}
+
 // What the tests below steer the real code through.
 model driven {
     ..known_limit_two_rows_for_one_torrent;
@@ -214,4 +434,54 @@ test known_limit_the_real_workers_leave_two_rows {
     ..both_workers_on_one_torrent;
     model = both_delete_all_others;
     expect = diverges;
+}
+
+model driven_two_rust_workers {
+    ..a_changed_torrent_runs_again;
+    const COMPARES = {};
+    const TOUCHES = 1;
+    invariants = [];
+    properties = [];
+    fairness = [];
+}
+
+model driven_two_rust_workers_keep_one_row {
+    ..driven_two_rust_workers;
+    invariants = [State::at_most_one_row];
+    expect = invariant(State::at_most_one_row);
+}
+
+model driven_two_rust_workers_keep_the_current_row {
+    ..driven_two_rust_workers;
+    const TOUCHES = 0;
+    next = State::next_to_an_older_answer;
+    invariants = [State::the_row_is_current];
+    expect = invariant(State::the_row_is_current);
+}
+
+// drive-two-rust-workers.sh takes the steps with two real Rust workers, which stop where the ones
+// above do.
+test two_rust_workers_on_one_torrent {
+    model = driven_two_rust_workers;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-rust-workers.sh";
+    seeds = 30;
+    steps = 16;
+    strategy = random;
+    coverage = partial;
+}
+
+// Both happen to the real workers. The fix is `a_changed_torrent_runs_again`.
+test known_limit_two_rust_workers_leave_two_rows {
+    ..two_rust_workers_on_one_torrent;
+    model = driven_two_rust_workers_keep_one_row;
+    expect = invariant(State::at_most_one_row);
+}
+
+test known_limit_two_rust_workers_keep_the_older_row {
+    ..two_rust_workers_on_one_torrent;
+    model = driven_two_rust_workers_keep_the_current_row;
+    seeds = 10;
+    expect = invariant(State::the_row_is_current);
 }
