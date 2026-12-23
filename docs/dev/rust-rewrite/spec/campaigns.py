@@ -214,9 +214,10 @@ def expected(*kinds):
     return {campaign: ended for campaign, ended in lines if campaign.split()[0] in kinds}
 
 
-def compare(wanted, results, broken=()):
+def compare(job, wanted, results, broken=()):
     """Prints what ran, and then what is wrong. Returns the exit code."""
     ran, other, missing = set(), [], [f"NO VERDICT  {why}" for why in broken]
+    unlisted = []
     table = {"Holds": [], "Refused, as it must be": [], "Known limits": []}
     for campaign, ended, details in results:
         if campaign in ran:
@@ -226,7 +227,7 @@ def compare(wanted, results, broken=()):
         elif campaign not in wanted and UNLIKE_SPEC in ended:
             missing.append(f"NO LINE     {campaign}: `{ended}`")
         elif campaign not in wanted:
-            missing.append(f"NO LINE     add to {LIST.name}, if it is right:  {campaign}  {ended}")
+            unlisted.append(f"{campaign}  {ended}")
         elif ended != wanted[campaign]:
             other.append(f"WRONG END   {campaign}: `{ended}`, not `{wanted[campaign]}`")
         else:
@@ -240,6 +241,10 @@ def compare(wanted, results, broken=()):
     for group, lines in table.items():
         if lines:
             print(f"{group}: {len(lines)}", *lines, sep="\n")
+    if unlisted:
+        missing.append("NO LINE     If it ended as it should, add each of these to "
+                       f"docs/dev/rust-rewrite/spec/{LIST.name}, under [{job}]:")
+        missing += unlisted
     wrong = [*other, *missing]
     print(*(wrong or [f"All {len(ran)} ran, and ended as {LIST.name} says."]), sep="\n")
     return 2 if missing else 1 if other else 0
@@ -308,7 +313,7 @@ def verdict(job, directory):
 
     more, why = collect(recorded())
     print(f"{job} at {os.environ.get('GITHUB_SHA', 'this revision')}")
-    return compare(wanted, results + more, broken + why)
+    return compare(job, wanted, results + more, broken + why)
 
 
 KINDS = {
@@ -337,7 +342,9 @@ def main():
         tools = [name for name, *_ in results if name.startswith("tool ")]
         wanted = expected(kind) | {name: ended for name, ended in expected("tool").items()
                                    if name in tools}
-        return compare(wanted, results, broken)
+        job = next(job for job, lines in sections(LIST.read_text()).items()
+                   if any(line.startswith(f"{kind} ") for line in lines))
+        return compare(job, wanted, results, broken)
     else:
         sys.exit(__doc__)
     return 0

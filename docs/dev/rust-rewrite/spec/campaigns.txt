@@ -1,7 +1,7 @@
 # What has to run in CI, and how it has to end. campaigns.py compares this with what the tools
 # report. A line that did not run fails the job, and so does a campaign that has no line here: the
 # job prints the line to add. A pull request that takes a line out, or changes one, says so.
-# 
+#
 # KIND NAME  END, under the job of .github/workflows/rust.yml that runs it
 
 [test-pg]
@@ -11,6 +11,7 @@ tool everystate  0.4.6
 
 # spock check. A good model that ends after fewer than 100 states says so here.
 model batch_queue::skips_active                                           ok
+model batch_queue::known_limit_a_running_job_is_enough                    invariant State::every_page_is_read_again
 model batch_queue::known_limit_a_leftover_drops_the_rest                  invariant State::nothing_is_dropped
 model batch_queue::one_batch_drops_nothing                                ok
 model batch_queue::known_limit_a_redo_fails                               invariant State::no_batch_job_fails

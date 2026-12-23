@@ -33,8 +33,9 @@ how it must end. The last step of a job compares that with what the tools report
 - a tool or a recording was missing or broken
 
 **To add a model, a `test` block, a chart or an Ephyra property, add its line to `campaigns.txt`.**
-Without it the job fails and prints the line. A `drive-*.sh` that no `test` block starts fails the
-job too. A pull request that takes a line out, or changes one, gets a warning that shows it.
+Without it the job fails, and prints the line and the section that it goes in. A `drive-*.sh` that no
+`test` block starts fails the job too. A pull request that takes a line out, or changes one, gets a
+warning that shows it.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
@@ -51,7 +52,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
-| Batches | `internal/processor/batch/queue`, `bitmagnet-queue` | `batch_queue.spock` | no driver yet; one fixed case each in Go and in `queue_pg.rs` | `campaigns.py models`, `go test`, `cargo test --test queue_pg` |
+| Batches | `internal/processor/batch/queue`, `bitmagnet-queue`, migration 37 | `batch_queue.spock` | no driver yet; one fixed case each in Go and in `queue_pg.rs` | `campaigns.py models`, `go test`, `cargo test --test queue_pg` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
 A change to any of these files, or to a migration, starts both jobs whole. There is no selection

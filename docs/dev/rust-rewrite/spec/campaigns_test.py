@@ -110,7 +110,7 @@ CASES = [
     ("a driver is gone", "test", SPOCK_TEST, SPOCK_TEST.replace("go_queue_server", "other"), 2,
      "DID NOT RUN driver queue_standby::go_queue_server, which must end with `ok in 300 runs`"),
     ("a driver is new", "test", "go_queue_server", "batch_worker", 2,
-     "NO LINE     add to campaigns.txt, if it is right:  "
+     "campaigns.txt, under [job]:\n"
      "driver queue_standby::batch_worker  ok in 300 runs"),
     ("a driver took fewer seeds", "test", '"seeds_run":300', '"seeds_run":1', 1,
      "WRONG END   driver queue_standby::go_queue_server: `ok in 1 runs`, not `ok in 300 runs`"),
