@@ -1,0 +1,433 @@
+// When the follower of a search index may move its watermark.
+//
+// Code: bitmagnet-search follow.rs (Follower::follow_window), bitmagnet-db changes.rs.
+// index_follow/IndexFollow.tla covers the loop around it: errors, lost answers and restarts.
+//
+// PostgreSQL stamps each change with a time. A tick takes the window from the watermark to
+// now - LAG and reads the rows in it page by page, in the order (table, time, hash). For the
+// torrents that a page names, it reads what PostgreSQL holds now, and commits that to the
+// index. When no page is left, it moves the watermark to the end of the window.
+
+const TORRENTS: Nat;
+const LAST: Nat;
+const LAG: Nat;
+const PAGE: Nat;
+// How many changes happen, and how many errors or kills.
+const CHANGES: Nat;
+const FAILURES: Nat;
+// The longest that a transaction takes to commit after its time stamp.
+const LATE: Nat;
+
+type Design =
+// What the code does.
+    | Pages
+    // Before: a window with more than PAGE deletions is refused, and tried again.
+    | Refuses
+    // Such a window is cut to its first PAGE deletions.
+    | Cuts
+    // The next page starts after the time of the last row, not after the row.
+    | PagesByTime
+    // A deletion removes the documents without a look at PostgreSQL, after the changes.
+    | TrustsDeletions
+    // The watermark moves when the window opens.
+    | MovesFirst
+    // Before: a new row in torrent_contents alone is not a change.
+    | IgnoresContents
+
+const DESIGN: Design;
+// Old rows of deleted_torrents are pruned, however far the index is behind.
+const PRUNES: Bool;
+
+type Torrent = 0..TORRENTS;
+
+type Time = 0..=LAST;
+
+type Table =
+    | Deleted
+    | Torrents
+    | Contents
+
+type Row = (Nat, Time, Torrent);
+
+type Phase =
+    | Idle
+    // `after` is the last row that was read.
+    | Reading { since: Time, until: Time, after: Option<Row> }
+    // `held` is what PostgreSQL had for the page's torrents.
+    | Applying { since: Time, until: Time, after: Row, held: Map<Torrent, Nat> }
+
+struct State {
+    now: Time,
+    // The time in each table's row for a torrent. A row in torrent_contents needs one in
+    // torrents, and goes with it. A row in deleted_torrents outlives a torrent's return.
+    torrents: Map<Torrent, Time>,
+    contents: Map<Torrent, Time>,
+    deleted: Map<Torrent, Time>,
+    // Which change wrote what a torrent's rows hold.
+    version: Map<Torrent, Nat>,
+    // Which version of a torrent a search finds: 0 for none.
+    index: Map<Torrent, Nat>,
+    watermark: Time,
+    phase: Phase,
+    changes: 0..=CHANGES,
+    failures: 0..=FAILURES,
+    // The time of each torrent's last change, which pruning does not forget.
+    #changed: Map<Torrent, Time>,
+}
+
+fn before(a: Row, b: Row) -> Bool {
+    a.0 < b.0 || a.0 == b.0 && (a.1 < b.1 || a.1 == b.1 && a.2 < b.2)
+}
+
+// The order in which the tables are read.
+fn place(table: Table) -> Nat {
+    match table {
+        Deleted => if DESIGN == TrustsDeletions { 3 } else { 0 },
+        Torrents => 1,
+        Contents => 2,
+    }
+}
+
+// Whether a page that ended with `after` leaves this row to a later page.
+fn is_left(r: Row, after: Option<Row>) -> Bool {
+    match after {
+        None => true,
+        Some(last) => if DESIGN == PagesByTime {
+            r.0 > last.0 || r.0 == last.0 && r.1 > last.1
+        } else if DESIGN == Cuts {
+            before(last, r) && r.0 != place(Deleted)
+        } else {
+            before(last, r)
+        },
+    }
+}
+
+impl State {
+    // Every torrent has its documents.
+    action init() -> State {
+        State {
+            now: 0,
+            torrents: {t -> 0 for t: Torrent},
+            contents: {t -> 0 for t: Torrent},
+            deleted: {},
+            version: {t -> 1 for t: Torrent},
+            index: {t -> 1 for t: Torrent},
+            watermark: 0,
+            phase: Idle,
+            changes: 0,
+            failures: 0,
+            #changed: {t -> 0 for t: Torrent},
+        }
+    }
+
+    // What a search should find: a torrent without a row in torrent_contents has no document.
+    fn truth(self, t: Torrent) -> Nat {
+        if t in self.contents.keys() { self.version[t] } else { 0 }
+    }
+
+    fn all_rows(self) -> Set<Row> {
+        {(place(Deleted), self.deleted[t], t) for t in self.deleted.keys()} | {
+            (place(Torrents), self.torrents[t], t) for t in self.torrents.keys()
+        } | {(place(Contents), self.contents[t], t) for t in self.contents.keys()}
+    }
+
+    // --- PostgreSQL
+
+    // A transaction commits now. It took its time stamp when it began.
+    fn may_change(self, t: Torrent, stamp: Time) -> Bool {
+        self.changes < CHANGES
+        && self.now + LAG < LAST
+        && stamp > 0
+        && stamp <= self.now
+        && self.now <= stamp + LATE
+        // Two transactions that write one torrent wait for each other.
+        && all row in {r for r in self.all_rows() if r.2 == t} {
+            stamp >= row.1
+        }
+    }
+
+    fn write(self, t: Torrent, stamp: Time) -> State {
+        Self {
+            ..self,
+            version: self.version.update(t, self.changes + 2),
+            changes: self.changes + 1,
+            #changed: self.#changed.update(t, stamp),
+        }
+    }
+
+    // The crawler adds a torrent, or writes it again.
+    action put(self, t: Torrent, stamp: Time) -> State {
+        require self.may_change(t, stamp);
+        Self {
+            ..self.write(t, stamp),
+            torrents: self.torrents.update(t, stamp),
+        }
+    }
+
+    // The processor writes a torrent's rows in torrent_contents, and nothing in torrents.
+    action classify(self, t: Torrent, stamp: Time) -> State {
+        require self.may_change(t, stamp) && t in self.torrents.keys();
+        Self {
+            ..self.write(t, stamp),
+            contents: self.contents.update(t, stamp),
+        }
+    }
+
+    action delete(self, t: Torrent, stamp: Time) -> State {
+        require self.may_change(t, stamp) && t in self.torrents.keys();
+        Self {
+            ..self.write(t, stamp),
+            torrents: self.torrents.remove(t),
+            contents: self.contents.remove(t),
+            deleted: self.deleted.update(t, stamp),
+        }
+    }
+
+    action pass_time(self) -> State {
+        require self.now < LAST;
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    action prune(self, t: Torrent) -> State {
+        require PRUNES && t in self.deleted.keys() && self.deleted[t] < self.now;
+        Self {
+            ..self,
+            deleted: self.deleted.remove(t),
+        }
+    }
+
+    // --- The follower
+
+    fn rows(self, since: Time, until: Time, after: Option<Row>) -> Set<Row> {
+        {
+            r for r in self.all_rows() if r.1 > since
+            && r.1 <= until
+            && is_left(r, after)
+            && !(DESIGN == IgnoresContents && r.0 == place(Contents))
+        }
+    }
+
+    // The first PAGE of these rows.
+    fn page(rows: Set<Row>) -> Set<Row> {
+        {r for r in rows if {s for s in rows if before(s, r)}.len() < PAGE}
+    }
+
+    action open(self) -> State {
+        require self.phase == Idle && self.now >= LAG && self.now - LAG > self.watermark;
+        let until = self.now - LAG;
+        Self {
+            ..self,
+            phase: Reading { since: self.watermark, until, after: None },
+            watermark: if DESIGN == MovesFirst { until } else { self.watermark },
+        }
+    }
+
+    action read(self) -> State {
+        require let Reading { since, until, after } = self.phase;
+        let rows = self.rows(since, until, after);
+        require rows != {} && !self.is_refused(since, until);
+        let page = State::page(rows);
+        Self {
+            ..self,
+            phase:
+                Applying {
+                    since,
+                    until,
+                    after:
+                        choose r in page {
+                            all s in page {
+                                s == r || before(s, r)
+                            }
+                        },
+                    held: {t -> self.held(t, page) for t in {r.2 for r in page}},
+                },
+        }
+    }
+
+    fn held(self, t: Torrent, page: Set<Row>) -> Nat {
+        let named_as_deleted = exists r in page {
+            r.0 == place(Deleted) && r.2 == t
+        };
+        if DESIGN == TrustsDeletions && named_as_deleted { 0 } else { self.truth(t) }
+    }
+
+    action commit(self) -> State {
+        require let Applying { since, until, after, held } = self.phase;
+        Self {
+            ..self,
+            index: {t -> if t in held.keys() { held[t] } else { self.index[t] } for t: Torrent},
+            phase: Reading { since, until, after: Some(after) },
+        }
+    }
+
+    action finish(self) -> State {
+        require let Reading { since, until, after } = self.phase;
+        require self.rows(since, until, after) == {};
+        Self {
+            ..self,
+            phase: Idle,
+            watermark: until,
+        }
+    }
+
+    // The tick ends with an error, and the next one takes the same window.
+    action refuse(self) -> State {
+        require let Reading { since, until,.. } = self.phase;
+        require self.is_refused(since, until);
+        Self {
+            ..self,
+            phase: Idle,
+        }
+    }
+
+    fn is_refused(self, since: Time, until: Time) -> Bool {
+        DESIGN == Refuses
+        && {r for r in self.rows(since, until, None) if r.0 == place(Deleted)}.len() > PAGE
+    }
+
+    // An error, or a kill. What was committed stays, and the window starts over.
+    action fail(self) -> State {
+        require self.phase != Idle && self.failures < FAILURES;
+        Self {
+            ..self,
+            phase: Idle,
+            failures: self.failures + 1,
+        }
+    }
+
+    action follow(self) -> State {
+        any { self.open(), self.read(), self.commit(), self.finish(), self.refuse(), }
+    }
+
+    action next(self) -> State {
+        any {
+            any t: Torrent,
+            stamp: Time { self.put(t, stamp), self.classify(t, stamp), self.delete(t, stamp), },
+            any t: Torrent {
+                self.prune(t)
+            },
+            self.pass_time(),
+            self.follow(),
+            self.fail(),
+        }
+    }
+
+    // --- Rules
+
+    // The index has every change up to the watermark.
+    fn the_watermark_is_true(self) -> Bool {
+        all t: Torrent {
+            self.#changed[t] <= self.watermark ==> self.index[t] == self.truth(t)
+        }
+    }
+
+    fn it_only_moves_forward(self, next: State) -> Bool {
+        self.watermark <= next.watermark
+    }
+
+    // When the changes end, the index becomes what PostgreSQL holds, and stays so.
+    fn the_index_catches_up() -> Temporal {
+        eventually(
+            always(
+                fn(s: State) {
+                    all t: Torrent {
+                        s.index[t] == s.truth(t)
+                    }
+                }
+            )
+        )
+    }
+}
+
+// Three torrents, three changes and one failure, with a page of two.
+model pages {
+    const TORRENTS = 3;
+    const LAST = 5;
+    const LAG = 2;
+    const PAGE = 2;
+    const CHANGES = 3;
+    const FAILURES = 1;
+    const LATE = 1;
+    const DESIGN = Pages;
+    const PRUNES = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::the_watermark_is_true];
+    step_properties = [State::it_only_moves_forward];
+    properties = [State::the_index_catches_up];
+    fairness = [
+        weakly_fair(fn(s: State) { s.pass_time() }),
+        weakly_fair(fn(s: State) { s.follow() }),
+    ];
+    deadlock = false;
+}
+
+// One torrent that is deleted, added, classified and deleted again.
+model one_torrent {
+    ..pages;
+    const TORRENTS = 1;
+    const LAST = 7;
+    const PAGE = 1;
+    const CHANGES = 6;
+    const FAILURES = 2;
+}
+
+// As the code was. Three deletions at one time and a page of two: it tries for ever.
+model bug_refuses_a_large_window {
+    ..pages;
+    const FAILURES = 0;
+    const DESIGN = Refuses;
+    invariants = [];
+    step_properties = [];
+    expect = property(State::the_index_catches_up);
+}
+
+model bug_cuts_a_large_window {
+    ..pages;
+    const FAILURES = 0;
+    const DESIGN = Cuts;
+    step_properties = [];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::the_watermark_is_true);
+}
+
+model bug_pages_by_time {
+    ..bug_cuts_a_large_window;
+    const DESIGN = PagesByTime;
+}
+
+model bug_trusts_deletions {
+    ..bug_cuts_a_large_window;
+    const DESIGN = TrustsDeletions;
+}
+
+model bug_moves_first {
+    ..bug_cuts_a_large_window;
+    const DESIGN = MovesFirst;
+}
+
+// As the code was: a torrent classified after its window is never found, unless Go writes it.
+model bug_ignores_the_classification {
+    ..bug_cuts_a_large_window;
+    const DESIGN = IgnoresContents;
+}
+
+// A transaction that commits as late as the lag, or later, can be missed.
+model known_limit_a_commit_later_than_the_lag {
+    ..bug_cuts_a_large_window;
+    const LAST = 6;
+    const CHANGES = 1;
+    const LATE = 2;
+    const DESIGN = Pages;
+}
+
+// Rows of deleted_torrents that go before the index has read them leave dead documents.
+model known_limit_pruned_before_it_is_read {
+    ..bug_cuts_a_large_window;
+    const DESIGN = Pages;
+    const PRUNES = true;
+}
