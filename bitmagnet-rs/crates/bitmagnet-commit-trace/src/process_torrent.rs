@@ -140,6 +140,29 @@ impl Recorder {
         torrents: Vec<Torrent>,
     ) -> Result<Self, RecordError> {
         let observer = Observer::start(url, database, TABLES).await?;
+        Self::record_with(observer, run, torrents)
+    }
+
+    /// Starts another run with the observer of an [earlier one](Self::pause), from the rows of
+    /// now.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub async fn resume(
+        run: &str,
+        mut observer: Observer,
+        torrents: Vec<Torrent>,
+    ) -> Result<Self, RecordError> {
+        observer.restart().await?;
+        Self::record_with(observer, run, torrents)
+    }
+
+    fn record_with(
+        observer: Observer,
+        run: &str,
+        torrents: Vec<Torrent>,
+    ) -> Result<Self, RecordError> {
         let image = observer.start_image().clone();
         let filed_before = torrents
             .iter()
@@ -254,10 +277,21 @@ impl Recorder {
     /// # Errors
     ///
     /// If the commits do not lead to what is there, and as [`Self::committed`].
-    pub async fn finish(mut self) -> Result<Run, RecordError> {
+    pub async fn finish(self) -> Result<Run, RecordError> {
+        let (run, observer) = self.pause().await?;
+        observer.finish().await?;
+        Ok(run)
+    }
+
+    /// As [`Self::finish`], but keeps the observer for [another run](Self::resume).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::finish`].
+    pub async fn pause(mut self) -> Result<(Run, Observer), RecordError> {
         self.committed().await?;
         let Self {
-            observer,
+            mut observer,
             trace,
             torrents,
             filed_before,
@@ -266,9 +300,9 @@ impl Recorder {
             undecided,
             ..
         } = self;
-        let history = observer.finish().await?;
+        let history = observer.history().await?;
         let end = state(&history.end, &torrents, &filed_before, &jobs)?;
-        Ok(Run {
+        let run = Run {
             recording: Recording {
                 lines: trace.lines(),
                 end: (!undecided).then_some(Value::Object(end)),
@@ -276,7 +310,8 @@ impl Recorder {
             history,
             jobs,
             polls,
-        })
+        };
+        Ok((run, observer))
     }
 
     /// Writes `commit`'s line. Returns whether it settled a job, or put one off.
