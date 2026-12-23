@@ -121,7 +121,10 @@ CASES = [
      '"passed":false,"detail":"driver exited before responding","expected":"diverges","actual":"error"', 2,
      "NO VERDICT  driver queue_standby::bug_short_lag: error, but its `expect` is diverges: "
      "driver exited before responding"),
-    ("spock test was killed", "test", SPOCK_TEST, "", 2, "NO VERDICT  JSONDecodeError"),
+    ("spock test was killed", "test", SPOCK_TEST, "", 2, "NO VERDICT  a report could not be read: JSONDecodeError"),
+    ("a new driver fails", "test", '"name":"bug_short_lag","entry":"spec/drive-go-queue.sh","passed":true,"expected":"diverges","actual":"diverges"',
+     '"name":"new","entry":"spec/drive-go-queue.sh","passed":false,"detail":"why","expected":"ok","actual":"diverges"', 2,
+     "NO LINE     driver queue_standby::new: `diverges, but its `expect` is ok: why`"),
     ("a model is gone", "check", SPOCK_CHECK.splitlines(True)[1], "", 2,
      "DID NOT RUN model queue_standby::bug_standby_ignores_the_lag"),
     ("a model breaks another rule", "check", '"name":"State::standby_waits_for_the_lag"',
@@ -147,6 +150,10 @@ CASES = [
      "`matches all 6 lines`, not `diverges at line 6`"),
     ("Ephyra generated nothing", "ephyra", '"tests":60', '"tests":0', 1,
      "generated worker_loop: `passed 0 tests`, not `passed 60 tests`"),
+    ("Ephyra ran out of time", "ephyra", '"status":"Passed","seed":20261223,"tests":60', '"status":"TimedOut","seed":20261223,"tests":53', 2,
+     "NO VERDICT  generated worker_loop: error TimedOut after 53 tests"),
+    ("Ephyra found a failure", "ephyra", '"status":"Passed","seed":20261223,"tests":60', '"status":"Failed","seed":20261223,"tests":7', 1,
+     "WRONG END   generated worker_loop: `failed 7 tests`, not `passed 60 tests`"),
     ("Ephyra ran twice", "ephyra", EPHYRA, EPHYRA * 2, 2, "RAN TWICE   generated worker_loop"),
     ("Ephyra never ran", "ephyra", EPHYRA, None, 2, "DID NOT RUN generated worker_loop"),
     ("the filter matched nothing", "worker_pg", WORKER_PG, "running 0 tests\n", 2,
@@ -190,6 +197,38 @@ class Verdict(unittest.TestCase):
         self.assertIn("did not start", broken[0])
 
 
+    def test_an_altered_recording_is_one_field_away(self):
+        lines = ['{"state":{"a":1,"b":1}}', '{"action":"x","state":{"a":1,"b":2}}']
+        with tempfile.TemporaryDirectory() as scratch:
+            recorded = Path(scratch) / "run.jsonl"
+            recorded.write_text("\n".join(lines))
+            altered = campaigns.undone(recorded, "b").splitlines()
+            self.assertEqual([json.loads(line)["state"]["b"] for line in altered], [1, 1])
+            with self.assertRaises(campaigns.NoVerdict):
+                campaigns.undone(recorded, "a")
+
+    def test_a_line_taken_out_or_changed_shows(self):
+        def git(*command):
+            identity = ("-c", "user.name=t", "-c", "user.email=t@example.com")
+            subprocess.run(["git", *identity, *command], cwd=scratch, check=True)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            campaigns.SPEC, spec = Path(scratch), campaigns.SPEC
+            campaigns.LIST = campaigns.SPEC / "campaigns.txt"
+            git("init", "-q")
+            for text in LIST, LIST.replace("model sole", "# ").replace("in 300 runs", "in 1 runs"):
+                campaigns.LIST.write_text(text)
+                git("add", ".")
+                git("commit", "-q", "-m", "a list")
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                campaigns.no_longer_expected()
+            campaigns.SPEC = spec
+        self.assertEqual(printed.getvalue().splitlines(), [
+            "::warning::job no longer expects: model sole_settlement::traces  ok in only 0 states",
+            "::warning::job no longer expects: driver queue_standby::go_queue_server  ok in 300 runs",
+        ])
+
+
 class TestBinaries(unittest.TestCase):
     """ran.sh, on stand-ins that print what a test binary of Cargo or Go prints."""
 
@@ -210,7 +249,7 @@ class TestBinaries(unittest.TestCase):
         for name, prints, code, want in [
             (rust, WORKER_PG, 0, (0, False, ["worker_pg.txt"])),
             (rust, none, 0, (1, True, ["worker_pg.txt"])),
-            (rust, "test result: FAILED. 1 passed; 1 failed", 101, (101, False, [])),
+            (rust, "test result: FAILED. 1 passed; 1 failed", 101, (101, False, ["worker_pg.txt"])),
             ("rust_out", "a doctest", 0, (0, False, ["rust_out.txt"])),
             (go, "=== RUN   TestA\n--- PASS: TestA (0.00s)\nPASS", 0, (0, False, [])),
             (go, "=== RUN   TestA\n--- SKIP: TestA (0.00s)\nPASS", 0, (1, True, [])),

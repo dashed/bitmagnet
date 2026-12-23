@@ -33,6 +33,8 @@ class NoVerdict(Exception):
 
 # What each tool reports, as (campaign, how it ended, details). Details are only printed.
 
+UNLIKE_SPEC = ", but its `expect` is"
+
 
 def ending(outcome):
     """The kind of an outcome, with the rule or the error that it names."""
@@ -50,7 +52,7 @@ def from_spock_check(text):
         if ended == "ok":
             ended = holds(states)
         if not report["passed"]:
-            ended += f", but its `expect` is {report['expected']}"
+            ended += f"{UNLIKE_SPEC} {report['expected']}"
         name = f"model {Path(report['spec']).stem}::{report['model']}"
         yield name, ended, f"{states} states, {report['seconds']:.1f} s"
 
@@ -85,7 +87,7 @@ def from_spock_test(text):
         elif ended != "error" and not report["actions_covered"]:
             ended += " before its first step"
         if not report["passed"]:
-            ended += f", but its `expect` is {report['expected']}: {report.get('detail')}"
+            ended += f"{UNLIKE_SPEC} {report['expected']}: {report.get('detail')}"
         details = f"{report['actions_covered']} of {report['actions_total']} actions"
         if report["failed_seed"] is not None:
             details += f", seed {report['failed_seed']}"
@@ -101,6 +103,8 @@ def from_ephyra(text):
         if report.get("labels"):
             details += f", reached: {', '.join(report['labels'])}"
         ended = f"{report['status'].lower()} {report['tests']} tests"
+        if report["status"] not in ("Passed", "Failed"):
+            ended = f"error {report['status']} after {report['tests']} tests"
         yield f"generated {report['name']}", ended, details
 
 
@@ -207,11 +211,15 @@ def expected(*kinds):
 
 def compare(wanted, results, broken=()):
     """Prints what ran, and then what is wrong. Returns the exit code."""
-    ran, other, missing = {}, [], [f"NO VERDICT  {why}" for why in broken]
+    ran, other, missing = set(), [], [f"NO VERDICT  {why}" for why in broken]
     table = {"Holds": [], "Refused, as it must be": [], "Known limits": []}
     for campaign, ended, details in results:
         if campaign in ran:
             missing.append(f"RAN TWICE   {campaign}")
+        elif ended.startswith("error"):
+            missing.append(f"NO VERDICT  {campaign}: {ended}")
+        elif campaign not in wanted and UNLIKE_SPEC in ended:
+            missing.append(f"NO LINE     {campaign}: `{ended}`")
         elif campaign not in wanted:
             missing.append(f"NO LINE     add to {LIST.name}, if it is right:  {campaign}  {ended}")
         elif ended != wanted[campaign]:
@@ -221,15 +229,14 @@ def compare(wanted, results, broken=()):
             group = "Known limits" if "known_limit_" in campaign else (
                 "Holds" if good else "Refused, as it must be")
             table[group].append(f"  {campaign}  {ended}" + (f"  ({details})" if details else ""))
-        ran[campaign] = ended
-        if ended.startswith("error"):
-            missing.append(f"NO VERDICT  {campaign}: {ended}")
+        ran.add(campaign)
     missing += [f"DID NOT RUN {name}, which must end with `{wanted[name]}`"
                 for name in wanted if name not in ran]
     for group, lines in table.items():
         if lines:
             print(f"{group}: {len(lines)}", *lines, sep="\n")
-    print(*other, *missing, sep="\n")
+    wrong = [*other, *missing]
+    print(*(wrong or [f"All {len(ran)} ran, and ended as {LIST.name} says."]), sep="\n")
     return 2 if missing else 1 if other else 0
 
 
@@ -256,8 +263,10 @@ def collect(campaigns):
     try:
         for result in campaigns:
             results.append(result)
-    except (NoVerdict, ValueError, KeyError) as error:
-        return results, [f"{type(error).__name__}: {error}"]
+    except NoVerdict as error:
+        return results, [str(error)]
+    except (ValueError, KeyError) as error:
+        return results, [f"a report could not be read: {error!r}"]
     return results, []
 
 

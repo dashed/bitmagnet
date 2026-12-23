@@ -5,25 +5,24 @@
 set -euo pipefail
 
 name="$(basename "$1" | sed -E 's/-[0-9a-f]{16}$//')"
-kept="$(mktemp)"
-trap 'rm -f "$kept"' EXIT
+printed="$(mktemp)"
+trap 'rm -f "$printed"' EXIT
 
-case "$name" in
-  *.test) # Go
-    "$@" -test.v | tee "$kept"
-    ran='^--- PASS: '
-    ;;
-  *)
-    "$@" | tee "$kept"
-    mkdir -p "$CAMPAIGNS/tests"
-    cat "$kept" >>"$CAMPAIGNS/tests/$name.txt"
-    # A doctest and `cargo run` print no result, so they have nothing to prove here.
-    grep -q '^test result: ' "$kept" || exit 0
-    ran='^test result: ok\. [1-9][0-9]* passed'
-    ;;
-esac
-
-if ! grep -qE "$ran" "$kept"; then
-  echo "NO TEST RAN in $name with: ${*:2}"
-  exit 1
+code=0
+if [[ "$name" == *.test ]]; then # Go
+  "$@" -test.v | tee "$printed" || code=$?
+  ran='^--- PASS: '
+else
+  "$@" | tee "$printed" || code=$?
+  mkdir -p "$CAMPAIGNS/tests"
+  cat "$printed" >>"$CAMPAIGNS/tests/$name.txt"
+  # A doctest and `cargo run` print no result, so they have nothing to prove here.
+  grep -q '^test result: ' "$printed" || exit "$code"
+  ran='^test result: ok\. [1-9][0-9]* passed'
 fi
+
+if ((code == 0)) && ! grep -qE "$ran" "$printed"; then
+  echo "NO TEST RAN in $name with: ${*:2}"
+  code=1
+fi
+exit "$code"
