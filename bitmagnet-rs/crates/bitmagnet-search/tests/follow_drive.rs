@@ -428,8 +428,9 @@ impl Drop for Process {
 struct Drive {
     setup: Setup,
     pool: PgPool,
-    _dir: tempfile::TempDir,
+    /// Fields are dropped in this order: the follower is dead before its files are deleted.
     process: Process,
+    _dir: tempfile::TempDir,
     /// The torrents that the follower has asked for. It waits while there are any.
     asked: Vec<i64>,
     now: i64,

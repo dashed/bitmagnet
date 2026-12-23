@@ -265,6 +265,11 @@ impl<I: Subject> Lane<I> {
     pub(crate) fn new(pool: &PgPool, begin: i64, config: FollowConfig) -> Self {
         let dir = tempfile::tempdir().expect("a directory for the index");
         set_watermark(dir.path(), begin);
+        Self::open(pool, dir, config)
+    }
+
+    /// Starts the follower on the index and the watermark that a directory has.
+    pub(crate) fn open(pool: &PgPool, dir: tempfile::TempDir, config: FollowConfig) -> Self {
         let config = FollowConfig {
             interval_secs: 1,
             carve_lag_secs: LAG,

@@ -34,8 +34,27 @@ fn recording(lines: &[Value]) -> Recording {
     }
 }
 
+/// A verdict without Spock's report, which says how long it took.
+fn gist(verdict: &Verdict) -> String {
+    match verdict {
+        Verdict::Refused(refusal) => format!("{} {:?}", refusal.line, refusal.reason),
+        other => format!("{other:?}"),
+    }
+}
+
 fn read(lines: &[Value]) -> Verdict {
-    COMMITS.read(&recording(lines))
+    let verdict = COMMITS.read(&recording(lines));
+    // The model that is compiled once says the same, also after another run.
+    let mut checker = COMMITS.open().expect("the model");
+    for lines in [&good()[..], lines] {
+        let again = checker.read(&recording(lines));
+        if lines == good() {
+            assert!(matches!(again, Verdict::Conforms(_)), "{again}");
+        } else {
+            assert_eq!(gist(&again), gist(&verdict));
+        }
+    }
+    verdict
 }
 
 #[track_caller]
@@ -64,6 +83,7 @@ fn a_good_run_conforms() {
             "change",
             "crash",
             "insert_owed",
+            "leave",
             "publish",
             "reject",
             "split_or_fail",
@@ -179,7 +199,14 @@ fn a_campaign_that_misses_a_step_fails() {
     campaign.finish(&Expected {
         seen: &["enqueue", "persist", "polled", "settle", "split_or_fail"],
         inferred: &["classify", "publish_nothing"],
-        not_taken: &["change", "crash", "insert_owed", "publish", "reject"],
+        not_taken: &[
+            "change",
+            "crash",
+            "insert_owed",
+            "leave",
+            "publish",
+            "reject",
+        ],
         unobserved: UNOBSERVED,
     });
 }
