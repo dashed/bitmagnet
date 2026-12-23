@@ -13,7 +13,7 @@ const fn model(model: &'static str) -> Reader {
     Reader {
         spec: "docs/dev/rust-rewrite/spec/sole_settlement.spock",
         model,
-        fields: &["active", "failed", "persisted"],
+        fields: &["active", "deleted", "failed", "persisted"],
     }
 }
 
@@ -29,11 +29,20 @@ fn recorded(run: &str) -> Recording {
     Recording { lines, end }
 }
 
+fn fields_of(names: &[&str]) -> Reason {
+    Reason::Fields(names.iter().map(|&name| name.to_owned()).collect())
+}
+
 #[test]
 #[ignore = "requires SPOCK_TRACE_DIR with the runs of worker_pg's sole-mode tests"]
 fn the_reader_agrees_with_the_binary_on_the_recorded_runs() {
     for run in [
         "carve",
+        "delete-alone",
+        "delete-beside-failed",
+        "delete-beside-good",
+        "delete-changed",
+        "delete-redo",
         "redo",
         "retry-key-check-500",
         "retry-transport",
@@ -44,16 +53,42 @@ fn the_reader_agrees_with_the_binary_on_the_recorded_runs() {
         let verdict = model("traces").read(&recorded(run));
         assert!(matches!(verdict, Verdict::Conforms(_)), "{run}: {verdict}");
     }
-    for (broken, run, line) in [
-        ("traces_split_a_single_torrent", "split", 4),
-        ("traces_publish_after_the_settle", "carve", 3),
-        ("traces_publish_after_the_settle", "redo", 3),
-        ("traces_publish_after_the_settle", "transport-error", 3),
+    for (broken, run) in [
+        ("traces_delete_needs_a_neighbour", "delete-beside-good"),
+        ("traces_deletes_a_changed_torrent", "delete-alone"),
+    ] {
+        let verdict = model(broken).read(&recorded(run));
+        assert!(
+            matches!(verdict, Verdict::Conforms(_)),
+            "{broken}, {run}: {verdict}"
+        );
+    }
+    for (broken, run, line, fields) in [
+        ("traces_split_a_single_torrent", "split", 5, &["failed"][..]),
+        ("traces_publish_after_the_settle", "redo", 3, &["active"]),
+        (
+            "traces_delete_needs_a_neighbour",
+            "delete-alone",
+            3,
+            &["deleted"],
+        ),
+        (
+            "traces_delete_needs_a_neighbour",
+            "delete-beside-failed",
+            3,
+            &["active", "deleted"],
+        ),
+        (
+            "traces_deletes_a_changed_torrent",
+            "delete-changed",
+            4,
+            &["active"],
+        ),
     ] {
         match model(broken).read(&recorded(run)) {
             Verdict::Refused(refusal) => assert_eq!(
                 (refusal.line, refusal.reason),
-                (line, Reason::Rule("no_torrent_lost".to_owned())),
+                (line, fields_of(fields)),
                 "{broken}, {run}: {}",
                 refusal.report
             ),

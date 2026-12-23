@@ -151,6 +151,25 @@ impl Scenario {
         (0..self.torrents.len()).map(|torrent| self.info_hash(torrent))
     }
 
+    /// The same, and the job also names a torrent that any worker classifies,
+    /// without asking TMDB. Returns that torrent's hash too.
+    pub(crate) fn with_neighbour(&self) -> (Self, String) {
+        let mut scenario = self.clone();
+        scenario.torrents.push(Torrent {
+            name: vec!["Synthetic Story.m4b".to_owned()],
+            size: 60_000_000,
+            status: "single",
+            files: Vec::new(),
+            published: false,
+            seeders: None,
+            hint: None,
+            rows: Vec::new(),
+            tagged: false,
+            banned: false,
+        });
+        (scenario, self.info_hash(self.torrents.len()))
+    }
+
     pub(crate) fn title(&self, id: i64) -> Option<&Title> {
         self.titles.iter().find(|title| title.id == id)
     }
@@ -377,7 +396,7 @@ fn torrent(g: &mut Source, titles: &[Title]) -> Torrent {
             })
             .collect(),
         tagged: g.bool_with(0.2),
-        banned: g.bool_with(0.04),
+        banned: g.bool_with(0.12),
     }
 }
 

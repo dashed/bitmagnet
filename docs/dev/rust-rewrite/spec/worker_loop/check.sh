@@ -9,7 +9,7 @@
 set -euo pipefail
 
 cd "${1:-$(dirname "${BASH_SOURCE[0]}")}"
-spec="${2:-WorkerLoop}" least="${3:-11}"
+spec="${2:-WorkerLoop}" least="${3:-12}"
 everystate="${EVERYSTATE:-everystate}"
 failures=0 graded=0
 

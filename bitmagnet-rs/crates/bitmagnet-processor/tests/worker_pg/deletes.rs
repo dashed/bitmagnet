@@ -1,0 +1,691 @@
+//! Jobs with torrents that the classifier deletes.
+//!
+//! Go drops the deletion when no other torrent of the job is classified, and
+//! reports success. The worker deletes the torrent whatever its neighbours do.
+//! What a job did is read back over a connection of the test's own.
+
+use bitmagnet_bloom::{StableBloomFilter, StableBloomGeometry};
+use bitmagnet_processor::{BlockingManager, BoxError};
+use ephyra::prelude::*;
+use ephyra::{gens, TestResult};
+use futures::future::BoxFuture;
+
+use super::*;
+
+/// A second torrent to delete. Unlike [`HASH_A`], it has a row in
+/// `torrent_contents` from an earlier job.
+const HASH_DOOMED: &str = HASH_BANNED_LATER;
+
+/// What is left of a torrent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Left {
+    torrent: bool,
+    associations: i64,
+    /// Its row in `deleted_torrents`, which the search index follows.
+    audited: bool,
+    /// Its hash in the persisted filter, which the crawler reads.
+    blocked: bool,
+}
+
+const DELETED: Left = Left {
+    torrent: false,
+    associations: 0,
+    audited: true,
+    blocked: true,
+};
+
+/// A torrent that is there, with this many associations.
+const fn kept(associations: i64) -> Left {
+    Left {
+        torrent: true,
+        associations,
+        audited: false,
+        blocked: false,
+    }
+}
+
+/// The persisted filter, read without the blocking manager, which writes it.
+async fn persisted_filter(pool: &PgPool) -> Option<StableBloomFilter> {
+    let bytes: Vec<u8> =
+        sqlx::query_scalar("SELECT lo_get(oid) FROM bloom_filters WHERE key = 'blocked_torrents'")
+            .fetch_optional(pool)
+            .await
+            .expect("read the persisted filter")?;
+    let geometry = StableBloomGeometry::new(100_000_000, 2, 5, 49).expect("Go's geometry");
+    Some(StableBloomFilter::from_bytes(&bytes, geometry).expect("decode the persisted filter"))
+}
+
+async fn left_of(info_hashes: &[&str]) -> Vec<Left> {
+    let pool = connect().await;
+    let filter = persisted_filter(&pool).await;
+    let mut left = Vec::new();
+    for info_hash in info_hashes {
+        let row = sqlx::query(
+            "SELECT EXISTS (SELECT FROM torrents WHERE info_hash = h) AS torrent, \
+                    (SELECT count(*) FROM torrent_contents WHERE info_hash = h) AS associations, \
+                    EXISTS (SELECT FROM deleted_torrents WHERE info_hash = h) AS audited \
+             FROM decode($1, 'hex') AS h",
+        )
+        .bind(info_hash)
+        .fetch_one(&pool)
+        .await
+        .expect("read what is left of a torrent");
+        let hash: InfoHash = info_hash.parse().expect("info hash");
+        left.push(Left {
+            torrent: row.get("torrent"),
+            associations: row.get("associations"),
+            audited: row.get("audited"),
+            blocked: (filter.as_ref()).is_some_and(|filter| filter.test(hash.as_slice())),
+        });
+    }
+    pool.close().await;
+    left
+}
+
+async fn left(info_hash: &str) -> Left {
+    left_of(&[info_hash]).await[0]
+}
+
+/// [`seed_tmdb_fixture`]'s torrents, and two to delete.
+async fn seed_with_doomed(pool: &PgPool) {
+    allow(pool).await; // A failed test may have left its refusal.
+    seed_tmdb_fixture(pool).await;
+    seed_torrent(pool, HASH_A, BANNED_NAME, 1_000).await;
+    seed_torrent(pool, HASH_DOOMED, BANNED_NAME, 1_000).await;
+    seed_association(pool, HASH_DOOMED, "ebook", None, None).await;
+    sqlx::query("TRUNCATE deleted_torrents")
+        .execute(pool)
+        .await
+        .expect("empty the deletion audit");
+}
+
+/// TMDB finds [`HASH_FOUND`] and fails on [`HASH_UNKNOWN`].
+fn half_broken_tmdb() -> Arc<FakeTmdb> {
+    let mut answers = found_answers();
+    answers.push(("query=Unknown", answer(500, None, "{}")));
+    FakeTmdb::new(answers)
+}
+
+fn payload(info_hashes: &[&str]) -> String {
+    serde_json::json!({ "InfoHashes": info_hashes }).to_string()
+}
+
+/// The torrents that the jobs other than `id` name, with each job's status.
+async fn others_named(pool: &PgPool, id: &str) -> Vec<(String, Vec<String>)> {
+    sqlx::query(
+        "SELECT status::text AS status, payload::text AS payload FROM queue_jobs WHERE id <> $1",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .expect("read the other jobs")
+    .iter()
+    .map(|row| {
+        let payload: Value = serde_json::from_str(row.get("payload")).expect("a payload");
+        let hashes = payload["InfoHashes"].as_array().expect("InfoHashes").iter();
+        (
+            row.get("status"),
+            hashes
+                .map(|hash| hash.as_str().expect("a hash").to_owned())
+                .collect(),
+        )
+    })
+    .collect()
+}
+
+/// Every job of a torrent to delete and its neighbours, in both orders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_deletion_does_not_depend_on_the_other_torrents_of_its_job() {
+    // Refused is HASH_UNKNOWN with a hint that the worker does not take.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Unknown {
+        FailsOnTmdb,
+        Refused,
+    }
+    use Unknown::{FailsOnTmdb, Refused};
+    let cases: &[(&[&str], Unknown)] = &[
+        (&[HASH_A], FailsOnTmdb),
+        (&[HASH_DOOMED], FailsOnTmdb),
+        (&[HASH_A, HASH_DOOMED], FailsOnTmdb),
+        (&[HASH_A, HASH_A], FailsOnTmdb),
+        (&[HASH_A, HASH_LOCAL], FailsOnTmdb),
+        (&[HASH_A, HASH_UNKNOWN], FailsOnTmdb),
+        (&[HASH_A, HASH_MISSING], FailsOnTmdb),
+        (&[HASH_A, HASH_UNKNOWN], Refused),
+        (
+            &[HASH_A, HASH_UNKNOWN, HASH_MISSING, HASH_FOUND],
+            FailsOnTmdb,
+        ),
+        // Nothing to delete: no other torrent may go.
+        (&[HASH_LOCAL], FailsOnTmdb),
+        (&[HASH_UNKNOWN], FailsOnTmdb),
+        (&[HASH_UNKNOWN], Refused),
+        (&[HASH_MISSING], FailsOnTmdb),
+        (&[HASH_UNKNOWN, HASH_MISSING], FailsOnTmdb),
+    ];
+    let pool = connect().await;
+    let mut wrong = Vec::new();
+    for (job, unknown) in cases {
+        let mut reversed = job.to_vec();
+        reversed.reverse();
+        let mut orders = vec![job.to_vec(), reversed];
+        orders.dedup();
+        for job in orders {
+            seed_with_doomed(&pool).await;
+            if *unknown == Refused {
+                seed_hint(
+                    &pool,
+                    HASH_UNKNOWN,
+                    "movie",
+                    &[("video_source", "'blu-ray'")],
+                )
+                .await;
+            }
+            let id = enqueue_raw_at(&pool, &payload(&job), 10).await;
+            let worker = sole_worker(&pool, &half_broken_tmdb());
+            worker.run_once().await.expect("run the job");
+
+            let seeded = [HASH_A, HASH_DOOMED, HASH_LOCAL, HASH_FOUND, HASH_UNKNOWN];
+            let expected = seeded.map(|hash| match hash {
+                HASH_A | HASH_DOOMED if job.contains(&hash) => DELETED,
+                HASH_LOCAL | HASH_FOUND if job.contains(&hash) => kept(1),
+                _ => kept(i64::from(hash == HASH_DOOMED)),
+            });
+            let actual = left_of(&seeded).await;
+            // With work done, the torrents that failed wait in a job of their
+            // own. With none, the job itself says what failed.
+            let fails = |hash: &&&str| [HASH_UNKNOWN, HASH_MISSING].contains(*hash);
+            let mut failing: Vec<String> = job
+                .iter()
+                .filter(fails)
+                .map(|hash| (*hash).to_owned())
+                .collect();
+            // Missing torrents lead Go's retry job.
+            failing.sort_by_key(|hash| hash != HASH_MISSING);
+            let works = job.iter().any(|hash| !fails(&hash));
+            let (status, others) = match (works, failing.is_empty()) {
+                (true, true) => ("processed", vec![]),
+                (true, false) => ("processed", vec![("pending".to_owned(), failing)]),
+                (false, _) if *unknown == Refused => ("failed", vec![]),
+                (false, _) => ("retry", vec![]),
+            };
+            let row = job_row(&pool, &id).await;
+            let seen = (row.status.as_str(), others_named(&pool, &id).await);
+            if actual != expected || seen != (status, others.clone()) {
+                wrong.push(format!(
+                    "{job:?}\n  expected {expected:?} {status} {others:?}\n  actual   {actual:?} {seen:?} {:?}",
+                    row.error
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Makes PostgreSQL refuse one kind of write, until [`allow`].
+async fn refuse(pool: &PgPool, event: &str, when: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION refuse_for_a_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'refused for a test'; END $$; \
+         CREATE TRIGGER refuse_for_a_test BEFORE {event} FOR EACH ROW WHEN ({when}) \
+         EXECUTE FUNCTION refuse_for_a_test();"
+    )))
+    .execute(pool)
+    .await
+    .expect("install the refusal");
+}
+
+async fn allow(pool: &PgPool) {
+    sqlx::raw_sql("DROP FUNCTION IF EXISTS refuse_for_a_test CASCADE")
+        .execute(pool)
+        .await
+        .expect("remove the refusal");
+}
+
+async fn status_and_error(pool: &PgPool, id: &str) -> (String, i32, String) {
+    let row = job_row(pool, id).await;
+    (row.status, row.retries, row.error.unwrap_or_default())
+}
+
+/// A deletion that PostgreSQL refuses is not reported as done. Its job is
+/// tried again, and says why when it has no retry left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_failed_deletion_is_tried_again_and_then_reported() {
+    const ERROR: &str = "job failed to process: blocking whole-torrent deletes failed";
+    let pool = connect().await;
+    for recovers in [true, false] {
+        seed_with_doomed(&pool).await;
+        let id = enqueue_raw_at(&pool, &payload(&[HASH_DOOMED]), 10).await;
+        let worker = sole_worker(&pool, &half_broken_tmdb());
+        refuse(&pool, "DELETE ON torrents", "true").await;
+        for (retries, status) in [(0, "retry"), (1, "retry"), (2, "failed")] {
+            worker.run_once().await.expect("run the job");
+            assert_eq!(
+                status_and_error(&pool, &id).await,
+                (status.to_owned(), retries, ERROR.to_owned())
+            );
+            assert_eq!(left(HASH_DOOMED).await, kept(1));
+            if recovers {
+                break;
+            }
+            make_ready(&pool, &id).await;
+        }
+        allow(&pool).await;
+        if recovers {
+            make_ready(&pool, &id).await;
+            worker.run_once().await.expect("run the job again");
+            assert_eq!(job_status(&pool, &id).await, "processed");
+            assert_eq!(left(HASH_DOOMED).await, DELETED);
+        }
+    }
+}
+
+/// The torrent changes after the worker has read it, and before it writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_torrent_that_changed_since_it_was_read_is_not_deleted() {
+    const RENAME: &str = "UPDATE torrents SET name = 'Synthetic Story.m4b', size = 60000000 \
+                          WHERE info_hash = decode($1, 'hex')";
+    struct Change {
+        name: &'static str,
+        sql: &'static [&'static str],
+        /// What the first run leaves, and what the second does.
+        left: [Left; 2],
+    }
+    let untouched = kept(1);
+    let came_back = Left {
+        audited: true,
+        ..kept(0)
+    };
+    let changes = [
+        Change {
+            name: "another name, which is not banned",
+            sql: &[RENAME],
+            left: [untouched, untouched],
+        },
+        Change {
+            name: "written again as it was",
+            sql: &["UPDATE torrents SET name = name WHERE info_hash = decode($1, 'hex')"],
+            left: [untouched, DELETED],
+        },
+        Change {
+            name: "deleted, and back with another name",
+            sql: &[
+                "DELETE FROM torrents WHERE info_hash = decode($1, 'hex')",
+                "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, \
+                 updated_at) VALUES (decode($1, 'hex'), 'Synthetic Story.m4b', 60000000, false, \
+                 'single', '2024-01-02 03:04:05.123456+00', '2024-01-02 03:04:05.123456+00')",
+            ],
+            left: [
+                came_back,
+                Left {
+                    associations: 1,
+                    ..came_back
+                },
+            ],
+        },
+        Change {
+            name: "an importer's hint",
+            sql: &[
+                "INSERT INTO torrent_hints (info_hash, content_type, created_at, updated_at) \
+                    VALUES (decode($1, 'hex'), 'ebook', now(), now())",
+            ],
+            left: [untouched, DELETED],
+        },
+        Change {
+            name: "another worker's classification",
+            sql: &["UPDATE torrent_contents SET updated_at = now() \
+                    WHERE info_hash = decode($1, 'hex')"],
+            left: [untouched, DELETED],
+        },
+        // The classifier does not read these, and the torrent goes at once.
+        Change {
+            name: "a source's seeders",
+            sql: &["UPDATE torrents_torrent_sources SET seeders = 8 \
+                    WHERE info_hash = decode($1, 'hex')"],
+            left: [DELETED, DELETED],
+        },
+        Change {
+            name: "deleted by someone else",
+            sql: &["DELETE FROM torrents WHERE info_hash = decode($1, 'hex')"],
+            left: [DELETED, DELETED],
+        },
+    ];
+    let pool = connect().await;
+    let outside = connect().await;
+    for change in &changes {
+        for neighbours in [&[HASH_LOCAL][..], &[][..]] {
+            let name = format!("{} beside {neighbours:?}", change.name);
+            seed_with_doomed(&pool).await;
+            let job = [&[HASH_DOOMED], neighbours].concat();
+            let id = enqueue_raw_at(&pool, &payload(&job), 10).await;
+            let worker = sole_worker(&pool, &half_broken_tmdb());
+
+            // The worker's snapshot is older than its wait for this lock.
+            let mut hold = outside.begin().await.expect("begin the lock holder");
+            sqlx::query("LOCK TABLE torrent_hints IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *hold)
+                .await
+                .expect("lock torrent_hints");
+            let write = async {
+                wait_until_a_handler_is_stalled(&outside).await;
+                for sql in change.sql {
+                    sqlx::query(*sql)
+                        .bind(HASH_DOOMED)
+                        .execute(&mut *hold)
+                        .await
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                }
+                hold.commit().await.expect("commit the change");
+            };
+            let (ran, ()) = tokio::join!(worker.run_once(), write);
+            ran.expect("run the job");
+
+            let refused = change.left[0] != DELETED;
+            assert_eq!(left(HASH_DOOMED).await, change.left[0], "{name}");
+            let seen = status_and_error(&pool, &id).await;
+            if refused {
+                // Nothing is written for a neighbour either: the job runs again.
+                let error = format!(
+                    "job failed to process: torrents to delete changed since they were read: \
+                     {HASH_DOOMED}"
+                );
+                assert_eq!(seen, ("retry".to_owned(), 0, error), "{name}");
+                assert_eq!(left(HASH_LOCAL).await, kept(0), "{name}");
+                make_ready(&pool, &id).await;
+                worker.run_once().await.expect("run the job again");
+            }
+            assert_eq!(job_status(&pool, &id).await, "processed", "{name}");
+            assert_eq!(
+                left(HASH_DOOMED).await,
+                change.left[1],
+                "{name}, second run"
+            );
+            let classified = i64::try_from(neighbours.len()).expect("a count");
+            assert_eq!(left(HASH_LOCAL).await, kept(classified), "{name}");
+        }
+    }
+}
+
+/// The runs that `check-traces.sh` checks against `sole_settlement.spock`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn deletions_follow_the_model_of_sole_mode() {
+    let pool = connect().await;
+    let run = |name: &'static str, job: &'static [&'static str]| {
+        let pool = pool.clone();
+        async move {
+            seed_with_doomed(&pool).await;
+            let kinds = [
+                (HASH_A, "Doomed"),
+                (HASH_LOCAL, "Good"),
+                (HASH_UNKNOWN, "Flaky"),
+            ];
+            let kinds: Vec<_> = (kinds.into_iter())
+                .filter(|(hash, _)| job.contains(hash))
+                .collect();
+            let mut trace = SpecTrace::start(&pool, name, &kinds).await;
+            enqueue_raw_at(&pool, &payload(job), 10).await;
+            trace.enqueued(&pool).await;
+            let worker = sole_worker(&pool, &half_broken_tmdb());
+            worker.run_once().await.expect("run the job");
+            trace.polled(&pool).await;
+            assert_eq!(left(HASH_A).await, DELETED, "{name}");
+        }
+    };
+    run("delete-alone", &[HASH_A]).await;
+    run("delete-beside-good", &[HASH_A, HASH_LOCAL]).await;
+    run("delete-beside-failed", &[HASH_A, HASH_UNKNOWN]).await;
+
+    // The torrent changes while the worker works on it.
+    seed_with_doomed(&pool).await;
+    let mut trace = SpecTrace::start(&pool, "delete-changed", &[(HASH_A, "Doomed")]).await;
+    let id = enqueue_raw_at(&pool, &payload(&[HASH_A]), 10).await;
+    trace.enqueued(&pool).await;
+    let worker = sole_worker(&pool, &half_broken_tmdb());
+    let outside = connect().await;
+    let mut hold = outside.begin().await.expect("begin the lock holder");
+    sqlx::query("LOCK TABLE torrent_hints IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *hold)
+        .await
+        .expect("lock torrent_hints");
+    let write = async {
+        wait_until_a_handler_is_stalled(&outside).await;
+        sqlx::query(
+            "UPDATE torrents SET name = 'Synthetic Story.m4b', size = 60000000 \
+                     WHERE info_hash = decode($1, 'hex')",
+        )
+        .bind(HASH_A)
+        .execute(&outside)
+        .await
+        .expect("rename the torrent");
+        trace.changed(&outside, HASH_A).await;
+        hold.commit().await.expect("release the worker");
+    };
+    let (ran, ()) = tokio::join!(worker.run_once(), write);
+    ran.expect("run the job");
+    trace.polled(&pool).await;
+    assert_eq!(left(HASH_A).await, kept(0));
+    make_ready(&pool, &id).await;
+    worker.run_once().await.expect("run the job again");
+    trace.polled(&pool).await;
+    assert_eq!(left(HASH_A).await, kept(1));
+
+    // The worker deletes the torrent, and the settle fails. The job runs again
+    // and misses it: Go's error for a job of missing torrents, until it fails.
+    seed_with_doomed(&pool).await;
+    let mut trace = SpecTrace::start(&pool, "delete-redo", &[(HASH_A, "Doomed")]).await;
+    let id = enqueue_raw_at(&pool, &payload(&[HASH_A]), 10).await;
+    trace.enqueued(&pool).await;
+    refuse(&pool, "UPDATE ON queue_jobs", "NEW.status = 'processed'").await;
+    let worker = sole_worker(&pool, &half_broken_tmdb());
+    let settled = worker.run_once().await;
+    allow(&pool).await;
+    settled.expect_err("the settle fails");
+    trace.polled(&pool).await;
+    assert_eq!(left(HASH_A).await, DELETED);
+    assert_eq!(job_status(&pool, &id).await, "pending");
+    for (retries, status) in [(0, "retry"), (1, "retry"), (2, "failed")] {
+        make_ready(&pool, &id).await;
+        worker.run_once().await.expect("run the job again");
+        trace.polled(&pool).await;
+        let error = "job failed to process: missing 1 info hashes".to_owned();
+        assert_eq!(
+            status_and_error(&pool, &id).await,
+            (status.to_owned(), retries, error)
+        );
+    }
+    assert_eq!(left(HASH_A).await, DELETED);
+}
+
+/// What a generated torrent is, and so what must become of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Doomed,
+    Good,
+    Missing,
+    /// It has a hint that the worker does not take.
+    Refused,
+}
+
+/// Torrents, and the job that names each. Job 0 is no job.
+type Grouping = Vec<(Kind, usize)>;
+
+fn grouping(g: &mut Source) -> Grouping {
+    let kinds = gens::vec(gens::pick_from(vec![
+        Kind::Good,
+        Kind::Doomed,
+        Kind::Doomed,
+        Kind::Missing,
+        Kind::Refused,
+    ]))
+    .len(1..=6);
+    let kinds = g.draw(&kinds);
+    let jobs = kinds.into_iter().map(|kind| (kind, g.int(0..=3usize)));
+    jobs.collect()
+}
+
+/// Remembers the blocked hashes. Unlike the real manager it deletes no torrent,
+/// so here the worker's own transaction has to.
+#[derive(Default)]
+struct Blocked(Mutex<BTreeSet<String>>);
+
+impl BlockingManager for Blocked {
+    fn block<'a>(&'a self, info_hashes: &'a [String]) -> BoxFuture<'a, Result<(), BoxError>> {
+        (self.0.lock().expect("blocked lock")).extend(info_hashes.iter().cloned());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Runs the jobs until none is left, and says which torrents did not end as
+/// their kind must.
+async fn ends_wrong(torrents: &Grouping) -> Vec<String> {
+    let pool = connect().await;
+    seed_with_doomed(&pool).await;
+    let hash = |at: usize| format!("{:02x}{:038x}", 0xe0 + at, at + 1);
+    for (at, (kind, _)) in torrents.iter().enumerate() {
+        let (hash, name) = (
+            hash(at),
+            match kind {
+                Kind::Doomed => BANNED_NAME,
+                _ => "Synthetic Story.m4b",
+            },
+        );
+        if *kind != Kind::Missing {
+            seed_torrent(&pool, &hash, name, 60_000_000).await;
+        }
+        if *kind == Kind::Refused {
+            seed_hint(&pool, &hash, "movie", &[("video_source", "'blu-ray'")]).await;
+        }
+    }
+    for job in 1..=3 {
+        let named: Vec<String> = (torrents.iter().enumerate())
+            .filter(|(_, (_, of))| *of == job)
+            .map(|(at, _)| hash(at))
+            .collect();
+        if !named.is_empty() {
+            let named: Vec<&str> = named.iter().map(String::as_str).collect();
+            enqueue_raw_at(&pool, &payload(&named), 10).await;
+        }
+    }
+    let blocked = Arc::new(Blocked::default());
+    let worker = tmdb_worker_blocking_with(
+        &pool,
+        &half_broken_tmdb(),
+        1,
+        sole_config(),
+        None,
+        blocked.clone(),
+    );
+    for polls in 0.. {
+        assert!(polls < 40, "the jobs never end");
+        let outcome = worker.run_once().await.expect("run a job");
+        let retries = sqlx::query("UPDATE queue_jobs SET run_after = now() WHERE status = 'retry'")
+            .execute(&pool)
+            .await
+            .expect("make the retries due");
+        let empty = matches!(
+            outcome,
+            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
+        );
+        if empty && retries.rows_affected() == 0 {
+            break;
+        }
+    }
+    let failed: BTreeSet<String> = (others_named(&pool, "").await.into_iter())
+        .filter(|(status, _)| status == "failed")
+        .flat_map(|(_, named)| named)
+        .collect();
+    let hashes: Vec<String> = (0..torrents.len()).map(hash).collect();
+    let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
+    let blocked = blocked.0.lock().expect("blocked lock").clone();
+    let mut wrong = Vec::new();
+    for (at, ((kind, job), mut left)) in torrents.iter().zip(left_of(&hashes).await).enumerate() {
+        left.blocked = blocked.contains(hashes[at]);
+        let gone = Left {
+            torrent: false,
+            ..kept(0)
+        };
+        let (expected, fails) = match kind {
+            Kind::Missing => (gone, *job > 0),
+            _ if *job == 0 => (kept(0), false),
+            Kind::Doomed => (DELETED, false),
+            Kind::Good => (kept(1), false),
+            Kind::Refused => (kept(0), true),
+        };
+        let actual = (left, failed.contains(hashes[at]));
+        if actual != (expected, fails) {
+            wrong.push(format!("{at} {kind:?} in job {job}: {actual:?}"));
+        }
+    }
+    pool.close().await;
+    wrong
+}
+
+/// Whether a torrent is deleted depends on the torrent alone, not on which
+/// others share its job, or where it stands among them.
+#[test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+fn a_torrent_ends_the_same_in_any_grouping_of_jobs() {
+    let config = Config::default()
+        .name("deletes")
+        .seed(20_261_223)
+        .tests(80)
+        .timeout(Duration::from_secs(300))
+        .no_regressions();
+    let report = check(&config, grouping, |torrents: Grouping| {
+        let kinds_of = |job: usize| -> Vec<Kind> {
+            let of_job = torrents.iter().filter(|(_, of)| *of == job);
+            of_job.map(|(kind, _)| *kind).collect()
+        };
+        let jobs: Vec<Vec<Kind>> = (1..=3).map(kinds_of).collect();
+        let has = |job: &Vec<Kind>, kind| job.contains(&kind);
+        classify(
+            jobs.iter()
+                .any(|job| !job.is_empty() && job.iter().all(|kind| *kind == Kind::Doomed)),
+            "only deletions",
+        );
+        classify(
+            jobs.iter().any(|job| {
+                has(job, Kind::Doomed)
+                    && !has(job, Kind::Good)
+                    && (has(job, Kind::Missing) || has(job, Kind::Refused))
+            }),
+            "deletions and failures",
+        );
+        classify(
+            jobs.iter()
+                .any(|job| has(job, Kind::Doomed) && has(job, Kind::Good)),
+            "a good neighbour",
+        );
+        classify(
+            torrents.contains(&(Kind::Doomed, 0)),
+            "a bystander the classifier would delete",
+        );
+        let wrong = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(ends_wrong(&torrents));
+        TestResult::check(wrong.is_empty(), format!("{torrents:?}\n{wrong:#?}"))
+    });
+    println!("{report}");
+    report.assert_passed();
+    for common in [
+        "only deletions",
+        "deletions and failures",
+        "a good neighbour",
+        "a bystander the classifier would delete",
+    ] {
+        let seen = report.labels.get(common).copied().unwrap_or_default();
+        assert!(seen >= 5, "{common}: {seen} runs");
+    }
+}

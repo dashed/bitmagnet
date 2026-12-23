@@ -63,6 +63,11 @@ name = "batch_drive"
 path = "tests/batch_drive.rs"
 harness = false
 
+[[test]]
+name = "delete_drive"
+path = "tests/delete_drive.rs"
+harness = false
+
 [[bin]]
 name = "bitmagnet-ingest-shadow"
 path = "src/bin/bitmagnet-ingest-shadow.rs"

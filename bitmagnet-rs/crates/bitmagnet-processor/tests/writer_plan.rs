@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use bitmagnet_classifier::ClassifierInput;
 use bitmagnet_processor::{
-    compose_writer_plan, project_unattached_persistence, LoadedTorrent, Materializer,
+    compose_writer_plan, project_unattached_persistence, InputVersion, LoadedTorrent, Materializer,
     TorrentSnapshot, TorrentSourceSnapshot, WriteSet, WriterLoadedTorrent,
 };
 use bitmagnet_queue::{ProcessTorrentParams, ProtocolId};
@@ -70,6 +70,7 @@ fn writer_plan_composes_every_go_write_set_fixture_without_cloning_inputs() {
         classifier.id.clone_from(&fixture.input.info_hash);
         let loaded = vec![WriterLoadedTorrent {
             reusable_content_fully_hydrated: false,
+            input_version: InputVersion::default(),
             loaded: LoadedTorrent {
                 info_hash: fixture.input.info_hash,
                 classifier_input: classifier,

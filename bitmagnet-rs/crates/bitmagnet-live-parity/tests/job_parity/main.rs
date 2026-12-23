@@ -6,6 +6,9 @@
 //! [`tmdb`] serves. Then every table that a job can touch, the job's error, and
 //! what each side asked TMDB must be the same.
 //!
+//! One difference is intended, and [`Sides::undo_go_skips_lone_deletes`] is its
+//! only exception: Go ignores the deletions of a job that classifies no torrent.
+//!
 //! Needs the Go oracle and a PostgreSQL server, where Go creates the databases:
 //!
 //! ```sh
@@ -50,6 +53,8 @@ struct Sides {
     go_db: PgPool,
     /// The worker beside Go, and the one that is alone.
     rust: [ProcessTorrentWorker; 2],
+    /// Each worker's blocking manager.
+    blocking: [BlockingManager; 2],
     rust_db: PgPool,
 }
 
@@ -67,6 +72,10 @@ enum Worker {
     Refused(String, Committed),
     /// Without Go, it split the job so that only some torrents are refused.
     Split,
+}
+
+fn has_torrent(committed: &Committed, hash: &str) -> bool {
+    committed["torrents"].iter().any(|row| row.contains(hash))
 }
 
 fn lines(error: &str) -> Vec<String> {
@@ -104,6 +113,7 @@ impl Sides {
             Arc::new(PgContentSearch::with_associations(rust_db.clone())),
             Arc::new(TmdbClient::new(config).expect("a TMDB client")),
         ));
+        let blocking = [(); 2].map(|()| BlockingManager::new(rust_db.clone()));
         let rust = [false, true].map(|sole| {
             ProcessTorrentWorker::new(
                 QueueStore::new(rust_db.clone()),
@@ -112,7 +122,7 @@ impl Sides {
                     runtime.handle().clone(),
                 )
                 .expect("compile the classifier"),
-                Arc::new(BlockingManager::new(rust_db.clone())),
+                Arc::new(blocking[usize::from(sole)].clone()),
                 ProcessTorrentWorkerConfig {
                     organic_max_priority: Some(20),
                     max_excluded: 1_000_000,
@@ -127,6 +137,7 @@ impl Sides {
             go: Mutex::new(go),
             go_db,
             rust,
+            blocking,
             rust_db,
         }
     }
@@ -162,6 +173,56 @@ impl Sides {
             committed: self.runtime.block_on(store::read(&self.go_db, &job)),
             asked: self.tmdb.asked("go"),
         }
+    }
+
+    /// Go ignores the deletions of a job in which it classifies no torrent: a job
+    /// of deletions alone does nothing and succeeds, and beside failures it fails.
+    /// The worker deletes them (`bitmagnet-processor/CONTRACT.md`, Milestone 15).
+    ///
+    /// If `run` is such a job, this checks that Go did exactly that. Then it
+    /// returns what Go does when the job also names a torrent that it does
+    /// classify, without that torrent. The worker must match this in full.
+    fn undo_go_skips_lone_deletes(&self, scenario: &Scenario, run: Run) -> Run {
+        if !(0..scenario.torrents.len())
+            .filter(|&at| scenario.torrents[at].banned)
+            .any(|at| has_torrent(&run.committed, &scenario.info_hash(at)))
+        {
+            return run;
+        }
+        let job = self.prepare(&self.go_db, scenario);
+        let before = self.runtime.block_on(store::read(&self.go_db, &job));
+        assert_eq!(run.committed, before, "Go skipped a deletion, not the job");
+
+        let (beside, neighbour) = scenario.with_neighbour();
+        self.tmdb.set(&scenario.titles); // It forgets what the first run asked.
+        let mut run_beside = self.run_go(&beside);
+        assert!(has_torrent(&run_beside.committed, &neighbour));
+        for rows in run_beside.committed.values_mut() {
+            rows.retain(|row| !row.contains(&neighbour));
+        }
+        // Go fails a job whole if it cannot read a hint of one of its torrents.
+        if run_beside.error.is_none() {
+            let job = &scenario.job;
+            let only_deletes = job.missing.is_none() && scenario.torrents.iter().all(|t| t.banned);
+            assert_eq!(run.error.is_none(), only_deletes, "{:?}", run.error);
+            classify(only_deletes, "Go skips a job of deletions");
+            classify(!only_deletes, "Go skips deletions beside failures");
+        }
+        run_beside
+    }
+
+    /// The torrents that the worker deleted and did not block. What Go has
+    /// blocked is out of reach here.
+    fn unblocked(&self, scenario: &Scenario, rust: &Run) -> Vec<String> {
+        let blocking = &self.blocking[usize::from(scenario.job.sole)];
+        (scenario.info_hashes())
+            .filter(|hash| !has_torrent(&rust.committed, hash))
+            .filter(|hash| {
+                let hash = [hash.parse().expect("an info hash")];
+                let passes = self.runtime.block_on(blocking.filter(&hash));
+                !passes.expect("read the blocked hashes").is_empty()
+            })
+            .collect()
     }
 
     fn run_rust(&self, scenario: &Scenario) -> Worker {
@@ -318,6 +379,8 @@ const REACHED: &[&str] = &[
     "the job fails",
     "a retry job",
     "a torrent is deleted",
+    "Go skips a job of deletions",
+    "Go skips deletions beside failures",
     "asks /search",
     "asks /find",
     "asks /movie",
@@ -341,10 +404,15 @@ fn go_and_the_worker_commit_the_same() {
         |scenario: Scenario| {
             sides.tmdb.set(&scenario.titles);
             let go = sides.run_go(&scenario);
+            let go = sides.undo_go_skips_lone_deletes(&scenario, go);
             let rust = sides.run_rust(&scenario);
             describe(&scenario, &go);
             match rust {
                 Worker::Ran(rust) => {
+                    let unblocked = sides.unblocked(&scenario, &rust);
+                    if !unblocked.is_empty() {
+                        return TestResult::fail(format!("deleted, not blocked: {unblocked:?}"));
+                    }
                     let differences = differences(&go, &rust);
                     if differences.is_empty() {
                         return TestResult::Pass;
