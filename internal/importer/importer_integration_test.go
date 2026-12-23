@@ -3,6 +3,7 @@
 package importer
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"os"
 	"runtime"
 	"slices"
@@ -24,6 +26,8 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/database/databasetest"
 	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -43,6 +47,7 @@ type fixture struct {
 	importer importer
 	// Connections of its own, which see only what is committed.
 	reader *sql.DB
+	url    string
 }
 
 func newFixture(t *testing.T, bufferSize uint, maxWaitTime time.Duration) fixture {
@@ -67,6 +72,7 @@ func newFixture(t *testing.T, bufferSize uint, maxWaitTime time.Duration) fixtur
 	return fixture{
 		importer: importer{dao: dao.Use(db), bufferSize: bufferSize, maxWaitTime: maxWaitTime},
 		reader:   reader,
+		url:      url,
 	}
 }
 
@@ -323,6 +329,86 @@ func TestCancelWhileASenderWaits(t *testing.T) {
 	}
 
 	require.Equal(t, want, reported)
+	require.Empty(t, f.links(t))
+	require.Empty(t, f.groups(t))
+}
+
+// isCancel tells whether err is one of the three ways in which pgx reports that the context ended.
+// It has one for a query it can send again, one for a query whose values it was sending, and one
+// for all other times. Nothing else here sets a deadline.
+func isCancel(err error) bool {
+	return errors.Is(err, driver.ErrBadConn) ||
+		errors.Is(err, os.ErrDeadlineExceeded) ||
+		strings.Contains(err.Error(), context.Canceled.Error())
+}
+
+// cancellingConn ends the import's context while pgx sends the values of testItem(1).
+type cancellingConn struct {
+	net.Conn
+	once   *sync.Once
+	cancel context.CancelFunc
+	isCut  chan struct{}
+}
+
+func (c cancellingConn) SetDeadline(deadline time.Time) error {
+	err := c.Conn.SetDeadline(deadline)
+
+	if !deadline.IsZero() {
+		select {
+		case c.isCut <- struct{}{}:
+		default:
+		}
+	}
+
+	return err
+}
+
+func (c cancellingConn) Write(message []byte) (int, error) {
+	if bytes.Contains(message, []byte(testItem(1, "s").Name)) {
+		c.once.Do(func() {
+			c.cancel()
+			<-c.isCut
+		})
+	}
+
+	return c.Conn.Write(message)
+}
+
+func TestCancelWhileAQueryIsSent(t *testing.T) {
+	f := newFixture(t, 1, never)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	config, err := pgx.ParseConfig(f.url)
+	require.NoError(t, err)
+
+	once, isCut := &sync.Once{}, make(chan struct{}, 1)
+	config.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, dialErr := (&net.Dialer{}).DialContext(ctx, network, address)
+
+		return cancellingConn{conn, once, cancel, isCut}, dialErr
+	}
+
+	connections := stdlib.OpenDB(*config)
+
+	defer func() { _ = connections.Close() }()
+
+	db, err := gorm.Open(
+		postgres.New(postgres.Config{Conn: connections}),
+		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)},
+	)
+	require.NoError(t, err)
+
+	f.importer.dao = dao.Use(db)
+	ai := f.importer.New(ctx, Info{ID: "import"})
+
+	finishes(t, "Import, with a cancel", func() { require.NoError(t, ai.Import(testItem(1, "s"))) })
+
+	failed := importErrors(t, ai.Close())
+	require.Len(t, failed, 1)
+	require.ErrorContains(t, failed[0], "write failed")
+	require.True(t, isCancel(failed[0].Err), "%v", failed[0].Err)
 	require.Empty(t, f.links(t))
 	require.Empty(t, f.groups(t))
 }
@@ -631,8 +717,7 @@ func (s schedule) check(
 		case reason != "":
 		case slices.ContainsFunc(groups, sameGroup) && strings.Contains(e.Error(), "queue_jobs_fingerprint_idx"):
 			reason = "clash"
-		// pgx answers the second when the context ends before it has sent the query.
-		case cancelled && (strings.Contains(e.Error(), context.Canceled.Error()) || errors.Is(e.Err, driver.ErrBadConn)):
+		case cancelled && isCancel(e.Err):
 			reason = "cancelled group"
 		default:
 			t.Errorf("group %v failed for no reason of its own: %v", numbers, e.Err)

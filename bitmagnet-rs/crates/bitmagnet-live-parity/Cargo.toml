@@ -24,6 +24,8 @@ serde_json = { workspace = true }
 # tests/job_parity runs whole jobs: the real worker, over the scenario's TMDB.
 axum = "0.8"
 bitmagnet-blocking = { path = "../bitmagnet-blocking" }
+# tests/job_parity records what the worker commits, and gives it to Spock.
+bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 bitmagnet-content-search = { path = "../bitmagnet-content-search" }
 bitmagnet-processor = { path = "../bitmagnet-processor" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }

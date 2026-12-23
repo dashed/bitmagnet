@@ -360,7 +360,7 @@ impl Worker {
             if self.at_barrier().await? || self.runs_of(&job.id).await? != job.ran_at {
                 return Ok(true);
             }
-            if self.waits_for_a_row().await? {
+            if self.waits_for_a_running_job().await? {
                 return Ok(false);
             }
             if let Some(status) = self.worker.as_mut().context("a worker")?.try_wait()? {
@@ -627,11 +627,17 @@ impl Worker {
     }
 
     /// The worker waits for a job that someone else has claimed. No insert should.
-    async fn waits_for_a_row(&self) -> Result<bool> {
+    ///
+    /// Here, such a job is a transaction of this driver that stays open and idle until `finish`.
+    /// Any other wait ends by itself. An insert into the queue notifies, for one, and PostgreSQL
+    /// commits transactions that notify one at a time, whatever database they are in.
+    async fn waits_for_a_running_job(&self) -> Result<bool> {
         Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name = $1 \
-             AND datname = current_database() AND wait_event_type = 'Lock' \
-             AND wait_event <> 'advisory')",
+            "SELECT EXISTS (SELECT FROM pg_stat_activity AS worker \
+             JOIN pg_stat_activity AS other ON other.pid = ANY (pg_blocking_pids(worker.pid)) \
+             WHERE worker.application_name = $1 AND worker.datname = current_database() \
+             AND other.application_name <> $1 AND other.datname = current_database() \
+             AND other.state = 'idle in transaction')",
         )
         .bind(WORKER_NAME)
         .fetch_one(&self.pool)

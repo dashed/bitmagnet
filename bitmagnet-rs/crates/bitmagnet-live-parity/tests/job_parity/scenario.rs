@@ -1,5 +1,6 @@
 //! Generated situations: the titles that exist, the torrents, and the job.
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use bitmagnet_live_parity::names::{release_name_with, Pieces};
@@ -204,24 +205,92 @@ impl Scenario {
         Value::Object(payload).to_string()
     }
 
-    /// Whether the worker has a documented reason to refuse the job. The reasons
-    /// are in `bitmagnet-processor/CONTRACT.md`; this only says where one can
-    /// apply, so that a refusal anywhere else is a failure.
-    pub(crate) fn may_be_refused(&self) -> bool {
-        // Two torrents can reuse one title with different images.
-        self.torrents.len() > 1
-            || self.titles.iter().any(|title| title.details.broken)
-            || self.has_refusable_torrent()
+    /// Each hash that the job names, once, in the order of the request.
+    pub(crate) fn requested(&self) -> Vec<String> {
+        let payload: Value = serde_json::from_str(&self.payload()).expect("a payload");
+        let hashes = payload["InfoHashes"].as_array().expect("hashes").iter();
+        let mut seen = BTreeSet::new();
+        hashes
+            .map(|hash| hash.as_str().expect("a hash").to_owned())
+            .filter(|hash| seen.insert(hash.clone()))
+            .collect()
     }
 
-    /// Whether a torrent has a hint that the worker does not take, or rows
-    /// between which Go picks by chance. Alone, the worker refuses only that
-    /// torrent, and saves the others of its job.
-    pub(crate) fn has_refusable_torrent(&self) -> bool {
-        self.torrents.iter().any(|torrent| {
-            torrent.rows.len() > 1 || torrent.hint.as_ref().is_some_and(Hint::is_odd)
-        })
+    /// The label that `sole_settlement.spock` has for a requested hash.
+    pub(crate) fn label(&self, hash: &str) -> &'static str {
+        let labels = ["t1", "t2", "t3"].into_iter().enumerate();
+        let mut known = labels.filter(|(torrent, _)| self.info_hash(*torrent) == hash);
+        known.next().map_or("missing", |(_, label)| label)
     }
+
+    pub(crate) fn exists(&self, hash: &str) -> bool {
+        self.info_hashes().any(|other| other == hash)
+    }
+
+    /// The payload of the job that carries on with `hashes`: the request's mode
+    /// and flags, and the workflow that it ran, as Go writes them.
+    pub(crate) fn republished(&self, hashes: &[String]) -> String {
+        let [local, apis, tmdb] = self.job.flags;
+        let flags = [
+            ("apis_enabled", apis),
+            ("local_search_enabled", local),
+            ("tmdb_enabled", tmdb),
+        ];
+        let flags: Vec<String> = (flags.iter())
+            .filter_map(|(name, value)| Some(format!("\"{name}\":{}", (*value)?)))
+            .collect();
+        let mut fields = Vec::new();
+        if self.job.rematch {
+            fields.push(r#""ClassifyMode":1"#.to_owned());
+        }
+        fields.push(r#""ClassifierWorkflow":"default""#.to_owned());
+        if !flags.is_empty() {
+            fields.push(format!("\"ClassifierFlags\":{{{}}}", flags.join(",")));
+        }
+        fields.push(format!("\"InfoHashes\":[\"{}\"]", hashes.join("\",\"")));
+        format!("{{{}}}", fields.join(","))
+    }
+
+    /// Whether the worker refuses the torrent whatever else the job names. The
+    /// reasons are in `bitmagnet-processor/CONTRACT.md`, Milestone 10: a hint
+    /// that Go reads and does not write itself, or rows of which Go takes
+    /// whichever it reads first. Alone, the worker still saves the others of the
+    /// job, and beside Go it leaves the whole job to Go.
+    pub(crate) fn is_refused(&self, torrent: usize) -> bool {
+        let torrent = &self.torrents[torrent];
+        let hint = torrent.hint.as_ref();
+        if hint.is_some_and(Hint::is_odd) {
+            return true;
+        }
+        if hint.is_some_and(|hint| hint.content.is_some()) {
+            return false;
+        }
+        let matched = torrent.rows.iter().filter_map(|row| match row {
+            Row::Matched(id) => self.title(*id).filter(|title| title.local),
+            Row::Unmatched(_) => None,
+        });
+        let reusable: BTreeSet<i64> = matched
+            .filter(|_| !self.job.rematch)
+            .filter(|title| hint.is_none_or(|h| h.content_type == title.kind.content_type()))
+            .map(|title| title.id)
+            .collect();
+        let types = torrent.rows.iter().filter_map(|row| match row {
+            Row::Unmatched(content_type) => *content_type,
+            Row::Matched(_) => None,
+        });
+        // Without a file list, the classifier cannot find the type again.
+        let no_files = ["no_info", "over_threshold"].contains(&torrent.status);
+        let keeps_a_type = hint.is_none() && no_files && reusable.is_empty();
+        reusable.len() > 1 || keeps_a_type && types.collect::<BTreeSet<_>>().len() > 1
+    }
+}
+
+/// The payload of the same job, which also names `hash`.
+pub(crate) fn also_naming(payload: &str, hash: &str) -> String {
+    let mut payload: Value = serde_json::from_str(payload).expect("a payload");
+    let hashes = payload["InfoHashes"].as_array_mut().expect("hashes");
+    hashes.push(json!(hash));
+    payload.to_string()
 }
 
 impl Hint {
@@ -250,7 +319,7 @@ const TYPES: &[&str] = &[
     "movie", "movie", "tv_show", "tv_show", "xxx", "music", "ebook",
 ];
 
-fn title(g: &mut Source, id: i64) -> Title {
+pub(crate) fn title(g: &mut Source, id: i64) -> Title {
     let name = *g.pick(NAMES);
     let (local, tmdb) = *g.pick(&[(true, true), (true, false), (false, true), (false, true)]);
     Title {
@@ -361,7 +430,7 @@ fn hint(g: &mut Source, titles: &[Title]) -> Hint {
     }
 }
 
-fn torrent(g: &mut Source, titles: &[Title]) -> Torrent {
+pub(crate) fn torrent(g: &mut Source, titles: &[Title]) -> Torrent {
     let status = *g.pick(&[
         "single",
         "single",

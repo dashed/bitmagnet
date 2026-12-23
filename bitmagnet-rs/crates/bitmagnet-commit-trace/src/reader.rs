@@ -138,6 +138,22 @@ impl Reader {
         }
     }
 
+    /// Makes the model ready to check many runs.
+    ///
+    /// # Errors
+    ///
+    /// If the model cannot be read.
+    pub fn open(self) -> Result<Checker, String> {
+        let program = self.program()?;
+        let session = Session::open(&program, &Options::default())
+            .map_err(|outcome| format!("{outcome:?}"))?;
+        Ok(Checker {
+            reader: self,
+            program,
+            session,
+        })
+    }
+
     /// The declared fields of the last line, once every line has been found to have them all.
     fn last_state(&self, lines: &[String]) -> Result<Value, (u32, String)> {
         let mut last = Err((1, "the trace has no lines".to_owned()));
@@ -197,6 +213,70 @@ impl Reader {
         let source = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
         spock_types::load_all(&path.display().to_string(), &source, Some(self.model))
             .map_err(|errors| format!("{errors:?}"))
+    }
+}
+
+/// A [`Reader`] whose model is compiled once, where [`Reader::read`] does it for every run. That
+/// takes most of its time, so a campaign of many runs needs this.
+pub struct Checker {
+    reader: Reader,
+    program: Program,
+    session: Session,
+}
+
+impl Checker {
+    /// As [`Reader::read`], which is asked itself about any run that is not simply taken.
+    #[must_use]
+    pub fn read(&mut self, recording: &Recording) -> Verdict {
+        let text = recording.lines.join("\n");
+        let taken = spock_types::trace(&self.program, "the trace", &text)
+            .ok()
+            .and_then(|trace| self.matched(&trace))
+            .filter(|matched| matched.stutters == 0);
+        let last = self.reader.last_state(&recording.lines).ok();
+        match (taken, last) {
+            (Some(matched), Some(last)) if recording.end.as_ref() == Some(&last) => {
+                Verdict::Conforms(matched)
+            }
+            (taken, _) => match self.reader.read(recording) {
+                Verdict::Conforms(_) => {
+                    Verdict::Broken(format!("two answers to one run: not {taken:?}"))
+                }
+                verdict => verdict,
+            },
+        }
+    }
+
+    /// What [`spock_trace`] makes of a trace that the model allows.
+    fn matched(&mut self, trace: &Trace) -> Option<Matched> {
+        let report = self.session.validate(trace);
+        let Outcome::Matches { behavior } = &report.outcome else {
+            return None;
+        };
+        let name = |action: &spock_ir::Action| action.name.clone();
+        let taken = behavior.iter().filter_map(|step| step.state.action);
+        let fields = self.program.state_fields().iter().map(|field| &field.name);
+        let observed = trace.events.iter().flat_map(|event| match &event.state {
+            Seen::Fields(seen) => (fields.clone().zip(seen))
+                .filter(|(_, seen)| !matches!(seen, Seen::Unknown))
+                .map(|(field, _)| field.clone())
+                .collect(),
+            _ => Vec::new(),
+        });
+        Some(Matched {
+            lines: trace.events.len(),
+            most: report.most,
+            stutters: (behavior.iter().skip(1))
+                .filter(|step| step.state.action.is_none() && step.event.is_some())
+                .count(),
+            actions: taken
+                .map(|action| name(&self.program.actions[action.index()]))
+                .collect(),
+            spec_actions: self.program.actions.iter().map(name).collect(),
+            leaf_actions: spock_engine::trace::step_actions(&self.program),
+            observed_fields: observed.collect(),
+            spec_fields: fields.clone().cloned().collect(),
+        })
     }
 }
 
