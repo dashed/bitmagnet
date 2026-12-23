@@ -1,6 +1,6 @@
 //! Disposable-PostgreSQL admission and real-router Torznab parity.
 //!
-//! Seed the Goose-36 database with the Go fixture generator first:
+//! Seed the fully migrated database with the Go fixture generator first:
 //!
 //! ```text
 //! POSTGRES_DSN=postgres://... go test -tags integration -count=1 \
@@ -30,7 +30,7 @@ mod parity_support;
 
 use parity_support::{first_diff, goldens_dir, load_corpus, normalize};
 
-const EXPECTED_GOOSE_VERSION: i64 = 36;
+const EXPECTED_GOOSE_VERSION: i64 = bitmagnet_db::NEWEST_MIGRATION;
 const READER_ROLE: &str = "bitmagnet_torznab_reader_ci";
 macro_rules! fingerprint_sql {
     ($table:literal) => {
@@ -87,15 +87,13 @@ async fn real_pg_router_matches_go_goldens_without_mutation() {
     let before = table_fingerprints(&pool).await;
     let head = admit_pg(&pool, EXPECTED_GOOSE_VERSION)
         .await
-        .expect("Goose 36 database is admitted");
+        .expect("a fully migrated database is admitted");
     assert_eq!(head.version, EXPECTED_GOOSE_VERSION);
 
     assert!(matches!(
         admit_pg(&pool, EXPECTED_GOOSE_VERSION - 1).await,
-        Err(PgAdmissionError::Head(GooseHeadMismatch::Unexpected {
-            required: 35,
-            actual: 36,
-        }))
+        Err(PgAdmissionError::Head(GooseHeadMismatch::Unexpected { required, actual }))
+            if required == EXPECTED_GOOSE_VERSION - 1 && actual == EXPECTED_GOOSE_VERSION
     ));
     assert_goose_mismatch_precedes_listener_bind(&reader_dsn).await;
 
@@ -271,11 +269,17 @@ async fn assert_goose_mismatch_precedes_listener_bind(dsn: &str) {
         .local_addr()
         .expect("reserved listener has an address");
     let output = mismatch_process(dsn, &listen_addr.to_string()).await;
-    assert!(!output.status.success(), "Goose-35 process must fail");
+    assert!(
+        !output.status.success(),
+        "a process that requires an older schema must fail"
+    );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Goose migration head is 36; required version 35"),
+        stderr.contains(&format!(
+            "Goose migration head is {EXPECTED_GOOSE_VERSION}; required version {}",
+            EXPECTED_GOOSE_VERSION - 1
+        )),
         "typed Goose mismatch must be the process failure: {stderr}"
     );
     assert!(
@@ -297,5 +301,5 @@ async fn mismatch_process(dsn: &str, listen_addr: &str) -> Output {
         .arg((EXPECTED_GOOSE_VERSION - 1).to_string())
         .output()
         .await
-        .expect("run Torznab binary against Goose 36")
+        .expect("run Torznab binary against the newest schema")
 }
