@@ -28,6 +28,8 @@ const RECHECKS: Bool;
 const CHANGES: Nat;
 // The worker claims at most one job before `polled`. Only the trace models count this.
 const ONE_JOB_PER_POLL: Bool;
+// Remember every row that a job has had (`rows`). Only the trace models do.
+const KEEP_ROWS: Bool;
 
 // Good: persisted. Refused: a hint or association that is carved out. Flaky: each run may
 // fail it. TooBig: the loader refuses the whole job it is in.
@@ -40,6 +42,14 @@ type Kind =
     | TooBig
     | Clashing
     | Doomed
+
+// What became of a row of queue_jobs. Nothing here makes a row `Missing`: it is what a
+// recorder reports for a row that was there and is gone, so that it can't pass for settled.
+type Row =
+    | Active
+    | Processed
+    | Failed
+    | Missing
 
 type Phase =
     | Idle
@@ -69,6 +79,11 @@ struct State {
     failed_twice: Set<Torrent>,
     // Torrents deleted for what they no longer were. Only a rule reads it.
     wrongly_deleted: Set<Torrent>,
+    // The rows of each fingerprint, oldest first, if KEEP_ROWS.
+    rows: Map<Set<Torrent>, Seq<Row>>,
+    // Torrents whose content is neither what it was before nor what their job should give
+    // them. Nothing here adds one: it is for a recorder to report.
+    misfiled: Set<Torrent>,
 }
 
 impl State {
@@ -94,6 +109,8 @@ impl State {
             claimed: false,
             failed_twice: {},
             wrongly_deleted: {},
+            rows: if KEEP_ROWS { {j -> [Active] for j in jobs} } else { {} },
+            misfiled: {},
         }
     }
 
@@ -115,14 +132,15 @@ impl State {
             claimed: false,
             failed_twice: {},
             wrongly_deleted: {},
+            rows: {},
+            misfiled: {},
         }
     }
 
     action enqueue(self, job: Set<Torrent>) -> State {
         require job != {} && !(job in self.active.keys());
         Self {
-            ..self,
-            active: self.active.update(job, 0),
+            ..self.insert({job}),
             wanted: self.wanted | job,
         }
     }
@@ -137,21 +155,50 @@ impl State {
     }
 
     // INSERT .. ON CONFLICT DO NOTHING, against the rows active now.
-    fn with_jobs(self, jobs: Set<Set<Torrent>>) -> Map<Set<Torrent>, 0..=MAX_RETRIES> {
-        {
-            j -> if j in self.active.keys() {
-                self.active[j]
-            } else {
-                0
-            } for j in self.active.keys() | jobs
+    fn insert(self, jobs: Set<Set<Torrent>>) -> State {
+        let new = jobs - self.active.keys();
+        Self {
+            ..self,
+            active:
+                {j -> if j in new { 0 } else { self.active[j] } for j in self.active.keys() | new},
+            rows:
+                if KEEP_ROWS {
+                    {
+                        j -> if j in new {
+                            self.rows_of(j).push(Active)
+                        } else {
+                            self.rows[j]
+                        } for j in self.rows.keys() | new
+                    }
+                } else {
+                    self.rows
+                },
+        }
+    }
+
+    fn rows_of(self, job: Set<Torrent>) -> Seq<Row> {
+        if job in self.rows.keys() { self.rows[job] } else { [] }
+    }
+
+    // Settles the job's active row, which is its newest: a job gets a row only when it has no
+    // active one.
+    fn end(self, job: Set<Torrent>, row: Row) -> State {
+        Self {
+            ..self,
+            active: self.active.remove(job),
+            rows:
+                if KEEP_ROWS {
+                    self.rows.update(job, self.rows[job].update(self.rows[job].len() - 1, row))
+                } else {
+                    self.rows
+                },
         }
     }
 
     fn fail(self, job: Set<Torrent>) -> State {
         Self {
-            ..self,
+            ..self.end(job, Failed),
             claimed: ONE_JOB_PER_POLL,
-            active: self.active.remove(job),
             phase: Idle,
             failed: self.failed | job,
             failed_twice: self.failed_twice | (self.failed & job),
@@ -191,48 +238,71 @@ impl State {
         } else if SPLIT_IS_ATOMIC {
             // The inserts run first, while the job's own row is still active.
             Self {
-                ..self,
+                ..self.insert(children).end(job, Processed),
                 claimed: ONE_JOB_PER_POLL,
-                active: self.with_jobs(children).remove(job),
             }
         } else {
             Self {
-                ..self,
+                ..self.end(job, Processed),
                 claimed: ONE_JOB_PER_POLL,
-                active: self.active.remove(job),
                 phase: Owed { jobs: children },
             }
         }
     }
 
+    fn refused_alone(self, job: Set<Torrent>) -> Set<Torrent> {
+        {t for t in job if self.kind[t] == Refused}
+    }
+
+    fn flaky(self, job: Set<Torrent>) -> Set<Torrent> {
+        {t for t in job if self.kind[t] == Flaky}
+    }
+
+    // A torrent that is gone is missing when a later run asks for it.
+    fn missing(self, job: Set<Torrent>) -> Set<Torrent> {
+        job & self.deleted
+    }
+
+    fn doomed(self, job: Set<Torrent>) -> Set<Torrent> {
+        {t for t in job - self.deleted if self.kind[t] == Doomed}
+    }
+
+    // The torrents to delete that are no reason to write anything.
+    fn not_work(self, job: Set<Torrent>) -> Set<Torrent> {
+        if DELETES_ALONE { {} } else { self.doomed(job) }
+    }
+
+    // Some of the job can be persisted or deleted. Nothing is written yet.
     action classify(self, job: Set<Torrent>) -> State {
         require self.phase == Idle && job in self.active.keys() && !self.claimed;
         require !self.refused_whole(job);
-        // A deleted torrent is missing when a later run asks for it.
-        let missing = job & self.deleted;
-        let found = job - missing;
-        let refused = {t for t in found if self.kind[t] == Refused};
-        let flaked = one_of({t for t in found if self.kind[t] == Flaky}.subsets());
-        let doomed = {t for t in found if self.kind[t] == Doomed};
-        let bad = missing | refused | flaked;
-        let without_work = if DELETES_ALONE { bad } else { bad | doomed };
-        if without_work == job && bad == {} {
-            // As Go does: processed, with nothing done.
+        let flaked = one_of(self.flaky(job).subsets());
+        let bad = self.missing(job) | self.refused_alone(job) | flaked;
+        require bad | self.not_work(job) != job;
+        Self {
+            ..self,
+            claimed: ONE_JOB_PER_POLL,
+            phase: Classified { job, bad, doomed: self.doomed(job) },
+        }
+    }
+
+    // Nothing of it can be written: the job fails, at once or after its retries. If nothing
+    // failed either, it is processed with nothing done, as in Go.
+    action reject(self, job: Set<Torrent>) -> State {
+        require self.phase == Idle && job in self.active.keys() && !self.claimed;
+        require !self.refused_whole(job);
+        let refused = self.refused_alone(job);
+        let bad = self.missing(job) | refused | self.flaky(job);
+        require bad | self.not_work(job) == job;
+        if bad == {} {
             Self {
-                ..self,
+                ..self.end(job, Processed),
                 claimed: ONE_JOB_PER_POLL,
-                active: self.active.remove(job),
             }
-        } else if without_work == job && refused == bad {
+        } else if bad == refused {
             self.fail(job)
-        } else if without_work == job {
-            self.retry_or_fail(job)
         } else {
-            Self {
-                ..self,
-                claimed: ONE_JOB_PER_POLL,
-                phase: Classified { job, bad, doomed },
-            }
+            self.retry_or_fail(job)
         }
     }
 
@@ -250,11 +320,19 @@ impl State {
     // On a statement of its own, before the persist.
     action publish(self) -> State {
         require let Classified { job, bad, doomed } = self.phase;
-        require PUBLISH_FIRST;
-        let jobs = if bad == {} { {} } else { {bad} };
+        require PUBLISH_FIRST && bad != {} && !(bad in self.active.keys());
+        Self {
+            ..self.insert({bad}),
+            phase: Published { job, bad, doomed },
+        }
+    }
+
+    // Nothing was carved out, or a job for it is waiting already: nothing is written.
+    action publish_nothing(self) -> State {
+        require let Classified { job, bad, doomed } = self.phase;
+        require PUBLISH_FIRST && (bad == {} || bad in self.active.keys());
         Self {
             ..self,
-            active: self.with_jobs(jobs),
             phase: Published { job, bad, doomed },
         }
     }
@@ -293,8 +371,7 @@ impl State {
         require let Persisted { job, bad } = self.phase;
         let left = if PUBLISH_FIRST || bad == {} { Idle } else { Owed { jobs: {bad} } };
         Self {
-            ..self,
-            active: self.active.remove(job),
+            ..self.end(job, Processed),
             phase: left,
         }
     }
@@ -302,17 +379,19 @@ impl State {
     action insert_owed(self) -> State {
         require let Owed { jobs } = self.phase;
         Self {
-            ..self,
-            active: self.with_jobs(jobs),
+            ..self.insert(jobs),
             phase: Idle,
         }
     }
 
-    // A crash, or a settle that fails: the claim rolls back, what was committed stays.
+    // A crash, or a settle that fails: the claim rolls back, what was committed stays. From
+    // Idle, the job was to be split, failed or retried, all in the claim's transaction.
     action crash(self) -> State {
-        require self.phase != Idle && self.crashes < CRASHES;
+        require self.phase != Idle || (self.active != {} && !self.claimed);
+        require self.crashes < CRASHES;
         Self {
             ..self,
+            claimed: ONE_JOB_PER_POLL,
             phase: Idle,
             crashes: self.crashes + 1,
         }
@@ -320,8 +399,13 @@ impl State {
 
     action work(self) -> State {
         any {
-            any job in self.active.keys() { self.split_or_fail(job), self.classify(job) },
+            any job in self.active.keys() {
+                self.split_or_fail(job),
+                self.classify(job),
+                self.reject(job),
+            },
             self.publish(),
+            self.publish_nothing(),
             self.persist(),
             self.settle(),
             self.insert_owed(),
@@ -391,6 +475,33 @@ impl State {
         self.failed_twice == {}
     }
 
+    // `rows` and `active` tell the same story: a job's newest row is active while the job is.
+    fn rows_agree(self) -> Bool {
+        self.active.keys() <= self.rows.keys()
+        && all j in self.rows.keys() {
+            all i in 0..self.rows[j].len() {
+                let newest = i == self.rows[j].len() - 1;
+                self.rows[j][i] != Missing
+                && (self.rows[j][i] == Active) == (newest && j in self.active.keys())
+            }
+        }
+    }
+
+    // What `commits` hides really is invisible.
+    fn hidden_steps_write_nothing(self, next: State) -> Bool {
+        (
+            steps_to(self.publish_nothing(), next)
+            || exists job in self.active.keys() {
+                steps_to(self.classify(job), next)
+            }
+        )
+        ==> self.active == next.active
+        && self.rows == next.rows
+        && self.persisted == next.persisted
+        && self.deleted == next.deleted
+        && self.failed == next.failed
+    }
+
     fn only_for_traces(self) -> Bool {
         false
     }
@@ -423,6 +534,7 @@ model sole_worker {
     const RECHECKS = true;
     const CHANGES = 1;
     const ONE_JOB_PER_POLL = false;
+    const KEEP_ROWS = false;
     init = State::init;
     next = State::next;
     invariants = [
@@ -519,6 +631,22 @@ model no_redo_fails_once {
     expect = ok;
 }
 
+// The bookkeeping that the trace models rely on, with every step explored.
+model rows_agree {
+    ..sole_worker;
+    type Torrent = {t1, t2};
+    const CRASHES = 1;
+    const KEEP_ROWS = true;
+    invariants = [
+        State::rows_agree,
+        State::no_torrent_lost,
+        State::good_torrents_never_fail,
+    ];
+    step_properties = [State::hidden_steps_write_nothing];
+    properties = [];
+    fairness = [];
+}
+
 // What check-traces.sh checks the real worker's runs against. The recorder sees the database
 // between polls, so what the worker does within one is hidden. `spock check` stops at the
 // first states here (`only_for_traces`), which `spock trace` doesn't read.
@@ -526,6 +654,7 @@ model traces {
     ..sole_worker;
     type Torrent = {a, found, local, unknown};
     const ONE_JOB_PER_POLL = true;
+    const KEEP_ROWS = true;
     const CRASHES = 1;
     init = State::empty_queue;
     next = State::traced;
@@ -535,7 +664,9 @@ model traces {
     hidden = [
         State::split_or_fail,
         State::classify,
+        State::reject,
         State::publish,
+        State::publish_nothing,
         State::persist,
         State::settle,
         State::insert_owed,
@@ -543,8 +674,8 @@ model traces {
     ];
 }
 
-// Broken workers, which the recorded runs must not match (check-traces.sh).
-// The models of broken workers have no rules, so that only a mismatch with the run can refuse it.
+// Broken workers, which the recorded runs must not match (check-traces.sh). They have no rules,
+// so that only a mismatch with the run can refuse it.
 // With rules, the broken worker would break one between two lines, whatever the run says.
 model traces_split_a_single_torrent {
     ..traces;
@@ -568,4 +699,16 @@ model traces_deletes_a_changed_torrent {
     ..traces;
     const RECHECKS = false;
     invariants = [];
+}
+
+// The same runs, seen commit by commit (bitmagnet-commit-trace). Each step that writes is a
+// line of its own, and so is a rollback. Only what writes nothing is hidden. A deletion is not
+// covered: the worker can commit it apart from the rest, with the blocking filter, and `persist`
+// is one step. The recorder refuses to record one.
+model commits {
+    ..traces;
+    hidden = [
+        State::classify,
+        State::publish_nothing,
+    ];
 }

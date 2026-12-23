@@ -3,16 +3,19 @@
 # design on purpose, and a known_limit_ one reproduces a documented limit: each must break
 # the one rule that it names. Every other configuration must hold.
 #
+#   check.sh [DIRECTORY SPEC COUNT]    # another specification, with at least COUNT configurations
+#
 # EVERYSTATE names the everystate 0.4.6 binary.
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")"
+cd "${1:-$(dirname "${BASH_SOURCE[0]}")}"
+spec="${2:-WorkerLoop}" least="${3:-12}"
 everystate="${EVERYSTATE:-everystate}"
 failures=0 graded=0
 
 for config in *.cfg; do
   name="${config%.cfg}" status=0
-  output="$("$everystate" -config "$config" -workers 1 -deadlock WorkerLoop.tla 2>&1)" || status=$?
+  output="$("$everystate" -config "$config" -workers 1 -deadlock "$spec.tla" 2>&1)" || status=$?
   rules="$(sed -nE 's/^(INVARIANT|PROPERTY) +//p' "$config")"
   case "$name" in
     bug_* | known_limit_*)
@@ -45,7 +48,7 @@ for config in *.cfg; do
   fi
 done
 
-if ((failures > 0 || graded < 12)); then
-  echo "$failures of $graded failed; at least 12 must be graded"
+if ((failures > 0 || graded < least)); then
+  echo "$failures of $graded failed; at least $least must be graded"
   exit 1
 fi

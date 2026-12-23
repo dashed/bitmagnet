@@ -314,11 +314,11 @@ pub struct ProcessTorrentWorkerConfig {
     /// instead of the explicit flags-on ones
     /// ([`ProcessTorrentAdmission::Organic`]). Ignored without one.
     pub organic_max_priority: Option<i32>,
-    /// With a live materializer and `organic_max_priority`, be the queue's
-    /// only consumer: claim every payload up to that priority, and fail a job
-    /// it cannot process instead of abstaining
-    /// ([`ProcessTorrentAdmission::Sole`]). Off by default; ignored without
-    /// both.
+    /// With a live materializer, be the queue's only consumer: claim every
+    /// payload at every priority, and fail a job it cannot process instead of
+    /// abstaining ([`ProcessTorrentAdmission::Sole`]). Off by default. Without
+    /// a live materializer it is ignored, and beside it
+    /// `organic_max_priority` is.
     pub sole: bool,
     /// How long a timed or shutdown flush may run ([`DEFAULT_FLUSH_TIMEOUT`]).
     pub flush_timeout: Duration,
@@ -527,10 +527,8 @@ impl ProcessTorrentWorker {
             self.config.organic_max_priority,
         ) {
             (false, _) => ProcessTorrentAdmission::FlagsOff,
+            (true, _) if self.config.sole => ProcessTorrentAdmission::Sole,
             (true, None) => ProcessTorrentAdmission::FlagsOffOrOn,
-            (true, Some(max_priority)) if self.config.sole => {
-                ProcessTorrentAdmission::Sole { max_priority }
-            }
             (true, Some(max_priority)) => ProcessTorrentAdmission::Organic { max_priority },
         }
     }
@@ -812,7 +810,7 @@ impl ProcessTorrentWorker {
         admission: ProcessTorrentAdmission,
         notes: &JobNotes,
     ) -> Result<JobVerdict, Refusal> {
-        let sole = matches!(admission, ProcessTorrentAdmission::Sole { .. });
+        let sole = matches!(admission, ProcessTorrentAdmission::Sole);
         // serde ignores a key it does not know, where Go may bind it, so the
         // keys are checked first, under every admission. The queue's only
         // consumer claims any payload, so it checks the whole organic
@@ -1011,7 +1009,7 @@ impl ProcessTorrentWorker {
     }
 
     fn is_sole(&self) -> bool {
-        matches!(self.admission(), ProcessTorrentAdmission::Sole { .. })
+        matches!(self.admission(), ProcessTorrentAdmission::Sole)
     }
 
     /// Count and log `outcome`, and exclude an abstained job. `true` when the
@@ -1436,10 +1434,10 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 /// queue's only consumer; unchanged under any other admission.
 fn redacted_for(admission: ProcessTorrentAdmission, verdict: JobVerdict) -> JobVerdict {
     match (admission, verdict) {
-        (ProcessTorrentAdmission::Sole { .. }, JobVerdict::Fail(error)) => {
+        (ProcessTorrentAdmission::Sole, JobVerdict::Fail(error)) => {
             JobVerdict::Fail(redact_api_key(&error))
         }
-        (ProcessTorrentAdmission::Sole { .. }, JobVerdict::FailNow(error)) => {
+        (ProcessTorrentAdmission::Sole, JobVerdict::FailNow(error)) => {
             JobVerdict::FailNow(redact_api_key(&error))
         }
         (_, verdict) => verdict,
@@ -1714,7 +1712,7 @@ mod tests {
             ProcessTorrentAdmission::FlagsOff,
             ProcessTorrentAdmission::FlagsOffOrOn,
             ProcessTorrentAdmission::Organic { max_priority: 0 },
-            ProcessTorrentAdmission::Sole { max_priority: 0 },
+            ProcessTorrentAdmission::Sole,
         ] {
             for (payload, text) in &refused {
                 match (
@@ -1725,7 +1723,7 @@ mod tests {
                 ) {
                     (
                         Err(Refusal::Fail(AbstainReason::Payload, failed)),
-                        ProcessTorrentAdmission::Sole { .. },
+                        ProcessTorrentAdmission::Sole,
                     ) => {
                         // The queue's only consumer fails it, with the same
                         // cause.
@@ -1740,7 +1738,7 @@ mod tests {
                     }
                     (Err(Refusal::Abstain(AbstainReason::Payload, abstained)), _) => {
                         assert!(
-                            !matches!(admission, ProcessTorrentAdmission::Sole { .. }),
+                            !matches!(admission, ProcessTorrentAdmission::Sole),
                             "{payload}"
                         );
                         assert_eq!(abstained, *text, "{admission:?} {payload}");
@@ -1811,7 +1809,7 @@ mod tests {
     fn only_a_sole_worker_redacts_its_stored_errors() {
         let text = "job failed to process: Get \"http://h/3/x?api_key=k1\": timeout";
         let redacted = "job failed to process: Get \"http://h/3/x?api_key=REDACTED\": timeout";
-        let sole = ProcessTorrentAdmission::Sole { max_priority: 0 };
+        let sole = ProcessTorrentAdmission::Sole;
         for (admission, verdict, expected) in [
             (
                 sole,

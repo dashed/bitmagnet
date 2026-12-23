@@ -1542,20 +1542,39 @@ lead's reading of the owner's decision; the owner can override it):
 - a 401 keeps abstaining (Q3).
 
 **The switch.** `--sole` (`BITMAGNET_PROCESS_TORRENT_WORKER_SOLE`) is off by
-default and requires `--admit-organic` and an explicit organic priority
-bound, which it keeps: `--organic-max-priority 20`, or `2147483647` for no
-bound. Without one the worker refuses to start: the organic default, 0,
-would leave every job above priority 0 with no one to claim it. With it
-the worker's admission is `ProcessTorrentAdmission::Sole { max_priority }`
-(`ProcessTorrentWorkerConfig::sole`); without a live materializer or the
-bound it does nothing. Off, nothing changes: the same claim SQL, the same
+default and requires `--admit-organic`. With it the worker's admission is
+`ProcessTorrentAdmission::Sole` (`ProcessTorrentWorkerConfig::sole`), which
+has no priority bound: a job above one would wait for ever, with no one else
+to claim it (#50). `--organic-max-priority` has no effect beside it, and the
+worker logs a warning. It is still accepted, so that one setting serves this
+image and the older one, which required it. Without a live materializer
+`--sole` does nothing. Off, nothing changes: the same claim SQL, the same
 key-set check, the same abstentions, and stored errors are not rewritten.
 
+**Priorities.** Producers of `process_torrent` jobs use 0 (the DHT crawler, and
+the retry job for a job's failed torrents), 4 or 10 (`process_torrent_batch`,
+and migration 00032 admits no other) and 20 (the importer). The column is an
+`integer` with no constraint, so a row can hold any other value. Beside Go the
+bound leaves those to Go; a sole worker takes them all. Before Go goes off,
+this shows what is waiting, and at which priority:
+
+```sql
+SET default_transaction_read_only = on;
+SET statement_timeout = '20s';
+SELECT queue, status, priority, count(*) AS jobs,
+       count(*) FILTER (WHERE run_after <= now()) AS due, min(created_at) AS oldest
+FROM queue_jobs
+WHERE status IN ('pending', 'retry')
+GROUP BY queue, status, priority ORDER BY queue, status, priority;
+```
+
+It is a look at one moment. What makes the handoff safe is that the last
+consumer has no bound.
+
 **The claim** (`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is the organic claim without
-its payload predicate: the same select list, `priority <= $2` bound,
-exclusion list, `ORDER BY (status = 'retry'), priority, run_after` and
-`FOR UPDATE SKIP LOCKED`. It runs on Go's `queue_jobs_claim_idx` with the
-bound in the `Index Cond` and never reads a payload to choose a row.
+its payload predicate and its bound: the same select list, exclusion list, `ORDER BY (status = 'retry'), priority, run_after` and
+`FOR UPDATE SKIP LOCKED`. It runs on Go's `queue_jobs_claim_idx` and never
+reads a payload to choose a row.
 
 **The payload.** The worker checks the raw payload against the organic
 admission itself (`check_organic_payload`), before serde. It accepts exactly
@@ -1705,7 +1724,7 @@ carved and then once as a failed job, its retry job's. A transient failure
 is not counted in any of them.
 
 Gates:
-- **Unit** (`bitmagnet-queue`): the sole claim is the organic one with the predicate removed, and only the organic and sole admissions bind `priority <= $2`.
+- **Unit** (`bitmagnet-queue`): the sole claim is the organic one with the predicate and the bound removed, and only the organic admission binds `priority <= $2`.
 - **Unit** (`src/writer_plan.rs`):
   - carving sets aside only a hint or association refusal, with its reason and refusal; without it the first such torrent refuses the job, as before; a hash loaded twice is a duplicate however each copy went, and any other refusal still refuses the job;
   - a sole composition of a carved hint, a carved ambiguity, a missing hash and a classifiable torrent persists the one torrent; its ledger is the missing hash, then the carved torrents in request order, and so is its retry job; a job of only carved torrents has no retry job and is `all_carved`, one with a missing hash too is not; a carved torrent must have been requested; the organic and flags-on admissions, and a materializer that cannot serve sole, refuse the job at the hint;
@@ -1720,9 +1739,9 @@ Gates:
   - the loop's sleep, now decided with the poll: a failed poll is followed by the check interval's sleep, as an empty one is, so a 500 ms run at a 200 ms interval over an unreachable database polls at most 3 times.
 - **Unit** (`src/live.rs`): Milestone 8's table under the sole scope: the two 401 cases still abstain, the eight other abstaining cases fail only the torrent with the same error, and the rest are unchanged. Every `ResolveError` is classified both ways.
 - **Unit** (`bitmagnet-tmdb`): the backoff runs 15, 15, 30, 60, 120, 240, 300, 300 s; a failed key check is retried after its backoff and not before, then serves calls; a 401 latches with or without the retry.
-- **Unit** (the binary): `--sole` is off by default, requires `--admit-organic` and an explicit bound, refusing to start without one, keeps the bound (0, 20 or `i32::MAX`), and alone turns on the key-check retry, in the TMDB client's configuration as well (`tmdb_config`, with the base URL). The three sole counters are registered with `--sole` and only with it (`sole_metrics`).
+- **Unit** (the binary): `--sole` is off by default, requires `--admit-organic`, needs no bound and accepts one, and alone turns on the key-check retry, in the TMDB client's configuration as well (`tmdb_config`, with the base URL). The three sole counters are registered with `--sole` and only with it (`sole_metrics`).
 - **Migration-backed** (`tests/worker_pg.rs`):
-  - The sole claim on PostgreSQL 18.6: behind 100,000 rows at priority 30, with bound 20, it scans `queue_jobs_claim_idx` with `priority <= 20` (or `$2`) in the `Index Cond`, no `Sort` and no payload filter, and finds nothing in 9 buffers (custom) or 6 (generic). With 1,024 excluded rows within the bound, 50 buffers. With 20,000 rows within the bound, half of them upper-case, the plan is the same under bound 20 and `2147483647`. The claim takes the row Go would, whatever its payload; the organic claim skips it.
+  - The sole claim on PostgreSQL 16.16: behind 100,000 rows at priority 30, it takes the first in 9 buffers (custom) or 6 (generic). It scans `queue_jobs_claim_idx` with the queue alone in the `Index Cond`, no `Sort` and no payload filter. With 1,024 excluded rows before them, 49 buffers. With 20,000 rows at priority 0, half of them upper-case, the plan is the same. The claim takes the row Go would, whatever its payload or priority; the organic claim skips it.
   - Over Milestone 9's 181 payload variants, `check_organic_payload` agrees with `ORGANIC_PAYLOAD_PREDICATE` on every one (33 admitted), and the sole claim takes all 181.
   - Unsupported payloads: an upper-case and a `0x` hash, 101 and 0 hashes, an extra key, a custom workflow, an extra flag, a non-boolean flag and `ClassifyMode` 2. The organic worker claims none of them. The sole worker fails each at once with its field, retries 0, and a retry row with retries left fails too. Counts: `failed` 10 and `unsupported`/`payload` 10; no TMDB request, no write, no new job.
   - Deterministic abstentions, one torrent each: a hint Go's scan rejects, and two reusable associations. The organic worker abstains each and leaves the row as it was; the sole worker carves the torrent out and fails the job at once with its reason and refusal. Counts: failed `deterministic` `hint` and `ambiguous` 1 each; no TMDB request, no write, no new job.
@@ -1748,7 +1767,7 @@ Gates:
   - a republished job keeping the job's priority;
   - the split's inserts outside the claim transaction, dropped, or without `ON CONFLICT DO NOTHING`; the job left unsettled; a split not counted.
 - **Mutations**, the rest of sole: 27; 26 killed:
-  - the sole claim keeps the payload predicate, or has no bound;
+  - the sole claim keeps the payload predicate, or (since #50) a bound;
   - `FailNow` takes the retry path;
   - the worker ignores `sole`;
   - the sole worker checks only the key set;
@@ -1778,7 +1797,7 @@ Known limits:
 low issues, and three surviving mutants that were not equivalent. As the
 lead decided:
 - **A 401 backlog could spin the loop (medium).** With Go off, an abstention chained straight to the next claim, and past `max_excluded` the list evicted rows the next claim took again, so the claims cycled without end and never reached the rows behind. Under sole an exclusion now lasts for the process and a full list idles instead (see "A 401" above).
-- **`--sole` took the organic default bound, 0 (low).** It now refuses to start without an explicit `--organic-max-priority` (see "The switch").
+- **`--sole` took the organic default bound, 0 (low).** It then refused to start without an explicit `--organic-max-priority`. Since #50 it has no bound (see "The switch").
 - **A panic's text was stored unredacted (low).** The queue built `job handler panicked: <message>` after the worker's redaction. The worker now catches the panic itself (see "Redaction").
 - **A redo after a failed settle can carve twice (low).** As in Go; no change, recorded as a known limit above.
 - **Surviving mutants.** The TMDB configuration and the sole counters were wired inside `main()`: they are now `tmdb_config` and `sole_metrics`, and tested. The split counter's `reason` had no test with `conflict`: first a NaN split did it, end to end, and since the NaN fix (below) a unit test does. The fourth survivor, a disabled client that does not latch, is equivalent.

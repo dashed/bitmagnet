@@ -23,6 +23,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
+	"github.com/bitmagnet-io/bitmagnet/internal/spockdrive"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -39,16 +40,30 @@ const (
 	// Starts each line that the Rust worker's driver writes.
 	bothRustReply = "@beside-go "
 	bothTimeout   = 30 * time.Second
+	// One side's connections. Another run on the same server has a database of its own.
+	bothConnections = " FROM pg_stat_activity WHERE datname = current_database() AND application_name = ?"
 )
 
-// Ways to misconfigure a worker on purpose, for the tests that must fail.
 const (
-	bothFaithful          = "faithful"
+	// Where a run starts: the worker beside Go, or alone. Or with the steps of same_torrent.spock.
+	bothBesideGo    = "beside-go"
+	bothSole        = "sole"
+	bothSameTorrent = "same-torrent"
+	// Ways to misconfigure a worker on purpose, for the tests that must fail.
 	bothShortLag          = "short-lag"
 	bothHighPriorityBound = "high-priority-bound"
 	bothForgetsRefusals   = "forgets-refusals"
-	// Not a mistake: the steps of same_torrent.spock.
-	bothSameTorrent = "same-torrent"
+	bothIgnoresSole       = "ignores-sole"
+	bothIgnoresOff        = "ignores-off"
+)
+
+// Mode and Admission in both_workers.spock.
+const (
+	bothModeActive        = "Active"
+	bothModeStandby       = "Standby"
+	bothModeOff           = "Off"
+	bothAdmissionBesideGo = "BesideGo"
+	bothAdmissionSole     = "Sole"
 )
 
 // ProcessTorrent is Go's real process_torrent handler, and a payload that asks it for one torrent.
@@ -65,14 +80,20 @@ var NewProcessTorrent func(t *testing.T, dsn string, askedTmdb func()) ProcessTo
 // TestSpockDriveBoth isn't a test of its own. `spock test` starts it through
 // docs/dev/rust-rewrite/spec/drive-both-workers.sh and names the steps of both_workers.spock.
 func TestSpockDriveBoth(t *testing.T) {
-	variant := os.Getenv("SPOCK_DRIVE_BOTH")
+	start, mistake := os.Getenv("SPOCK_DRIVE_BOTH"), os.Getenv("SPOCK_DRIVE_BOTH_MISTAKE")
 
-	switch variant {
+	switch start {
 	case "":
 		t.Skip("SPOCK_DRIVE_BOTH not set, run by spock test")
-	case bothFaithful, bothShortLag, bothHighPriorityBound, bothForgetsRefusals, bothSameTorrent:
+	case bothBesideGo, bothSole, bothSameTorrent:
 	default:
-		t.Fatalf("unknown SPOCK_DRIVE_BOTH %q", variant)
+		t.Fatalf("unknown SPOCK_DRIVE_BOTH %q", start)
+	}
+
+	switch mistake {
+	case "", bothShortLag, bothHighPriorityBound, bothForgetsRefusals, bothIgnoresSole, bothIgnoresOff:
+	default:
+		t.Fatalf("unknown SPOCK_DRIVE_BOTH_MISTAKE %q", mistake)
 	}
 
 	query := newIntegrationQuery(t)
@@ -83,12 +104,13 @@ func TestSpockDriveBoth(t *testing.T) {
 	}
 
 	d := &bothDrive{
-		variant: variant,
+		start:   start,
+		mistake: mistake,
 		db:      query.QueueJob.UnderlyingDB(),
 		goSide:  &goSide{claims: openDriveQuery(t, driveDSN(t, name, bothGoClaims))},
-		rust:    &rustSide{variant: variant, dsn: driveDSN(t, name, bothRust)},
+		rust:    &rustSide{mistake: mistake, dsn: driveDSN(t, name, bothRust)},
 	}
-	d.goSide.pausesAtTmdb = variant == bothSameTorrent
+	d.goSide.pausesAtTmdb = start == bothSameTorrent
 	d.goSide.work = NewProcessTorrent(t, driveDSN(t, name, "drive-go-work"), d.goSide.askedTmdb)
 
 	defer func() {
@@ -99,13 +121,13 @@ func TestSpockDriveBoth(t *testing.T) {
 		d.rust.kill()
 	}()
 
-	if variant == bothSameTorrent {
-		serveDrive(t, (&sameTorrentDrive{d}).answer)
+	if start == bothSameTorrent {
+		spockdrive.Serve(t, (&sameTorrentDrive{d}).answer)
 
 		return
 	}
 
-	serveDrive(t, d.answer)
+	spockdrive.Serve(t, d.answer)
 }
 
 func driveDSN(t *testing.T, database, application string) string {
@@ -143,23 +165,28 @@ func openDriveQuery(t *testing.T, dsn string) *dao.Query {
 
 // bothDrive is one queue with its two real consumers, and the passing of time.
 type bothDrive struct {
-	variant string
+	start   string
+	mistake string
 	db      *gorm.DB
 	goSide  *goSide
 	rust    *rustSide
 
-	mode    string
+	// What the deployment asks of each side, and how often that changed.
+	mode      string
+	admission string
+	moves     int
+
 	refused map[string]bool
 	settles map[string][]string
 }
 
-func (d *bothDrive) answer(request driveRequest) (map[string]any, error) {
+func (d *bothDrive) answer(request spockdrive.Request) (map[string]any, error) {
 	var err error
 
 	switch request.Op {
-	case driveReset:
+	case spockdrive.Reset:
 		err = d.reset()
-	case driveStep:
+	case spockdrive.Step:
 		err = d.step(request.Action, request.Args)
 	default:
 		err = fmt.Errorf("unknown op %q", request.Op)
@@ -186,7 +213,17 @@ func (d *bothDrive) reset() error {
 
 	d.refused, d.settles = map[string]bool{}, map[string][]string{}
 
-	return d.goRestarts("Active")
+	d.moves = 0
+
+	if d.start == bothSole {
+		d.rustRestarts(bothAdmissionSole)
+
+		return d.goRestarts(bothModeOff)
+	}
+
+	d.rustRestarts(bothAdmissionBesideGo)
+
+	return d.goRestarts(bothModeActive)
 }
 
 // stop leaves no worker in the middle of a job, wherever the last run ended. It also has to work
@@ -217,7 +254,7 @@ func (d *bothDrive) step(action string, args []json.RawMessage) error {
 			due, hasTorrent bool
 		)
 
-		if err := unmarshalArgs(args, &job, &priority, &due, &hasTorrent); err != nil {
+		if err := spockdrive.Args(args, &job, &priority, &due, &hasTorrent); err != nil {
 			return err
 		}
 
@@ -230,7 +267,7 @@ func (d *bothDrive) step(action string, args []json.RawMessage) error {
 		return d.enqueue(job, priority, due)
 	case "torrent_arrives":
 		var job string
-		if err := unmarshalArgs(args, &job); err != nil {
+		if err := spockdrive.Args(args, &job); err != nil {
 			return err
 		}
 
@@ -245,11 +282,29 @@ func (d *bothDrive) step(action string, args []json.RawMessage) error {
 		return d.withWorks(args, d.goLosesItsClaim)
 	case "go_restarts":
 		var mode string
-		if err := unmarshalArgs(args, &mode); err != nil {
+		if err := spockdrive.Args(args, &mode); err != nil {
 			return err
 		}
 
 		return d.goRestarts(mode)
+	case "switch_go":
+		var to string
+		if err := spockdrive.Args(args, &to); err != nil {
+			return err
+		}
+
+		d.moves++
+
+		return d.goRestarts(to)
+	case "switch_rust":
+		var to string
+		if err := spockdrive.Args(args, &to); err != nil {
+			return err
+		}
+
+		d.moves++
+
+		return d.switchRust(to)
 	case "rust_polls":
 		return d.rustAnswers("poll")
 	case "rust_finishes":
@@ -265,7 +320,7 @@ func (d *bothDrive) step(action string, args []json.RawMessage) error {
 
 func (*bothDrive) withWorks(args []json.RawMessage, step func(bool) error) error {
 	var works bool
-	if err := unmarshalArgs(args, &works); err != nil {
+	if err := spockdrive.Args(args, &works); err != nil {
 		return err
 	}
 
@@ -274,17 +329,47 @@ func (*bothDrive) withWorks(args []json.RawMessage, step func(bool) error) error
 
 func (d *bothDrive) goRestarts(mode string) error {
 	config := NewDefaultConfig()
-	if mode == "Standby" {
+
+	switch {
+	case mode == bothModeStandby:
 		config.StandbyQueues = []string{driveQueue}
+	case mode == bothModeOff && d.mistake != bothIgnoresOff:
+		config.DisabledQueues = []string{driveQueue}
 	}
 
-	if d.variant == bothShortLag {
+	if d.mistake == bothShortLag {
 		config.StandbyLag -= driveTick
 	}
 
 	d.mode = mode
 
 	return d.goSide.restart(config)
+}
+
+// switchRust replaces the worker, whatever it is doing.
+func (d *bothDrive) switchRust(admission string) error {
+	if d.rust.held {
+		if err := d.rustIsKilled(); err != nil {
+			return err
+		}
+	}
+
+	d.refused = map[string]bool{}
+	d.rustRestarts(admission)
+
+	return nil
+}
+
+// rustRestarts changes the worker's admission. A process that has it already can stay.
+func (d *bothDrive) rustRestarts(admission string) {
+	d.admission = admission
+
+	sole := admission == bothAdmissionSole && d.mistake != bothIgnoresSole
+	if sole != d.rust.sole {
+		d.rust.kill()
+	}
+
+	d.rust.sole = sole
 }
 
 func (d *bothDrive) goFinishes(works bool) error {
@@ -354,7 +439,7 @@ func (d *bothDrive) killRust() error {
 	d.rust.kill()
 	clear(d.refused)
 
-	return d.awaitNone("SELECT count(*) FROM pg_stat_activity WHERE application_name = ?", bothRust)
+	return d.awaitNone("SELECT count(*)"+bothConnections, bothRust)
 }
 
 // rustAnswers sends the worker a command and notes what it says became of the job. What happens
@@ -404,7 +489,7 @@ func (d *bothDrive) rustAnswers(command string, before ...func() error) error {
 func (d *bothDrive) breakClaim(application string) error {
 	var broken int64
 
-	const open = "FROM pg_stat_activity WHERE application_name = ? AND state = 'idle in transaction'"
+	const open = bothConnections + " AND state = 'idle in transaction'"
 	if err := d.db.Raw("SELECT count(pg_terminate_backend(pid)) "+open, application).Scan(&broken).Error; err != nil {
 		return err
 	}
@@ -631,6 +716,8 @@ func (d *bothDrive) state() (map[string]any, error) {
 
 	return map[string]any{
 		"mode":       d.mode,
+		"admission":  d.admission,
+		"moves":      d.moves,
 		"status":     status,
 		"priority":   priority,
 		"retries":    retries,
@@ -648,9 +735,10 @@ func (d *bothDrive) state() (map[string]any, error) {
 // goSide is Go's queue server with its real handler. It waits for the driver before it works, or
 // at its first request to TMDB, when it has read the torrent and has written nothing.
 type goSide struct {
-	claims       *dao.Query
-	work         ProcessTorrent
-	handler      serverHandler
+	claims *dao.Query
+	work   ProcessTorrent
+	// Go polls nothing for a disabled queue, since it has no handler then.
+	handler      *serverHandler
 	pausesAtTmdb bool
 	// The job that runs and has not asked TMDB for anything yet.
 	unpaused atomic.Pointer[string]
@@ -666,8 +754,7 @@ type goSide struct {
 func (g *goSide) restart(config Config) error {
 	g.entered, g.works, g.done = make(chan string), make(chan bool), make(chan error, 1)
 
-	var err error
-	g.handler, err = driveServerHandler(g.claims, config, []RegisteredHandler{{
+	handlers, err := driveServerHandlers(g.claims, config, []RegisteredHandler{{
 		Name: driveQueue,
 		Handler: lazy.New(func() (handler.Handler, error) {
 			return handler.New(driveQueue, func(ctx context.Context, job model.QueueJob) error {
@@ -687,8 +774,16 @@ func (g *goSide) restart(config Config) error {
 			}), nil
 		}),
 	}}, newJobsClaimedTotal())
+	if err != nil {
+		return err
+	}
 
-	return err
+	g.handler = nil
+	if len(handlers) > 0 {
+		g.handler = &handlers[0]
+	}
+
+	return nil
 }
 
 func (g *goSide) askedTmdb() {
@@ -699,6 +794,10 @@ func (g *goSide) askedTmdb() {
 }
 
 func (g *goSide) poll() error {
+	if g.handler == nil {
+		return nil
+	}
+
 	go func() {
 		_, _, err := g.handler.handleJob(context.Background())
 		g.done <- err
@@ -730,8 +829,9 @@ func (g *goSide) finish(works bool) error {
 
 // rustSide is the process that runs the real worker: tests/worker_pg/beside_go.rs.
 type rustSide struct {
-	variant string
+	mistake string
 	dsn     string
+	sole    bool
 
 	process *exec.Cmd
 	in      io.WriteCloser
@@ -750,7 +850,7 @@ type rustReply struct {
 func (r *rustSide) start() error {
 	maxPriority, maxExcluded := bothMaxPriority, 1_024
 
-	switch r.variant {
+	switch r.mistake {
 	case bothHighPriorityBound:
 		maxPriority++
 	case bothForgetsRefusals:
@@ -765,6 +865,7 @@ func (r *rustSide) start() error {
 		"BITMAGNET_BESIDE_GO_DATABASE_URL="+r.dsn,
 		fmt.Sprintf("BITMAGNET_BESIDE_GO_MAX_PRIORITY=%d", maxPriority),
 		fmt.Sprintf("BITMAGNET_BESIDE_GO_MAX_EXCLUDED=%d", maxExcluded),
+		fmt.Sprintf("BITMAGNET_BESIDE_GO_SOLE=%t", r.sole),
 	)
 	r.process.Stderr = os.Stderr
 

@@ -183,7 +183,7 @@ async fn a_deletion_does_not_depend_on_the_other_torrents_of_its_job() {
                 .await;
             }
             let id = enqueue_raw_at(&pool, &payload(&job), 10).await;
-            let worker = sole_worker(&pool, &half_broken_tmdb(), 20);
+            let worker = sole_worker(&pool, &half_broken_tmdb());
             worker.run_once().await.expect("run the job");
 
             let seeded = [HASH_A, HASH_DOOMED, HASH_LOCAL, HASH_FOUND, HASH_UNKNOWN];
@@ -263,7 +263,7 @@ async fn a_failed_deletion_is_tried_again_and_then_reported() {
     for recovers in [true, false] {
         seed_with_doomed(&pool).await;
         let id = enqueue_raw_at(&pool, &payload(&[HASH_DOOMED]), 10).await;
-        let worker = sole_worker(&pool, &half_broken_tmdb(), 20);
+        let worker = sole_worker(&pool, &half_broken_tmdb());
         refuse(&pool, "DELETE ON torrents", "true").await;
         for (retries, status) in [(0, "retry"), (1, "retry"), (2, "failed")] {
             worker.run_once().await.expect("run the job");
@@ -366,7 +366,7 @@ async fn a_torrent_that_changed_since_it_was_read_is_not_deleted() {
             seed_with_doomed(&pool).await;
             let job = [&[HASH_DOOMED], neighbours].concat();
             let id = enqueue_raw_at(&pool, &payload(&job), 10).await;
-            let worker = sole_worker(&pool, &half_broken_tmdb(), 20);
+            let worker = sole_worker(&pool, &half_broken_tmdb());
 
             // The worker's snapshot is older than its wait for this lock.
             let mut hold = outside.begin().await.expect("begin the lock holder");
@@ -434,7 +434,7 @@ async fn deletions_follow_the_model_of_sole_mode() {
             let mut trace = SpecTrace::start(&pool, name, &kinds).await;
             enqueue_raw_at(&pool, &payload(job), 10).await;
             trace.enqueued(&pool).await;
-            let worker = sole_worker(&pool, &half_broken_tmdb(), 20);
+            let worker = sole_worker(&pool, &half_broken_tmdb());
             worker.run_once().await.expect("run the job");
             trace.polled(&pool).await;
             assert_eq!(left(HASH_A).await, DELETED, "{name}");
@@ -449,7 +449,7 @@ async fn deletions_follow_the_model_of_sole_mode() {
     let mut trace = SpecTrace::start(&pool, "delete-changed", &[(HASH_A, "Doomed")]).await;
     let id = enqueue_raw_at(&pool, &payload(&[HASH_A]), 10).await;
     trace.enqueued(&pool).await;
-    let worker = sole_worker(&pool, &half_broken_tmdb(), 20);
+    let worker = sole_worker(&pool, &half_broken_tmdb());
     let outside = connect().await;
     let mut hold = outside.begin().await.expect("begin the lock holder");
     sqlx::query("LOCK TABLE torrent_hints IN ACCESS EXCLUSIVE MODE")
@@ -466,7 +466,7 @@ async fn deletions_follow_the_model_of_sole_mode() {
         .execute(&outside)
         .await
         .expect("rename the torrent");
-        trace.changed(HASH_A);
+        trace.changed(&outside, HASH_A).await;
         hold.commit().await.expect("release the worker");
     };
     let (ran, ()) = tokio::join!(worker.run_once(), write);
@@ -485,7 +485,7 @@ async fn deletions_follow_the_model_of_sole_mode() {
     let id = enqueue_raw_at(&pool, &payload(&[HASH_A]), 10).await;
     trace.enqueued(&pool).await;
     refuse(&pool, "UPDATE ON queue_jobs", "NEW.status = 'processed'").await;
-    let worker = sole_worker(&pool, &half_broken_tmdb(), 20);
+    let worker = sole_worker(&pool, &half_broken_tmdb());
     let settled = worker.run_once().await;
     allow(&pool).await;
     settled.expect_err("the settle fails");
@@ -580,7 +580,7 @@ async fn ends_wrong(torrents: &Grouping) -> Vec<String> {
         &pool,
         &half_broken_tmdb(),
         1,
-        sole_config(20),
+        sole_config(),
         None,
         blocked.clone(),
     );

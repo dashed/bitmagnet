@@ -298,7 +298,6 @@ impl Drive {
             )?,
             Arc::new(manager.clone()),
             ProcessTorrentWorkerConfig {
-                organic_max_priority: Some(20),
                 sole: true,
                 ..ProcessTorrentWorkerConfig::default()
             },
@@ -607,6 +606,7 @@ impl Drive {
         let waits: Option<String> = sqlx::query_scalar(
             "SELECT l.locktype FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
              WHERE NOT l.granted AND a.application_name = $1 AND a.datname = current_database() \
+             AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
              AND (l.locktype = 'advisory' OR l.relation = 'torrent_hints'::regclass) LIMIT 1",
         )
         .bind(WORKER)

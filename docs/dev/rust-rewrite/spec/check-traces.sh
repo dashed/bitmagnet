@@ -45,6 +45,15 @@ check traces_delete_needs_a_neighbour delete-beside-good matches
 check traces_deletes_a_changed_torrent delete-changed refused
 check traces_deletes_a_changed_torrent delete-alone matches
 
+# The runs of worker_pg/committed_effects.rs, which have a line for each commit. The last three
+# are of workers made to lose or misplace a row.
+for run in split rollback refusal lost-reply to-spoil; do
+  check commits "sole_settlement/commits-$run" matches
+done
+check commits sole_settlement/commits-missing-parent refused
+check commits sole_settlement/commits-missing-child refused
+check commits sole_settlement/commits-wrong-association refused
+
 if ((failures > 0)); then
   echo "$failures failed"
   exit 1
