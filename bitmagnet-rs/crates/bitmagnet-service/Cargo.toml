@@ -1,0 +1,21 @@
+[package]
+name = "bitmagnet-service"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# What the web UI can ask, as functions from a typed request to a typed answer. Neither HTTP nor
+# GraphQL belongs here: a transport depends on this crate, never the other way round.
+[dependencies]
+bitmagnet-db = { path = "../bitmagnet-db" }
+bitmagnet-model = { path = "../bitmagnet-model" }
+bitmagnet-proto = { path = "../bitmagnet-proto" }
+bitmagnet-search-query = { path = "../bitmagnet-search-query" }
+bitmagnet-search-serve = { path = "../bitmagnet-search-serve" }
+async-trait = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true, features = ["transport"] }
+
+[lints]
+workspace = true

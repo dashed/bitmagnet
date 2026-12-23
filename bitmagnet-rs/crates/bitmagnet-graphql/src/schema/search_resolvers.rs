@@ -1,10 +1,14 @@
 //! Resolver routing, input shaping, and result transformation.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 
 use async_graphql::{Context, Error, MaybeUndefined, Result, ID};
 use bitmagnet_model::{file_extension_from_path, ContentType as ModelContentType};
+use bitmagnet_service::present::{bytes_hex, episodes_label, magnet_uri, natural_cmp};
+use bitmagnet_service::torrents::{
+    refine_only_query_options, search_torrents, TorrentQuery, DEFAULT_AGGREGATION_BUDGET,
+    DEFAULT_PAGE_SIZE, MAX_PATH_SEARCH_LIMIT,
+};
 use chrono::{DateTime as ChronoDateTime, SecondsFormat, Utc};
 
 use super::enums::{
@@ -26,14 +30,11 @@ use super::objects::{
 use super::scalars::{DateTime, Hash20, Hash32, Year};
 use super::search::{
     self, Criteria, FacetRequest, FileFacetsRequest, FilePathTypeaheadRequest, FileRowSort,
-    FileRowsResult, FileSearchRequest, Filters, HydrateOptions, OrderDirection, QueryOptions,
-    SearchBuildConfig, SearchRequest, SearchResult, SearchResultItem, SearchRuntime,
-    SearchRuntimeData, TorrentContentFacet, TorrentContentOrder, TorrentContentOrderField,
+    FileRowsResult, FileSearchRequest, Filters, OrderDirection, SearchResult, SearchResultItem,
+    SearchRuntime, SearchRuntimeData, TorrentContentFacet, TorrentContentOrder,
+    TorrentContentOrderField,
 };
 
-const DEFAULT_PAGE_SIZE: u32 = 10;
-const DEFAULT_AGGREGATION_BUDGET: f64 = 5_000.0;
-const MAX_PATH_SEARCH_LIMIT: u32 = 200;
 const FILE_SEARCH_DEFAULT_LIMIT: u32 = 20;
 const FILE_SEARCH_MAX_LIMIT: u32 = 100;
 const TYPEAHEAD_DEFAULT_LIMIT: u32 = 10;
@@ -44,17 +45,6 @@ const TYPEAHEAD_MIN_PREFIX_CHARS: usize = 2;
 const MAX_EXTENSIONS: usize = 64;
 const MAX_EXTENSION_CHARS: usize = 32;
 const ZERO_DATETIME: &str = "0001-01-01T00:00:00Z";
-
-struct SearchPlan {
-    has_query_string: bool,
-    query: String,
-    order_is_pathsearch_eligible: bool,
-    filters: Filters,
-    pg: SearchRequest,
-    composer: QueryOptions,
-    path_limit: u32,
-    offset: u32,
-}
 
 pub(super) async fn search(
     ctx: &Context<'_>,
@@ -75,32 +65,7 @@ async fn search_with_runtime(
     input: TorrentContentSearchQueryInput,
     include_files: bool,
 ) -> Result<TorrentContentSearchResult> {
-    let mut plan = build_search_plan(&input, runtime.search_build_config())?;
-    plan.composer.retain_refine_files = include_files;
-
-    if runtime.typeahead_enabled()
-        && plan.has_query_string
-        && runtime.eligible(&plan.query)
-        && plan.order_is_pathsearch_eligible
-        && runtime.healthy()
-    {
-        let (result, served) = runtime
-            .torrent_content(
-                plan.filters,
-                plan.composer,
-                plan.path_limit,
-                plan.offset,
-                Vec::new(),
-            )
-            .await
-            .map_err(backend_error)?;
-        if served {
-            return map_search_result(result, include_files);
-        }
-    }
-
-    let result = runtime
-        .pg_torrent_content(plan.pg)
+    let result = search_torrents(runtime, torrent_query(&input)?, include_files)
         .await
         .map_err(backend_error)?;
     map_search_result(result, include_files)
@@ -326,165 +291,24 @@ fn backend_error(error: search::Error) -> Error {
     Error::new(error.to_string())
 }
 
-fn build_search_plan(
-    input: &TorrentContentSearchQueryInput,
-    build: SearchBuildConfig,
-) -> Result<SearchPlan> {
+fn torrent_query(input: &TorrentContentSearchQueryInput) -> Result<TorrentQuery> {
     let has_query_string = input.query_string.is_value();
-    let query = input.query_string.value().cloned().unwrap_or_default();
-    let order = resolved_order(input, has_query_string);
-    let order_is_pathsearch_eligible = input
-        .order_by
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .all(|order| order.field == TorrentContentOrderByField::Relevance);
-    let facets = resolved_facets(input.facets.value())?;
-    let filter = resolved_filter(input)?;
-    let limit_is_explicit = input.limit.is_value();
     let limit = optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(DEFAULT_PAGE_SIZE);
-    let offset = search_page_offset(input, limit_is_explicit, limit)?;
-    let aggregation_budget = input
-        .aggregation_budget
-        .value()
-        .copied()
-        .unwrap_or(DEFAULT_AGGREGATION_BUDGET);
-    let total_count = input.total_count.value().copied().unwrap_or(false);
-    let has_next_page = input.has_next_page.value().copied().unwrap_or(false);
-
-    let mut pg_order = order.clone();
-    if build.popularity_sort_default
-        && has_query_string
-        && pg_order.len() == 1
-        && pg_order[0].field == TorrentContentOrderField::Relevance
-    {
-        pg_order = vec![TorrentContentOrder {
-            field: TorrentContentOrderField::Seeders,
-            direction: OrderDirection::Descending,
-        }];
-    }
-
-    let pg = SearchRequest {
-        options: search::SearchOptions {
-            query: has_query_string.then(|| query.clone()),
-            filter: filter.clone(),
-            order: pg_order,
-            facets: facets.clone(),
-            limit: Some(limit),
-            offset,
-            total_count,
-            has_next_page,
-            aggregation_budget,
-        },
-        build,
-        hydrate: HydrateOptions {
-            torrent: true,
-            content: true,
-            files_data: false,
-        },
-    };
-
-    let composer = composer_query_options(filter, order, facets, build);
-    Ok(SearchPlan {
-        has_query_string,
-        query: query.clone(),
-        order_is_pathsearch_eligible,
-        filters: Filters {
-            query,
-            extensions: pathsearch_extensions(input.facets.value()),
-            min_size: 0,
-            max_size: 0,
-        },
-        pg,
-        composer,
-        path_limit: limit.min(MAX_PATH_SEARCH_LIMIT),
-        offset,
+    Ok(TorrentQuery {
+        text: input.query_string.value().cloned(),
+        order: resolved_order(input, has_query_string),
+        facets: resolved_facets(input.facets.value())?,
+        filter: resolved_filter(input)?,
+        limit,
+        offset: search_page_offset(input, input.limit.is_value(), limit)?,
+        total_count: input.total_count.value().copied().unwrap_or(false),
+        has_next_page: input.has_next_page.value().copied().unwrap_or(false),
+        aggregation_budget: input
+            .aggregation_budget
+            .value()
+            .copied()
+            .unwrap_or(DEFAULT_AGGREGATION_BUDGET),
     })
-}
-
-fn composer_query_options(
-    filter: Option<Criteria>,
-    order: Vec<TorrentContentOrder>,
-    facets: Vec<FacetRequest>,
-    build: SearchBuildConfig,
-) -> QueryOptions {
-    let base = search::SearchOptions {
-        query: None,
-        filter,
-        order,
-        facets: facets.clone(),
-        limit: None,
-        offset: 0,
-        total_count: false,
-        has_next_page: false,
-        aggregation_budget: DEFAULT_AGGREGATION_BUDGET,
-    };
-    let refine_facets = facets
-        .iter()
-        .cloned()
-        .map(|mut facet| {
-            facet.aggregate = false;
-            facet
-        })
-        .collect();
-
-    let combined = SearchRequest {
-        options: base.clone(),
-        build,
-        hydrate: HydrateOptions {
-            torrent: true,
-            content: true,
-            files_data: true,
-        },
-    };
-    let mut refine_options = base.clone();
-    refine_options.facets = refine_facets;
-    let refine = SearchRequest {
-        options: refine_options,
-        build,
-        hydrate: combined.hydrate,
-    };
-    let mut agg_options = base;
-    agg_options.order = Vec::new();
-    let agg = SearchRequest {
-        options: agg_options,
-        build,
-        hydrate: HydrateOptions::default(),
-    };
-    QueryOptions {
-        combined,
-        refine: Some(refine),
-        agg,
-        retain_refine_files: false,
-    }
-}
-
-fn refine_only_query_options(build: SearchBuildConfig) -> QueryOptions {
-    let request = SearchRequest {
-        options: search::SearchOptions {
-            limit: None,
-            ..search::SearchOptions::default()
-        },
-        build,
-        hydrate: HydrateOptions {
-            torrent: true,
-            content: true,
-            files_data: true,
-        },
-    };
-    QueryOptions {
-        combined: request.clone(),
-        refine: Some(request),
-        agg: SearchRequest {
-            options: search::SearchOptions {
-                limit: None,
-                ..search::SearchOptions::default()
-            },
-            build,
-            hydrate: HydrateOptions::default(),
-        },
-        retain_refine_files: false,
-    }
 }
 
 fn resolved_order(
@@ -697,17 +521,6 @@ fn facet_logic(logic: &MaybeUndefined<GraphqlFacetLogic>) -> Option<search::Face
         GraphqlFacetLogic::And => search::FacetLogic::And,
         GraphqlFacetLogic::Or => search::FacetLogic::Or,
     })
-}
-
-fn pathsearch_extensions(input: Option<&TorrentContentFacetsInput>) -> Vec<String> {
-    input
-        .and_then(|facets| facets.torrent_file_type.value())
-        .and_then(|facet| facet.filter.as_ref())
-        .into_iter()
-        .flatten()
-        .flat_map(|file_type| file_type_extensions(*file_type).iter().copied())
-        .map(str::to_owned)
-        .collect()
 }
 
 fn search_page_offset(
@@ -1282,48 +1095,6 @@ fn map_non_null_string_agg<O>(
     Ok(Some(values.into_iter().map(|(value, _)| value).collect()))
 }
 
-fn natural_cmp(left: &str, right: &str) -> Ordering {
-    let mut left = left.chars().peekable();
-    let mut right = right.chars().peekable();
-    loop {
-        match (left.peek(), right.peek()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(a), Some(b)) if a.is_ascii_digit() && b.is_ascii_digit() => {
-                let a = take_digit_run(&mut left);
-                let b = take_digit_run(&mut right);
-                let a_trimmed = a.trim_start_matches('0');
-                let b_trimmed = b.trim_start_matches('0');
-                let order = a_trimmed
-                    .len()
-                    .cmp(&b_trimmed.len())
-                    .then_with(|| a_trimmed.cmp(b_trimmed))
-                    .then_with(|| a.len().cmp(&b.len()));
-                if order != Ordering::Equal {
-                    return order;
-                }
-            }
-            (Some(_), Some(_)) => {
-                let a = left.next().expect("peeked character");
-                let b = right.next().expect("peeked character");
-                let order = a.cmp(&b);
-                if order != Ordering::Equal {
-                    return order;
-                }
-            }
-        }
-    }
-}
-
-fn take_digit_run(iter: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-    let mut out = String::new();
-    while iter.peek().is_some_and(char::is_ascii_digit) {
-        out.push(iter.next().expect("peeked digit"));
-    }
-    out
-}
-
 fn timestamp(epoch: i64) -> Result<DateTime> {
     ChronoDateTime::<Utc>::from_timestamp(epoch, 0)
         .map(|value| DateTime(value.to_rfc3339_opts(SecondsFormat::Secs, true)))
@@ -1345,51 +1116,6 @@ fn bounded_i32(value: u64) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
 }
 
-fn bytes_hex<const N: usize>(value: &[u8; N]) -> String {
-    use std::fmt::Write;
-    value
-        .iter()
-        .fold(String::with_capacity(N * 2), |mut out, byte| {
-            write!(out, "{byte:02x}").expect("writing to String cannot fail");
-            out
-        })
-}
-
-fn magnet_uri(item: &SearchResultItem) -> String {
-    let mut topics = Vec::with_capacity(2);
-    if let Some(v1) = item.info_hash_v1 {
-        topics.push(format!("xt=urn:btih:{}", bytes_hex(&v1)));
-    } else if item.info_hash_v2.is_none() {
-        topics.push(format!("xt=urn:btih:{}", item.info_hash));
-    }
-    if let Some(v2) = item.info_hash_v2 {
-        topics.push(format!("xt=urn:btmh:1220{}", bytes_hex(&v2)));
-    }
-    format!(
-        "magnet:?{}&dn={}&xl={}",
-        topics.join("&"),
-        query_escape(&item.torrent.name),
-        item.torrent.size
-    )
-}
-
-fn query_escape(value: &str) -> String {
-    use std::fmt::Write;
-    value
-        .as_bytes()
-        .iter()
-        .fold(String::new(), |mut out, byte| {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    out.push(char::from(*byte));
-                }
-                b' ' => out.push('+'),
-                _ => write!(out, "%{byte:02X}").expect("writing to String cannot fail"),
-            }
-            out
-        })
-}
-
 fn unique_file_types(extensions: &[String]) -> Vec<FileType> {
     let mut seen = BTreeSet::new();
     extensions
@@ -1397,62 +1123,6 @@ fn unique_file_types(extensions: &[String]) -> Vec<FileType> {
         .filter_map(|extension| parse_file_type_from_extension(extension))
         .filter(|file_type| seen.insert(file_type_str(*file_type)))
         .collect()
-}
-
-fn episodes_label(episodes: &search::Episodes) -> String {
-    let whole = episodes
-        .iter()
-        .filter_map(|(season, values)| values.is_empty().then_some(*season))
-        .collect::<Vec<_>>();
-    let mut whole_labels = std::collections::BTreeMap::new();
-    for (start, end) in contiguous_ranges(&whole) {
-        whole_labels.insert(start, format!("S{}", format_range(start, end)));
-    }
-    episodes
-        .iter()
-        .filter_map(|(season, values)| {
-            if values.is_empty() {
-                whole_labels.get(season).cloned()
-            } else {
-                let mut values = values.clone();
-                values.sort_unstable();
-                values.dedup();
-                let parts = contiguous_ranges(&values)
-                    .into_iter()
-                    .map(|(start, end)| format!("E{}", format_range(start, end)))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                Some(format!("S{season:02}{parts}"))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn contiguous_ranges(values: &[i32]) -> Vec<(i32, i32)> {
-    let Some(&first) = values.first() else {
-        return Vec::new();
-    };
-    let mut ranges = Vec::new();
-    let (mut start, mut end) = (first, first);
-    for &value in &values[1..] {
-        if value == end + 1 {
-            end = value;
-        } else {
-            ranges.push((start, end));
-            (start, end) = (value, value);
-        }
-    }
-    ranges.push((start, end));
-    ranges
-}
-
-fn format_range(start: i32, end: i32) -> String {
-    if start == end {
-        format!("{start:02}")
-    } else {
-        format!("{start:02}-{end:02}")
-    }
 }
 
 fn map_model_content_type(value: ModelContentType) -> ContentType {
@@ -1662,31 +1332,6 @@ fn video_source_str(value: VideoSource) -> &'static str {
     }
 }
 
-fn file_type_extensions(value: FileType) -> &'static [&'static str] {
-    match value {
-        FileType::Archive => &["7z", "bz2", "gz", "iso", "rar", "tar", "zip"],
-        FileType::Audio => &[
-            "aac", "dsf", "flac", "m4a", "m4b", "mid", "mp3", "ogg", "wav",
-        ],
-        FileType::Data => &["csv", "json", "xls", "xlsx", "xml"],
-        FileType::Document => &[
-            "azw", "azw3", "djvu", "doc", "docx", "epub", "htm", "html", "md", "mobi", "nfo",
-            "otf", "pdf", "ppt", "pptx", "rtf", "txt",
-        ],
-        FileType::Image => &[
-            "bmp", "dds", "gif", "ico", "jpeg", "jpg", "png", "psd", "svg", "tif", "tiff",
-        ],
-        FileType::Software => &[
-            "apk", "bat", "bin", "deb", "dll", "dmg", "exe", "jar", "lua", "msi", "package", "pkg",
-            "rpm", "sh",
-        ],
-        FileType::Subtitles => &["srt", "sub", "vtt"],
-        FileType::Video => &[
-            "avi", "flv", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "ts", "vob", "wmv",
-        ],
-    }
-}
-
 fn all_languages() -> &'static [(&'static str, Language, &'static str)] {
     &[
         ("af", Language::Af, "Afrikaans"),
@@ -1760,6 +1405,8 @@ mod tests {
     use std::sync::Mutex;
 
     use bitmagnet_model::{Content as ModelContent, FilesStatus as ModelFilesStatus};
+    use bitmagnet_service::present::query_escape;
+    use bitmagnet_service::torrents::SearchPlan;
 
     use super::*;
     use crate::schema::inputs::{
@@ -1767,7 +1414,8 @@ mod tests {
     };
     use crate::schema::search::{
         AggregationGroup, AggregationItem, FileFacet, FileFacetBucket, FileFacetsResult, PathGroup,
-        SearchFeatures, TorrentSourceInfo as RuntimeTorrentSourceInfo,
+        QueryOptions, SearchBuildConfig, SearchFeatures, SearchRequest,
+        TorrentSourceInfo as RuntimeTorrentSourceInfo,
     };
 
     #[derive(Default)]
@@ -1930,6 +1578,13 @@ mod tests {
         fn search_build_config(&self) -> SearchBuildConfig {
             self.build
         }
+    }
+
+    fn build_search_plan(
+        input: &TorrentContentSearchQueryInput,
+        build: SearchBuildConfig,
+    ) -> Result<SearchPlan> {
+        Ok(torrent_query(input)?.plan(build))
     }
 
     fn empty_search_input() -> TorrentContentSearchQueryInput {

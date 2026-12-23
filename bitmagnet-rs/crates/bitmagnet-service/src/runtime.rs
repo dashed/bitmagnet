@@ -235,7 +235,7 @@ mod tests {
     use bitmagnet_model::BlobFile;
 
     use super::*;
-    use crate::schema::file_search_client::L2FileHit;
+    use crate::file_search_client::L2FileHit;
 
     struct LaneSCall {
         options: lane_s_query::SearchOptions,

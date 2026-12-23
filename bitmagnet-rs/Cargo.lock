@@ -1098,6 +1098,7 @@ dependencies = [
  "bitmagnet-queue",
  "bitmagnet-search-query",
  "bitmagnet-search-serve",
+ "bitmagnet-service",
  "chrono",
  "clap",
  "futures",
@@ -1334,6 +1335,21 @@ dependencies = [
  "tonic-prost",
  "tower",
  "tracing",
+]
+
+[[package]]
+name = "bitmagnet-service"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bitmagnet-db",
+ "bitmagnet-model",
+ "bitmagnet-proto",
+ "bitmagnet-search-query",
+ "bitmagnet-search-serve",
+ "thiserror 2.0.18",
+ "tokio",
+ "tonic",
 ]
 
 [[package]]

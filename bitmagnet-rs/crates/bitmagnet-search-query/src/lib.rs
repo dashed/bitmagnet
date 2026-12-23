@@ -75,7 +75,9 @@ pub use facets::{fetch_aggregations, fetch_aggregations_grouped_for_candidates};
 pub use options::{FacetRequest, SearchBuildConfig, SearchOptions, TorrentContentFacet};
 pub use order::{OrderDirection, TorrentContentOrder, TorrentContentOrderField};
 pub use params::TorznabSearchParams;
-pub use query::{build_query, Bind, HydrateOptions, Result, SearchQuery, SearchQueryError};
+pub use query::{
+    build_query, file_type_extensions, Bind, HydrateOptions, Result, SearchQuery, SearchQueryError,
+};
 pub use result::{SearchResult, SearchResultItem, TorrentSourceInfo};
 pub use search::{build_search_query, search, search_candidates};
 

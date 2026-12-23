@@ -1231,7 +1231,9 @@ fn file_extension_sql(
     format!("({single_file} OR {multi_file})")
 }
 
-const fn file_type_extensions(file_type: FileType) -> &'static [&'static str] {
+/// The extensions that make a file one of `file_type`, sorted.
+#[must_use]
+pub const fn file_type_extensions(file_type: FileType) -> &'static [&'static str] {
     match file_type {
         FileType::Archive => &["7z", "bz2", "gz", "iso", "rar", "tar", "zip"],
         FileType::Audio => &[

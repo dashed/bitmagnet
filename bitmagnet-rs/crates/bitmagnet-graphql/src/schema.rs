@@ -1,16 +1,11 @@
 pub(crate) mod enums;
-pub mod file_search_client;
 mod inputs;
-pub mod lane_c;
-pub mod lane_s;
 pub mod metrics;
 pub(crate) mod objects;
 pub mod queue_jobs;
 pub mod queue_mutations;
 mod roots;
-pub mod runtime;
 pub(crate) mod scalars;
-pub mod search;
 mod search_resolvers;
 pub mod torrent_delete_mutations;
 pub mod torrent_files;
@@ -20,6 +15,7 @@ pub mod torrent_tag_mutations;
 pub mod torrent_tags;
 
 use async_graphql::EmptySubscription;
+pub use bitmagnet_service::{file_search_client, lane_c, lane_s, runtime, search};
 
 use crate::health::{HealthRuntime, RuntimeConfig};
 

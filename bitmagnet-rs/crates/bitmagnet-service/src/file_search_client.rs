@@ -530,7 +530,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::schema::search::{FileRowSort, FileSearchRequest};
+    use crate::search::{FileRowSort, FileSearchRequest};
 
     #[derive(Default)]
     struct FakeRpc {
