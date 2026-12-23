@@ -7,6 +7,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/worker"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
 )
@@ -22,11 +23,13 @@ type Params struct {
 
 type Result struct {
 	fx.Out
-	Worker worker.Worker `group:"workers"`
+	Worker           worker.Worker        `group:"workers"`
+	JobsClaimedTotal prometheus.Collector `group:"prometheus_collectors"`
 }
 
 func New(p Params) Result {
 	stopped := make(chan struct{})
+	jobsClaimed := newJobsClaimedTotal()
 
 	return Result{
 		Worker: worker.NewWorker(
@@ -41,6 +44,15 @@ func New(p Params) Result {
 					if err != nil {
 						return err
 					}
+					standby, err := selectStandbyQueues(
+						p.Handlers,
+						disabled,
+						p.Config.StandbyQueues,
+						p.Config.StandbyLag,
+					)
+					if err != nil {
+						return err
+					}
 					// pool, err := p.PgxPool.Get()
 					// if err != nil {
 					// 	return err
@@ -50,6 +62,7 @@ func New(p Params) Result {
 						return err
 					}
 					logDisabledQueues(logger, disabled)
+					logStandbyQueues(logger, p.Config.StandbyQueues, p.Config.StandbyLag)
 					handlers, err := realizeHandlers(enabled)
 					if err != nil {
 						return err
@@ -58,9 +71,12 @@ func New(p Params) Result {
 						stopped: stopped,
 						query:   query,
 						// pool:       pool,
-						handlers:   handlers,
-						gcInterval: time.Minute * 10,
-						logger:     logger,
+						handlers:      handlers,
+						standbyQueues: standby,
+						standbyLag:    p.Config.StandbyLag,
+						jobsClaimed:   jobsClaimed,
+						gcInterval:    time.Minute * 10,
+						logger:        logger,
 					}
 					// todo: Fix!
 					//nolint:contextcheck
@@ -72,5 +88,6 @@ func New(p Params) Result {
 				},
 			},
 		),
+		JobsClaimedTotal: jobsClaimed,
 	}
 }

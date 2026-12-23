@@ -15,6 +15,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/queue"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 	"golang.org/x/sync/semaphore"
 	"gorm.io/gen"
@@ -26,9 +27,14 @@ type server struct {
 	stopped chan struct{}
 	query   *dao.Query
 	// pool       *pgxpool.Pool
-	handlers   []handler.Handler
-	gcInterval time.Duration
-	logger     *zap.SugaredLogger
+	handlers []handler.Handler
+	// standbyQueues are the handlers that claim a job only once its run_after
+	// is standbyLag in the past.
+	standbyQueues map[string]struct{}
+	standbyLag    time.Duration
+	jobsClaimed   *prometheus.CounterVec
+	gcInterval    time.Duration
+	logger        *zap.SugaredLogger
 }
 
 func (s *server) Start(ctx context.Context) (err error) {
@@ -50,14 +56,7 @@ func (s *server) Start(ctx context.Context) (err error) {
 
 	for i, h := range s.handlers {
 		listenerChan := make(chan pgconn.Notification)
-		sh := serverHandler{
-			Handler: h,
-			sem:     semaphore.NewWeighted(int64(h.Concurrency)),
-			query:   s.query,
-			// listenerConn: listenerConn,
-			listenerChan: listenerChan,
-			logger:       s.logger.With("queue", h.Queue),
-		}
+		sh := s.newServerHandler(h, listenerChan)
 		handlers[i] = sh
 		listenerChans[h.Queue] = listenerChan
 		// if _, listenErr := listenerConn.Exec(ctx, fmt.Sprintf(`LISTEN %q`, h.Queue)); listenErr != nil {
@@ -110,6 +109,30 @@ func (s *server) Start(ctx context.Context) (err error) {
 	return
 }
 
+// newServerHandler wires a realized handler into this server. A standby
+// queue's handler gets the server's standby lag; any other claims due jobs.
+// Either way its claims series exists from here on, at zero until a claim.
+func (s *server) newServerHandler(h handler.Handler, listenerChan chan pgconn.Notification) serverHandler {
+	mode := claimModeActive
+
+	var standbyLag time.Duration
+	if _, isStandby := s.standbyQueues[h.Queue]; isStandby {
+		standbyLag = s.standbyLag
+		mode = claimModeStandby
+	}
+
+	return serverHandler{
+		Handler:    h,
+		sem:        semaphore.NewWeighted(int64(h.Concurrency)),
+		query:      s.query,
+		standbyLag: standbyLag,
+		claimed:    s.jobsClaimed.WithLabelValues(h.Queue, mode),
+		// listenerConn: listenerConn,
+		listenerChan: listenerChan,
+		logger:       s.logger.With("queue", h.Queue),
+	}
+}
+
 // func (s *server) newListenerConn(ctx context.Context) (*pgxpool.Conn, error) {
 //	conn, err := s.pool.Acquire(ctx)
 //	if err != nil {
@@ -149,6 +172,10 @@ type serverHandler struct {
 	handler.Handler
 	sem   *semaphore.Weighted
 	query *dao.Query
+	// standbyLag is zero for an active queue. A standby queue claims a job
+	// only once its run_after is at least standbyLag in the past.
+	standbyLag time.Duration
+	claimed    prometheus.Counter
 	// listenerConn *pgx.Conn
 	listenerChan chan pgconn.Notification
 	logger       *zap.SugaredLogger
@@ -203,7 +230,8 @@ func (h *serverHandler) handleJob(
 					string(model.QueueJobStatusPending),
 					string(model.QueueJobStatusRetry),
 				),
-				h.query.QueueJob.RunAfter.Lte(time.Now()),
+				// For an active queue the lag is zero, so this is run_after <= now.
+				h.query.QueueJob.RunAfter.Lte(time.Now().Add(-h.standbyLag)),
 			)...,
 		).Order(
 			h.query.QueueJob.Status.Eq(string(model.QueueJobStatusRetry)),
@@ -222,6 +250,8 @@ func (h *serverHandler) handleJob(
 		}
 
 		jobID = job.ID
+
+		h.claimed.Inc()
 
 		var jobErr error
 		if job.Deadline.Valid && job.Deadline.Time.Before(time.Now()) {
