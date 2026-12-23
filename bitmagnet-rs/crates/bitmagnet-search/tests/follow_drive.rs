@@ -80,7 +80,8 @@ struct Setup {
     torrents: i64,
     last: i64,
     lag: i64,
-    page: usize,
+    page: i64,
+    batch: usize,
     changes: i64,
     failures: i64,
     late: i64,
@@ -106,6 +107,7 @@ impl Setup {
             last: take("last")?.parse()?,
             lag: take("lag")?.parse()?,
             page: take("page")?.parse()?,
+            batch: take("batch")?.parse()?,
             changes: take("changes")?.parse()?,
             failures: take("failures")?.parse()?,
             late: take("late")?.parse()?,
@@ -128,6 +130,7 @@ impl Setup {
             format!("last={}", self.last),
             format!("lag={}", self.lag),
             format!("page={}", self.page),
+            format!("batch={}", self.batch),
             format!("changes={}", self.changes),
             format!("failures={}", self.failures),
             format!("late={}", self.late),
@@ -171,8 +174,8 @@ async fn follow<I: Opens>(setup: &Setup) -> Result<()> {
     let config = FollowConfig {
         interval_secs: 1,
         carve_lag_secs: setup.carve_lag_secs(),
-        batch_size: setup.page,
-        key_page_size: i64::try_from(setup.page)?,
+        batch_size: setup.batch,
+        key_page_size: setup.page,
         watermark_file: setup.watermark_file(),
         ..FollowConfig::default()
     };
@@ -220,7 +223,7 @@ async fn is_too_large(pool: &PgPool, setup: &Setup, now: i64) -> Result<bool> {
     .bind(now - setup.lag)
     .fetch_one(pool)
     .await?;
-    Ok(deletions > i64::try_from(setup.page)?)
+    Ok(deletions > setup.page)
 }
 
 fn answer(line: &Value) -> Result<()> {

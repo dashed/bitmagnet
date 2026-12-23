@@ -5,14 +5,16 @@
 // index_follow/IndexFollow.tla covers the loop around it: errors, lost answers and restarts.
 //
 // PostgreSQL stamps each change with a time. A tick takes the window from the watermark to
-// now - LAG and reads the rows in it page by page: table by table, by time and hash. For the
-// torrents that a page names, it reads what PostgreSQL holds now, and commits that to the
-// index. When no page is left, it moves the watermark to the end of the window.
+// now - LAG and reads the rows in it page by page: table by table, by time and hash. It takes
+// the torrents that a page names in batches: it reads what PostgreSQL holds for them now, and
+// commits that to the index. When no page is left, it moves the watermark to the end of the
+// window.
 
 const TORRENTS: Nat;
 const LAST: Nat;
 const LAG: Nat;
 const PAGE: Nat;
+const BATCH: Nat;
 // How many changes happen, and how many errors or kills.
 const CHANGES: Nat;
 const FAILURES: Nat;
@@ -33,6 +35,8 @@ type Design =
     | PagesByTime
     // A deletion removes the documents without a look at PostgreSQL, after the changes.
     | TrustsDeletions
+    // Only the first batch of a page is refreshed.
+    | OneBatch
     // The watermark moves when the window opens.
     | MovesFirst
     // Before: a new row in torrent_contents alone is not a change.
@@ -61,23 +65,30 @@ type Document = (Nat, Nat);
 
 type Phase =
     | Idle
-    // Between two pages. `after` is the last row that was read.
-    | Reading { since: Time, until: Time, after: Option<Row> }
-    // The torrents of a page are known (`asked`). The follower has not looked them up.
-    | Asked { since: Time, until: Time, after: Row }
+    // Between two batches. `after` is the last row of the page, and `rest` has its rows that
+    // the follower has not taken up. They can be out of date by then.
+    | Reading { since: Time, until: Time, after: Option<Row>, rest: Set<Row> }
+    // The torrents of a batch are known (`asked`). The follower has not looked them up.
+    | Asked { since: Time, until: Time, after: Row, rest: Set<Row> }
     // `held` is what PostgreSQL had for them.
-    | Applying { since: Time, until: Time, after: Row, held: Map<Torrent, Document> }
+    | Applying {
+        since: Time,
+        until: Time,
+        after: Row,
+        rest: Set<Row>,
+        held: Map<Torrent, Document>
+    }
 
 // How a tick can end early.
 type Failure =
 // PostgreSQL does not answer, or the index does not commit.
     | ReadFails
     | CommitFails
-    // The index has the page, and the follower gets an error.
+    // The index has the batch, and the follower gets an error.
     | AnswerLost
-    // The watermark file cannot be written, which matters after the last page.
+    // The watermark file cannot be written, which matters after the last batch.
     | SaveFails
-    // The process is killed, before or after the index has the page.
+    // The process is killed, before or after the index has the batch.
     | Killed
     | KilledAfterCommit
 
@@ -275,12 +286,23 @@ impl State {
         }
     }
 
-    // The first PAGE of these rows, all from one table.
+    fn first(rows: Set<Row>, count: Nat) -> Set<Row> {
+        {r for r in rows if {s for s in rows if before(s, r)}.len() < count}
+    }
+
+    // All from one table.
     fn page(rows: Set<Row>) -> Set<Row> {
         {
-            r for r in rows if {s for s in rows if before(s, r)}.len() < PAGE
-            && all s in rows {
+            r for r in State::first(rows, PAGE) if all s in rows {
                 r.0 <= s.0
+            }
+        }
+    }
+
+    fn last(rows: Set<Row>) -> Row {
+        choose r in rows {
+            all s in rows {
+                s == r || before(s, r)
             }
         }
     }
@@ -294,15 +316,15 @@ impl State {
         let until = self.now - LAG;
         Self {
             ..self,
-            phase: Reading { since: self.watermark, until, after: None },
+            phase: Reading { since: self.watermark, until, after: None, rest: {} },
             watermark: if DESIGN == MovesFirst { until } else { self.watermark },
         }
     }
 
-    // Read the next page, or see that there is none, which ends the window.
-    fn go_on(self, since: Time, until: Time, after: Option<Row>) -> State {
-        let rows = self.rows(since, until, after);
-        if rows == {} {
+    // Take the next batch, of the next page if this one is done. No page ends the window.
+    fn go_on(self, since: Time, until: Time, after: Option<Row>, rest: Set<Row>) -> State {
+        let page = if rest == {} { State::page(self.rows(since, until, after)) } else { rest };
+        if page == {} {
             Self {
                 ..self,
                 phase: Idle,
@@ -310,31 +332,32 @@ impl State {
                 watermark: until,
             }
         } else {
-            let page = State::page(rows);
-            let last = choose r in page {
-                all s in page {
-                    s == r || before(s, r)
-                }
-            };
+            let batch = State::first(page, BATCH);
             Self {
                 ..self,
-                phase: Asked { since, until, after: last },
-                asked: {r.2 for r in page},
+                phase:
+                    Asked {
+                        since,
+                        until,
+                        after: State::last(page),
+                        rest: if DESIGN == OneBatch { {} } else { page - batch },
+                    },
+                asked: {r.2 for r in batch},
             }
         }
     }
 
     action read(self) -> State {
-        require let Reading { since, until, after } = self.phase;
+        require let Reading { since, until, after, rest } = self.phase;
         require !self.is_refused(since, until);
-        self.go_on(since, until, after)
+        self.go_on(since, until, after, rest)
     }
 
     action look_up(self) -> State {
-        require let Asked { since, until, after } = self.phase;
+        require let Asked { since, until, after, rest } = self.phase;
         Self {
             ..self,
-            phase: Applying { since, until, after, held: self.held(after) },
+            phase: Applying { since, until, after, rest, held: self.held(after) },
         }
     }
 
@@ -349,12 +372,12 @@ impl State {
     }
 
     action commit(self) -> State {
-        require let Applying { since, until, after, held } = self.phase;
+        require let Applying { since, until, after, rest, held } = self.phase;
         Self {
             ..self,
             index: self.with(held),
             asked: {},
-            phase: Reading { since, until, after: Some(after) },
+            phase: Reading { since, until, after: Some(after), rest },
         }
     }
 
@@ -408,34 +431,35 @@ impl State {
     }
 
     // --- The same follower in the steps that a driver can hold it to: it stops only where it
-    // asks the index to refresh a page.
+    // asks the index to refresh a batch.
 
     action take_up(self) -> State {
         require self.phase == Idle && self.is_behind();
-        self.go_on(self.watermark, self.now - LAG, None)
+        self.go_on(self.watermark, self.now - LAG, None, {})
     }
 
     action refresh(self) -> State {
-        require let Asked { since, until, after } = self.phase;
+        require let Asked { since, until, after, rest } = self.phase;
         Self {
             ..self,
             index: self.with(self.held(after)),
-        }.go_on(since, until, Some(after))
+        }.go_on(since, until, Some(after), rest)
     }
 
     action fail(self, how: Failure) -> State {
         require self.failures < FAILURES;
         match self.phase {
-            Asked { since, until, after } => {
+            Asked { since, until, after, rest } => {
                 let is_kept = how in {AnswerLost, SaveFails, KilledAfterCommit};
                 let left = Self {
                     ..self,
                     index: if is_kept { self.with(self.held(after)) } else { self.index },
                 };
-                // The file is not written before the last page.
-                if how == SaveFails && self.rows(since, until, Some(after)) != {} {
+                // The file is not written before the last batch.
+                let next = left.go_on(since, until, Some(after), rest);
+                if how == SaveFails && next.phase != Idle {
                     Self {
-                        ..left.go_on(since, until, Some(after)),
+                        ..next,
                         failures: self.failures + 1,
                     }
                 } else {
@@ -511,6 +535,7 @@ model pages {
     const LAST = 5;
     const LAG = 2;
     const PAGE = 2;
+    const BATCH = 1;
     const CHANGES = 3;
     const FAILURES = 1;
     const LATE = 1;
@@ -567,6 +592,11 @@ model bug_pages_by_time {
 model bug_trusts_deletions {
     ..bug_cuts_a_large_window;
     const DESIGN = TrustsDeletions;
+}
+
+model bug_one_batch {
+    ..bug_cuts_a_large_window;
+    const DESIGN = OneBatch;
 }
 
 model bug_moves_first {
@@ -626,6 +656,7 @@ model driven_longer {
 
 model driven_path {
     ..driven;
+    const BATCH = 2;
     const WITH_CONTENTS = false;
 }
 
@@ -647,6 +678,7 @@ test main_follower {
         "last=6",
         "lag=2",
         "page=2",
+        "batch=1",
         "changes=3",
         "failures=1",
         "late=1"
@@ -666,6 +698,7 @@ test main_follower_longer {
         "last=7",
         "lag=2",
         "page=1",
+        "batch=1",
         "changes=4",
         "failures=1",
         "late=0"
@@ -681,6 +714,7 @@ test path_follower {
         "last=6",
         "lag=2",
         "page=2",
+        "batch=2",
         "changes=3",
         "failures=1",
         "late=1"
@@ -696,6 +730,7 @@ test before_a_large_window_is_refused {
         "last=6",
         "lag=2",
         "page=2",
+        "batch=1",
         "changes=3",
         "failures=1",
         "late=1",
@@ -713,6 +748,7 @@ test before_a_classification_is_ignored {
         "last=6",
         "lag=2",
         "page=2",
+        "batch=1",
         "changes=3",
         "failures=1",
         "late=1",
@@ -729,6 +765,7 @@ test bug_saves_first {
         "last=6",
         "lag=2",
         "page=2",
+        "batch=1",
         "changes=3",
         "failures=1",
         "late=1",
@@ -745,6 +782,7 @@ test bug_keeps_dead_documents {
         "last=6",
         "lag=2",
         "page=2",
+        "batch=1",
         "changes=3",
         "failures=1",
         "late=1",
@@ -761,6 +799,7 @@ test bug_short_lag {
         "last=6",
         "lag=2",
         "page=2",
+        "batch=1",
         "changes=3",
         "failures=1",
         "late=1",
@@ -779,6 +818,7 @@ test known_limit_a_late_commit_for_real {
         "last=7",
         "lag=2",
         "page=1",
+        "batch=1",
         "changes=4",
         "failures=1",
         "late=2"
