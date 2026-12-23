@@ -153,6 +153,11 @@ chart worker_loop/known_limit_full_list_blocks_the_queue  liveness GoodJobsSettl
 chart worker_loop/known_limit_kill_loses_a_hash           invariant NeverLosesAHash
 chart worker_loop/two_blocking_jobs                       ok
 chart worker_loop/bug_skips_a_delete                      invariant ProcessedMeansDeleted
+chart worker_loop/outage                                  ok
+chart worker_loop/outage_for_good                         ok
+chart worker_loop/bug_claims_after_stop                   action-property NothingStartsAfterStop
+chart worker_loop/bug_retries_at_once                     invariant NoSpin
+chart worker_loop/bug_waits_for_its_job                   liveness StopsWhenTold
 
 chart import_close/before_without_a_cancel                      ok
 chart import_close/before_without_faults                        ok

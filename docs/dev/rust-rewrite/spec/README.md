@@ -422,7 +422,9 @@ docs/dev/rust-rewrite/spec/campaigns.py charts
 | A job that deletes a torrent is processed only once the torrent is gone | Holds |
 | An exit that reports success leaves no hash in memory | Holds |
 | The loop sleeps before it takes a job that it has just refused | Holds |
-| No poll after a stop, and a stop always ends the loop | Holds |
+| No poll, job or timed flush starts after a stop | Holds in the model. The real worker may still take a job with a claim that is on its way ([#53](https://github.com/dashed/bitmagnet/issues/53)) |
+| A stop always ends the loop, also if the database never answers again | Holds. The batch worker has another loop, and waits for its job (`bug_waits_for_its_job`) |
+| The loop sleeps before it claims a job again that it lost with its connection | Holds |
 | A blocked hash reaches the filter while the worker runs | Holds |
 | A good job is settled | Holds until refused jobs fill the exclusion list (1,024) |
 
@@ -452,7 +454,7 @@ stateDiagram-v2
   s4 --> s2: it is told to stop
   s4 --> s3: a flush is due
   s5 --> s1: the worker refuses the job, and excludes it or the job fails, and is retried later or the job is processed
-  s5 --> s2: the grace of a stop ends, and the job stays queued
+  s5 --> s2: the grace of a stop ends
   s5 --> s4: the worker refuses the job, and its exclusion list is full
   s6 --> s1: it starts again
   s7 --> s1: it starts again
@@ -471,7 +473,12 @@ stateDiagram-v2
   class s8 pink
 ```
 
-The chart is `blocked_then_full_list.cfg` through `view.py`. Steps inside a job are not drawn.
+The chart is `blocked_then_full_list.cfg` through `view.py`. Steps inside a job are not drawn, and
+neither is an outage, which that configuration does not have.
+
+A stop waits at most for two things: what the loop is doing, and the last flush. Each has a time
+limit. A job that is dropped at the end of its time rolls back, unless its `COMMIT` was on the way:
+then the row may still end as processed, and the worker cannot know.
 
 ### Driving the real worker
 
@@ -758,7 +765,8 @@ longer needed. The model has two limits to keep in mind:
   the code a torrent can still change between them. There is one worker and no Go beside it.
 - `delete_jobs.spock` has three torrents and one job at a time, and a torrent changes only between the
   read and the write. A change between the last check and the deletion is not in it.
-- `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
+- `WorkerLoop.tla` has at most four jobs, a list of one, one retry and one outage. A `COMMIT` that is
+  dropped has its result at once, not later. No driven run has an outage. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
 - `import_stream.spock` has two sources with two torrents each and groups of two, and one fault, which
