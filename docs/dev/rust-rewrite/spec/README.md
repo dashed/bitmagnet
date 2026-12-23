@@ -362,7 +362,8 @@ stops them only from outside:
 - Only the job that Spock named is due. After a stop every job is, so a worker that still claims is
   caught.
 
-The rows, who has them locked, and the exit status are read from PostgreSQL and the process.
+The rows, who has them locked, and the exit status are read from PostgreSQL and the process. After
+each database error the batch worker's `/metrics` must have counted it.
 
 | Test | Result |
 | --- | --- |
@@ -383,6 +384,11 @@ spock test docs/dev/rust-rewrite/spec/queue_worker.spock
 ```
 
 In the runs the interval is 1 second, and a stop gives a job 8 seconds.
+
+The model has no flush, and the batch worker refuses no job. The tests in `worker.rs` and
+`queue_pg.rs` of `bitmagnet-queue` check what the shared loop does then: a flush never runs beside a
+job, has a limit and is not skipped at the end, and a refused job is not polled again at once. They
+also check the limit of a job, and the count of dropped jobs.
 
 ## Driving the real worker through deletions
 

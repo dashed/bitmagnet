@@ -23,6 +23,7 @@ mod drive;
 mod proxy;
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -38,6 +39,8 @@ use proxy::{Claims, Link, Proxy};
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection as _, PgConnection, PgPool};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 
 /// Names a migrated database. The driver works in a copy of it.
 const TEMPLATE_URL: &str = "BITMAGNET_QUEUE_TEST_DATABASE_URL";
@@ -49,6 +52,9 @@ const GRACE: Duration = Duration::from_secs(8);
 /// A worker without a job that lives on for so long after a stop waits for something.
 const PROMPT: Duration = Duration::from_secs(3);
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// How the batch worker says on `/metrics` that it had a database error.
+const ERRORS: &str =
+    "bitmagnet_queue_worker_database_errors_total{queue=\"process_torrent_batch\"} ";
 
 fn main() -> Result<()> {
     // `cargo test` runs this too. Only spock talks to it.
@@ -146,6 +152,8 @@ struct Process {
     /// Its `application_name`, which no other process on the server has.
     name: String,
     stopping: bool,
+    /// The errors that the driver gave it.
+    errors: u64,
 }
 
 struct Workers {
@@ -285,6 +293,9 @@ impl Workers {
             Program::ProcessTorrent => env!("CARGO_BIN_EXE_bitmagnet-process-torrent-worker"),
         };
         let mut command = Command::new(program);
+        if self.settings.program == Program::Batch {
+            command.env("BITMAGNET_METRICS_ADDR", self.metrics().to_string());
+        }
         command.args(["--postgres-dsn", dsn.as_str()]);
         if self.settings.program == Program::IngestShadow {
             command.arg("consume");
@@ -313,8 +324,25 @@ impl Workers {
             child,
             name,
             stopping: false,
+            errors: 0,
         });
         Ok(())
+    }
+
+    /// Where the worker serves `/metrics`. The proxy has its port to itself on another address.
+    fn metrics(&self) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 2], self.proxy.address.port()))
+    }
+
+    /// How many database errors the worker says it had.
+    async fn errors_counted(&self) -> Result<u64> {
+        let mut stream = TcpStream::connect(self.metrics()).await?;
+        let request = b"GET /metrics HTTP/1.1\r\nHost: worker\r\nConnection: close\r\n\r\n";
+        stream.write_all(request).await?;
+        let mut page = String::new();
+        stream.read_to_string(&mut page).await?;
+        let count = page.lines().find_map(|line| line.strip_prefix(ERRORS));
+        Ok(count.context("/metrics has no count of errors")?.parse()?)
     }
 
     fn process(&mut self) -> Result<&mut Process> {
@@ -408,8 +436,18 @@ impl Workers {
             child.kill()?;
             child.wait()?;
             self.spawn()?;
+        } else {
+            self.process()?.errors += 1;
         }
         self.goes_on(next).await?;
+        // The other two programs have no such count yet.
+        if self.settings.program == Program::Batch && self.ended()?.is_none() {
+            let (had, counted) = (self.process()?.errors, self.errors_counted().await?);
+            ensure!(
+                counted >= had,
+                "the worker had {had} errors and counted {counted}"
+            );
+        }
         if let Some(poll) = self.proxy.poll(next) {
             self.hurried |= poll.duration_since(since) < INTERVAL * 9 / 10;
         }
