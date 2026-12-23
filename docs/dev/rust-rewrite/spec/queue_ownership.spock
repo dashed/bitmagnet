@@ -14,6 +14,8 @@ const SWITCHES: Nat;
 const GUARDED: Bool;
 // The pinned worker image reads the sole switch; an older one ignores it.
 const IMAGE_READS_SOLE: Bool;
+// Sole has a priority bound too, as it did until #50.
+const SOLE_IS_BOUNDED: Bool;
 
 // Plain: both sides process it. GoOnly: the worker can't reproduce Go for it.
 // NeedsTmdb: needs a TMDB key that is accepted.
@@ -45,6 +47,8 @@ struct State {
     rust: Rust,
     key_ok: Bool,
     kind: Map<Job, Kind>,
+    // The jobs above the worker's priority bound.
+    high: Set<Job>,
     job: Map<Job, Status>,
     switches: 0..=SWITCHES,
     // Jobs the worker failed that a running Go handler would have processed.
@@ -59,6 +63,7 @@ impl State {
             rust: Organic,
             key_ok: true,
             kind: {j -> Plain for j: Job},
+            high: {},
             job: {j -> Absent for j: Job},
             switches: 0,
             #taken_from_go: {},
@@ -68,9 +73,11 @@ impl State {
     action arrive(self, j: Job) -> State {
         require self.job[j] == Absent;
         let k = one_of({Plain, GoOnly, NeedsTmdb});
+        let high = one_of({true, false});
         Self {
             ..self,
             kind: self.kind.update(j, k),
+            high: if high { self.high | {j} } else { self.high },
             job: self.job.update(j, Waiting),
         }
     }
@@ -88,7 +95,7 @@ impl State {
 
     // A job the worker abstains on stays Waiting, so abstaining is no step.
     action rust_settles(self, j: Job) -> State {
-        require self.rust != Down && self.job[j] == Waiting;
+        require self.rust != Down && self.job[j] == Waiting && self.in_bound(j);
         require self.kind[j] == NeedsTmdb ==> self.key_ok;
         require self.kind[j] == GoOnly ==> self.rust == Sole;
         if self.kind[j] == GoOnly {
@@ -161,9 +168,20 @@ impl State {
         }
     }
 
+    fn in_bound(self, j: Job) -> Bool {
+        j in self.high ==> self.rust == Sole && !SOLE_IS_BOUNDED
+    }
+
     // Some consumer settles every kind of job.
     fn queue_is_served(self) -> Bool {
         self.go != Off || self.rust == Sole
+    }
+
+    // .. and every job there is.
+    fn every_job_is_in_reach(self) -> Bool {
+        all j: Job {
+            self.job[j] == Waiting ==> self.go != Off || self.rust == Sole && self.in_bound(j)
+        }
     }
 
     fn sole_leaves_go_its_jobs(self) -> Bool {
@@ -194,9 +212,13 @@ model guarded_rollout {
     const SWITCHES = 5;
     const GUARDED = true;
     const IMAGE_READS_SOLE = true;
+    const SOLE_IS_BOUNDED = false;
     init = State::init;
     next = State::next;
-    invariants = [State::queue_is_served];
+    invariants = [
+        State::queue_is_served,
+        State::every_job_is_in_reach,
+    ];
     properties = [State::every_job_settles];
     fairness = [
         State::go_runs,
@@ -229,6 +251,24 @@ model bug_image_ignores_sole {
     properties = [];
     fairness = [];
     expect = invariant(State::queue_is_served);
+}
+
+// A last consumer with a priority bound. The guards let Go be turned off, because they ask whether
+// the worker is sole and not what it leaves. A job above the bound then waits for ever, unseen: the
+// worker never claims it, so it never fails either.
+model bug_sole_has_a_priority_bound {
+    ..guarded_rollout;
+    const SOLE_IS_BOUNDED = true;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::every_job_is_in_reach);
+}
+
+model bug_sole_has_a_priority_bound_strands_a_job {
+    ..guarded_rollout;
+    const SOLE_IS_BOUNDED = true;
+    invariants = [];
+    expect = property(State::every_job_settles);
 }
 
 // The accepted exception (Q3): with Go off, a rejected key nobody replaces strands jobs.

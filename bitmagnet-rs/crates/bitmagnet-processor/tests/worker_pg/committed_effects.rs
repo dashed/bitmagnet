@@ -1,0 +1,656 @@
+//! What the real sole worker committed, transaction by transaction, against
+//! `docs/dev/rust-rewrite/spec/sole_settlement.spock`.
+//!
+//! `SpecTrace` looks at the database after each poll, and leaves out processed rows. Here
+//! every commit is a line, every row of the queue is accounted for, and the last line is
+//! compared with what a new connection reads.
+//!
+//! With `SPOCK_TRACE_DIR` set, `campaigns.py traces` gives the same runs to the `spock` binary.
+
+use bitmagnet_commit_trace::observer::{Commit, HistoryError, Look, Write};
+use bitmagnet_commit_trace::process_torrent::{
+    Poll, Recorder, Reply, Run, Torrent, COMMITS, PRODUCER, UNOBSERVED, WORKER,
+};
+use bitmagnet_commit_trace::reader::{Campaign, Expected, Reason, Recording, Verdict};
+use serde_json::json;
+
+use super::*;
+
+/// The most polls that a run here needs.
+const MAX_POLLS: usize = 12;
+
+fn torrent(info_hash: &str, kind: &str, content: Option<&str>) -> Torrent {
+    Torrent {
+        info_hash: info_hash.to_owned(),
+        label: SpecTrace::label(info_hash).to_owned(),
+        kind: kind.to_owned(),
+        content: content.map(str::to_owned),
+    }
+}
+
+/// A run in progress: the recorder, and a pool for each side, so that a commit carries the
+/// name of the side that made it.
+struct Stage {
+    recorder: Recorder,
+    producer: PgPool,
+    worker_pool: PgPool,
+    worker: ProcessTorrentWorker,
+    /// To set up faults, which are not part of the run.
+    outside: PgPool,
+}
+
+impl Stage {
+    async fn set(
+        run: &str,
+        outside: PgPool,
+        torrents: Vec<Torrent>,
+        answers: Vec<(&'static str, Answer)>,
+    ) -> Self {
+        let url = std::env::var(TEST_DATABASE_URL).expect("checked by connect()");
+        let recorder = Recorder::start(run, &url, TEST_DATABASE_NAME, torrents)
+            .await
+            .expect("start recording");
+        let pool = |author| {
+            PgPoolOptions::new()
+                .max_connections(4)
+                .connect_with(recorder.connect_as(author))
+        };
+        let producer = pool(PRODUCER).await.expect("connect the producer");
+        let worker_pool = pool(WORKER).await.expect("connect the worker");
+        Self {
+            worker: sole_worker(&worker_pool, &FakeTmdb::new(answers)),
+            recorder,
+            producer,
+            worker_pool,
+            outside,
+        }
+    }
+
+    /// Queues a job of `info_hashes`. Returns its id.
+    async fn enqueue(&mut self, info_hashes: &[&str]) -> String {
+        let payload = json!({ "InfoHashes": info_hashes }).to_string();
+        let id = enqueue_raw(&self.producer, &payload).await;
+        self.recorder.committed().await.expect("record the job");
+        id
+    }
+
+    async fn poll(&mut self) -> (Result<AdmittedConsumeOutcome, String>, Look) {
+        let outcome = self.worker.run_once().await;
+        let reply = match outcome {
+            Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)) => Reply::Idle,
+            Ok(AdmittedConsumeOutcome::Settled(_) | AdmittedConsumeOutcome::Split { .. }) => {
+                Reply::Settled
+            }
+            Ok(AdmittedConsumeOutcome::Abstained { .. }) => Reply::Refused,
+            Err(_) => Reply::Failed,
+        };
+        let look = self.recorder.polled(reply).await.expect("record the poll");
+        (outcome.map_err(|error| error.to_string()), look)
+    }
+
+    /// Polls until the queue has nothing more to do, and ends the run.
+    async fn play_out(mut self) -> Run {
+        for _ in 0..MAX_POLLS {
+            if let (Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)), _) =
+                self.poll().await
+            {
+                return self.end().await;
+            }
+        }
+        panic!("the queue is not empty after {MAX_POLLS} polls");
+    }
+
+    async fn end(self) -> Run {
+        drop(self.worker);
+        self.worker_pool.close().await;
+        self.producer.close().await;
+        self.recorder.finish().await.expect("a whole history")
+    }
+
+    /// Runs `body` in a trigger on `table`, for the rows that meet `condition`. `BEFORE ..` it
+    /// changes what a statement writes, and that is what is recorded. `AFTER ..` it runs when
+    /// the transaction is about to commit.
+    async fn fault(&self, when: &str, table: &str, condition: &str, body: &str) {
+        let kind = if when.starts_with("AFTER") {
+            ("CONSTRAINT TRIGGER", "DEFERRABLE INITIALLY DEFERRED")
+        } else {
+            ("TRIGGER", "")
+        };
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION fault() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF {condition} THEN {body} END IF; RETURN NEW; END $$; \
+             CREATE {} fault {when} ON {table} {} FOR EACH ROW EXECUTE FUNCTION fault();",
+            kind.0, kind.1
+        )))
+        .execute(&self.outside)
+        .await
+        .expect("install the fault");
+    }
+
+    async fn repair(&self) {
+        remove_fault(&self.outside).await;
+    }
+}
+
+async fn remove_fault(pool: &PgPool) {
+    sqlx::raw_sql("DROP FUNCTION IF EXISTS fault() CASCADE")
+        .execute(pool)
+        .await
+        .expect("remove the fault");
+}
+
+/// The parent of a split names several torrents, and no other job here does.
+const IS_PARENT: &str = "jsonb_array_length(NEW.payload->'InfoHashes') > 1";
+
+/// A queue with a job of three torrents that the loader refuses whole for one of them. Two can
+/// be filed: one under the movie that is stored, one under a movie that TMDB finds.
+async fn split_stage(run: &str) -> Stage {
+    let pool = connect().await;
+    remove_fault(&pool).await;
+    seed_tmdb_fixture(&pool).await;
+    seed_too_many_sources(&pool).await;
+    Stage::set(
+        run,
+        pool,
+        vec![
+            torrent(HASH_LOCAL, "Good", Some("movie/tmdb/42")),
+            torrent(HASH_UNKNOWN, "TooBig", None),
+            torrent(HASH_FOUND, "Good", Some("movie/tmdb/777")),
+        ],
+        found_answers(),
+    )
+    .await
+}
+
+/// [`split_stage`]'s job, split and played out while `fault` is there.
+async fn split_run(run: &str, fault: Option<[&str; 4]>) -> (String, Run) {
+    let mut stage = split_stage(run).await;
+    let outside = stage.outside.clone();
+    let parent = stage
+        .enqueue(&[HASH_LOCAL, HASH_UNKNOWN, HASH_FOUND, HASH_LOCAL])
+        .await;
+    if let Some([when, table, condition, body]) = fault {
+        stage.fault(when, table, condition, body).await;
+    }
+    let run = stage.play_out().await;
+    remove_fault(&outside).await;
+    (parent, run)
+}
+
+/// The steps that a trace's lines name, with `?` for a commit that could be more than one step.
+fn steps(recording: &Recording) -> Vec<String> {
+    let lines = recording.lines.iter().skip(1);
+    lines
+        .map(|line| {
+            let line: Value = serde_json::from_str(line).expect("a line");
+            line["action"].as_str().unwrap_or("?").to_owned()
+        })
+        .collect()
+}
+
+/// A row that a write left.
+fn row(text: Option<&String>) -> Value {
+    serde_json::from_str(text.expect("a row")).expect("a row")
+}
+
+/// `commit`'s inserts into `queue_jobs`, without what differs from run to run.
+fn added_jobs(commit: &Commit) -> Vec<Value> {
+    let added = commit
+        .writes
+        .iter()
+        .filter(|write| write.relation == "queue_jobs" && write.old.is_none());
+    added
+        .map(|write| {
+            let mut row = row(write.new.as_ref());
+            let row = row.as_object_mut().expect("a row");
+            for column in ["id", "created_at", "run_after"] {
+                assert!(row.remove(column).is_some_and(|value| value.is_string()));
+            }
+            Value::Object(std::mem::take(row))
+        })
+        .collect()
+}
+
+/// The row of Go's retry job for `info_hash`, as [`added_jobs`] gives it.
+fn child_row(info_hash: &str) -> Value {
+    let job = &split_children(&[info_hash])[info_hash];
+    json!({
+        "queue": "process_torrent",
+        "fingerprint": job.fingerprint,
+        "payload": serde_json::from_str::<Value>(&job.payload).expect("a payload"),
+        "status": "pending",
+        "retries": 0,
+        "max_retries": 2,
+        "priority": 0,
+        "error": null,
+        "ran_at": null,
+        "deadline": null,
+        "archival_duration": "168:00:00",
+    })
+}
+
+/// The one write to the job `id` in `commit`.
+fn write_to<'a>(commit: &'a Commit, id: &str) -> &'a Write {
+    let mut writes = commit.writes.iter().filter(|write| {
+        write.relation == "queue_jobs" && row(write.new.as_ref().or(write.old.as_ref()))["id"] == id
+    });
+    let write = writes.next().expect("a write to the job");
+    assert!(writes.next().is_none(), "two writes to {id}");
+    write
+}
+
+/// The split and its children, and the last state they lead to.
+async fn a_split_that_succeeds() -> Run {
+    let (parent, run) = split_run("commits-split", None).await;
+    assert_eq!(
+        steps(&run.recording),
+        [
+            "enqueue",
+            "split_or_fail",
+            "polled", // the parent
+            "persist",
+            "settle",
+            "polled", // the torrent that is stored
+            "?",
+            "polled", // the one with too many sources, which fails
+            "persist",
+            "settle",
+            "polled", // the one that TMDB finds
+            "polled",
+        ]
+    );
+    // The parent is the row that the producer queued. One commit settles it and adds a job for
+    // each torrent, and changes nothing else.
+    let split = &run.history.commits[1];
+    assert_eq!((split.author.as_str(), split.writes.len()), (WORKER, 4));
+    let settled = write_to(split, &parent);
+    let (before, mut after) = (row(settled.old.as_ref()), row(settled.new.as_ref()));
+    assert!(after["ran_at"].is_string());
+    assert_eq!(after["status"], "processed");
+    for column in ["ran_at", "status"] {
+        after[column] = before[column].clone();
+    }
+    assert_eq!(after, before);
+    assert_eq!(
+        added_jobs(split),
+        [HASH_LOCAL, HASH_UNKNOWN, HASH_FOUND].map(child_row)
+    );
+    // Each row keeps its identity to the end.
+    let label = |hashes: &[&str]| {
+        hashes
+            .iter()
+            .map(|hash| SpecTrace::label(hash).to_owned())
+            .collect()
+    };
+    assert_eq!(run.jobs[0].id, parent);
+    assert_eq!(
+        run.jobs
+            .iter()
+            .map(|job| job.torrents.clone())
+            .collect::<Vec<BTreeSet<_>>>(),
+        [
+            label(&[HASH_LOCAL, HASH_UNKNOWN, HASH_FOUND]),
+            label(&[HASH_LOCAL]),
+            label(&[HASH_UNKNOWN]),
+            label(&[HASH_FOUND]),
+        ]
+    );
+    assert_eq!(
+        run.recording.end,
+        Some(json!({
+            "active": [],
+            "failed": ["unknown"],
+            "misfiled": [],
+            "persisted": ["found", "local"],
+            "rows": [
+                [["found"], ["Processed"]],
+                [["found", "local", "unknown"], ["Processed"]],
+                [["local"], ["Processed"]],
+                [["unknown"], ["Failed"]],
+            ],
+        }))
+    );
+    run
+}
+
+/// Every statement of the split succeeds, and its COMMIT fails. Nothing may be left, and the job
+/// is split at the next poll, beside a child that somebody has queued meanwhile.
+async fn a_split_that_is_rolled_back() -> Run {
+    let pool = connect().await;
+    remove_fault(&pool).await;
+    seed_tmdb_fixture(&pool).await;
+    // As in a_split_commits_with_its_settle_or_not_at_all: these two can't be persisted together.
+    seed_hint(
+        &pool,
+        HASH_FOUND,
+        "movie",
+        &[("content_source", "'imdb'"), ("content_id", "'tt0000042'")],
+    )
+    .await;
+    let mut stage = Stage::set(
+        "commits-rollback",
+        pool,
+        vec![
+            torrent(HASH_LOCAL, "Clashing", Some("movie/tmdb/42")),
+            torrent(HASH_FOUND, "Clashing", Some("movie/tmdb/42")),
+        ],
+        vec![
+            ("/find/tt0000042", answer(200, None, FIND_42)),
+            ("/movie/42", answer(200, None, DETAILS_42)),
+        ],
+    )
+    .await;
+    let parent = stage.enqueue(&[HASH_LOCAL, HASH_FOUND]).await;
+    let before = job_row(&stage.outside, &parent).await;
+    stage
+        .fault(
+            "AFTER UPDATE",
+            "queue_jobs",
+            &format!("NEW.status = 'processed' AND {IS_PARENT}"),
+            "RAISE EXCEPTION 'the settle does not commit';",
+        )
+        .await;
+
+    let (outcome, look) = stage.poll().await;
+    let error = outcome.expect_err("the settle fails");
+    assert!(error.contains("the settle does not commit"), "{error}");
+    // Two children and the parent were written, and all of it was undone.
+    assert_eq!((look.commits.len(), look.undone), (0, Some(3)));
+    assert_eq!(job_row(&stage.outside, &parent).await, before);
+    assert_eq!(queue_job_count(&stage.outside).await, 1);
+
+    stage.repair().await;
+    let ActiveJobInsertReceipt::Inserted { id: waiting } = QueueStore::new(stage.producer.clone())
+        .insert_job_idempotent(&split_children(&[HASH_FOUND])[HASH_FOUND])
+        .await
+        .expect("queue a child")
+    else {
+        panic!("the child was not queued");
+    };
+    stage.recorder.committed().await.expect("record the child");
+    let run = stage.play_out().await;
+    assert_eq!(
+        steps(&run.recording),
+        [
+            "enqueue",
+            "crash",
+            "polled", // the split that did not commit
+            "enqueue",
+            "split_or_fail",
+            "polled", // the one that did
+            "persist",
+            "settle",
+            "polled",
+            "persist",
+            "settle",
+            "polled",
+            "polled",
+        ]
+    );
+    let split = &run.history.commits[2];
+    assert_eq!(added_jobs(split), [child_row(HASH_LOCAL)]);
+    assert_eq!(
+        row(write_to(split, &parent).new.as_ref())["status"],
+        "processed"
+    );
+    assert_eq!(run.jobs.len(), 3);
+    assert_eq!((&run.jobs[0].id, &run.jobs[1].id), (&parent, &waiting));
+    assert_eq!(
+        run.recording.end,
+        Some(json!({
+            "active": [],
+            "failed": [],
+            "misfiled": [],
+            "persisted": ["found", "local"],
+            "rows": [
+                [["found"], ["Processed"]],
+                [["found", "local"], ["Processed"]],
+                [["local"], ["Processed"]],
+            ],
+        }))
+    );
+    run
+}
+
+/// The two runs together, each commit a step of the model, and the last state the database's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn every_commit_of_a_split_is_a_step_of_the_model() {
+    let mut campaign = Campaign::default();
+    let split = a_split_that_succeeds().await;
+    campaign.add("split", &COMMITS.read(&split.recording));
+    let rollback = a_split_that_is_rolled_back().await;
+    campaign.add("rollback", &COMMITS.read(&rollback.recording));
+    campaign.finish(&Expected {
+        seen: &[
+            "crash",
+            "enqueue",
+            "persist",
+            "polled",
+            "settle",
+            "split_or_fail",
+        ],
+        inferred: &["classify", "publish_nothing"],
+        // No torrent is carved out of a job here, and only broken workers owe an insert.
+        not_taken: &["insert_owed", "publish", "reject"],
+        unobserved: UNOBSERVED,
+    });
+}
+
+/// A job that the worker gives back, here for a TMDB key that is not valid. The poll is on
+/// record although nothing came of it, and the job waits as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_job_that_is_given_back_leaves_no_commit() {
+    let pool = connect().await;
+    remove_fault(&pool).await;
+    seed_tmdb_fixture(&pool).await;
+    let mut stage = Stage::set(
+        "commits-refusal",
+        pool,
+        vec![torrent(HASH_FOUND, "Good", Some("movie/tmdb/777"))],
+        vec![("/authentication", answer(401, None, "{}"))],
+    )
+    .await;
+    stage.enqueue(&[HASH_FOUND]).await;
+    let (outcome, _) = stage.poll().await;
+    assert!(
+        matches!(outcome, Ok(AdmittedConsumeOutcome::Abstained { .. })),
+        "{outcome:?}"
+    );
+    let run = stage.end().await;
+    let refused = Poll {
+        reply: Reply::Refused,
+        commits: 0,
+        undone: Some(0),
+    };
+    assert_eq!(run.polls, [refused]);
+    assert_eq!(steps(&run.recording), ["enqueue", "polled"]);
+    let verdict = COMMITS.read(&run.recording);
+    assert!(matches!(verdict, Verdict::Conforms(_)), "{verdict}");
+    let end = run.recording.end.expect("nothing is open");
+    assert_eq!(end["rows"], json!([[["found"], ["Active"]]]));
+}
+
+/// An error does not say how the transaction ended. While it is open, nothing is claimed about
+/// it. If it commits after all, the job was settled, whatever the caller was told. Plain
+/// statements stand in for the worker here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn an_error_is_no_evidence_of_a_rollback() {
+    let pool = connect().await;
+    remove_fault(&pool).await;
+    seed_tmdb_fixture(&pool).await;
+    let torrents = vec![torrent(HASH_UNKNOWN, "TooBig", None)];
+    let mut stage = Stage::set("commits-lost-reply", pool, torrents, vec![]).await;
+    stage.recorder = stage.recorder.with_patience(Duration::from_millis(200));
+    let id = stage.enqueue(&[HASH_UNKNOWN]).await;
+    let mut settle = stage.worker_pool.begin().await.expect("begin");
+    sqlx::query("UPDATE queue_jobs SET status = 'failed' WHERE id = $1")
+        .bind(&id)
+        .execute(&mut *settle)
+        .await
+        .expect("settle");
+
+    let look = stage
+        .recorder
+        .polled(Reply::Failed)
+        .await
+        .expect("record the poll");
+    assert_eq!((look.commits.len(), look.undone), (0, None));
+    settle.commit().await.expect("commit after all");
+    let look = stage
+        .recorder
+        .polled(Reply::Failed)
+        .await
+        .expect("record the poll");
+    assert_eq!((look.commits.len(), look.undone), (1, Some(0)));
+    let run = stage.end().await;
+    assert_eq!(steps(&run.recording), ["enqueue", "?", "polled"]);
+    let verdict = COMMITS.read(&run.recording);
+    assert!(matches!(verdict, Verdict::Conforms(_)), "{verdict}");
+}
+
+/// Three workers that lose or misplace something, each made from the real one by a trigger that
+/// changes what a statement does. The worker reports success in all three. The model must
+/// refuse each at the commit that did it, for what it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_worker_that_loses_or_misplaces_something_is_refused() {
+    let of_found = format!("NEW.payload->'InfoHashes' = '[\"{HASH_FOUND}\"]'");
+    for (run, fault, line, step, reason) in [
+        (
+            "commits-missing-parent",
+            [
+                "BEFORE UPDATE",
+                "queue_jobs",
+                IS_PARENT,
+                "DELETE FROM queue_jobs WHERE id = NEW.id; RETURN NULL;",
+            ],
+            3,
+            "split_or_fail",
+            Reason::fields(["rows"]),
+        ),
+        (
+            "commits-missing-child",
+            ["BEFORE INSERT", "queue_jobs", &of_found, "RETURN NULL;"],
+            3,
+            "split_or_fail",
+            Reason::fields(["active", "rows"]),
+        ),
+        (
+            "commits-wrong-association",
+            [
+                "BEFORE INSERT",
+                "torrent_contents",
+                "NEW.content_id = '777'",
+                "NEW.content_id := '42';",
+            ],
+            10,
+            "persist",
+            Reason::fields(["misfiled", "persisted"]),
+        ),
+    ] {
+        let (_, recorded) = split_run(run, Some(fault)).await;
+        let Verdict::Refused(refusal) = COMMITS.read(&recorded.recording) else {
+            panic!("{run}: {}", COMMITS.read(&recorded.recording));
+        };
+        assert_eq!(
+            (refusal.line, &refusal.reason),
+            (line, &reason),
+            "{run}: {}",
+            refusal.report
+        );
+        assert_eq!(steps(&recorded.recording)[line as usize - 2], step, "{run}");
+        assert!(
+            recorded
+                .polls
+                .iter()
+                .all(|poll| matches!(poll.reply, Reply::Settled | Reply::Idle)),
+            "{run}: {:?}",
+            recorded.polls
+        );
+    }
+}
+
+/// A good run, spoilt afterwards. Without its last commit it is still a run of the model, so
+/// only the database can tell. A line that says nothing the model knows is no refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_cut_or_malformed_run_is_told_from_a_refused_one() {
+    let (_, good) = split_run("commits-to-spoil", None).await;
+    let verdict = COMMITS.read(&good.recording);
+    assert!(matches!(verdict, Verdict::Conforms(_)), "{verdict}");
+
+    let mut cut = good.recording.clone();
+    let last = steps(&cut)
+        .iter()
+        .rposition(|step| step == "settle")
+        .expect("a settle");
+    cut.lines.truncate(last + 1);
+    spock_verdict_alone(&cut);
+    let Verdict::EndsElsewhere { trace, database } = COMMITS.read(&cut) else {
+        panic!("{}", COMMITS.read(&cut));
+    };
+    assert_eq!(trace["active"], json!([[["found"], 0]]));
+    assert_eq!(database["active"], json!([]));
+
+    // The same for the rows themselves.
+    let mut history = good.history.clone();
+    history.commits.pop();
+    assert!(matches!(
+        history.check(),
+        Err(HistoryError::EndsElsewhere { .. })
+    ));
+    let mut history = good.history.clone();
+    history.commits.remove(1);
+    assert_eq!(
+        history.check(),
+        Err(HistoryError::Gap {
+            expected: 2,
+            found: 3
+        })
+    );
+
+    type Spoil = fn(&mut Value);
+    let spoils: [(&str, Spoil); 4] = [
+        ("a status that the model does not have", |line| {
+            line["state"]["rows"][0][1][0] = json!("Vanished");
+        }),
+        ("a field of another type", |line| {
+            line["state"]["failed"] = json!("nothing")
+        }),
+        ("a field that is left out", |line| {
+            line["state"]
+                .as_object_mut()
+                .expect("a state")
+                .remove("rows");
+        }),
+        ("a step that the model does not have", |line| {
+            line["action"] = json!("vanish")
+        }),
+    ];
+    for (what, spoil) in spoils {
+        let mut spoilt = good.recording.clone();
+        let mut line = serde_json::from_str(&spoilt.lines[2]).expect("a line");
+        spoil(&mut line);
+        spoilt.lines[2] = line.to_string();
+        let verdict = COMMITS.read(&spoilt);
+        assert!(
+            matches!(verdict, Verdict::Malformed { line: Some(3), .. }),
+            "{what}: {verdict}"
+        );
+    }
+}
+
+/// Without the comparison with the database, `recording` passes.
+fn spock_verdict_alone(recording: &Recording) {
+    let last: Value =
+        serde_json::from_str(recording.lines.last().expect("a line")).expect("a line");
+    let believed = Recording {
+        end: Some(last["state"].clone()),
+        ..recording.clone()
+    };
+    let verdict = COMMITS.read(&believed);
+    assert!(matches!(verdict, Verdict::Conforms(_)), "{verdict}");
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -53,23 +54,34 @@ type importer struct {
 var ErrImportClosed = errors.New("import closed")
 
 func (i importer) New(ctx context.Context, info Info) ActiveImport {
+	// database/sql can read a query's context after the query. The caller's may be in use again by
+	// then: gin recycles the ones it gives to handlers.
+	ctx, release := context.WithCancel(ctx)
 	ai := &activeImport{
-		importer:        i,
-		wg:              &sync.WaitGroup{},
-		mutex:           &sync.RWMutex{},
-		info:            info,
-		itemChan:        make(chan Item),
-		importedSources: make(map[string]struct{}),
+		importer: i,
+		mutex:    &sync.RWMutex{},
+		ctx:      ctx,
+		release:  release,
+		info:     info,
 	}
-	ai.run(ctx)
+
+	// Either may fire at once, and then waits for the lock.
+	ai.mutex.Lock()
+	defer ai.mutex.Unlock()
+
+	ai.timer = time.AfterFunc(i.maxWaitTime, ai.flush)
+	ai.unwatch = context.AfterFunc(ctx, func() { _ = ai.Close() })
 
 	return ai
 }
 
+// ActiveImport is one stream of items, which it saves in groups. When Close returns, every item
+// that Import took is saved, or is in the ImportErrors that Close and Err return.
 type ActiveImport interface {
+	// Import takes all the items, or none of them once the import is closed.
 	Import(items ...Item) error
-	Drain()
 	Closed() bool
+	// Close saves the last group. It can be called again, and also runs when the context ends.
 	Close() error
 	Err() error
 }
@@ -101,54 +113,20 @@ func (e ImportItemsError) Error() string {
 	return e.Err.Error()
 }
 
+// Whoever holds the mutex takes items in, saves a group or closes the import, and waits for
+// nothing but the database until it lets go. docs/dev/rust-rewrite/spec/import_close has the model.
 type activeImport struct {
 	importer
-	wg              *sync.WaitGroup
-	stopped         bool
-	mutex           *sync.RWMutex
-	ctx             context.Context
-	stop            context.CancelFunc
-	info            Info
-	itemChan        chan Item
-	itemBuffer      []Item
-	importedSources map[string]struct{}
-	errors          ImportErrors
-}
-
-func (i *activeImport) run(ctx context.Context) {
-	i.mutex.Lock()
-	go (func() {
-		iCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		i.ctx = iCtx
-		i.stop = cancel
-		i.mutex.Unlock()
-		for {
-			select {
-			case <-iCtx.Done():
-				_ = i.Close()
-				return
-			case item, ok := <-i.itemChan:
-				if !ok {
-					return
-				}
-				go i.buffer(item)
-			case <-time.After(i.maxWaitTime):
-				go i.flush()
-			}
-		}
-	})()
-}
-
-func (i *activeImport) buffer(item Item) {
-	defer i.wg.Done()
-	i.mutex.Lock()
-	defer i.mutex.Unlock()
-
-	i.itemBuffer = append(i.itemBuffer, item)
-	if len(i.itemBuffer) >= int(i.bufferSize) {
-		i.flushLocked()
-	}
+	mutex   *sync.RWMutex
+	ctx     context.Context
+	release context.CancelFunc
+	info    Info
+	stopped bool
+	// Saves a partly filled group when no item has come for maxWaitTime.
+	timer      *time.Timer
+	unwatch    func() bool
+	itemBuffer []Item
+	errors     ImportErrors
 }
 
 func (i *activeImport) flush() {
@@ -174,6 +152,8 @@ func (i *activeImport) flushLocked() {
 }
 
 func (i *activeImport) persistItems(items ...Item) error {
+	// Every group creates its sources, unless they exist. An earlier group's transaction may have
+	// been rolled back, and its sources with it.
 	var sources []*model.TorrentSource
 
 	sourcesMap := make(map[string]struct{})
@@ -183,14 +163,12 @@ func (i *activeImport) persistItems(items ...Item) error {
 	infoHashes := make([]protocol.ID, 0, len(items))
 
 	for _, item := range items {
-		if _, ok1 := i.importedSources[item.Source]; !ok1 {
-			if _, ok2 := sourcesMap[item.Source]; !ok2 {
-				sources = append(sources, &model.TorrentSource{
-					Key:  item.Source,
-					Name: item.Source,
-				})
-				sourcesMap[item.Source] = struct{}{}
-			}
+		if _, ok := sourcesMap[item.Source]; !ok {
+			sources = append(sources, &model.TorrentSource{
+				Key:  item.Source,
+				Name: item.Source,
+			})
+			sourcesMap[item.Source] = struct{}{}
 		}
 
 		torrent := createTorrentModel(i.info, item)
@@ -210,6 +188,12 @@ func (i *activeImport) persistItems(items ...Item) error {
 		infoHashes = append(infoHashes, item.InfoHash)
 	}
 
+	// An active job with the same payload refuses this one, which fails the group. A stream may be
+	// sent again while its jobs wait, so the same torrents don't come in the same order.
+	rand.Shuffle(len(infoHashes), func(a, b int) {
+		infoHashes[a], infoHashes[b] = infoHashes[b], infoHashes[a]
+	})
+
 	job, jobErr := processor.NewQueueJob(processor.MessageParams{
 		InfoHashes: infoHashes,
 	}, model.QueueJobPriority(20))
@@ -218,16 +202,10 @@ func (i *activeImport) persistItems(items ...Item) error {
 	}
 
 	return i.dao.Transaction(func(tx *dao.Query) error {
-		if len(sources) > 0 {
-			if createSourcesErr := tx.TorrentSource.WithContext(i.ctx).Clauses(clause.OnConflict{
-				DoNothing: true,
-			}).CreateInBatches(sources, 100); createSourcesErr != nil {
-				return createSourcesErr
-			}
-
-			for _, s := range sources {
-				i.importedSources[s.Key] = struct{}{}
-			}
+		if createSourcesErr := tx.TorrentSource.WithContext(i.ctx).Clauses(clause.OnConflict{
+			DoNothing: true,
+		}).CreateInBatches(sources, 100); createSourcesErr != nil {
+			return createSourcesErr
 		}
 
 		if createTorrentsErr := tx.Torrent.WithContext(i.ctx).Clauses(clause.OnConflict{
@@ -302,17 +280,16 @@ func (i *activeImport) Import(items ...Item) error {
 		return ErrImportClosed
 	}
 
-	i.wg.Add(len(items))
-
 	for _, item := range items {
-		i.itemChan <- item
+		i.itemBuffer = append(i.itemBuffer, item)
+		if len(i.itemBuffer) >= int(i.bufferSize) {
+			i.flushLocked()
+		}
 	}
 
-	return nil
-}
+	i.timer.Reset(i.maxWaitTime)
 
-func (i *activeImport) Drain() {
-	i.wg.Wait()
+	return nil
 }
 
 func (i *activeImport) Err() error {
@@ -339,13 +316,12 @@ func (i *activeImport) Closed() bool {
 func (i *activeImport) Close() error {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
-	i.flushLocked()
 
-	if !i.stopped {
-		i.stopped = true
-		i.stop()
-		close(i.itemChan)
-	}
+	i.stopped = true
+	i.timer.Stop()
+	i.unwatch()
+	i.flushLocked()
+	i.release()
 
 	return i.errors.OrNil()
 }

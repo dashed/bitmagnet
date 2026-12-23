@@ -3,8 +3,11 @@
 # the real Go queue server and the real Rust worker, on one PostgreSQL database.
 # POSTGRES_DSN names a PostgreSQL server. The driver uses a database of its own there.
 #
-#   drive-both-workers.sh [short-lag | high-priority-bound | forgets-refusals]    # misconfigure it
-#   drive-both-workers.sh same-torrent                                            # same_torrent.spock
+#   drive-both-workers.sh [beside-go | sole | same-torrent] [MISTAKE]
+#
+# It starts with the worker beside Go, or with Go off and the worker sole, or takes the steps of
+# same_torrent.spock. MISTAKE misconfigures one of them: short-lag, high-priority-bound,
+# forgets-refusals, ignores-sole or ignores-off.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../.."
@@ -19,4 +22,5 @@ worker="$(cd bitmagnet-rs && cargo test -p bitmagnet-processor --test worker_pg 
 driver="$(mktemp)"
 trap 'rm -f "$driver"' EXIT
 go test -tags integration -c -o "$driver" ./internal/queue/server >&2
-SPOCK_DRIVE_RUST="$worker" SPOCK_DRIVE_BOTH="${1:-faithful}" "$driver" -test.run '^TestSpockDriveBoth$'
+SPOCK_DRIVE_RUST="$worker" SPOCK_DRIVE_BOTH="${1:-beside-go}" SPOCK_DRIVE_BOTH_MISTAKE="${2:-}" \
+  "$driver" -test.run '^TestSpockDriveBoth$'

@@ -3,6 +3,7 @@ package httpserver
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -60,9 +61,6 @@ func (b builder) Apply(e *gin.Engine) error {
 }
 
 func (b builder) handle(ctx *gin.Context, i importer.Importer) {
-	s := bufio.NewScanner(ctx.Request.Body)
-	s.Split(bufio.ScanRunes)
-
 	importID := ctx.Request.Header.Get(ImportIDHeader)
 	if importID == "" {
 		importID = strconv.FormatUint(uint64(time.Now().Unix()), 10)
@@ -72,35 +70,50 @@ func (b builder) handle(ctx *gin.Context, i importer.Importer) {
 		ID: importID,
 	})
 
+	count, err := importItems(ctx, ai)
+
+	// Close also after a bad line: the items before it still wait to be saved.
+	if err = errors.Join(err, ai.Close()); err != nil {
+		b.logger.Errorw("error importing", "error", err)
+		ctx.Status(400)
+		_, _ = ctx.Writer.WriteString(err.Error())
+
+		return
+	}
+
+	ctx.Status(200)
+	writeCount(ctx, count)
+
+	_, _ = ctx.Writer.WriteString("import complete\n")
+}
+
+func writeCount(ctx *gin.Context, count int) {
+	_, _ = fmt.Fprintf(ctx.Writer, "%d items imported\n", count)
+}
+
+// importItems sends the request's items to the import, up to the first bad one.
+func importItems(ctx *gin.Context, ai importer.ActiveImport) (int, error) {
+	s := bufio.NewScanner(ctx.Request.Body)
+	s.Split(bufio.ScanRunes)
+
 	var currentLine []rune
 
 	count := 0
-	writeCount := func() {
-		_, _ = fmt.Fprintf(ctx.Writer, "%d items imported\n", count)
-	}
 	addItem := func() error {
 		item := importer.Item{}
 		// todo: Fix this
 		//nolint:musttag
 		if err := json.Unmarshal([]byte(string(currentLine)), &item); err != nil {
-			b.logger.Errorw("error adding item", "error", err)
-			ctx.Status(400)
-			_, _ = ctx.Writer.WriteString(err.Error())
-
 			return err
 		}
 
 		if err := ai.Import(item); err != nil {
-			b.logger.Errorw("error importing item", "error", err)
-			ctx.Status(400)
-			_, _ = ctx.Writer.WriteString(err.Error())
-
 			return err
 		}
 
 		count++
 		if count%1_000 == 0 {
-			writeCount()
+			writeCount(ctx, count)
 
 			if count%10_000 == 0 {
 				ctx.Writer.Flush()
@@ -114,7 +127,7 @@ func (b builder) handle(ctx *gin.Context, i importer.Importer) {
 		for _, ch := range s.Text() {
 			if ch == '\n' && len(currentLine) > 0 {
 				if err := addItem(); err != nil {
-					return
+					return count, err
 				}
 
 				currentLine = nil
@@ -126,22 +139,9 @@ func (b builder) handle(ctx *gin.Context, i importer.Importer) {
 
 	if len(currentLine) > 0 {
 		if err := addItem(); err != nil {
-			return
+			return count, err
 		}
 	}
 
-	ai.Drain()
-
-	if err := ai.Close(); err != nil {
-		b.logger.Errorw("error closing import", "error", err)
-		ctx.Status(400)
-		_, _ = ctx.Writer.WriteString(err.Error())
-
-		return
-	}
-
-	ctx.Status(200)
-	writeCount()
-
-	_, _ = ctx.Writer.WriteString("import complete\n")
+	return count, nil
 }
