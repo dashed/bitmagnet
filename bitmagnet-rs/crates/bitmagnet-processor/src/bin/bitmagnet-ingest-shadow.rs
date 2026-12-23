@@ -1,11 +1,16 @@
 //! Separate mirror-writer and non-persisting consumer processes for Lane P.
 
-use std::sync::Arc;
+use std::convert::Infallible;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bitmagnet_processor::{MirrorMetrics, ShadowMetrics, ShadowRuntime};
-use bitmagnet_queue::{Consumer, ConsumerConfig, MirrorConfig, QueueStore};
+use bitmagnet_processor::{
+    CausalShadowComparison, ComparisonVerdict, MirrorMetrics, ShadowMetrics, ShadowRuntime,
+};
+use bitmagnet_queue::worker::{work, Pace, QueueWork, WorkerCounts};
+use bitmagnet_queue::{
+    Claim, DequeuedJob, JobVerdict, MirrorConfig, QueueStore, PROCESS_TORRENT_SHADOW,
+};
 use clap::{Parser, Subcommand};
 use sqlx::postgres::PgPoolOptions;
 
@@ -69,6 +74,11 @@ enum Command {
         check_interval_seconds: u64,
         #[arg(long, default_value_t = 600)]
         job_timeout_seconds: u64,
+        /// How long an in-flight job may run after SIGTERM before it is abandoned
+        /// (0 abandons it at once). Keep it under the pod's
+        /// `terminationGracePeriodSeconds`.
+        #[arg(long, default_value_t = 20)]
+        shutdown_grace_seconds: u64,
     },
 }
 
@@ -115,106 +125,133 @@ async fn main() -> Result<()> {
             expected_classifier_config_digest,
             check_interval_seconds,
             job_timeout_seconds,
+            shutdown_grace_seconds,
         } => {
-            let mut config = ConsumerConfig::new(bitmagnet_queue::PROCESS_TORRENT_SHADOW);
-            config.check_interval = Duration::from_secs(check_interval_seconds);
-            config.job_timeout = Duration::from_secs(job_timeout_seconds);
-            let consumer = Consumer::new(store.clone(), config);
-            let runtime = Arc::new(ShadowRuntime::from_core(
-                pool,
-                expected_classifier_config_digest.as_deref(),
-            )?);
-            let metrics = ShadowMetrics::register().context("registering shadow metrics")?;
+            let counts = WorkerCounts::register(
+                bitmagnet_common::metrics::registry(),
+                PROCESS_TORRENT_SHADOW,
+            )
+            .context("registering shadow worker metrics")?;
+            let shadow = Shadow {
+                runtime: ShadowRuntime::from_core(
+                    pool.clone(),
+                    expected_classifier_config_digest.as_deref(),
+                )?,
+                metrics: ShadowMetrics::register().context("registering shadow metrics")?,
+            };
             let _metrics_server = spawn_metrics_server(
                 store,
                 None,
                 Duration::from_secs(args.metrics_query_timeout_seconds),
             )
             .await?;
-            consumer
-                .run_until(
-                    move |job| {
-                        let runtime = Arc::clone(&runtime);
-                        let metrics = metrics.clone();
-                        async move {
-                            let comparison = match runtime.process_job(&job).await {
-                                Ok(comparison) => comparison,
-                                Err(error) if error.unsupported_reason().is_some() => {
-                                    let reason = error
-                                        .unsupported_reason()
-                                        .expect("guarded unsupported reason");
-                                    metrics.observe_unsupported(reason);
-                                    tracing::warn!(
-                                        job_id = %job.id,
-                                        reason,
-                                        %error,
-                                        "ingest shadow job is outside the supported subset"
-                                    );
-                                    return Ok(());
-                                }
-                                Err(error) => return Err(error),
-                            };
-                            metrics.observe(&comparison);
-                            if comparison.is_match() {
-                                tracing::info!(
-                                    job_id = %job.id,
-                                    source_job_id = %comparison.source_job_id,
-                                    source_ran_at = %comparison.source_ran_at,
-                                    torrents = comparison.stable.torrents.len(),
-                                    writer_rows = comparison.writer.rows.len(),
-                                    "ingest shadow matched"
-                                );
-                            } else {
-                                for mismatch in comparison
-                                    .stable
-                                    .torrents
-                                    .iter()
-                                    .filter(|item| {
-                                        item.verdict
-                                            == bitmagnet_processor::ComparisonVerdict::Mismatch
-                                    })
-                                    .take(10)
-                                {
-                                    tracing::warn!(
-                                        job_id = %job.id,
-                                        source_job_id = %comparison.source_job_id,
-                                        source_ran_at = %comparison.source_ran_at,
-                                        info_hash = %mismatch.info_hash,
-                                        content_type = mismatch.content_type.as_deref().unwrap_or("unclassified"),
-                                        drift = ?mismatch.drift_fields,
-                                        "ingest shadow mismatch"
-                                    );
-                                }
-                                for mismatch in comparison
-                                    .writer
-                                    .rows
-                                    .iter()
-                                    .filter(|item| {
-                                        item.verdict
-                                            == bitmagnet_processor::ComparisonVerdict::Mismatch
-                                    })
-                                    .take(10)
-                                {
-                                    tracing::warn!(
-                                        job_id = %job.id,
-                                        source_job_id = %comparison.source_job_id,
-                                        source_ran_at = %comparison.source_ran_at,
-                                        torrent_content_id = %mismatch.id,
-                                        drift = ?mismatch.drift_fields,
-                                        "ingest shadow writer mismatch"
-                                    );
-                                }
-                            }
-                            Ok::<(), bitmagnet_processor::ShadowRuntimeError>(())
-                        }
-                    },
-                    shutdown_signal(),
-                )
-                .await
-                .context("shadow consumer stopped")?;
+            let pace = Pace {
+                check_interval: Duration::from_secs(check_interval_seconds),
+                check_jitter: Duration::ZERO,
+                job_timeout: Duration::from_secs(job_timeout_seconds),
+                stop_grace: Duration::from_secs(shutdown_grace_seconds),
+                // The shadow has nothing to flush.
+                flush_every: None,
+                flush_timeout: Duration::ZERO,
+            };
+            work(
+                &pool,
+                &shadow,
+                &pace,
+                &counts,
+                bitmagnet_common::serve::shutdown_signal(),
+            )
+            .await
+            .flushed
+            .context("shadow consumer stopped")?;
         }
     }
     Ok(())
+}
+
+/// The `process_torrent_shadow` queue: each job is compared with what the live
+/// worker wrote, and the result is only logged and counted.
+struct Shadow {
+    runtime: ShadowRuntime,
+    metrics: ShadowMetrics,
+}
+
+impl QueueWork for Shadow {
+    type FlushError = Infallible;
+
+    fn claim(&self) -> Claim<'_> {
+        Claim::Next(PROCESS_TORRENT_SHADOW)
+    }
+
+    async fn handle(&self, job: DequeuedJob) -> JobVerdict {
+        match self.runtime.process_job(&job).await {
+            Ok(comparison) => {
+                self.metrics.observe(&comparison);
+                log_comparison(&job, &comparison);
+                JobVerdict::Complete
+            }
+            Err(error) => {
+                let Some(reason) = error.unsupported_reason() else {
+                    return JobVerdict::Fail(error.to_string());
+                };
+                self.metrics.observe_unsupported(reason);
+                tracing::warn!(
+                    job_id = %job.id,
+                    reason,
+                    %error,
+                    "ingest shadow job is outside the supported subset"
+                );
+                JobVerdict::Complete
+            }
+        }
+    }
+}
+
+fn log_comparison(job: &DequeuedJob, comparison: &CausalShadowComparison) {
+    if comparison.is_match() {
+        tracing::info!(
+            job_id = %job.id,
+            source_job_id = %comparison.source_job_id,
+            source_ran_at = %comparison.source_ran_at,
+            torrents = comparison.stable.torrents.len(),
+            writer_rows = comparison.writer.rows.len(),
+            "ingest shadow matched"
+        );
+        return;
+    }
+    for mismatch in comparison
+        .stable
+        .torrents
+        .iter()
+        .filter(|item| item.verdict == ComparisonVerdict::Mismatch)
+        .take(10)
+    {
+        tracing::warn!(
+            job_id = %job.id,
+            source_job_id = %comparison.source_job_id,
+            source_ran_at = %comparison.source_ran_at,
+            info_hash = %mismatch.info_hash,
+            content_type = mismatch.content_type.as_deref().unwrap_or("unclassified"),
+            drift = ?mismatch.drift_fields,
+            "ingest shadow mismatch"
+        );
+    }
+    for mismatch in comparison
+        .writer
+        .rows
+        .iter()
+        .filter(|item| item.verdict == ComparisonVerdict::Mismatch)
+        .take(10)
+    {
+        tracing::warn!(
+            job_id = %job.id,
+            source_job_id = %comparison.source_job_id,
+            source_ran_at = %comparison.source_ran_at,
+            torrent_content_id = %mismatch.id,
+            drift = ?mismatch.drift_fields,
+            "ingest shadow writer mismatch"
+        );
+    }
 }
 
 async fn spawn_metrics_server(
@@ -280,6 +317,7 @@ fn validate_args(args: &Args) -> Result<()> {
             expected_classifier_config_digest,
             check_interval_seconds,
             job_timeout_seconds,
+            shutdown_grace_seconds: _,
         } => {
             anyhow::ensure!(
                 args.postgres_max_connections >= 3,
@@ -373,6 +411,7 @@ mod tests {
                 expected_classifier_config_digest: Some("sha256:test".to_owned()),
                 check_interval_seconds: 30,
                 job_timeout_seconds: 600,
+                shutdown_grace_seconds: 20,
             },
         }
     }

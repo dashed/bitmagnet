@@ -81,10 +81,9 @@ pilot and must never be described as tenant isolation.
 Rust deliberately uses PostgreSQL `clock_timestamp()` for eligibility,
 deadline, settlement, and retry scheduling instead of binding the application
 clock as Go does. This keeps every decision on the database clock while still
-preserving the frozen ordering and retry-count semantics. The shadow's consumer
-returns database errors to its caller and requires an external supervisor to
-restart or back off; it does not silently spin on an unavailable database. The
-batch worker outlives them: see [The worker loop](#the-worker-loop).
+preserving the frozen ordering and retry-count semantics. A worker outlives a
+database error, and waits before it polls again: see
+[The worker loop](#the-worker-loop).
 
 The migration-backed PostgreSQL gate covers frozen dequeue ordering,
 `SKIP LOCKED` concurrency, retry and deadline settlement, JSONB-preserving
@@ -268,8 +267,8 @@ deployment metrics plumbing, and the Lane P shadow processor/runtime deployment.
 `worker::work` decides when a worker claims, waits, flushes and stops. A queue
 supplies what differs, as a `QueueWork`: which job to claim, what the handler does
 with it, whether a refused job is remembered, and what there is to flush. The batch
-worker runs on it. The `process_torrent` worker and the ingest shadow still have
-loops of their own ([#53](https://github.com/dashed/bitmagnet/issues/53)).
+worker and the ingest shadow run on it. The `process_torrent` worker still has a loop
+of its own ([#53](https://github.com/dashed/bitmagnet/issues/53)).
 
 - There is one claim, and it asks for the stop first. A stop drops a claim that is
   on its way, so no job starts after it.
@@ -290,6 +289,4 @@ loops of their own ([#53](https://github.com/dashed/bitmagnet/issues/53)).
   flush timeout once more.
 
 A claim that the database never answers still hangs until a stop. The batch worker
-has no health check that would show it.
-
-The shadow's `Consumer::run_until` returns a database error, which ends the program.
+and the ingest shadow have no health check that would show it.

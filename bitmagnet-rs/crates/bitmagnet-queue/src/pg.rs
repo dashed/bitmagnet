@@ -2,8 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -129,25 +127,9 @@ impl QueueStore {
         Fut: Future<Output = Result<(), E>>,
         E: std::fmt::Display,
     {
-        self.consume_one_observed(queue, || {}, handler).await
-    }
-
-    async fn consume_one_observed<O, H, Fut, E>(
-        &self,
-        queue: &str,
-        on_claim: O,
-        handler: H,
-    ) -> Result<ConsumeOutcome, QueuePgError>
-    where
-        O: FnOnce(),
-        H: FnOnce(DequeuedJob) -> Fut,
-        Fut: Future<Output = Result<(), E>>,
-        E: std::fmt::Display,
-    {
         let Some(claimed) = Claimed::next(&self.pool, Claim::Next(queue)).await? else {
             return Ok(ConsumeOutcome::Empty);
         };
-        on_claim();
         let (ran, end) = claimed
             .run(
                 |job| {
@@ -186,83 +168,6 @@ pub(crate) fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> &str {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("non-string panic payload")
-}
-
-#[derive(Debug, Clone)]
-pub struct ConsumerConfig {
-    pub queue: String,
-    pub check_interval: Duration,
-    pub job_timeout: Duration,
-}
-
-impl ConsumerConfig {
-    #[must_use]
-    pub fn new(queue: impl Into<String>) -> Self {
-        Self {
-            queue: queue.into(),
-            check_interval: Duration::from_secs(30),
-            job_timeout: Duration::from_secs(30),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct Consumer {
-    store: QueueStore,
-    config: ConsumerConfig,
-}
-
-impl Consumer {
-    #[must_use]
-    pub const fn new(store: QueueStore, config: ConsumerConfig) -> Self {
-        Self { store, config }
-    }
-
-    pub async fn run_until<H, Fut, E, S>(&self, handler: H, shutdown: S) -> Result<(), QueuePgError>
-    where
-        H: Fn(DequeuedJob) -> Fut,
-        Fut: Future<Output = Result<(), E>>,
-        E: std::fmt::Display,
-        S: Future<Output = ()>,
-    {
-        tokio::pin!(shutdown);
-        loop {
-            let queue = self.config.queue.clone();
-            let timeout = self.config.job_timeout;
-            let claimed = Arc::new(AtomicBool::new(false));
-            let consume_claimed = Arc::clone(&claimed);
-            let consume = self.store.consume_one_observed(
-                &queue,
-                move || consume_claimed.store(true, Ordering::Release),
-                |job| async {
-                    match tokio::time::timeout(timeout, handler(job)).await {
-                        Ok(result) => result.map_err(|error| error.to_string()),
-                        Err(_) => Err(format!("job exceeded its {timeout:?} timeout")),
-                    }
-                },
-            );
-            tokio::pin!(consume);
-            let outcome = tokio::select! {
-                biased;
-                () = &mut shutdown => {
-                    if claimed.load(Ordering::Acquire) {
-                        consume.await?;
-                    }
-                    return Ok(());
-                }
-                result = &mut consume => result?,
-            };
-            if matches!(outcome, ConsumeOutcome::Empty) {
-                tokio::select! {
-                    biased;
-                    () = &mut shutdown => return Ok(()),
-                    () = tokio::time::sleep(self.config.check_interval) => {}
-                }
-            } else {
-                tokio::task::yield_now().await;
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

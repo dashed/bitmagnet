@@ -49,9 +49,9 @@ pub use message::{
     PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
 pub use pg::{
-    ConsumeOutcome, Consumer, ConsumerConfig, DequeuedJob, MirrorBootstrap, MirrorConfig,
-    MirrorCursor, MirrorIneligibleReason, MirrorReport, QueuePgError, QueueStore,
-    ShadowJobEnvelopeV1, PROCESS_TORRENT_SHADOW, SHADOW_JOB_ENVELOPE_VERSION,
+    ConsumeOutcome, DequeuedJob, MirrorBootstrap, MirrorConfig, MirrorCursor,
+    MirrorIneligibleReason, MirrorReport, QueuePgError, QueueStore, ShadowJobEnvelopeV1,
+    PROCESS_TORRENT_SHADOW, SHADOW_JOB_ENVELOPE_VERSION,
 };
 pub use process_torrent_pg::{
     AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission,

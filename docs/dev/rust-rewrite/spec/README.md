@@ -328,27 +328,27 @@ time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
 ## One loop for the queue workers
 
 Three Rust programs take jobs from `queue_jobs`. `queue_worker.spock` says what their loop has to do, in
-`one_loop`. The batch worker runs on the shared loop (`worker::work` in `bitmagnet-queue`). The other
-two still have older ones ([#53](https://github.com/dashed/bitmagnet/issues/53)). This is what the
-programs do:
+`one_loop`. The batch worker and the ingest shadow run on the shared loop (`worker::work` in
+`bitmagnet-queue`). The `process_torrent` worker still has an older one
+([#53](https://github.com/dashed/bitmagnet/issues/53)). This is what the programs do:
 
 | | Batch worker | Ingest shadow | `process_torrent` worker |
 | --- | --- | --- | --- |
 | No database at the start | exits with 1 | the same | the same |
 | Nothing is due | polls again after the interval | the same | the same, give or take a jitter if one is set |
 | A job is done | polls again at once | the same | the same |
-| The claim or the settle fails | logs it, and polls again after the interval | **exits with 1** | as the batch worker |
+| The claim or the settle fails | logs it, and polls again after the interval | the same | the same |
 | The handler fails or takes too long | the job is tried again later | the same | the same |
 | It cannot take a job | takes every job of its queue | the same | leaves it, and skips it for a while |
-| `SIGTERM` while it waits | exits with 0 | **dies of the signal** | exits with 0 |
-| `SIGTERM` during a claim | drops the claim, and exits with 0 | **dies of the signal** | **waits for the claim, and runs a job that it finds** |
-| `SIGTERM` during a job | waits for up to 20 seconds, and exits with 0 | **dies of the signal** | as the batch worker |
-| `SIGTERM` during a `COMMIT` | waits for up to 20 seconds, and exits with 0 | **dies of the signal** | as the batch worker |
+| `SIGTERM` while it waits | exits with 0 | the same | the same |
+| `SIGTERM` during a claim | drops the claim, and exits with 0 | the same | **waits for the claim, and runs a job that it finds** |
+| `SIGTERM` during a job | waits for up to 20 seconds, and exits with 0 | the same | the same |
+| `SIGTERM` during a `COMMIT` | waits for up to 20 seconds, and exits with 0 | the same | the same |
 | Flush of the blocking filter | has none | has none | on a timer between jobs, and before it exits. If the last one fails, it exits with 1 |
 | Health check | none | none | `/livez` |
 
-Bold is what `one_loop` does not allow. The rest of the differences belong to the queues. A model
-that ends in `_today` is a program as it is.
+Bold is what `one_loop` does not allow. The rest of the differences belong to the queues. The model
+that ends in `_today` is that program as it is.
 
 ### Driving the real queue workers
 
@@ -363,17 +363,15 @@ stops them only from outside:
   caught.
 
 The rows, who has them locked, and the exit status are read from PostgreSQL and the process. After
-each database error the batch worker's `/metrics` must have counted it.
+each database error the `/metrics` of the batch worker or the ingest shadow must have counted it.
 
 | Test | Result |
 | --- | --- |
 | `batch_worker` | It does what one loop has to |
 | `batch_worker_with_hanging_commits` | The same for a job that it drops during its `COMMIT`, which then gets through or does not |
 | `process_torrent_worker` | The same, as long as no stop meets a claim. The driver stops it between two claims |
-| `ingest_shadow_today` | It does what the table says |
-| `known_bug_ingest_shadow_ends_on_an_error` | Refused at the error |
+| `ingest_shadow` | As `batch_worker`, in fewer runs, because the loop is the same |
 | `bug_batch_waits_for_its_job` | With a grace of an hour: refused when the time that a stop gives is over, as the worker still runs |
-| `known_bug_ingest_shadow_dies_of_a_stop` | Refused at the stop |
 | `known_bug_process_torrent_claims_after_a_stop` | With a claim that is on its way at the stop: breaks the rule `takes_nothing_after_a_stop` |
 | `bug_batch_is_restarted_at_once` | With a supervisor that ends it at an error and starts it again: refused at the error, as it polls without a pause |
 | `bug_process_torrent_refuses_everything` | Refused at the first job that it does not take |
@@ -385,7 +383,7 @@ spock test docs/dev/rust-rewrite/spec/queue_worker.spock
 
 In the runs the interval is 1 second, and a stop gives a job 8 seconds.
 
-The model has no flush, and the batch worker refuses no job. The tests in `worker.rs` and
+The model has no flush, and these two programs refuse no job. The tests in `worker.rs` and
 `queue_pg.rs` of `bitmagnet-queue` check what the shared loop does then: a flush never runs beside a
 job, has a limit and is not skipped at the end, and a refused job is not polled again at once. They
 also check the limit of a job, and the count of dropped jobs.

@@ -1,9 +1,8 @@
 // When a queue worker claims, waits, goes on after an error, and stops.
 //
-// Code: worker::work (bitmagnet-queue worker.rs), which the batch worker uses. `one_loop` is what it
-// has to do. Two older loops are left, and #53 replaces them: ProcessTorrentWorker::run_until
-// (bitmagnet-processor worker.rs), and Consumer::run_until (bitmagnet-queue pg.rs), which the ingest
-// shadow uses.
+// Code: worker::work (bitmagnet-queue worker.rs), which the batch worker and the ingest shadow use.
+// `one_loop` is what it has to do. One older loop is left, and #53 replaces it:
+// ProcessTorrentWorker::run_until (bitmagnet-processor worker.rs).
 //
 // What a job writes is not in here: see sole_settlement.spock and batch_queue.spock. The order of
 // the timed flush, the exclusion list and the last flush is in worker_loop/WorkerLoop.tla.
@@ -19,15 +18,16 @@ const ERRORS: Nat;
 const STALLS: Nat;
 // The COMMIT of a job is not answered while its worker lives.
 const COMMITS_HANG: Bool;
-// Each of these is wrong. The comment says who does it today.
-// A database error in the claim or the settle ends the process. Ingest shadow.
+// Each of these is wrong. The comment says who does it, or did before #53.
+// A database error in the claim or the settle ends the process. The batch worker and the ingest
+// shadow did.
 const ENDS_ON_ERROR: Bool;
-// A stop waits for the job for as long as it runs. Ingest shadow, if it outlived a stop.
+// A stop waits for the job for as long as it runs. The batch worker did.
 const WAITS_FOR_ITS_JOB: Bool;
-// SIGTERM kills the process, as nothing handles it. Ingest shadow.
+// SIGTERM kills the process, as nothing handles it. The ingest shadow did.
 const DIES_OF_A_STOP: Bool;
 // A stop waits for a claim that hangs or is slow, and that claim may still take a job.
-// process_torrent.
+// process_torrent does today.
 const WAITS_FOR_A_CLAIM: Bool;
 // It polls again at once after an error. Nobody, unless a supervisor restarts it at once.
 const POLLS_AT_ONCE: Bool;
@@ -558,23 +558,7 @@ model bug_refuses_everything {
     expect = property(State::every_job_is_processed);
 }
 
-// ---- The programs that are wrong today, as they are. The driver has to follow them through these.
-
-model ingest_shadow_today {
-    ..one_loop;
-    const ENDS_ON_ERROR = true;
-    const WAITS_FOR_ITS_JOB = true;
-    const DIES_OF_A_STOP = true;
-    invariants = [
-        State::waits_after_an_error,
-        State::takes_nothing_after_a_stop,
-        State::a_locked_row_has_a_claim,
-    ];
-    step_properties = [
-        State::counts_only_failures,
-        State::a_processed_job_stays_so,
-    ];
-}
+// ---- The program that is wrong today, as it is. The driver has to follow it through this.
 
 // Smaller, so that a short run gets to what is wrong.
 model process_torrent_today {
@@ -649,28 +633,23 @@ test bug_batch_is_restarted_at_once {
     expect = diverges;
 }
 
-test ingest_shadow_today {
+// The ingest shadow runs on the same loop, so fewer runs do.
+test ingest_shadow {
     ..batch_worker;
-    model = ingest_shadow_today;
     args = ["ingest-shadow", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=1"];
+    seeds = 1;
 }
 
-// That is not what one loop has to do. It ends on an error:
-test known_bug_ingest_shadow_ends_on_an_error {
-    ..ingest_shadow_today;
-    model = one_loop_without_stops;
-    args = ["ingest-shadow", "stops=0", "kills=1", "polls=1", "errors=2", "stalls=1"];
-    strategy = coverage;
-    shrink = false;
-    expect = diverges;
+test ingest_shadow_with_errors {
+    ..batch_worker_with_errors;
+    args = ["ingest-shadow", "stops=0", "kills=0", "polls=1", "errors=4", "stalls=0"];
+    seeds = 1;
 }
 
-// And it dies of a stop:
-test known_bug_ingest_shadow_dies_of_a_stop {
-    ..known_bug_ingest_shadow_ends_on_an_error;
-    model = one_loop_without_errors;
-    args = ["ingest-shadow", "stops=2", "kills=1", "polls=0", "errors=0", "stalls=1"];
-    strategy = coverage;
+// One job ends after a stop, and the grace of others is over first.
+test ingest_shadow_with_stops {
+    ..batch_worker_with_stops;
+    args = ["ingest-shadow", "stops=6", "kills=0", "polls=0", "errors=0", "stalls=0"];
 }
 
 // The process_torrent worker already does all that one loop has to, unless a stop meets a claim. The

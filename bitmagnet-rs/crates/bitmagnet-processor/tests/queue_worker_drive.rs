@@ -52,9 +52,8 @@ const GRACE: Duration = Duration::from_secs(8);
 /// A worker without a job that lives on for so long after a stop waits for something.
 const PROMPT: Duration = Duration::from_secs(3);
 const TIMEOUT: Duration = Duration::from_secs(60);
-/// How the batch worker says on `/metrics` that it had a database error.
-const ERRORS: &str =
-    "bitmagnet_queue_worker_database_errors_total{queue=\"process_torrent_batch\"} ";
+/// What a worker counts its database errors in, on `/metrics`.
+const ERRORS: &str = "bitmagnet_queue_worker_database_errors_total";
 
 fn main() -> Result<()> {
     // `cargo test` runs this too. Only spock talks to it.
@@ -293,7 +292,7 @@ impl Workers {
             Program::ProcessTorrent => env!("CARGO_BIN_EXE_bitmagnet-process-torrent-worker"),
         };
         let mut command = Command::new(program);
-        if self.settings.program == Program::Batch {
+        if self.settings.program != Program::ProcessTorrent {
             command.env("BITMAGNET_METRICS_ADDR", self.metrics().to_string());
         }
         command.args(["--postgres-dsn", dsn.as_str()]);
@@ -305,14 +304,12 @@ impl Workers {
             let digest = bitmagnet_classifier::core_config_digest()?;
             command.args(["--expected-classifier-config-digest", &digest]);
         }
-        if self.settings.program != Program::IngestShadow {
-            let grace = if self.settings.patient {
-                Duration::from_secs(3600)
-            } else {
-                GRACE
-            };
-            command.args(["--shutdown-grace-seconds", &grace.as_secs().to_string()]);
-        }
+        let grace = if self.settings.patient {
+            Duration::from_secs(3600)
+        } else {
+            GRACE
+        };
+        command.args(["--shutdown-grace-seconds", &grace.as_secs().to_string()]);
         let child = command
             .stdin(Stdio::null())
             // Spock talks to the driver on stdout.
@@ -341,7 +338,8 @@ impl Workers {
         stream.write_all(request).await?;
         let mut page = String::new();
         stream.read_to_string(&mut page).await?;
-        let count = page.lines().find_map(|line| line.strip_prefix(ERRORS));
+        let name = format!("{ERRORS}{{queue=\"{}\"}} ", self.queue());
+        let count = page.lines().find_map(|line| line.strip_prefix(&name));
         Ok(count.context("/metrics has no count of errors")?.parse()?)
     }
 
@@ -440,8 +438,8 @@ impl Workers {
             self.process()?.errors += 1;
         }
         self.goes_on(next).await?;
-        // The other two programs have no such count yet.
-        if self.settings.program == Program::Batch && self.ended()?.is_none() {
+        // The process_torrent worker has no such count yet.
+        if self.settings.program != Program::ProcessTorrent && self.ended()?.is_none() {
             let (had, counted) = (self.process()?.errors, self.errors_counted().await?);
             ensure!(
                 counted >= had,
