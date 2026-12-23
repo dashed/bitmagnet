@@ -420,7 +420,7 @@ mod tests {
             SOLE_PROCESS_TORRENT_CLAIM_SQL,
             ORGANIC_PROCESS_TORRENT_CLAIM_SQL
                 .replacen(&format!(" AND {ORGANIC_PAYLOAD_PREDICATE}"), "", 1)
-                .replacen(" AND priority <= $2 ", "", 1)
+                .replacen(" AND priority <= $2", "", 1)
         );
         assert!(!SOLE_PROCESS_TORRENT_CLAIM_SQL.contains("payload @>"));
         assert!(!SOLE_PROCESS_TORRENT_CLAIM_SQL.contains("CASE"));
