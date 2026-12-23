@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Takes the steps `spock test` picks from index_follow.spock with the real follower of a search
-# index, on PostgreSQL. BITMAGNET_SEARCH_TEST_DATABASE_URL names the migrated database
-# bitmagnet_search_follow_test, which the driver empties.
+# index, on PostgreSQL. BITMAGNET_SEARCH_TEST_DATABASE_URL names a migrated database, which the
+# driver copies. Nothing else may be connected to it at that moment.
 #
 #   drive-index-follower.sh index=main|path torrents=N .. [bug=NAME]    # see the tests in the spec
 set -euo pipefail

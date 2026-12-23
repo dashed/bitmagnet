@@ -30,12 +30,11 @@ use bitmagnet_search::pathsearch::{self, PathSearchServer};
 use bitmagnet_search::proto::{Pagination, PathCandidatesRequest, SearchRequest};
 use bitmagnet_search::{index, query, Fields, SearchServer};
 use serde_json::{json, Value};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Row as _};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{ConnectOptions as _, PgPool, Row as _};
 
-const DATABASE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
-/// The driver empties its database, so it takes only this one.
-const DATABASE_NAME: &str = "bitmagnet_search_follow_test";
+/// Names a migrated database. The driver works in a copy of it.
+const TEMPLATE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
 
 /// The model's time zero, in epoch seconds.
 const BEGIN: i64 = 1_700_000_000;
@@ -85,7 +84,9 @@ struct Setup {
     changes: i64,
     failures: i64,
     late: i64,
-    /// Where the follower keeps its files. Only the driver sets it.
+    /// The driver's copy of the database, and where the follower keeps its files. Only the
+    /// driver sets them.
+    database: String,
     dir: PathBuf,
 }
 
@@ -112,6 +113,7 @@ impl Setup {
             failures: take("failures")?.parse()?,
             late: take("late")?.parse()?,
             bug: take("bug").unwrap_or("none").to_owned(),
+            database: take("database").unwrap_or_default().to_owned(),
             dir: take("dir").unwrap_or_default().into(),
         };
         ensure!(given.is_empty(), "unknown arguments {given:?}");
@@ -135,6 +137,7 @@ impl Setup {
             format!("failures={}", self.failures),
             format!("late={}", self.late),
             format!("bug={}", self.bug),
+            format!("database={}", self.database),
             format!("dir={}", self.dir.display()),
         ]
     }
@@ -152,17 +155,17 @@ impl Setup {
     }
 }
 
-async fn connect() -> Result<PgPool> {
-    let url = std::env::var(DATABASE_URL).with_context(|| format!("{DATABASE_URL} not set"))?;
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&url)
-        .await?;
-    let name: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(&pool)
-        .await?;
-    ensure!(name == DATABASE_NAME, "refusing to empty {name}");
-    Ok(pool)
+fn template() -> Result<PgConnectOptions> {
+    let url = std::env::var(TEMPLATE_URL).with_context(|| format!("{TEMPLATE_URL} not set"))?;
+    Ok(url.parse()?)
+}
+
+/// To the driver's copy of the database.
+async fn connect(setup: &Setup) -> Result<PgPool> {
+    ensure!(!setup.database.is_empty(), "no database=");
+    let copy = template()?.database(&setup.database);
+    let pool = PgPoolOptions::new().max_connections(2);
+    Ok(pool.connect_with(copy).await?)
 }
 
 // --- The follower's process. The driver writes a line, and gets one back.
@@ -170,7 +173,7 @@ async fn connect() -> Result<PgPool> {
 /// Runs the real follower: `tick <now>` starts a tick, and the answer says which torrents
 /// it asks for, or that the tick has ended.
 async fn follow<I: Opens>(setup: &Setup) -> Result<()> {
-    let pool = connect().await?;
+    let pool = connect(setup).await?;
     let config = FollowConfig {
         interval_secs: 1,
         carve_lag_secs: setup.carve_lag_secs(),
@@ -300,8 +303,33 @@ impl<I: FollowedIndex, const ALL_SOURCES: bool> FollowedIndex for Gated<I, ALL_S
 
 // --- The driver
 
-async fn drive(setup: Setup) -> Result<()> {
-    let pool = connect().await?;
+/// Drives in a copy of the migrated database, so that several drivers can run at once.
+async fn drive(mut setup: Setup) -> Result<()> {
+    let template = template()?;
+    let from = template.get_database().context("no database is named")?;
+    setup.database = format!("bitmagnet_follow_drive_{}", std::process::id());
+    let copy = &setup.database;
+    let drop = format!(r#"DROP DATABASE IF EXISTS "{copy}" WITH (FORCE)"#);
+    let create = format!(r#"CREATE DATABASE "{copy}" TEMPLATE "{from}""#);
+    // One statement each: neither runs in a transaction.
+    run_on_server(&template, &drop).await?;
+    run_on_server(&template, &create).await?;
+    let answered = answer_all(&setup).await;
+    let dropped = run_on_server(&template, &drop).await;
+    answered.and(dropped)
+}
+
+async fn run_on_server(template: &PgConnectOptions, statement: &str) -> Result<()> {
+    let mut server = template.clone().database("postgres").connect().await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
+        .execute(&mut server)
+        .await
+        .with_context(|| statement.to_owned())?;
+    Ok(())
+}
+
+async fn answer_all(setup: &Setup) -> Result<()> {
+    let pool = connect(setup).await?;
     let mut drive: Option<Drive> = None;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
@@ -309,7 +337,7 @@ async fn drive(setup: Setup) -> Result<()> {
             Some("quit") => break,
             Some("reset") => {
                 drop(drive.take());
-                match Drive::start(&setup, &pool).await {
+                match Drive::start(setup, &pool).await {
                     Ok(started) => {
                         drive = Some(started);
                         Ok(Some(true))
