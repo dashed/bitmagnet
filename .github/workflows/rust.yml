@@ -1045,6 +1045,8 @@ jobs:
   test-pg:
     name: live-PG integration (db + queue + processor + DHT + GraphQL reads/mutations + Torznab)
     runs-on: ubuntu-latest
+    # It takes about 12 minutes. A test that hangs would hold it for 6 hours.
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:16-alpine

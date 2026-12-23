@@ -1061,7 +1061,8 @@ async fn queue_runtime_matches_go_contract() {
     let (timeout_shutdown_tx, timeout_shutdown_rx) = oneshot::channel();
     let mut timeout_config = ConsumerConfig::new(PROCESS_TORRENT_BATCH);
     timeout_config.check_interval = Duration::from_secs(60);
-    timeout_config.job_timeout = Duration::from_millis(25);
+    // Long enough that the child is always committed before the job times out.
+    timeout_config.job_timeout = Duration::from_secs(2);
     let timeout_consumer = Consumer::new(lifecycle_store.clone(), timeout_config);
     let timeout_store = lifecycle_store.clone();
     let timeout_task = tokio::spawn(async move {
@@ -1089,7 +1090,10 @@ async fn queue_runtime_matches_go_contract() {
             )
             .await
     });
-    timeout_inserted_rx.await.expect("timeout child committed");
+    tokio::time::timeout(Duration::from_secs(30), timeout_inserted_rx)
+        .await
+        .expect("the child is committed before the job times out")
+        .expect("timeout child committed");
     timeout_shutdown_tx
         .send(())
         .expect("stop after timed-out parent settles");
@@ -1112,7 +1116,7 @@ async fn queue_runtime_matches_go_contract() {
     assert!(timeout_parent
         .try_get::<String, _>("error")
         .unwrap()
-        .contains("job exceeded its 25ms timeout"));
+        .contains("job exceeded its 2s timeout"));
     make_ready(&pool, "timeout-parent").await;
     let retry_child = new_queue_job(
         "producer_contract",
