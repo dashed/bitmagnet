@@ -1,9 +1,8 @@
 //! What the real sole worker committed, transaction by transaction, against
 //! `docs/dev/rust-rewrite/spec/sole_settlement.spock`.
 //!
-//! `SpecTrace` looks at the database after each poll, and leaves out processed rows. Here
-//! every commit is a line, every row of the queue is accounted for, and the last line is
-//! compared with what a new connection reads.
+//! `SpecTrace` looks at the database after each poll. Here every commit is a line, every row of
+//! the queue is accounted for, and the last line is compared with what a new connection reads.
 //!
 //! With `SPOCK_TRACE_DIR` set, `campaigns.py traces` gives the same runs to the `spock` binary.
 
@@ -512,7 +511,8 @@ async fn a_stop_during_a_split_leaves_all_of_it_or_nothing() {
         // The loop does not say what became of the job.
         let look = stage.recorder.polled(Reply::Failed).await;
         let look = look.expect("record the stopped worker");
-        let (commits, undone) = if expected == whole { (1, 0) } else { (0, 1) };
+        // Undone are the mark on the job and the first insert.
+        let (commits, undone) = if expected == whole { (1, 0) } else { (0, 2) };
         assert_eq!(
             (look.commits.len(), look.undone),
             (commits, Some(undone)),

@@ -49,8 +49,8 @@ mod committed_effects;
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
 mod lost_replies;
-#[path = "worker_pg/same_torrent.rs"]
-mod same_torrent;
+#[path = "worker_pg/stale.rs"]
+mod stale;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
 
@@ -329,7 +329,7 @@ async fn success_persists_exactly_what_the_direct_writer_path_persists() {
         .await
         .expect("compose writer plan");
     assert_eq!(plan.write_set().torrent_contents.len(), 2);
-    persist_writer_plan(
+    let receipt = persist_writer_plan(
         &pool,
         &plan,
         &store,
@@ -337,6 +337,7 @@ async fn success_persists_exactly_what_the_direct_writer_path_persists() {
     )
     .await
     .expect("persist writer plan directly");
+    assert_eq!(receipt.changed, BTreeSet::new());
     let direct = live_image(&pool).await;
     assert!(direct.iter().filter(|row| row.starts_with("tc ")).count() == 2);
 
@@ -3333,7 +3334,7 @@ async fn flags_on_admission_claims_both_explicit_subsets_and_nothing_else() {
         async move {
             let mut claimed = Vec::new();
             while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) = store
-                .consume_admitted_process_torrent_with(admission, &[], |_| async {
+                .consume_admitted_process_torrent_with(admission, &[], &(), |_| async {
                     JobVerdict::Complete
                 })
                 .await
@@ -3419,6 +3420,7 @@ async fn flags_on_claim_reads_only_admitted_rows_behind_an_organic_backlog() {
         .consume_admitted_process_torrent_with(
             ProcessTorrentAdmission::FlagsOffOrOn,
             &[],
+            &(),
             |_| async { JobVerdict::Complete },
         )
         .await
@@ -4946,7 +4948,7 @@ async fn probe_claims(pool: &PgPool, admission: ProcessTorrentAdmission) -> Vec<
     let mut claimed: Vec<String> = Vec::new();
     loop {
         match store
-            .consume_admitted_process_torrent_with(admission, &claimed, |_| async {
+            .consume_admitted_process_torrent_with(admission, &claimed, &(), |_| async {
                 JobVerdict::Abstain("probe".to_owned())
             })
             .await
@@ -5328,6 +5330,7 @@ async fn organic_claim_steps_over_higher_bands_on_gos_claim_index() {
         .consume_admitted_process_torrent_with(
             ProcessTorrentAdmission::Organic { max_priority: 0 },
             &excluded,
+            &(),
             |_| async { JobVerdict::Abstain("probe".to_owned()) },
         )
         .await
@@ -6350,7 +6353,7 @@ async fn sole_claim_runs_on_gos_claim_index_whatever_the_payload() {
         (ProcessTorrentAdmission::Organic { max_priority: 20 }, false),
     ] {
         let outcome = store
-            .consume_admitted_process_torrent_with(admission, &excluded, |_| async {
+            .consume_admitted_process_torrent_with(admission, &excluded, &(), |_| async {
                 JobVerdict::Abstain("probe".to_owned())
             })
             .await
@@ -6703,15 +6706,16 @@ impl SpecTrace {
         }
     }
 
-    /// The active jobs with the runs that failed so far, the torrents that
-    /// failed rows name, the torrents that are gone, and the others whose
-    /// associations a job changed.
+    /// What became of each job's rows, oldest first, the active jobs with the
+    /// runs that failed so far, the torrents that failed rows name, the torrents
+    /// that are gone, and the others whose associations a job changed.
     async fn observe(&self, pool: &PgPool) -> serde_json::Map<String, Value> {
         let mut active = Vec::new();
         let mut failed = BTreeSet::new();
+        let mut rows = BTreeMap::<_, Vec<_>>::new();
         for row in sqlx::query(
             "SELECT payload::text AS payload, status::text AS status, retries \
-             FROM queue_jobs WHERE status <> 'processed' ORDER BY id",
+             FROM queue_jobs ORDER BY created_at, id",
         )
         .fetch_all(pool)
         .await
@@ -6725,7 +6729,16 @@ impl SpecTrace {
                 .iter()
                 .map(|info_hash| Self::label(info_hash.as_str().expect("info hash")))
                 .collect();
-            match row.get::<String, _>("status").as_str() {
+            let status = row.get::<String, _>("status");
+            rows.entry(torrents.clone())
+                .or_default()
+                .push(match status.as_str() {
+                    "processed" => "Processed",
+                    "failed" => "Failed",
+                    _ => "Active",
+                });
+            match status.as_str() {
+                "processed" => {}
                 // Go counts a retry when it runs, so a row's first failure
                 // leaves `retries` at 0.
                 "pending" => active.push(serde_json::json!([torrents, 0])),
@@ -6752,6 +6765,10 @@ impl SpecTrace {
             ("deleted".to_owned(), serde_json::json!(deleted)),
             ("failed".to_owned(), serde_json::json!(failed)),
             ("persisted".to_owned(), serde_json::json!(persisted)),
+            (
+                "rows".to_owned(),
+                serde_json::json!(rows.iter().collect::<Vec<_>>()),
+            ),
         ])
     }
 

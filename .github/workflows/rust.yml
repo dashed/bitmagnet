@@ -1369,6 +1369,10 @@ jobs:
             -p bitmagnet-graphql --test torrent_reprocess_mutations_pg -- \
             --ignored --exact real_pg_torrent_reprocess_refuses_banned_deletions_before_any_write \
             --test-threads=1
+          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-graphql --test torrent_reprocess_mutations_pg -- \
+            --ignored --exact real_pg_torrent_reprocess_queues_a_torrent_that_changed_meanwhile \
+            --test-threads=1
       - name: Run full GraphQL reader authority gate
         working-directory: ${{ github.workspace }}
         run: |

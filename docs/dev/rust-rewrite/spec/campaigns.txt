@@ -61,20 +61,18 @@ model queue_standby::driven                                               ok
 model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
 model same_torrent::one_worker_keeps_one_row                              ok in only 59 states
 model same_torrent::bug_only_rust_deletes_all_others                      invariant State::at_most_one_row
-model same_torrent::bug_only_go_deletes_all_others                        invariant State::at_most_one_row
+model same_torrent::only_go_deletes_all_others                            ok in only 117 states
 model same_torrent::both_delete_all_others                                ok
 model same_torrent::known_limit_the_older_answer_can_win                  invariant State::the_row_is_current
 model same_torrent::both_lock_before_reading                              ok in only 93 states
-model same_torrent::known_limit_two_rust_workers                          invariant State::at_most_one_row
+model same_torrent::bug_two_workers_that_do_not_compare                   invariant State::at_most_one_row
 model same_torrent::a_changed_torrent_runs_again                          ok
 model same_torrent::bug_a_change_fails_the_run                            invariant State::no_job_fails
 model same_torrent::bug_a_change_ends_the_job                             invariant State::the_row_is_current
 model same_torrent::bug_one_of_them_does_not_compare                      invariant State::at_most_one_row
 model same_torrent::bug_nothing_is_ever_written                           invariant State::each_run_has_a_cause
 model same_torrent::driven                                                ok
-model same_torrent::driven_two_rust_workers                               ok
-model same_torrent::driven_two_rust_workers_keep_one_row                  invariant State::at_most_one_row
-model same_torrent::driven_two_rust_workers_keep_the_current_row          invariant State::the_row_is_current
+model same_torrent::driven_without_a_comparison                           ok in only 237 states
 
 model stale_results::stale_results                                       ok
 model stale_results::stopped_before_it_ends                              ok
@@ -96,10 +94,12 @@ model stale_results::bug_puts_back_every_time                            invaria
 model stale_results::bug_drops_the_changed                               invariant State::the_rows_are_current
 model stale_results::bug_inserts_before_it_settles                       invariant State::the_rows_are_current
 model stale_results::bug_forgets_the_request                             invariant State::a_rematch_stays_one
+model stale_results::to_a_refused_job                                     ok in only 18 states
+model stale_results::bug_loses_a_refused_job                              invariant State::the_rows_are_current
 
 model sole_settlement::sole_worker                                        ok
 model sole_settlement::bug_split_outside_the_settle                       invariant State::no_torrent_lost
-model sole_settlement::bug_split_a_single_torrent                         invariant State::no_torrent_lost
+model sole_settlement::bug_split_a_single_torrent                         property State::queue_drains
 model sole_settlement::bug_publish_after_the_settle                       invariant State::no_torrent_lost
 model sole_settlement::known_limit_carved_twice                           invariant State::fails_once
 model sole_settlement::no_redo_fails_once                                 ok
@@ -218,9 +218,17 @@ driver queue_standby::bug_worker_without_a_lock                   diverges
 
 driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
 driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
-driver same_torrent::two_rust_workers_on_one_torrent              ok in 30 runs
-driver same_torrent::known_limit_two_rust_workers_leave_two_rows  invariant(State::at_most_one_row)
-driver same_torrent::known_limit_two_rust_workers_keep_the_older_row  invariant(State::the_row_is_current)
+driver same_torrent::rust_compares                                diverges
+
+driver stale_results::two_rust_workers                            ok in 30 runs
+driver stale_results::two_rust_workers_and_one_more_job           ok in 30 runs
+driver stale_results::a_worker_that_is_stopped_before_it_ends     ok in 30 runs
+driver stale_results::a_job_that_fails_runs_again                 ok in 30 runs
+driver stale_results::a_job_that_is_refused                       ok in 3 runs
+driver stale_results::compares                                    diverges
+driver stale_results::looks_again                                 diverges
+driver stale_results::puts_back_only_what_changed                 diverges
+driver stale_results::bug_saves_nothing                           diverges
 
 driver batch_queue::batch_worker                                  ok in 12 runs
 driver batch_queue::batch_worker_alone                            ok in 12 runs
@@ -358,11 +366,14 @@ test worker_pg::deletes::a_hash_that_was_blocked_for_itself_goes_whatever_it_is 
 test worker_pg::deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
+test worker_pg::stale::a_torrent_that_changed_since_it_was_read_is_classified_again  ok
+test worker_pg::stale::the_new_job_keeps_the_request  ok
+test worker_pg::stale::a_job_that_fails_for_good_leaves_what_changed_to_a_new_job  ok
+test worker_pg::stale::a_torrent_that_came_after_the_job_has_looked_gets_a_new_job  ok
+test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok
 test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
 # This one does nothing here. The `driver lost_replies::` lines above are for what it does with spock.
 test worker_pg::lost_replies::drive  ok
-# And this one with two Rust workers.
-test worker_pg::same_torrent::drive  ok
 
 test reader::a_good_run_conforms                                                      ok
 test reader::each_refusal_has_its_own_reason                                          ok

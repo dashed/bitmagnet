@@ -1,7 +1,7 @@
 // How a sole worker settles a job of several torrents: carving out, splitting, retrying, deleting.
 //
 // Code: bitmagnet-processor/CONTRACT.md, Milestone 14; worker.rs (process, sole_plan_failure),
-// writer_plan.rs (persist_writer_plan, split_jobs), persist.rs (refuse_changed_targets) and
+// writer_plan.rs (persist_writer_plan, split_jobs), persist.rs (persist_write_set) and
 // bitmagnet-queue claim.rs (the claim transaction).
 //
 // A job is the set of torrents it names, which is also its fingerprint: queue_jobs allows one
@@ -22,7 +22,9 @@ const PUBLISH_FIRST: Bool;
 // A torrent to delete is work, whatever its neighbours do. Go deletes it only beside one that
 // is persisted.
 const DELETES_ALONE: Bool;
-// The write refuses a torrent to delete that has changed since it was read.
+// The write leaves alone a torrent to delete that has changed since it was read, and the
+// transaction that settles the job puts it back into the queue. stale_results.spock has more of
+// that: the torrents to classify, and what changes after the write.
 const RECHECKS: Bool;
 // How often a torrent to delete can change.
 const CHANGES: Nat;
@@ -61,7 +63,7 @@ type Phase =
     // the rest can be persisted.
     | Classified { job: Set<Torrent>, bad: Set<Torrent>, doomed: Set<Torrent> }
     | Published { job: Set<Torrent>, bad: Set<Torrent>, doomed: Set<Torrent> }
-    | Persisted { job: Set<Torrent>, bad: Set<Torrent> }
+    | Persisted { job: Set<Torrent>, bad: Set<Torrent>, changed: Set<Torrent> }
     // Only when a split isn't atomic, or a publish comes last: the job has settled already.
     | Owed { jobs: Set<Set<Torrent>> }
 
@@ -243,9 +245,9 @@ impl State {
         if job.len() == 1 && SINGLE_FAILS {
             self.fail(job)
         } else if SPLIT_IS_ATOMIC {
-            // The inserts run first, while the job's own row is still active.
+            // The inserts run last, when the job's own row is no longer active.
             Self {
-                ..self.insert(children).end(job, Processed),
+                ..self.end(job, Processed).insert(children),
                 claimed: ONE_JOB_PER_POLL,
             }
         } else {
@@ -367,17 +369,13 @@ impl State {
         let ready = one_of(self.ready_to_persist());
         let (job, bad, doomed) = ready;
         let changed = {t for t in doomed if self.kind[t] != Doomed};
-        if RECHECKS && changed != {} {
-            // Nothing is written, and the next run reads the job's torrents again.
-            self.retry_or_fail(job)
-        } else {
-            Self {
-                ..self,
-                persisted: self.persisted | (job - bad - doomed),
-                deleted: self.deleted | doomed,
-                phase: Persisted { job, bad },
-                wrongly_deleted: self.wrongly_deleted | changed,
-            }
+        let left = if RECHECKS { changed } else { {} };
+        Self {
+            ..self,
+            persisted: self.persisted | (job - bad - doomed),
+            deleted: self.deleted | (doomed - left),
+            phase: Persisted { job, bad, changed: left },
+            wrongly_deleted: self.wrongly_deleted | (changed - left),
         }
     }
 
@@ -394,10 +392,10 @@ impl State {
     }
 
     action settle(self) -> State {
-        require let Persisted { job, bad } = self.phase;
+        require let Persisted { job, bad, changed } = self.phase;
         let left = if PUBLISH_FIRST || bad == {} { Idle } else { Owed { jobs: {bad} } };
         Self {
-            ..self.end(job, Processed),
+            ..self.end(job, Processed).insert(if changed == {} { {} } else { {changed} }),
             phase: left,
         }
     }
@@ -595,11 +593,14 @@ model bug_split_outside_the_settle {
     expect = invariant(State::no_torrent_lost);
 }
 
-// The job's own row blocks the insert of a job with its fingerprint, then settles.
+// The job is replaced by itself, for ever.
 model bug_split_a_single_torrent {
-    ..bug_split_outside_the_settle;
-    const SPLIT_IS_ATOMIC = true;
+    ..sole_worker;
+    type Torrent = {t1, t2};
     const SINGLE_FAILS = false;
+    invariants = [];
+    properties = [State::queue_drains];
+    expect = property(State::queue_drains);
 }
 
 model bug_publish_after_the_settle {
@@ -658,12 +659,10 @@ model known_limit_carved_twice {
     expect = invariant(State::fails_once);
 }
 
-// Only a redo does that, after a crash or a refused deletion. Without one, a torrent is in at
-// most one failed row.
+// Only a redo does that. Without one, a torrent is in at most one failed row.
 model no_redo_fails_once {
     ..known_limit_carved_twice;
     const CRASHES = 0;
-    const CHANGES = 0;
     expect = ok;
 }
 

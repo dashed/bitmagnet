@@ -4,16 +4,17 @@
 //! fully migrated database named `bitmagnet_processor_writer_load_test`. The test
 //! truncates processor-owned rows and refuses every other database name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use bitmagnet_model::{Content, ContentAttribute, ContentCollection, ContentType};
+use bitmagnet_blocking::input_versions;
+use bitmagnet_model::{Content, ContentAttribute, ContentCollection, ContentType, InfoHash};
 use bitmagnet_processor::{
     load_torrents, load_writer_plan, load_writer_torrents, persist_write_set, read_live_snapshot,
     BlockingManager, BoxError, ContentPersistence, ContentPersistenceKey, ContentWrite,
-    DeleteTarget, LiveTorrentState, Materializer, ShadowRuntime, TorrentContentPersistence,
-    TorrentContentWrite, WriteSet, WriterDriftField,
+    DeleteTarget, LiveTorrentState, Materializer, PersistError, ShadowRuntime,
+    TorrentContentPersistence, TorrentContentWrite, WriteSet, WriterDriftField,
 };
 use bitmagnet_queue::{
     DequeuedJob, ProcessTorrentParams, ProtocolId, QueueJobStatus, ShadowJobEnvelopeV1,
@@ -54,6 +55,42 @@ impl BlockingManager for RecordingBlocker {
             Ok(())
         })
     }
+}
+
+/// Persist `write_set` for the torrents as they are now, so nothing is put back.
+async fn persist_unchanged<B: BlockingManager>(
+    pool: &PgPool,
+    write_set: &WriteSet,
+    persistence: &BTreeMap<String, TorrentContentPersistence>,
+    content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
+    blocker: &B,
+) -> Result<(), PersistError> {
+    let rows = write_set.torrent_contents.iter().map(|row| &row.info_hash);
+    let info_hashes: BTreeSet<InfoHash> = rows
+        .chain(&write_set.delete_info_hashes)
+        .chain(write_set.add_tags.keys())
+        .map(|info_hash| info_hash.parse().expect("an info hash"))
+        .collect();
+    let info_hashes: Vec<_> = info_hashes.into_iter().collect();
+    let mut connection = pool.acquire().await.expect("a connection");
+    let versions = input_versions(&mut connection, &info_hashes)
+        .await
+        .expect("read the versions")
+        .into_iter()
+        .map(|(info_hash, version)| (info_hash.to_string(), version))
+        .collect();
+    drop(connection);
+    let changed = persist_write_set(
+        pool,
+        write_set,
+        persistence,
+        content_persistence,
+        &versions,
+        blocker,
+    )
+    .await?;
+    assert_eq!(changed, BTreeSet::new());
+    Ok(())
 }
 
 fn torrent_content(info_hash: &str, content_type: &str, languages: &[&str]) -> TorrentContentWrite {
@@ -284,14 +321,12 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         info_hash: HASH_C.parse().expect("an info hash"),
         version: read[0].input_version.clone(),
     };
-    let delete_targets = BTreeMap::from([(HASH_C.to_owned(), target.version.clone())]);
 
-    persist_write_set(
+    persist_unchanged(
         &pool,
         &write_set,
         &metadata(&rows),
         &BTreeMap::new(),
-        &delete_targets,
         &blocker,
     )
     .await
@@ -385,11 +420,10 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         add_tags: BTreeMap::from([(HASH_A.to_owned(), vec!["force-rollback".to_owned()])]),
         ..WriteSet::default()
     };
-    let error = persist_write_set(
+    let error = persist_unchanged(
         &pool,
         &rollback,
         &metadata(std::slice::from_ref(&rollback_row)),
-        &BTreeMap::new(),
         &BTreeMap::new(),
         &blocker,
     )
@@ -530,12 +564,11 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         !writer_row_exists,
         "writer projection starts as a missing row"
     );
-    persist_write_set(
+    persist_unchanged(
         &pool,
         runtime_plan.write_set(),
         runtime_plan.persistence(),
         runtime_plan.content_persistence(),
-        &BTreeMap::new(),
         &runtime_blocker,
     )
     .await
@@ -564,12 +597,11 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
     .execute(&pool)
     .await
     .expect("seed a pre-existing published_at sentinel");
-    persist_write_set(
+    persist_unchanged(
         &pool,
         runtime_plan.write_set(),
         runtime_plan.persistence(),
         runtime_plan.content_persistence(),
-        &BTreeMap::new(),
         &runtime_blocker,
     )
     .await
@@ -591,11 +623,10 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         torrent_contents: vec![rows[0].clone()],
         ..WriteSet::default()
     };
-    persist_write_set(
+    persist_unchanged(
         &pool,
         &stale_write_set,
         &metadata(&stale_write_set.torrent_contents),
-        &BTreeMap::new(),
         &BTreeMap::new(),
         &runtime_blocker,
     )
@@ -1056,12 +1087,11 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
     let first_content = attached_content("42", "Attached Title", None);
     let (write_set, torrent_persistence, content_persistence) =
         attached_inputs(HASH_A, &first_content);
-    persist_write_set(
+    persist_unchanged(
         &pool,
         &write_set,
         &torrent_persistence,
         &content_persistence,
-        &BTreeMap::new(),
         &blocker,
     )
     .await
@@ -1123,12 +1153,11 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
     conflicting.collections[0].name = "Must Not Replace".to_owned();
     let (write_set, torrent_persistence, content_persistence) =
         attached_inputs(HASH_A, &conflicting);
-    persist_write_set(
+    persist_unchanged(
         &pool,
         &write_set,
         &torrent_persistence,
         &content_persistence,
-        &BTreeMap::new(),
         &blocker,
     )
     .await
@@ -1185,12 +1214,11 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
     let rollback_content = attached_content("99", "Must Roll Back", None);
     let (write_set, torrent_persistence, content_persistence) =
         attached_inputs(HASH_A, &rollback_content);
-    persist_write_set(
+    persist_unchanged(
         &pool,
         &write_set,
         &torrent_persistence,
         &content_persistence,
-        &BTreeMap::new(),
         &blocker,
     )
     .await

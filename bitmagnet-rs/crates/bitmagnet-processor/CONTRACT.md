@@ -1904,13 +1904,12 @@ the rest of such a job is still compared.
 **What is deleted is what was classified.** The loader reads an `InputVersion` for
 each torrent in the snapshot that it classifies from: the `xmin` of the torrent's
 row, of its hint and of its `torrent_contents` rows. A plan has a version for
-exactly the torrents that it deletes, or the kernel refuses it
-(`DeleteTargetMismatch`). Just before it blocks, the kernel reads the versions again:
+exactly the torrents that it writes or deletes, or the kernel refuses it
+(`VersionMismatch`). Just before it blocks, the kernel reads the versions again:
 
 - **Another version** (renamed, deleted and back, a new hint, another worker's
-  classification): `DeleteTargetsChanged`. Nothing is blocked or written, for the
-  job's other torrents either, and the job takes Go's retry path. The next run
-  classifies what is there by then.
+  classification): the torrent is neither blocked nor deleted. A new job classifies
+  what is there by then (Milestone 16). The job's other torrents are not affected.
 - **No torrent:** it is gone as wanted. The hash is blocked, and the job settles.
 - **New seeders or sources** do not count. The classifier does not read them.
 
@@ -1919,8 +1918,8 @@ torrent that was deleted and imported again has another version, even if every c
 timestamp is as it was. Vacuuming keeps it. It could only repeat after 2^32 transactions,
 or if the server lost commits, as after a failover or a restore, while a hash waits.
 
-The check stands before the block, so that a job whose torrent has changed leaves
-nothing behind.
+The check stands before the block, so that the manager gets no hash of a torrent
+that has changed by then.
 
 **A hash that waits** (#34). The blocking manager holds hashes until its next flush,
 for up to `max_flush_wait`. It holds them longer if a flush fails, or if a flush is
@@ -1932,14 +1931,14 @@ committed and its reply is lost. Two rules hold for what a job hands over:
 
 So the kernel hands over a `DeleteTarget`: the hash and the `InputVersion` that was
 classified. The manager has no way to delete a classified torrent without one.
-`bitmagnet-blocking`'s `delete_unchanged` compares the version, for the flush and for the
+`bitmagnet-blocking`'s `hold_unchanged` compares the version, for the flush and for the
 job's own transaction:
 
 - **The same version:** deleted, and its hash is blocked.
 - **No torrent:** its hash is blocked.
 - **Another version:** a flush leaves the torrent alone, does not block it and forgets
-  the hash. Its next job decides. A job's own transaction is rolled back with
-  `DeleteTargetsChanged`, and the job is retried.
+  the hash. Its next job decides. A job's own transaction leaves it alone too, and puts
+  it back into the queue (Milestone 16).
 
 It first locks the torrent's associations, its hint and the torrent itself, each in a
 statement of its own. A `DELETE` sees nothing that was committed after it started, and a
@@ -1949,8 +1948,9 @@ locked last because the workers and the importer also come to it last, by a fore
 
 To lock a row, PostgreSQL asks for `UPDATE` on at least one column of its table. So the
 worker's role needs that on `torrents` and on `torrent_hints`, which nothing in the worker
-asked for before. `GRANT UPDATE (updated_at)` is enough. Without it, every job that deletes
-fails with `permission denied`.
+asked for before. `GRANT UPDATE (updated_at)` is enough. Without it on `torrent_hints`,
+every job that deletes fails with `permission denied`. Without it on `torrents`, every job
+does (Milestone 16).
 
 Go's manager, and the worker before this, deleted and blocked whatever had the hash by
 then. `BlockingManager::block`, which takes a bare hash, still does. `torrent.delete`
@@ -1962,7 +1962,7 @@ and after its last retry it is `failed` with the error.
 **Limits.**
 
 - Whoever writes a torrent after it is locked comes too late. Its transaction fails on the
-  foreign key, and its job is retried without the torrent.
+  foreign key.
 - Two transactions that write several of the same torrents in different orders can still
   deadlock, as before. PostgreSQL ends one of them, and that job or flush is tried again.
 - If the deletion commits and the settle does not, the next run misses the torrent
@@ -1981,3 +1981,85 @@ its payload and no list of what the classifier decided, and these rows are remov
 after their retention. A torrent that exists, has no `torrent_contents` row and was
 named by a `processed` job is a candidate, but one with an older association is not
 found that way, and a later change of the torrent looks the same.
+
+## Milestone 16: an answer counts only for what was read
+
+**The defect** ([#48](https://github.com/dashed/bitmagnet/issues/48)). A worker reads a
+torrent, asks TMDB, and writes the answer. Nothing holds the torrent meanwhile, and a claim
+holds only the job. If an import changes the torrent in between and another worker runs its
+new job first, two things can go wrong:
+
+- The older answer adds a second row beside the newer one.
+- The older answer is written last and removes the newer row, so the only row is wrong.
+
+Go does both, and so did the worker before this.
+
+**The rule.** A classification is saved only if the torrent is still the version that was
+classified. That is the rule for deletions (Milestone 15), and it is the same function,
+`hold_unchanged`. `persist_write_set` gets a version for every torrent that it writes, calls
+it in the transaction that writes, and leaves out what it does not return.
+
+The torrents that changed are **put back**. A new job classifies them again, and the
+others are saved as usual:
+
+- The new job has the old one's payload, with only these torrents in it, and its priority. So
+  a rematch stays a rematch.
+- It is inserted in the transaction that settles the old one. If that fails, the old job runs
+  again as a whole.
+- It is due after `RERUN_PAUSE`, 5 seconds, so that whoever is writing the torrent is done.
+- That is no failure. It uses up no retry, and the new job starts with all of its own.
+- If an identical job is already waiting, that one does the work.
+
+A torrent is put back only if it was written. So this ends when the torrent is left alone,
+and a torrent that is written all the time never holds up the others.
+
+**The last look.** The queue refuses a job if an identical one is active, also if a worker
+is already past its comparison with that one. Whoever was refused would rely on a job that no
+longer notices. So the transaction that takes a job out of the queue compares its torrents
+once more, after it has marked the job, in a statement of its own (`LastLook` in
+`bitmagnet-queue`'s `claim.rs`):
+
+- Whoever was refused was refused before the mark, and had committed the change by then. So
+  the look sees it.
+- Whoever inserts an identical job after the mark waits for the commit, and is not refused.
+
+The look covers every torrent that the job named: saved, deleted, failed, missing at first,
+or nothing to do. One that is gone needs nothing. It happens at every way out of the queue:
+`processed`, a split, and `failed` for good. A job that is retried reads everything anew.
+
+The look compares the torrent's row and its hint, not its associations, because the job has
+just written those. If another worker wrote them last, it read the torrent as it is, or its own
+job puts the torrent back.
+
+**Locks.** To save a torrent, the worker locks its row `FOR NO KEY UPDATE` and its
+associations `FOR UPDATE`. A crawler that adds a source, or an importer that adds the first
+hint, does not wait for that. The last look sees such a hint. To delete a torrent, it takes
+`FOR UPDATE` on all of them, as in Milestone 15.
+
+A job never waits for these locks (`SKIP LOCKED`). A torrent that someone is writing counts
+as changed. One that has changed is not locked, so nobody waits for the worker because of it.
+
+**Grants.** Every job that saves something needs `UPDATE` on at least one column of
+`torrents`, as PostgreSQL asks for that to lock a row. `GRANT UPDATE (updated_at)` is enough.
+Before, only a job that deletes needed it. `torrent_hints` still needs it only for deletions.
+Without it, jobs fail with `permission denied`, so the grant has to come before the worker.
+The role for the GraphQL mutation `torrent.reprocess` needs `UPDATE (updated_at)` on
+`torrents` too, and its list of exact rights has it.
+
+**`torrent.reprocess`** has no job of its own. It saves what is unchanged, queues a job for
+the rest, and reports success.
+
+**What to watch.** `bitmagnet_process_torrent_worker_put_back_torrents_total` counts the
+torrents that were put back, and each such job logs one line with their number and its id. A
+steady rise means that something writes the same torrents all the time.
+
+**Limits.**
+
+- Go neither compares nor looks. While Go runs the same queue, a torrent can still end with
+  two rows, or with the older one.
+- A change of the torrent's files alone does not count, unless its row is written as well.
+  The crawler writes both.
+- A torrent that both failed and changed can get two jobs: Go's retry job, which names the
+  workflow even if the old job did not, and this one. It is classified twice.
+- If the worker is stopped between the write and the settle, the whole job runs again. It
+  writes the same, or puts back what has changed since.

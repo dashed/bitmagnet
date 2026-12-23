@@ -44,10 +44,8 @@ type Step =
     // The job is marked, and the transaction that does it is open.
     | Ending
 
-// A worker's job, and what the worker knows.
+// What a worker knows, and nobody can see from outside.
 struct Work {
-    job: Job,
-    step: Step,
     // The torrents that it found, and their rows in torrent_contents.
     read: Map<Torrent, Kind>,
     saw: Map<Torrent, Set<Kind>>,
@@ -59,6 +57,8 @@ struct Work {
     put_back: Set<Torrent>,
     // Whether the job fails for good.
     failed: Bool,
+    // Whether its time is up before TMDB answers.
+    slow: Bool,
 }
 
 // What the code could get wrong when it writes.
@@ -86,6 +86,8 @@ type Look =
     | BeforeTheMark
     | OnlyAtTheSaved
     | NotAfterAFailure
+    // What the worker has read is lost with the run that its timeout ends.
+    | NotAfterATimeout
     | NotIfItPutsBack
     | Never
 
@@ -108,6 +110,8 @@ const FAILURES: Nat;
 const MAX_RETRIES: Nat;
 // How often a worker is stopped after it has written, and before it ends the job.
 const CRASHES: Nat;
+// How many runs take longer than a job may.
+const TIMEOUTS: Nat;
 
 struct State {
     // What a classification of the torrent gives now, the torrents that are deleted, and the rows
@@ -117,6 +121,9 @@ struct State {
     rows: Map<Torrent, Set<Kind>>,
     // The active jobs, and how often each has failed.
     jobs: Map<Job, 0..=MAX_RETRIES>,
+    // What each busy worker works on, and how far it is.
+    claimed: Map<Worker, Job>,
+    step: Map<Worker, Step>,
     work: Map<Worker, Work>,
     // The torrents to which an open transaction adds a source.
     sources: Set<Torrent>,
@@ -125,6 +132,7 @@ struct State {
     sources_added: 0..=SOURCES,
     failures: 0..=FAILURES,
     crashes: 0..=CRASHES,
+    timeouts: 0..=TIMEOUTS,
     // Only rules read these. The torrents that a job named, those of a job that failed for good and
     // that nobody has written since it read them, those that somebody asked to match again and that
     // has not been done, and those that were put back though nobody wrote them.
@@ -141,6 +149,8 @@ impl State {
             gone: {},
             rows: {t -> {} for t: Torrent},
             jobs: {},
+            claimed: {},
+            step: {},
             work: {},
             sources: {},
             asked: 0,
@@ -148,6 +158,7 @@ impl State {
             sources_added: 0,
             failures: 0,
             crashes: 0,
+            timeouts: 0,
             #named: {},
             #given_up: {},
             #owed: {},
@@ -160,8 +171,8 @@ impl State {
         {
             w -> Work {
                 ..self.work[w],
-                changed: self.work[w].changed | (torrents & self.work[w].job.torrents),
-                outdated: self.work[w].outdated | (torrents & self.work[w].job.torrents),
+                changed: self.work[w].changed | (torrents & self.claimed[w].torrents),
+                outdated: self.work[w].outdated | (torrents & self.claimed[w].torrents),
             } for w in self.work.keys()
         }
     }
@@ -175,7 +186,7 @@ impl State {
         {
             t for t: Torrent if MISTAKE != ComparesWithoutLocks
             && exists w in self.work.keys() {
-                self.work[w].step == Writing && t in self.work[w].good
+                self.step[w] == Writing && t in self.work[w].good
             }
         }
     }
@@ -184,7 +195,7 @@ impl State {
         {
             t for t in self.locked() if LOCK == ForUpdate
             || exists w in self.work.keys() {
-                self.work[w].step == Writing && t in self.to_delete(w)
+                self.step[w] == Writing && t in self.to_delete(w)
             }
         }
     }
@@ -194,6 +205,10 @@ impl State {
         let job = Job { torrents, rematch: false, };
         require self.asked < ASKED && torrents != {} && !(job in self.jobs.keys());
         require torrents & self.locked_out() == {};
+        // A torrent is banned for its name, so the torrent itself has to be written for that.
+        require {
+            t for t in torrents - self.gone if (kind == Banned) != (self.kind[t] == Banned)
+        } & self.locked() == {};
         Self {
             ..self,
             kind: {t -> if t in torrents { kind } else { self.kind[t] } for t: Torrent},
@@ -250,26 +265,42 @@ impl State {
     }
 
     action reads(self, w: Worker) -> State {
-        require !(w in self.work.keys());
-        let free = self.jobs.keys() - {self.work[v].job for v in self.work.keys()};
+        self.claims(w, false)
+    }
+
+    action reads_and_is_slow(self, w: Worker) -> State {
+        require self.timeouts < TIMEOUTS;
+        let s = self.claims(w, true);
+        // It asks TMDB about none of the torrents that are gone or banned.
+        require {t for t in s.work[w].read.keys() if s.work[w].read[t] != Banned} != {};
+        Self {
+            ..s,
+            timeouts: self.timeouts + 1,
+        }
+    }
+
+    action claims(self, w: Worker, slow: Bool) -> State {
+        require !(w in self.claimed.keys());
+        let free = self.jobs.keys() - {self.claimed[v] for v in self.claimed.keys()};
         require free != {};
         let job = one_of(free);
         let found = job.torrents - self.gone;
         Self {
             ..self,
+            claimed: self.claimed.update(w, job),
+            step: self.step.update(w, if found == {} { AllFailed } else { Asking }),
             work:
                 self.work.update(
                     w,
                     Work {
-                        job,
-                        step: Asking,
                         read: {t -> self.kind[t] for t in found},
                         saw: {t -> self.rows[t] for t in found},
                         changed: {},
                         outdated: {},
                         good: {},
                         put_back: {},
-                        failed: false,
+                        failed: found == {},
+                        slow,
                     },
                 ),
         }
@@ -293,22 +324,25 @@ impl State {
     // the job fails. Otherwise the failed ones and those that it did not find get a job of their
     // own first. Then it locks the others, compares them, and writes what is good.
     action compares(self, w: Worker, failed: Set<Torrent>) -> State {
-        require w in self.work.keys() && self.work[w].step == Asking;
+        require w in self.claimed.keys() && self.step[w] == Asking && !self.work[w].slow;
         let work = self.work[w];
-        require failed - work.read.keys() == {};
+        // A banned torrent is known by its name.
+        require failed - {t for t in work.read.keys() if work.read[t] != Banned} == {};
         require failed == {} || self.failures < FAILURES;
+        let job = self.claimed[w];
         let answered = work.read.keys() - failed;
         let failures = if failed == {} { self.failures } else { self.failures + 1 };
         if answered == {} {
             Self {
                 ..self,
                 failures,
+                step: self.step.update(w, AllFailed),
                 work:
                     self.work.update(
                         w,
                         Work {
                             ..work,
-                            step: AllFailed,
+                            failed: true,
                         }
                     ),
             }
@@ -318,27 +352,44 @@ impl State {
             let excused = work.changed | self.locked() | {
                 t for t in self.sources if t in put_back && work.read[t] == Banned
             };
-            let retry = Job { torrents: work.job.torrents - answered, rematch: work.job.rematch, };
+            let retry = Job { torrents: job.torrents - answered, rematch: job.rematch, };
             // Nobody marks a job in the meantime: that would only make this wait.
             require !(retry in self.marked());
             Self {
                 ..self,
                 failures,
                 jobs: self.with(self.jobs, retry),
-                // An identical job that is active, and has already done it, will do.
-                #owed: self.#owed - self.done_by(retry),
+                step: self.step.update(w, if good == {} { Written } else { Writing }),
                 work:
                     self.work.update(
                         w,
                         Work {
                             ..work,
-                            step: if good == {} { Written } else { Writing },
                             good,
                             put_back,
-                        },
+                        }
                     ),
+                // An identical job that is active, and has already done it, will do.
+                #owed: self.#owed - self.done_by(retry),
                 #needless: self.#needless | (put_back - excused),
             }
+        }
+    }
+
+    // The run is dropped, and the worker goes on without it: its job has failed.
+    action runs_out_of_time(self, w: Worker) -> State {
+        require w in self.claimed.keys() && self.step[w] == Asking && self.work[w].slow;
+        Self {
+            ..self,
+            step: self.step.update(w, AllFailed),
+            work:
+                self.work.update(
+                    w,
+                    Work {
+                        ..self.work[w],
+                        failed: true,
+                    }
+                ),
         }
     }
 
@@ -349,9 +400,9 @@ impl State {
 
     fn done_by(self, job: Job) -> Set<Torrent> {
         {
-            t for t: Torrent if exists w in self.work.keys() {
-                self.work[w].job == job
-                && self.work[w].step in {Written, Ending}
+            t for t: Torrent if exists w in self.claimed.keys() {
+                self.claimed[w] == job
+                && self.step[w] in {Written, Ending}
                 && t in self.work[w].good
             }
         }
@@ -360,14 +411,14 @@ impl State {
     // The jobs that a transaction has marked and not yet committed. An insert of the same job waits.
     fn marked(self) -> Set<Job> {
         {
-            self.work[w].job for w in self.work.keys() if self.work[w].step == Ending
+            self.claimed[w] for w in self.claimed.keys() if self.step[w] == Ending
             && LOOK != BeforeTheMark
         }
     }
 
     // What it saves takes the place of the rows that it saw.
     action commits(self, w: Worker) -> State {
-        require w in self.work.keys() && self.work[w].step == Writing;
+        require w in self.claimed.keys() && self.step[w] == Writing;
         let work = self.work[w];
         let deleted = self.to_delete(w);
         let saved = work.good - deleted;
@@ -384,106 +435,107 @@ impl State {
                         self.rows[t]
                     } for t: Torrent
                 },
+            step: self.step.update(w, Written),
             work:
                 {
                     v -> if v == w {
-                        Work {
-                            ..work,
-                            step: Written,
-                        }
+                        work
                     } else {
                         Work {
                             ..self.work[v],
-                            changed: self.work[v].changed | (work.good & self.work[v].job.torrents),
+                            changed: self.work[v].changed | (work.good & self.claimed[v].torrents),
                         }
                     } for v in self.work.keys()
                 },
-            #owed: self.#owed - if work.job.rematch { work.good } else { deleted },
+            #owed: self.#owed - if self.claimed[w].rematch { work.good } else { deleted },
         }
     }
 
     // A job in which everything failed runs again, while it may.
     action fails(self, w: Worker) -> State {
-        require w in self.work.keys() && self.work[w].step == AllFailed;
-        let job = self.work[w].job;
+        require w in self.claimed.keys() && self.step[w] == AllFailed;
+        let job = self.claimed[w];
         require self.jobs[job] < MAX_RETRIES;
         Self {
-            ..self,
+            ..self.let_go(w),
             jobs: self.jobs.update(job, self.jobs[job] + 1),
-            work: self.work.remove(w),
         }
     }
 
     // The torrents that were written since the job read them, or came since.
     fn late(self, w: Worker) -> Set<Torrent> {
         let work = self.work[w];
-        let looked_at = match LOOK {
+        let torrents = self.claimed[w].torrents;
+        work.outdated & match LOOK {
             Never => ({}),
-            OnlyAtTheSaved => if work.failed {
-                work.job.torrents
-            } else {
-                work.good - self.to_delete(w)
-            },
-            NotAfterAFailure => if work.failed { {} } else { work.job.torrents },
-            NotIfItPutsBack => if work.put_back == {} { work.job.torrents } else { {} },
-            _ => work.job.torrents,
-        };
-        work.outdated & looked_at
+            OnlyAtTheSaved => if work.failed { torrents } else { work.good - self.to_delete(w) },
+            NotAfterAFailure => if work.failed { {} } else { torrents },
+            NotAfterATimeout => if work.slow { {} } else { torrents },
+            NotIfItPutsBack => if work.put_back == {} { torrents } else { {} },
+            _ => torrents,
+        }
     }
 
     // The job is done, or has failed for good. It is marked as that, which nobody sees yet.
     action marks(self, w: Worker) -> State {
-        require w in self.work.keys();
+        require w in self.claimed.keys();
+        require self.step[w] == Written
+        || (self.step[w] == AllFailed && self.jobs[self.claimed[w]] == MAX_RETRIES);
         let work = self.work[w];
-        require work.step == Written
-        || (work.step == AllFailed && self.jobs[work.job] == MAX_RETRIES);
         let seen = if LOOK == BeforeTheMark { self.late(w) } else { {} };
         Self {
             ..self,
+            step: self.step.update(w, Ending),
             work:
                 self.work.update(
                     w,
                     Work {
                         ..work,
-                        step: Ending,
                         put_back: work.put_back | seen,
-                        failed: work.step == AllFailed,
-                    },
+                    }
                 ),
         }
     }
 
     // It looks at the torrents, inserts the new job, and commits.
     action ends(self, w: Worker) -> State {
-        require w in self.work.keys() && self.work[w].step == Ending;
+        require w in self.claimed.keys() && self.step[w] == Ending;
         let work = self.work[w];
+        let job = self.claimed[w];
         let late = if LOOK == BeforeTheMark { {} } else { self.late(w) };
         let next = Job {
             torrents:
                 if MISTAKE == DropsTheChanged { {} } else { (work.put_back | late) - self.gone },
-            rematch: work.job.rematch && MISTAKE != ForgetsTheRequest,
+            rematch: job.rematch && MISTAKE != ForgetsTheRequest,
         };
-        require !(next in self.marked() - {work.job});
-        let refused = MISTAKE == InsertsBeforeItSettles && next == work.job;
-        let left = self.jobs.remove(work.job);
-        let given_up = if work.failed { work.job.torrents - work.outdated } else { {} };
+        require !(next in self.marked() - {job});
+        let refused = MISTAKE == InsertsBeforeItSettles && next == job;
+        let left = self.jobs.remove(job);
+        let given_up = if work.failed { job.torrents - work.outdated } else { {} };
         Self {
-            ..self,
+            ..self.let_go(w),
             jobs: if refused { left } else { self.with(left, next) },
-            work: self.work.remove(w),
             #given_up: self.#given_up | given_up,
-            #owed: self.#owed - if work.job.rematch { given_up } else { {} },
+            #owed: self.#owed - if job.rematch { given_up } else { {} },
         }
     }
 
     // What it wrote is committed, and the job is as it was.
     action crashes_before_it_ends(self, w: Worker) -> State {
-        require w in self.work.keys() && self.crashes < CRASHES;
-        require self.work[w].step in {Written, Ending};
+        require w in self.claimed.keys() && self.crashes < CRASHES;
+        require self.step[w] in {Written, Ending};
+        Self {
+            ..self.let_go(w),
+            crashes: self.crashes + 1,
+        }
+    }
+
+    fn let_go(self, w: Worker) -> State {
         Self {
             ..self,
+            claimed: self.claimed.remove(w),
+            step: self.step.remove(w),
             work: self.work.remove(w),
-            crashes: self.crashes + 1,
         }
     }
 
@@ -491,6 +543,7 @@ impl State {
         any {
             self.reads(w),
             self.compares(w, {}),
+            self.runs_out_of_time(w),
             self.commits(w),
             self.fails(w),
             self.marks(w),
@@ -500,7 +553,11 @@ impl State {
 
     action next(self) -> State {
         any {
-            any w: Worker { self.works(w), self.crashes_before_it_ends(w), },
+            any w: Worker {
+                self.works(w),
+                self.reads_and_is_slow(w),
+                self.crashes_before_it_ends(w),
+            },
             any w: Worker,
             failed in {t for t: Torrent}.subsets() {
                 self.compares(w, failed)
@@ -513,6 +570,55 @@ impl State {
                 self.ask_to_rematch(torrents)
             },
             any t: Torrent { self.touch(t), self.source_comes(t), self.source_is_there(t), },
+        }
+    }
+
+    // The way to a job that is refused because the same one is active and has been written. Second
+    // puts `t` back while First, which has it, has not ended. Random runs of `next` seldom come
+    // across it.
+    action next_to_a_refused_job(self) -> State {
+        let first = First in self.claimed.keys();
+        let second = Second in self.claimed.keys();
+        any {
+            any t: Torrent {
+                {
+                    require self.asked == 0;
+                    self.import({t}, Movie)
+                }
+            },
+            any torrents in {t for t: Torrent}.subsets() {
+                {
+                    require self.asked == 1 && first && self.step[First] == Writing;
+                    require self.claimed[First].torrents - torrents == {};
+                    require self.claimed[First].torrents != torrents;
+                    self.import(torrents, Show)
+                }
+            },
+            {
+                require self.asked == 1 || (!first && !second);
+                self.reads(First)
+            },
+            {
+                require self.asked == 2 && first;
+                self.reads(Second)
+            },
+            self.compares(First, {}),
+            {
+                require first && self.step[First] != Writing;
+                self.compares(Second, {})
+            },
+            {
+                require self.asked == 2 && (second || self.jobs.len() == 1);
+                self.commits(First)
+            },
+            self.commits(Second),
+            self.marks(Second),
+            self.ends(Second),
+            {
+                require !second && self.jobs.len() == 1;
+                self.marks(First)
+            },
+            self.ends(First),
         }
     }
 
@@ -559,6 +665,7 @@ model stale_results {
     const FAILURES = 1;
     const MAX_RETRIES = 0;
     const CRASHES = 0;
+    const TIMEOUTS = 0;
     init = State::init;
     next = State::next;
     symmetry = [Torrent];
@@ -577,6 +684,13 @@ model stopped_before_it_ends {
     const SOURCES = 0;
     const FAILURES = 0;
     const CRASHES = 1;
+}
+
+model a_slow_run {
+    ..stale_results;
+    const SOURCES = 0;
+    const FAILURES = 0;
+    const TIMEOUTS = 1;
 }
 
 model one_more_job {
@@ -647,6 +761,12 @@ model bug_does_not_look_after_a_failure {
     const LOOK = NotAfterAFailure;
 }
 
+model bug_does_not_look_after_a_timeout {
+    ..a_slow_run;
+    const LOOK = NotAfterATimeout;
+    expect = invariant(State::the_rows_are_current);
+}
+
 // Three torrents, because the job that another worker inserts must be the same as the split one.
 model bug_does_not_look_if_it_puts_back {
     ..stale_results;
@@ -702,4 +822,93 @@ model bug_forgets_the_request {
     ..stale_results;
     const MISTAKE = ForgetsTheRequest;
     expect = invariant(State::a_rematch_stays_one);
+}
+
+// Steers two real workers to such a job.
+model to_a_refused_job {
+    ..one_more_job;
+    next = State::next_to_a_refused_job;
+}
+
+// A worker that does not look again loses the torrent there.
+model bug_loses_a_refused_job {
+    ..to_a_refused_job;
+    const LOOK = Never;
+    expect = invariant(State::the_rows_are_current);
+}
+
+// drive-two-rust-workers.sh takes the steps with two real workers, which stop at each `Step`.
+test two_rust_workers {
+    model = stale_results;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-rust-workers.sh";
+    // MAX_RETRIES
+    args = ["0"];
+    // The driver can't give `work`, which is what a worker knows.
+    coverage = partial;
+    seeds = 30;
+    steps = 40;
+    strategy = random;
+}
+
+test two_rust_workers_and_one_more_job {
+    ..two_rust_workers;
+    model = one_more_job;
+}
+
+test a_worker_that_is_stopped_before_it_ends {
+    ..two_rust_workers;
+    model = stopped_before_it_ends;
+}
+
+// MAX_RETRIES is 0, so the job fails for good, and only the last look can put a torrent back.
+test a_job_that_runs_out_of_time {
+    ..two_rust_workers;
+    model = a_slow_run;
+}
+
+test a_job_that_fails_runs_again {
+    ..two_rust_workers;
+    model = every_job_ends;
+    args = ["1"];
+}
+
+test a_job_that_is_refused {
+    ..two_rust_workers;
+    model = to_a_refused_job;
+    seeds = 3;
+}
+
+// The real workers must not fit the broken models, or the steps above would not tell them from the
+// right one.
+test compares {
+    ..two_rust_workers;
+    model = bug_never_compares;
+    expect = diverges;
+}
+
+test looks_again {
+    ..a_job_that_is_refused;
+    model = bug_loses_a_refused_job;
+    expect = diverges;
+}
+
+test looks_after_a_timeout {
+    ..two_rust_workers;
+    model = bug_does_not_look_after_a_timeout;
+    expect = diverges;
+}
+
+test puts_back_only_what_changed {
+    ..two_rust_workers;
+    model = bug_puts_all_back;
+    expect = diverges;
+}
+
+// Someone writes every torrent each time before the worker does, so that nothing is ever saved.
+test bug_saves_nothing {
+    ..two_rust_workers;
+    args = ["0", "busy"];
+    expect = diverges;
 }

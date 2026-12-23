@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Takes the steps `spock test` picks from same_torrent.spock with two real Rust workers, on
+# Takes the steps `spock test` picks from stale_results.spock with two real sole Rust workers, on
 # PostgreSQL. BITMAGNET_PROCESSOR_TEST_DATABASE_URL names a migrated database that nothing uses at
 # the moment. The driver works in a copy of it, and drops the copy.
+#
+#   drive-two-rust-workers.sh MAX_RETRIES         # the model's constant
+#   drive-two-rust-workers.sh MAX_RETRIES busy    # broken: every torrent is always put back
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../../bitmagnet-rs"
 : "${BITMAGNET_PROCESSOR_TEST_DATABASE_URL:?names a migrated database}"
 
 # Cargo builds what has changed, so this is never a stale worker.
-driver="$(cargo test -p bitmagnet-processor --test worker_pg --no-run \
+driver="$(cargo test -p bitmagnet-processor --test stale_drive --no-run \
   --message-format=json-render-diagnostics |
-  jq -er 'select(.target.name == "worker_pg") | .executable // empty')"
-
-# The test harness prints to stdout too, which spock reads.
-exec 3>&1 1>&2
-SPOCK_DRIVE_REPLIES=/dev/fd/3 exec "$driver" --ignored --exact same_torrent::drive --nocapture
+  jq -er 'select(.target.name == "stale_drive") | .executable // empty')"
+SPOCK_DRIVE_STALE="$*" exec "$driver"

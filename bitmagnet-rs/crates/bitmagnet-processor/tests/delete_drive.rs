@@ -475,8 +475,8 @@ impl Drive {
         Ok(read)
     }
 
-    /// Someone else writes a torrent: one that the worker has read to delete it,
-    /// or any between two jobs.
+    /// Someone else writes a torrent: one that the worker has read to delete or
+    /// to classify it, or any between two jobs.
     async fn change(
         &mut self,
         torrent: &str,
@@ -486,7 +486,7 @@ impl Drive {
         let hash = self.hash(torrent);
         let is = if stopped.is_some() {
             match self.read().await?.get(torrent) {
-                Some(row) if row.was == "Banned" => row.is,
+                Some(row) if ["Banned", "Plain"].contains(&row.was) => row.is,
                 _ => return Ok(false),
             }
         } else {
@@ -554,8 +554,8 @@ impl Drive {
     /// one has written since.
     async fn fail_to_write(&mut self) -> Result<bool> {
         let read = self.read().await?;
-        let mut to_delete = (read.values()).filter(|row| row.was == "Banned" && row.is != "Gone");
-        let deletes = to_delete.clone().count() > 0 && to_delete.all(|row| !row.touched);
+        let deletes =
+            (read.values()).any(|row| row.was == "Banned" && row.is != "Gone" && !row.touched);
         if !deletes || self.failed_commits >= FAILED_COMMITS {
             return Ok(false);
         }

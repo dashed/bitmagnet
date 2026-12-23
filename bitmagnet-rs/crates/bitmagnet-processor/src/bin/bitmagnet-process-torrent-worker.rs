@@ -37,8 +37,9 @@ use bitmagnet_classifier::core_config_digest;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
     install_redacting_panic_hook, register_blocking_failure_metrics, register_progress_metrics,
-    register_sole_metrics, register_tmdb_request_metrics, register_worker_metrics,
-    CountingTransport, Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig, SoleMetrics,
+    register_put_back_metric, register_sole_metrics, register_tmdb_request_metrics,
+    register_worker_metrics, CountingTransport, Materializer, ProcessTorrentWorker,
+    ProcessTorrentWorkerConfig, SoleMetrics,
 };
 use bitmagnet_queue::{QueueStore, PROCESS_TORRENT};
 use bitmagnet_resolver::LiveContentResolver;
@@ -232,6 +233,8 @@ async fn run() -> Result<()> {
     let blocking_failures =
         register_blocking_failure_metrics(bitmagnet_common::metrics::registry())
             .context("registering blocking-failure metrics")?;
+    let put_back = register_put_back_metric(bitmagnet_common::metrics::registry())
+        .context("registering the put-back metric")?;
     let progress = register_progress_metrics(bitmagnet_common::metrics::registry())
         .context("registering worker progress metrics")?;
 
@@ -248,6 +251,7 @@ async fn run() -> Result<()> {
     )
     .with_metrics(metrics)
     .with_blocking_failure_metrics(blocking_failures)
+    .with_put_back_metric(put_back)
     .with_progress_metrics(progress)
     .with_timed_blocking_flush(
         Arc::new(blocking_manager.clone()),

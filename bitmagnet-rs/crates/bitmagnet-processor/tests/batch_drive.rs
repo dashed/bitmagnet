@@ -517,7 +517,9 @@ impl Drive {
         Ok(tokio::spawn(async move {
             let admission = ProcessTorrentAdmission::Sole;
             store
-                .consume_admitted_process_torrent_with(admission, &[], |job| handler(job.payload))
+                .consume_admitted_process_torrent_with(admission, &[], &(), |job| {
+                    handler(job.payload)
+                })
                 .await
         }))
     }

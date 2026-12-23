@@ -46,7 +46,7 @@
 
 use std::future::Future;
 
-use crate::claim::{Claim, Claimed, End};
+use crate::claim::{Claim, Claimed, End, LastLook};
 use crate::pg::{ConsumeOutcome, DequeuedJob};
 use crate::{ActiveJobInsertReceipt, QueueJob, QueuePgError, QueueStore};
 
@@ -284,10 +284,10 @@ pub enum JobVerdict {
     /// ([`ProcessTorrentAdmission::Sole`]), for a job no consumer will
     /// process.
     FailNow(String),
-    /// The job is replaced by these jobs. Each is inserted as
+    /// The job is replaced by these jobs. The claim transaction settles the job
+    /// `processed`, and then inserts each as
     /// [`QueueStore::insert_job_idempotent`] inserts it, accepting an active
-    /// fingerprint, but in the claim transaction, which then settles the job
-    /// `processed`. The inserts and the settle commit together or not at all,
+    /// fingerprint. The settle and the inserts commit together or not at all,
     /// so a crash between them leaves the job to be claimed again and no
     /// replacement behind. Go has no such verdict; only the queue's only
     /// consumer gives it ([`ProcessTorrentAdmission::Sole`]), for a job it
@@ -337,16 +337,19 @@ impl QueueStore {
         self.consume_admitted_process_torrent_with(
             ProcessTorrentAdmission::FlagsOff,
             excluded_ids,
+            &(),
             handler,
         )
         .await
     }
 
-    /// [`Self::consume_admitted_process_torrent`] with an explicit admission.
+    /// [`Self::consume_admitted_process_torrent`] with an explicit admission, and
+    /// with a last look at what the job leaves undone.
     pub async fn consume_admitted_process_torrent_with<H, Fut>(
         &self,
         admission: ProcessTorrentAdmission,
         excluded_ids: &[String],
+        last_look: &dyn LastLook,
         handler: H,
     ) -> Result<AdmittedConsumeOutcome, QueuePgError>
     where
@@ -356,6 +359,7 @@ impl QueueStore {
         let claim = Claim::ProcessTorrent {
             admission,
             excluded_ids,
+            last_look,
         };
         let Some(claimed) = Claimed::next(self.pool(), claim).await? else {
             return Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty));

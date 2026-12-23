@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{
     process_torrent_job, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJob,
     QueueJobOptions, QueueStore,
@@ -174,7 +175,7 @@ impl std::error::Error for WriterFailures {}
 /// private so callers cannot break that keyset after validation. Holding this
 /// value performs no database mutation. Complete attached content is keyed by
 /// its three-column identity in a separate, equally validated map. So is the
-/// version of each torrent to delete that the classifier read.
+/// version of each torrent to save or delete that the classifier read.
 ///
 /// Failed hashes remain canonical in the write-set for comparison. The plan also
 /// carries separate ordered retry intent, because queue payload order and missing-
@@ -186,7 +187,7 @@ pub struct WriterPlan {
     write_set: WriteSet,
     persistence: BTreeMap<String, TorrentContentPersistence>,
     content_persistence: BTreeMap<ContentPersistenceKey, ContentPersistence>,
-    delete_targets: BTreeMap<String, InputVersion>,
+    versions: BTreeMap<String, InputVersion>,
     retry_info_hashes: Vec<String>,
     retry_job: Option<QueueJob>,
     failures: WriterFailures,
@@ -214,11 +215,11 @@ impl WriterPlan {
         &self.content_persistence
     }
 
-    /// Borrow the classified version of each torrent in the write-set's
-    /// `delete_info_hashes`. The writer deletes no other version.
+    /// Borrow the classified version of each torrent that the write-set saves
+    /// or deletes. The writer touches no other version.
     #[must_use]
-    pub fn delete_targets(&self) -> &BTreeMap<String, InputVersion> {
-        &self.delete_targets
+    pub fn versions(&self) -> &BTreeMap<String, InputVersion> {
+        &self.versions
     }
 
     /// Hashes that a persisting writer must republish before persisting successes.
@@ -278,11 +279,16 @@ impl RetryPublisher for QueueStore {
 
 /// Durable side-effect receipt from successful writer-plan coordination.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "the changed torrents must be classified again"]
 pub struct PersistWriterPlanReceipt {
     /// Present only for a partial-success plan that published retry intent.
     pub retry: Option<RetryPublishReceipt>,
     /// False only for a plan with nothing to classify, delete or retry.
     pub persisted: bool,
+    /// The torrents that were neither saved nor deleted, because someone has
+    /// written them since they were read, or is writing them. The caller has to
+    /// have them classified again ([`crate::rerun_job`]).
+    pub changed: BTreeSet<InfoHash>,
 }
 
 /// Persist one validated writer plan with Go's retry-before-persist ordering.
@@ -298,6 +304,10 @@ pub struct PersistWriterPlanReceipt {
 /// A deletion is work like a classification: it does not wait for another torrent
 /// of the job to succeed. Go differs. It ignores the deletions of a job in which
 /// no torrent is classified, and acknowledges or fails that job without them.
+///
+/// Every Rust writer of a classification comes through here, and a torrent is
+/// written only if it is still what was classified. Go differs in that too: it
+/// writes what it worked out, whatever has happened to the torrent meanwhile.
 pub async fn persist_writer_plan<B, R>(
     pool: &PgPool,
     plan: &WriterPlan,
@@ -321,9 +331,9 @@ trait WriterPlanPersister: Send + Sync {
         write_set: &'a WriteSet,
         persistence: &'a BTreeMap<String, TorrentContentPersistence>,
         content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
-        delete_targets: &'a BTreeMap<String, InputVersion>,
+        versions: &'a BTreeMap<String, InputVersion>,
         empty_episode_objects: &'a BTreeSet<String>,
-    ) -> BoxFuture<'a, Result<(), PersistError>>;
+    ) -> BoxFuture<'a, Result<BTreeSet<InfoHash>, PersistError>>;
 }
 
 struct PgWriterPlanPersister<'a, B: ?Sized> {
@@ -340,15 +350,15 @@ where
         write_set: &'a WriteSet,
         persistence: &'a BTreeMap<String, TorrentContentPersistence>,
         content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
-        delete_targets: &'a BTreeMap<String, InputVersion>,
+        versions: &'a BTreeMap<String, InputVersion>,
         empty_episode_objects: &'a BTreeSet<String>,
-    ) -> BoxFuture<'a, Result<(), PersistError>> {
+    ) -> BoxFuture<'a, Result<BTreeSet<InfoHash>, PersistError>> {
         Box::pin(persist_write_set_with_episode_objects(
             self.pool,
             write_set,
             persistence,
             content_persistence,
-            delete_targets,
+            versions,
             empty_episode_objects,
             self.blocking_manager,
         ))
@@ -369,6 +379,7 @@ where
             Ok(PersistWriterPlanReceipt {
                 retry: None,
                 persisted: false,
+                changed: BTreeSet::new(),
             })
         } else {
             Err(PersistWriterPlanError::AllFailed {
@@ -396,22 +407,23 @@ where
         None
     };
 
-    if let Err(source) = persister
+    let changed = persister
         .persist(
             &plan.write_set,
             &plan.persistence,
             &plan.content_persistence,
-            &plan.delete_targets,
+            &plan.versions,
             &plan.empty_episode_objects,
         )
-        .await
-    {
-        return Err(PersistWriterPlanError::Persist { retry, source });
+        .await;
+    match changed {
+        Ok(changed) => Ok(PersistWriterPlanReceipt {
+            retry,
+            persisted: true,
+            changed,
+        }),
+        Err(source) => Err(PersistWriterPlanError::Persist { retry, source }),
     }
-    Ok(PersistWriterPlanReceipt {
-        retry,
-        persisted: true,
-    })
 }
 
 /// Fail-closed errors from retry-before-persist coordination.
@@ -449,15 +461,27 @@ pub async fn load_writer_plan(
     materializer: &Materializer,
     params: &ProcessTorrentParams,
 ) -> Result<WriterPlan, WriterPlanError> {
+    load_writer_plan_observed(pool, materializer, params, |_| {}).await
+}
+
+/// [`load_writer_plan`], which shows `has_read` what it has loaded before it
+/// goes on.
+pub(crate) async fn load_writer_plan_observed(
+    pool: &PgPool,
+    materializer: &Materializer,
+    params: &ProcessTorrentParams,
+    has_read: impl FnOnce(&[WriterLoadedTorrent]) + Send,
+) -> Result<WriterPlan, WriterPlanError> {
     if materializer.is_live() {
         return Err(WriterPlanError::LiveCompositionOnRuntimeThread);
     }
     validate_supported_params(params, ProcessTorrentAdmission::FlagsOff)?;
     let loaded = load_writer_torrents(pool, params).await?;
+    has_read(&loaded);
     compose_writer_plan(materializer, params, &loaded)
 }
 
-/// [`load_writer_plan`] for a live materializer: the same read, then the
+/// [`load_writer_plan_observed`] for a live materializer: the same read, then the
 /// composition on tokio's blocking pool, where the classifications may drive
 /// the resolver's futures. `admission` is the claim the job came from; a
 /// non-live materializer is held to [`ProcessTorrentAdmission::FlagsOff`].
@@ -470,10 +494,12 @@ pub(crate) async fn load_live_writer_plan(
     materializer: &Arc<Materializer>,
     params: &ProcessTorrentParams,
     admission: ProcessTorrentAdmission,
+    has_read: impl FnOnce(&[WriterLoadedTorrent]) + Send,
 ) -> Result<WriterPlan, WriterPlanError> {
     let admission = served_admission(materializer, admission);
     validate_supported_params(params, admission)?;
     let loaded = load_writer_torrents(pool, params).await?;
+    has_read(&loaded);
     let scope = Arc::new(match admission {
         ProcessTorrentAdmission::Sole => ResolveScope::sole(),
         _ => ResolveScope::default(),
@@ -571,21 +597,16 @@ fn compose_writer_plan_in(
     let content_persistence = materialized.content_persistence;
     let empty_episode_objects = materialized.empty_episode_objects;
     let persistence = project_persistence(&write_set, &indexed, &content_persistence)?;
-    // The validation refuses a deletion that has no version here.
-    let delete_targets = write_set
-        .delete_info_hashes
-        .iter()
+    // The validation refuses a write that has no version here.
+    let versions = (write_set.torrent_contents.iter())
+        .map(|row| &row.info_hash)
+        .chain(&write_set.delete_info_hashes)
         .filter_map(|info_hash| {
             let torrent = indexed.get(info_hash.as_str())?;
             Some((info_hash.clone(), torrent.input_version.clone()))
         })
         .collect();
-    validate_persistence_input(
-        &write_set,
-        &persistence,
-        &content_persistence,
-        &delete_targets,
-    )?;
+    validate_persistence_input(&write_set, &persistence, &content_persistence, &versions)?;
     let carved = carved_causes(params, carved);
     if !carved.is_empty() {
         write_set
@@ -620,7 +641,7 @@ fn compose_writer_plan_in(
         write_set,
         persistence,
         content_persistence,
-        delete_targets,
+        versions,
         retry_info_hashes,
         retry_job,
         failures,
@@ -1121,6 +1142,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use bitmagnet_classifier::ClassifierInput;
+    use bitmagnet_model::InfoHash;
     use bitmagnet_queue::{
         ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobStatus,
     };
@@ -1227,9 +1249,9 @@ mod tests {
         let retry_info_hashes = write_set.failed_info_hashes.clone();
         let retry_job = compose_retry_job(params, &retry_info_hashes, write_set.has_work())
             .expect("compose retry fixture");
-        let delete_targets = write_set
-            .delete_info_hashes
-            .iter()
+        let versions = (write_set.torrent_contents.iter())
+            .map(|row| &row.info_hash)
+            .chain(&write_set.delete_info_hashes)
             .map(|info_hash| (info_hash.clone(), InputVersion::default()))
             .collect();
         let failures = if retry_info_hashes.is_empty() {
@@ -1245,7 +1267,7 @@ mod tests {
             write_set,
             persistence,
             content_persistence: BTreeMap::new(),
-            delete_targets,
+            versions,
             retry_info_hashes,
             retry_job,
             failures,
@@ -1341,15 +1363,15 @@ mod tests {
             _write_set: &'a WriteSet,
             _persistence: &'a BTreeMap<String, TorrentContentPersistence>,
             _content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
-            _delete_targets: &'a BTreeMap<String, InputVersion>,
+            _versions: &'a BTreeMap<String, InputVersion>,
             _empty_episode_objects: &'a BTreeSet<String>,
-        ) -> BoxFuture<'a, Result<(), PersistError>> {
+        ) -> BoxFuture<'a, Result<BTreeSet<InfoHash>, PersistError>> {
             Box::pin(async move {
                 self.events.lock().expect("events mutex").push("persist");
                 if self.fail {
                     Err(PersistError::Database(sqlx::Error::PoolClosed))
                 } else {
-                    Ok(())
+                    Ok(BTreeSet::new())
                 }
             })
         }

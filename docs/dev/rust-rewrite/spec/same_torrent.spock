@@ -3,7 +3,8 @@
 // Code: processor.Process and persist in internal/processor, and load_writer_torrents and
 // persist_write_set in bitmagnet-processor. Both read the torrent and its content rows, classify,
 // and then write in a second transaction: delete the rows they saw, except the one they write.
-// The claim locks the job, and nothing locks the torrent.
+// The claim locks the job, and nothing locks the torrent meanwhile. Only Rust looks whether
+// somebody has written the torrent since it was read. stale_results.spock has more about that.
 //
 // The torrent's type stands for all that a classification depends on. An import with a hint
 // changes it and queues a job in one transaction, whatever the workers are doing.
@@ -25,7 +26,8 @@ type WhenChanged =
     | FailsTheRun
     // It ends the job, and counts on another one.
     | EndsTheJob
-    // It leaves the job to be run again from the start, as if this run had not been.
+    // The job is run again from the start, as if this run had not been. That is what a new job in
+    // its place comes to.
     | RunsAgain
 
 // Who runs.
@@ -213,35 +215,6 @@ impl State {
         }
     }
 
-    // The way to an older answer that deletes the current row. That row was there before, so the
-    // worker with the older answer has seen it. Random runs of `next` seldom come across it.
-    action next_to_an_older_answer(self) -> State {
-        let late = OtherRust in self.claimed.keys();
-        any {
-            any j: Job,
-            kind in {Movie, Show} {
-                {
-                    require kind != self.kind;
-                    require self.unclaimed() == {} && !(Rust in self.claimed.keys());
-                    self.import(j, kind)
-                }
-            },
-            {
-                require late || self.done == {};
-                self.reads(Rust)
-            },
-            {
-                require self.done != {} && !(Rust in self.claimed.keys());
-                self.reads(OtherRust)
-            },
-            self.writes(Rust),
-            {
-                require self.unclaimed() == {} && !(Rust in self.claimed.keys());
-                self.writes(OtherRust)
-            },
-        }
-    }
-
     action works(self) -> State {
         any {
             any w in WORKERS {
@@ -288,7 +261,7 @@ model known_limit_two_rows_for_one_torrent {
     const WORKERS = {Go, Rust};
     const DELETES_ALL_OTHERS = {};
     const LOCKS_BEFORE_READING = {};
-    const COMPARES = {};
+    const COMPARES = {Rust};
     const REFUSES_ALL = {};
     const WHEN_CHANGED = RunsAgain;
     const MAX_RETRIES = 2;
@@ -312,15 +285,17 @@ model one_worker_keeps_one_row {
     expect = ok;
 }
 
-// Changing one side is not enough.
+// Changing more on the Rust side is not enough.
 model bug_only_rust_deletes_all_others {
     ..known_limit_two_rows_for_one_torrent;
     const DELETES_ALL_OTHERS = {Rust};
 }
 
-model bug_only_go_deletes_all_others {
+// Go alone would be, now that Rust compares. It is retired instead.
+model only_go_deletes_all_others {
     ..known_limit_two_rows_for_one_torrent;
     const DELETES_ALL_OTHERS = {Go};
+    expect = ok;
 }
 
 model both_delete_all_others {
@@ -348,16 +323,17 @@ model both_lock_before_reading {
     expect = ok;
 }
 
-// Two Rust workers as they are leave two rows as well.
-model known_limit_two_rust_workers {
+// Two Rust workers before #48.
+model bug_two_workers_that_do_not_compare {
     ..known_limit_two_rows_for_one_torrent;
     const WORKERS = {Rust, OtherRust};
+    const COMPARES = {};
 }
 
-// What #48 asks for. A result is written only if the torrent is still what was read, and
+// Two Rust workers now. A result is written only if the torrent is still what was read, and
 // otherwise the job runs again.
 model a_changed_torrent_runs_again {
-    ..known_limit_two_rust_workers;
+    ..bug_two_workers_that_do_not_compare;
     type Job = {j1, j2, j3};
     const COMPARES = {Rust, OtherRust};
     const TOUCHES = 2;
@@ -413,6 +389,11 @@ model driven {
     expect = ok;
 }
 
+model driven_without_a_comparison {
+    ..driven;
+    const COMPARES = {};
+}
+
 // spock picks each step, and drive-both-workers.sh takes it with the real handler of each worker,
 // which stops at its first request to TMDB: after it has read, and before it writes.
 test both_workers_on_one_torrent {
@@ -428,60 +409,17 @@ test both_workers_on_one_torrent {
     coverage = partial;
 }
 
-// The real workers do leave two rows, so a model that forbids it must not match them. Whoever
-// fixes them has to change `driven` too, and then this test.
+// The real workers do leave two rows, so a model that forbids it must not match them. This ends
+// with Go.
 test known_limit_the_real_workers_leave_two_rows {
     ..both_workers_on_one_torrent;
     model = both_delete_all_others;
     expect = diverges;
 }
 
-model driven_two_rust_workers {
-    ..a_changed_torrent_runs_again;
-    const COMPARES = {};
-    const TOUCHES = 1;
-    invariants = [];
-    properties = [];
-    fairness = [];
-}
-
-model driven_two_rust_workers_keep_one_row {
-    ..driven_two_rust_workers;
-    invariants = [State::at_most_one_row];
-    expect = invariant(State::at_most_one_row);
-}
-
-model driven_two_rust_workers_keep_the_current_row {
-    ..driven_two_rust_workers;
-    const TOUCHES = 0;
-    next = State::next_to_an_older_answer;
-    invariants = [State::the_row_is_current];
-    expect = invariant(State::the_row_is_current);
-}
-
-// drive-two-rust-workers.sh takes the steps with two real Rust workers, which stop where the ones
-// above do.
-test two_rust_workers_on_one_torrent {
-    model = driven_two_rust_workers;
-    mode = drive;
-    runtime = exec;
-    entry = "docs/dev/rust-rewrite/spec/drive-two-rust-workers.sh";
-    seeds = 30;
-    steps = 16;
-    strategy = random;
-    coverage = partial;
-}
-
-// Both happen to the real workers. The fix is `a_changed_torrent_runs_again`.
-test known_limit_two_rust_workers_leave_two_rows {
-    ..two_rust_workers_on_one_torrent;
-    model = driven_two_rust_workers_keep_one_row;
-    expect = invariant(State::at_most_one_row);
-}
-
-test known_limit_two_rust_workers_keep_the_older_row {
-    ..two_rust_workers_on_one_torrent;
-    model = driven_two_rust_workers_keep_the_current_row;
-    seeds = 10;
-    expect = invariant(State::the_row_is_current);
+// Nor must one in which Rust does not compare, as before #48.
+test rust_compares {
+    ..both_workers_on_one_torrent;
+    model = driven_without_a_comparison;
+    expect = diverges;
 }

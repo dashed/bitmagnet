@@ -40,6 +40,7 @@ mod liveness;
 pub mod load;
 mod panic_hook;
 mod persist;
+mod rerun;
 mod runtime;
 mod shadow;
 mod supported_subset;
@@ -63,6 +64,7 @@ pub use persist::{
     persist_write_set, BlockingFailure, BlockingManager, BoxError, ContentPersistence,
     ContentPersistenceKey, PersistError, TorrentContentPersistence,
 };
+pub use rerun::{rerun_job, RERUN_PAUSE};
 pub use runtime::{
     CausalShadowComparison, MirrorMetrics, ShadowMetrics, ShadowRuntime, ShadowRuntimeError,
 };
@@ -74,11 +76,11 @@ pub use supported_subset::{
 };
 pub use tmdb_requests::{register_tmdb_request_metrics, CountingTransport};
 pub use worker::{
-    register_blocking_failure_metrics, register_progress_metrics, register_sole_metrics,
-    register_worker_metrics, FlushError, ProcessTorrentWorker, ProcessTorrentWorkerConfig,
-    ProgressMetrics, ShutdownFlushError, SoleMetrics, DEFAULT_ABSTAIN_COOLOFF,
-    DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT, DEFAULT_LIVENESS_SLACK,
-    DEFAULT_MAX_EXCLUDED, DEFAULT_SHUTDOWN_GRACE, JOB_DURATION_BUCKETS,
+    register_blocking_failure_metrics, register_progress_metrics, register_put_back_metric,
+    register_sole_metrics, register_worker_metrics, FlushError, ProcessTorrentWorker,
+    ProcessTorrentWorkerConfig, ProgressMetrics, ShutdownFlushError, SoleMetrics,
+    DEFAULT_ABSTAIN_COOLOFF, DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT,
+    DEFAULT_LIVENESS_SLACK, DEFAULT_MAX_EXCLUDED, DEFAULT_SHUTDOWN_GRACE, JOB_DURATION_BUCKETS,
 };
 pub use writer_compare::{
     WriterCompareError, WriterComparison, WriterDriftField, WriterRowComparison,

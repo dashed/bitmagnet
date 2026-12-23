@@ -77,10 +77,57 @@ func (d *sameTorrentDrive) step(action string, args []json.RawMessage) error {
 	case "reads Rust":
 		return d.rustAnswers("poll")
 	case "writes Rust":
-		return d.rustAnswers("finish up")
+		return d.rustWrites()
 	default:
 		return fmt.Errorf("unknown step %q of %q", action, worker)
 	}
+}
+
+// rustWrites lets the Rust worker end its job. If the torrent was written since the worker read it,
+// the worker queues a new job for it, and settles the old one. For the spec the job runs again, so
+// the new one takes the name and the place of the old one here.
+func (d *sameTorrentDrive) rustWrites() error {
+	locked, err := d.locked()
+	if err != nil {
+		return err
+	}
+
+	held := ""
+
+	for _, job := range locked {
+		if job != d.goSide.held {
+			held = job
+		}
+	}
+
+	if err := d.rustAnswers("finish up"); err != nil {
+		return err
+	}
+
+	var again []string
+	if err := d.db.Raw("SELECT id FROM queue_jobs WHERE id <> fingerprint").Scan(&again).Error; err != nil {
+		return err
+	}
+
+	if len(again) == 0 {
+		return nil
+	}
+
+	return d.db.Transaction(func(tx *gorm.DB) error {
+		deleted := tx.Exec("DELETE FROM queue_jobs WHERE id = ? AND status = 'processed'", held)
+		if deleted.Error != nil {
+			return deleted.Error
+		}
+
+		if len(again) != 1 || deleted.RowsAffected != 1 {
+			return fmt.Errorf("job %q left the jobs %q", held, again)
+		}
+
+		return tx.Exec(
+			"UPDATE queue_jobs SET id = ?, fingerprint = ?, run_after = ? WHERE id = ?",
+			held, held, time.Now().Add(-time.Second), again[0],
+		).Error
+	})
 }
 
 // importHint does what the importer does for a torrent that exists: the hint and the job commit
