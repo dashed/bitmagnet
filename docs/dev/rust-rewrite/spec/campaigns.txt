@@ -58,6 +58,20 @@ model queue_standby::known_limit_standby_takes_a_backlog                  invari
 model queue_standby::known_limit_a_restart_resets_the_count               invariant State::zero_means_go_took_nothing
 model queue_standby::driven                                               ok
 
+model queue_worker::one_loop                                              ok
+model queue_worker::one_loop_stops                                        ok
+model queue_worker::one_loop_gets_everything_done                         ok
+model queue_worker::one_loop_without_errors                               ok
+model queue_worker::one_loop_without_stops                                ok
+model queue_worker::one_loop_without_stalls                               ok
+model queue_worker::bug_ends_on_an_error                                  invariant State::no_error_ends_it
+model queue_worker::bug_waits_for_its_job                                 property State::a_stop_ends
+model queue_worker::bug_dies_of_a_stop                                    step_property State::a_stop_leaves_the_job
+model queue_worker::bug_claims_after_a_stop                               step_property State::takes_nothing_after_a_stop
+model queue_worker::bug_polls_at_once                                     invariant State::waits_after_an_error
+model queue_worker::bug_refuses_everything                                property State::every_job_is_processed
+model queue_worker::batch_today                                           ok
+
 model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
 model same_torrent::one_worker_keeps_one_row                              ok in only 51 states
 model same_torrent::bug_only_rust_deletes_all_others                      invariant State::at_most_one_row

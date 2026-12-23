@@ -21,6 +21,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust, until a flush of the blocking filter fails. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
+| `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 
@@ -317,6 +318,30 @@ spock test docs/dev/rust-rewrite/spec/batch_queue.spock
 
 The worker polls once a second, so a run takes about 7 seconds. Groups of seeds can run at the same
 time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
+
+## One loop for the queue workers
+
+Three Rust programs take jobs from `queue_jobs`, with two loops
+([#53](https://github.com/dashed/bitmagnet/issues/53)). `queue_worker.spock` says what one loop has to
+do, in `one_loop`. This is what the programs do:
+
+| | Batch worker | Ingest shadow | `process_torrent` worker |
+| --- | --- | --- | --- |
+| No database at the start | exits with 1 | the same | the same |
+| Nothing is due | polls again after the interval | the same | the same, give or take a jitter if one is set |
+| A job is done | polls again at once | the same | the same |
+| The claim or the settle fails | **exits with 1** | **exits with 1** | logs it, and polls again after the interval |
+| The handler fails or takes too long | the job is tried again later | the same | the same |
+| It cannot take a job | takes every job of its queue | the same | leaves it, and skips it for a while |
+| `SIGTERM` while it waits | exits with 0 | **dies of the signal** | exits with 0 |
+| `SIGTERM` during a claim | exits with 0 | **dies of the signal** | **waits for the claim, and runs a job that it finds** |
+| `SIGTERM` during a job | **waits for its end, up to the job's timeout of 10 minutes** | **dies of the signal** | waits for up to 20 seconds, and exits with 0 |
+| `SIGTERM` during a `COMMIT` | waits for its end | **dies of the signal** | waits for up to 20 seconds |
+| Flush of the blocking filter | has none | has none | on a timer between jobs, and before it exits. If the last one fails, it exits with 1 |
+| Health check | none | none | `/livez` |
+
+Bold is what `one_loop` does not allow. The rest of the differences belong to the queues.
+`batch_today` is the batch worker as it is.
 
 ## Driving the real worker through deletions
 
