@@ -39,6 +39,9 @@ use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 
+#[path = "worker_pg/worker_loop.rs"]
+mod worker_loop;
+
 const TEST_DATABASE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
 const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
 const HASH_A: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
@@ -99,6 +102,20 @@ async fn seed_torrent(pool: &PgPool, info_hash: &str, name: &str, size: i64) {
     .execute(pool)
     .await
     .unwrap_or_else(|error| panic!("seed torrent source {info_hash}: {error}"));
+}
+
+/// A hint that names its content's source, which a worker without a live
+/// resolver abstains from.
+async fn seed_sourced_hint(pool: &PgPool, info_hash: &str) {
+    sqlx::query(
+        "INSERT INTO torrent_hints \
+         (info_hash, content_type, content_source, content_id, created_at, updated_at) \
+         VALUES (decode($1, 'hex'), 'movie', 'imdb', 'tt0133093', NOW(), NOW())",
+    )
+    .bind(info_hash)
+    .execute(pool)
+    .await
+    .expect("seed sourced hint");
 }
 
 async fn seed_fixture_torrents(pool: &PgPool) {
@@ -972,15 +989,7 @@ async fn an_abstained_job_never_blocks_or_spins_and_its_exclusion_is_bounded() {
     seed_torrent(&pool, HASH_SOURCED_2, "Another Sourced.mkv", 1_000_000).await;
     // Sourced hints, which this worker (without a live resolver) abstains on.
     for hash in [HASH_A, HASH_SOURCED_2] {
-        sqlx::query(
-            "INSERT INTO torrent_hints \
-             (info_hash, content_type, content_source, content_id, created_at, updated_at) \
-             VALUES (decode($1, 'hex'), 'movie', 'imdb', 'tt0133093', NOW(), NOW())",
-        )
-        .bind(hash)
-        .execute(&pool)
-        .await
-        .expect("seed sourced hint");
+        seed_sourced_hint(&pool, hash).await;
     }
     let store = QueueStore::new(pool.clone());
     // Claim order: the abstaining job first, then an admitted one behind it.
@@ -1062,7 +1071,7 @@ async fn an_abstained_job_never_blocks_or_spins_and_its_exclusion_is_bounded() {
     ));
 
     // Cap: with room for one exclusion, the second abstention is not recorded,
-    // and evicts nothing.
+    // and evicts nothing. `worker_loop` checks that the loop then sleeps.
     let second = enqueue(&store, &supported_params(&[HASH_SOURCED_2])).await;
     let capped = ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),

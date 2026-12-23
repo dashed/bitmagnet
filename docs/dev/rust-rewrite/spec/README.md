@@ -1,7 +1,9 @@
-# Spock models of the Rust rewrite
+# Models of the Rust rewrite
 
 Models of the parts of the `process_torrent` handoff ([#16](https://github.com/dashed/bitmagnet/issues/16))
-where the order of steps matters. They are written in [Spock](https://github.com/leostera/spock) 0.18.
+where the order of steps matters. Most are written in [Spock](https://github.com/leostera/spock) 0.18.
+[The worker's own loop](#the-workers-loop) is in TLA+, checked by
+[Everystate](https://github.com/mattzcarey/everystate) 0.4.6.
 
 ```sh
 spock check docs/dev/rust-rewrite/spec
@@ -59,6 +61,92 @@ The driver moves `run_after` back instead of waiting, and a tick is 5 minutes, s
 15 minutes is 3 ticks. The `bug_` tests break the lag and the worker's lock on purpose and must fail.
 CI runs this in the PostgreSQL job.
 
+## The worker's loop
+
+`worker_loop/WorkerLoop.tla` models what the worker does between and around jobs: polls, the
+exclusion list, the timed flush of blocked hashes, shutdown, a kill and a restart. Its header lists
+who writes each variable in the code.
+
+```sh
+docs/dev/rust-rewrite/spec/worker_loop/check.sh
+```
+
+| Rule | In the model |
+| --- | --- |
+| A deleted torrent's hash is in the filter or on its way there | Holds, unless the process is killed or its last flush fails, as in Go |
+| An exit that reports success leaves no hash in memory | Holds |
+| The loop sleeps before it takes a job that it has just refused | Holds |
+| No poll after a stop, and a stop always ends the loop | Holds |
+| A blocked hash reaches the filter while the worker runs | Holds |
+| A good job is settled | Holds until refused jobs fill the exclusion list (1,024) |
+
+```mermaid
+stateDiagram-v2
+  state "The process is alive" as s0 {
+    s1: The worker looks for the next job
+    s2: The worker makes its last flush
+    s3: The worker saves the blocked hashes
+    s4: The worker sleeps until the next check
+    s5: A job is running
+  }
+  s6: The process was killed, and the hashes in memory are gone
+  s7: The worker stopped, and reported that its last flush failed
+  s8: The worker stopped, and every blocked hash is saved
+  [*] --> s1
+  s1 --> s2: it is told to stop
+  s1 --> s3: a flush is due
+  s1 --> s4: no job is due
+  s1 --> s5: a job is due
+  s2 --> s7: the flush fails
+  s2 --> s8: the flush commits, or nothing was pending
+  s3 --> s1: the flush ends
+  s3 --> s2: the flush ends, and it was told to stop
+  s3 --> s4: the flush ends
+  s4 --> s1: the check interval ends
+  s4 --> s2: it is told to stop
+  s4 --> s3: a flush is due
+  s5 --> s1: the worker refuses the job, and excludes it or the job fails, and is retried later or the job is processed
+  s5 --> s2: the grace of a stop ends, and the job stays queued
+  s5 --> s4: the worker refuses the job, and its exclusion list is full
+  s6 --> s1: it starts again
+  s7 --> s1: it starts again
+  s8 --> s1: it starts again
+  s0 --> s6: the process is killed
+  classDef blue fill:#c3e0ff
+  classDef orange fill:#f0d3bf
+  classDef pink fill:#ffcbe6
+  class s1 blue
+  class s2 orange
+  class s3 blue
+  class s4 blue
+  class s5 blue
+  class s6 pink
+  class s7 pink
+  class s8 pink
+```
+
+The chart is `blocked_then_full_list.cfg` through `view.py`. Steps inside a job are not drawn.
+
+### Driving the real worker
+
+`worker_pg/worker_loop.rs` runs the real worker on PostgreSQL, stops it, starts it again, and asks
+Everystate whether `WorkerLoopTrace.tla` allows what was recorded. [Ephyra](https://github.com/datadog-labs/ephyra)
+picks the jobs, which flushes fail and when SIGTERM arrives, and shrinks a schedule that is refused.
+The rows, the torrents and the filter are read back from the database after each run.
+
+```sh
+cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1 worker_loop
+```
+
+- `the_workers_loop_follows_its_model` runs 60 generated schedules. `EPHYRA_SEED` picks others, and
+  a failure prints an `EPHYRA_REPLAY` token.
+- `the_hard_cases_follow_the_model` runs six fixed ones, and fails if a run misses its hard case.
+- `an_altered_run_is_refused` changes four recorded runs. Each must be refused at the altered step.
+
+It found that the worker beside Go forgot the oldest entry of a full exclusion list and polled at
+once, so with more refused jobs than the list holds it claimed them in a loop. The shortest case is
+two refused jobs and a list of one.
+
 ## Reading the standby counter
 
 Rollout step 5 ends when `bitmagnet_queue_jobs_claimed_total{mode="standby"}` shows that Go is no
@@ -77,3 +165,6 @@ longer needed. The model has two limits to keep in mind:
   modelled.
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist never
   fails, and there is one worker and no Go beside it.
+- `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
+  outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
+  expires, stop the worker with a signal's future rather than a signal, and do not kill it.
