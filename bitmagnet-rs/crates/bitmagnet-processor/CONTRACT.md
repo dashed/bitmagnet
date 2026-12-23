@@ -1911,6 +1911,11 @@ and after its last retry it is `failed` with the error.
   deleted beside a classified one always had this.
 - As in Go, a blocked hash can stay in memory until the next flush (Milestone 6),
   after its torrent is gone and its job has settled.
+- A hash whose flush failed also stays in memory, and the next flush deletes its
+  torrent without another look. If the torrent was renamed and classified in
+  between, it is deleted all the same. This is older than this milestone, and
+  `known_limit_the_real_worker_deletes_later` in `delete_jobs.spock` reproduces it
+  with the real worker.
 - The GraphQL mutation `torrent.reprocess` has no authority to block. It still
   ignores deletions when it classifies nothing, as Go does, and refuses them
   otherwise.

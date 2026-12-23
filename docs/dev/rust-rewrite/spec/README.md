@@ -20,6 +20,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? | Yes, while both skip locked rows |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
+| `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust, until a flush of the blocking filter fails. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 
 ## What the broken variants show
 
@@ -146,6 +147,36 @@ next request.
 The model leaves out changed flags and pages that overlap only in part. Those give different
 fingerprints, so they don't conflict. A torrent that arrives between the two batches shifts the pages
 after it, so Go's limit matters most when a request is repeated soon.
+
+## Driving the real worker through deletions
+
+In `delete_jobs.spock`, jobs name torrents that the classifier deletes, classifies or fails on, in
+any mix. While a job runs, a torrent can be renamed, deleted or brought back, a commit of a deletion
+can fail, and so can the settle.
+
+`drive-delete-worker.sh` has the real sole worker take the steps that `spock test` picks, on
+PostgreSQL. The driver stops the worker from outside, with a table lock and a trigger, once it has
+read a job's torrents and once it wants to settle. After every step it reads the torrents, the jobs,
+the audit rows and the blocking filter from the database. TMDB is a stand-in that always fails.
+
+```sh
+BITMAGNET_PROCESSOR_TEST_DATABASE_URL=postgres://... \
+  spock test docs/dev/rust-rewrite/spec/delete_jobs.spock
+```
+
+The URL names a migrated database that nothing else is connected to. The driver works in a copy.
+
+- `delete_worker` and `delete_worker_without_a_flush` must match the model: with every block written
+  to the filter at once, and with none written before the end. 27 seeds give the three torrents
+  every mix of kinds.
+- `bug_deletes_nothing` and `bug_needs_a_neighbour` break the deletion in the database, and must
+  fail. The second is Go's rule, and the worker's before
+  [#47](https://github.com/dashed/bitmagnet/issues/47).
+- `is_not_as_before` and `looks_twice` hold the unbroken worker against models without the fix, and
+  must fail too.
+- `known_limit_the_real_worker_deletes_later` finds the limit that the model has: the worker keeps a
+  hash whose flush failed. If the torrent is renamed and classified after that, the next flush still
+  deletes it.
 
 ## The worker's loop
 
@@ -301,6 +332,8 @@ longer needed. The model has two limits to keep in mind:
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist
   fails only when a torrent to delete has changed. The check and the deletion are one step there; in
   the code a torrent can still change between them. There is one worker and no Go beside it.
+- `delete_jobs.spock` has three torrents and one job at a time, and a torrent changes only between the
+  read and the write. A change between the last check and the deletion is not in it.
 - `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
