@@ -39,6 +39,8 @@ const (
 	// Starts each line that the Rust worker's driver writes.
 	bothRustReply = "@beside-go "
 	bothTimeout   = 30 * time.Second
+	// One side's connections. Another run on the same server has a database of its own.
+	bothConnections = " FROM pg_stat_activity WHERE datname = current_database() AND application_name = ?"
 )
 
 // Ways to misconfigure a worker on purpose, for the tests that must fail.
@@ -355,7 +357,7 @@ func (d *bothDrive) killRust() error {
 	d.rust.kill()
 	clear(d.refused)
 
-	return d.awaitNone("SELECT count(*) FROM pg_stat_activity WHERE application_name = ?", bothRust)
+	return d.awaitNone("SELECT count(*)"+bothConnections, bothRust)
 }
 
 // rustAnswers sends the worker a command and notes what it says became of the job. What happens
@@ -405,7 +407,7 @@ func (d *bothDrive) rustAnswers(command string, before ...func() error) error {
 func (d *bothDrive) breakClaim(application string) error {
 	var broken int64
 
-	const open = "FROM pg_stat_activity WHERE application_name = ? AND state = 'idle in transaction'"
+	const open = bothConnections + " AND state = 'idle in transaction'"
 	if err := d.db.Raw("SELECT count(pg_terminate_backend(pid)) "+open, application).Scan(&broken).Error; err != nil {
 		return err
 	}
