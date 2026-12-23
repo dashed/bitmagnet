@@ -698,10 +698,12 @@ longer needed. The model has two limits to keep in mind:
   model's: no run asks the real installs to refuse a move.
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist
   fails only when a torrent to delete has changed. The check and the deletion are one step there; in
-  the code the deletion compares once more. There is one worker and no Go beside it.
-- `delete_jobs.spock` has three torrents and one job at a time. A torrent changes between the read and
-  the write or between two jobs, not between the last check and the deletion, nor during a flush.
-  `worker_pg` has tests for those. The model has no rule for a torrent that comes back after its hash
+  the code the deletion locks the torrent and compares once more. There is one worker and no Go
+  beside it.
+- `delete_jobs.spock` has three torrents and one job at a time. A write and a flush are one step each,
+  so it can't see what another writer commits while one of them runs. `worker_pg` has tests for that:
+  `a_flush_looks_at_what_was_committed_while_it_ran` and
+  `a_torrent_that_changed_after_the_last_look_is_not_deleted`. The model has no rule for a torrent that comes back after its hash
   is in the filter: the crawler goes on passing it over, because the filter can't forget.
 - `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never

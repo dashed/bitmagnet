@@ -1932,14 +1932,24 @@ committed and its reply is lost. Two rules hold for what a job hands over:
 
 So the kernel hands over a `DeleteTarget`: the hash and the `InputVersion` that was
 classified. The manager has no way to delete a classified torrent without one.
-`bitmagnet-blocking`'s `delete_unchanged` compares the version in the statement that
-deletes, for the flush and for the job's own transaction:
+`bitmagnet-blocking`'s `delete_unchanged` compares the version, for the flush and for the
+job's own transaction:
 
 - **The same version:** deleted, and its hash is blocked.
 - **No torrent:** its hash is blocked.
 - **Another version:** a flush leaves the torrent alone, does not block it and forgets
   the hash. Its next job decides. A job's own transaction is rolled back with
   `DeleteTargetsChanged`, and the job is retried.
+
+It first locks the torrent's associations, its hint and the torrent itself, each in a
+statement of its own. A `DELETE` sees nothing that was committed after it started, and a
+writer of an association or a hint leaves the torrent's row as it was. So a comparison in
+one statement would miss a classification that it had just waited for. The torrent is
+locked last because the workers and the importer also come to it last, by a foreign key.
+
+PostgreSQL asks for `UPDATE` to lock a row. So the worker's role needs it on `torrents`
+and `torrent_hints`, which nothing in the worker asked for before. Without it, every job that
+deletes fails with `permission denied`.
 
 Go's manager, and the worker before this, deleted and blocked whatever had the hash by
 then. `BlockingManager::block`, which takes a bare hash, still does. `torrent.delete`
@@ -1950,9 +1960,10 @@ and after its last retry it is `failed` with the error.
 
 **Limits.**
 
-- PostgreSQL compares a torrent's own row once more if it had to wait for it, but not
-  its associations. If another worker commits a classification of the same torrent
-  while the deletion runs, the torrent still goes (#48).
+- Whoever writes a torrent after it is locked comes too late. Its transaction fails on the
+  foreign key, and its job is retried without the torrent.
+- Two transactions that write several of the same torrents in different orders can still
+  deadlock, as before. PostgreSQL ends one of them, and that job or flush is tried again.
 - If the deletion commits and the settle does not, the next run misses the torrent
   and fails with `missing 1 info hashes`, though the deletion is done. A torrent
   deleted beside a classified one always had this.

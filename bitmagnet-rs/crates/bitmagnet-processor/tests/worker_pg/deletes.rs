@@ -101,6 +101,13 @@ async fn seed_with_doomed(pool: &PgPool) {
         .expect("empty the deletion audit");
 }
 
+/// The same, and what the change needs to be there.
+async fn seed_before(pool: &PgPool, change: &Change) {
+    seed_with_doomed(pool).await;
+    let mut connection = pool.acquire().await.expect("a connection");
+    change.run(change.before, &mut connection).await;
+}
+
 /// TMDB finds [`HASH_FOUND`] and fails on [`HASH_UNKNOWN`].
 fn half_broken_tmdb() -> Arc<FakeTmdb> {
     let mut answers = found_answers();
@@ -295,6 +302,8 @@ const RENAME: &str = "UPDATE torrents SET name = 'Synthetic Story.m4b', size = 6
 /// Something that someone else does to [`HASH_DOOMED`].
 struct Change {
     name: &'static str,
+    /// What is there before the torrent is read.
+    before: &'static [&'static str],
     sql: &'static [&'static str],
     /// What is left of it when it was to be deleted for what it was before,
     /// and when the worker has looked at it again.
@@ -303,7 +312,11 @@ struct Change {
 
 impl Change {
     async fn make(&self, connection: &mut PgConnection) {
-        for sql in self.sql {
+        self.run(self.sql, connection).await;
+    }
+
+    async fn run(&self, statements: &[&'static str], connection: &mut PgConnection) {
+        for sql in statements {
             sqlx::query(*sql)
                 .bind(HASH_DOOMED)
                 .execute(&mut *connection)
@@ -313,7 +326,17 @@ impl Change {
     }
 }
 
-fn changes() -> [Change; 8] {
+/// As the importer writes it.
+const HINT: &str = "INSERT INTO torrent_hints (info_hash, content_type, created_at, updated_at) \
+                    VALUES (decode($1, 'hex'), 'ebook', now(), now()) \
+                    ON CONFLICT (info_hash) DO UPDATE SET updated_at = EXCLUDED.updated_at";
+/// As the workers write it. [`seed_with_doomed`] has the first one.
+const CLASSIFY_AGAIN: &str =
+    "INSERT INTO torrent_contents (info_hash, content_type, languages, created_at, updated_at, \
+     tsv, published_at, size) VALUES (decode($1, 'hex'), 'ebook', '[]', now(), now(), '', now(), 1) \
+     ON CONFLICT (id) DO UPDATE SET updated_at = EXCLUDED.updated_at";
+
+fn changes() -> [Change; 11] {
     let untouched = kept(1);
     let came_back = Left {
         audited: true,
@@ -322,16 +345,19 @@ fn changes() -> [Change; 8] {
     [
         Change {
             name: "another name, which is not banned",
+            before: &[],
             sql: &[RENAME],
             left: [untouched, untouched],
         },
         Change {
             name: "written again as it was",
+            before: &[],
             sql: &["UPDATE torrents SET name = name WHERE info_hash = decode($1, 'hex')"],
             left: [untouched, DELETED],
         },
         Change {
             name: "deleted, and back with another name",
+            before: &[],
             sql: &[
                 "DELETE FROM torrents WHERE info_hash = decode($1, 'hex')",
                 "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, \
@@ -349,6 +375,7 @@ fn changes() -> [Change; 8] {
         // Every column is as [`seed_torrent`] wrote it, its timestamps too.
         Change {
             name: "deleted, and back exactly as it was",
+            before: &[],
             sql: &[
                 "DELETE FROM torrents WHERE info_hash = decode($1, 'hex')",
                 "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, \
@@ -358,28 +385,50 @@ fn changes() -> [Change; 8] {
             left: [came_back, DELETED],
         },
         Change {
-            name: "an importer's hint",
-            sql: &[
-                "INSERT INTO torrent_hints (info_hash, content_type, created_at, updated_at) \
-                    VALUES (decode($1, 'hex'), 'ebook', now(), now())",
-            ],
+            name: "an importer's first hint",
+            before: &[],
+            sql: &[HINT],
+            left: [untouched, DELETED],
+        },
+        Change {
+            name: "an importer's next hint",
+            before: &[HINT],
+            sql: &[HINT],
             left: [untouched, DELETED],
         },
         Change {
             name: "another worker's classification",
-            sql: &["UPDATE torrent_contents SET updated_at = now() \
-                    WHERE info_hash = decode($1, 'hex')"],
+            before: &[],
+            sql: &[CLASSIFY_AGAIN],
             left: [untouched, DELETED],
+        },
+        Change {
+            name: "another worker's classification as something else",
+            before: &[],
+            sql: &[
+                "INSERT INTO torrent_contents (info_hash, content_type, languages, created_at, \
+                 updated_at, tsv, published_at, size) VALUES (decode($1, 'hex'), 'audiobook', \
+                 '[]', now(), now(), '', now(), 1)",
+            ],
+            left: [kept(2), DELETED],
+        },
+        Change {
+            name: "a classification that another worker removed",
+            before: &[],
+            sql: &["DELETE FROM torrent_contents WHERE info_hash = decode($1, 'hex')"],
+            left: [kept(0), DELETED],
         },
         // The classifier does not read these, and the torrent goes at once.
         Change {
             name: "a source's seeders",
+            before: &[],
             sql: &["UPDATE torrents_torrent_sources SET seeders = 8 \
                     WHERE info_hash = decode($1, 'hex')"],
             left: [DELETED, DELETED],
         },
         Change {
             name: "deleted by someone else",
+            before: &[],
             sql: &["DELETE FROM torrents WHERE info_hash = decode($1, 'hex')"],
             left: [DELETED, DELETED],
         },
@@ -395,7 +444,7 @@ async fn a_torrent_that_changed_since_it_was_read_is_not_deleted() {
     for change in changes() {
         for neighbours in [&[HASH_LOCAL][..], &[][..]] {
             let name = format!("{} beside {neighbours:?}", change.name);
-            seed_with_doomed(&pool).await;
+            seed_before(&pool, &change).await;
             let job = [&[HASH_DOOMED], neighbours].concat();
             let id = enqueue_raw_at(&pool, &payload(&job), 10).await;
             let worker = sole_worker(&pool, &half_broken_tmdb());
@@ -503,6 +552,17 @@ async fn a_torrent_that_comes_back_never_has_a_version_from_before() {
     }
 }
 
+/// Another writer's transaction, while a flush is under way.
+#[derive(Clone, Copy, Debug)]
+enum Beside {
+    /// It has written before the flush starts, and commits while that waits for it.
+    Commits,
+    /// The same, but it is rolled back.
+    RollsBack,
+    /// It starts and commits once the flush is under way, but has not come to this torrent.
+    Overtakes,
+}
+
 /// A manager whose next hashes wait: its first call has flushed.
 async fn waiting_manager(pool: &PgPool) -> PersistentBlockingManager {
     let manager = PersistentBlockingManager::new(pool.clone());
@@ -526,77 +586,157 @@ async fn fail_a_flush(pool: &PgPool, manager: &PersistentBlockingManager) {
 
 /// A hash can wait for its flush long after its torrent was classified. What is
 /// there by then is only deleted if it is still what was classified, and only
-/// what is gone is blocked.
+/// what is gone is blocked. Here it has to wait because a flush failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn a_waiting_deletion_spares_a_torrent_that_was_written_since() {
     let pool = connect().await;
     for change in changes() {
-        for flush_failed in [false, true] {
-            let name = format!("{}, a flush failed: {flush_failed}", change.name);
-            seed_with_doomed(&pool).await;
-            let manager = waiting_manager(&pool).await;
-            let both = [
-                target(&pool, HASH_DOOMED).await,
-                target(&pool, HASH_A).await,
-            ];
-            manager.delete(&both).await.expect("let them wait");
-            if flush_failed {
-                fail_a_flush(&pool, &manager).await;
-            }
-            assert_eq!(left(HASH_DOOMED).await, kept(1), "{name}");
-            change
-                .make(&mut pool.acquire().await.expect("connect"))
-                .await;
+        let name = change.name;
+        seed_before(&pool, &change).await;
+        let manager = waiting_manager(&pool).await;
+        let both = [
+            target(&pool, HASH_DOOMED).await,
+            target(&pool, HASH_A).await,
+        ];
+        manager.delete(&both).await.expect("let them wait");
+        fail_a_flush(&pool, &manager).await;
+        assert_eq!(left(HASH_DOOMED).await, kept(1), "{name}");
+        change
+            .make(&mut pool.acquire().await.expect("connect"))
+            .await;
 
-            manager.finalize().await.expect("flush");
+        manager.finalize().await.expect("flush");
 
-            assert_eq!(left(HASH_DOOMED).await, change.left[0], "{name}");
-            assert_eq!(left(HASH_A).await, DELETED, "{name}, unchanged");
-            let hash = both[0].info_hash;
-            let eligible = manager.filter(&[hash]).await.expect("ask the manager");
-            assert_eq!(eligible.is_empty(), change.left[0].blocked, "{name}");
-            let later = manager.finalize().await.expect("flush again");
-            assert_eq!(later, BlockingFinalizeOutcome::NothingPending, "{name}");
-        }
+        assert_eq!(left(HASH_DOOMED).await, change.left[0], "{name}");
+        assert_eq!(left(HASH_A).await, DELETED, "{name}, unchanged");
+        let hash = both[0].info_hash;
+        let eligible = manager.filter(&[hash]).await.expect("ask the manager");
+        assert_eq!(eligible.is_empty(), change.left[0].blocked, "{name}");
+        let later = manager.finalize().await.expect("flush again");
+        assert_eq!(later, BlockingFinalizeOutcome::NothingPending, "{name}");
     }
 }
 
-/// The flush comes while someone else's transaction still holds the torrent.
+/// PostgreSQL gives a statement one view of the database. A flush must also see what was
+/// committed after it started, whether or not it had to wait for that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_flush_waits_for_a_write_and_then_looks_at_what_it_left() {
+async fn a_flush_looks_at_what_was_committed_while_it_ran() {
     let pool = connect().await;
     let outside = connect().await;
-    let writes = |change: &Change| {
-        (change.sql.iter()).any(|sql| sql.contains(" torrents SET ") || sql.contains(" torrents W"))
-    };
-    let changes: Vec<Change> = changes().into_iter().filter(writes).collect();
-    assert_eq!(changes.len(), 5, "those that write the torrent's own row");
-    for change in changes {
-        for commits in [true, false] {
-            let name = format!("{}, committed: {commits}", change.name);
-            seed_with_doomed(&pool).await;
+    let mut wrong = Vec::new();
+    for change in changes() {
+        for beside in [Beside::Commits, Beside::RollsBack, Beside::Overtakes] {
+            seed_before(&pool, &change).await;
+            // The flush comes to this one first.
+            seed_association(&pool, HASH_A, "ebook", None, None).await;
             let manager = waiting_manager(&pool).await;
-            let doomed = target(&pool, HASH_DOOMED).await;
-            manager.delete(&[doomed]).await.expect("let it wait");
+            let both = [
+                target(&pool, HASH_A).await,
+                target(&pool, HASH_DOOMED).await,
+            ];
+            manager.delete(&both).await.expect("let them wait");
             let mut hold = outside.begin().await.expect("begin the writer");
-            change.make(&mut hold).await;
+            if let Beside::Overtakes = beside {
+                // Whichever row of it the flush wants, it stops there.
+                for sql in [
+                    "SELECT FROM torrents WHERE info_hash = decode($1, 'hex') FOR UPDATE",
+                    "SELECT FROM torrent_contents WHERE info_hash = decode($1, 'hex') FOR UPDATE",
+                ] {
+                    sqlx::query(sql)
+                        .bind(HASH_A)
+                        .execute(&mut *hold)
+                        .await
+                        .expect("hold the first torrent");
+                }
+            } else {
+                change.make(&mut hold).await;
+            }
             let write = async {
                 wait_until_a_handler_is_stalled(&outside).await;
-                if commits {
-                    hold.commit().await.expect("commit the change");
-                } else {
+                if let Beside::Overtakes = beside {
+                    let mut writer = outside.begin().await.expect("begin the writer");
+                    change.make(&mut writer).await;
+                    writer.commit().await.expect("commit the change");
+                }
+                if let Beside::RollsBack = beside {
                     hold.rollback().await.expect("take the change back");
+                } else {
+                    hold.commit().await.expect("commit");
                 }
             };
 
             let (flushed, ()) = tokio::join!(manager.finalize(), write);
 
             flushed.expect("flush");
-            let expected = if commits { change.left[0] } else { DELETED };
-            assert_eq!(left(HASH_DOOMED).await, expected, "{name}");
+            let expected = match beside {
+                Beside::RollsBack => DELETED,
+                Beside::Commits | Beside::Overtakes => change.left[0],
+            };
+            assert_eq!(left(HASH_A).await, DELETED, "{}, {beside:?}", change.name);
+            let left = left(HASH_DOOMED).await;
+            if left != expected {
+                wrong.push(format!("{}, {beside:?}: {left:?}", change.name));
+            }
         }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Each of these holds a row of the torrent's when the flush starts, and then needs the
+/// torrent itself, as a foreign key does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_flush_does_not_deadlock_with_another_writer_of_the_torrent() {
+    let pool = connect().await;
+    let outside = connect().await;
+    for (writer, first, then) in [
+        (
+            "a worker that adds a tag",
+            CLASSIFY_AGAIN,
+            "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
+             VALUES (decode($1, 'hex'), 'a-tag', now(), now())",
+        ),
+        (
+            "an importer that adds a source",
+            HINT,
+            "INSERT INTO torrents_torrent_sources (source, info_hash, created_at, updated_at) \
+             VALUES ('another', decode($1, 'hex'), now(), now())",
+        ),
+    ] {
+        seed_with_doomed(&pool).await;
+        for sql in [
+            HINT,
+            "INSERT INTO torrent_sources (key, name, created_at, updated_at) \
+             SELECT 'another', $1, now(), now() ON CONFLICT DO NOTHING",
+        ] {
+            sqlx::query(sql)
+                .bind(HASH_DOOMED)
+                .execute(&pool)
+                .await
+                .expect("seed what the writers need");
+        }
+        let manager = waiting_manager(&pool).await;
+        let doomed = target(&pool, HASH_DOOMED).await;
+        manager.delete(&[doomed]).await.expect("let it wait");
+        let mut transaction = outside.begin().await.expect("begin the writer");
+        let write = |sql| sqlx::query(sql).bind(HASH_DOOMED);
+        write(first)
+            .execute(&mut *transaction)
+            .await
+            .expect("write the first row");
+        let rest = async {
+            wait_until_a_handler_is_stalled(&outside).await;
+            write(then).execute(&mut *transaction).await?;
+            transaction.commit().await
+        };
+
+        let (flushed, written) = tokio::join!(manager.finalize(), rest);
+
+        written.unwrap_or_else(|error: sqlx::Error| panic!("{writer}: {error}"));
+        flushed.unwrap_or_else(|error| panic!("the flush beside {writer}: {error:?}"));
+        assert_eq!(left(HASH_DOOMED).await, kept(1), "{writer}");
     }
 }
 
@@ -650,7 +790,7 @@ async fn a_torrent_that_changed_after_the_last_look_is_not_deleted() {
     let pool = connect().await;
     for change in changes() {
         let (name, expected) = (change.name, change.left);
-        seed_with_doomed(&pool).await;
+        seed_before(&pool, &change).await;
         let id = enqueue_raw_at(&pool, &payload(&[HASH_DOOMED, HASH_LOCAL]), 10).await;
         let blocker = Arc::new(ThenChanges {
             manager: waiting_manager(&pool).await,

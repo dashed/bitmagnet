@@ -4,12 +4,13 @@
 //! the hash can wait for a flush long after that. By then someone may have
 //! written the torrent, or brought it back. So whoever deletes a classified
 //! torrent names the version that was read, and [`delete_unchanged`] compares
-//! it in the statement that deletes. A bare hash is not enough to call it.
+//! it once nobody else can write the torrent. A bare hash is not enough to call
+//! it.
 
 use std::collections::BTreeMap;
 
 use bitmagnet_model::InfoHash;
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, Postgres, Row, Transaction};
 
 /// Which committed rows a torrent was classified from: its own, its hint's and
 /// its associations'. Two are equal only if none of these was written, removed,
@@ -43,9 +44,23 @@ const INPUT_VERSIONS_SQL: &str = concat!(
     " AS version FROM public.torrents t WHERE t.info_hash = ANY($1::bytea[])"
 );
 
-// If another transaction holds the torrent's row, this waits for it, and then
-// compares the `xmin` that it left.
+// A statement sees nothing that was committed after it started, not even what it
+// had to wait for, except in the row that it deletes. So the waiting is done
+// before the statement that compares.
 //
+// The torrent comes last. A worker has written its associations, and an
+// importer its hint, when a foreign key makes them wait for the torrent. The
+// other way round, one of the two would be a deadlock's victim. Whoever adds a
+// row before the torrent is locked has changed the version, and later it can't.
+const LOCK_SQL: [&str; 3] = [
+    "SELECT FROM public.torrent_contents WHERE info_hash = ANY($1::bytea[]) \
+     ORDER BY info_hash, id FOR UPDATE",
+    "SELECT FROM public.torrent_hints WHERE info_hash = ANY($1::bytea[]) \
+     ORDER BY info_hash FOR UPDATE",
+    "SELECT FROM public.torrents WHERE info_hash = ANY($1::bytea[]) \
+     ORDER BY info_hash FOR UPDATE",
+];
+
 // Not a join with the two arrays: PostgreSQL then hashes the whole table, and
 // works out the version of every torrent in it.
 const DELETE_UNCHANGED_SQL: &str = concat!(
@@ -74,17 +89,28 @@ pub async fn input_versions(
 /// Deletes those of these torrents that are still the version that was read.
 ///
 /// It leaves the others alone and does not say which: ask [`still_there`],
-/// which also sees one that came back in the meantime. It needs `READ
-/// COMMITTED`, `SELECT` on the rows of a version, and `DELETE` on `torrents`.
+/// which also sees one that came back in the meantime.
+///
+/// It waits for whoever is writing one of them. It needs `READ COMMITTED`,
+/// `DELETE` on `torrents`, and `SELECT` and `UPDATE` on `torrents`,
+/// `torrent_hints` and `torrent_contents`: PostgreSQL asks for `UPDATE` to lock
+/// a row.
 pub async fn delete_unchanged(
-    connection: &mut PgConnection,
+    transaction: &mut Transaction<'_, Postgres>,
     targets: &[DeleteTarget],
 ) -> Result<(), sqlx::Error> {
+    let info_hashes = hashes(targets);
+    for sql in LOCK_SQL {
+        sqlx::query(sql)
+            .bind(raw(&info_hashes))
+            .execute(&mut **transaction)
+            .await?;
+    }
     let versions = targets.iter().map(|target| target.version.0.as_str());
     sqlx::query(DELETE_UNCHANGED_SQL)
-        .bind(raw(&hashes(targets)))
+        .bind(raw(&info_hashes))
         .bind(versions.collect::<Vec<_>>())
-        .execute(connection)
+        .execute(&mut **transaction)
         .await
         .map(drop)
 }
