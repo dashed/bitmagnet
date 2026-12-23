@@ -25,8 +25,10 @@ CONSTANTS
 Windows == 1..Len(Pages)
 \* The backlogs that the configurations use. The one with an empty window has all sizes.
 ThreeWindows == <<2, 0, 1>>
-OneLarge == <<3>>
-AllPages == {<<w, p>> : w \in Windows, p \in 1..3}
+OneLarge == <<4>>
+\* No window has more pages than this.
+MostPages == 4
+AllPages == {<<w, p>> : w \in Windows, p \in 1..MostPages}
 
 VARIABLES loop, window, page, indexed, saved, known, readable, broken
 vars == <<loop, window, page, indexed, saved, known, readable, broken>>
@@ -143,7 +145,7 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(LoopStep)
 TypeOK ==
     /\ loop \in {"waiting", "reading", "applying", "saving", "down"}
     /\ window \in 0..Len(Pages) /\ (window = 0 <=> loop \in {"waiting", "down"})
-    /\ page \in 0..3 /\ indexed \subseteq AllPages
+    /\ page \in 0..MostPages /\ indexed \subseteq AllPages
     /\ saved \in 0..Len(Pages) /\ known \in 0..Len(Pages)
     /\ readable \in BOOLEAN /\ broken \in BOOLEAN
 

@@ -16,6 +16,7 @@ use super::*;
 const DRIVE_DATABASE_URL: &str = "BITMAGNET_BESIDE_GO_DATABASE_URL";
 const MAX_PRIORITY: &str = "BITMAGNET_BESIDE_GO_MAX_PRIORITY";
 const MAX_EXCLUDED: &str = "BITMAGNET_BESIDE_GO_MAX_EXCLUDED";
+const SOLE: &str = "BITMAGNET_BESIDE_GO_SOLE";
 const REPLY: &str = "@beside-go ";
 
 /// Whether TMDB is up, once the driver has said so for this job.
@@ -146,6 +147,7 @@ async fn drive() {
         Arc::new(PersistentBlockingManager::new(pool.clone())),
         ProcessTorrentWorkerConfig {
             organic_max_priority: Some(setting(MAX_PRIORITY)),
+            sole: setting(SOLE),
             max_excluded: setting(MAX_EXCLUDED),
             // Longer than a run, so a refusal ends only with the process.
             abstain_cooloff: Duration::from_secs(3_600),

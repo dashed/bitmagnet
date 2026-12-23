@@ -24,7 +24,7 @@ Unseen == (Open \/ ReadPage \/ ReadNoMore \/ ReadFails \/ Break \/ Repair) /\ UN
 
 TraceNext ==
     \/ Unseen
-    \/ \E w \in Windows, p \in 1..3 : SawPage(w, p) \/ SawPageUnanswered(w, p)
+    \/ \E w \in Windows, p \in 1..MostPages : SawPage(w, p) \/ SawPageUnanswered(w, p)
     \/ \E w \in 0..Len(Pages) : SawSave(w) \/ SawStart(w) \/ SawRewind(w)
     \/ SawPageFail \/ SawSaveFail \/ SawKill
 =============================================================================

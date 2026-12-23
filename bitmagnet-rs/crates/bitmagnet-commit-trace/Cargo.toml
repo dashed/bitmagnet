@@ -1,0 +1,25 @@
+[package]
+name = "bitmagnet-commit-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Test support: records what a program committed to PostgreSQL, and checks it against a Spock model."
+
+# Only tests may depend on this crate, as a dev-dependency: it brings in Spock's checker.
+[dependencies]
+serde_json = { workspace = true }
+# Upgrade these together with the `spock` binary that CI installs. The last three are
+# spock_trace's own dependencies: they say why a trace was refused, which it gives only as text.
+spock_trace = "=0.18.0"
+spock_engine = "=0.18.0"
+spock_ir = "=0.18.0"
+spock_types = "=0.18.0"
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

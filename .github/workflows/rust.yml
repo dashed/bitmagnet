@@ -1137,6 +1137,9 @@ jobs:
         run: |
           npm install --global --ignore-scripts everystate@0.4.6
           docs/dev/rust-rewrite/spec/worker_loop/check.sh
+      - name: Check the model of how an import stream is closed
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/worker_loop/check.sh docs/dev/rust-rewrite/spec/import_close ImportClose 11
       # These #[ignore]d tests connect to migrated, sentinel-named writer
       # databases. They truncate and seed tables, so both remain disposable.
       - name: Run live-PG (ignored) tests
@@ -1150,6 +1153,7 @@ jobs:
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
+          cargo test -p bitmagnet-commit-trace --test observer_pg --test recorded -- --ignored --test-threads=1
       - name: Check the Spock models, and the worker's recorded runs against them
         working-directory: ${{ github.workspace }}
         run: |
@@ -1161,7 +1165,7 @@ jobs:
       - name: Run the search index followers on PostgreSQL, and check the model of their loop
         working-directory: ${{ github.workspace }}
         run: |
-          docs/dev/rust-rewrite/spec/index_follow/check.sh
+          docs/dev/rust-rewrite/spec/worker_loop/check.sh docs/dev/rust-rewrite/spec/index_follow IndexFollow 6
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
       - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
@@ -1171,6 +1175,9 @@ jobs:
           # `spock test` passes when it finds no test.
           spock test docs/dev/rust-rewrite/spec --list --json | jq -e 'length > 0'
           spock test docs/dev/rust-rewrite/spec
+      - name: Run the Go importer's PostgreSQL tests
+        working-directory: ${{ github.workspace }}
+        run: go test -race -tags integration -count=1 ./internal/importer/...
       - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
         env:
           CGO_ENABLED: "0"

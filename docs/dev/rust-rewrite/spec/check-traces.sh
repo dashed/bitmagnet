@@ -40,6 +40,15 @@ check traces_publish_after_the_settle carve refused
 check traces_publish_after_the_settle redo refused
 check traces_publish_after_the_settle transport-error refused
 
+# The runs of worker_pg/committed_effects.rs, which have a line for each commit. The last three
+# are of workers made to lose or misplace a row.
+for run in split rollback refusal lost-reply to-spoil; do
+  check commits "sole_settlement/commits-$run" matches
+done
+check commits sole_settlement/commits-missing-parent refused
+check commits sole_settlement/commits-missing-child refused
+check commits sole_settlement/commits-wrong-association refused
+
 if ((failures > 0)); then
   echo "$failures failed"
   exit 1

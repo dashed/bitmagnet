@@ -169,11 +169,10 @@ struct Args {
         allow_negative_numbers = true
     )]
     organic_max_priority: Option<i32>,
-    /// Be the queue's only consumer: claim every payload up to
-    /// `--organic-max-priority`, and carve out, split or fail what the worker
-    /// cannot process instead of leaving it to Go. Requires
-    /// `--admit-organic` and an explicit `--organic-max-priority`: for no
-    /// priority bound, pass `2147483647`.
+    /// Be the queue's only consumer: claim every payload at every priority,
+    /// and carve out, split or fail what the worker cannot process instead of
+    /// leaving it to Go. Requires `--admit-organic`. `--organic-max-priority`
+    /// has no effect beside it.
     #[arg(long, env = "BITMAGNET_PROCESS_TORRENT_WORKER_SOLE")]
     sole: bool,
 }
@@ -284,6 +283,12 @@ async fn run() -> Result<()> {
         blocking_flush_timeout_seconds = flush_timeout.as_secs(),
         "starting persisting Rust process_torrent worker"
     );
+    if let (true, Some(max_priority)) = (args.sole, args.organic_max_priority) {
+        tracing::warn!(
+            max_priority,
+            "--organic-max-priority has no effect with --sole: the queue's only consumer claims every priority"
+        );
+    }
     // The flush runs before the pool closes. Its error reads `flushing blocked
     // info hashes on shutdown`, which the rollback runbook searches for.
     worker
@@ -416,12 +421,6 @@ fn validate_args(args: &Args) -> Result<()> {
     anyhow::ensure!(
         !args.sole || args.admit_organic,
         "--sole (or BITMAGNET_PROCESS_TORRENT_WORKER_SOLE) requires --admit-organic"
-    );
-    // The organic default, 0, would leave every job above priority 0 pending
-    // with no one to claim it.
-    anyhow::ensure!(
-        !args.sole || args.organic_max_priority.is_some(),
-        "--sole (or BITMAGNET_PROCESS_TORRENT_WORKER_SOLE) requires an explicit --organic-max-priority (or BITMAGNET_PROCESS_TORRENT_WORKER_ORGANIC_MAX_PRIORITY); pass 2147483647 for no bound"
     );
     anyhow::ensure!(
         args.expected_classifier_config_digest
@@ -866,7 +865,7 @@ mod tests {
             assert_eq!(config.key_check_retry, retry);
             assert_eq!(config.base_url, "http://127.0.0.1:8080/3");
         }
-        // The organic default bound, 0, is not taken under sole.
+        // Sole needs no bound, and the one it is given does not reach a claim.
         let unbounded = Args {
             sole: true,
             ..Args {
@@ -874,13 +873,7 @@ mod tests {
                 ..flags_on()
             }
         };
-        let error = validate_args(&unbounded)
-            .expect_err("sole without a bound")
-            .to_string();
-        assert!(
-            error.contains("requires an explicit --organic-max-priority"),
-            "{error}"
-        );
+        assert!(validate_args(&unbounded).is_ok());
         for invalid in [
             Args {
                 sole: true,
