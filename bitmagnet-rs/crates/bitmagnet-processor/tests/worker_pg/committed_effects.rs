@@ -434,10 +434,103 @@ async fn every_commit_of_a_split_is_a_step_of_the_model() {
         ],
         inferred: &["classify", "publish_nothing"],
         // No torrent is carved out of a job or changes here, and only broken workers owe an
-        // insert.
-        not_taken: &["change", "insert_owed", "publish", "reject"],
+        // insert. Nor is there a reason to give a job back.
+        not_taken: &["change", "insert_owed", "leave", "publish", "reject"],
         unobserved: UNOBSERVED,
     });
+}
+
+/// Waits until something waits for the advisory lock [`HOLD`].
+async fn held_up(pool: &PgPool) {
+    let waits = "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))";
+    while !sqlx::query_scalar::<_, bool>(waits)
+        .fetch_one(pool)
+        .await
+        .expect("read the locks")
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+const HOLD: &str = "PERFORM pg_advisory_xact_lock(49);";
+
+/// The worker's own loop is told to stop in the middle of a split. However little time it has
+/// left, the queue then holds all of the split or none of it, and the next worker goes on from
+/// there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_stop_during_a_split_leaves_all_of_it_or_nothing() {
+    let at_commit = format!("NEW.status = 'processed' AND {IS_PARENT}");
+    let whole = &["enqueue", "split_or_fail", "polled"][..];
+    let nothing = &["enqueue", "crash", "polled", "split_or_fail", "polled"][..];
+    for (run, when, condition, gives_up, expected) in [
+        ("stop-in-time", "AFTER UPDATE", &*at_commit, false, whole),
+        ("stop-at-insert", "BEFORE INSERT", "TRUE", true, nothing),
+        // The worker gives up, and PostgreSQL finishes the COMMIT all the same.
+        ("stop-at-commit", "AFTER UPDATE", &*at_commit, true, whole),
+    ] {
+        let mut stage = split_stage(&format!("commits-{run}")).await;
+        stage.enqueue(&[HASH_LOCAL, HASH_UNKNOWN, HASH_FOUND]).await;
+        stage.fault(when, "queue_jobs", condition, HOLD).await;
+        let mut hold = stage.outside.acquire().await.expect("a connection");
+        let lock = "SELECT pg_advisory_lock(49)";
+        sqlx::query(lock).execute(&mut *hold).await.expect("lock");
+        let release = async {
+            let unlock = "SELECT pg_advisory_unlock(49)";
+            sqlx::query(unlock)
+                .execute(&mut *hold)
+                .await
+                .expect("unlock");
+        };
+
+        let config = ProcessTorrentWorkerConfig {
+            shutdown_grace: Duration::from_secs(if gives_up { 0 } else { 60 }),
+            ..sole_config()
+        };
+        let tmdb = FakeTmdb::new(found_answers());
+        let stopped = tmdb_worker_retrying(&stage.worker_pool, &tmdb, 1, config, None);
+        let (told, was_told) = tokio::sync::oneshot::channel();
+        let stop = async {
+            held_up(&stage.outside).await;
+            told.send(()).expect("tell the test");
+        };
+        let (capture, logs) = capture_logs();
+        if gives_up {
+            stopped.run_until(stop).await;
+            release.await;
+        } else {
+            tokio::join!(stopped.run_until(stop), async {
+                was_told.await.expect("the stop");
+                release.await;
+            });
+        }
+        drop(logs);
+        let gave_up = capture.text().contains("abandoning the in-flight");
+        assert_eq!(gave_up, gives_up, "{run}: {}", capture.text());
+
+        // The loop does not say what became of the job.
+        let look = stage.recorder.polled(Reply::Failed).await;
+        let look = look.expect("record the stopped worker");
+        let (commits, undone) = if expected == whole { (1, 0) } else { (0, 1) };
+        assert_eq!(
+            (look.commits.len(), look.undone),
+            (commits, Some(undone)),
+            "{run}"
+        );
+        drop(hold);
+        stage.repair().await;
+        let played = stage.play_out().await;
+        assert_eq!(
+            steps(&played.recording)[..expected.len()],
+            *expected,
+            "{run}"
+        );
+        let verdict = COMMITS.read(&played.recording);
+        assert!(matches!(verdict, Verdict::Conforms(_)), "{run}: {verdict}");
+        let children = played.jobs.iter().filter(|job| job.torrents.len() == 1);
+        assert_eq!(children.count(), 3, "{run}");
+    }
 }
 
 /// A job that the worker gives back, here for a TMDB key that is not valid. The poll is on
@@ -451,7 +544,7 @@ async fn a_job_that_is_given_back_leaves_no_commit() {
     let mut stage = Stage::set(
         "commits-refusal",
         pool,
-        vec![torrent(HASH_FOUND, "Good", Some("movie/tmdb/777"))],
+        vec![torrent(HASH_FOUND, "Locked", Some("movie/tmdb/777"))],
         vec![("/authentication", answer(401, None, "{}"))],
     )
     .await;
@@ -468,11 +561,23 @@ async fn a_job_that_is_given_back_leaves_no_commit() {
         undone: Some(0),
     };
     assert_eq!(run.polls, [refused]);
-    assert_eq!(steps(&run.recording), ["enqueue", "polled"]);
+    assert_eq!(steps(&run.recording), ["enqueue", "leave", "polled"]);
     let verdict = COMMITS.read(&run.recording);
     assert!(matches!(verdict, Verdict::Conforms(_)), "{verdict}");
-    let end = run.recording.end.expect("nothing is open");
+    let end = run.recording.end.as_ref().expect("nothing is open");
     assert_eq!(end["rows"], json!([[["found"], ["Active"]]]));
+
+    // Without that reason, the model does not let a job lie: a worker that gives every job back
+    // is refused, and so is one that says there was none.
+    let mut idle = run.recording.clone();
+    idle.lines.remove(2);
+    for mut no_reason in [run.recording, idle] {
+        no_reason.lines[0] = no_reason.lines[0].replace("Locked", "Good");
+        let Verdict::Refused(refusal) = COMMITS.read(&no_reason) else {
+            panic!("{}", COMMITS.read(&no_reason));
+        };
+        assert_eq!((refusal.line, refusal.reason), (3, Reason::NotEnabled));
+    }
 }
 
 /// An error does not say how the transaction ended. While it is open, nothing is claimed about
@@ -637,13 +742,16 @@ async fn a_deletion_is_not_covered_and_a_skipped_one_is_refused() {
                 matches!(&recorded, Err(RecordError::DeletionNotCovered { label }) if label == "a"),
                 "{job:?}: {recorded:?}"
             );
-            // Nor is there a run to read if somebody goes on.
+            // Nor is there a run to read if somebody goes on, even if the torrent comes back.
+            if alone {
+                seed_torrent(&stage.producer, HASH_A, BANNED_NAME, 1_000).await;
+            }
             drop(stage.worker);
             stage.worker_pool.close().await;
             stage.producer.close().await;
             let run = stage.recorder.finish().await;
             assert!(
-                matches!(run, Err(RecordError::DeletionNotCovered { .. })),
+                matches!(run, Err(RecordError::NotWhole)),
                 "{job:?}: {run:?}"
             );
         }

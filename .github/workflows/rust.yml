@@ -1162,6 +1162,13 @@ jobs:
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded -- --include-ignored --test-threads=1
+      - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest)
+          BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
+            cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
       - name: Check the Spock models, and the worker's recorded runs against them
         working-directory: ${{ github.workspace }}
         run: |
@@ -1183,13 +1190,6 @@ jobs:
       - name: Run the Go importer's PostgreSQL tests
         working-directory: ${{ github.workspace }}
         run: go test -race -tags integration -count=1 ./internal/importer/...
-      - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
-        env:
-          CGO_ENABLED: "0"
-        run: |
-          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest)
-          BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
-            cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
       - name: Run GraphQL PostgreSQL read parity
         working-directory: ${{ github.workspace }}
         run: |

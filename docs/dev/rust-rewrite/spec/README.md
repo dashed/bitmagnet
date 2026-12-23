@@ -20,6 +20,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
+| `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
@@ -96,6 +97,7 @@ What this does not show:
   should have, or is working on.
 - **Either side claiming a row the other has locked:** both work on the job, and it settles twice.
 - **Publishing the retry job after the settle:** a crash between the two loses the carved torrents.
+- **A sole worker while Go still runs:** it fails jobs that Go could do.
 - **A deletion that needs a classified neighbour, as in Go:** a job that only deletes ends as
   processed with nothing done. Beside a torrent that fails, the deletion fails too.
 - **Deleting without a second look:** a torrent that was renamed since it was read is deleted.
@@ -116,8 +118,9 @@ docs/dev/rust-rewrite/spec/campaigns.py traces /tmp/traces
 It also checks that models of broken workers refuse some of the runs, and that the model of the
 worker refuses a run in which one fact was changed. Without that, a recording too partial to show a
 rule would pass unnoticed. CI runs both in the PostgreSQL job. A run is recorded once: the tests fail
-if the folder already holds it, so an old recording cannot stand in for a new one. Those that record
-each commit write over the old one.
+if the folder already holds it, so an old recording cannot stand in for a new one. The runs whose
+name starts with `generated` come from [job_parity](#comparing-whole-jobs-with-go), and are reported
+as missing until it has run with the same folder.
 
 ## Checking each commit of the worker
 
@@ -126,7 +129,8 @@ one poll can commit several times, so a job whose row is gone looks like one tha
 `worker_pg/committed_effects.rs` records the same worker commit by commit, and asks the model
 `commits` in `sole_settlement.spock`, in which every step that writes is a line of the trace. One
 split succeeds. The `COMMIT` of another fails, and it succeeds at the next poll, beside a child that
-is queued already.
+is queued already. In three more, the worker's own loop is told to stop in the middle of the split.
+The queue then holds all of it or nothing, and the next worker goes on from there.
 
 The commands above run this too. Afterwards come the tests of the parts it is made of. One compares
 the reader with what `campaigns.txt` expects of the older runs in `/tmp/traces`:
@@ -163,8 +167,9 @@ check another program, write its projection and use the other two parts as they 
 What this does not show:
 
 - A deletion. The worker can commit it before the rest of the job, and in the model both are one
-  step. The recorder stops with an error when a torrent's row is gone, so such a run never
-  conforms. `delete_jobs.spock` and the runs that are recorded after each poll cover deletions.
+  step. The recorder stops with an error when a torrent that had a row loses it, so such a run never
+  conforms. `delete_jobs.spock` and the runs that are recorded after each poll cover deletions. A
+  deletion that should happen and does not is refused.
 - The worker's own state, such as a claim that is held. No line gives it, so Spock fills it in, and
   the test lists these fields. A commit that failed a job could be two steps and is not named.
 - Columns that the model does not have, such as `error`, `priority` or the content's title. The test
@@ -442,6 +447,53 @@ It found that the worker beside Go forgot the oldest entry of a full exclusion l
 once, so with more refused jobs than the list holds it claimed them in a loop. The shortest case is
 two refused jobs and a list of one.
 
+## A commit whose reply is lost
+
+A `process_torrent` job in the Rust worker has up to four commits, each on its own. If the
+connection breaks at one of them, the worker can't know whether PostgreSQL committed. It treats
+both cases as a failure, so the job runs again, or its claim ends as PostgreSQL left it. Each commit
+can be repeated, so every torrent of the job is still written, deleted or named by a job:
+
+| Commit | If it failed | If it succeeded and the reply was lost |
+| --- | --- | --- |
+| Publish the retry job for missing torrents | The job runs again and publishes it | The job runs again, and its insert skips the retry job if that is still active |
+| Write the filter of blocked torrents, which also deletes them | The job runs again. The hashes stay in memory for the next flush | The same, but the torrents are gone |
+| Persist the other torrents | The job runs again and writes them | The job runs again and writes the same |
+| Settle the job | The claim rolls back, and the job runs again | The job has settled |
+
+What can be left over:
+
+- **A failed job for a deleted torrent.** A job that runs again after it deleted a torrent finds it
+  missing, and publishes a retry job for it, which fails after its three runs. If the job has nothing
+  else to write, it fails itself. `known_limit_a_deleted_torrent_fails` is this case. Go deletes before
+  it settles too.
+- **A second retry job.** If the first one has ended when the job runs again, another is published.
+- **Used-up runs.** A fault before the settle costs the job one of its three runs. After three, a good
+  job is `failed`. Its row names the torrents until the queue deletes it, after 7 days.
+- **A blocked hash for a torrent that is there.** After the filter's lost reply the worker still has
+  the hashes, and flushes them again. If an import has brought one of the torrents back by then, the
+  flush leaves it alone, since it is another version than the one that was classified. The real worker
+  shows that in `real_worker_after_a_lost_flush`. But the first flush has blocked the hash, and the
+  filter can't forget it, so the crawler goes on passing the torrent over.
+
+`drive-lost-replies.sh` has the real sole worker take the steps that `spock test` picks. A proxy
+between it and PostgreSQL holds each commit and lets it succeed, roll back or succeed unheard. A step
+can also drop the worker and start another. After each step the database must be as the model says.
+Each end of each commit is an action of its own, so the test fails if one was never taken.
+
+```sh
+BITMAGNET_PROCESSOR_TEST_DATABASE_URL=postgres://… \
+  spock test docs/dev/rust-rewrite/spec/lost_replies.spock
+```
+
+The `bug_` tests have the proxy make a sound worker look broken: one that takes silence for success,
+and one that takes every success for silence. `each_commit_can_fail_or_go_unheard` in
+`worker_pg/lost_replies.rs` does each case once with TMDB content and a tag, and compares all rows
+with a run in which nothing went wrong. There, the `observer` of
+[the commit recorder](#checking-each-commit-of-the-worker) says which transactions really committed,
+and it must agree with the proxy. The recorder's `reader` isn't used, since it doesn't cover
+deletions.
+
 ## An import stream
 
 `POST /import` reads items and saves them in groups of 100, each with one job. This part exists only
@@ -645,9 +697,41 @@ rematch, turn each classifier flag on or off, name torrents that are gone or nam
 have an importer's priority. TMDB can fail or send a bad date. In 40% of the jobs the worker runs
 with `--sole`.
 
-The worker may refuse a job only where its contract gives a reason, and then nothing may change.
-With `--sole`, each torrent must be as Go leaves it, or untouched and waiting in a job. A worker that
-refuses too much fails the test, and so does a run that misses one of the situations it is for.
+Go has no answer for a job that the worker leaves alone, splits or carves up. There the contract
+says what must happen, and the test works it out from the request, before the worker runs:
+
+- **Left to Go:** the job's row and every other table are as they were.
+- **Split:** the job is processed, and there is one new job for each torrent, with exactly the
+  request's mode and flags. A child that was queued already is not queued twice. Then the worker runs
+  the new jobs, and the result must be what Go commits for them one by one.
+- **Refused in part:** the rest of the job is as Go leaves it without those torrents, and a retry job
+  names exactly them.
+- **Failed for good:** only where each torrent is refused by itself.
+
+The rows are read on a new connection, not taken from the worker's answer. A tenth of the jobs
+get two torrents that can't be saved together, since chance makes almost none, and a few only delete,
+beside a torrent that is gone. In some, a child is already waiting, or the first `COMMIT` fails.
+
+The same run is also recorded [commit by commit](#checking-each-commit-of-the-worker) and must be a
+run of the model `generated`, or of `generated_beside_go`. A job is left out only if the worker had
+to delete a torrent and did, and its rows are compared all the same. The test prints how many jobs
+were replayed, and how many were not for which reason. It fails if any kind of ending is rarer than
+one job in a hundred.
+
+`job_parity/controls.rs` has one fixed job for each ending, and one for a deletion beside each kind
+of neighbour. With `SPOCK_TRACE_DIR` set, those of the endings are recorded by name, and
+`campaigns.py traces` gives them to the `spock` binary too. All others go to a folder that it does
+not read. There are also workers that are wrong on purpose, and each must be rejected for what it
+does:
+
+| Worker | Rejected by |
+| --- | --- |
+| Loses a child of a split | The expected jobs, and the model: `active`, `rows` |
+| Loses the flags of the new jobs | The expected jobs. The model has no flags |
+| Settles the job before it adds the children | The model. The end is the same |
+| Fails a job that it should leave to Go | The reply, the job's row, and the model |
+| Gives every job back | The reply, and the model: `leave` had no reason |
+| Deletes nothing and reports success, as Go does | The expected rows, and the model |
 
 ```sh
 go test -tags integration -c -o /tmp/joboracle ./internal/processor/processortest
@@ -662,7 +746,8 @@ PostgreSQL job.
 
 One difference is intended. If a job classifies no torrent, Go ignores its deletions, and the worker
 does not. When Go has done that, `undo_go_skips_lone_deletes` runs Go again with one more torrent
-that it classifies, and the worker must match that. Nothing else about such a job is excepted.
+that it classifies, and the worker must match that. The same goes for a child of a split, and for
+what is left of a job without its refused torrents. Nothing else about such a job is excepted.
 
 One more difference is left as it is: Go cuts a film's runtime to 16 bits, and the worker stores what TMDB
 says, so they differ above 65,535 minutes.
@@ -708,6 +793,10 @@ longer needed. The model has two limits to keep in mind:
 - `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
+- `lost_replies.spock` has one worker, and one job that a producer queued. Its connections break at a
+  commit, and the server notices at once. If the network fails without closing them, PostgreSQL keeps
+  the locks until it notices, which isn't tested. No torrent changes while a job runs, so the second
+  look before a deletion never refuses one here. `delete_jobs.spock` has that.
 - `import_stream.spock` has two sources with two torrents each and groups of two, and one fault, which
   strikes after the sources are written. It leaves out a commit whose answer is lost
   ([#52](https://github.com/dashed/bitmagnet/issues/52)): such a group is reported as failed and may be

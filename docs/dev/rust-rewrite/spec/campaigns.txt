@@ -85,6 +85,11 @@ model sole_settlement::known_limit_deleted_then_missing                   invari
 model sole_settlement::no_redo_misses_nothing                             ok
 model sole_settlement::traces_delete_needs_a_neighbour                    ok in only 0 states
 model sole_settlement::traces_deletes_a_changed_torrent                   ok in only 0 states
+model sole_settlement::beside_go                                          ok
+model sole_settlement::bug_delete_fails_beside_go                         invariant State::only_flaky_ones_fail
+model sole_settlement::bug_sole_beside_go                                 invariant State::only_flaky_ones_fail
+model sole_settlement::generated                                          ok in only 0 states
+model sole_settlement::generated_beside_go                                ok in only 0 states
 
 model import_stream::import_stream                                        ok
 model import_stream::notes_at_commit                                      ok
@@ -105,6 +110,17 @@ model delete_jobs::bug_a_flush_deletes_what_is_there                      invari
 model delete_jobs::bug_a_flush_deletes_what_came_back                     invariant State::deletes_what_it_read
 model delete_jobs::bug_a_flush_blocks_what_it_keeps                       invariant State::blocks_what_is_gone
 model delete_jobs::bug_a_flush_forgets                                    invariant State::deletions_are_blocked
+
+model lost_replies::lost_replies                                          ok
+model lost_replies::jobs_end_once_faults_stop                             ok
+model lost_replies::bug_takes_silence_for_success                         invariant State::nothing_is_lost
+model lost_replies::bug_takes_success_for_silence                         invariant State::no_run_fails_for_nothing
+model lost_replies::known_limit_a_deleted_torrent_fails                   invariant State::no_deleted_torrent_fails
+model lost_replies::without_a_fault_no_deleted_torrent_fails              ok
+model lost_replies::after_a_lost_flush                                    ok
+model lost_replies::bug_a_lost_flush_deletes_again                        invariant State::only_banned_torrents_are_deleted
+model lost_replies::takes_silence_for_success                             ok
+model lost_replies::takes_success_for_silence                             ok
 
 model index_follow::pages                                                 ok
 model index_follow::one_torrent                                           ok
@@ -200,6 +216,15 @@ driver delete_jobs::spares_what_came_back                         diverges
 driver delete_jobs::blocks_only_what_is_gone                      diverges
 driver delete_jobs::does_flush                                    diverges
 
+driver lost_replies::real_worker                                  ok in 54 runs
+driver lost_replies::real_worker_after_a_lost_flush               ok in 54 runs
+driver lost_replies::bug_real_worker_takes_silence_for_success    diverges
+driver lost_replies::bug_real_worker_takes_success_for_silence    diverges
+driver lost_replies::bug_a_failed_commit_is_there                 diverges
+driver lost_replies::spares_what_came_back                        diverges
+driver lost_replies::forgets_no_retry                             diverges
+driver lost_replies::believes_a_reply                             diverges
+
 driver index_follow::main_follower                                ok in 40 runs
 driver index_follow::main_follower_longer                         ok in 40 runs
 driver index_follow::path_follower                                ok in 40 runs
@@ -241,8 +266,11 @@ trace sole_settlement/transport-error~persisted::traces                      div
 trace sole_settlement/commits-split::commits                                 matches all 13 lines
 trace sole_settlement/commits-rollback::commits                              matches all 14 lines
 trace sole_settlement/commits-to-spoil::commits                              matches all 13 lines
-trace sole_settlement/commits-refusal::commits                               matches all 3 lines
+trace sole_settlement/commits-refusal::commits                               matches all 4 lines
 trace sole_settlement/commits-lost-reply::commits                            matches all 4 lines
+trace sole_settlement/commits-stop-at-commit::commits                        matches all 13 lines
+trace sole_settlement/commits-stop-at-insert::commits                        matches all 15 lines
+trace sole_settlement/commits-stop-in-time::commits                          matches all 13 lines
 trace sole_settlement/commits-missing-parent::commits                        diverges at line 3
 trace sole_settlement/commits-missing-child::commits                         diverges at line 3
 trace sole_settlement/commits-wrong-association::commits                     diverges at line 10
@@ -252,6 +280,21 @@ trace sole_settlement/commits-skips-a-delete-beside-good::commits            div
 # Here the recorder must stop at the deletion: the model has no words for one commit by commit.
 trace sole_settlement/commits-deletes-alone::commits                         matches all 2 lines
 trace sole_settlement/commits-deletes-beside-good::commits                   matches all 2 lines
+
+# The fixed jobs of job_parity, commit by commit. The models of the last two are of the other mode.
+trace sole_settlement/generated-carved-out::generated                        matches all 9 lines
+trace sole_settlement/generated-failed-for-good::generated                   matches all 4 lines
+trace sole_settlement/generated-processed::generated                         matches all 5 lines
+trace sole_settlement/generated-put-off::generated                           matches all 4 lines
+trace sole_settlement/generated-split-at-the-second-attempt::generated       matches all 16 lines
+trace sole_settlement/generated-split-beside-a-child-that-waits-already::generated  matches all 15 lines
+trace sole_settlement/generated-split-with-a-missing-torrent::generated      matches all 16 lines
+trace sole_settlement/generated-split::generated                             matches all 14 lines
+trace sole_settlement/generated_beside_go-left-to-go-for-one-torrent::generated_beside_go  matches all 4 lines
+trace sole_settlement/generated_beside_go-left-to-go::generated_beside_go    matches all 4 lines
+trace sole_settlement/generated_beside_go-put-off-beside-go::generated_beside_go  matches all 4 lines
+trace sole_settlement/generated-failed-for-good::generated_beside_go         diverges at line 3
+trace sole_settlement/generated_beside_go-left-to-go::generated              diverges at line 3
 
 # Ephyra, against the real code
 generated worker_loop             passed 60 tests
@@ -271,6 +314,7 @@ test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
 test worker_pg::committed_effects::a_worker_that_loses_or_misplaces_something_is_refused  ok
 test worker_pg::committed_effects::a_cut_or_malformed_run_is_told_from_a_refused_one  ok
 test worker_pg::committed_effects::a_deletion_is_not_covered_and_a_skipped_one_is_refused  ok
+test worker_pg::committed_effects::a_stop_during_a_split_leaves_all_of_it_or_nothing  ok
 test worker_pg::deletes::a_deletion_does_not_depend_on_the_other_torrents_of_its_job  ok
 test worker_pg::deletes::a_failed_deletion_is_tried_again_and_then_reported  ok
 test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted  ok
@@ -282,6 +326,9 @@ test worker_pg::deletes::a_hash_that_was_blocked_for_itself_goes_whatever_it_is 
 test worker_pg::deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
+test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
+# This one does nothing here. The `driver lost_replies::` lines above are for what it does with spock.
+test worker_pg::lost_replies::drive  ok
 
 test reader::a_good_run_conforms                                                      ok
 test reader::each_refusal_has_its_own_reason                                          ok
@@ -299,11 +346,18 @@ test observer_pg::an_open_transaction_is_unknown_until_it_ends                  
 test observer_pg::a_writer_with_other_settings_leaves_the_same_rows                   ok
 test observer_pg::a_write_that_was_not_recorded_is_found_out                          ok
 test observer_pg::it_runs_only_where_it_may_and_cleans_up                             ok
+test observer_pg::a_restart_forgets_what_came_before                                  ok
+test observer_pg::a_restart_waits_for_an_open_transaction                             ok
+
+test job_parity::controls::each_outcome_is_a_run_of_the_model                         ok
+test job_parity::controls::a_deletion_does_not_depend_on_its_neighbours               ok
+test job_parity::controls::broken_workers_are_rejected_for_what_they_do               ok
 
 test importer.test::TestGroupsAreSaved                                                ok
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok
 test importer.test::TestCloseSavesWhatImportTook                                      ok
 test importer.test::TestCancelWhileASenderWaits                                       ok
+test importer.test::TestCancelWhileAQueryIsSent                                       ok
 test importer.test::TestARolledBackSourceIsCreatedAgain                               ok
 test importer.test::TestGeneratedImports                                              ok
 test importer.test::TestSpockDrive                                                    skipped
