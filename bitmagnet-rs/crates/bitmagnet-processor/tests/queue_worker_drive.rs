@@ -786,6 +786,11 @@ impl Workers {
             return Ok(false);
         }
         let at = self.at().await?;
+        // Its loop finishes a claim that is on its way at a stop, and may take a job with it. A
+        // test of its own shows that. Without this, the others would too, when a claim is slow.
+        if at == At::Idle && self.settings.program == Program::ProcessTorrent {
+            self.claim_is_answered().await?;
+        }
         self.counted("stops");
         self.process()?.stopping = true;
         self.signal_term().await?;
@@ -795,6 +800,24 @@ impl Workers {
         }
         self.after_the_end().await?;
         Ok(true)
+    }
+
+    /// Waits for the next claim and its answer. The one after that is an interval away.
+    async fn claim_is_answered(&mut self) -> Result<()> {
+        let next = self.proxy.polls();
+        self.goes_on(next).await?;
+        let name = self.process()?.name.clone();
+        self.wait_until("the claim has no answer", async |workers| {
+            let busy: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE application_name = $1 AND state <> 'idle'",
+            )
+            .bind(&name)
+            .fetch_one(&workers.pool)
+            .await?;
+            Ok(busy == 0)
+        })
+        .await
     }
 
     /// Sends the signal, and waits until the process has got it, or has died of it.

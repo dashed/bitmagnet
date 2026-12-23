@@ -368,12 +368,12 @@ The rows, who has them locked, and the exit status are read from PostgreSQL and 
 | --- | --- |
 | `batch_worker` | It does what one loop has to |
 | `batch_worker_with_hanging_commits` | The same for a job that it drops during its `COMMIT`, which then gets through or does not |
-| `process_torrent_worker` | The same, as long as its claims are answered |
+| `process_torrent_worker` | The same, as long as no stop meets a claim. The driver stops it between two claims |
 | `ingest_shadow_today` | It does what the table says |
 | `known_bug_ingest_shadow_ends_on_an_error` | Refused at the error |
 | `bug_batch_waits_for_its_job` | With a grace of an hour: refused when the time that a stop gives is over, as the worker still runs |
 | `known_bug_ingest_shadow_dies_of_a_stop` | Refused at the stop |
-| `known_bug_process_torrent_claims_after_a_stop` | Breaks the rule `takes_nothing_after_a_stop` |
+| `known_bug_process_torrent_claims_after_a_stop` | With a claim that is on its way at the stop: breaks the rule `takes_nothing_after_a_stop` |
 | `bug_batch_is_restarted_at_once` | With a supervisor that ends it at an error and starts it again: refused at the error, as it polls without a pause |
 | `bug_process_torrent_refuses_everything` | Refused at the first job that it does not take |
 

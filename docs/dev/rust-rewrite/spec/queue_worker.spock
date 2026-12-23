@@ -26,7 +26,8 @@ const ENDS_ON_ERROR: Bool;
 const WAITS_FOR_ITS_JOB: Bool;
 // SIGTERM kills the process, as nothing handles it. Ingest shadow.
 const DIES_OF_A_STOP: Bool;
-// A stop waits for a claim that hangs, and that claim may still take a job. process_torrent.
+// A stop waits for a claim that hangs or is slow, and that claim may still take a job.
+// process_torrent.
 const WAITS_FOR_A_CLAIM: Bool;
 // It polls again at once after an error. Nobody, unless a supervisor restarts it at once.
 const POLLS_AT_ONCE: Bool;
@@ -672,7 +673,8 @@ test known_bug_ingest_shadow_dies_of_a_stop {
     strategy = coverage;
 }
 
-// The process_torrent worker already does all that one loop has to, unless its claim hangs.
+// The process_torrent worker already does all that one loop has to, unless a stop meets a claim. The
+// driver stops it between two claims.
 test process_torrent_worker {
     ..batch_worker;
     model = one_loop_without_stalls;
