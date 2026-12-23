@@ -349,8 +349,8 @@ const KINDS: [(&str, Option<&str>); 3] = [
 ];
 
 /// Answers `spock test`. Every reply is read back from the database, but for what
-/// the driver did itself (`produced`, `faults`), which commit the worker waits
-/// for, and what it said.
+/// the driver did itself (`produced`, `faults`, `has_flushed`), which commit the
+/// worker waits for, what it still has to flush, and what it said.
 struct Drive {
     url: String,
     pool: PgPool,
@@ -444,7 +444,7 @@ impl Drive {
         let torrents = || -> BTreeSet<String> {
             serde_json::from_value(args[0].clone()).expect("a set of torrents")
         };
-        let commit = match action {
+        match action {
             "enqueue" => {
                 self.enqueue(&torrents()).await;
                 return true;
@@ -463,21 +463,25 @@ impl Drive {
                 self.faults += 1;
                 return true;
             }
+            _ => {}
+        }
+        let (commit, end) = action.split_once('_').unwrap_or((action, ""));
+        let commit = match commit {
             "publish" => Commit::Publish,
             "flush" => Commit::Flush,
             "persist" => Commit::Persist,
             "settle" => Commit::Settle,
-            other => panic!("the driver has no step {other}"),
+            _ => panic!("the driver has no step {action}"),
         };
         let held = self.driven.held.as_ref().map(|held| held.commit);
         if held != Some(commit) {
             return false;
         }
-        let fate = match args[0].as_str() {
-            Some("Acknowledged") => Fate::Acknowledged,
-            Some("RolledBack") => Fate::RolledBack,
-            Some("ReplyLost") => Fate::ReplyLost,
-            other => panic!("unknown end {other:?}"),
+        let fate = match end {
+            "" => Fate::Acknowledged,
+            "fails" => Fate::RolledBack,
+            "goes_unheard" => Fate::ReplyLost,
+            _ => panic!("the driver has no step {action}"),
         };
         let said = self.driven.end_commit((self.ends)(fate)).await;
         self.heard(said);

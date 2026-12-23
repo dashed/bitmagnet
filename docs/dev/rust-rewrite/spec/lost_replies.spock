@@ -179,8 +179,11 @@ impl State {
         if end == Acknowledged { !TAKES_SUCCESS_FOR_SILENCE } else { TAKES_SILENCE_FOR_SUCCESS }
     }
 
-    action ends(self, end: End) -> State {
-        require end == Acknowledged || self.faults < FAULTS;
+    fn may_end(self, commits: Set<At>, end: End) -> Bool {
+        self.at in commits && (end == Acknowledged || self.faults < FAULTS)
+    }
+
+    fn ends(self, end: End) -> State {
         Self {
             ..self,
             faults: if end == Acknowledged { self.faults } else { self.faults + 1 },
@@ -188,8 +191,7 @@ impl State {
     }
 
     // The missing torrents get a job of their own, unless it is active already.
-    action publish(self, end: End) -> State {
-        require self.at == Publishing;
+    fn published(self, end: End) -> State {
         let s = self.ends(end);
         let retry = s.are(Gone, s.claimed);
         let left = if end == RolledBack || retry in s.jobs.keys() {
@@ -214,8 +216,7 @@ impl State {
     }
 
     // The flush deletes the torrents that it blocks.
-    action flush(self, end: End) -> State {
-        require self.at == Flushing;
+    fn flushed(self, end: End) -> State {
         let s = self.ends(end);
         let left = if end == RolledBack {
             s
@@ -237,8 +238,7 @@ impl State {
         }
     }
 
-    action persist(self, end: End) -> State {
-        require self.at == Persisting;
+    fn persisted(self, end: End) -> State {
         let s = self.ends(end);
         let left = if end == RolledBack {
             s
@@ -258,7 +258,7 @@ impl State {
         }
     }
 
-    fn settled(self) -> State {
+    fn job_ended(self) -> State {
         let job = self.claimed;
         if self.at == Completing {
             Self {
@@ -281,23 +281,95 @@ impl State {
     }
 
     // The claim ends with it. If it rolls back, the job is as it was before.
-    action settle(self, end: End) -> State {
-        require self.at in {Completing, Failing};
+    fn settled(self, end: End) -> State {
         let s = self.ends(end);
-        let left = if end == RolledBack { s } else { s.settled() };
-        let nothing_wrong = self.faults == self.#faults_before
-        && self.are(Gone, self.claimed) != self.claimed;
+        let left = if end == RolledBack { s } else { s.job_ended() };
         Self {
             ..left,
             at: Idle,
             claimed: {},
             report: if s.believes(end) { Settled } else { Error },
-            #let_down:
-                if self.at == Failing && nothing_wrong {
-                    self.#let_down | self.claimed
-                } else {
-                    self.#let_down
-                },
+        }
+    }
+
+    // The claimed torrents, if this run fails although nothing went wrong.
+    fn failed_for_nothing(self) -> Set<Torrent> {
+        if self.at == Failing
+        && self.faults == self.#faults_before
+        && self.are(Gone, self.claimed) != self.claimed {
+            self.claimed
+        } else {
+            {}
+        }
+    }
+
+    // Each end of each commit is an action of its own, so a driven run that misses one fails.
+    action publish(self) -> State {
+        require self.may_end({Publishing}, Acknowledged);
+        self.published(Acknowledged)
+    }
+
+    action publish_fails(self) -> State {
+        require self.may_end({Publishing}, RolledBack);
+        self.published(RolledBack)
+    }
+
+    action publish_goes_unheard(self) -> State {
+        require self.may_end({Publishing}, ReplyLost);
+        self.published(ReplyLost)
+    }
+
+    action flush(self) -> State {
+        require self.may_end({Flushing}, Acknowledged);
+        self.flushed(Acknowledged)
+    }
+
+    action flush_fails(self) -> State {
+        require self.may_end({Flushing}, RolledBack);
+        self.flushed(RolledBack)
+    }
+
+    action flush_goes_unheard(self) -> State {
+        require self.may_end({Flushing}, ReplyLost);
+        self.flushed(ReplyLost)
+    }
+
+    action persist(self) -> State {
+        require self.may_end({Persisting}, Acknowledged);
+        self.persisted(Acknowledged)
+    }
+
+    action persist_fails(self) -> State {
+        require self.may_end({Persisting}, RolledBack);
+        self.persisted(RolledBack)
+    }
+
+    action persist_goes_unheard(self) -> State {
+        require self.may_end({Persisting}, ReplyLost);
+        self.persisted(ReplyLost)
+    }
+
+    action settle(self) -> State {
+        require self.may_end({Completing, Failing}, Acknowledged);
+        Self {
+            ..self.settled(Acknowledged),
+            #let_down: self.#let_down | self.failed_for_nothing(),
+        }
+    }
+
+    action settle_fails(self) -> State {
+        require self.may_end({Completing, Failing}, RolledBack);
+        Self {
+            ..self.settled(RolledBack),
+            #let_down: self.#let_down | self.failed_for_nothing(),
+        }
+    }
+
+    action settle_goes_unheard(self) -> State {
+        require self.may_end({Completing, Failing}, ReplyLost);
+        Self {
+            ..self.settled(ReplyLost),
+            #let_down: self.#let_down | self.failed_for_nothing(),
         }
     }
 
@@ -316,25 +388,29 @@ impl State {
         }
     }
 
-    action commit(self, end: End) -> State {
-        any { self.publish(end), self.flush(end), self.persist(end), self.settle(end) }
-    }
-
     action work(self) -> State {
         any {
             any job in self.jobs.keys() {
                 self.poll(job)
             },
-            self.commit(Acknowledged),
+            self.publish(),
+            self.flush(),
+            self.persist(),
+            self.settle(),
         }
     }
 
     action next(self) -> State {
         any {
             self.work(),
-            any end in {RolledBack, ReplyLost} {
-                self.commit(end)
-            },
+            self.publish_fails(),
+            self.publish_goes_unheard(),
+            self.flush_fails(),
+            self.flush_goes_unheard(),
+            self.persist_fails(),
+            self.persist_goes_unheard(),
+            self.settle_fails(),
+            self.settle_goes_unheard(),
             self.kill(),
             any job in {t for t: Torrent}.subsets() {
                 self.enqueue(job)
@@ -423,7 +499,7 @@ model bug_takes_success_for_silence {
 
 // A job that runs again after it has deleted a torrent finds it missing, and puts it into a retry
 // job, which fails. Nothing is lost, but the failed row names a torrent that is gone on purpose.
-// Go does this too.
+// Go deletes before it settles too.
 model known_limit_a_deleted_torrent_fails {
     ..lost_replies;
     const FAULTS = 1;
