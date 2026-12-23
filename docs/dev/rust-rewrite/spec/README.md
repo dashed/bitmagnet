@@ -19,6 +19,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? | Yes, while both skip locked rows |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
+| `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | **No,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 
 ## What the broken variants show
 
@@ -110,6 +111,33 @@ also says what a fix needs:
   it saw. The older answer can still win.
 - **To keep the newer answer too,** a worker has to lock the torrent before it reads, until it has
   written.
+
+## A batch that meets a waiting job
+
+A batch job queues one `process_torrent` job for each page of torrents, and one job for the next
+chunk. One statement inserts them all, before the batch job settles. `queue_jobs` allows one active
+row per fingerprint, and a page's fingerprint does not say which batch asked for it. So one job left
+over from an earlier batch, such as one that waits for its retry, fails the whole statement:
+
+1. A batch queues its pages. All of them run, but one fails and waits for its retry.
+2. Someone asks for the same torrents again.
+3. The new batch job meets the waiting job, and none of its pages are queued.
+4. It runs three times in all. If the job still waits, the batch job fails, and the pages of this
+   chunk and of every later one are never queued.
+
+Go and Rust both do this. `TestKnownLimitALeftoverJobDropsTheRestOfABatch` runs it with Go's
+handler, and `known_limit_a_leftover_job_drops_the_rest_of_a_batch` in `queue_pg.rs` with the Rust
+one.
+
+One batch alone loses nothing, even if its process is killed. If that happens between the insert and
+the settle, its job runs again, meets its own jobs, and can end as `failed` with all its work queued.
+
+In `skips_active`, the insert skips a row that is already active, as the insert of a retry job for
+failed torrents already does.
+Then nothing is dropped and no batch job fails, with two batches of four pages and up to two crashes.
+The model leaves out changed flags and pages that overlap only in part. Those give different
+fingerprints, so they don't conflict. A torrent that arrives between the two batches shifts the pages
+after it, so the limit matters most when a request is repeated soon.
 
 ## The worker's loop
 
