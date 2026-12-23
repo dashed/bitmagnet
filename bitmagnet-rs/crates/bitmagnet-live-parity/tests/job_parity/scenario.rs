@@ -152,6 +152,25 @@ impl Scenario {
         (0..self.torrents.len()).map(|torrent| self.info_hash(torrent))
     }
 
+    /// The same, and the job also names a torrent that any worker classifies,
+    /// without asking TMDB. Returns that torrent's hash too.
+    pub(crate) fn with_neighbour(&self) -> (Self, String) {
+        let mut scenario = self.clone();
+        scenario.torrents.push(Torrent {
+            name: vec!["Synthetic Story.m4b".to_owned()],
+            size: 60_000_000,
+            status: "single",
+            files: Vec::new(),
+            published: false,
+            seeders: None,
+            hint: None,
+            rows: Vec::new(),
+            tagged: false,
+            banned: false,
+        });
+        (scenario, self.info_hash(self.torrents.len()))
+    }
+
     pub(crate) fn title(&self, id: i64) -> Option<&Title> {
         self.titles.iter().find(|title| title.id == id)
     }
@@ -264,6 +283,14 @@ impl Scenario {
         let keeps_a_type = hint.is_none() && no_files && reusable.is_empty();
         reusable.len() > 1 || keeps_a_type && types.collect::<BTreeSet<_>>().len() > 1
     }
+}
+
+/// The payload of the same job, which also names `hash`.
+pub(crate) fn also_naming(payload: &str, hash: &str) -> String {
+    let mut payload: Value = serde_json::from_str(payload).expect("a payload");
+    let hashes = payload["InfoHashes"].as_array_mut().expect("hashes");
+    hashes.push(json!(hash));
+    payload.to_string()
 }
 
 impl Hint {
@@ -438,7 +465,7 @@ pub(crate) fn torrent(g: &mut Source, titles: &[Title]) -> Torrent {
             })
             .collect(),
         tagged: g.bool_with(0.2),
-        banned: g.bool_with(0.04),
+        banned: g.bool_with(0.12),
     }
 }
 

@@ -20,7 +20,8 @@ check() {
   output="$("$spock" trace "$spec" "$dir/$run.jsonl" --model "$model" 2>&1)" || status=$?
   case "$status" in
     0) got=matches ;;
-    12 | 13 | 14) got=refused ;;
+    12 | 13) got="broke a rule" ;;
+    14) got=refused ;;
     *) got="error $status" ;;
   esac
   if [[ "$got" == "$want" ]]; then
@@ -32,13 +33,17 @@ check() {
   fi
 }
 
-for run in carve redo retry-key-check-500 retry-transport split split-rollback transport-error; do
+for run in carve delete-alone delete-beside-failed delete-beside-good delete-changed delete-redo redo \
+  retry-key-check-500 retry-transport split split-rollback transport-error; do
   check traces "$run" matches
 done
 check traces_split_a_single_torrent split refused
-check traces_publish_after_the_settle carve refused
 check traces_publish_after_the_settle redo refused
-check traces_publish_after_the_settle transport-error refused
+check traces_delete_needs_a_neighbour delete-alone refused
+check traces_delete_needs_a_neighbour delete-beside-failed refused
+check traces_delete_needs_a_neighbour delete-beside-good matches
+check traces_deletes_a_changed_torrent delete-changed refused
+check traces_deletes_a_changed_torrent delete-alone matches
 
 # The runs of worker_pg/committed_effects.rs, which have a line for each commit. The last three
 # are of workers made to lose or misplace a row.

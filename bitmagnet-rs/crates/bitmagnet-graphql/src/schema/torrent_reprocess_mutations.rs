@@ -190,12 +190,21 @@ impl TorrentReprocessMutationsRuntime for PgTorrentReprocessMutationsRuntime {
         let classification_params = classification_params(&params)?;
 
         let plan = load_writer_plan(&self.pool, &self.materializer, &classification_params).await?;
-        // A deletion-only plan writes nothing, as in Go. A plan that also
-        // persists rows would block and delete torrents, which needs the
-        // blocking store this writer has no authority over; refuse it before
-        // the retry publication, its first write.
+        // This writer has no authority over the blocking store, which a deletion
+        // needs. If nothing is classified, Go ignores the deletions, and so
+        // does this; the queue worker does not. Otherwise refuse the plan
+        // before the retry publication, its first write.
         let write_set = plan.write_set();
-        if !write_set.delete_info_hashes.is_empty() && !write_set.torrent_contents.is_empty() {
+        if !write_set.delete_info_hashes.is_empty() {
+            if write_set.torrent_contents.is_empty() {
+                return if plan.retry_info_hashes().is_empty() {
+                    Ok(())
+                } else {
+                    Err(TorrentReprocessMutationsError::AllFailed(
+                        plan.failures().to_string(),
+                    ))
+                };
+            }
             return Err(TorrentReprocessMutationsError::Unsupported(format!(
                 "{} torrent(s) would be deleted, and this Rust runtime does not block or delete torrents",
                 write_set.delete_info_hashes.len()

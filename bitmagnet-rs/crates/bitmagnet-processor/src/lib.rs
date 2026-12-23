@@ -82,7 +82,7 @@ pub use worker::{
 pub use writer_compare::{
     WriterCompareError, WriterComparison, WriterDriftField, WriterRowComparison,
 };
-pub use writer_load::{load_writer_torrents, WriterLoadError, WriterLoadedTorrent};
+pub use writer_load::{load_writer_torrents, InputVersion, WriterLoadError, WriterLoadedTorrent};
 pub use writer_plan::{
     compose_writer_plan, load_writer_plan, persist_writer_plan, validate_supported_params,
     CarveReason, PersistWriterPlanError, PersistWriterPlanReceipt, RetryPublishReceipt,
@@ -177,6 +177,12 @@ pub struct WriteSet {
 }
 
 impl WriteSet {
+    /// Whether there is something to write: a torrent to classify or one to
+    /// delete. Failed torrents are not, and neither is an empty job.
+    pub(crate) fn has_work(&self) -> bool {
+        !self.torrent_contents.is_empty() || !self.delete_info_hashes.is_empty()
+    }
+
     fn canonicalize(&mut self) {
         self.contents.sort();
         self.contents.dedup();

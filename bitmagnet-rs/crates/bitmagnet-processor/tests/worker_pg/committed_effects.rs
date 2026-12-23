@@ -9,7 +9,7 @@
 
 use bitmagnet_commit_trace::observer::{Commit, HistoryError, Look, Write};
 use bitmagnet_commit_trace::process_torrent::{
-    Poll, Recorder, Reply, Run, Torrent, COMMITS, PRODUCER, UNOBSERVED, WORKER,
+    Poll, RecordError, Recorder, Reply, Run, Torrent, COMMITS, PRODUCER, UNOBSERVED, WORKER,
 };
 use bitmagnet_commit_trace::reader::{Campaign, Expected, Reason, Recording, Verdict};
 use serde_json::json;
@@ -299,6 +299,7 @@ async fn a_split_that_succeeds() -> Run {
         run.recording.end,
         Some(json!({
             "active": [],
+            "deleted": [],
             "failed": ["unknown"],
             "misfiled": [],
             "persisted": ["found", "local"],
@@ -399,6 +400,7 @@ async fn a_split_that_is_rolled_back() -> Run {
         run.recording.end,
         Some(json!({
             "active": [],
+            "deleted": [],
             "failed": [],
             "misfiled": [],
             "persisted": ["found", "local"],
@@ -431,9 +433,9 @@ async fn every_commit_of_a_split_is_a_step_of_the_model() {
             "split_or_fail",
         ],
         inferred: &["classify", "publish_nothing"],
-        // No torrent is carved out of a job here, and only broken workers owe an insert.
-        // Nor is there a reason to give a job back.
-        not_taken: &["insert_owed", "leave", "publish", "reject"],
+        // No torrent is carved out of a job or changes here, and only broken workers owe an
+        // insert. Nor is there a reason to give a job back.
+        not_taken: &["change", "insert_owed", "leave", "publish", "reject"],
         unobserved: UNOBSERVED,
     });
 }
@@ -676,6 +678,73 @@ async fn a_worker_that_loses_or_misplaces_something_is_refused() {
             "{run}: {:?}",
             recorded.polls
         );
+    }
+}
+
+/// The model has no words for a deletion commit by commit, so the recorder must stop there and
+/// not let it pass. A worker that skips the deletion is refused, also where it does the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_deletion_is_not_covered_and_a_skipped_one_is_refused() {
+    let torrents = || {
+        vec![
+            torrent(HASH_A, "Doomed", None),
+            torrent(HASH_LOCAL, "Good", Some("movie/tmdb/42")),
+        ]
+    };
+    for (alone, reason) in [
+        (true, Reason::NotEnabled),
+        (false, Reason::fields(["deleted"])),
+    ] {
+        let job: &[&str] = if alone {
+            &[HASH_A]
+        } else {
+            &[HASH_A, HASH_LOCAL]
+        };
+        for deletes in [true, false] {
+            let pool = connect().await;
+            remove_fault(&pool).await;
+            seed_tmdb_fixture(&pool).await;
+            seed_torrent(&pool, HASH_A, BANNED_NAME, 1_000).await;
+            let mut stage = Stage::set("commits-deletion", pool, torrents(), vec![]).await;
+            stage.enqueue(job).await;
+            if !deletes {
+                // A trigger that returns no row drops the statement's effect.
+                stage
+                    .fault("BEFORE DELETE", "torrents", "true", "RETURN NULL;")
+                    .await;
+                stage.poll().await.0.expect("the worker sees no error");
+                stage.repair().await;
+                let run = stage.end().await;
+                let Verdict::Refused(refusal) = COMMITS.read(&run.recording) else {
+                    panic!("{job:?}: {}", COMMITS.read(&run.recording));
+                };
+                assert_eq!(refusal.reason, reason, "{job:?}: {}", refusal.report);
+                continue;
+            }
+            stage.worker.run_once().await.expect("run the job");
+            let recorded = stage.recorder.polled(Reply::Settled).await;
+            assert!(
+                matches!(&recorded, Err(RecordError::DeletionNotCovered { label }) if label == "a"),
+                "{job:?}: {recorded:?}"
+            );
+            // Nor is there a run to read if somebody goes on, even if the torrent comes back.
+            if alone {
+                seed_torrent(&stage.producer, HASH_A, BANNED_NAME, 1_000).await;
+            }
+            drop(stage.worker);
+            stage.worker_pool.close().await;
+            stage.producer.close().await;
+            let error = stage.recorder.finish().await.expect_err("no run");
+            assert!(
+                match &error {
+                    RecordError::NotWhole => alone,
+                    RecordError::DeletionNotCovered { .. } => !alone,
+                    _ => false,
+                },
+                "{job:?}: {error:?}"
+            );
+        }
     }
 }
 

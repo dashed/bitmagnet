@@ -36,9 +36,18 @@ const MAX_STEPS: usize = 40;
 enum Job {
     /// Deletes and blocks one torrent, and keeps another.
     Blocks,
+    /// Deletes and blocks its only torrent.
+    Deletes,
     /// Has a hint that this worker abstains from.
     Refused,
     Plain,
+}
+
+impl Job {
+    /// Whether it is one of the model's blocking jobs.
+    fn blocks(self) -> bool {
+        matches!(self, Self::Blocks | Self::Deletes)
+    }
 }
 
 /// One run of the worker over a queue. Smaller fields make simpler runs.
@@ -72,7 +81,7 @@ fn schedule(g: &mut Source) -> Schedule {
     let jobs = gens::vec(gens::pick_from(vec![
         Job::Plain,
         Job::Blocks,
-        Job::Blocks,
+        Job::Deletes,
         Job::Refused,
         Job::Refused,
     ]))
@@ -400,15 +409,20 @@ async fn seed(pool: &PgPool, jobs: &[Job]) -> (Vec<String>, Vec<Option<String>>)
         let (hash, kept) = (format!("ab{number:038x}"), format!("cd{number:038x}"));
         ids.push(match job {
             Job::Blocks => enqueue_blocking_job(pool, &hash, &kept).await,
-            Job::Plain | Job::Refused => {
-                seed_torrent(pool, &hash, "Synthetic Story.m4b", 60_000_000).await;
+            Job::Plain | Job::Refused | Job::Deletes => {
+                let name = if *job == Job::Deletes {
+                    BANNED_NAME
+                } else {
+                    "Synthetic Story.m4b"
+                };
+                seed_torrent(pool, &hash, name, 60_000_000).await;
                 if *job == Job::Refused {
                     seed_sourced_hint(pool, &hash).await;
                 }
                 enqueue(&store, &supported_params(&[&hash])).await
             }
         });
-        banned.push((*job == Job::Blocks).then_some(hash));
+        banned.push(job.blocks().then_some(hash));
     }
     sqlx::query(
         "UPDATE queue_jobs SET run_after = clock_timestamp() - interval '1 hour' \
@@ -564,10 +578,10 @@ fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
     });
     let dir = runs.join(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
     std::fs::create_dir_all(&dir).expect("create the run's directory");
-    let numbers = |kind: Job| {
+    let numbers = |kind: fn(Job) -> bool| {
         let jobs = schedule.jobs.iter().enumerate();
         let of_kind: Vec<String> = jobs
-            .filter(|(_, job)| **job == kind)
+            .filter(|(_, job)| kind(**job))
             .map(|(number, _)| (number + 1).to_string())
             .collect();
         format!("{{{}}}", of_kind.join(", "))
@@ -575,12 +589,12 @@ fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
     let config = format!(
         "INIT TraceInit\nNEXT TraceNext\nCONSTANTS\n Blocking = {}\n Stuck = {}\n Plain = {}\n \
          MaxExcluded = {}\n ForgetsOldest = FALSE\n NoTimedFlush = FALSE\n NoFinalFlush = FALSE\n \
-         DropsFailedFlush = FALSE\n PollsAfterStop = FALSE\n\
-         INVARIANTS TypeOK DeletedIsRemembered CleanExitFlushesAll NoSpin\n\
+         DropsFailedFlush = FALSE\n PollsAfterStop = FALSE\n SkipsDeletes = FALSE\n\
+         INVARIANTS TypeOK DeletedIsRemembered ProcessedMeansDeleted CleanExitFlushesAll NoSpin\n\
          PROPERTY NoPollAfterStop\n",
-        numbers(Job::Blocks),
-        numbers(Job::Refused),
-        numbers(Job::Plain),
+        numbers(Job::blocks),
+        numbers(|job| job == Job::Refused),
+        numbers(|job| job == Job::Plain),
         schedule.max_excluded,
     );
     let lines: String = run.iter().map(|line| format!("{line}\n")).collect();
@@ -697,6 +711,29 @@ fn the_hard_cases_follow_the_model() {
             |_, actions| actions.contains(&"SawBlockFail") && actions.contains(&"SawBlock"),
         ),
         (
+            "a job that only deletes fails, and the next one flushes both hashes",
+            Schedule {
+                jobs: vec![Job::Deletes, Job::Deletes],
+                failures: vec![0],
+                ..quiet.clone()
+            },
+            |run, actions| {
+                let exit = actions.iter().position(|action| *action == "SawExit");
+                let left = &run[exit.expect("an exit")]["state"];
+                left["status"] == json!(["waiting", "processed"]) && left["gone"] == json!([1, 2])
+            },
+        ),
+        (
+            "a job that only deletes is abandoned after its block, and runs again",
+            Schedule {
+                jobs: vec![Job::Deletes],
+                stop: Some(("SawBlock", 1)),
+                grace: false,
+                ..quiet.clone()
+            },
+            |_, actions| in_order(actions, "SawStop", "SawExit") && actions.contains(&"SawFailure"),
+        ),
+        (
             "a timed flush fails, and a later one commits its hash",
             Schedule {
                 timed_flush: true,
@@ -767,6 +804,7 @@ fn the_workers_loop_follows_its_model() {
             ] {
                 classify(actions.contains(&action), name);
             }
+            classify(schedule.jobs.contains(&Job::Deletes), "a job only deletes");
             classify(
                 in_order(&actions, "SawStop", "SawExit") && !schedule.grace,
                 "stopped without grace",
@@ -783,7 +821,12 @@ fn the_workers_loop_follows_its_model() {
     );
     println!("{report}");
     report.assert_passed();
-    for common in ["list overflows", "a job settles", "stopped without grace"] {
+    for common in [
+        "list overflows",
+        "a job settles",
+        "a job only deletes",
+        "stopped without grace",
+    ] {
         assert!(
             report.labels.contains_key(common),
             "no run covered: {common}"

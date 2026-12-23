@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 /// One good torrent, queued, filed and settled.
 fn good() -> Vec<Value> {
-    let state = |active: Value, persisted: Value, rows: Value| json!({"active": active, "failed": [], "misfiled": [], "persisted": persisted, "rows": rows});
+    let state = |active: Value, persisted: Value, rows: Value| json!({"active": active, "deleted": [], "failed": [], "misfiled": [], "persisted": persisted, "rows": rows});
     let waiting = json!([[["local"], 0]]);
     let row = |became: &str| json!([[["local"], [became]]]);
     let mut first = state(json!([]), json!([]), json!([]));
@@ -80,6 +80,7 @@ fn a_good_run_conforms() {
         seen: &["enqueue", "persist", "polled", "settle"],
         inferred: &["classify", "publish_nothing"],
         not_taken: &[
+            "change",
             "crash",
             "insert_owed",
             "leave",
@@ -198,7 +199,14 @@ fn a_campaign_that_misses_a_step_fails() {
     campaign.finish(&Expected {
         seen: &["enqueue", "persist", "polled", "settle", "split_or_fail"],
         inferred: &["classify", "publish_nothing"],
-        not_taken: &["crash", "insert_owed", "leave", "publish", "reject"],
+        not_taken: &[
+            "change",
+            "crash",
+            "insert_owed",
+            "leave",
+            "publish",
+            "reject",
+        ],
         unobserved: UNOBSERVED,
     });
 }

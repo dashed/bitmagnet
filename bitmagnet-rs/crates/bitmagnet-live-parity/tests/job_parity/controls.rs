@@ -13,8 +13,8 @@ use bitmagnet_queue::{
 };
 
 use crate::scenario::{Details, Hint, Job, Kind, Scenario, Title, Torrent};
-use crate::settlement::{Around, Fate, Objection, Polled, Settled};
-use crate::{judge, Sides};
+use crate::settlement::{Around, Fate, Objection, Polled, Settled, DELETES};
+use crate::{has_torrent, judge, store, Sides};
 
 fn torrent(name: &str) -> Torrent {
     Torrent {
@@ -190,11 +190,97 @@ fn each_outcome_is_a_run_of_the_model() {
         ],
         // A commit that fails a job, or puts it off, is a line without a name.
         inferred: &["classify", "publish_nothing", "reject"],
-        // Only a broken worker owes an insert.
-        not_taken: &["insert_owed"],
+        // Only a broken worker owes an insert, and nothing changes meanwhile.
+        not_taken: &["change", "insert_owed"],
         unobserved: UNOBSERVED,
     });
 }
+
+/// The worker deletes a torrent whatever else its job names, unless the whole job
+/// is Go's. Where it does, Spock has no words for the run. Everything else about
+/// the job is checked, and a worker that skips the deletion is not left out.
+#[test]
+#[ignore = "needs BITMAGNET_JOB_ORACLE and POSTGRES_DSN"]
+fn a_deletion_does_not_depend_on_its_neighbours() {
+    let sides = Sides::start();
+    let doomed = || Torrent {
+        banned: true,
+        ..torrent("It.2021.mkv")
+    };
+    let alone = |sole| scenario(vec![doomed()], sole);
+    let beside = |other: Torrent, sole| scenario(vec![doomed(), other], sole);
+    let beside_missing = |sole| {
+        let mut scenario = alone(sole);
+        scenario.job.missing = Some(false);
+        scenario
+    };
+    let beside_two_that_clash = |sole| {
+        let mut scenario = clashing(sole);
+        scenario.torrents[2] = doomed();
+        scenario
+    };
+    let good = || torrent("It.2021.mkv");
+    let odd = || refused("Matrix.mkv");
+    let cases = [
+        ("alone", alone(true), Fate::Processed),
+        ("alone, with Go", alone(false), Fate::Processed),
+        ("beside a good one", beside(good(), true), Fate::Processed),
+        (
+            "beside a missing one",
+            beside_missing(true),
+            Fate::Processed,
+        ),
+        (
+            "beside a missing one, with Go",
+            beside_missing(false),
+            Fate::Processed,
+        ),
+        ("beside a refused one", beside(odd(), true), Fate::Processed),
+        ("in a split", beside_two_that_clash(true), Fate::Split),
+        ("beside one for Go", beside(odd(), false), Fate::LeftToGo),
+        (
+            "beside two for Go",
+            beside_two_that_clash(false),
+            Fate::LeftToGo,
+        ),
+    ];
+    let own_hashes = |salt: i64, mut scenario: Scenario| {
+        // The workers remember what they blocked, and may delete it once more.
+        scenario.salt += salt + 1;
+        scenario
+    };
+    for ((name, scenario, fate), salt) in cases.into_iter().zip(0..) {
+        let scenario = own_hashes(salt, scenario);
+        let (expected, settled, wrong) = judge(&sides, &scenario, Around::default(), &|| {
+            sides.poll(&scenario)
+        });
+        assert_eq!(expected.fate, fate, "{name}");
+        assert!(wrong.is_empty(), "{name}: {}", wrong.join("\n"));
+        let deletes = fate != Fate::LeftToGo;
+        assert_eq!(settled.left_out, deletes.then_some(DELETES), "{name}");
+        assert_eq!(settled.verdict.is_none(), deletes, "{name}");
+        let left = sides.runtime.block_on(store::read(&sides.rust_db, ""));
+        let at = scenario.torrents.iter().position(|t| t.banned);
+        let doomed = scenario.info_hash(at.expect("one to delete"));
+        assert_eq!(!has_torrent(&left, &doomed), deletes, "{name}");
+    }
+
+    // A worker that does what Go does: it reports success, and deletes nothing.
+    let scenario = own_hashes(100, alone(true));
+    let poll = || by_hand(&sides, &scenario, ByHand::SettlesOnly);
+    let (_, settled, wrong) = judge(&sides, &scenario, Around::default(), &poll);
+    assert_eq!(settled.left_out, None);
+    assert_eq!(
+        refusal(&settled.objections),
+        Some((POLL, &Reason::NotEnabled)),
+        "{wrong:#?}"
+    );
+    let still_there = |wrong: &String| wrong.contains("torrents\n  rust: ");
+    assert!(wrong.iter().any(still_there), "{wrong:#?}");
+}
+
+/// The poll is a trace's third line: before it come the empty queue and the job.
+const POLL: u32 = 3;
 
 /// What a worker written by hand does with the job that it claims.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +292,7 @@ enum ByHand {
     SettlesFirst,
     GivesBack,
     Fails,
+    SettlesOnly,
 }
 
 /// One poll of that worker. It reports what it was asked to do, not its fault.
@@ -237,10 +324,13 @@ fn by_hand(sides: &Sides, scenario: &Scenario, how: ByHand) -> Polled {
         }
         const SETTLE: &str =
             "UPDATE queue_jobs SET status = 'processed', ran_at = now() WHERE id = $1";
-        if how == ByHand::SettlesFirst {
+        if [ByHand::SettlesFirst, ByHand::SettlesOnly].contains(&how) {
             let settle = sqlx::query(SETTLE).bind(&id).execute(&mut *tx);
             settle.await.expect("settle the job");
             tx.commit().await.expect("commit");
+            if how == ByHand::SettlesOnly {
+                return Ok(Some((Fate::Processed, String::new())));
+            }
             tx = sides.rust_db.begin().await.expect("begin");
         }
         let mut request = scenario.clone();
@@ -310,8 +400,6 @@ fn broken_workers_are_rejected_for_what_they_do() {
     let sides = Sides::start();
     let split = clashing(true);
     let last = split.requested().pop().expect("a torrent");
-    // The poll is the third line: before it come the empty queue and the job.
-    const POLL: u32 = 3;
 
     // Without a fault, the worker written by hand is as good as the real one.
     let fine = settled_by_hand(&sides, &split, ByHand::Splits);

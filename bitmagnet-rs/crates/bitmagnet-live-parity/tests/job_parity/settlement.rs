@@ -21,7 +21,7 @@ use sqlx::Connection;
 
 use crate::scenario::Scenario;
 use crate::store::{self, Committed};
-use crate::{differences, without_jobs, Run, Sides};
+use crate::{differences, has_torrent, without_jobs, Run, Sides};
 
 /// The models of the worker beside Go, and of the one that is alone.
 pub(crate) fn checkers() -> [Mutex<Checker>; 2] {
@@ -65,11 +65,15 @@ impl Fate {
     }
 }
 
+/// The worker can commit a deletion apart from the rest, and in the model both
+/// are one step.
+pub(crate) const DELETES: &str = "the worker deletes a torrent";
+
+/// In the model, what becomes of a torrent does not depend on others.
+const FARES_OTHERWISE: &str = "a child fares otherwise after its neighbours";
+
 /// Why the model has no words for a job.
-pub(crate) const EXCLUSIONS: [&str; 2] = [
-    "the classifier deletes a torrent",
-    "a child fares otherwise after its neighbours",
-];
+pub(crate) const EXCLUSIONS: [&str; 2] = [DELETES, FARES_OTHERWISE];
 
 /// What must become of a scenario's job.
 pub(crate) struct Expected {
@@ -81,13 +85,15 @@ pub(crate) struct Expected {
     /// What Go leaves for the torrents that the worker does not refuse: after
     /// the job without the others, or after a job for each if it is split.
     pub(crate) others: Option<Run>,
-    /// One of [`EXCLUSIONS`]. Everything else about the job is still checked.
+    /// One of [`EXCLUSIONS`], if the model has no words for what must happen.
+    /// Everything else about the job is still checked.
     pub(crate) excluded: Option<&'static str>,
 }
 
 /// What Go makes of a torrent that has a job to itself.
 struct Alone {
     fails: bool,
+    deleted: bool,
     /// What it is filed under, as `movie/tmdb/42`, if the job wrote that.
     filed: Option<String>,
     /// The `content` row that this names.
@@ -107,6 +113,7 @@ impl Alone {
         });
         Self {
             fails: run.error.is_some(),
+            deleted: !has_torrent(&run.committed, hash),
             content: content.cloned(),
             filed,
         }
@@ -171,13 +178,7 @@ impl Sides {
                 })
                 .collect()
         };
-        let deleted = |hash: &String| {
-            let alone = alone.get(hash);
-            alone.is_some_and(|t| !t.fails && t.filed.is_none())
-        };
-        if hashes.iter().any(deleted) {
-            expected.excluded = Some(EXCLUSIONS[0]);
-        }
+        let deleted = |hash: &String| alone.get(hash).is_some_and(|t| t.deleted);
         // Two torrents that would store one title differently.
         let clashes = |hash: &String| {
             alone.get(hash).is_some_and(|t| {
@@ -191,6 +192,7 @@ impl Sides {
                 hash if refused.contains(hash) => "Refused",
                 hash if fails(hash) => "Flaky",
                 hash if clashes(hash) => "Clashing",
+                hash if deleted(hash) => "Doomed",
                 _ => "Good",
             };
             expected.torrents.push(Observed {
@@ -201,9 +203,9 @@ impl Sides {
             });
         }
         let bad = |hash: &&String| refused.contains(*hash) || fails(hash);
-        // A job that classifies nothing leaves its deletions, as Go does (#65).
-        let done = |hash: &String| !bad(&hash) && !deleted(hash);
-        let nothing_done = !hashes.iter().any(done);
+        // A torrent to delete is as good as one to classify, also where it is the
+        // only one. There Go would leave it, on purpose the one difference.
+        let all_bad = hashes.iter().all(|hash| bad(&hash));
         expected.fate = if hashes.iter().any(clashes) {
             if sole {
                 Fate::Split
@@ -212,13 +214,16 @@ impl Sides {
             }
         } else if !sole && !refused.is_empty() {
             Fate::LeftToGo
-        } else if nothing_done && hashes.iter().any(fails) {
+        } else if all_bad && hashes.iter().any(fails) {
             Fate::PutOff
-        } else if nothing_done && !refused.is_empty() {
+        } else if all_bad && !refused.is_empty() {
             Fate::FailedForGood
         } else {
             Fate::Processed
         };
+        if [Fate::Processed, Fate::Split].contains(&expected.fate) && hashes.iter().any(deleted) {
+            expected.excluded = Some(DELETES);
+        }
         let accepted = hashes.iter().filter(|hash| !refused.contains(*hash));
         let accepted: Vec<String> = accepted.cloned().collect();
         match expected.fate {
@@ -232,8 +237,8 @@ impl Sides {
                 let after = self.run_go_on(scenario, &jobs);
                 for torrent in &mut expected.torrents {
                     let filed = filed(&after.committed, &torrent.info_hash);
-                    if filed.is_some() != torrent.content.is_some() {
-                        expected.excluded = Some(EXCLUSIONS[1]);
+                    if expected.excluded.is_none() && filed.is_some() != torrent.content.is_some() {
+                        expected.excluded = Some(FARES_OTHERWISE);
                     }
                     torrent.content = filed;
                 }
@@ -321,8 +326,8 @@ pub(crate) enum Objection {
     },
     /// It says one thing, and the database shows another.
     Contradicted(Poll),
-    /// The queue holds something that no job here leads to, and the model
-    /// cannot express.
+    /// The worker committed something that no job like this leads to, and that
+    /// the model cannot express.
     NoWords(String),
     /// The columns of the job's row that are not as this end leaves them.
     Job(Vec<String>),
@@ -368,7 +373,10 @@ pub(crate) struct Settled {
     pub(crate) fate: Fate,
     pub(crate) run: Run,
     pub(crate) objections: Vec<Objection>,
-    /// Spock's answer, unless the job is excluded.
+    /// Why Spock was not asked. A deletion has to happen for that: a worker that
+    /// skips it gets an answer.
+    pub(crate) left_out: Option<&'static str>,
+    /// Spock's answer.
     pub(crate) verdict: Option<Verdict>,
 }
 
@@ -429,14 +437,14 @@ impl Sides {
             .expect("record the jobs");
         let mut objections = Vec::new();
         if around.commit_fails && split {
-            self.fail_a_commit(&mut recorder, poll, &mut objections);
+            self.fail_a_commit(&mut recorder, expected, poll, &mut objections);
         }
 
         let before = jobs(&recorder);
         let (fate, text) = poll()
             .expect("poll the queue")
             .expect("the worker did not claim the job");
-        let known = self.record(&mut recorder, reply(Some(fate)), &mut objections);
+        let known = self.record(&mut recorder, reply(Some(fate)), expected, &mut objections);
         let run = Run {
             error: self.error_of(&job, fate),
             committed: self.runtime.block_on(store::read(&self.rust_db, &job)),
@@ -486,6 +494,7 @@ impl Sides {
             fate,
             run,
             objections,
+            left_out: expected.excluded.filter(|_| verdict.is_none()),
             verdict,
         }
     }
@@ -495,6 +504,7 @@ impl Sides {
         &self,
         recorder: &mut Recorder,
         reply: Reply,
+        expected: &Expected,
         objections: &mut Vec<Objection>,
     ) -> BTreeSet<String> {
         match self.runtime.block_on(recorder.polled(reply)) {
@@ -509,7 +519,10 @@ impl Sides {
                 objections.push(Objection::Contradicted(poll));
                 BTreeSet::new()
             }
-            Err(error @ RecordError::Row { .. }) => {
+            Err(RecordError::DeletionNotCovered { .. }) if expected.excluded == Some(DELETES) => {
+                BTreeSet::new()
+            }
+            Err(error @ (RecordError::Row { .. } | RecordError::DeletionNotCovered { .. })) => {
                 objections.push(Objection::NoWords(error.to_string()));
                 BTreeSet::new()
             }
@@ -541,6 +554,7 @@ impl Sides {
     fn fail_a_commit(
         &self,
         recorder: &mut Recorder,
+        expected: &Expected,
         poll: &dyn Fn() -> Polled,
         objections: &mut Vec<Objection>,
     ) {
@@ -556,7 +570,7 @@ impl Sides {
         self.outside("DROP FUNCTION no_commit() CASCADE");
         let error = outcome.expect_err("the settle fails");
         assert!(error.contains("the settle does not commit"), "{error}");
-        self.record(recorder, Reply::Failed, objections);
+        self.record(recorder, Reply::Failed, expected, objections);
         if *recorder.image() != before {
             objections.push(Objection::Job(vec!["written by a rollback".to_owned()]));
         }
@@ -589,6 +603,7 @@ impl Sides {
             self.record(
                 recorder,
                 reply(polled.as_ref().map(|(fate, _)| *fate)),
+                expected,
                 objections,
             );
             if polled.is_none() || !objections.is_empty() {
@@ -616,26 +631,27 @@ impl Sides {
         expected: &Expected,
         objections: &mut Vec<Objection>,
     ) -> Option<Verdict> {
-        let (recorded, observer) = match self.runtime.block_on(recorder.pause()) {
-            Ok(recorded) => recorded,
-            // It is among the objections since its commit.
-            Err(RecordError::Row { .. }) if !objections.is_empty() => return None,
-            Err(error) => panic!("no whole history: {error}"),
-        };
+        let (recorded, observer) = self.runtime.block_on(async {
+            if recorder.is_whole() {
+                let (run, observer) = recorder.pause().await.expect("a whole history");
+                return (Some(run.recording), observer);
+            }
+            let mut observer = recorder.give_up();
+            observer.history().await.expect("a whole history");
+            (None, observer)
+        });
         *self.observer.lock().expect("the observer") = Some(observer);
-        if expected.excluded.is_some() {
-            return None;
-        }
+        let recording = recorded.filter(|_| expected.excluded != Some(FARES_OTHERWISE))?;
         let checker = &self.models[usize::from(scenario.job.sole)];
         let mut checker = checker.lock().expect("Spock failed earlier");
-        let verdict = checker.read(&recorded.recording);
+        let verdict = checker.read(&recording);
         match &verdict {
             Verdict::Conforms(_) => {}
             Verdict::Refused(refusal) => objections.push(Objection::Model {
                 refusal: refusal.clone(),
-                lines: recorded.recording.lines,
+                lines: recording.lines,
             }),
-            other => panic!("{other}\n{}", recorded.recording.lines.join("\n")),
+            other => panic!("{other}\n{}", recording.lines.join("\n")),
         }
         Some(verdict)
     }
