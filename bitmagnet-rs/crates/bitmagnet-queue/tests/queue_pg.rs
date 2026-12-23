@@ -212,6 +212,97 @@ async fn every_kind_of_claim_gives_up_on_a_held_lock() {
     }
 }
 
+/// A known limit, shared with Go: one `process_torrent` job left over from an
+/// earlier batch, such as one that waits for its retry, fails the insert of a
+/// whole chunk. The batch job fails after its retries, and the other pages it
+/// selected are never queued. `known_limit_a_leftover_drops_the_rest` in
+/// `docs/dev/rust-rewrite/spec/batch_queue.spock` is the same history.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at disposable goose-36 PostgreSQL"]
+async fn known_limit_a_leftover_job_drops_the_rest_of_a_batch() {
+    let pool = connect().await;
+    reset(&pool).await;
+    let store = QueueStore::new(pool.clone());
+    let hashes: Vec<_> = (1_u8..=4).map(|value| format!("{value:040x}")).collect();
+    for hash in &hashes {
+        seed_torrent(&pool, hash).await;
+    }
+    // Two requests for every torrent: a page is one torrent, a chunk all four.
+    for (batch, cutoff) in [("first", "2100-01-01"), ("second", "2100-01-02")] {
+        let payload = serde_json::json!({
+            "InfoHashGreaterThan": "0".repeat(40),
+            "UpdatedBefore": format!("{cutoff}T00:00:00Z"),
+            "ChunkSize": 4,
+            "BatchSize": 1
+        });
+        let run_after = if batch == "first" { -1 } else { 3600 };
+        seed(
+            &pool,
+            batch,
+            PROCESS_TORRENT_BATCH,
+            "pending",
+            0,
+            run_after,
+            0,
+            2,
+            &payload.to_string(),
+        )
+        .await;
+    }
+    let run_batch = || {
+        store.consume_one(PROCESS_TORRENT_BATCH, |job| {
+            let store = store.clone();
+            async move {
+                store
+                    .handle_process_torrent_batch_payload(&job.payload)
+                    .await
+                    .map(|_| ())
+            }
+        })
+    };
+    let queued = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT payload->'InfoHashes'->>0 FROM queue_jobs \
+             WHERE queue = 'process_torrent' AND status IN ('pending', 'retry') ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read the queued torrents")
+    };
+
+    let first = run_batch().await.expect("run the first batch");
+    assert!(
+        matches!(first, ConsumeOutcome::Processed { .. }),
+        "{first:?}"
+    );
+    assert_eq!(queued().await, hashes);
+    // Its follow-up job finds no more torrents.
+    let rest = run_batch().await.expect("run the first batch's follow-up");
+    assert!(matches!(rest, ConsumeOutcome::Processed { .. }), "{rest:?}");
+    // All of them are processed, but for one that fails and waits for its retry.
+    sqlx::query(
+        "UPDATE queue_jobs SET status = CASE WHEN payload->'InfoHashes'->>0 = $1 \
+         THEN 'retry' ELSE 'processed' END::queue_job_status \
+         WHERE queue = 'process_torrent'",
+    )
+    .bind(&hashes[2])
+    .execute(&pool)
+    .await
+    .expect("process three of the four");
+
+    for attempt in 0..3 {
+        make_ready(&pool, "second").await;
+        let outcome = run_batch().await.expect("run the second batch");
+        match (attempt, &outcome) {
+            (0 | 1, ConsumeOutcome::RetryScheduled { job, .. })
+            | (2, ConsumeOutcome::Failed { job, .. }) => assert_eq!(job.id, "second"),
+            _ => panic!("attempt {attempt}: {outcome:?}"),
+        }
+    }
+    // The second request named four torrents, and three of them have no job.
+    assert_eq!(queued().await, hashes[2..3]);
+}
+
 #[tokio::test]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at disposable goose-36 PostgreSQL"]
 async fn queue_runtime_matches_go_contract() {

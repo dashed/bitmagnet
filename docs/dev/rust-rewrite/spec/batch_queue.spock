@@ -1,0 +1,281 @@
+// How process_torrent_batch jobs queue the work of a reprocess, chunk by chunk.
+//
+// Code: internal/processor/batch (Planner) and its queue/handler.go; in Rust, bitmagnet-queue
+// batch.rs, batch_handler.rs and insert_process_torrent_batch_plan_strict (producer_pg.rs).
+// Go and Rust behave alike here.
+//
+// A batch job queues one process_torrent job for each page of torrents in its chunk, and one
+// batch job for the next chunk. All of them are inserted by one statement, which commits before
+// the batch job settles. queue_jobs allows one active row per fingerprint. A page's fingerprint
+// is its torrents, mode and flags, not the batch that asked for it, so two batches over the same
+// torrents make the same page jobs.
+
+type Batch;
+
+// Pages are numbered from 0. A chunk is CHUNK of them.
+const CHUNKS: Nat;
+const CHUNK: Nat;
+const MAX_RETRIES: Nat;
+const CRASHES: Nat;
+// An insert that meets an active row skips that row. Today it fails the whole statement.
+const SKIPS_ACTIVE: Bool;
+// The next chunk's job is in the same statement as the pages.
+const CONTINUES: Bool;
+// The batch job settles before its jobs are inserted.
+const SETTLES_FIRST: Bool;
+
+type Row = (Batch, Nat);
+
+type Phase =
+    | Idle
+    // The rows of this job are committed, and it has not settled yet.
+    | Inserted { row: Row }
+    // Only with SETTLES_FIRST: it has settled, and its rows are still in memory.
+    | Settled { row: Row }
+
+struct State {
+    // The active batch jobs, with the runs that failed so far.
+    batches: Map<Row, 0..=MAX_RETRIES>,
+    // The active process_torrent jobs, by page.
+    pages: Set<Nat>,
+    // What each batch asked for that no job has run since.
+    owed: Set<(Batch, Nat)>,
+    started: Set<Batch>,
+    failed: Set<Row>,
+    phase: Phase,
+    crashes: 0..=CRASHES,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            batches: {},
+            pages: {},
+            owed: {},
+            started: {},
+            failed: {},
+            phase: Idle,
+            crashes: 0,
+        }
+    }
+
+    fn all_pages() -> Set<Nat> {
+        0..CHUNKS * CHUNK
+    }
+
+    fn pages_of(chunk: Nat) -> Set<Nat> {
+        chunk * CHUNK..(chunk + 1) * CHUNK
+    }
+
+    // Someone asks for a reprocess of every torrent.
+    action start(self, batch: Batch) -> State {
+        require !(batch in self.started);
+        Self {
+            ..self,
+            started: self.started | {batch},
+            batches: self.batches.update((batch, 0), 0),
+            owed: self.owed | {(batch, page) for page in State::all_pages()},
+        }
+    }
+
+    fn next_row(row: Row) -> Set<Row> {
+        let (batch, chunk) = row;
+        if CONTINUES && chunk + 1 < CHUNKS { {(batch, chunk + 1)} } else { {} }
+    }
+
+    fn conflicts(self, row: Row) -> Bool {
+        State::pages_of(row.1) & self.pages != {}
+        || State::next_row(row) & self.batches.keys() != {}
+    }
+
+    // INSERT, against the rows active now. An active row stays as it is.
+    fn insert(self, row: Row) -> State {
+        let rows = self.batches.keys() | State::next_row(row);
+        Self {
+            ..self,
+            pages: self.pages | State::pages_of(row.1),
+            batches:
+                {r -> if r in self.batches.keys() { self.batches[r] } else { 0 } for r in rows},
+        }
+    }
+
+    // The batch worker claims one job, selects its pages, and inserts their jobs.
+    action run(self, row: Row) -> State {
+        require self.phase == Idle && row in self.batches.keys();
+        if SETTLES_FIRST {
+            Self {
+                ..self,
+                batches: self.batches.remove(row),
+                phase: Settled { row },
+            }
+        } else if SKIPS_ACTIVE || !self.conflicts(row) {
+            let inserted = self.insert(row);
+            Self {
+                ..inserted,
+                phase: Inserted { row },
+            }
+        } else if self.batches[row] < MAX_RETRIES {
+            Self {
+                ..self,
+                batches: self.batches.update(row, self.batches[row] + 1),
+            }
+        } else {
+            Self {
+                ..self,
+                batches: self.batches.remove(row),
+                failed: self.failed | {row},
+            }
+        }
+    }
+
+    action settle(self) -> State {
+        require let Inserted { row } = self.phase;
+        Self {
+            ..self,
+            batches: self.batches.remove(row),
+            phase: Idle,
+        }
+    }
+
+    action insert_late(self) -> State {
+        require let Settled { row } = self.phase;
+        let inserted = self.insert(row);
+        Self {
+            ..inserted,
+            phase: Idle,
+        }
+    }
+
+    // The process ends, or the settle fails. What was committed stays.
+    action crash(self) -> State {
+        require self.phase != Idle && self.crashes < CRASHES;
+        Self {
+            ..self,
+            phase: Idle,
+            crashes: self.crashes + 1,
+        }
+    }
+
+    // A process_torrent worker runs a page. That serves every batch that asked for it before.
+    action process(self, page: Nat) -> State {
+        require page in self.pages;
+        Self {
+            ..self,
+            pages: self.pages - {page},
+            owed: {o for o in self.owed if o.1 != page},
+        }
+    }
+
+    action work(self) -> State {
+        any {
+            any row in self.batches.keys() {
+                self.run(row)
+            },
+            self.settle(),
+            self.insert_late(),
+            any page in self.pages {
+                self.process(page)
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any batch in {b for b: Batch} {
+                self.start(batch)
+            },
+            self.work(),
+            self.crash(),
+        }
+    }
+
+    // What a batch asked for is queued, or a batch job that will get to it is. It need not be
+    // this batch's own: another one over the same torrents does the same work.
+    fn nothing_is_dropped(self) -> Bool {
+        all (_, page) in self.owed {
+            page in self.pages
+            || self.in_memory(page)
+            || exists (_, chunk) in self.batches.keys() {
+                chunk * CHUNK <= page
+            }
+        }
+    }
+
+    fn in_memory(self, page: Nat) -> Bool {
+        match self.phase {
+            Settled { row } => row.1 * CHUNK <= page,
+            _ => false,
+        }
+    }
+
+    fn no_batch_job_fails(self) -> Bool {
+        self.failed == {}
+    }
+
+    fn everything_ends() -> Temporal {
+        eventually(always(fn(s: State) { s.batches == {} && s.pages == {} && s.phase == Idle }))
+    }
+}
+
+// The design to move to: an active job already does the work, so the insert skips it.
+model skips_active {
+    type Batch = {a, b};
+    const CHUNKS = 2;
+    const CHUNK = 2;
+    const MAX_RETRIES = 2;
+    const CRASHES = 2;
+    const SKIPS_ACTIVE = true;
+    const CONTINUES = true;
+    const SETTLES_FIRST = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::nothing_is_dropped,
+        State::no_batch_job_fails,
+    ];
+    properties = [State::everything_ends];
+    fairness = [weakly_fair(fn(s: State) { s.work() })];
+    deadlock = false;
+}
+
+// Go and Rust today: one page job left over from an earlier batch, such as one that waits for
+// its retry, fails the whole chunk. After the batch job's retries, the rest is never queued.
+model known_limit_a_leftover_drops_the_rest {
+    ..skips_active;
+    const CRASHES = 0;
+    const SKIPS_ACTIVE = false;
+    invariants = [State::nothing_is_dropped];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::nothing_is_dropped);
+}
+
+// One batch alone drops nothing today, even when its process is killed ..
+model one_batch_drops_nothing {
+    ..known_limit_a_leftover_drops_the_rest;
+    type Batch = {a};
+    const CRASHES = 2;
+    expect = ok;
+}
+
+// .. but its job can end as failed although all of its work was queued.
+model known_limit_a_redo_fails {
+    ..one_batch_drops_nothing;
+    invariants = [State::no_batch_job_fails];
+    expect = invariant(State::no_batch_job_fails);
+}
+
+model bug_no_next_chunk {
+    ..skips_active;
+    const CONTINUES = false;
+    invariants = [State::nothing_is_dropped];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::nothing_is_dropped);
+}
+
+model bug_settles_before_the_insert {
+    ..bug_no_next_chunk;
+    const CONTINUES = true;
+    const SETTLES_FIRST = true;
+}
