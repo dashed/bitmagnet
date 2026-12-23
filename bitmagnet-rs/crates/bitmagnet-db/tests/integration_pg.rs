@@ -9,6 +9,11 @@
 //! It exercises connect → ping → first page of `stream_torrents_with_files` →
 //! blob decode, and checks that keyset pagination advances past the last hash.
 
+use std::future::{poll_fn, Future};
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Duration;
+
 use bitmagnet_db::{
     connect, ping, stream_torrents_for_index, stream_torrents_with_files, DbConfig,
 };
@@ -72,4 +77,61 @@ async fn stream_for_index_decodes_and_paginates() {
             assert!(first_next.id > last.id);
         }
     }
+}
+
+/// sqlx 0.9.0 put a connection whose `BEGIN` was cut off back in the pool with
+/// the transaction open. The next plain statement then reported success, and
+/// its write was lost when the connection closed.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_cut_off_begin_does_not_swallow_the_next_write() {
+    let mut cfg = DbConfig::from_env().expect("config from env");
+    let observer = connect(&cfg).await.expect("connect the observer");
+    sqlx::query("CREATE TABLE IF NOT EXISTS cut_off_begin_test (polls integer)")
+        .execute(&observer)
+        .await
+        .expect("create the scratch table");
+    // The write must get the connection that the cut-off `BEGIN` used.
+    cfg.max_connections = 1;
+    let (mut cut_off, mut lost) = (0, Vec::new());
+    for polls in 1..=8 {
+        let pool = connect(&cfg).await.expect("connect");
+        let mut finished = false;
+        {
+            let mut begin = pin!(pool.begin());
+            for _ in 0..polls {
+                if poll_fn(|cx| Poll::Ready(begin.as_mut().poll(cx)))
+                    .await
+                    .is_ready()
+                {
+                    finished = true;
+                    break;
+                }
+                // Let the answer to this round trip arrive.
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        cut_off += usize::from(!finished);
+        sqlx::query("INSERT INTO cut_off_begin_test VALUES ($1)")
+            .bind(polls)
+            .execute(&pool)
+            .await
+            .expect("the write reports success");
+        pool.close().await;
+        let kept: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM cut_off_begin_test WHERE polls = $1")
+                .bind(polls)
+                .fetch_one(&observer)
+                .await
+                .expect("read the write back");
+        if kept == 0 {
+            lost.push(polls);
+        }
+    }
+    sqlx::query("DROP TABLE cut_off_begin_test")
+        .execute(&observer)
+        .await
+        .expect("drop the scratch table");
+    assert!((2..8).contains(&cut_off), "cut off {cut_off} of 8");
+    assert!(lost.is_empty(), "lost after this many polls: {lost:?}");
 }
