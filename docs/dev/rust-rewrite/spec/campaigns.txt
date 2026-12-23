@@ -1,0 +1,128 @@
+# What has to run in CI, and how it has to end. campaigns.py compares this with what the tools
+# report. A line that did not run fails the job, and so does a campaign that has no line here: the
+# job prints the line to add. A pull request that takes a line out, or changes one, says so.
+# 
+# KIND NAME  END, under the job of .github/workflows/rust.yml that runs it
+
+[test-pg]
+
+tool spock       0.18.0
+tool everystate  0.4.6
+
+# spock check. A good model that ends after fewer than 100 states says so here.
+model batch_queue::skips_active                                           ok
+model batch_queue::known_limit_a_leftover_drops_the_rest                  invariant State::nothing_is_dropped
+model batch_queue::one_batch_drops_nothing                                ok
+model batch_queue::known_limit_a_redo_fails                               invariant State::no_batch_job_fails
+model batch_queue::bug_no_next_chunk                                      invariant State::nothing_is_dropped
+model batch_queue::bug_settles_before_the_insert                          invariant State::nothing_is_dropped
+
+model both_workers::both                                                  ok
+model both_workers::bug_go_takes_a_locked_job                             invariant State::one_worker_per_job
+model both_workers::bug_rust_takes_a_locked_job                           invariant State::each_job_settles_once
+model both_workers::every_job_settles_beside_active_go                    ok
+model both_workers::every_job_settles_beside_go_on_standby                ok
+model both_workers::known_limit_a_hung_worker_keeps_its_job               property State::every_job_settles
+model both_workers::known_limit_the_worker_beside_go_is_not_enough_alone  property State::every_job_settles
+model both_workers::driven                                                ok
+
+model queue_ownership::guarded_rollout                                    ok
+model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
+model queue_ownership::bug_wrong_order_strands_a_job                      property State::every_job_settles
+model queue_ownership::bug_image_ignores_sole                             invariant State::queue_is_served
+model queue_ownership::known_limit_key_never_fixed                        property State::every_job_settles
+model queue_ownership::known_limit_sole_beside_go                         invariant State::sole_leaves_go_its_jobs
+
+model queue_standby::standby                                              ok
+model queue_standby::standby_without_the_worker                           ok
+model queue_standby::standby_beside_a_failing_worker                      ok
+model queue_standby::bug_standby_ignores_the_lag                          invariant State::standby_waits_for_the_lag
+model queue_standby::bug_go_takes_a_locked_job                            invariant State::one_consumer_per_job
+model queue_standby::bug_only_successes_are_counted                       invariant State::every_claim_is_counted
+model queue_standby::known_limit_standby_takes_a_backlog                  invariant State::standby_takes_only_what_the_worker_tried
+model queue_standby::known_limit_a_restart_resets_the_count               invariant State::zero_means_go_took_nothing
+model queue_standby::driven                                               ok
+
+model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
+model same_torrent::one_worker_keeps_one_row                              ok in only 51 states
+model same_torrent::bug_only_rust_deletes_all_others                      invariant State::at_most_one_row
+model same_torrent::bug_only_go_deletes_all_others                        invariant State::at_most_one_row
+model same_torrent::both_delete_all_others                                ok
+model same_torrent::known_limit_the_older_answer_can_win                  invariant State::the_row_is_current
+model same_torrent::both_lock_before_reading                              ok in only 77 states
+model same_torrent::driven                                                ok
+
+model sole_settlement::sole_worker                                        ok
+model sole_settlement::bug_split_outside_the_settle                       invariant State::no_torrent_lost
+model sole_settlement::bug_split_a_single_torrent                         invariant State::no_torrent_lost
+model sole_settlement::bug_publish_after_the_settle                       invariant State::no_torrent_lost
+model sole_settlement::known_limit_carved_twice                           invariant State::fails_once
+model sole_settlement::no_redo_fails_once                                 ok
+model sole_settlement::traces                                             ok in only 0 states
+model sole_settlement::traces_split_a_single_torrent                      ok in only 0 states
+model sole_settlement::traces_publish_after_the_settle                    ok in only 0 states
+
+# everystate, for each configuration of a chart
+chart worker_loop/WorkerLoop                              ok
+chart worker_loop/blocked_then_full_list                  ok
+chart worker_loop/bug_drops_failed_flush                  invariant DeletedIsRemembered
+chart worker_loop/bug_forgets_oldest                      invariant NoSpin
+chart worker_loop/bug_no_final_flush                      invariant CleanExitFlushesAll
+chart worker_loop/bug_no_timed_flush                      liveness FilterCatchesUp
+chart worker_loop/bug_polls_after_stop                    action-property NoPollAfterStop
+chart worker_loop/full_list                               ok
+chart worker_loop/known_limit_full_list_blocks_the_queue  liveness GoodJobsSettle
+chart worker_loop/known_limit_kill_loses_a_hash           invariant NeverLosesAHash
+chart worker_loop/two_blocking_jobs                       ok
+
+# spock test: the real workers take the steps that spock picks.
+driver both_workers::both_workers                                 ok in 100 runs
+driver both_workers::bug_short_lag                                diverges
+driver both_workers::bug_high_priority_bound                      diverges
+driver both_workers::bug_forgets_refusals                         diverges
+
+driver queue_standby::go_queue_server                             ok in 300 runs
+driver queue_standby::bug_short_lag                               diverges
+driver queue_standby::bug_worker_without_a_lock                   diverges
+
+driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
+driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
+
+# spock trace: the runs of the real worker that worker_pg records, against `traces` in the spec that
+# their folder names, and against models of broken workers. In RUN~FIELD, the last step of the run
+# leaves FIELD as it was.
+trace sole_settlement/carve::traces                                     matches all 4 lines
+trace sole_settlement/redo::traces                                      matches all 6 lines
+trace sole_settlement/retry-key-check-500::traces                       matches all 5 lines
+trace sole_settlement/retry-transport::traces                           matches all 5 lines
+trace sole_settlement/split::traces                                     matches all 6 lines
+trace sole_settlement/split-rollback::traces                            matches all 7 lines
+trace sole_settlement/transport-error::traces                           matches all 3 lines
+
+trace sole_settlement/split::traces_split_a_single_torrent              invariant State::no_torrent_lost at line 4
+trace sole_settlement/carve::traces_publish_after_the_settle            invariant State::no_torrent_lost at line 3
+trace sole_settlement/redo::traces_publish_after_the_settle             invariant State::no_torrent_lost at line 3
+trace sole_settlement/transport-error::traces_publish_after_the_settle  invariant State::no_torrent_lost at line 3
+
+trace sole_settlement/split~persisted::traces                           diverges at line 6
+trace sole_settlement/transport-error~persisted::traces                  diverges at line 3
+
+# Ephyra, against the real code
+generated worker_loop  passed 60 tests
+generated job_parity   passed 1500 tests
+
+# Tests with a verdict of their own. Every test in the module of one that is listed needs a line.
+test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
+test worker_pg::worker_loop::an_altered_run_is_refused           ok
+test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
+
+[live-go-parity]
+
+generated video_content        passed 20000 tests
+generated search_tokens        passed 20000 tests
+generated search_query         passed 20000 tests
+generated title_normalization  passed 20000 tests
+generated file_extension       passed 20000 tests
+generated title_distance       passed 20000 tests
+generated best_title_match     passed 20000 tests
+generated classification       passed 20000 tests

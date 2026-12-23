@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Runs what checks the models here, and compares what ran, and how it ended, with campaigns.txt.
+
+    campaigns.py models          spock check, on every model
+    campaigns.py charts          everystate, on every configuration of every chart
+    campaigns.py traces [DIR]    spock trace, on the runs that worker_pg recorded in SPOCK_TRACE_DIR
+    campaigns.py drivers         spock test, which drives the real workers (needs POSTGRES_DSN)
+
+Each compares the lines of its own kind. In CI, `start DIR` comes first and prints the variables
+that make a job keep in DIR what it ran. `verdict` comes last and compares the job's whole section.
+
+Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
+has no line, ran twice or gave no verdict. SPOCK and EVERYSTATE name the binaries.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SPEC = Path(__file__).resolve().parent
+LIST = SPEC / "campaigns.txt"
+SPOCK = os.environ.get("SPOCK", "spock")
+EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
+
+
+class NoVerdict(Exception):
+    """A tool, or something that it needs, is missing or broken."""
+
+
+# What each tool reports, as (campaign, how it ended, details). Details are only printed.
+
+
+def ending(outcome):
+    """The kind of an outcome, with the rule or the error that it names."""
+    return " ".join(str(outcome[key]) for key in ("kind", "name", "message") if outcome.get(key))
+
+
+def holds(states):
+    # A model that starts nowhere, or stops at once, holds whatever its rules say.
+    return "ok" if states >= 100 else f"ok in only {states} states"
+
+
+def from_spock_check(text):
+    for report in map(json.loads, text.splitlines()):
+        ended, states = ending(report["outcome"]), report.get("distinct", 0)
+        if ended == "ok":
+            ended = holds(states)
+        if not report["passed"]:
+            ended += f", but its `expect` is {report['expected']}"
+        name = f"model {Path(report['spec']).stem}::{report['model']}"
+        yield name, ended, f"{states} states, {report['seconds']:.1f} s"
+
+
+def from_everystate(name, rules, text):
+    report = json.loads(text)
+    ended, states = report["status"], report.get("distinct", 0)
+    if ended == "ok":
+        ended = holds(states)
+    else:
+        # It does not always say which temporal property failed, but there may be only one.
+        rule = report.get("name") or (rules[0] if len(rules) == 1 else None)
+        ended += f" {rule or report.get('message') or 'of a rule that it does not name'}"
+    yield f"chart {name}", ended, f"{states} states"
+
+
+def from_spock_trace(name, text):
+    report = json.loads(text)
+    ended = ending(report["outcome"])
+    if ended == "matches":
+        ended = f"matches all {report['matched']} lines"
+    elif report["outcome"].get("line"):
+        ended += f" at line {report['outcome']['line']}"
+    yield f"trace {name}", ended, ""
+
+
+def from_spock_test(text):
+    for report in json.loads(text):
+        ended, runs = report["actual"], report["seeds_run"]
+        if ended == "ok":
+            ended = f"ok in {runs} runs"
+        elif ended != "error" and not report["actions_covered"]:
+            ended += " before its first step"
+        if not report["passed"]:
+            ended += f", but its `expect` is {report['expected']}: {report.get('detail')}"
+        details = f"{report['actions_covered']} of {report['actions_total']} actions"
+        if report["failed_seed"] is not None:
+            details += f", seed {report['failed_seed']}"
+        if report.get("shrunk_steps"):
+            details += f", {report['shrunk_steps']} steps"
+        name = f"driver {Path(report['spec']).stem}::{report['name']}"
+        yield name, ended, f"{details}, {report['seconds']:.0f} s"
+
+
+def from_ephyra(text):
+    for report in map(json.loads, text.splitlines()):
+        details = f"seed {report['seed']}"
+        if report.get("labels"):
+            details += f", reached: {', '.join(report['labels'])}"
+        ended = f"{report['status'].lower()} {report['tests']} tests"
+        yield f"generated {report['name']}", ended, details
+
+
+def from_test_binary(name, text):
+    for test, ended in re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", text, re.M):
+        yield f"test {name}::{test}", ended, ""
+
+
+# Running the tools.
+
+
+def run(*command, cwd=SPEC, verdicts=()):
+    """What a tool prints. `verdicts` are the exit codes, other than 0, that come with a report."""
+    try:
+        done = subprocess.run(command, stdout=subprocess.PIPE, text=True, cwd=cwd)
+    except OSError as error:
+        raise NoVerdict(f"{command[0]} did not start: {error.strerror}") from error
+    if done.returncode not in (0, *verdicts) or not done.stdout.strip():
+        raise NoVerdict(f"`{' '.join(map(str, command))}` gave no report (exit {done.returncode})")
+    return done.stdout
+
+
+def version(tool):
+    name, _, number = run(tool, "--version").strip().partition(" ")
+    yield f"tool {name}", number, ""
+
+
+def models():
+    yield from version(SPOCK)
+    report = run(SPOCK, "check", "--json", "--no-cache", str(SPEC), verdicts=(1, 15, 150))
+    yield from from_spock_check(report)
+
+
+def charts():
+    yield from version(EVERYSTATE)
+    for config in sorted(SPEC.glob("*/*.cfg")):
+        chart = [file for file in config.parent.glob("*.tla") if not file.stem.endswith("Trace")]
+        if len(chart) != 1:
+            raise NoVerdict(f"{config.parent.name} must hold one chart, beside its *Trace.tla")
+        command = (EVERYSTATE, "-json", "-config", config.name, "-workers", "1", "-deadlock")
+        report = run(*command, chart[0].name, cwd=config.parent, verdicts=(12, 13))
+        rules = re.findall(r"^(?:INVARIANT|PROPERTY) +(.+)", config.read_text(), re.M)
+        yield from from_everystate(f"{config.parent.name}/{config.stem}", rules, report)
+
+
+def undone(recorded, field):
+    """The run, but its last step leaves `field` as it was."""
+    *others, last = map(json.loads, recorded.read_text().splitlines())
+    if last["state"][field] == others[-1]["state"][field]:
+        raise NoVerdict(f"the last step of {recorded} does not change {field}")
+    last["state"][field] = others[-1]["state"][field]
+    return "".join(json.dumps(line) + "\n" for line in [*others, last])
+
+
+def traces():
+    directory = Path(sys.argv[2] if len(sys.argv) > 2 else os.environ["SPOCK_TRACE_DIR"])
+    names = {f"{run.parent.name}/{run.stem}::traces" for run in directory.glob("*/*.jsonl")}
+    names |= {line.removeprefix("trace ") for line in expected("trace")}
+    with tempfile.TemporaryDirectory() as scratch:
+        for name in sorted(names):
+            spec, run_name, field, model = re.fullmatch(r"(.+)/(.+?)(?:~(\w+))?::(\w+)", name).groups()
+            recorded = directory / spec / f"{run_name}.jsonl"
+            if not recorded.exists():
+                continue  # `compare` misses it.
+            if field:
+                altered = Path(scratch) / "altered.jsonl"
+                altered.write_text(undone(recorded, field))
+                recorded = altered
+            command = (SPOCK, "trace", SPEC / f"{spec}.spock", recorded, "--model", model, "--json")
+            yield from from_spock_trace(name, run(*command, verdicts=(12, 13, 14, 150)))
+
+
+def drivers():
+    report = run(SPOCK, "test", "--json", str(SPEC), verdicts=(1,))
+    yield from from_spock_test(report)
+    started = {Path(test["entry"]).name for test in json.loads(report)}
+    for script in sorted(SPEC.glob("drive-*.sh")):
+        if script.name not in started:
+            raise NoVerdict(f"no `test` block starts {script.name}")
+
+
+# The list, and the comparison.
+
+
+def sections(text):
+    """{job: {campaign: how it must end}}"""
+    jobs, current = {}, None
+    for line in text.splitlines():
+        line = line.partition("#")[0].strip()
+        if line.startswith("["):
+            current = jobs.setdefault(line.strip("[]"), {})
+        elif line:
+            kind, name, ended = line.split(None, 2)
+            if current is None or f"{kind} {name}" in current:
+                raise NoVerdict(f"{LIST.name}: a line outside a job, or a second one: {line}")
+            current[f"{kind} {name}"] = ended
+    return jobs
+
+
+def expected(*kinds):
+    lines = [line for job in sections(LIST.read_text()).values() for line in job.items()]
+    return {campaign: ended for campaign, ended in lines if campaign.split()[0] in kinds}
+
+
+def compare(wanted, results, broken=()):
+    """Prints what ran, and then what is wrong. Returns the exit code."""
+    ran, other, missing = {}, [], [f"NO VERDICT  {why}" for why in broken]
+    table = {"Holds": [], "Refused, as it must be": [], "Known limits": []}
+    for campaign, ended, details in results:
+        if campaign in ran:
+            missing.append(f"RAN TWICE   {campaign}")
+        elif campaign not in wanted:
+            missing.append(f"NO LINE     add to {LIST.name}, if it is right:  {campaign}  {ended}")
+        elif ended != wanted[campaign]:
+            other.append(f"WRONG END   {campaign}: `{ended}`, not `{wanted[campaign]}`")
+        else:
+            good = re.match(r"ok|matches|passed|\d", ended)
+            group = "Known limits" if "known_limit_" in campaign else (
+                "Holds" if good else "Refused, as it must be")
+            table[group].append(f"  {campaign}  {ended}" + (f"  ({details})" if details else ""))
+        ran[campaign] = ended
+        if ended.startswith("error"):
+            missing.append(f"NO VERDICT  {campaign}: {ended}")
+    missing += [f"DID NOT RUN {name}, which must end with `{wanted[name]}`"
+                for name in wanted if name not in ran]
+    for group, lines in table.items():
+        if lines:
+            print(f"{group}: {len(lines)}", *lines, sep="\n")
+    print(*other, *missing, sep="\n")
+    return 2 if missing else 1 if other else 0
+
+
+def no_longer_expected():
+    """Shows on the pull request which lines it takes out of the list, or changes."""
+    base = subprocess.run(["git", "show", f"HEAD^1:./{LIST.name}"], cwd=SPEC,
+                          capture_output=True, text=True)
+    if base.returncode != 0:
+        print(f"The base revision has no {LIST.name}, or is not here to compare with.")
+        return
+    now = sections(LIST.read_text())
+    for job, lines in sections(base.stdout).items():
+        for campaign, ended in lines.items():
+            if now.get(job, {}).get(campaign) != ended:
+                print(f"::warning::{job} no longer expects: {campaign}  {ended}")
+
+
+# The commands.
+
+
+def collect(campaigns):
+    """The results so far, and why there are no more."""
+    results = []
+    try:
+        for result in campaigns:
+            results.append(result)
+    except (NoVerdict, ValueError, KeyError) as error:
+        return results, [f"{type(error).__name__}: {error}"]
+    return results, []
+
+
+def start(directory):
+    directory = Path(directory).resolve()
+    if directory.exists():
+        sys.exit(f"{directory} exists: it may hold the results of another run")
+    directory.mkdir(parents=True)
+    print(f"CAMPAIGNS={directory}")
+    print(f"EPHYRA_REPORT_JSON={directory / 'ephyra.jsonl'}")
+    print(f"SPOCK_TRACE_DIR={directory / 'traces'}")
+    # Cargo and Go start every test binary through this.
+    print(f"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER={SPEC / 'ran.sh'}")
+    print(f"GOFLAGS=-exec={SPEC / 'ran.sh'}")
+
+
+def verdict(job, directory):
+    wanted = sections(LIST.read_text()).get(job, {})
+    results, broken = [], []
+    for file in sorted(directory.glob("*.json")):
+        saved = json.loads(file.read_text())
+        results += saved["results"]
+        broken += saved["broken"]
+
+    def recorded():
+        if (reports := directory / "ephyra.jsonl").exists():
+            yield from from_ephyra(reports.read_text())
+        # A listed test brings in all of its module, so a new one beside it needs a line too.
+        modules = {name.rpartition("::")[0] for name in wanted if name.startswith("test ")}
+        for file in sorted(directory.glob("tests/*.txt")):
+            for result in from_test_binary(file.stem, file.read_text()):
+                if result[0].rpartition("::")[0] in modules:
+                    yield result
+
+    more, why = collect(recorded())
+    print(f"{job} at {os.environ.get('GITHUB_SHA', 'this revision')}")
+    return compare(wanted, results + more, broken + why)
+
+
+KINDS = {
+    "models": (models, "model"),
+    "charts": (charts, "chart"),
+    "traces": (traces, "trace"),
+    "drivers": (drivers, "driver"),
+}
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    kept = os.environ.get("CAMPAIGNS")
+    if command == "start" and len(sys.argv) == 3:
+        start(sys.argv[2])
+    elif command == "verdict" and kept:
+        code = verdict(os.environ["GITHUB_JOB"], Path(kept))
+        no_longer_expected()
+        return code
+    elif command in KINDS:
+        campaigns, kind = KINDS[command]
+        results, broken = collect(campaigns())
+        if kept:
+            with open(Path(kept) / f"{command}.json", "x") as file:
+                json.dump({"results": results, "broken": broken}, file)
+        tools = [name for name, *_ in results if name.startswith("tool ")]
+        wanted = expected(kind) | {name: ended for name, ended in expected("tool").items()
+                                   if name in tools}
+        return compare(wanted, results, broken)
+    else:
+        sys.exit(__doc__)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
