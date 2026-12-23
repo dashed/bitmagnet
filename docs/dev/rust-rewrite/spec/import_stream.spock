@@ -49,6 +49,8 @@ struct State {
     // What the stream says about its groups that failed.
     reported: Set<Item>,
     answer: Answer,
+    // Items of calls that never return. No step here adds one. The driver reports what it sees.
+    stuck: Set<Item>,
 }
 
 impl State {
@@ -65,7 +67,12 @@ impl State {
             jobs: {},
             reported: {},
             answer: NotYet,
+            stuck: {},
         }
+    }
+
+    fn items() -> Set<Item> {
+        {(source, n) for source: Source, n in 0..PER_SOURCE}
     }
 
     fn sources_of(items: Set<Item>) -> Set<Source> {
@@ -97,15 +104,25 @@ impl State {
         }
     }
 
+    fn can_take(self, item: Item) -> Bool {
+        self.open && !(item in self.buffer) && !(item in self.links)
+    }
+
     // Import, with one item. A torrent whose group failed can be sent again.
     action accept(self, item: Item) -> State {
-        require self.open && !(item in self.buffer) && !(item in self.links);
+        require self.can_take(item);
         let s = Self {
             ..self,
             buffer: self.buffer | {item},
             accepted: self.accepted | {item},
         };
         if s.buffer.len() >= GROUP { s.flush() } else { s }
+    }
+
+    // Import, once the stream is closed.
+    action refuse(self, item: Item) -> State {
+        require !self.open;
+        self
     }
 
     // The sender pauses, and the timer saves what there is.
@@ -136,6 +153,26 @@ impl State {
             cancelled: true,
         };
         s.end()
+    }
+
+    // A full group waits in the database, a second sender waits for the stream, and then the
+    // context ends. The second item may still get in, or meet a closed stream.
+    action cancel_during_a_save(self, last: Item, waiting: Item) -> State {
+        require self.can_take(last) && self.can_take(waiting) && last != waiting;
+        require self.buffer.len() + 1 == GROUP;
+        let late = one_of({{}, {waiting}});
+        let first = Self {
+            ..self,
+            cancelled: true,
+            buffer: self.buffer | {last},
+            accepted: self.accepted | {last} | late,
+        };
+        let failed = first.flush();
+        let second = Self {
+            ..failed,
+            buffer: late,
+        };
+        second.end()
     }
 
     // It can be called again, and answers the same.
@@ -176,7 +213,18 @@ impl State {
     }
 
     action next(self) -> State {
-        any { self.stream(), self.cancel(), self.close(), }
+        any {
+            self.stream(),
+            any item in State::items() {
+                self.refuse(item)
+            },
+            any last in State::items(),
+            waiting in State::items() {
+                self.cancel_during_a_save(last, waiting)
+            },
+            self.cancel(),
+            self.close(),
+        }
     }
 
     // Every accepted item is saved, reported, or still waits in an open stream.
@@ -273,6 +321,21 @@ test bug_notes_before_the_commit {
     ..go_importer_while_open;
     args = ["notes-before-the-commit"];
     expect = diverges;
+}
+
+// The importer before #54. A cancel during a save leaves a sender blocked for good:
+test bug_hands_over_with_the_lock {
+    ..go_importer;
+    args = ["hands-over-with-the-lock"];
+    shrink = false;
+    expect = diverges;
+}
+
+// Refusing every item breaks none of the rules above, so the test must see it:
+test bug_refuses_everything {
+    ..go_importer;
+    args = ["refuses-everything"];
+    expect = refused_enabled;
 }
 
 test bug_drops_the_last_group {

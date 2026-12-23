@@ -169,8 +169,27 @@ func eventually(t *testing.T, what string, reached func() bool) {
 // senderWaitsForTheLock tells whether a call of Import waits for the import's mutex.
 func senderWaitsForTheLock() bool {
 	return slices.ContainsFunc(strings.Split(stacks(), "\n\n"), func(stack string) bool {
-		return strings.Contains(stack, "(*activeImport).Import(") && strings.Contains(stack, "Mutex).Lock(")
+		return strings.Contains(stack, "Import).Import(") && strings.Contains(stack, "Mutex).Lock(")
 	})
+}
+
+// holdTorrents lets no group be saved until it is released.
+func (f fixture) holdTorrents(t *testing.T) (release func()) {
+	t.Helper()
+
+	blocker, err := f.reader.Begin()
+	require.NoError(t, err)
+	_, err = blocker.Exec("LOCK TABLE torrents IN ACCESS EXCLUSIVE MODE")
+	require.NoError(t, err)
+
+	return func() { _ = blocker.Rollback() }
+}
+
+func (f fixture) groupWaitsInPostgreSQL(t *testing.T) bool {
+	t.Helper()
+
+	return len(f.strings(t, `SELECT pid::text FROM pg_stat_activity
+		WHERE datname = current_database() AND wait_event_type = 'Lock'`)) == 1
 }
 
 func importErrors(t *testing.T, err error) ImportErrors {
@@ -230,13 +249,8 @@ func TestCloseSavesWhatImportTook(t *testing.T) {
 func TestCancelWhileASenderWaits(t *testing.T) {
 	f := newFixture(t, 2, never)
 
-	blocker, err := f.reader.Begin()
-	require.NoError(t, err)
-
-	defer func() { _ = blocker.Rollback() }()
-
-	_, err = blocker.Exec("LOCK TABLE torrents IN ACCESS EXCLUSIVE MODE")
-	require.NoError(t, err)
+	release := f.holdTorrents(t)
+	defer release()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -246,10 +260,7 @@ func TestCancelWhileASenderWaits(t *testing.T) {
 
 	go func() { first <- ai.Import(testItem(1, "s"), testItem(2, "s")) }()
 
-	eventually(t, "the first group waits in PostgreSQL", func() bool {
-		return len(f.strings(t, `SELECT pid::text FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock'`)) == 1
-	})
+	eventually(t, "the first group waits in PostgreSQL", func() bool { return f.groupWaitsInPostgreSQL(t) })
 
 	go func() { second <- ai.Import(testItem(3, "s")) }()
 
@@ -268,12 +279,15 @@ func TestCancelWhileASenderWaits(t *testing.T) {
 		}
 	})
 	eventually(t, "the cancel closes the import", ai.Closed)
-	finishes(t, "Close, after a cancel", func() { err = ai.Close() })
-	require.NoError(t, blocker.Rollback())
+
+	var closeErr error
+
+	finishes(t, "Close, after a cancel", func() { closeErr = ai.Close() })
+	release()
 
 	reported := []int{}
 
-	for _, e := range importErrors(t, err) {
+	for _, e := range importErrors(t, closeErr) {
 		require.ErrorContains(t, e, context.Canceled.Error())
 
 		for _, item := range e.Items {

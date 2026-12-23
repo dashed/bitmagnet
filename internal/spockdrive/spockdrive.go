@@ -7,6 +7,7 @@ package spockdrive
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -23,6 +24,10 @@ type Request struct {
 	Action string            `json:"action"`
 	Args   []json.RawMessage `json:"args"`
 }
+
+// ErrRefused, with a state, says that the code turned the step down. It fails the test if the model
+// allows the step.
+var ErrRefused = errors.New("refused")
 
 // Serve answers spock's requests, one JSON line each, until it quits.
 func Serve(t *testing.T, answer func(Request) (map[string]any, error)) {
@@ -44,9 +49,13 @@ func Serve(t *testing.T, answer func(Request) (map[string]any, error)) {
 		reply := map[string]any{}
 
 		state, err := answer(request)
-		if err != nil {
+
+		switch {
+		case errors.Is(err, ErrRefused):
+			reply["outcome"], reply["state"] = "refused", state
+		case err != nil:
 			reply["error"] = err.Error()
-		} else {
+		default:
 			reply["state"] = state
 		}
 

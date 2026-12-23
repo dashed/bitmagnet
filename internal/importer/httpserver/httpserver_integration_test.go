@@ -202,6 +202,15 @@ func TestABadLineClosesTheImport(t *testing.T) {
 	// The answer comes after the items before the bad line are saved.
 	require.Equal(t, 2, f.count(t, links))
 	require.Equal(t, 1, f.count(t, jobs))
+
+	// The torrent's job still waits, so the group before the bad line fails, and the answer says both.
+	status, _ = post(t, address, strings.NewReader(lines(4, 4, "s")))
+	require.Equal(t, http.StatusOK, status)
+
+	status, answer = post(t, address, strings.NewReader(lines(4, 4, "s")+"{not json\n"))
+	require.Equal(t, http.StatusBadRequest, status)
+	require.Equal(t, "invalid character 'n' looking for beginning of object key string\n"+
+		"one or more items failed to import", answer)
 	nothingRuns(t)
 }
 

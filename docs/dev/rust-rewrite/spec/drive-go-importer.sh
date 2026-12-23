@@ -2,7 +2,9 @@
 # Takes the steps `spock test` picks from import_stream.spock with the real Go importer.
 # POSTGRES_DSN names a PostgreSQL server. The driver uses a database of its own there.
 #
-#   drive-go-importer.sh [notes-before-the-commit | drops-the-last-group]    # break it on purpose
+#   drive-go-importer.sh VARIANT    # break it on purpose: hands-over-with-the-lock (before #54),
+#                                   # notes-before-the-commit (before #55), drops-the-last-group
+#                                   # or refuses-everything
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../.."

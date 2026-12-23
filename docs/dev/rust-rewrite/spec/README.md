@@ -265,7 +265,26 @@ docs/dev/rust-rewrite/spec/worker_loop/check.sh docs/dev/rust-rewrite/spec/impor
 It still needs `Drain`.
 
 `drive-go-importer.sh` takes the steps of `import_stream.spock` with the real importer, and the
-database must match after each. It calls what the timer calls, instead of waiting for it.
+database must match after each. It calls what the timer calls, instead of waiting for it. For
+`cancel_during_a_save` it holds a group in PostgreSQL, lets a second sender wait for the lock, and
+then ends the context.
+
+```sh
+POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' \
+  spock test docs/dev/rust-rewrite/spec --filter import_stream
+```
+
+Four `bug_` tests must fail:
+
+- `bug_hands_over_with_the_lock` has the old way of taking items in, kept in
+  `hand_over_integration_test.go`. The second sender never returns.
+- `bug_notes_before_the_commit` skips a source whose group was rolled back.
+- `bug_refuses_everything` breaks none of the rules, and is caught because the model allows the step.
+- `bug_drops_the_last_group` closes without saving what is in memory.
+
+The importer's code from before both fixes was driven once in the same way, and the model rejects it
+for each of the two.
+
 `TestGeneratedImports` runs seeded streams with up to three senders, faults, a cancel and a `Close`
 at any moment. Ephyra has no Go side, so this uses a small generator of its own, which does not
 shrink. `IMPORT_SEED` picks the streams and `IMPORT_TESTS` their number.
