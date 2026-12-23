@@ -3,11 +3,11 @@
 // The path index finds torrents by their files, and may be behind PostgreSQL. It is a service of
 // its own. A health check asks it at intervals, and a search trusts it as the last check said. It
 // only names candidates: the search then reads their file counts and their rows from PostgreSQL,
-// and only a few searches may read rows at once. When the index can't be used, PostgreSQL searches
-// by name instead.
+// and only a few searches may read rows at once. When the index doesn't answer, PostgreSQL searches
+// instead. Its text of a torrent has the name, and the files only up to a size limit, so it can
+// miss what the index finds. The answer therefore says that it is a replacement, and why.
 //
-// This is the design for the JSON API (json-api.md). The models `bug_*_as_before` are what the
-// Rust code did before it.
+// The models `bug_*_as_before` are what the Rust code did before (json-api.md).
 
 type Request;
 
@@ -15,6 +15,8 @@ type Request;
 // after it began, so that PostgreSQL always has BUDGET - ROUTE left.
 const BUDGET: Nat;
 const ROUTE: Nat;
+// How long a search waits for its turn to read rows, inside ROUTE. With 0 it doesn't wait.
+const TURN: Nat;
 // A health check gives up after this time.
 const CHECK: Nat;
 // How many searches may read rows at once.
@@ -22,6 +24,10 @@ const SLOTS: Nat;
 const FAULTS: Nat;
 // The index can be behind PostgreSQL.
 const FALLS_BEHIND: Bool;
+// What people search for, and whether the index can answer it. It knows one order, and no short
+// words.
+const QUERIES: Set<Query>;
+const SUITS: Set<Bool>;
 const BUG: Bug;
 
 type Bug =
@@ -36,11 +42,16 @@ type Bug =
     | NeverTrustsAgain
     | LateReplyAnswers
     | AsksAgain
+    | HidesTheFallback
+    | HidesLostFacets
 
-// `New` is a torrent that the index misses while it is behind.
 type Query =
+// Both backends find it.
     | Known
+    // The index misses it while it is behind.
     | New
+    // Only the index finds it: the match is in a path that PostgreSQL's text doesn't have.
+    | InFiles
     | Nothing
 
 type Condition =
@@ -49,15 +60,30 @@ type Condition =
     | Stalled
     | Broken
 
-type Backend =
-    | Index
-    | PostgreSql
+// Why PostgreSQL searched in place of the index.
+type Reason =
+// The last health check says so.
+    | IndexUnavailable
+    | IndexBehind
+    // The index was asked, and failed, or its part of the search took too long.
+    | IndexFailed
+    | IndexTimedOut
+    // PostgreSQL failed while it read the candidates.
+    | CandidatesUnreadable
+
+type Trust =
+    | Trusted
+    | NotTrusted(Reason)
+
+// What an answer can lack.
+type Part =
+    | Torrents
+    | Facets
 
 type Answer =
-    | Found { by: Backend }
-    // The rows that were read when the time was up. The answer says that it is cut.
-    | Cut
-    | Empty { by: Backend }
+// `some` says that there are torrents in it.
+    | FromIndex { some: Bool, missing: Set<Part> }
+    | FromPostgreSql { some: Bool, fallback: Option<Reason> }
     // The rest are errors.
     | Busy
     | TimedOut
@@ -69,16 +95,21 @@ type Phase =
     // It has candidates, and reads their file counts from PostgreSQL,
     | Counting
     // waits for its turn,
-    | Waiting
-    // and reads their rows. `some` says that some have come.
+    | Waiting { left: 1..=TURN }
+    // reads their rows (`some` says that some have come),
     | Reading { some: Bool }
+    // and counts them by facet.
+    | CountingFacets
     // PostgreSQL searches.
     | Searching
     | Answered(Answer)
 
 struct Search {
     query: Query,
+    suits: Bool,
     phase: Phase,
+    // Why the index did not answer, once that is known.
+    fallback: Option<Reason>,
     age: 0..=BUDGET,
     // How often it asked the index, and how often it made PostgreSQL search.
     index_calls: 0..=2,
@@ -101,10 +132,11 @@ impl Search {
         }
     }
 
-    fn asks_database(self) -> Search {
+    fn asks_database(self, fallback: Option<Reason>) -> Search {
         Search {
             ..self,
             phase: Searching,
+            fallback,
             database_calls: self.database_calls + 1,
         }
     }
@@ -120,6 +152,14 @@ impl Search {
     fn is_reading(self) -> Bool {
         match self.phase {
             Reading { .. } => true,
+            CountingFacets => true,
+            _ => false,
+        }
+    }
+
+    fn is_waiting(self) -> Bool {
+        match self.phase {
+            Waiting { .. } => true,
             _ => false,
         }
     }
@@ -130,38 +170,50 @@ impl Search {
             Idle => false,
             Answered(_) => false,
             Searching => self.age + 1 >= BUDGET,
+            Waiting { left } => left == 1 || self.age + 1 >= ROUTE,
             _ => self.age + 1 >= ROUTE,
         }
     }
 
+    // Its rows are there, and its facets are not.
+    fn without_facets(self, missing: Set<Part>) -> Search {
+        self.to(
+            Answered(FromIndex {
+                some: true,
+                missing: if BUG == HidesLostFacets { missing - {Facets} } else { missing },
+            })
+        )
+    }
+
     // What becomes of a search whose time is up. One that waits can get its turn at the last
-    // moment, with no time to use it.
-    fn too_late(self, last_turn: Bool) -> Search {
-        let empty = Answered(Empty { by: Index });
+    // moment.
+    fn too_late(self, gets_turn: Bool) -> Search {
+        let empty = Answered(FromIndex { some: false, missing: {} });
         match self.phase {
-            Waiting => self.to(
-                if BUG == OverloadIsEmpty {
-                    empty
-                } else if last_turn {
+            Waiting { .. } => self.to(
+                if gets_turn && self.age + 1 >= ROUTE {
                     Answered(TimedOut)
+                } else if gets_turn {
+                    Reading { some: false }
+                } else if BUG == OverloadIsEmpty {
+                    empty
                 } else {
                     Answered(Busy)
                 }
             ),
-            Reading { some } => self.to(
-                if some {
-                    Answered(Cut)
-                } else if BUG == LateRowsAreEmpty {
-                    empty
-                } else {
-                    Answered(TimedOut)
-                }
-            ),
+            Reading { some } => if some {
+                self.without_facets({Torrents, Facets})
+            } else if BUG == LateRowsAreEmpty {
+                self.to(empty)
+            } else {
+                self.to(Answered(TimedOut))
+            },
+            CountingFacets => self.without_facets({Facets}),
             Searching => self.to(
                 if BUG == DatabaseHasNoLimit { Searching } else { Answered(TimedOut) }
             ),
             AskingIndex if BUG == LateIndexIsEmpty => self.to(empty),
-            _ => self.asks_database(),
+            _ => self.asks_database(Some(IndexTimedOut)),
         }
     }
 
@@ -170,6 +222,15 @@ impl Search {
         Search {
             ..self,
             age: if ages { self.age + 1 } else { self.age },
+            phase:
+                match self.phase {
+                    Waiting { left } => if left > 1 {
+                        Waiting { left: left - 1 }
+                    } else {
+                        self.phase
+                    },
+                    _ => self.phase,
+                },
         }
     }
 }
@@ -180,34 +241,45 @@ struct State {
     database: Condition,
     faults: 0..=FAULTS,
     // What the last health check said, and the age of the one that runs.
-    trusted: Bool,
+    trust: Trust,
     check: Option<0..=CHECK>,
     searches: Map<Request, Search>,
     // Index calls that were given up, and may still be answered.
     abandoned: Set<Request>,
     // A backend said that nothing matches.
     #said_nothing: Set<Request>,
-    // What a refusal needs: a failure, or no time left.
+    // What a refusal needs: a failure, no time left, or no turn.
     #reason: Set<Request>,
+    // Its facets failed, or came too late.
+    #lost_facets: Set<Request>,
 }
 
 impl State {
     fn no_search() -> Search {
-        Search { query: Known, phase: Idle, age: 0, index_calls: 0, database_calls: 0 }
+        Search {
+            query: Known,
+            suits: true,
+            phase: Idle,
+            fallback: None,
+            age: 0,
+            index_calls: 0,
+            database_calls: 0,
+        }
     }
 
     action init() -> State {
-        let trusted = one_of({false, true});
+        let trust = one_of({Trusted, NotTrusted(IndexUnavailable)});
         State {
             index: Up,
             database: Up,
             faults: 0,
-            trusted,
+            trust,
             check: None,
             searches: {r -> State::no_search() for r: Request},
             abandoned: {},
             #said_nothing: {},
             #reason: {},
+            #lost_facets: {},
         }
     }
 
@@ -247,10 +319,15 @@ impl State {
     // An index that is behind says so.
     action check_ends(self) -> State {
         require self.check != None && self.index != Stalled;
+        let trust = match self.index {
+            Up => if BUG == NeverTrustsAgain { self.trust } else { Trusted },
+            Behind => NotTrusted(IndexBehind),
+            _ => NotTrusted(IndexUnavailable),
+        };
         Self {
             ..self,
             check: None,
-            trusted: self.index == Up && (BUG != NeverTrustsAgain || self.trusted),
+            trust,
         }
     }
 
@@ -275,7 +352,7 @@ impl State {
     // The search `r` goes on as `search`. If it gives its turn back, one that waits gets it.
     fn with(self, r: Request, search: Search) -> Map<Request, Search> {
         let gives_back = self.is_reading(r) && !search.is_reading();
-        let waiting = {w for w: Request if self.phase(w) == Waiting && w != r};
+        let waiting = {w for w: Request if self.searches[w].is_waiting() && w != r};
         let changed = self.searches.update(r, search);
         if gives_back && waiting != {} {
             let w = choose w in waiting {
@@ -291,28 +368,35 @@ impl State {
         self.with(r, self.searches[r].to(phase))
     }
 
-    fn to_database(self, r: Request) -> Map<Request, Search> {
-        self.with(r, self.searches[r].asks_database())
+    fn to_database(self, r: Request, reason: Option<Reason>) -> Map<Request, Search> {
+        self.with(r, self.searches[r].asks_database(reason))
     }
 
-    action start(self, r: Request, query: Query) -> State {
+    action start(self, r: Request, query: Query, suits: Bool) -> State {
         require self.phase(r) == Idle;
         let search = Search {
             ..State::no_search(),
             query,
+            suits,
         };
         let started = if BUG == AlwaysRefuses {
             search.to(Answered(Unavailable))
-        } else if self.trusted && BUG != AlwaysFallsBack {
-            search.asks_index()
+        } else if !suits {
+            search.asks_database(None)
+        } else if BUG == AlwaysFallsBack {
+            search.asks_database(Some(IndexUnavailable))
         } else {
-            search.asks_database()
+            match self.trust {
+                Trusted => search.asks_index(),
+                NotTrusted(reason) => search.asks_database(Some(reason)),
+            }
         };
         Self {
             ..self,
             searches: self.with(r, started),
             #said_nothing: self.#said_nothing - {r},
             #reason: self.#reason - {r},
+            #lost_facets: self.#lost_facets - {r},
         }
     }
 
@@ -320,17 +404,18 @@ impl State {
         require self.phase(r) == AskingIndex;
         require self.index == Up || self.index == Behind;
         let query = self.searches[r].query;
-        let finds = query == Known || (query == New && self.index == Up);
+        let finds = query in {Known, InFiles} || (query == New && self.index == Up);
         Self {
             ..self,
             searches:
                 if finds {
                     self.to(r, Counting)
-                } else if self.trusted {
-                    self.to(r, Answered(Empty { by: Index }))
                 } else {
-                    // A check has said since that the index can't be trusted.
-                    self.to_database(r)
+                    match self.trust {
+                        Trusted => self.to(r, Answered(FromIndex { some: false, missing: {} })),
+                        // A check has said so since.
+                        NotTrusted(reason) => self.to_database(r, Some(reason)),
+                    }
                 },
             #said_nothing: if finds { self.#said_nothing } else { self.#said_nothing | {r} },
         }
@@ -342,9 +427,9 @@ impl State {
             ..self,
             searches:
                 if BUG == FailureIsEmpty {
-                    self.to(r, Answered(Empty { by: Index }))
+                    self.to(r, Answered(FromIndex { some: false, missing: {} }))
                 } else {
-                    self.to_database(r)
+                    self.to_database(r, Some(IndexFailed))
                 },
         }
     }
@@ -357,7 +442,7 @@ impl State {
             abandoned: self.abandoned - {r},
             searches:
                 if BUG == LateReplyAnswers && self.phase(r) != Idle {
-                    self.to(r, Answered(Found { by: Index }))
+                    self.to(r, Answered(FromIndex { some: true, missing: {} }))
                 } else {
                     self.searches
                 },
@@ -366,10 +451,17 @@ impl State {
 
     action counts_arrive(self, r: Request) -> State {
         require self.phase(r) == Counting && self.database == Up;
-        let turn = if self.free_slots() > 0 { Reading { some: false } } else { Waiting };
+        let next = if self.free_slots() > 0 {
+            Reading { some: false }
+        } else if TURN > 0 {
+            Waiting { left: TURN }
+        } else {
+            Answered(Busy)
+        };
         Self {
             ..self,
-            searches: self.to(r, turn),
+            searches: self.to(r, next),
+            #reason: if self.free_slots() > 0 { self.#reason } else { self.#reason | {r} },
         }
     }
 
@@ -383,27 +475,53 @@ impl State {
     }
 
     action all_rows_arrive(self, r: Request) -> State {
-        require self.is_reading(r) && self.database == Up;
+        require let Reading { .. } = self.phase(r);
+        require self.database == Up;
         Self {
             ..self,
-            searches: self.to(r, Answered(Found { by: Index })),
+            searches: self.to(r, CountingFacets),
+        }
+    }
+
+    action facets_arrive(self, r: Request) -> State {
+        require self.phase(r) == CountingFacets && self.database == Up;
+        Self {
+            ..self,
+            searches: self.to(r, Answered(FromIndex { some: true, missing: {} })),
+        }
+    }
+
+    // The torrents are still worth an answer.
+    action facets_fail(self, r: Request) -> State {
+        require self.phase(r) == CountingFacets && self.database == Broken;
+        Self {
+            ..self,
+            searches: self.with(r, self.searches[r].without_facets({Facets})),
+            #lost_facets: self.#lost_facets | {r},
         }
     }
 
     // PostgreSQL fails while it helps the index. It gets one more chance, with the whole search.
     action rows_fail(self, r: Request) -> State {
         require self.database == Broken;
-        require self.phase(r) == Counting || self.is_reading(r);
+        require match self.phase(r) {
+            Counting => true,
+            Reading { .. } => true,
+            _ => false,
+        };
         Self {
             ..self,
-            searches: self.to_database(r),
+            searches: self.to_database(r, Some(CandidatesUnreadable)),
         }
     }
 
     action database_replies(self, r: Request) -> State {
         require self.phase(r) == Searching && self.database == Up;
-        let finds = self.searches[r].query != Nothing;
-        let answer = if finds { Found { by: PostgreSql } } else { Empty { by: PostgreSql } };
+        let finds = self.searches[r].query in {Known, New};
+        let answer = FromPostgreSql {
+            some: finds,
+            fallback: if BUG == HidesTheFallback { None } else { self.searches[r].fallback },
+        };
         Self {
             ..self,
             searches: self.to(r, Answered(answer)),
@@ -416,7 +534,7 @@ impl State {
         Self {
             ..self,
             searches:
-                if BUG == AsksAgain && self.trusted {
+                if BUG == AsksAgain && self.trust == Trusted {
                     self.with(r, self.searches[r].asks_index())
                 } else {
                     self.to(r, Answered(Unavailable))
@@ -456,11 +574,12 @@ impl State {
         let gives_back = exists r in due {
             self.is_reading(r)
         };
-        let last_turn = one_of({t for t in {false, true} if t ==> gives_back});
+        // The one that gives its turn back, and the one whose wait ends, can do so in any order.
+        let gets_turn = one_of({t for t in {false, true} if t ==> gives_back});
         let check_is_over = self.check == Some(CHECK - 1);
         Self {
             ..self,
-            trusted: self.trusted && !check_is_over,
+            trust: if check_is_over { NotTrusted(IndexUnavailable) } else { self.trust },
             check:
                 match self.check {
                     Some(age) => if check_is_over { None } else { Some(age + 1) },
@@ -469,8 +588,8 @@ impl State {
             searches:
                 {
                     r -> if r in due {
-                        self.searches[r].older().too_late(last_turn)
-                    } else if self.phase(r) == Waiting && gives_back {
+                        self.searches[r].too_late(gets_turn).older()
+                    } else if self.searches[r].is_waiting() && gives_back {
                         self.searches[r].older().to(Reading { some: false })
                     } else {
                         self.searches[r].older()
@@ -478,6 +597,7 @@ impl State {
                 },
             abandoned: self.abandoned | {r for r in due if self.phase(r) == AskingIndex},
             #reason: self.#reason | due,
+            #lost_facets: self.#lost_facets | {r for r in due if self.is_reading(r)},
         }
     }
 
@@ -490,6 +610,8 @@ impl State {
             self.counts_arrive(r),
             self.some_rows_arrive(r),
             self.all_rows_arrive(r),
+            self.facets_arrive(r),
+            self.facets_fail(r),
             self.rows_fail(r),
             self.database_replies(r),
             self.database_fails(r),
@@ -498,8 +620,9 @@ impl State {
 
     action serve(self, r: Request) -> State {
         any {
-            any query in {Known, New, Nothing} {
-                self.start(r, query)
+            any query in QUERIES,
+            suits in SUITS {
+                self.start(r, query, suits)
             },
             self.answer(r),
             self.leave(r),
@@ -538,7 +661,7 @@ impl State {
         any {
             self.check_starts(),
             self.check_ends(),
-            any r: Request { self.start(r, Known), self.answer(r), self.read(r), },
+            any r: Request { self.start(r, Known, true), self.answer(r), self.read(r), },
             self.wait_for_a_stalled_backend(),
         }
     }
@@ -580,7 +703,31 @@ impl State {
     fn an_error_is_never_empty(self) -> Bool {
         all r: Request {
             match self.searches[r].phase {
-                Answered(Empty { .. }) => r in self.#said_nothing,
+                Answered(FromIndex { some: false,.. }) => r in self.#said_nothing,
+                Answered(FromPostgreSql { some: false,.. }) => r in self.#said_nothing,
+                _ => true,
+            }
+        }
+    }
+
+    // PostgreSQL's answer says whether it stands in for one of the index.
+    fn a_replacement_says_so(self) -> Bool {
+        all r: Request {
+            match self.searches[r].phase {
+                Answered(FromPostgreSql { fallback,.. }) => (fallback != None) == self.searches[
+                    r
+                ].suits,
+                _ => true,
+            }
+        }
+    }
+
+    fn what_is_missing_is_said(self) -> Bool {
+        all r: Request {
+            match self.searches[r].phase {
+                Answered(FromIndex { missing,.. }) => (Facets in missing) == (
+                    r in self.#lost_facets
+                ),
                 _ => true,
             }
         }
@@ -597,11 +744,16 @@ impl State {
         }
     }
 
-    // Stronger than `an_error_is_never_empty`. It needs an index that is never behind.
+    // Stronger than `an_error_is_never_empty`: nobody can find it, or the answer says that the index
+    // was not asked. It needs an index that is never behind.
     fn an_empty_answer_is_true(self) -> Bool {
         all r: Request {
             match self.searches[r].phase {
-                Answered(Empty { .. }) => self.searches[r].query == Nothing,
+                Answered(FromIndex { some: false,.. }) => self.searches[r].query == Nothing,
+                Answered(FromPostgreSql { some: false, fallback: None }) => self.searches[
+                    r
+                ].query == Nothing
+                || !self.searches[r].suits,
                 _ => true,
             }
         }
@@ -620,7 +772,7 @@ impl State {
             eventually(
                 fn(s: State) {
                     exists r: Request {
-                        s.searches[r].phase == Answered(Found { by: Index })
+                        s.searches[r].phase == Answered(FromIndex { some: true, missing: {} })
                     }
                 }
             )
@@ -630,12 +782,15 @@ impl State {
 
 model two_searches {
     type Request = {a, b};
-    const BUDGET = 3;
-    const ROUTE = 2;
+    const BUDGET = 4;
+    const ROUTE = 3;
+    const TURN = 2;
     const CHECK = 2;
     const SLOTS = 1;
     const FAULTS = 1;
-    const FALLS_BEHIND = true;
+    const FALLS_BEHIND = false;
+    const QUERIES = {Known};
+    const SUITS = {true};
     const BUG = NoBug;
     init = State::init;
     next = State::next;
@@ -645,9 +800,16 @@ model two_searches {
         State::few_read_rows,
         State::an_error_is_never_empty,
         State::a_refusal_has_a_reason,
+        State::a_replacement_says_so,
+        State::what_is_missing_is_said,
     ];
     step_properties = [State::an_answer_stays];
     deadlock = false;
+}
+
+model a_search_that_does_not_wait {
+    ..two_searches;
+    const TURN = 0;
 }
 
 model one_search {
@@ -656,6 +818,9 @@ model one_search {
     const BUDGET = 5;
     const ROUTE = 3;
     const FAULTS = 3;
+    const FALLS_BEHIND = true;
+    const QUERIES = {Known, New, InFiles, Nothing};
+    const SUITS = {false, true};
 }
 
 // Only time is sure to pass.
@@ -678,7 +843,7 @@ model a_recovered_index_is_used {
         weakly_fair(fn(s: State) { s.check_ends() }),
         weakly_fair(fn(s: State) { s.wait_for_a_stalled_backend() }),
         all r: Request {
-            weakly_fair(fn(s: State) { s.start(r, Known) })
+            weakly_fair(fn(s: State) { s.start(r, Known, true) })
         },
         all r: Request {
             weakly_fair(fn(s: State) { s.answer(r) })
@@ -767,4 +932,17 @@ model bug_always_falls_back {
 model bug_never_trusts_again {
     ..bug_always_falls_back;
     const BUG = NeverTrustsAgain;
+}
+
+model bug_hides_the_fallback {
+    ..an_index_that_keeps_up_never_misses;
+    const BUG = HidesTheFallback;
+    expect = invariant(State::an_empty_answer_is_true);
+}
+
+model bug_hides_lost_facets {
+    ..bug_late_rows_are_empty_as_before;
+    const BUG = HidesLostFacets;
+    invariants = [State::what_is_missing_is_said];
+    expect = invariant(State::what_is_missing_is_said);
 }

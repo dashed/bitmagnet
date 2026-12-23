@@ -52,25 +52,34 @@ does not know is possible.
 This is the design, not yet the code. `spec/search_route.spock` has it as a model.
 
 The path index finds torrents by the files in them. It names candidates, and the search reads their
-rows from PostgreSQL and checks them. PostgreSQL can also search alone, by name. A health check asks
-the index at intervals, and a search trusts the index as the last check said.
+rows from PostgreSQL and checks them. A health check asks the index at intervals, and a search trusts
+the index as the last check said.
+
+PostgreSQL can also search alone, but it does not find the same torrents. Its text of a torrent has
+the name, and the paths of the files only until the text is as large as PostgreSQL allows
+(`UpdateTsv` in `internal/model/torrent_contents.go`). It also matches whole words, and the index any
+part of a path. So a page that PostgreSQL gave in place of the index can be shorter, or empty, and it
+says so in `fallback`.
 
 A search has a time limit, and its part with the index a shorter one, so that PostgreSQL has time left
 for its own search. Each backend searches at most once for a request.
 
-| What happens                                                                 | What the client gets                                          |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| the index is not trusted, or the request can't use it                        | PostgreSQL's answer                                           |
-| the index fails, or does not answer in time                                  | PostgreSQL's answer                                           |
-| the index is trusted and finds nothing                                       | an empty page                                                 |
-| it finds nothing, and a health check has said since that it can't be trusted | PostgreSQL's answer                                           |
-| PostgreSQL fails while it reads the candidates                               | PostgreSQL's answer to its own search, or the error of that   |
-| too many searches read candidates, and this one gets no turn in time         | error `busy`                                                  |
-| time is up while it reads them                                               | the rows it has, marked as incomplete, or error `timed_out`   |
-| PostgreSQL's own search fails                                                | error `unavailable`                                           |
-| PostgreSQL's own search takes too long                                       | error `timed_out`                                             |
-
-The answer says which backend gave it, and why not the index.
+| What happens                                                              | What the client gets                                           |
+| ------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| the request can't use the index                                           | PostgreSQL's answer, with no `fallback`                        |
+| the last check could not reach the index, or it does not serve            | PostgreSQL's answer, `index_unavailable`                       |
+| the last check said that the index is too far behind                      | PostgreSQL's answer, `index_behind`                            |
+| the index fails                                                           | PostgreSQL's answer, `index_failed`                            |
+| the index's part of the time is over, and no candidate was read yet       | PostgreSQL's answer, `index_timed_out`                         |
+| PostgreSQL fails while it reads the candidates                            | PostgreSQL's answer to its own search, `candidates_unreadable` |
+| the index is trusted and finds nothing                                    | an empty page                                                  |
+| it finds nothing, and a check has said since that it can't be trusted     | PostgreSQL's answer, with the check's reason                   |
+| too many searches read candidates, and this one gets no turn in time      | error `busy`                                                   |
+| time is up while it reads them, and it has some                           | those, with `time` in `incomplete`                             |
+| time is up while it reads them, and it has none                           | error `timed_out`                                              |
+| the torrents are read, and counting them by facet fails or takes too long | the torrents, with `facets` in `incomplete`                    |
+| PostgreSQL's own search fails                                             | error `unavailable`                                            |
+| PostgreSQL's own search takes too long                                    | error `timed_out`                                              |
 
 What the Rust code does today instead:
 
