@@ -372,7 +372,10 @@ BITMAGNET_PROCESSOR_TEST_DATABASE_URL=postgres://… \
 The `bug_` tests have the proxy make a sound worker look broken: one that takes silence for success,
 and one that takes every success for silence. `each_commit_can_fail_or_go_unheard` in
 `worker_pg/lost_replies.rs` does each case once with TMDB content and a tag, and compares all rows
-with a run in which nothing went wrong.
+with a run in which nothing went wrong. There, the `observer` of
+[the commit recorder](#checking-each-commit-of-the-worker) says which transactions really committed,
+and it must agree with the proxy. The recorder's `reader` isn't used, since `sole_settlement.spock`
+has no persist that fails and no torrent that is deleted.
 
 ## An import stream
 

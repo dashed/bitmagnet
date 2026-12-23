@@ -12,6 +12,8 @@ use std::io::BufRead as _;
 use std::net::SocketAddr;
 
 use bitmagnet_bloom::{StableBloomFilter, StableBloomGeometry};
+use bitmagnet_commit_trace::observer::{self, Observer};
+use bitmagnet_commit_trace::process_torrent;
 use serde_json::json;
 use sqlx::postgres::PgSslMode;
 use sqlx::{Connection as _, PgConnection};
@@ -29,11 +31,12 @@ struct Driven {
     manager: PersistentBlockingManager,
     polling: Option<JoinHandle<Polled>>,
     held: Option<Held>,
+    /// How its commits ended, in order.
+    ended: Vec<(Commit, Fate)>,
 }
 
 impl Driven {
-    async fn start(url: &str, tmdb: Vec<(&'static str, Answer)>) -> Self {
-        let options = PgConnectOptions::from_str(url).expect("the test database's URL");
+    async fn start(options: PgConnectOptions, tmdb: Vec<(&'static str, Answer)>) -> Self {
         let server: SocketAddr = tokio::net::lookup_host((options.get_host(), options.get_port()))
             .await
             .expect("look up PostgreSQL")
@@ -66,10 +69,7 @@ impl Driven {
             )
             .expect("compile embedded classifier"),
             Arc::new(manager.clone()),
-            ProcessTorrentWorkerConfig {
-                sole: true,
-                ..organic_config(20)
-            },
+            sole_config(),
         );
         Self {
             proxy,
@@ -77,6 +77,7 @@ impl Driven {
             manager,
             polling: None,
             held: None,
+            ended: Vec::new(),
         }
     }
 
@@ -114,7 +115,9 @@ impl Driven {
     }
 
     async fn end_commit(&mut self, fate: Fate) -> Option<Polled> {
-        self.held.take().expect("a commit").end(fate).await;
+        let held = self.held.take().expect("a commit");
+        self.ended.push((held.commit, fate));
+        held.end(fate).await;
         self.go_on().await
     }
 
@@ -196,9 +199,28 @@ async fn left() -> Left {
     left
 }
 
+/// What a transaction that committed was for, by the rows that it wrote.
+fn purpose(commit: &observer::Commit) -> Commit {
+    let wrote = |relation: &str| commit.writes.iter().any(|write| write.relation == relation);
+    let changed_a_job =
+        |write: &observer::Write| write.relation == "queue_jobs" && write.old.is_some();
+    if commit.writes.iter().any(changed_a_job) {
+        Commit::Settle
+    } else if wrote("queue_jobs") {
+        Commit::Publish
+    } else if wrote("torrent_contents") {
+        Commit::Persist
+    } else {
+        Commit::Flush
+    }
+}
+
 /// Runs one job, of a torrent with new content, one to delete, and one that is
 /// not there, and ends each `commit` with `fate`. Then drops that worker and
 /// lets a second one finish. Returns what the first one said, and what each left.
+///
+/// The observer's triggers say independently of the proxy which of the first
+/// worker's transactions committed, and whether anything was rolled back.
 async fn run_job(commit: Commit, fate: Fate) -> (Polled, Left, Left) {
     let url = std::env::var(TEST_DATABASE_URL).expect("checked by connect");
     let pool = connect().await;
@@ -217,12 +239,13 @@ async fn run_job(commit: Commit, fate: Fate) -> (Polled, Left, Left) {
     )
     .await;
 
-    let mut first = Driven::start(&url, found_answers()).await;
-    let mut commits = Vec::new();
+    let mut observer = Observer::start(&url, TEST_DATABASE_NAME, process_torrent::TABLES)
+        .await
+        .expect("observe the database");
+    let mut first = Driven::start(observer.connect_as("first"), found_answers()).await;
     let mut said = first.poll().await;
     while said.is_none() {
         let held = first.held.as_ref().expect("a commit").commit;
-        commits.push(held);
         let fate = if held == commit {
             fate
         } else {
@@ -230,11 +253,22 @@ async fn run_job(commit: Commit, fate: Fate) -> (Polled, Left, Left) {
         };
         said = first.end_commit(fate).await;
     }
-    assert!(commits.contains(&commit), "{commit:?} not in {commits:?}");
+    let ended = std::mem::take(&mut first.ended);
+    assert!(ended.contains(&(commit, fate)), "{commit:?} in {ended:?}");
     let by_first = left().await;
     first.kill().await;
+    let look = observer.look().await.expect("what the first one committed");
+    let committed: Vec<Commit> = look.commits.iter().map(purpose).collect();
+    let lasting = |(commit, fate): &(Commit, Fate)| (*fate != Fate::RolledBack).then_some(*commit);
+    let expected: Vec<Commit> = ended.iter().filter_map(lasting).collect();
+    assert_eq!(committed, expected, "{ended:?}");
+    assert_eq!(
+        look.undone.map(|writes| writes > 0),
+        Some(fate == Fate::RolledBack),
+        "{ended:?}: {look:?}"
+    );
 
-    let mut second = Driven::start(&url, found_answers()).await;
+    let mut second = Driven::start(observer.connect_as("second"), found_answers()).await;
     for _ in 0..20 {
         sqlx::raw_sql(
             "UPDATE queue_jobs SET run_after = now() - interval '1 second' \
@@ -249,6 +283,7 @@ async fn run_job(commit: Commit, fate: Fate) -> (Polled, Left, Left) {
         }
         if let Some(Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty))) = polled {
             second.kill().await;
+            observer.finish().await.expect("a whole history");
             pool.close().await;
             return (said.expect("the first poll"), by_first, left().await);
         }
@@ -355,7 +390,7 @@ const KINDS: [(&str, Option<&str>); 3] = [
 /// the driver did itself (`produced`, `faults`, `has_flushed`), which commit the
 /// worker waits for, what it still has to flush, and what it said.
 struct Drive {
-    url: String,
+    options: PgConnectOptions,
     pool: PgPool,
     /// How the commits end that spock ends in this way.
     ends: fn(Fate) -> Fate,
@@ -372,12 +407,11 @@ struct Drive {
 }
 
 impl Drive {
-    async fn start(url: &str, variant: &str) -> Self {
+    async fn start(options: PgConnectOptions, variant: &str) -> Self {
         Self {
-            url: url.to_owned(),
             pool: PgPoolOptions::new()
                 .max_connections(2)
-                .connect(url)
+                .connect_with(options.clone())
                 .await
                 .expect("connect the driver"),
             ends: match variant {
@@ -396,7 +430,8 @@ impl Drive {
                 },
                 other => panic!("unknown variant {other}"),
             },
-            driven: Driven::start(url, Vec::new()).await,
+            driven: Driven::start(options.clone(), Vec::new()).await,
+            options,
             report: "Nothing",
             has_flushed: false,
             filter: None,
@@ -425,7 +460,7 @@ impl Drive {
     }
 
     async fn replace_worker(&mut self) {
-        let next = Driven::start(&self.url, Vec::new()).await;
+        let next = Driven::start(self.options.clone(), Vec::new()).await;
         std::mem::replace(&mut self.driven, next).kill().await;
         self.report = "Nothing";
         self.has_flushed = false;
@@ -717,7 +752,8 @@ async fn drive() {
     }
     url.set_path(&format!("/{copy}"));
 
-    let mut drive = Drive::start(url.as_str(), &variant).await;
+    let options = PgConnectOptions::from_str(url.as_str()).expect("the copy's URL");
+    let mut drive = Drive::start(options, &variant).await;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.expect("a request")).expect("JSON");
         let took = match request["op"].as_str() {
