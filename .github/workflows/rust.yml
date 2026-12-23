@@ -659,18 +659,19 @@ jobs:
 
           # Deployment authority must be the one tested linux/amd64 image
           # manifest, never an index that happens to contain a matching child
-          # plus untested platforms or attestations. The image ID is the config
-          # digest, so this also binds the remote manifest to the exact smoked
-          # image loaded from the build artifact.
+          # plus untested platforms or attestations. The image ID binds the
+          # remote manifest to the exact smoked image loaded from the build
+          # artifact. Docker's classic store uses the config digest as the ID,
+          # and its containerd store (ubuntu-26.04) uses the manifest digest.
           raw_manifest="$(docker buildx imagetools inspect --raw "$image_ref")"
-          jq -e --arg imageId "$EXPECTED_IMAGE_ID" '
+          jq -e --arg imageId "$EXPECTED_IMAGE_ID" --arg digest "$digest" '
             .schemaVersion == 2 and
             (
               .mediaType == "application/vnd.docker.distribution.manifest.v2+json" or
               .mediaType == "application/vnd.oci.image.manifest.v1+json"
             ) and
             (has("manifests") | not) and
-            .config.digest == $imageId and
+            (.config.digest == $imageId or $digest == $imageId) and
             (.config.size | type == "number" and . > 0) and
             (.layers | type == "array" and length > 0) and
             all(.layers[];
