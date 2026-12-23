@@ -1,0 +1,283 @@
+//! Go and Rust give the same answer on generated text.
+//!
+//! Needs the Go oracle, so every test is ignored by default:
+//!
+//! ```sh
+//! go test -c -o /tmp/liveoracle ./internal/classifier
+//! BITMAGNET_LIVE_ORACLE=/tmp/liveoracle \
+//!   cargo test -p bitmagnet-live-parity --test live_parity -- --ignored
+//! ```
+//!
+//! `EPHYRA_TESTS` changes the number of inputs, `EPHYRA_SEED` the inputs.
+
+use bitmagnet_classifier::{Classifier, ClassifierInput};
+use bitmagnet_live_parity::names::{free_text, release_name, Pieces};
+use bitmagnet_live_parity::oracle::{go, Request};
+use bitmagnet_live_parity::torrents::{flags, torrent, Torrent, CONTENT_TYPES};
+use bitmagnet_release::{parse_video_content, ContentType};
+use ephyra::prelude::*;
+use ephyra::{gens, TestResult};
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+struct VideoContent {
+    ok: bool,
+    content_type: Option<String>,
+    base_title: Option<String>,
+    year: u16,
+    episodes: String,
+    episodes_nil: bool,
+    languages: Vec<String>,
+    language_multi: bool,
+    video_resolution: Option<String>,
+    video_source: Option<String>,
+    video_codec: Option<String>,
+    video_3d: Option<String>,
+    video_modifier: Option<String>,
+    release_group: Option<String>,
+}
+
+const HINTS: &[&str] = &["", "", "", "movie", "tv_show", "music", "ebook", "xxx"];
+
+fn rust_video_content(name: &str, hint: &str, date_valid: bool) -> VideoContent {
+    let Some(attrs) = parse_video_content(name, ContentType::parse_ci(hint), date_valid) else {
+        return VideoContent::default();
+    };
+    VideoContent {
+        ok: true,
+        content_type: attrs.content_type.map(|v| v.as_str().to_string()),
+        base_title: attrs.base_title,
+        year: attrs.year,
+        episodes: attrs.episodes.to_string(),
+        episodes_nil: attrs.episodes.is_nil(),
+        languages: attrs.languages,
+        language_multi: attrs.language_multi,
+        video_resolution: attrs.video_resolution.map(|v| v.as_str().to_string()),
+        video_source: attrs.video_source.map(|v| v.as_str().to_string()),
+        video_codec: attrs.video_codec.map(|v| v.as_str().to_string()),
+        video_3d: attrs.video_3d.map(|v| v.as_str().to_string()),
+        video_modifier: attrs.video_modifier.map(|v| v.as_str().to_string()),
+        release_group: attrs.release_group,
+    }
+}
+
+fn agree<T: PartialEq + std::fmt::Debug>(text: &str, go: &T, rust: &T) -> TestResult {
+    TestResult::check(
+        go == rust,
+        format!("{text:?}\n  go:   {go:?}\n  rust: {rust:?}"),
+    )
+}
+
+/// Fixed inputs, so a run repeats exactly. A disagreement becomes a unit test
+/// beside the fix rather than an entry in a regressions file.
+fn config(name: &str) -> Config {
+    Config::default()
+        .name(name)
+        .seed(20_261_223)
+        .tests(20_000)
+        .no_regressions()
+}
+
+/// Agreement on inputs that never reach the interesting answers shows nothing:
+/// each `label` must have come up in at least one test in a hundred.
+fn assert_agreed(report: &ephyra::Report, labels: &[&str]) {
+    println!("{report}");
+    report.assert_passed();
+    for label in labels {
+        let seen = report.labels.get(*label).copied().unwrap_or_default();
+        assert!(
+            seen * 100 >= report.tests,
+            "{label}: {seen} of {} tests",
+            report.tests
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_LIVE_ORACLE"]
+fn video_content() {
+    let hints = gens::pick_from(HINTS.iter().map(|h| (*h).to_string()).collect());
+    let input = (release_name(), hints, gens::bool());
+    let report = check(
+        &config("video_content"),
+        input,
+        |(name, hint, date_valid): (Pieces, String, bool)| {
+            let name = name.concat();
+            let expected: VideoContent = go(&Request {
+                op: "video_content",
+                text: &name,
+                hint: &hint,
+                date_valid,
+                ..Request::default()
+            });
+            classify(expected.ok, "matched");
+            classify(!expected.episodes.is_empty(), "episodes");
+            classify(expected.year != 0, "year");
+            classify(!expected.languages.is_empty(), "languages");
+            classify(expected.video_codec.is_some(), "codec");
+            classify(expected.release_group.is_some(), "release group");
+            agree(
+                &name,
+                &expected,
+                &rust_video_content(&name, &hint, date_valid),
+            )
+        },
+    );
+    assert_agreed(
+        &report,
+        &[
+            "matched",
+            "episodes",
+            "year",
+            "languages",
+            "codec",
+            "release group",
+        ],
+    );
+}
+
+fn text_property<T>(name: &str, op: &'static str, rust: impl Fn(&str) -> T + Send + Sync)
+where
+    T: Default + PartialEq + std::fmt::Debug + Sync + serde::de::DeserializeOwned,
+{
+    let empty = T::default();
+    let input = gens::one_of(vec![release_name(), free_text()]);
+    let report = check(&config(name), input, |pieces: Pieces| {
+        let text = pieces.concat();
+        let expected: T = go(&Request {
+            op,
+            text: &text,
+            ..Request::default()
+        });
+        classify(expected != empty, "answered");
+        agree(&text, &expected, &rust(&text))
+    });
+    assert_agreed(&report, &["answered"]);
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_LIVE_ORACLE"]
+fn search_tokens() {
+    text_property("search_tokens", "tokens", bitmagnet_fts::tokenize_flat);
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_LIVE_ORACLE"]
+fn search_query() {
+    text_property(
+        "search_query",
+        "tsquery",
+        bitmagnet_fts::app_query_to_tsquery,
+    );
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_LIVE_ORACLE"]
+fn title_normalization() {
+    text_property(
+        "title_normalization",
+        "normalize",
+        bitmagnet_textmatch::levenshtein_normalize_string,
+    );
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_LIVE_ORACLE"]
+fn file_extension() {
+    text_property("file_extension", "extension", |path| {
+        bitmagnet_model::file_extension_from_path(path).unwrap_or_default()
+    });
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_LIVE_ORACLE"]
+fn title_distance() {
+    let report = check(
+        &config("title_distance"),
+        (free_text(), free_text()),
+        |(a, b): (Pieces, Pieces)| {
+            let (a, b) = (a.concat(), b.concat());
+            let expected: usize = go(&Request {
+                op: "distance",
+                text: &a,
+                other: std::slice::from_ref(&b),
+                ..Request::default()
+            });
+            agree(
+                &format!("{a} | {b}"),
+                &expected,
+                &bitmagnet_textmatch::compute_distance(&a, &b),
+            )
+        },
+    );
+    assert_agreed(&report, &[]);
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_LIVE_ORACLE"]
+fn best_title_match() {
+    let input = (free_text(), gens::vec(free_text()).len(0..=5), gens::bool());
+    let report = check(
+        &config("best_title_match"),
+        input,
+        |(target, items, similar): (Pieces, Vec<Pieces>, bool)| {
+            let target = target.concat();
+            let mut items: Vec<String> = items.iter().map(|pieces| pieces.concat()).collect();
+            if similar {
+                // Random texts are rarely within the threshold of each other.
+                items.push(target.chars().skip(2).collect());
+                items.push(format!("{target} abc"));
+            }
+            let expected: Vec<String> = go(&Request {
+                op: "best_match",
+                text: &target,
+                other: &items,
+                ..Request::default()
+            });
+            classify(!expected.is_empty(), "matched");
+            let rust =
+                bitmagnet_textmatch::find_best_match(&target, &items, |item| vec![item.clone()]);
+            agree(&target, &expected, &rust.into_iter().cloned().collect())
+        },
+    );
+    assert_agreed(&report, &["matched"]);
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_LIVE_ORACLE"]
+fn classification() {
+    let classifier = Classifier::from_core().expect("compile classifier.core.yml");
+    let deleted = CONTENT_TYPES.iter().map(|t| (*t).to_string()).collect();
+    let deleted = gens::vec(gens::pick_from(deleted)).len(0..=2);
+    let input = (torrent(), gens::bool_with(0.2), deleted);
+    let report = check(
+        &config("classification"),
+        input,
+        |(torrent, delete_xxx, deleted): (Torrent, bool, Vec<String>)| {
+            let torrent = torrent.to_json();
+            let (flags, go_flags) = flags(delete_xxx, &deleted);
+            let expected: Value = go(&Request {
+                op: "classify",
+                flags: Some(&go_flags),
+                torrent: Some(&torrent),
+                ..Request::default()
+            });
+            label(expected["outcome"].as_str().unwrap_or_default().to_string());
+            label(format!(
+                "type {}",
+                expected["contentType"].as_str().unwrap_or_default()
+            ));
+            classify(!expected["date"].is_null(), "date");
+            let input: ClassifierInput = serde_json::from_value(torrent.clone()).expect("an input");
+            let rust = futures::executor::block_on(classifier.run("default", &flags, &input));
+            agree(&torrent.to_string(), &expected, &rust)
+        },
+    );
+    let types = CONTENT_TYPES.iter().map(|t| format!("type {t}"));
+    let labels: Vec<String> = types.chain(["deleted".into(), "date".into()]).collect();
+    assert_agreed(
+        &report,
+        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+}
