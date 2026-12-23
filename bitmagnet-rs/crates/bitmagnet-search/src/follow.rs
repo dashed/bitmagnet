@@ -1,18 +1,54 @@
-//! Incremental maintenance loop for the main Tantivy search index.
+//! Keeps a search index equal to PostgreSQL, from inside the process that serves it.
 //!
-//! The loop lives inside the serving process so it can share the server's
-//! single Tantivy `IndexWriter`. A separate follower binary cannot safely run
-//! beside the server because Tantivy takes one writer lock per index directory.
-//! Freshness keys on `torrents.updated_at` (the 00024 contract), so content-table-only metadata refreshes that do not touch the torrent row are not re-indexed until the torrent is next touched, matching the L2/L3 followers.
+//! The follower shares the server's single Tantivy `IndexWriter`: Tantivy takes one
+//! writer lock per index directory, so a separate follower process could not run.
+//!
+//! ## The watermark
+//!
+//! The watermark is a time in a file, and it promises that **the index has every
+//! change up to that time**. In a server, only [`Follower`] writes it. A tick takes the
+//! window `(watermark, now - lag]`, reads the rows that name changed torrents in
+//! pages ([`read_changed_torrent_keys`]), and hands them, a batch at a time, to
+//! [`FollowedIndex::refresh`]. That reads what PostgreSQL holds for those torrents
+//! *now*, so it does not matter which table named a torrent, how often, or in what
+//! order: a row in `deleted_torrents` removes the documents of a torrent that is
+//! gone, and rebuilds those of one that came back. Only when no page is left does
+//! the watermark move, to the end of the window.
+//!
+//! An error or a kill leaves the watermark where it was, and the next tick applies
+//! the same window again, to the same effect. Memory is bounded by one page of keys
+//! and one batch of torrents, however large the window is.
+//!
+//! ## What it does not see
+//!
+//! * **Late commits.** A row has the time at which its transaction began, or the time
+//!   on its writer's clock. If it becomes visible more than the lag after that, its
+//!   window may be gone, and it is missed until the torrent changes again.
+//! * **Pruned deletions.** Once a row of `deleted_torrents` has been pruned
+//!   (`bitmagnet-parquet merge-base`), an index that had not read it keeps the
+//!   deleted torrent's documents.
+//! * **Changes to `content` alone**, such as a new title, which also write no row
+//!   for the torrents that show it.
+//!
+//! ## An index that lags or is wrong
+//!
+//! `search_follow_watermark_age_seconds` and the health check's `watermark_epoch`
+//! show the lag. A backlog drains by itself, in windows of at most
+//! [`FollowConfig::max_window_secs`]. To apply changes again, stop the server and
+//! write an older epoch into the watermark file. That costs one read and one commit
+//! per batch, and is enough unless deletions since then have been pruned. If they
+//! have, or if the watermark is lost, build the index again: `bitmagnet-backfill`
+//! into an empty directory also writes the watermark that belongs to it.
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use bitmagnet_db::{
-    connect, read_deleted_torrents, stream_changed_torrent_keys,
-    stream_torrents_for_index_info_hashes, ChangedTorrentKey, DbConfig, PgPool, TorrentForIndex,
+    connect, read_changed_torrent_keys, stream_torrents_for_index_info_hashes, ChangeSource,
+    DbConfig, PgPool, TorrentForIndex,
 };
 use bitmagnet_model::{BlobFile, InfoHash};
 use tokio::task::JoinHandle;
@@ -26,8 +62,8 @@ use crate::transform::build_document;
 pub const DEFAULT_FOLLOW_INTERVAL_SECS: u64 = 15;
 pub const DEFAULT_CARVE_LAG_SECS: i64 = 30;
 pub const DEFAULT_FOLLOW_MAX_WINDOW_SECS: i64 = 3600;
-pub const DEFAULT_FOLLOW_BATCH_SIZE: i64 = 1000;
-pub const DEFAULT_DELETED_LIMIT: i64 = 100_000;
+pub const DEFAULT_FOLLOW_BATCH_SIZE: usize = 1000;
+pub const DEFAULT_KEY_PAGE_SIZE: i64 = 100_000;
 pub const DEFAULT_WATERMARK_FILE_NAME: &str = "watermark";
 
 /// Backoff cap for a failing follow loop: repeated error ticks settle at one
@@ -41,14 +77,16 @@ pub struct FollowConfig {
     pub postgres_dsn: String,
     /// Steady-state poll interval.
     pub interval_secs: u64,
-    /// Commit-visibility lag for the upper bound of each carve window.
+    /// Commit-visibility lag for the upper bound of each carve window. It must be
+    /// longer than any transaction that writes torrents takes to commit.
     pub carve_lag_secs: i64,
     /// Maximum epoch-second width for a single carved follow window.
     pub max_window_secs: i64,
-    /// Changed-torrent keyset page size and scoped `torrent_contents` page size.
-    pub batch_size: i64,
-    /// Runaway guard for a single deleted-torrents read.
-    pub deleted_limit: i64,
+    /// How many changed torrents are refreshed and committed at a time.
+    pub batch_size: usize,
+    /// How many rows that name changed torrents are read at a time. They are small,
+    /// and each read sorts all rows that have the same time, so make this large.
+    pub key_page_size: i64,
     /// Atomic sidecar watermark file. The serving binary resolves an omitted
     /// flag/env value to `<index-path>/watermark`.
     pub watermark_file: PathBuf,
@@ -61,7 +99,7 @@ impl FollowConfig {
         self.carve_lag_secs = self.carve_lag_secs.max(1);
         self.max_window_secs = self.max_window_secs.max(1);
         self.batch_size = self.batch_size.max(1);
-        self.deleted_limit = self.deleted_limit.max(1);
+        self.key_page_size = self.key_page_size.max(1);
         self
     }
 }
@@ -74,10 +112,47 @@ impl Default for FollowConfig {
             carve_lag_secs: DEFAULT_CARVE_LAG_SECS,
             max_window_secs: DEFAULT_FOLLOW_MAX_WINDOW_SECS,
             batch_size: DEFAULT_FOLLOW_BATCH_SIZE,
-            deleted_limit: DEFAULT_DELETED_LIMIT,
+            key_page_size: DEFAULT_KEY_PAGE_SIZE,
             watermark_file: PathBuf::from(DEFAULT_WATERMARK_FILE_NAME),
         }
     }
+}
+
+/// The watermark file of the index at `index_path`, unless another one is named.
+#[must_use]
+pub fn resolve_watermark_file(index_path: &Path, explicit: Option<&Path>) -> PathBuf {
+    explicit.map_or_else(
+        || index_path.join(DEFAULT_WATERMARK_FILE_NAME),
+        Path::to_path_buf,
+    )
+}
+
+/// A backfill's watermark lies this far before its start, for the transactions that
+/// were open then. Applying an hour again costs little next to the backfill.
+const BACKFILL_OVERLAP_SECS: i64 = 3600;
+
+/// Give an index that a backfill has built the watermark that is true of it, and say
+/// whether there is one.
+///
+/// Only a backfill that began at `started_at` with no documents, and read every row
+/// since, knows that it has every earlier change. One that was limited or resumed
+/// misses rows, and one over an older index keeps the documents of torrents that
+/// were deleted meanwhile. Those leave the file as it is.
+///
+/// # Errors
+/// Returns an error if the watermark file cannot be written.
+pub fn seed_watermark(
+    file: &Path,
+    started_at: i64,
+    from_nothing: bool,
+    read_every_row: bool,
+) -> anyhow::Result<bool> {
+    let is_whole = from_nothing && read_every_row;
+    if is_whole {
+        write_watermark(file, started_at.saturating_sub(BACKFILL_OVERLAP_SECS))
+            .context("seeding the follow watermark")?;
+    }
+    Ok(is_whole)
 }
 
 /// One lagged follow window.
@@ -87,55 +162,109 @@ pub struct FollowWindow {
     pub until: i64,
 }
 
-/// Per-tick counters emitted to tracing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FollowStats {
-    pub since: i64,
-    pub until: i64,
-    /// Changed torrents that produced at least one current `torrent_contents`
-    /// document.
-    pub upserts: u64,
-    /// Documents added across those rebuilt torrents.
+/// An index that a [`Follower`] keeps equal to PostgreSQL.
+pub trait FollowedIndex: Send + Sync + 'static {
+    /// The tables whose rows can change this index's documents.
+    const SOURCES: &'static [ChangeSource];
+
+    /// Make the documents of these torrents what PostgreSQL holds for them now, and
+    /// none for a torrent that is gone. When this returns, the change is on disk
+    /// and searches see it. A hash may be given twice.
+    fn refresh(
+        &self,
+        pool: &PgPool,
+        info_hashes: &[InfoHash],
+    ) -> impl Future<Output = anyhow::Result<Refreshed>> + Send;
+
+    /// Report the watermark to the outside.
+    fn set_watermark_epoch(&self, epoch: i64);
+}
+
+/// What a [`FollowedIndex::refresh`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Refreshed {
+    /// Torrents that have documents now, and how many documents.
+    pub present: u64,
     pub documents: u64,
-    /// Live tombstones applied from `deleted_torrents`.
-    pub deletes: u64,
-    /// Changed torrents that currently have no main-search documents.
-    pub skips: u64,
+    /// Torrents that have none.
+    pub absent: u64,
     pub blob_errors: u64,
     pub info_hash_decode_skips: u64,
-    pub stale_tombstones_skipped: u64,
-    /// Tantivy commits completed through the real follow apply path.
-    pub commits_performed: u64,
+}
+
+/// Counters of one window, for the log.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FollowStats {
+    batches: u64,
+    /// Rows of `torrents` and `torrent_contents` whose torrent has documents.
+    upserts: u64,
+    documents: u64,
+    /// Rows of `deleted_torrents` whose torrent has no documents ..
+    deletes: u64,
+    /// .. and those whose torrent came back.
+    readded: u64,
+    /// Rows of the other tables whose torrent has no documents.
+    skips: u64,
+    blob_errors: u64,
+    info_hash_decode_skips: u64,
 }
 
 impl FollowStats {
-    fn new(since: i64, until: i64) -> Self {
-        Self {
-            since,
-            until,
-            upserts: 0,
-            documents: 0,
-            deletes: 0,
-            skips: 0,
-            blob_errors: 0,
-            info_hash_decode_skips: 0,
-            stale_tombstones_skipped: 0,
-            commits_performed: 0,
-        }
+    fn add(&mut self, source: ChangeSource, batch: Refreshed) {
+        self.batches += 1;
+        self.documents += batch.documents;
+        self.blob_errors += batch.blob_errors;
+        self.info_hash_decode_skips += batch.info_hash_decode_skips;
+        let (present, absent) = match source {
+            ChangeSource::Deleted => (&mut self.readded, &mut self.deletes),
+            ChangeSource::Torrents | ChangeSource::Contents => (&mut self.upserts, &mut self.skips),
+        };
+        *present += batch.present;
+        *absent += batch.absent;
     }
 }
 
-/// Spawn the endless PostgreSQL-tail follow loop.
-///
-/// Startup configuration errors (bad env/DSN, missing watermark directory) are
-/// returned to the caller. Once spawned, per-tick errors are logged with
-/// exponential backoff and never kill the server process.
-pub async fn spawn_follow_loop(
-    config: FollowConfig,
-    server: SearchServer,
-) -> anyhow::Result<JoinHandle<()>> {
-    let config = config.normalized();
+/// The watermark: in its file, and as the loop last read or wrote it.
+#[derive(Debug)]
+struct Checkpoint {
+    file: PathBuf,
+    epoch: i64,
+}
 
+impl Checkpoint {
+    /// Without a file, begin at `start`. A file that cannot be read is an error: to
+    /// begin at `start` would skip every change since the time it held.
+    fn open(file: &Path, start: i64) -> anyhow::Result<Self> {
+        let epoch = match read_watermark(file)? {
+            Some(epoch) => epoch,
+            None => {
+                write_watermark(file, start).context("initializing the search watermark")?;
+                start
+            }
+        };
+        Ok(Self {
+            file: file.to_owned(),
+            epoch,
+        })
+    }
+
+    /// [`Follower::follow_window`] calls this, once the index has the whole window.
+    fn advance(&mut self, epoch: i64) -> anyhow::Result<()> {
+        write_watermark(&self.file, epoch).context("writing the search watermark")?;
+        self.epoch = epoch;
+        Ok(())
+    }
+}
+
+/// Spawn the endless loop that keeps `index` equal to PostgreSQL.
+///
+/// Startup errors (a bad DSN, a watermark file that cannot be read or written) are
+/// returned to the caller. After that, an error ends its tick, is logged, and the
+/// loop tries again with exponential backoff.
+pub async fn spawn_follow_loop<I: FollowedIndex>(
+    config: FollowConfig,
+    index: I,
+) -> anyhow::Result<JoinHandle<()>> {
     let mut db_config = DbConfig::from_env().context("reading postgres config from env")?;
     if !config.postgres_dsn.is_empty() {
         db_config.dsn = config.postgres_dsn.clone();
@@ -143,285 +272,240 @@ pub async fn spawn_follow_loop(
     let pool = connect(&db_config)
         .await
         .context("connecting to postgres")?;
-
-    let watermark = initialize_follow_watermark(&config, &server)?;
-
-    Ok(tokio::spawn(async move {
-        run_follow_loop(pool, server, config, watermark).await;
-    }))
+    let follower = Follower::new(pool, index, config)?;
+    Ok(tokio::spawn(follower.run()))
 }
 
-fn initialize_follow_watermark(
-    config: &FollowConfig,
-    server: &SearchServer,
-) -> anyhow::Result<i64> {
-    let watermark = read_watermark(&config.watermark_file)
-        .unwrap_or_else(|| current_epoch().saturating_sub(config.carve_lag_secs).max(0));
-    write_watermark(&config.watermark_file, watermark).context("initializing search watermark")?;
-    server.set_watermark_epoch(watermark);
-    Ok(watermark)
-}
-
-async fn run_follow_loop(
+/// Applies PostgreSQL's changes to an index, window by window, and owns the
+/// watermark that says how far it got.
+pub struct Follower<I> {
     pool: PgPool,
-    server: SearchServer,
+    index: I,
     config: FollowConfig,
-    mut watermark: i64,
-) {
-    let mut consecutive_failures: u32 = 0;
-    info!(
-        watermark_epoch = watermark,
-        watermark_age_secs = current_epoch().saturating_sub(watermark).max(0),
-        interval_secs = config.interval_secs,
-        carve_lag_secs = config.carve_lag_secs,
-        max_window_secs = config.max_window_secs,
-        batch_size = config.batch_size,
-        deleted_limit = config.deleted_limit,
-        watermark_file = %config.watermark_file.display(),
-        "search follow loop starting"
-    );
+    checkpoint: Checkpoint,
+    consecutive_failures: u32,
+}
 
-    loop {
-        let now_epoch = current_epoch();
+impl<I: FollowedIndex> Follower<I> {
+    /// # Errors
+    /// Returns an error if the watermark file cannot be read, or a new one written.
+    pub fn new(pool: PgPool, index: I, config: FollowConfig) -> anyhow::Result<Self> {
+        let config = config.normalized();
+        let start = lagged_until(current_epoch(), config.carve_lag_secs);
+        let checkpoint = Checkpoint::open(&config.watermark_file, start)?;
+        index.set_watermark_epoch(checkpoint.epoch);
+        Ok(Self {
+            pool,
+            index,
+            config,
+            checkpoint,
+            consecutive_failures: 0,
+        })
+    }
+
+    async fn run(mut self) {
+        info!(
+            watermark_epoch = self.checkpoint.epoch,
+            watermark_age_secs = self.watermark_age(),
+            interval_secs = self.config.interval_secs,
+            carve_lag_secs = self.config.carve_lag_secs,
+            max_window_secs = self.config.max_window_secs,
+            batch_size = self.config.batch_size,
+            key_page_size = self.config.key_page_size,
+            watermark_file = %self.config.watermark_file.display(),
+            "search follow loop starting"
+        );
+        loop {
+            let pause = self.step(current_epoch()).await;
+            tokio::time::sleep(pause).await;
+        }
+    }
+
+    /// One tick at the time `now_epoch`. Returns how long to wait for the next.
+    pub async fn step(&mut self, now_epoch: i64) -> Duration {
         let Some(window) = carve_window_with_max(
-            watermark,
+            self.checkpoint.epoch,
             now_epoch,
-            config.carve_lag_secs,
-            config.max_window_secs,
+            self.config.carve_lag_secs,
+            self.config.max_window_secs,
         ) else {
             info!(
-                watermark_epoch = watermark,
-                watermark_age_secs = now_epoch.saturating_sub(watermark).max(0),
+                watermark_epoch = self.checkpoint.epoch,
+                watermark_age_secs = self.watermark_age(),
                 "search follow watermark current"
             );
-            tokio::time::sleep(Duration::from_secs(config.interval_secs)).await;
-            continue;
+            return Duration::from_secs(self.config.interval_secs);
         };
-        let backlog_remaining = window_has_backlog(window, now_epoch, config.carve_lag_secs);
+        let backlog_remaining = window_has_backlog(window, now_epoch, self.config.carve_lag_secs);
 
         let started = Instant::now();
-        match follow_tick(
-            &pool,
-            &server,
-            window.since,
-            window.until,
-            config.batch_size,
-            config.deleted_limit,
-        )
-        .await
-        .and_then(|stats| {
-            write_watermark(&config.watermark_file, window.until)
-                .context("writing search follow watermark")?;
-            Ok(stats)
-        }) {
+        match self.follow_window(window).await {
             Ok(stats) => {
-                watermark = window.until;
-                server.set_watermark_epoch(watermark);
-                consecutive_failures = 0;
+                self.consecutive_failures = 0;
                 info!(
-                    since = stats.since,
-                    until = stats.until,
+                    since = window.since,
+                    until = window.until,
+                    batches = stats.batches,
                     upserts = stats.upserts,
                     documents = stats.documents,
                     deletes = stats.deletes,
+                    readded = stats.readded,
                     skips = stats.skips,
                     blob_errors = stats.blob_errors,
                     info_hash_decode_skips = stats.info_hash_decode_skips,
-                    stale_tombstones_skipped = stats.stale_tombstones_skipped,
-                    commits_performed = stats.commits_performed,
                     backlog_remaining,
-                    watermark_epoch = watermark,
-                    watermark_age_secs = current_epoch().saturating_sub(watermark).max(0),
+                    watermark_epoch = self.checkpoint.epoch,
+                    watermark_age_secs = self.watermark_age(),
                     duration_ms = started.elapsed().as_millis() as u64,
                     "search follow tick complete"
                 );
             }
             Err(error) => {
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                let backoff = follow_backoff_secs(config.interval_secs, consecutive_failures);
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                 warn!(
                     error = format!("{error:#}"),
                     since = window.since,
                     until = window.until,
-                    consecutive_failures,
-                    backoff_secs = backoff,
-                    watermark_epoch = watermark,
-                    watermark_age_secs = current_epoch().saturating_sub(watermark).max(0),
+                    consecutive_failures = self.consecutive_failures,
+                    backoff_secs =
+                        follow_backoff_secs(self.config.interval_secs, self.consecutive_failures),
+                    watermark_epoch = self.checkpoint.epoch,
+                    watermark_age_secs = self.watermark_age(),
                     duration_ms = started.elapsed().as_millis() as u64,
                     "search follow tick failed; backing off"
                 );
             }
         }
-
-        tokio::time::sleep(Duration::from_secs(follow_sleep_secs(
-            config.interval_secs,
-            consecutive_failures,
+        Duration::from_secs(follow_sleep_secs(
+            self.config.interval_secs,
+            self.consecutive_failures,
             backlog_remaining,
-        )))
-        .await;
+        ))
     }
-}
 
-/// Build and commit one follow window.
-///
-/// Changed-key pages are committed incrementally to bound writer-side memory.
-/// Tombstones remain a window-final phase: all changed keys are collected before
-/// tombstones are filtered, and the caller only advances the watermark after this
-/// whole function succeeds.
-async fn follow_tick(
-    pool: &PgPool,
-    server: &SearchServer,
-    since: i64,
-    until: i64,
-    batch_size: i64,
-    deleted_limit: i64,
-) -> anyhow::Result<FollowStats> {
-    let mut stats = FollowStats::new(since, until);
-    let mut upserted_in_window: HashSet<Vec<u8>> = HashSet::new();
-
-    let mut cursor: Option<ChangedTorrentKey> = None;
-    loop {
-        let page = stream_changed_torrent_keys(pool, since, until, cursor.as_ref(), batch_size)
-            .await
-            .context("reading changed torrent keys")?;
-        if page.is_empty() {
-            break;
-        }
-
-        for key in &page {
-            upserted_in_window.insert(key.info_hash.as_slice().to_vec());
-        }
-
-        let page_replacements = read_replacements(pool, &page, batch_size, &mut stats)
-            .await
-            .context("reading current torrent_contents for changed torrents")?;
-        for replacement in &page_replacements {
-            if replacement.documents.is_empty() {
-                stats.skips += 1;
-            } else {
-                stats.upserts += 1;
-                stats.documents += replacement.documents.len() as u64;
+    /// Bring every change of the window into the index, and then, and only then,
+    /// move the watermark to its end.
+    async fn follow_window(&mut self, window: FollowWindow) -> anyhow::Result<FollowStats> {
+        let mut stats = FollowStats::default();
+        for &source in I::SOURCES {
+            let mut after = None;
+            loop {
+                let page = read_changed_torrent_keys(
+                    &self.pool,
+                    source,
+                    window.since,
+                    window.until,
+                    after.as_ref(),
+                    self.config.key_page_size,
+                )
+                .await
+                .with_context(|| format!("reading changes ({source:?})"))?;
+                if page.is_empty() {
+                    break;
+                }
+                for batch in page.chunks(self.config.batch_size) {
+                    let info_hashes: Vec<InfoHash> =
+                        batch.iter().map(|key| key.info_hash).collect();
+                    let refreshed = self
+                        .index
+                        .refresh(&self.pool, &info_hashes)
+                        .await
+                        .with_context(|| format!("refreshing changed torrents ({source:?})"))?;
+                    stats.add(source, refreshed);
+                }
+                after = page.into_iter().last();
             }
         }
-        commit_follow_batch(
-            server,
-            &page_replacements,
-            &[],
-            &mut stats,
-            "committing search follow changed-key page",
-        )
-        .await?;
-        cursor = page.last().cloned();
+        self.checkpoint.advance(window.until)?;
+        self.index.set_watermark_epoch(window.until);
+        Ok(stats)
     }
 
-    let deleted_read_limit = deleted_read_limit_with_sentinel(deleted_limit);
-    let deleted = read_deleted_torrents(pool, since, until, deleted_read_limit)
-        .await
-        .context("reading deleted torrents")?;
-    if deleted_read_truncated(deleted.len(), deleted_limit) {
-        anyhow::bail!(
-            "deleted_torrents window hit limit {}; refusing to advance watermark",
-            deleted_limit
-        );
+    fn watermark_age(&self) -> i64 {
+        current_epoch().saturating_sub(self.checkpoint.epoch).max(0)
     }
-
-    let total_deleted = deleted.len();
-    let live = live_tombstones(deleted, &upserted_in_window);
-    stats.stale_tombstones_skipped = (total_deleted - live.len()) as u64;
-    stats.deletes = live.len() as u64;
-    let deleted_info_hashes: Vec<Vec<u8>> = live
-        .into_iter()
-        .map(|info_hash| info_hash.as_slice().to_vec())
-        .collect();
-
-    if !deleted_info_hashes.is_empty() {
-        commit_follow_batch(
-            server,
-            &[],
-            &deleted_info_hashes,
-            &mut stats,
-            "committing search follow tombstones",
-        )
-        .await?;
-    }
-
-    Ok(stats)
 }
 
-async fn commit_follow_batch(
-    server: &SearchServer,
-    replacements: &[TorrentDocumentReplacement],
-    deleted_info_hashes: &[Vec<u8>],
-    stats: &mut FollowStats,
-    context: &'static str,
-) -> anyhow::Result<()> {
-    server
-        .apply_follow_batch(replacements, deleted_info_hashes)
-        .await
-        .context(context)?;
-    stats.commits_performed += 1;
-    Ok(())
+/// Rows of `torrent_contents` read at a time. A batch of torrents is refreshed as
+/// one commit, so all its documents are in memory at once, but not its file blobs.
+const CONTENTS_PAGE: i64 = 1000;
+
+impl FollowedIndex for SearchServer {
+    const SOURCES: &'static [ChangeSource] = &[
+        ChangeSource::Deleted,
+        ChangeSource::Torrents,
+        ChangeSource::Contents,
+    ];
+
+    async fn refresh(&self, pool: &PgPool, info_hashes: &[InfoHash]) -> anyhow::Result<Refreshed> {
+        let mut done = Refreshed::default();
+        let replacements = read_replacements(pool, info_hashes, &mut done).await?;
+        for replacement in &replacements {
+            if replacement.documents.is_empty() {
+                done.absent += 1;
+            } else {
+                done.present += 1;
+                done.documents += replacement.documents.len() as u64;
+            }
+        }
+        self.apply_follow_batch(&replacements)
+            .await
+            .context("committing refreshed torrents")?;
+        Ok(done)
+    }
+
+    fn set_watermark_epoch(&self, epoch: i64) {
+        SearchServer::set_watermark_epoch(self, epoch);
+    }
 }
 
+/// The documents of each of these torrents, as PostgreSQL has them now.
 async fn read_replacements(
     pool: &PgPool,
-    keys: &[ChangedTorrentKey],
-    batch_size: i64,
-    stats: &mut FollowStats,
+    info_hashes: &[InfoHash],
+    done: &mut Refreshed,
 ) -> anyhow::Result<Vec<TorrentDocumentReplacement>> {
-    let mut docs_by_hash: BTreeMap<Vec<u8>, Vec<TorrentDocument>> = BTreeMap::new();
-    for key in keys {
-        docs_by_hash
-            .entry(key.info_hash.as_slice().to_vec())
-            .or_default();
-    }
-
-    let info_hashes: Vec<InfoHash> = keys.iter().map(|key| key.info_hash).collect();
+    let mut docs_by_hash: BTreeMap<InfoHash, Vec<TorrentDocument>> = info_hashes
+        .iter()
+        .map(|info_hash| (*info_hash, Vec::new()))
+        .collect();
     let mut cursor: Option<String> = None;
     loop {
         let page = stream_torrents_for_index_info_hashes(
             pool,
-            &info_hashes,
+            info_hashes,
             cursor.as_deref(),
-            batch_size,
+            CONTENTS_PAGE,
         )
         .await
         .context("reading scoped torrent_contents page")?;
-        stats.info_hash_decode_skips += page.skipped_info_hash_decodes;
-
-        if page.is_empty() {
-            if let Some(last_seen_id) = page.last_seen_id {
-                cursor = Some(last_seen_id);
-                continue;
-            }
-            break;
-        }
-
+        done.info_hash_decode_skips += page.skipped_info_hash_decodes;
         for row in &page {
-            let files = decode_files(row, stats);
-            let document = build_document(row, &files);
+            let files = decode_files(row, done);
             docs_by_hash
-                .entry(row.info_hash.as_slice().to_vec())
+                .entry(row.info_hash)
                 .or_default()
-                .push(document);
+                .push(build_document(row, &files));
         }
-        cursor = page.last_seen_id;
+        match page.last_seen_id {
+            Some(last_seen_id) => cursor = Some(last_seen_id),
+            None => break,
+        }
     }
-
     Ok(docs_by_hash
         .into_iter()
         .map(|(info_hash, documents)| TorrentDocumentReplacement {
-            info_hash,
+            info_hash: info_hash.as_slice().to_vec(),
             documents,
         })
         .collect())
 }
 
-fn decode_files(row: &TorrentForIndex, stats: &mut FollowStats) -> Vec<BlobFile> {
+fn decode_files(row: &TorrentForIndex, done: &mut Refreshed) -> Vec<BlobFile> {
     match row.files() {
         Ok(files) => files,
         Err(error) => {
-            stats.blob_errors += 1;
+            done.blob_errors += 1;
             warn!(info_hash = %row.info_hash, %error, "skipping undecodable file blob");
             Vec::new()
         }
@@ -498,108 +582,58 @@ pub fn follow_sleep_secs(
     }
 }
 
-fn deleted_read_truncated(found: usize, deleted_limit: i64) -> bool {
-    deleted_limit > 0 && found > deleted_limit as usize
-}
-
-fn deleted_read_limit_with_sentinel(deleted_limit: i64) -> i64 {
-    deleted_limit.max(1).saturating_add(1)
-}
-
-/// Drop stale tombstones for torrents that currently exist and were rebuilt
-/// earlier in the same window.
-fn live_tombstones(deleted: Vec<InfoHash>, upserted: &HashSet<Vec<u8>>) -> Vec<InfoHash> {
-    deleted
-        .into_iter()
-        .filter(|info_hash| !upserted.contains(info_hash.as_slice()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        carve_window, carve_window_with_max, commit_follow_batch, deleted_read_limit_with_sentinel,
-        deleted_read_truncated, follow_backoff_secs, follow_sleep_secs, follow_tick,
-        initialize_follow_watermark, live_tombstones, window_has_backlog, FollowConfig,
-        FollowStats, FollowWindow, DEFAULT_CARVE_LAG_SECS,
+        carve_window, carve_window_with_max, follow_backoff_secs, follow_sleep_secs,
+        seed_watermark, window_has_backlog, Checkpoint, FollowWindow, BACKFILL_OVERLAP_SECS,
     };
-    use crate::proto::search_service_server::SearchService;
-    use crate::proto::{ContentType, HealthCheckRequest, TorrentDocument};
-    use crate::server::TorrentDocumentReplacement;
-    use bitmagnet_db::{connect, DbConfig};
-    use bitmagnet_model::InfoHash;
-    use std::collections::HashSet;
-    use tonic::Request;
+    use crate::pathsearch::watermark::read_watermark;
 
-    fn info_hash(byte: u8) -> InfoHash {
-        InfoHash::from_slice(&[byte; 20]).unwrap()
-    }
-
-    #[tokio::test]
-    async fn health_watermark_is_initialized_from_known_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "bitmagnet-main-search-watermark-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create watermark test dir");
-        let watermark_file = dir.join("watermark");
-        std::fs::write(&watermark_file, "1700000000\n").expect("write known watermark");
-
-        let server = crate::SearchServer::in_ram().expect("in-ram search server");
-        let config = FollowConfig {
-            watermark_file,
-            ..FollowConfig::default()
-        };
-        let watermark =
-            initialize_follow_watermark(&config, &server).expect("initialize watermark");
-        let health = server
-            .health_check(Request::new(HealthCheckRequest {}))
-            .await
-            .expect("health_check ok")
-            .into_inner();
-
-        assert_eq!(watermark, 1_700_000_000);
-        assert_eq!(health.watermark_epoch, 1_700_000_000);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn doc(info_hash: Vec<u8>, name: &str, content_id: &str) -> TorrentDocument {
-        TorrentDocument {
-            info_hash,
-            torrent_name: name.to_owned(),
-            content_title: name.to_owned(),
-            original_title: String::new(),
-            release_year: 2022,
-            video_resolution: "1080p".to_owned(),
-            video_source: "BluRay".to_owned(),
-            video_codec: "x264".to_owned(),
-            genres: vec!["action".to_owned()],
-            file_paths: vec![format!("{name}.mkv")],
-            content_type: ContentType::Movie as i32,
-            seeders: 10,
-            leechers: 1,
-            files_count: 1,
-            size: 1_000_000,
-            published_at: 1_600_000_000,
-            languages: vec!["en".to_owned()],
-            file_extensions: vec!["mkv".to_owned()],
-            video_3d: String::new(),
-            video_modifier: String::new(),
-            release_group: "GRP".to_owned(),
-            audio_languages: vec!["en".to_owned()],
-            content_source: "tmdb".to_owned(),
-            content_id: content_id.to_owned(),
+    #[test]
+    fn only_a_whole_backfill_from_nothing_seeds_a_watermark() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = dir.path().join("watermark");
+        for (from_nothing, read_every_row) in [(false, false), (true, false), (false, true)] {
+            assert!(!seed_watermark(&file, 1_700_000_000, from_nothing, read_every_row).unwrap());
+            assert_eq!(read_watermark(&file).unwrap(), None);
         }
+        assert!(seed_watermark(&file, 1_700_000_000, true, true).unwrap());
+        let seeded = 1_700_000_000 - BACKFILL_OVERLAP_SECS;
+        assert_eq!(read_watermark(&file).unwrap(), Some(seeded));
     }
 
-    async fn count(server: &crate::SearchServer) -> u64 {
-        server
-            .health_check(Request::new(HealthCheckRequest {}))
-            .await
-            .expect("health_check ok")
-            .into_inner()
-            .doc_count
+    #[test]
+    fn a_checkpoint_without_a_file_begins_at_the_start_and_writes_it() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = dir.path().join("watermark");
+        assert_eq!(
+            Checkpoint::open(&file, 1_700_000_000).unwrap().epoch,
+            1_700_000_000
+        );
+        // The next start does not move it.
+        assert_eq!(
+            Checkpoint::open(&file, 1_800_000_000).unwrap().epoch,
+            1_700_000_000
+        );
+    }
+
+    /// To begin at the present instead would skip every change since the lost time.
+    #[test]
+    fn a_checkpoint_that_cannot_be_read_is_an_error_and_stays() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = dir.path().join("watermark");
+        for spoiled in ["", "soon"] {
+            std::fs::write(&file, spoiled).expect("spoil the file");
+            assert!(
+                Checkpoint::open(&file, 1_700_000_000).is_err(),
+                "{spoiled:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), spoiled);
+        }
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).expect("a directory in its place");
+        assert!(Checkpoint::open(&file, 1_700_000_000).is_err());
     }
 
     #[test]
@@ -710,82 +744,5 @@ mod tests {
             30,
             "failed ticks still use backoff even when backlog remains"
         );
-    }
-
-    #[test]
-    fn deleted_read_truncation_uses_limit_plus_one_sentinel() {
-        assert_eq!(deleted_read_limit_with_sentinel(100), 101);
-        assert!(!deleted_read_truncated(0, 100));
-        assert!(!deleted_read_truncated(99, 100));
-        assert!(
-            !deleted_read_truncated(100, 100),
-            "an exactly-full page is complete because the query asks for limit + 1"
-        );
-        assert!(deleted_read_truncated(101, 100));
-        assert!(!deleted_read_truncated(100, 0));
-    }
-
-    #[test]
-    fn live_tombstones_drops_hashes_rebuilt_in_same_window() {
-        let deleted = vec![info_hash(1), info_hash(2), info_hash(3)];
-        let upserted: HashSet<Vec<u8>> = [info_hash(2).as_slice().to_vec()].into_iter().collect();
-        let live = live_tombstones(deleted, &upserted);
-        assert_eq!(
-            live.into_iter()
-                .map(|info_hash| info_hash.as_slice()[0])
-                .collect::<Vec<_>>(),
-            vec![1, 3]
-        );
-    }
-
-    #[tokio::test]
-    async fn changed_key_pages_commit_incrementally_through_real_apply_path() {
-        let server = crate::SearchServer::in_ram().expect("in-ram search server");
-        let mut stats = FollowStats::new(10, 20);
-
-        for byte in [1_u8, 2, 3] {
-            let info_hash = vec![byte; 20];
-            let page = vec![TorrentDocumentReplacement {
-                info_hash: info_hash.clone(),
-                documents: vec![doc(
-                    info_hash,
-                    &format!("Torrent {byte}"),
-                    &byte.to_string(),
-                )],
-            }];
-            commit_follow_batch(&server, &page, &[], &mut stats, "test changed-key page")
-                .await
-                .expect("page commit");
-        }
-
-        assert_eq!(stats.commits_performed, 3);
-        assert!(
-            stats.commits_performed > 1,
-            "a three-page window must not collapse into one Tantivy commit"
-        );
-        assert_eq!(count(&server).await, 3);
-    }
-
-    /// A single main-search follow tick against live PostgreSQL. Ignored by
-    /// default because CI has no database:
-    ///
-    /// ```sh
-    /// BITMAGNET_POSTGRES_DSN=postgres://postgres@localhost/bitmagnet \
-    ///   cargo test -p bitmagnet-search follow::tests::one_follow_tick_against_live_postgres -- --ignored
-    /// ```
-    #[tokio::test]
-    #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
-    async fn one_follow_tick_against_live_postgres() {
-        let cfg = DbConfig::from_env().expect("postgres config from env");
-        let pool = connect(&cfg).await.expect("connect to postgres");
-        let server = crate::SearchServer::in_ram().expect("in-ram search server");
-
-        let until = super::current_epoch().saturating_sub(DEFAULT_CARVE_LAG_SECS);
-        let since = until.saturating_sub(1);
-        let stats = follow_tick(&pool, &server, since, until, 100, 1000)
-            .await
-            .expect("one follow tick");
-        assert_eq!(stats.since, since);
-        assert_eq!(stats.until, until);
     }
 }
