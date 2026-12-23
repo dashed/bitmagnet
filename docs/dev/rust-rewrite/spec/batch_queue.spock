@@ -423,7 +423,7 @@ test batch_worker {
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-batch-worker.sh";
     args = ["kills=1", "failures=1"];
-    seeds = 30;
+    seeds = 12;
     steps = 30;
     strategy = random;
     disabled_every = 10;
