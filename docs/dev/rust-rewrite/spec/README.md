@@ -19,7 +19,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? | Yes, while both skip locked rows |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
-| `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | **No,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
+| `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 
 ## What the broken variants show
 
@@ -174,19 +174,24 @@ over from an earlier batch, such as one that waits for its retry, fails the whol
 4. It runs three times in all. If the job still waits, the batch job fails, and the pages of this
    chunk and of every later one are never queued.
 
-Go and Rust both do this. `TestKnownLimitALeftoverJobDropsTheRestOfABatch` runs it with Go's
-handler, and `known_limit_a_leftover_job_drops_the_rest_of_a_batch` in `queue_pg.rs` with the Rust
-one.
+Go does this, and `TestKnownLimitALeftoverJobDropsTheRestOfABatch` runs it with Go's handler. One
+batch alone loses nothing there, even if its process is killed. But if that happens between the
+insert and the settle, its job runs again, meets its own jobs, and can end as `failed` with all its
+work queued.
 
-One batch alone loses nothing, even if its process is killed. If that happens between the insert and
-the settle, its job runs again, meets its own jobs, and can end as `failed` with all its work queued.
+Rust differs on purpose. Since migration 37 its insert skips a job that is already active, as the
+insert of a retry job for failed torrents does in both. `skips_active` is that design: nothing is
+dropped and no batch job fails, with two batches of four pages and up to two crashes.
+`a_leftover_job_does_not_stop_the_rest_of_a_batch` in `queue_pg.rs` is the same history with the real
+handler and consumer.
 
-In `skips_active`, the insert skips a row that is already active, as the insert of a retry job for
-failed torrents already does.
-Then nothing is dropped and no batch job fails, with two batches of four pages and up to two crashes.
+What skipping gives up is in `known_limit_a_running_job_is_enough`. A page whose job is running when
+the request comes is not run again, so a change made after that job read its torrents waits for the
+next request.
+
 The model leaves out changed flags and pages that overlap only in part. Those give different
 fingerprints, so they don't conflict. A torrent that arrives between the two batches shifts the pages
-after it, so the limit matters most when a request is repeated soon.
+after it, so Go's limit matters most when a request is repeated soon.
 
 ## The worker's loop
 
