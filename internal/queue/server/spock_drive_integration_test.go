@@ -59,6 +59,13 @@ func TestSpockDrive(t *testing.T) {
 
 	defer func() { _ = d.workerLetsGo() }()
 
+	serveDrive(t, d.answer)
+}
+
+// serveDrive answers spock's requests, one JSON line each, until it quits.
+func serveDrive(t *testing.T, answer func(driveRequest) (map[string]any, error)) {
+	t.Helper()
+
 	in := bufio.NewScanner(os.Stdin)
 	out := json.NewEncoder(os.Stdout)
 
@@ -74,7 +81,7 @@ func TestSpockDrive(t *testing.T) {
 
 		reply := map[string]any{}
 
-		state, err := d.answer(request)
+		state, err := answer(request)
 		if err != nil {
 			reply["error"] = err.Error()
 		} else {
@@ -220,33 +227,46 @@ func (d *queueDrive) restart(mode string) error {
 		}),
 	}}
 
+	d.mode = mode
+	d.claimed = newJobsClaimedTotal()
+
+	var err error
+	d.handler, err = driveServerHandler(d.query, config, registrations, d.claimed)
+
+	return err
+}
+
+// driveServerHandler builds the first registration's handler the way server.New does.
+func driveServerHandler(
+	query *dao.Query,
+	config Config,
+	registrations []RegisteredHandler,
+	claimed *prometheus.CounterVec,
+) (serverHandler, error) {
 	enabled, disabled, err := selectHandlerRegistrations(registrations, config.DisabledQueues)
 	if err != nil {
-		return err
+		return serverHandler{}, err
 	}
 
 	standby, err := selectStandbyQueues(registrations, disabled, config.StandbyQueues, config.StandbyLag)
 	if err != nil {
-		return err
+		return serverHandler{}, err
 	}
 
 	handlers, err := realizeHandlers(enabled)
 	if err != nil {
-		return err
+		return serverHandler{}, err
 	}
 
-	d.mode = mode
-	d.claimed = newJobsClaimedTotal()
 	srv := server{
-		query:         d.query,
+		query:         query,
 		standbyQueues: standby,
 		standbyLag:    config.StandbyLag,
-		jobsClaimed:   d.claimed,
+		jobsClaimed:   claimed,
 		logger:        zap.NewNop().Sugar(),
 	}
-	d.handler = srv.newServerHandler(handlers[0], nil)
 
-	return nil
+	return srv.newServerHandler(handlers[0], nil), nil
 }
 
 // enqueue puts run_after half a tick from now, so the seconds a run takes never move a job
