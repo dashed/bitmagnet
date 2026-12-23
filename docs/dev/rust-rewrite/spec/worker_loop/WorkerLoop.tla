@@ -5,7 +5,7 @@
 \*
 \* Variable   Written in the code by
 \* loop       ProcessTorrentWorker::run_until, drain, run_then_flush (worker.rs)
-\* status     the claim transaction (process_torrent_pg.rs); retry backoff
+\* status     the claim transaction (claim.rs); retry backoff
 \* step       persist_write_set: block, then the write transaction (persist.rs)
 \* buffer     BlockingManager::block and flush_locked (bitmagnet-blocking)
 \* gone       both of the above: flush_locked deletes the torrents it adds

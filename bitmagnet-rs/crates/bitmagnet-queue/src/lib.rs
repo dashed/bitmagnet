@@ -22,6 +22,7 @@ pub mod backoff;
 pub mod batch;
 mod batch_handler;
 mod batch_pg;
+mod claim;
 mod gc_pg;
 pub mod id;
 pub mod job;

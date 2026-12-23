@@ -221,14 +221,24 @@ byte-identical. A handler may return
 then rolls back and the row is left byte-identical and unlocked. A panic is
 always a failure, never an abstention.
 
-Every admission's claim transaction starts with `SET LOCAL lock_timeout =
-'30s'`, as a statement of its own, so the claim SQL above is unchanged. A
-claim or settle that waits on a lock longer, as behind `queue_jobs` held
-`ACCESS EXCLUSIVE`, fails as a database error (SQLSTATE `55P03`) and rolls
-back, instead of waiting for as long as the lock is held; the worker counts
-the poll as an error and polls again. Go's claim sets no lock timeout. The
-setting ends with the transaction, so the handler's own statements, on
-other connections, are unaffected.
+Every claim is made and settled in one place, `claim.rs`: the generic consumer,
+the two queues whose role only has functions (`process_torrent_shadow` and
+`process_torrent_batch`), and each `process_torrent` admission. The order of the
+steps is in the types. `Claimed` owns the open transaction, running the handler
+turns it into `Ran`, and settling, splitting or releasing the job takes `Ran` by
+value, so a job cannot be settled twice, before its handler ran, or after it was
+given back. Dropping either value rolls back.
+
+The transaction starts with `SET LOCAL lock_timeout = '30s'`, as a statement of
+its own, so the claim SQL is unchanged. A claim or settle that waits on a lock
+longer, as behind `queue_jobs` held `ACCESS EXCLUSIVE`, fails as a database error
+(SQLSTATE `55P03`) and rolls back, instead of waiting for as long as the lock is
+held. Go's claim sets no lock timeout. The setting ends with the transaction, so
+the handler's own statements, on other connections, are unaffected.
+
+The consumers still differ in what follows such an error. The `process_torrent`
+worker counts it and polls again. `Consumer::run_until` returns it, which ends the
+batch and shadow programs.
 
 `ProcessTorrentAdmission::Sole { max_priority }`
 (`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is for a worker that is the queue's only

@@ -2,51 +2,20 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
-use crate::backoff::calculate_backoff;
-use crate::{fingerprint, QueueJobStatus, PROCESS_TORRENT_BATCH};
+use crate::claim::{Claim, Claimed, End};
+use crate::{fingerprint, QueueJobStatus};
 
 pub const PROCESS_TORRENT_SHADOW: &str = "process_torrent_shadow";
 pub const SHADOW_JOB_ENVELOPE_VERSION: u8 = 1;
-pub(crate) const DEADLINE_ERROR: &str = "the job did not complete before its deadline";
-
-/// Go's `serverHandler.handleJob` claim (`internal/queue/server/server.go`).
-const GENERIC_CLAIM_SQL: &str = "\
-SELECT id, fingerprint, queue, status::text AS status, payload::text AS payload, \
-       retries::bigint AS retries, max_retries::bigint AS max_retries, priority, \
-       deadline IS NOT NULL AND deadline < clock_timestamp() AS deadline_exceeded \
-FROM queue_jobs \
-WHERE queue = $1 AND status IN ('pending','retry') \
-  AND run_after <= clock_timestamp() \
-ORDER BY (status = 'retry'), priority, run_after \
-FOR UPDATE SKIP LOCKED \
-LIMIT 1";
-
-pub(crate) const GENERIC_SETTLE_RETRY_SQL: &str = "\
-UPDATE queue_jobs \
-SET status = 'retry', retries = $2, ran_at = clock_timestamp(), \
-    error = $3, \
-    run_after = clock_timestamp() + make_interval(secs => $4) \
-WHERE id = $1";
-
-pub(crate) const GENERIC_SETTLE_FAILED_SQL: &str = "\
-UPDATE queue_jobs SET status = 'failed', retries = $2, \
-ran_at = clock_timestamp(), error = $3 WHERE id = $1";
-
-pub(crate) const GENERIC_SETTLE_PROCESSED_SQL: &str = "\
-UPDATE queue_jobs SET status = 'processed', retries = $2, \
-ran_at = clock_timestamp() WHERE id = $1";
-
 /// Exact identity of the settled Go job mirrored into the scratch queue.
 ///
 /// The raw JSON payload is retained instead of normalizing it through
@@ -175,150 +144,25 @@ impl QueueStore {
         Fut: Future<Output = Result<(), E>>,
         E: std::fmt::Display,
     {
-        let mut tx = self.pool.begin().await?;
-        let row = if queue == PROCESS_TORRENT_SHADOW {
-            sqlx::query("SELECT * FROM public.ingest_shadow_claim_job()")
-                .fetch_optional(&mut *tx)
-                .await?
-        } else if queue == PROCESS_TORRENT_BATCH {
-            sqlx::query("SELECT * FROM public.process_torrent_batch_claim_job()")
-                .fetch_optional(&mut *tx)
-                .await?
-        } else {
-            sqlx::query(GENERIC_CLAIM_SQL)
-                .bind(queue)
-                .fetch_optional(&mut *tx)
-                .await?
-        };
-        let Some(row) = row else {
-            tx.commit().await?;
+        let Some(claimed) = Claimed::next(&self.pool, Claim::Next(queue)).await? else {
             return Ok(ConsumeOutcome::Empty);
         };
-
-        let status_text: String = row.try_get("status")?;
-        let original_status = parse_status(&status_text)?;
-        let mut job = DequeuedJob {
-            id: row.try_get("id")?,
-            fingerprint: row.try_get("fingerprint")?,
-            queue: row.try_get("queue")?,
-            original_status,
-            payload: row.try_get("payload")?,
-            retries: to_u32("retries", row.try_get("retries")?)?,
-            max_retries: to_u32("max_retries", row.try_get("max_retries")?)?,
-            priority: row.try_get("priority")?,
-        };
-        let deadline_exceeded: bool = row.try_get("deadline_exceeded")?;
         on_claim();
-
-        let handler_error = if deadline_exceeded {
-            Some(DEADLINE_ERROR.to_owned())
-        } else {
-            if original_status == QueueJobStatus::Retry {
-                job.retries = job.retries.saturating_add(1);
-            }
-            match std::panic::catch_unwind(AssertUnwindSafe(|| handler(job.clone()))) {
-                Ok(future) => match AssertUnwindSafe(future).catch_unwind().await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(error)) => Some(error.to_string()),
-                    Err(payload) => {
-                        Some(format!("job handler panicked: {}", panic_message(&payload)))
+        let (ran, end) = claimed
+            .run(
+                |job| {
+                    let result = handler(job);
+                    async {
+                        match result.await {
+                            Ok(()) => End::Processed,
+                            Err(error) => End::Failed(error.to_string()),
+                        }
                     }
                 },
-                Err(payload) => Some(format!("job handler panicked: {}", panic_message(&payload))),
-            }
-        };
-
-        let outcome = if let Some(error) = handler_error {
-            if job.retries < job.max_retries {
-                let delay = calculate_backoff(job.retries);
-                let delay_seconds = i64::try_from(delay.as_secs()).unwrap_or(i64::MAX);
-                if queue == PROCESS_TORRENT_SHADOW {
-                    sqlx::query("SELECT public.ingest_shadow_settle_retry($1, $2, $3, $4)")
-                        .bind(&job.id)
-                        .bind(i64::from(job.retries))
-                        .bind(&error)
-                        .bind(delay_seconds)
-                        .execute(&mut *tx)
-                        .await?;
-                } else if queue == PROCESS_TORRENT_BATCH {
-                    sqlx::query(
-                        "SELECT public.process_torrent_batch_settle_retry(\
-                           $1::text, $2::bigint, $3::text, $4::bigint\
-                         )",
-                    )
-                    .bind(&job.id)
-                    .bind(i64::from(job.retries))
-                    .bind(&error)
-                    .bind(delay_seconds)
-                    .execute(&mut *tx)
-                    .await?;
-                } else {
-                    sqlx::query(GENERIC_SETTLE_RETRY_SQL)
-                        .bind(&job.id)
-                        .bind(i64::from(job.retries))
-                        .bind(&error)
-                        .bind(delay_seconds)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                ConsumeOutcome::RetryScheduled { job, delay }
-            } else {
-                if queue == PROCESS_TORRENT_SHADOW {
-                    sqlx::query("SELECT public.ingest_shadow_settle_failed($1, $2, $3)")
-                        .bind(&job.id)
-                        .bind(i64::from(job.retries))
-                        .bind(&error)
-                        .execute(&mut *tx)
-                        .await?;
-                } else if queue == PROCESS_TORRENT_BATCH {
-                    sqlx::query(
-                        "SELECT public.process_torrent_batch_settle_failed(\
-                           $1::text, $2::bigint, $3::text\
-                         )",
-                    )
-                    .bind(&job.id)
-                    .bind(i64::from(job.retries))
-                    .bind(&error)
-                    .execute(&mut *tx)
-                    .await?;
-                } else {
-                    sqlx::query(GENERIC_SETTLE_FAILED_SQL)
-                        .bind(&job.id)
-                        .bind(i64::from(job.retries))
-                        .bind(&error)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                ConsumeOutcome::Failed { job, error }
-            }
-        } else {
-            if queue == PROCESS_TORRENT_SHADOW {
-                sqlx::query("SELECT public.ingest_shadow_settle_processed($1, $2)")
-                    .bind(&job.id)
-                    .bind(i64::from(job.retries))
-                    .execute(&mut *tx)
-                    .await?;
-            } else if queue == PROCESS_TORRENT_BATCH {
-                sqlx::query(
-                    "SELECT public.process_torrent_batch_settle_processed(\
-                       $1::text, $2::bigint\
-                     )",
-                )
-                .bind(&job.id)
-                .bind(i64::from(job.retries))
-                .execute(&mut *tx)
-                .await?;
-            } else {
-                sqlx::query(GENERIC_SETTLE_PROCESSED_SQL)
-                    .bind(&job.id)
-                    .bind(i64::from(job.retries))
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            ConsumeOutcome::Processed { job }
-        };
-        tx.commit().await?;
-        Ok(outcome)
+                End::Failed,
+            )
+            .await;
+        ran.settle(end).await
     }
 }
 

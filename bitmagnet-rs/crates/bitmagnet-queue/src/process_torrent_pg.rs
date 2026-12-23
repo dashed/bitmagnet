@@ -45,26 +45,10 @@
 //! per torrent ([`JobVerdict::Split`]).
 
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
 
-use futures::FutureExt;
-use sqlx::Row;
-
-use crate::backoff::calculate_backoff;
-use crate::pg::{
-    panic_message, parse_status, to_u32, ConsumeOutcome, DequeuedJob, DEADLINE_ERROR,
-    GENERIC_SETTLE_FAILED_SQL, GENERIC_SETTLE_PROCESSED_SQL, GENERIC_SETTLE_RETRY_SQL,
-};
-use crate::producer_pg::insert_job_idempotent_with_executor;
-use crate::{ActiveJobInsertReceipt, QueueJob, QueueJobStatus, QueuePgError, QueueStore};
-
-/// The first statement of every admitted claim transaction. A claim or
-/// settle that waits on a lock, such as `queue_jobs` held `ACCESS EXCLUSIVE`,
-/// then fails as a database error after 30 s instead of waiting for as long
-/// as the lock is held. `LOCAL` ends it with the transaction, so it never
-/// reaches the handler's statements on other connections, nor this
-/// connection's next user.
-const CLAIM_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '30s'";
+use crate::claim::{Claim, Claimed, End};
+use crate::pg::{ConsumeOutcome, DequeuedJob};
+use crate::{ActiveJobInsertReceipt, QueueJob, QueuePgError, QueueStore};
 
 /// Go's claim with the fixed supported-subset admission predicate.
 ///
@@ -368,117 +352,28 @@ impl QueueStore {
         H: FnOnce(DequeuedJob) -> Fut,
         Fut: Future<Output = JobVerdict>,
     {
-        let mut tx = self.pool().begin().await?;
-        sqlx::query(CLAIM_LOCK_TIMEOUT_SQL)
-            .execute(&mut *tx)
-            .await?;
-        let mut claim = sqlx::query(admission.claim_sql()).bind(excluded_ids);
-        if let Some(max_priority) = admission.max_priority() {
-            claim = claim.bind(max_priority);
-        }
-        let row = claim.fetch_optional(&mut *tx).await?;
-        let Some(row) = row else {
-            tx.commit().await?;
+        let claim = Claim::ProcessTorrent {
+            admission,
+            excluded_ids,
+        };
+        let Some(claimed) = Claimed::next(self.pool(), claim).await? else {
             return Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty));
         };
-
-        let status_text: String = row.try_get("status")?;
-        let original_status = parse_status(&status_text)?;
-        let mut job = DequeuedJob {
-            id: row.try_get("id")?,
-            fingerprint: row.try_get("fingerprint")?,
-            queue: row.try_get("queue")?,
-            original_status,
-            payload: row.try_get("payload")?,
-            retries: to_u32("retries", row.try_get("retries")?)?,
-            max_retries: to_u32("max_retries", row.try_get("max_retries")?)?,
-            priority: row.try_get("priority")?,
-        };
-        let deadline_exceeded: bool = row.try_get("deadline_exceeded")?;
-
-        // Replacement jobs the handler split the job into.
-        let mut children = None;
-        // The error, and whether it fails the job whatever retries it has left.
-        let handler_error = if deadline_exceeded {
-            Some((DEADLINE_ERROR.to_owned(), false))
-        } else {
-            if original_status == QueueJobStatus::Retry {
-                job.retries = job.retries.saturating_add(1);
+        let (ran, verdict) = claimed.run(handler, JobVerdict::Fail).await;
+        let end = match verdict {
+            JobVerdict::Complete => End::Processed,
+            JobVerdict::Fail(error) => End::Failed(error),
+            JobVerdict::FailNow(error) => End::FailedForGood(error),
+            JobVerdict::Split(jobs) => {
+                let (job, children) = ran.split(&jobs).await?;
+                return Ok(AdmittedConsumeOutcome::Split { job, children });
             }
-            let verdict = match std::panic::catch_unwind(AssertUnwindSafe(|| handler(job.clone())))
-            {
-                Ok(future) => match AssertUnwindSafe(future).catch_unwind().await {
-                    Ok(verdict) => verdict,
-                    Err(payload) => JobVerdict::Fail(format!(
-                        "job handler panicked: {}",
-                        panic_message(&payload)
-                    )),
-                },
-                Err(payload) => {
-                    JobVerdict::Fail(format!("job handler panicked: {}", panic_message(&payload)))
-                }
-            };
-            match verdict {
-                JobVerdict::Complete => None,
-                JobVerdict::Fail(error) => Some((error, false)),
-                JobVerdict::FailNow(error) => Some((error, true)),
-                JobVerdict::Split(jobs) => {
-                    children = Some(jobs);
-                    None
-                }
-                JobVerdict::Abstain(reason) => {
-                    tx.rollback().await?;
-                    // Report the row as it still is: the retry increment above
-                    // was never written.
-                    job.retries = job
-                        .retries
-                        .saturating_sub(u32::from(original_status == QueueJobStatus::Retry));
-                    return Ok(AdmittedConsumeOutcome::Abstained { job, reason });
-                }
+            JobVerdict::Abstain(reason) => {
+                let job = ran.release().await?;
+                return Ok(AdmittedConsumeOutcome::Abstained { job, reason });
             }
         };
-
-        let outcome = if let Some((error, now)) = handler_error {
-            if job.retries < job.max_retries && !now {
-                let delay = calculate_backoff(job.retries);
-                let delay_seconds = i64::try_from(delay.as_secs()).unwrap_or(i64::MAX);
-                sqlx::query(GENERIC_SETTLE_RETRY_SQL)
-                    .bind(&job.id)
-                    .bind(i64::from(job.retries))
-                    .bind(&error)
-                    .bind(delay_seconds)
-                    .execute(&mut *tx)
-                    .await?;
-                AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { job, delay })
-            } else {
-                sqlx::query(GENERIC_SETTLE_FAILED_SQL)
-                    .bind(&job.id)
-                    .bind(i64::from(job.retries))
-                    .bind(&error)
-                    .execute(&mut *tx)
-                    .await?;
-                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error })
-            }
-        } else {
-            let mut receipts = Vec::new();
-            for child in children.iter().flatten() {
-                receipts.push(insert_job_idempotent_with_executor(&mut *tx, child).await?);
-            }
-            sqlx::query(GENERIC_SETTLE_PROCESSED_SQL)
-                .bind(&job.id)
-                .bind(i64::from(job.retries))
-                .execute(&mut *tx)
-                .await?;
-            match children {
-                Some(_) => AdmittedConsumeOutcome::Split {
-                    job,
-                    children: receipts,
-                },
-                None => AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }),
-            }
-        };
-        tx.commit().await?;
-        Ok(outcome)
+        ran.settle(end).await.map(AdmittedConsumeOutcome::Settled)
     }
 }
 
