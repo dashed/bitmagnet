@@ -49,6 +49,12 @@ docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind;
 docs/dev/rust-rewrite/spec/campaigns_test.py      # the verdict on real reports with one thing wrong
 ```
 
+Both the command for a kind and the last step of the job print the lines that are missing, ready to
+paste, with the section they go in. First check that each ended as you meant it to. One line has to be
+written by hand: a recorded run against a broken model, `trace SPEC/RUN::MODEL  END`. If the end is a
+guess, the output shows the real one. A test needs a line if its module or Go package has one in the
+list, and an Ephyra property always does. When a branch changes a number, its line changes too.
+
 In these two jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
 
 | Contract | Code it is about | Model or generator | Driver or reader | What runs it |
@@ -59,8 +65,10 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
+| Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
+| The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
 A change to any of these files, or to a migration, starts both jobs whole. There is no selection
