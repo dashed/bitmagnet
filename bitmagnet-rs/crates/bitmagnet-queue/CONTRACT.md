@@ -112,18 +112,21 @@ Planning the returned ordered hashes into child and continuation queue jobs is
 byte/fingerprint-gated against Go. Callers materialize each logical job's
 absolute `run_after` when the job is planned; one application-clock
 `created_at` is shared by the atomic multi-row insert, matching GORM
-slice-create behavior. Migration 32 issues one INSERT and never uses
-`ON CONFLICT`: an active pending/retry fingerprint collision returns SQLSTATE
-23505 and inserts no siblings. A processed or failed row does not block the
-same fingerprint from being queued again. The general strict producer remains
+slice-create behavior. The capability issues one INSERT. Since migration 37 it
+skips a planned job whose fingerprint is already active, pending or retry, leaves
+that row as it is, inserts the siblings, and returns how many rows it inserted.
+This differs from Go on purpose: there, and up to migration 36 here, one active
+job fails the whole INSERT with SQLSTATE 23505, which can keep the rest of a
+batch out of the queue (`docs/dev/rust-rewrite/spec/batch_queue.spock`). A
+processed or failed row does not block the same fingerprint from being queued
+again. The general strict producer still fails on a collision. It remains
 available for non-batch callers and tests, but the batch handler uses only the
-fixed migration-32 capability.
+fixed capability.
 
-The strict producer runs as its own database statement/transaction. This
-preserves Go's surprising parent/child boundary: child jobs may commit before
-the parent batch job is settled, and a later parent retry can then encounter
-the active-fingerprint constraint. A future Rust batch handler must therefore
-use a pool with at least two connections while `consume_one` retains the parent
+The insert runs as its own database statement/transaction. This preserves Go's
+surprising parent/child boundary: child jobs may commit before the parent batch
+job is settled. A parent that runs again then meets its own jobs, skips them, and
+settles as processed. The Rust batch handler must therefore use a pool with at least two connections while `consume_one` retains the parent
 row transaction, and it must materialize children immediately after each page
 instead of assigning every child the same `run_after` at final insertion.
 
@@ -131,10 +134,11 @@ The crate now exposes that select-plan-insert orchestration as a callable batch
 handler without registering any runtime consumer. It decodes one constructor-
 normalized payload, selects and plans each page, captures each child timestamp
 at that page boundary, captures the continuation timestamp after finalization,
-and then invokes the strict producer once. Zero `BatchSize` or `ChunkSize` is
+and then inserts the plan once. Zero `BatchSize` or `ChunkSize` is
 rejected fail-closed because every supported producer injects those defaults
 before persistence. Migration-backed tests pin chunk overshoot, job order,
-timestamps, active-fingerprint retry failure, and the empty-result no-op. An
+timestamps, a parent that runs again, a leftover job from an earlier batch, and
+the empty-result no-op. An
 activated production consumer remains deliberately absent, so this milestone
 cannot compete with the live Go `process_torrent_batch` worker.
 
@@ -158,9 +162,9 @@ shared serving image or wired into deployment automation. Its current shutdown
 path stops polling and drains the in-flight job through parent settlement; the
 migration-backed gate proves shutdown cannot cancel that handler. The 10-minute
 handler timeout still cancels work at its deadline. If a child committed first,
-it survives independently, the parent settles to retry, and the retry observes
-the strict SQLSTATE 23505 collision; this boundary is also migration-backed
-tested and preserves Go's independent child transaction semantics.
+it survives independently, the parent settles to retry, and the retry skips the
+jobs that are still active. The consumer test of this boundary uses the general
+strict producer, whose retry fails with SQLSTATE 23505.
 
 The PostgreSQL cleanup primitive now preserves Go's one-pass terminal-row
 predicate exactly: only `processed`/`failed` rows with
