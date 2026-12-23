@@ -1,7 +1,7 @@
 //! Migration-backed PostgreSQL gate for the Lane Q runtime.
 //!
 //! This test truncates queue, torrent, and content tables. It requires the exact
-//! disposable Goose-36 database name `bitmagnet_processor_writer_load_test`
+//! disposable, fully migrated database name `bitmagnet_processor_writer_load_test`
 //! and explicit invocation with `--ignored --test-threads=1`.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitmagnet_db::NEWEST_MIGRATION;
 use bitmagnet_queue::pg::MirrorBootstrap;
 use bitmagnet_queue::{
     fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome,
@@ -142,7 +143,7 @@ async fn connect() -> PgPool {
 /// hangs for as long as the lock is held. The jobs are untouched, and each is
 /// claimed and settled once the lock is gone.
 #[tokio::test]
-#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at disposable goose-36 PostgreSQL"]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
 async fn every_kind_of_claim_gives_up_on_a_held_lock() {
     const QUEUES: [&str; 4] = [
         "another_queue",
@@ -212,14 +213,14 @@ async fn every_kind_of_claim_gives_up_on_a_held_lock() {
     }
 }
 
-/// A known limit, shared with Go: one `process_torrent` job left over from an
-/// earlier batch, such as one that waits for its retry, fails the insert of a
-/// whole chunk. The batch job fails after its retries, and the other pages it
-/// selected are never queued. `known_limit_a_leftover_drops_the_rest` in
-/// `docs/dev/rust-rewrite/spec/batch_queue.spock` is the same history.
+/// One `process_torrent` job left over from an earlier batch, such as one that
+/// waits for its retry, must not keep the other pages of the next batch out of
+/// the queue. In Go it does:
+/// `TestKnownLimitALeftoverJobDropsTheRestOfABatch` is the same history, and
+/// `docs/dev/rust-rewrite/spec/batch_queue.spock` models both.
 #[tokio::test]
-#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at disposable goose-36 PostgreSQL"]
-async fn known_limit_a_leftover_job_drops_the_rest_of_a_batch() {
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
+async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
     let pool = connect().await;
     reset(&pool).await;
     let store = QueueStore::new(pool.clone());
@@ -290,21 +291,29 @@ async fn known_limit_a_leftover_job_drops_the_rest_of_a_batch() {
     .await
     .expect("process three of the four");
 
-    for attempt in 0..3 {
-        make_ready(&pool, "second").await;
-        let outcome = run_batch().await.expect("run the second batch");
-        match (attempt, &outcome) {
-            (0 | 1, ConsumeOutcome::RetryScheduled { job, .. })
-            | (2, ConsumeOutcome::Failed { job, .. }) => assert_eq!(job.id, "second"),
-            _ => panic!("attempt {attempt}: {outcome:?}"),
-        }
-    }
-    // The second request named four torrents, and three of them have no job.
-    assert_eq!(queued().await, hashes[2..3]);
+    make_ready(&pool, "second").await;
+    let second = run_batch().await.expect("run the second batch");
+    assert!(
+        matches!(&second, ConsumeOutcome::Processed { job, .. } if job.id == "second"),
+        "{second:?}"
+    );
+    // Every torrent of the second request has a job, and the leftover is still
+    // the one that waits for its retry.
+    assert_eq!(queued().await, hashes);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT payload->'InfoHashes'->>0 FROM queue_jobs \
+             WHERE queue = 'process_torrent' AND status = 'retry'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read the leftover"),
+        hashes[2..3]
+    );
 }
 
 #[tokio::test]
-#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at disposable goose-36 PostgreSQL"]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
 async fn queue_runtime_matches_go_contract() {
     let pool = connect().await;
     let store = QueueStore::new(pool.clone());
@@ -914,7 +923,8 @@ async fn queue_runtime_matches_go_contract() {
     assert!(clock.is_empty(), "handler must consume exactly three ticks");
     assert_eq!(batch_report.selected, 4);
     assert_eq!(batch_report.child_jobs, 2);
-    assert!(batch_report.continuation_inserted);
+    assert_eq!(batch_report.already_active, 0);
+    assert!(batch_report.continued);
     assert!(!batch_report.done);
     assert_eq!(
         batch_report.max_info_hash,
@@ -997,23 +1007,23 @@ async fn queue_runtime_matches_go_contract() {
         .await
         .unwrap();
     let mut retry_clock = VecDeque::from([child_one_at, child_two_at, continuation_at]);
-    let retry_error = store
+    let retry_report = store
         .handle_process_torrent_batch_payload_with_clock(&batch_payload, || {
             retry_clock.pop_front().expect("retry clock tick")
         })
         .await
-        .expect_err("active child fingerprints must reject parent retry");
-    let bitmagnet_queue::BatchHandleError::Queue(retry_error) = retry_error else {
-        panic!("expected strict producer failure");
-    };
-    assert_queue_database_code(retry_error, "23505");
+        .expect("a parent that runs again accepts the jobs it queued before");
+    assert_eq!(
+        (retry_report.child_jobs, retry_report.already_active),
+        (2, 3)
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*)::bigint FROM queue_jobs")
             .fetch_one(&pool)
             .await
             .unwrap(),
         count_before_retry,
-        "retry conflict must insert no siblings"
+        "the jobs are queued already"
     );
 
     reset(&pool).await;
@@ -1027,7 +1037,7 @@ async fn queue_runtime_matches_go_contract() {
         .expect("empty batch payload");
     assert_eq!(no_match.selected, 0);
     assert_eq!(no_match.child_jobs, 0);
-    assert!(!no_match.continuation_inserted);
+    assert!(!no_match.continued);
     assert!(no_match.done);
     assert_eq!(no_match_clock_calls, 0, "empty pages create no jobs");
     for invalid in [
@@ -1803,74 +1813,81 @@ async fn queue_runtime_matches_go_contract() {
         0
     );
 
-    // One native 23505 aborts every sibling in the capability's single INSERT.
-    let collision_payload = r#"{"raw": "collision"}"#;
-    sqlx::query(
-        "SELECT public.process_torrent_batch_enqueue_plan(\
-           ARRAY[$1]::text[], ARRAY[$2]::timestamptz[], ARRAY[4]::integer[], \
-           NULL, NULL, $2::timestamptz\
-         )",
-    )
-    .bind(collision_payload)
-    .bind(enqueue_created_at)
-    .execute(&batch_pool)
-    .await
-    .expect("seed active capability fingerprint");
-    let unique_payload = r#"{"raw":"unique-sibling"}"#;
-    let collision = sqlx::query(
-        "SELECT public.process_torrent_batch_enqueue_plan(\
-           ARRAY[$1, $2]::text[], ARRAY[$3, $3]::timestamptz[], \
-           ARRAY[10, 4]::integer[], NULL, NULL, $3::timestamptz\
-         )",
-    )
-    .bind(unique_payload)
-    .bind(collision_payload)
-    .bind(enqueue_created_at)
-    .execute(&batch_pool)
-    .await
-    .expect_err("active fingerprint collision must abort every sibling");
-    assert_database_code(collision, "23505");
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*)::bigint FROM queue_jobs WHERE fingerprint = $1",
+    // An active row, pending or retry, is skipped as it is, and its siblings
+    // are inserted. Only the rows that were inserted count.
+    let active_payload = r#"{"raw": "active"}"#;
+    let plan = |payloads: Vec<String>| {
+        let batch_pool = batch_pool.clone();
+        async move {
+            let rows = payloads.len();
+            sqlx::query_scalar::<_, i64>(
+                "SELECT public.process_torrent_batch_enqueue_plan(\
+                   $1::text[], $2::timestamptz[], $3::integer[], NULL, NULL, $4::timestamptz\
+                 )",
+            )
+            .bind(payloads)
+            .bind(vec![enqueue_created_at; rows])
+            .bind(vec![4_i32; rows])
+            .bind(enqueue_created_at)
+            .fetch_one(&batch_pool)
+            .await
+            .expect("enqueue a plan")
+        }
+    };
+    assert_eq!(plan(vec![active_payload.to_owned()]).await, 1);
+    for status in ["pending", "retry"] {
+        sqlx::query(
+            "UPDATE queue_jobs SET status = $1::queue_job_status, retries = 1, priority = 7 \
+             WHERE fingerprint = $2",
         )
-        .bind(fingerprint(PROCESS_TORRENT, unique_payload))
-        .fetch_one(&pool)
-        .await
-        .unwrap(),
-        0
-    );
-    sqlx::query("UPDATE queue_jobs SET status = 'retry'")
+        .bind(status)
+        .bind(fingerprint(PROCESS_TORRENT, active_payload))
         .execute(&pool)
         .await
-        .expect("make capability collision row retry");
-    let retry_collision = sqlx::query(
-        "SELECT public.process_torrent_batch_enqueue_plan(\
-           ARRAY[$1]::text[], ARRAY[$2]::timestamptz[], ARRAY[4]::integer[], \
-           NULL, NULL, $2::timestamptz\
-         )",
-    )
-    .bind(collision_payload)
-    .bind(enqueue_created_at)
-    .execute(&batch_pool)
-    .await
-    .expect_err("retry fingerprint remains active");
-    assert_database_code(retry_collision, "23505");
+        .expect("mark the active row");
+        let sibling = format!(r#"{{"raw":"beside-{status}"}}"#);
+        assert_eq!(
+            plan(vec![sibling.clone(), active_payload.to_owned()]).await,
+            1
+        );
+        let rows: Vec<(String, String, i32, i32)> = sqlx::query_as(
+            "SELECT fingerprint, status::text, retries, priority FROM queue_jobs \
+             WHERE fingerprint = ANY($1) ORDER BY priority",
+        )
+        .bind(vec![
+            fingerprint(PROCESS_TORRENT, &sibling),
+            fingerprint(PROCESS_TORRENT, active_payload),
+        ])
+        .fetch_all(&pool)
+        .await
+        .expect("read both rows");
+        assert_eq!(
+            rows,
+            [
+                (
+                    fingerprint(PROCESS_TORRENT, &sibling),
+                    "pending".to_owned(),
+                    0,
+                    4
+                ),
+                (
+                    fingerprint(PROCESS_TORRENT, active_payload),
+                    status.to_owned(),
+                    1,
+                    7
+                ),
+            ]
+        );
+    }
     sqlx::query("UPDATE queue_jobs SET status = 'processed'")
         .execute(&pool)
         .await
-        .expect("settle capability collision row");
-    sqlx::query(
-        "SELECT public.process_torrent_batch_enqueue_plan(\
-           ARRAY[$1]::text[], ARRAY[$2]::timestamptz[], ARRAY[4]::integer[], \
-           NULL, NULL, $2::timestamptz\
-         )",
-    )
-    .bind(collision_payload)
-    .bind(enqueue_created_at)
-    .execute(&batch_pool)
-    .await
-    .expect("processed fingerprint may be reused");
+        .expect("settle the active row");
+    assert_eq!(
+        plan(vec![active_payload.to_owned()]).await,
+        1,
+        "a processed fingerprint may be used again"
+    );
 
     reset(&pool).await;
     seed(
@@ -3045,7 +3062,7 @@ async fn queue_runtime_matches_go_contract() {
         .ingest_shadow_status_snapshot()
         .await
         .expect("read fixed shadow status through existing bounded SELECT grants");
-    assert_eq!(status.goose_version, 36);
+    assert_eq!(status.goose_version, NEWEST_MIGRATION);
     assert_eq!(status.pending, 1);
     assert_eq!(status.retry, 0);
     assert_eq!(status.failed, 0);
@@ -3058,7 +3075,9 @@ async fn queue_runtime_matches_go_contract() {
         .encode(&families, &mut encoded)
         .expect("encode minimally granted shadow metrics");
     let metrics_text = String::from_utf8(encoded).expect("Prometheus text is UTF-8");
-    assert!(metrics_text.contains("bitmagnet_ingest_shadow_goose_version 36"));
+    assert!(metrics_text.contains(&format!(
+        "bitmagnet_ingest_shadow_goose_version {NEWEST_MIGRATION}"
+    )));
     assert!(metrics_text.contains("bitmagnet_ingest_shadow_scratch_jobs{status=\"pending\"} 1"));
     assert!(metrics_text.contains("bitmagnet_ingest_shadow_scratch_jobs{status=\"retry\"} 0"));
     assert!(metrics_text.contains("bitmagnet_ingest_shadow_scratch_jobs{status=\"failed\"} 0"));
