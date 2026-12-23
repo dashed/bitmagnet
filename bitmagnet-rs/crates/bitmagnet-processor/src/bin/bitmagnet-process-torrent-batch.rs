@@ -75,7 +75,8 @@ async fn main() -> Result<()> {
                                 job_id = %job.id,
                                 selected = report.selected,
                                 child_jobs = report.child_jobs,
-                                continuation_inserted = report.continuation_inserted,
+                                already_active = report.already_active,
+                                continued = report.continued,
                                 max_info_hash = %report.max_info_hash.to_hex(),
                                 done = report.done,
                                 "Rust batch job planned and enqueued"

@@ -3,7 +3,7 @@
 //!
 //! The graph-admission gates deliberately stop before any worker is polled. The
 //! writer gates exercise the concrete six-stage transaction and delete their
-//! keyed fixtures on success. Point this suite only at a disposable Goose-36
+//! keyed fixtures on success. Point this suite only at a disposable fully migrated
 //! database and invoke it explicitly with `--ignored --test-threads=1`.
 
 use std::future::ready;
@@ -13,7 +13,7 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bitmagnet_blocking::BlockingFinalizeOutcome;
-use bitmagnet_db::{GooseHeadMismatch, PgPool};
+use bitmagnet_db::{GooseHeadMismatch, PgPool, NEWEST_MIGRATION};
 use bitmagnet_dht::{DhtRuntimeExit, Id20};
 use bitmagnet_dht_crawler::{
     DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtCrawlerPipelineExit,
@@ -50,7 +50,7 @@ async fn connect_disposable_database() -> PgPool {
         .unwrap_or_else(|_| panic!("{TEST_DATABASE_URL} must be set for ignored gate"));
     let pool = PgPool::connect(&database_url)
         .await
-        .expect("connect disposable Goose-36 PostgreSQL");
+        .expect("connect to a disposable, fully migrated PostgreSQL");
     let database_name = sqlx::query_scalar::<_, String>("SELECT current_database()")
         .fetch_one(&pool)
         .await
@@ -221,14 +221,15 @@ async fn keyed_count(pool: &PgPool, table: &str, info_hash: Id20) -> i64 {
 }
 
 #[tokio::test]
-#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL pointing at disposable Goose-36 PostgreSQL"]
-async fn writer_graph_admits_goose_36_and_drains_without_writes() {
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
+async fn writer_graph_admits_the_newest_schema_and_drains_without_writes() {
     let pool = connect_disposable_database().await;
     let before = writer_table_counts(&pool).await;
 
-    let (supervisor, handles) = DhtCrawlerPipelineSupervisor::start(writer_projection(36), &pool)
-        .await
-        .expect("Goose-36 admits the complete taskless writer graph");
+    let (supervisor, handles) =
+        DhtCrawlerPipelineSupervisor::start(writer_projection(NEWEST_MIGRATION), &pool)
+            .await
+            .expect("the newest schema admits the complete taskless writer graph");
     let local_addr = supervisor.local_addr();
     drop(handles);
 
@@ -254,7 +255,7 @@ async fn writer_graph_admits_goose_36_and_drains_without_writes() {
 }
 
 #[tokio::test]
-#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL pointing at disposable Goose-36 PostgreSQL"]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
 async fn writer_graph_rejects_goose_35_without_writes_or_a_bound_runtime() {
     let pool = connect_disposable_database().await;
     let before = writer_table_counts(&pool).await;
@@ -262,7 +263,7 @@ async fn writer_graph_rejects_goose_35_without_writes_or_a_bound_runtime() {
     let error = match DhtCrawlerPipelineSupervisor::start(writer_projection(35), &pool).await {
         Ok((supervisor, handles)) => {
             drop((supervisor, handles));
-            panic!("Goose-35 requirement must not admit a Goose-36 database");
+            panic!("Goose-35 requirement must not admit a newer database");
         }
         Err(error) => error,
     };
@@ -270,7 +271,7 @@ async fn writer_graph_rejects_goose_35_without_writes_or_a_bound_runtime() {
         &error,
         DhtCrawlerPipelineStartError::GooseHead(GooseHeadMismatch::Unexpected {
             required: 35,
-            actual: 36,
+            actual: NEWEST_MIGRATION,
         })
     ));
     assert_eq!(error.bound_addr(), None);
@@ -280,7 +281,7 @@ async fn writer_graph_rejects_goose_35_without_writes_or_a_bound_runtime() {
 }
 
 #[tokio::test]
-#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL pointing at disposable Goose-36 PostgreSQL"]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
 async fn torrent_writer_commits_all_six_stages_with_shadow_queue_identity() {
     let pool = connect_disposable_database().await;
     let info_hash = unique_fixture_id();
@@ -331,7 +332,7 @@ async fn torrent_writer_commits_all_six_stages_with_shadow_queue_identity() {
 }
 
 #[tokio::test]
-#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL pointing at disposable Goose-36 PostgreSQL"]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
 async fn shadow_fingerprint_collision_rolls_back_every_preceding_stage() {
     let pool = connect_disposable_database().await;
     let info_hash = unique_fixture_id();

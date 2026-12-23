@@ -38,7 +38,7 @@ pub use deleted::{prune_deleted_torrents, read_deleted_torrents};
 pub use error::{DbError, Result};
 pub use goose::{
     assert_goose_applied_head, read_goose_applied_head, GooseAppliedHead, GooseHeadMismatch,
-    GOOSE_VERSION_HISTORY_SQL,
+    GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
 };
 pub use pool::{connect, ping};
 pub use stream::{

@@ -25,7 +25,7 @@ use bitmagnet_graphql::{
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
 
-const EXPECTED_GOOSE_VERSION: i64 = 36;
+const EXPECTED_GOOSE_VERSION: i64 = bitmagnet_db::NEWEST_MIGRATION;
 const READER_ROLE: &str = "bitmagnet_graphql_full_reader_ci";
 const HASH_ONE: &str = "0000000000000000000000000000000000000001";
 const HASH_TWO: &str = "0000000000000000000000000000000000000002";
@@ -65,7 +65,7 @@ async fn full_router_uses_one_exact_reader_without_mutation() {
 
     let head = admit_pg(&pool, EXPECTED_GOOSE_VERSION)
         .await
-        .expect("Goose 36 database is admitted");
+        .expect("a fully migrated database is admitted");
     assert_eq!(head.version, EXPECTED_GOOSE_VERSION);
     assert!(matches!(
         admit_pg(&pool, EXPECTED_GOOSE_VERSION - 1).await,
@@ -525,7 +525,9 @@ async fn assert_goose_mismatch_precedes_listener_bind(dsn: &str) {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Goose migration head is 36; required version 35"),
+        stderr.contains(&format!(
+            "Goose migration head is {EXPECTED_GOOSE_VERSION}; required version 35"
+        )),
         "typed Goose mismatch must be the process failure: {stderr}"
     );
     assert!(
@@ -546,5 +548,5 @@ async fn mismatch_process(dsn: &str, listen_addr: &str) -> Output {
         .arg((EXPECTED_GOOSE_VERSION - 1).to_string())
         .output()
         .await
-        .expect("run GraphQL binary against Goose 36")
+        .expect("run GraphQL binary against the newest schema")
 }

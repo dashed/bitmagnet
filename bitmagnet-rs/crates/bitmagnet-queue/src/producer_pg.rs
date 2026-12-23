@@ -166,11 +166,12 @@ impl QueueStore {
     }
 
     /// Insert the closed output shape of one `process_torrent_batch` plan
-    /// through migration 32's fixed-queue capability.
-    pub(crate) async fn insert_process_torrent_batch_plan_strict(
+    /// through migration 32's fixed-queue capability, and return how many jobs
+    /// it inserted. Since migration 37 it skips a job that is already active.
+    pub(crate) async fn insert_process_torrent_batch_plan(
         &self,
         jobs: &[PreparedQueueJob],
-    ) -> Result<(), QueuePgError> {
+    ) -> Result<u64, QueuePgError> {
         let mut child_payloads = Vec::new();
         let mut child_run_afters = Vec::new();
         let mut child_priorities = Vec::new();
@@ -233,12 +234,14 @@ impl QueueStore {
         .bind(Utc::now())
         .fetch_one(self.pool())
         .await?;
-        if usize::try_from(inserted).ok() != Some(jobs.len()) {
-            return Err(QueuePgError::InvalidProducerJob(
+        match u64::try_from(inserted) {
+            Ok(inserted) if usize::try_from(inserted).is_ok_and(|n| n <= jobs.len()) => {
+                Ok(inserted)
+            }
+            _ => Err(QueuePgError::InvalidProducerJob(
                 "batch capability inserted an unexpected row count",
-            ));
+            )),
         }
-        Ok(())
     }
 
     /// Insert constructed jobs in one atomic statement without conflict suppression.
