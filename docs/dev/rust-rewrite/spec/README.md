@@ -20,6 +20,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
+| `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust, until a flush of the blocking filter fails. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
@@ -439,6 +440,53 @@ It found that the worker beside Go forgot the oldest entry of a full exclusion l
 once, so with more refused jobs than the list holds it claimed them in a loop. The shortest case is
 two refused jobs and a list of one.
 
+## A commit whose reply is lost
+
+A `process_torrent` job in the Rust worker has up to four commits, each on its own. If the
+connection breaks at one of them, the worker can't know whether PostgreSQL committed. It treats
+both cases as a failure, so the job runs again, or its claim ends as PostgreSQL left it. Each commit
+can be repeated, so every torrent of the job is still written, deleted or named by a job:
+
+| Commit | If it failed | If it succeeded and the reply was lost |
+| --- | --- | --- |
+| Publish the retry job for missing torrents | The job runs again and publishes it | The job runs again, and its insert skips the retry job if that is still active |
+| Write the filter of blocked torrents, which also deletes them | The job runs again. The hashes stay in memory for the next flush | The same, but the torrents are gone |
+| Persist the other torrents | The job runs again and writes them | The job runs again and writes the same |
+| Settle the job | The claim rolls back, and the job runs again | The job has settled |
+
+What can be left over:
+
+- **A failed job for a deleted torrent.** A job that runs again after it deleted a torrent finds it
+  missing, and publishes a retry job for it, which fails after its three runs. If the job has nothing
+  else to write, it fails itself. `known_limit_a_deleted_torrent_fails` is this case. Go deletes before
+  it settles too.
+- **A second retry job.** If the first one has ended when the job runs again, another is published.
+- **Used-up runs.** A fault before the settle costs the job one of its three runs. After three, a good
+  job is `failed`. Its row names the torrents until the queue deletes it, after 7 days.
+- **A second deletion, which can take a torrent that should stay.** After the filter's lost reply the
+  worker still has the hashes, and its next flush deletes those torrents again. If an import has
+  brought one back by then, under a name that the classifier keeps, it is deleted all the same.
+  `known_limit_the_real_worker_deletes_again` shows this on the real worker. A flush that fails has
+  [the same limit](#driving-the-real-worker-through-deletions).
+
+`drive-lost-replies.sh` has the real sole worker take the steps that `spock test` picks. A proxy
+between it and PostgreSQL holds each commit and lets it succeed, roll back or succeed unheard. A step
+can also drop the worker and start another. After each step the database must be as the model says.
+Each end of each commit is an action of its own, so the test fails if one was never taken.
+
+```sh
+BITMAGNET_PROCESSOR_TEST_DATABASE_URL=postgres://… \
+  spock test docs/dev/rust-rewrite/spec/lost_replies.spock
+```
+
+The `bug_` tests have the proxy make a sound worker look broken: one that takes silence for success,
+and one that takes every success for silence. `each_commit_can_fail_or_go_unheard` in
+`worker_pg/lost_replies.rs` does each case once with TMDB content and a tag, and compares all rows
+with a run in which nothing went wrong. There, the `observer` of
+[the commit recorder](#checking-each-commit-of-the-worker) says which transactions really committed,
+and it must agree with the proxy. The recorder's `reader` isn't used, since it doesn't cover
+deletions.
+
 ## An import stream
 
 `POST /import` reads items and saves them in groups of 100, each with one job. This part exists only
@@ -734,6 +782,10 @@ longer needed. The model has two limits to keep in mind:
 - `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
+- `lost_replies.spock` has one worker, and one job that a producer queued. Its connections break at a
+  commit, and the server notices at once. If the network fails without closing them, PostgreSQL keeps
+  the locks until it notices, which isn't tested. No torrent changes while a job runs, so the second
+  look before a deletion never refuses one here. `delete_jobs.spock` has that.
 - `import_stream.spock` has two sources with two torrents each and groups of two, and one fault, which
   strikes after the sources are written. It leaves out a commit whose answer is lost
   ([#52](https://github.com/dashed/bitmagnet/issues/52)): such a group is reported as failed and may be

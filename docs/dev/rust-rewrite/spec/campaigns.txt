@@ -109,6 +109,16 @@ model delete_jobs::driven_without_a_flush                                 ok
 model delete_jobs::driven_as_before                                       ok
 model delete_jobs::driven_without_a_second_look                           ok
 
+model lost_replies::lost_replies                                          ok
+model lost_replies::jobs_end_once_faults_stop                             ok
+model lost_replies::bug_takes_silence_for_success                         invariant State::nothing_is_lost
+model lost_replies::bug_takes_success_for_silence                         invariant State::no_run_fails_for_nothing
+model lost_replies::known_limit_a_deleted_torrent_fails                   invariant State::no_deleted_torrent_fails
+model lost_replies::without_a_fault_no_deleted_torrent_fails              ok
+model lost_replies::known_limit_a_lost_flush_deletes_again                invariant State::only_banned_torrents_are_deleted
+model lost_replies::takes_silence_for_success                             ok
+model lost_replies::takes_success_for_silence                             ok
+
 model index_follow::pages                                                 ok
 model index_follow::one_torrent                                           ok
 model index_follow::bug_refuses_a_large_window                            property State::the_index_catches_up
@@ -197,6 +207,14 @@ driver delete_jobs::bug_needs_a_neighbour                         diverges
 driver delete_jobs::is_not_as_before                              diverges
 driver delete_jobs::looks_twice                                   diverges
 driver delete_jobs::known_limit_the_real_worker_deletes_later     invariant(State::deletes_what_it_read)
+
+driver lost_replies::real_worker                                  ok in 54 runs
+driver lost_replies::known_limit_the_real_worker_deletes_again    invariant(State::only_banned_torrents_are_deleted)
+driver lost_replies::bug_real_worker_takes_silence_for_success    diverges
+driver lost_replies::bug_real_worker_takes_success_for_silence    diverges
+driver lost_replies::bug_a_failed_commit_is_there                 diverges
+driver lost_replies::forgets_no_retry                             diverges
+driver lost_replies::believes_a_reply                             diverges
 
 driver index_follow::main_follower                                ok in 40 runs
 driver index_follow::main_follower_longer                         ok in 40 runs
@@ -293,6 +311,9 @@ test worker_pg::deletes::a_failed_deletion_is_tried_again_and_then_reported  ok
 test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
+test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
+# This one does nothing here. The `driver lost_replies::` lines above are for what it does with spock.
+test worker_pg::lost_replies::drive  ok
 
 test reader::a_good_run_conforms                                                      ok
 test reader::each_refusal_has_its_own_reason                                          ok

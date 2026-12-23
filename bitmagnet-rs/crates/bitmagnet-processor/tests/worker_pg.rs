@@ -41,10 +41,14 @@ use sqlx::{PgPool, Row};
 
 #[path = "worker_pg/beside_go.rs"]
 mod beside_go;
+#[path = "worker_pg/commit_proxy.rs"]
+mod commit_proxy;
 #[path = "worker_pg/committed_effects.rs"]
 mod committed_effects;
 #[path = "worker_pg/deletes.rs"]
 mod deletes;
+#[path = "worker_pg/lost_replies.rs"]
+mod lost_replies;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
 
