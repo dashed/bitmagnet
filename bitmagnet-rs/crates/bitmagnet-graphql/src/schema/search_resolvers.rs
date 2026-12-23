@@ -352,8 +352,8 @@ fn resolved_filter(input: &TorrentContentSearchQueryInput) -> Result<Option<Crit
     let mut criteria = Vec::new();
     if let Some(facets) = input.facets.value() {
         if let Some(size) = facets.size_range.value() {
-            let min = optional_i64(&size.min);
-            let max = optional_i64(&size.max);
+            let min = size.min.value().copied();
+            let max = size.max.value().copied();
             if min.is_some() || max.is_some() {
                 criteria.push(Criteria::SizeRange { min, max });
             }
@@ -555,10 +555,6 @@ fn optional_nonnegative_u32(value: &MaybeUndefined<i32>, field: &str) -> Result<
         .transpose()
 }
 
-fn optional_i64(value: &MaybeUndefined<i32>) -> Option<i64> {
-    value.value().copied().map(i64::from)
-}
-
 fn normalize_file_search_input(input: FileSearchInput) -> Result<FileSearchRequest> {
     let query = cap_chars(
         input
@@ -660,7 +656,7 @@ fn normalize_typeahead_input(input: PathTypeaheadInput) -> Result<FilePathTypeah
     })
 }
 
-fn optional_nonnegative_u64(value: &MaybeUndefined<i32>, field: &str) -> Result<Option<u64>> {
+fn optional_nonnegative_u64(value: &MaybeUndefined<i64>, field: &str) -> Result<Option<u64>> {
     value
         .value()
         .map(|value| {
@@ -1585,6 +1581,38 @@ mod tests {
         build: SearchBuildConfig,
     ) -> Result<SearchPlan> {
         Ok(torrent_query(input)?.plan(build))
+    }
+
+    /// Reads an input as a request would give it.
+    fn parse_input<T: async_graphql::InputType>(value: serde_json::Value) -> T {
+        let value = async_graphql::Value::from_json(value).expect("a GraphQL value");
+        T::parse(Some(value)).unwrap_or_else(|error| {
+            panic!("{}", error.into_server_error(async_graphql::Pos::default()))
+        })
+    }
+
+    #[test]
+    fn a_size_filter_takes_more_than_two_gibibytes() {
+        const TWO_GIB: i64 = 1 << 31;
+        for size in [TWO_GIB - 1, TWO_GIB, 5_000_000_000_000, i64::MAX] {
+            let input = parse_input::<TorrentContentSearchQueryInput>(serde_json::json!({
+                "facets": { "sizeRange": { "min": size, "max": size } }
+            }));
+            assert_eq!(
+                torrent_query(&input).unwrap().filter,
+                Some(Criteria::SizeRange {
+                    min: Some(size),
+                    max: Some(size),
+                })
+            );
+
+            let sizes = serde_json::json!({ "minSize": size, "maxSize": size });
+            let files = normalize_file_search_input(parse_input(sizes.clone())).unwrap();
+            let facets = normalize_file_facets_input(parse_input(sizes)).unwrap();
+            let size = u64::try_from(size).unwrap();
+            assert_eq!((files.min_size, files.max_size), (size, size));
+            assert_eq!((facets.min_size, facets.max_size), (size, size));
+        }
     }
 
     fn empty_search_input() -> TorrentContentSearchQueryInput {
