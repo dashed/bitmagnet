@@ -20,6 +20,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? | Yes, while both skip locked rows |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | **No,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
+| `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 
 ## What the broken variants show
 
@@ -225,6 +226,70 @@ It found that the worker beside Go forgot the oldest entry of a full exclusion l
 once, so with more refused jobs than the list holds it claimed them in a loop. The shortest case is
 two refused jobs and a list of one.
 
+## The followers of the search indexes
+
+The two Tantivy servers, `bitmagnet-search` and `bitmagnet-pathsearch`, follow PostgreSQL with one
+loop (`bitmagnet-search/src/follow.rs`). Its watermark is a time in a file, and promises that the
+index has every change up to then. Only `Follower::follow_window` moves it: it reads the rows of a
+window that name changed torrents, in pages by time and hash, and has the index rebuild each page's
+torrents from what PostgreSQL holds now. When no page is left, the watermark moves.
+
+Before, a window with more deletions than the read limit was refused and tried again, forever. The
+path server had a loop of its own, which did so at exactly the limit.
+
+`index_follow.spock` has the changes, the windows and the pages. Its `bug_` models show why the parts
+are needed:
+
+| Design | What breaks |
+| --- | --- |
+| A window with more deletions than a page is refused | The index never catches up |
+| Such a window is cut to its first page | The other deletions are never applied |
+| The next page starts after a time, not after a row | Deletions with the same time are skipped |
+| A deletion row removes documents without a look at PostgreSQL | A torrent that came back is not found |
+| The watermark moves before the pages are in the index | An error or a kill in between loses them |
+| A new row in `torrent_contents` is not a change | A late classification never reaches the index |
+
+`index_follow/IndexFollow.tla` has the loop: errors, lost answers, a kill at any step, a restart, a
+watermark file that cannot be read, and an operator who sets it back. Its header lists who writes
+each variable in the code.
+
+```sh
+docs/dev/rust-rewrite/spec/index_follow/check.sh
+```
+
+### Driving the real followers
+
+`bitmagnet-search/tests/follow_pg` runs the real loop on PostgreSQL, with an index on disk:
+
+- `loop_pg` runs the loop as the servers do, with a limit of two, over two ticks and a restart.
+- `histories` has Ephyra pick changes with equal times, errors, lost answers, kills and restarts. After
+  each tick, a search must find what PostgreSQL has for every torrent that the watermark covers. At
+  the end, both indexes must equal the ones that the real backfills build from nothing.
+- `loop_model` records what the loop does with a generated backlog, and asks Everystate whether
+  `IndexFollowTrace.tla` allows it. Four altered runs must be refused at the altered step.
+- `cases` has the limits below, and what an operator does about them.
+
+```sh
+BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable' \
+  cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
+```
+
+`EPHYRA_SEED` picks other histories, and `BITMAGNET_SEARCH_HISTORIES` sets how many.
+
+### Limits, and a lagging index
+
+- **A commit later than the lag** (30 seconds) is missed until the torrent changes again. A row has
+  the time at which its transaction began, so this includes a deletion that takes longer than that.
+- **A deletion that is pruned before a follower reads it** leaves its documents in that index.
+  `bitmagnet-parquet merge-base` prunes, and does not look at the followers' watermarks.
+- **A change to `content` alone,** such as a new title, is not followed.
+
+`search_follow_watermark_age_seconds` shows the main index's lag, and both health checks have the
+watermark. A backlog drains by itself. To apply changes again, stop the server and write an older
+time into the watermark file: that costs a read and a commit per page. If deletions since then have
+been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
+watermark from which the server goes on.
+
 ## Comparing whole jobs with Go
 
 The models say who runs a job and when. What a job writes has no model, because there Go's own code
@@ -290,5 +355,8 @@ longer needed. The model has two limits to keep in mind:
 - `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
+- `index_follow.spock` has three torrents with three changes and one failure, or one torrent with five
+  changes and two failures, on a clock of six ticks. PostgreSQL can change between two pages
+  of a window, as in the code. `IndexFollow.tla` has up to three windows of up to three pages.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
   made up. It generates no job of more than three torrents, and only short file lists.

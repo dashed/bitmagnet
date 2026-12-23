@@ -1151,6 +1151,19 @@ jobs:
           npm install --global spock-cli@0.18.0
           spock check docs/dev/rust-rewrite/spec
           docs/dev/rust-rewrite/spec/check-traces.sh "$RUNNER_TEMP/spock-traces"
+      # follow_pg empties its database, runs the real backfills, and asks everystate
+      # whether the model allows each run of the loop.
+      - name: Run the search index followers on PostgreSQL, and check the model of their loop
+        working-directory: ${{ github.workspace }}
+        env:
+          BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
+        run: |
+          docs/dev/rust-rewrite/spec/index_follow/check.sh
+          psql -X "$POSTGRES_DSN" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE bitmagnet_search_follow_test'
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+            "$BITMAGNET_SEARCH_TEST_DATABASE_URL" up
+          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
       - name: Run the Go queue's PostgreSQL tests, and drive it and the Rust worker through their Spock models
         working-directory: ${{ github.workspace }}
         run: |

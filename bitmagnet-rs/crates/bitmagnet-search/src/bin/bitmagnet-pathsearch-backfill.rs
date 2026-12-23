@@ -238,7 +238,6 @@ where
 mod tests {
     use super::{run, Args};
     use bitmagnet_search::pathsearch::index::{open_or_create, reader};
-    use bitmagnet_search::pathsearch::watermark::read_watermark;
 
     /// End-to-end against a live PostgreSQL: a small capped path-bag backfill
     /// must open a fresh index, page through `torrents` + `files_data` blobs,
