@@ -2,6 +2,9 @@
 
 Build commands, workflow and code style are in [CLAUDE.md](CLAUDE.md).
 
+`alberto/my-fork` is the main branch. Open every pull request against it in `dashed/bitmagnet`, and
+none in the original project. [FORK_WORKFLOW.md](FORK_WORKFLOW.md) has the steps.
+
 ## Engineering principles
 
 ### Architecture
