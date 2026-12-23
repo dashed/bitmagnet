@@ -6,7 +6,7 @@
 
 use bitmagnet_blocking::input_versions;
 use bitmagnet_bloom::{StableBloomFilter, StableBloomGeometry};
-use bitmagnet_processor::{BlockingManager, BoxError, DeleteTarget};
+use bitmagnet_processor::{BlockingFailure, BlockingManager, BoxError, DeleteTarget};
 use ephyra::prelude::*;
 use ephyra::{gens, TestResult};
 use futures::future::BoxFuture;
@@ -682,6 +682,61 @@ async fn a_flush_looks_at_what_was_committed_while_it_ran() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A worker's role can have few rights. PostgreSQL asks for `UPDATE` on a column of a
+/// table to lock its rows, though the flush updates neither of these two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_flush_needs_update_on_one_column_of_torrents_and_of_their_hints() {
+    let pool = connect().await;
+    seed_with_doomed(&pool).await;
+    // The filter is there, and the role doesn't own it.
+    waiting_manager(&pool).await;
+    let probe = probe_role_pool(
+        &pool,
+        &[
+            "GRANT SELECT, DELETE, UPDATE (updated_at) ON torrents TO bitmagnet_blocking_probe",
+            "GRANT SELECT, UPDATE (updated_at) ON torrent_hints TO bitmagnet_blocking_probe",
+            // The worker writes these two for other reasons.
+            "GRANT SELECT, UPDATE ON torrent_contents TO bitmagnet_blocking_probe",
+            "GRANT SELECT, INSERT, UPDATE ON deleted_torrents TO bitmagnet_blocking_probe",
+            "GRANT SELECT ON bloom_filters TO bitmagnet_blocking_probe",
+        ],
+    )
+    .await;
+    grant_the_filter(&pool).await;
+    let manager = waiting_manager(&probe).await;
+    let doomed = target(&pool, HASH_DOOMED).await;
+    manager.delete(&[doomed]).await.expect("let it wait");
+
+    for (table, revoke, grant) in [
+        (
+            "torrents",
+            "REVOKE UPDATE (updated_at) ON torrents FROM bitmagnet_blocking_probe",
+            "GRANT UPDATE (updated_at) ON torrents TO bitmagnet_blocking_probe",
+        ),
+        (
+            "torrent_hints",
+            "REVOKE UPDATE (updated_at) ON torrent_hints FROM bitmagnet_blocking_probe",
+            "GRANT UPDATE (updated_at) ON torrent_hints TO bitmagnet_blocking_probe",
+        ),
+    ] {
+        sqlx::query(revoke).execute(&pool).await.expect("revoke it");
+        let error = manager.finalize().await.expect_err("a flush without it");
+        sqlx::query(grant).execute(&pool).await.expect("grant it");
+        let failure = BlockingFailure::of_flush(&error);
+        assert_eq!(failure.sqlstate.as_deref(), Some("42501"), "{failure:?}");
+        let denied = format!("permission denied for table {table}");
+        assert!(failure.error.ends_with(&denied), "{failure:?}");
+        assert_eq!(left(HASH_DOOMED).await, kept(1), "{table}");
+    }
+
+    // The hash was kept, and with both rights the flush does the rest.
+    manager.finalize().await.expect("flush");
+    assert_eq!(left(HASH_DOOMED).await, DELETED);
+    probe.close().await;
+    drop_probe_role(&pool).await;
 }
 
 /// Each of these holds a row of the torrent's when the flush starts, and then needs the

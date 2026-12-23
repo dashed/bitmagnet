@@ -1947,9 +1947,10 @@ writer of an association or a hint leaves the torrent's row as it was. So a comp
 one statement would miss a classification that it had just waited for. The torrent is
 locked last because the workers and the importer also come to it last, by a foreign key.
 
-PostgreSQL asks for `UPDATE` to lock a row. So the worker's role needs it on `torrents`
-and `torrent_hints`, which nothing in the worker asked for before. Without it, every job that
-deletes fails with `permission denied`.
+To lock a row, PostgreSQL asks for `UPDATE` on at least one column of its table. So the
+worker's role needs that on `torrents` and on `torrent_hints`, which nothing in the worker
+asked for before. `GRANT UPDATE (updated_at)` is enough. Without it, every job that deletes
+fails with `permission denied`.
 
 Go's manager, and the worker before this, deleted and blocked whatever had the hash by
 then. `BlockingManager::block`, which takes a bare hash, still does. `torrent.delete`

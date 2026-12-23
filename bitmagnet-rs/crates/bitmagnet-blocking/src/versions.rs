@@ -92,9 +92,9 @@ pub async fn input_versions(
 /// which also sees one that came back in the meantime.
 ///
 /// It waits for whoever is writing one of them. It needs `READ COMMITTED`,
-/// `DELETE` on `torrents`, and `SELECT` and `UPDATE` on `torrents`,
-/// `torrent_hints` and `torrent_contents`: PostgreSQL asks for `UPDATE` to lock
-/// a row.
+/// `DELETE` on `torrents`, and on `torrents`, `torrent_hints` and
+/// `torrent_contents` both `SELECT` and `UPDATE` on at least one column, which
+/// PostgreSQL asks for to lock a row.
 pub async fn delete_unchanged(
     transaction: &mut Transaction<'_, Postgres>,
     targets: &[DeleteTarget],

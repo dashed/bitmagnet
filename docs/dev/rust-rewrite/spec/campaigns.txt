@@ -320,6 +320,7 @@ test worker_pg::deletes::a_torrent_that_comes_back_never_has_a_version_from_befo
 test worker_pg::deletes::a_waiting_deletion_spares_a_torrent_that_was_written_since  ok
 test worker_pg::deletes::a_flush_looks_at_what_was_committed_while_it_ran  ok
 test worker_pg::deletes::a_flush_does_not_deadlock_with_another_writer_of_the_torrent  ok
+test worker_pg::deletes::a_flush_needs_update_on_one_column_of_torrents_and_of_their_hints  ok
 test worker_pg::deletes::a_hash_that_was_blocked_for_itself_goes_whatever_it_is  ok
 test worker_pg::deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok

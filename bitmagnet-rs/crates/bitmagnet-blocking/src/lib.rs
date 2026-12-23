@@ -97,7 +97,8 @@ pub enum BlockingStoreOp {
     Transaction,
     /// `DELETE FROM torrents`, including its `deleted_torrents` audit trigger,
     /// and for a classified torrent the row locks before it, which need
-    /// `UPDATE` on `torrents`, `torrent_hints` and `torrent_contents`.
+    /// `UPDATE` on at least one column of `torrents`, `torrent_hints` and
+    /// `torrent_contents`.
     DeleteTorrents,
     /// Locking, reading, or rewriting the `blocked_torrents` filter: its
     /// `bloom_filters` row and its large object.
