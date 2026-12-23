@@ -17,6 +17,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_ownership.spock` | Does some consumer settle every kind of job through the rollout and back, in any order the guards allow? | Yes, once a rejected TMDB key is replaced |
 | `sole_settlement.spock` | Can carving, splitting, a retry or a crash lose a torrent, or fail a good one? | No, with 3 torrents and up to 2 crashes |
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
+| `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? | Yes, while both skip locked rows |
 
 ## What the broken variants show
 
@@ -28,6 +29,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
   `ON CONFLICT DO NOTHING` skips the insert and the torrent is lost. Such a job must fail instead.
 - **A standby that ignores the lag, or a claim that ignores row locks:** Go takes jobs the worker
   should have, or is working on.
+- **Either side claiming a row the other has locked:** both work on the job, and it settles twice.
 - **Publishing the retry job after the settle:** a crash between the two loses the carved torrents.
 
 ## Checking the real worker
@@ -60,6 +62,27 @@ POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disab
 The driver moves `run_after` back instead of waiting, and a tick is 5 minutes, so the default lag of
 15 minutes is 3 ticks. The `bug_` tests break the lag and the worker's lock on purpose and must fail.
 CI runs this in the PostgreSQL job.
+
+## Driving both real workers together
+
+`both_workers.spock` is the queue as production runs it. For each step that `spock test` picks,
+`drive-both-workers.sh` has one of the two real workers take it, on the same PostgreSQL database:
+
+- **Go:** `handleJob` with the real `process_torrent` handler, processor and classifier.
+- **Rust:** `ProcessTorrentWorker::run_once` in a process of its own
+  (`tests/worker_pg/beside_go.rs`).
+
+Neither worker's code is changed for this. Go waits before its handler starts, and Rust waits where
+the classifier first asks for content, so both can be in the middle of a job at once. From there a
+step can let the job end, let it fail, cut the claim's connection, or kill the Rust process with
+SIGKILL.
+
+After every step the database must match the model. The driver asks PostgreSQL which rows are locked,
+which torrents have their content row, and each job's status, retries and `run_after`. Only two
+things come from the workers: which of them settled a job, and which jobs the worker has refused.
+
+The `bug_` tests misconfigure one side and must fail. They mean something only when `both_workers`
+passes in the same run, because a broken worker fails all four.
 
 ## The worker's loop
 
@@ -159,9 +182,13 @@ longer needed. The model has two limits to keep in mind:
 ## What the models leave out
 
 - `spock check` checks the design, not the code. The recorded runs check the Rust worker, but only
-  on the cases those tests set up. The driven runs check how Go claims and settles jobs, not what
-  its handlers do, and the worker beside it is a stand-in that takes the same row locks.
-- Only `queue_standby.spock` has time, in whole ticks. Whether 15 minutes is the right lag is not
+  on the cases those tests set up. In `queue_standby.spock` the worker beside Go is a stand-in that
+  takes the same row locks.
+- `both_workers.spock` has three jobs of one torrent each, no two for the same torrent. Its driven
+  runs interleave whole steps: a claim, the work and a settle. TMDB knows no title there, and "down"
+  is an error that the driver returns. In the model, a worker that hangs keeps its job locked. Its
+  10-minute job timeout, which the model leaves out, ends that.
+- Only the two queue models have time, in whole ticks. Whether 15 minutes is the right lag is not
   modelled.
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist never
   fails, and there is one worker and no Go beside it.
