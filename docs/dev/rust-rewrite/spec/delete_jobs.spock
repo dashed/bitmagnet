@@ -379,28 +379,27 @@ impl State {
         }
     }
 
-    // The way to a good torrent that a waiting hash could delete: a deletion fails, its torrent
-    // becomes another one, which is classified, and then comes a flush. `next` allows this too, but
-    // random runs seldom come across it.
-    action next_after_a_failed_commit(self) -> State {
-        let has_failed = self.failed_commits == FAILED_COMMITS;
+    // The way to a good torrent that a flush could delete: hashes wait, with or without a failure,
+    // one of their torrents changes, may be classified, and then comes the flush. `next` allows
+    // this too, but random runs seldom come across it.
+    action next_to_a_late_flush(self) -> State {
         any {
             self.work(),
-            any t: Torrent {
+            any job in {t for t: Torrent}.subsets() {
                 {
-                    require self.torrent[t] == (if has_failed { Plain } else { Banned });
-                    self.enqueue({t})
+                    require all t in job {
+                        if self.buffer == {} { self.torrent[t] == Banned } else { t in self.stale }
+                    };
+                    self.enqueue(job)
                 }
             },
-            any t: Torrent {
-                {
-                    require has_failed;
-                    self.change(t, Plain)
-                }
+            any t in self.buffer,
+            kind in {Banned, Plain} {
+                self.change(t, kind)
             },
             self.fail_to_write(),
             {
-                require self.classified != {};
+                require self.stale != {};
                 self.flush()
             },
         }
@@ -480,7 +479,7 @@ model delete_jobs {
     deadlock = false;
 }
 
-// The tests below steer the real worker through these three. More can go wrong in them, which can
+// The tests below steer the real worker through these four. More can go wrong in them, which can
 // use up a job's runs, so a good torrent can fail.
 model driven {
     ..delete_jobs;
@@ -504,10 +503,16 @@ model driven_without_a_flush {
     const FLUSHES = false;
 }
 
-model driven_after_a_failed_commit {
+model late_flush_after_a_failure {
     ..driven;
     const FAILED_SETTLES = 0;
-    next = State::next_after_a_failed_commit;
+    next = State::next_to_a_late_flush;
+}
+
+model late_flush {
+    ..driven_without_a_flush;
+    const FAILED_SETTLES = 0;
+    next = State::next_to_a_late_flush;
 }
 
 // Go, and the worker before #47: a job that only deletes ends as processed with nothing done.
@@ -525,7 +530,7 @@ model bug_no_second_look {
 
 // Go, and the worker before #34: by the time of the flush the hash belongs to another torrent.
 model bug_a_flush_deletes_what_is_there {
-    ..driven_without_a_flush;
+    ..late_flush;
     const FLUSH = Blind;
     expect = invariant(State::deletes_what_it_read);
 }
@@ -534,17 +539,16 @@ model bug_a_flush_deletes_what_is_there {
 model bug_a_flush_deletes_what_came_back {
     ..bug_a_flush_deletes_what_is_there;
     const FAILED_COMMITS = 0;
-    const FAILED_SETTLES = 0;
 }
 
 model bug_a_flush_blocks_what_it_keeps {
-    ..driven_without_a_flush;
+    ..late_flush;
     const FLUSH = BlocksAll;
     expect = invariant(State::blocks_what_is_gone);
 }
 
 model bug_a_flush_forgets {
-    ..driven_without_a_flush;
+    ..late_flush;
     const FLUSH = Forgetful;
     expect = invariant(State::deletions_are_blocked);
 }
@@ -571,9 +575,15 @@ test delete_worker_without_a_flush {
     args = ["buffer"];
 }
 
-test a_failed_deletion_spares_what_came_after {
+test late_flush_after_a_failure_spares_what_came_since {
     ..delete_worker;
-    model = driven_after_a_failed_commit;
+    model = late_flush_after_a_failure;
+    disabled_every = 0;
+}
+
+test late_flush_spares_what_came_since {
+    ..delete_worker_without_a_flush;
+    model = late_flush;
     disabled_every = 0;
 }
 
@@ -606,19 +616,19 @@ test looks_twice {
 }
 
 test spares_what_came_back {
-    ..delete_worker_without_a_flush;
+    ..late_flush_spares_what_came_since;
     model = bug_a_flush_deletes_what_is_there;
     expect = diverges;
 }
 
 test blocks_only_what_is_gone {
-    ..delete_worker_without_a_flush;
+    ..late_flush_spares_what_came_since;
     model = bug_a_flush_blocks_what_it_keeps;
     expect = diverges;
 }
 
 test does_flush {
-    ..delete_worker_without_a_flush;
+    ..late_flush_spares_what_came_since;
     model = bug_a_flush_forgets;
     expect = diverges;
 }

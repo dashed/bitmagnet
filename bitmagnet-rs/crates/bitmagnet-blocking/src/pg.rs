@@ -7,7 +7,10 @@ use sqlx::postgres::types::Oid;
 use sqlx::{PgPool, Row};
 use thiserror::Error;
 
-use super::{AtomicBlockingStore, BlockingClock, BlockingStoreOp, BoxError, CommittedFilter};
+use super::{
+    delete_unchanged, still_there, AtomicBlockingStore, BlockingClock, BlockingStoreOp, BoxError,
+    CommittedFilter, DeleteTarget,
+};
 
 // SQLx 0.9 has no PostgreSQL large-object descriptor wrapper. Runtime queries
 // therefore use lo_get/lo_create/lo_put inside the same transaction. This is a
@@ -66,6 +69,8 @@ pub(super) enum PostgresBlockingStoreError {
     BoundTransaction(#[source] sqlx::Error),
     #[error("failed to delete blocked torrents")]
     DeleteTorrents(#[source] sqlx::Error),
+    #[error("failed to find the torrents that were left alone")]
+    FindKeptTorrents(#[source] sqlx::Error),
     #[error("failed to lock bloom filter")]
     LockFilter(#[source] sqlx::Error),
     #[error("failed to get bloom-filter object ID")]
@@ -96,7 +101,7 @@ impl PostgresBlockingStoreError {
             Self::Begin(_) | Self::BoundTransaction(_) | Self::Commit(_) => {
                 BlockingStoreOp::Transaction
             }
-            Self::DeleteTorrents(_) => BlockingStoreOp::DeleteTorrents,
+            Self::DeleteTorrents(_) | Self::FindKeptTorrents(_) => BlockingStoreOp::DeleteTorrents,
             Self::LockFilter(_)
             | Self::SelectObjectId(_)
             | Self::ReadLargeObject(_)
@@ -139,6 +144,7 @@ impl AtomicBlockingStore for PostgresAtomicBlockingStore {
     async fn commit(
         &mut self,
         blocked: &[InfoHash],
+        classified: &[DeleteTarget],
         decrement_starts: &mut (dyn DecrementStartSource + Send),
     ) -> Result<CommittedFilter, BoxError> {
         let mut transaction = self
@@ -159,6 +165,11 @@ impl AtomicBlockingStore for PostgresAtomicBlockingStore {
             sqlx::query(DELETE_TORRENTS_SQL)
                 .bind(raw_hashes)
                 .execute(&mut *transaction)
+                .await
+                .map_err(PostgresBlockingStoreError::DeleteTorrents)?;
+        }
+        if !classified.is_empty() {
+            delete_unchanged(&mut transaction, classified)
                 .await
                 .map_err(PostgresBlockingStoreError::DeleteTorrents)?;
         }
@@ -206,7 +217,18 @@ impl AtomicBlockingStore for PostgresAtomicBlockingStore {
             }
         };
 
-        for hash in blocked {
+        // As late as possible: the filter can't forget a hash, and the crawler
+        // passes over a torrent whose hash it has.
+        let kept = if classified.is_empty() {
+            Vec::new()
+        } else {
+            still_there(&mut transaction, classified)
+                .await
+                .map_err(PostgresBlockingStoreError::FindKeptTorrents)?
+        };
+        let gone = (classified.iter().map(|target| &target.info_hash))
+            .filter(|info_hash| !kept.contains(info_hash));
+        for hash in blocked.iter().chain(gone) {
             filter.add(hash.as_slice(), decrement_starts);
         }
 
@@ -413,6 +435,10 @@ mod tests {
             ),
             (
                 E::DeleteTorrents(database()),
+                BlockingStoreOp::DeleteTorrents,
+            ),
+            (
+                E::FindKeptTorrents(database()),
                 BlockingStoreOp::DeleteTorrents,
             ),
             (E::LockFilter(database()), BlockingStoreOp::BloomFilter),

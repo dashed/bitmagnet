@@ -4,11 +4,13 @@
 //! reports success. The worker deletes the torrent whatever its neighbours do.
 //! What a job did is read back over a connection of the test's own.
 
+use bitmagnet_blocking::input_versions;
 use bitmagnet_bloom::{StableBloomFilter, StableBloomGeometry};
-use bitmagnet_processor::{BlockingManager, BoxError};
+use bitmagnet_processor::{BlockingManager, BoxError, DeleteTarget};
 use ephyra::prelude::*;
 use ephyra::{gens, TestResult};
 use futures::future::BoxFuture;
+use sqlx::PgConnection;
 
 use super::*;
 
@@ -287,24 +289,37 @@ async fn a_failed_deletion_is_tried_again_and_then_reported() {
     }
 }
 
-/// The torrent changes after the worker has read it, and before it writes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_torrent_that_changed_since_it_was_read_is_not_deleted() {
-    const RENAME: &str = "UPDATE torrents SET name = 'Synthetic Story.m4b', size = 60000000 \
-                          WHERE info_hash = decode($1, 'hex')";
-    struct Change {
-        name: &'static str,
-        sql: &'static [&'static str],
-        /// What the first run leaves, and what the second does.
-        left: [Left; 2],
+const RENAME: &str = "UPDATE torrents SET name = 'Synthetic Story.m4b', size = 60000000 \
+                      WHERE info_hash = decode($1, 'hex')";
+
+/// Something that someone else does to [`HASH_DOOMED`].
+struct Change {
+    name: &'static str,
+    sql: &'static [&'static str],
+    /// What is left of it when it was to be deleted for what it was before,
+    /// and when the worker has looked at it again.
+    left: [Left; 2],
+}
+
+impl Change {
+    async fn make(&self, connection: &mut PgConnection) {
+        for sql in self.sql {
+            sqlx::query(*sql)
+                .bind(HASH_DOOMED)
+                .execute(&mut *connection)
+                .await
+                .unwrap_or_else(|error| panic!("{}: {error}", self.name));
+        }
     }
+}
+
+fn changes() -> [Change; 7] {
     let untouched = kept(1);
     let came_back = Left {
         audited: true,
         ..kept(0)
     };
-    let changes = [
+    [
         Change {
             name: "another name, which is not banned",
             sql: &[RENAME],
@@ -357,10 +372,16 @@ async fn a_torrent_that_changed_since_it_was_read_is_not_deleted() {
             sql: &["DELETE FROM torrents WHERE info_hash = decode($1, 'hex')"],
             left: [DELETED, DELETED],
         },
-    ];
+    ]
+}
+
+/// The torrent changes after the worker has read it, and before it writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_torrent_that_changed_since_it_was_read_is_not_deleted() {
     let pool = connect().await;
     let outside = connect().await;
-    for change in &changes {
+    for change in changes() {
         for neighbours in [&[HASH_LOCAL][..], &[][..]] {
             let name = format!("{} beside {neighbours:?}", change.name);
             seed_with_doomed(&pool).await;
@@ -376,13 +397,7 @@ async fn a_torrent_that_changed_since_it_was_read_is_not_deleted() {
                 .expect("lock torrent_hints");
             let write = async {
                 wait_until_a_handler_is_stalled(&outside).await;
-                for sql in change.sql {
-                    sqlx::query(*sql)
-                        .bind(HASH_DOOMED)
-                        .execute(&mut *hold)
-                        .await
-                        .unwrap_or_else(|error| panic!("{name}: {error}"));
-                }
+                change.make(&mut hold).await;
                 hold.commit().await.expect("commit the change");
             };
             let (ran, ()) = tokio::join!(worker.run_once(), write);
@@ -411,6 +426,209 @@ async fn a_torrent_that_changed_since_it_was_read_is_not_deleted() {
             let classified = i64::try_from(neighbours.len()).expect("a count");
             assert_eq!(left(HASH_LOCAL).await, kept(classified), "{name}");
         }
+    }
+}
+
+/// The torrent as it is now, to be deleted for that.
+async fn target(pool: &PgPool, info_hash: &str) -> DeleteTarget {
+    let info_hash: InfoHash = info_hash.parse().expect("info hash");
+    let mut connection = pool.acquire().await.expect("a connection");
+    let mut versions = input_versions(&mut connection, &[info_hash])
+        .await
+        .expect("read the version");
+    DeleteTarget {
+        info_hash,
+        version: versions.remove(&info_hash).expect("a torrent"),
+    }
+}
+
+/// A manager whose next hashes wait: its first call has flushed.
+async fn waiting_manager(pool: &PgPool) -> PersistentBlockingManager {
+    let manager = PersistentBlockingManager::new(pool.clone());
+    manager.filter(&[]).await.expect("the first flush");
+    manager
+}
+
+/// Makes the flush fail once, as when PostgreSQL refuses to write the filter.
+async fn fail_a_flush(pool: &PgPool, manager: &PersistentBlockingManager) {
+    sqlx::query("ALTER TABLE bloom_filters RENAME TO bloom_filters_away")
+        .execute(pool)
+        .await
+        .expect("take the filter away");
+    let flushed = manager.finalize().await;
+    sqlx::query("ALTER TABLE bloom_filters_away RENAME TO bloom_filters")
+        .execute(pool)
+        .await
+        .expect("bring the filter back");
+    flushed.expect_err("a flush without a filter");
+}
+
+/// A hash can wait for its flush long after its torrent was classified. What is
+/// there by then is only deleted if it is still what was classified, and only
+/// what is gone is blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_waiting_deletion_spares_a_torrent_that_was_written_since() {
+    let pool = connect().await;
+    for change in changes() {
+        for flush_failed in [false, true] {
+            let name = format!("{}, a flush failed: {flush_failed}", change.name);
+            seed_with_doomed(&pool).await;
+            let manager = waiting_manager(&pool).await;
+            let both = [
+                target(&pool, HASH_DOOMED).await,
+                target(&pool, HASH_A).await,
+            ];
+            manager.delete(&both).await.expect("let them wait");
+            if flush_failed {
+                fail_a_flush(&pool, &manager).await;
+            }
+            assert_eq!(left(HASH_DOOMED).await, kept(1), "{name}");
+            change
+                .make(&mut pool.acquire().await.expect("connect"))
+                .await;
+
+            manager.finalize().await.expect("flush");
+
+            assert_eq!(left(HASH_DOOMED).await, change.left[0], "{name}");
+            assert_eq!(left(HASH_A).await, DELETED, "{name}, unchanged");
+            let hash = both[0].info_hash;
+            let eligible = manager.filter(&[hash]).await.expect("ask the manager");
+            assert_eq!(eligible.is_empty(), change.left[0].blocked, "{name}");
+            let later = manager.finalize().await.expect("flush again");
+            assert_eq!(later, BlockingFinalizeOutcome::NothingPending, "{name}");
+        }
+    }
+}
+
+/// The flush comes while someone else's transaction still holds the torrent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_flush_waits_for_a_write_and_then_looks_at_what_it_left() {
+    let pool = connect().await;
+    let outside = connect().await;
+    let writes = |change: &Change| {
+        (change.sql.iter()).any(|sql| sql.contains(" torrents SET ") || sql.contains(" torrents W"))
+    };
+    let changes: Vec<Change> = changes().into_iter().filter(writes).collect();
+    assert_eq!(changes.len(), 4, "those that write the torrent's own row");
+    for change in changes {
+        for commits in [true, false] {
+            let name = format!("{}, committed: {commits}", change.name);
+            seed_with_doomed(&pool).await;
+            let manager = waiting_manager(&pool).await;
+            let doomed = target(&pool, HASH_DOOMED).await;
+            manager.delete(&[doomed]).await.expect("let it wait");
+            let mut hold = outside.begin().await.expect("begin the writer");
+            change.make(&mut hold).await;
+            let write = async {
+                wait_until_a_handler_is_stalled(&outside).await;
+                if commits {
+                    hold.commit().await.expect("commit the change");
+                } else {
+                    hold.rollback().await.expect("take the change back");
+                }
+            };
+
+            let (flushed, ()) = tokio::join!(manager.finalize(), write);
+
+            flushed.expect("flush");
+            let expected = if commits { change.left[0] } else { DELETED };
+            assert_eq!(left(HASH_DOOMED).await, expected, "{name}");
+        }
+    }
+}
+
+/// Who blocks a hash for itself, such as `torrent.delete`, has no version to
+/// name, and gets rid of whatever torrent has the hash at the flush.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_hash_that_was_blocked_for_itself_goes_whatever_it_is() {
+    let pool = connect().await;
+    for change in changes() {
+        seed_with_doomed(&pool).await;
+        let manager = waiting_manager(&pool).await;
+        let doomed = target(&pool, HASH_DOOMED).await;
+        (manager.block(&[doomed.info_hash], false).await).expect("let it wait");
+        // A job that classified it does not make it any safer.
+        manager.delete(&[doomed]).await.expect("let it wait");
+        change
+            .make(&mut pool.acquire().await.expect("connect"))
+            .await;
+
+        manager.finalize().await.expect("flush");
+
+        assert_eq!(left(HASH_DOOMED).await, DELETED, "{}", change.name);
+    }
+}
+
+/// Someone else writes the torrent once the job has handed it over.
+struct ThenChanges {
+    manager: PersistentBlockingManager,
+    pool: PgPool,
+    change: Mutex<Option<Change>>,
+}
+
+impl BlockingManager for ThenChanges {
+    fn block<'a>(&'a self, targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
+        Box::pin(async move {
+            BlockingManager::block(&self.manager, targets).await?;
+            let change = self.change.lock().expect("change lock").take();
+            if let Some(change) = change {
+                change.make(&mut *self.pool.acquire().await?).await;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The torrent changes after the last look, but before the job's transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_torrent_that_changed_after_the_last_look_is_not_deleted() {
+    let pool = connect().await;
+    for change in changes() {
+        let (name, expected) = (change.name, change.left);
+        seed_with_doomed(&pool).await;
+        let id = enqueue_raw_at(&pool, &payload(&[HASH_DOOMED, HASH_LOCAL]), 10).await;
+        let blocker = Arc::new(ThenChanges {
+            manager: waiting_manager(&pool).await,
+            pool: pool.clone(),
+            change: Mutex::new(Some(change)),
+        });
+        let worker = tmdb_worker_blocking_with(
+            &pool,
+            &half_broken_tmdb(),
+            1,
+            sole_config(),
+            None,
+            blocker.clone(),
+        );
+
+        worker.run_once().await.expect("run the job");
+
+        // The hash waits for a flush whether or not the job was given back.
+        let refused = expected[0] != DELETED;
+        let gone = Left {
+            blocked: false,
+            ..DELETED
+        };
+        let now = if refused { expected[0] } else { gone };
+        assert_eq!(left(HASH_DOOMED).await, now, "{name}");
+        assert_eq!(left(HASH_LOCAL).await, kept(i64::from(!refused)), "{name}");
+        let status = if refused { "retry" } else { "processed" };
+        assert_eq!(job_status(&pool, &id).await, status, "{name}");
+
+        blocker.manager.finalize().await.expect("flush");
+        assert_eq!(left(HASH_DOOMED).await, expected[0], "{name}, flushed");
+        if refused {
+            make_ready(&pool, &id).await;
+            worker.run_once().await.expect("run the job again");
+            blocker.manager.finalize().await.expect("flush again");
+        }
+        assert_eq!(job_status(&pool, &id).await, "processed", "{name}");
+        assert_eq!(left(HASH_DOOMED).await, expected[1], "{name}, second run");
+        assert_eq!(left(HASH_LOCAL).await, kept(1), "{name}, second run");
     }
 }
 
@@ -538,8 +756,9 @@ fn grouping(g: &mut Source) -> Grouping {
 struct Blocked(Mutex<BTreeSet<String>>);
 
 impl BlockingManager for Blocked {
-    fn block<'a>(&'a self, info_hashes: &'a [String]) -> BoxFuture<'a, Result<(), BoxError>> {
-        (self.0.lock().expect("blocked lock")).extend(info_hashes.iter().cloned());
+    fn block<'a>(&'a self, targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
+        let hashes = targets.iter().map(|target| target.info_hash.to_string());
+        (self.0.lock().expect("blocked lock")).extend(hashes);
         Box::pin(async { Ok(()) })
     }
 }
