@@ -83,13 +83,17 @@ enum Program {
     ProcessTorrent,
 }
 
-/// What a test in the spec passes: `PROGRAM stops=N kills=N polls=N errors=N stalls=N [BUG]`.
+/// What a test in the spec passes: `PROGRAM stops=N kills=N polls=N errors=N stalls=N [commits-hang] [BUG]`.
 struct Settings {
     program: Program,
     /// The model's bounds. The real worker has none, so the driver refuses what goes past them.
     most: BTreeMap<String, u64>,
-    /// Somebody starts the program again as soon as it fails.
+    /// The model has no `COMMIT` that is answered while the worker lives.
+    commits_hang: bool,
+    /// Somebody ends the program at every database error, and starts it again at once.
     supervised: bool,
+    /// The program gives a job an hour after a stop.
+    patient: bool,
     /// The jobs are not of the kind that the program takes.
     refused: bool,
 }
@@ -105,7 +109,9 @@ impl Settings {
                 other => bail!("no such program: {other:?}"),
             },
             most: BTreeMap::new(),
+            commits_hang: false,
             supervised: false,
+            patient: false,
             refused: false,
         };
         for word in words {
@@ -113,7 +119,9 @@ impl Settings {
                 (_, Some((what, most))) => {
                     read.most.insert(what.to_owned(), most.parse()?);
                 }
+                ("commits-hang", _) => read.commits_hang = true,
                 ("restarted-at-once", _) => read.supervised = true,
+                ("waits-for-its-job", _) => read.patient = true,
                 ("refuses-everything", _) => read.refused = true,
                 _ => bail!("unknown setting {word:?}"),
             }
@@ -286,8 +294,13 @@ impl Workers {
             let digest = bitmagnet_classifier::core_config_digest()?;
             command.args(["--expected-classifier-config-digest", &digest]);
         }
-        if self.settings.program == Program::ProcessTorrent {
-            command.args(["--shutdown-grace-seconds", &GRACE.as_secs().to_string()]);
+        if self.settings.program != Program::IngestShadow {
+            let grace = if self.settings.patient {
+                Duration::from_secs(3600)
+            } else {
+                GRACE
+            };
+            command.args(["--shutdown-grace-seconds", &grace.as_secs().to_string()]);
         }
         let child = command
             .stdin(Stdio::null())
@@ -377,10 +390,8 @@ impl Workers {
             if self.proxy.polls() > poll {
                 return Ok(());
             }
-            match self.ended()? {
-                Some(At::Exited { ok: false }) if self.settings.supervised => self.spawn()?,
-                Some(_) => return self.buried().await,
-                None => {}
+            if self.ended()?.is_some() {
+                return self.buried().await;
             }
             ensure!(
                 Instant::now() < deadline,
@@ -392,6 +403,12 @@ impl Workers {
 
     /// As [`Self::goes_on`], after an error at `since`.
     async fn recovers(&mut self, next: usize, since: Instant) -> Result<()> {
+        if self.settings.supervised {
+            let child = &mut self.process()?.child;
+            child.kill()?;
+            child.wait()?;
+            self.spawn()?;
+        }
         self.goes_on(next).await?;
         if let Some(poll) = self.proxy.poll(next) {
             self.hurried |= poll.duration_since(since) < INTERVAL * 9 / 10;
@@ -636,6 +653,9 @@ impl Workers {
         let At::Committing(job) = self.at().await? else {
             return Ok(false);
         };
+        if self.settings.commits_hang {
+            return Ok(false);
+        }
         let next = self.proxy.polls();
         self.claimer()?.let_commit_go();
         self.processed(job).await?;

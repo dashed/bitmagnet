@@ -3,10 +3,11 @@
 # PostgreSQL. BITMAGNET_QUEUE_TEST_DATABASE_URL names a migrated database that nothing uses at the
 # moment. The driver works in a copy of it, and drops the copy.
 #
-#   drive-queue-worker.sh PROGRAM stops=N kills=N polls=N errors=N stalls=N [BUG]
+#   drive-queue-worker.sh PROGRAM stops=N kills=N polls=N errors=N stalls=N [commits-hang] [BUG]
 #
 # PROGRAM is batch, ingest-shadow or process-torrent. N is the model's STOPS, KILLS, BAD_POLLS,
-# ERRORS or STALLS. BUG is restarted-at-once or refuses-everything.
+# ERRORS or STALLS, and commits-hang is its COMMITS_HANG. BUG is restarted-at-once, waits-for-its-job
+# or refuses-everything.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../../bitmagnet-rs"

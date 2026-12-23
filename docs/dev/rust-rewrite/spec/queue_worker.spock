@@ -1,8 +1,9 @@
 // When a queue worker claims, waits, goes on after an error, and stops.
 //
-// Code: ProcessTorrentWorker::run_until (bitmagnet-processor worker.rs), and Consumer::run_until
-// (bitmagnet-queue pg.rs), which the batch worker and the ingest shadow use. They are two loops
-// today, and #53 makes them one. `one_loop` is what that one has to do.
+// Code: worker::work (bitmagnet-queue worker.rs), which the batch worker uses. `one_loop` is what it
+// has to do. Two older loops are left, and #53 replaces them: ProcessTorrentWorker::run_until
+// (bitmagnet-processor worker.rs), and Consumer::run_until (bitmagnet-queue pg.rs), which the ingest
+// shadow uses.
 //
 // What a job writes is not in here: see sole_settlement.spock and batch_queue.spock. The order of
 // the timed flush, the exclusion list and the last flush is in worker_loop/WorkerLoop.tla.
@@ -16,10 +17,12 @@ const KILLS: Nat;
 const BAD_POLLS: Nat;
 const ERRORS: Nat;
 const STALLS: Nat;
+// The COMMIT of a job is not answered while its worker lives.
+const COMMITS_HANG: Bool;
 // Each of these is wrong. The comment says who does it today.
-// A database error in the claim or the settle ends the process. Batch, ingest shadow.
+// A database error in the claim or the settle ends the process. Ingest shadow.
 const ENDS_ON_ERROR: Bool;
-// A stop waits for the job for as long as it runs. Batch.
+// A stop waits for the job for as long as it runs. Ingest shadow, if it outlived a stop.
 const WAITS_FOR_ITS_JOB: Bool;
 // SIGTERM kills the process, as nothing handles it. Ingest shadow.
 const DIES_OF_A_STOP: Bool;
@@ -154,6 +157,7 @@ impl State {
 
     action commit(self) -> State {
         require let Committing { job } = self.worker;
+        require !COMMITS_HANG;
         Self {
             ..self,
             rows: self.rows.update(job, Processed),
@@ -431,6 +435,7 @@ model one_loop {
     const BAD_POLLS = 1;
     const ERRORS = 2;
     const STALLS = 1;
+    const COMMITS_HANG = false;
     const ENDS_ON_ERROR = false;
     const WAITS_FOR_ITS_JOB = false;
     const DIES_OF_A_STOP = false;
@@ -508,6 +513,12 @@ model one_loop_with_stops {
     const ERRORS = 0;
 }
 
+// Every COMMIT is still on its way when the worker is told to stop, and its grace ends.
+model one_loop_with_hanging_commits {
+    ..one_loop_with_stops;
+    const COMMITS_HANG = true;
+}
+
 // ---- Loops that are wrong, each in one way.
 
 model bug_ends_on_an_error {
@@ -546,30 +557,18 @@ model bug_refuses_everything {
     expect = property(State::every_job_is_processed);
 }
 
-// ---- The three programs as they are. The driver has to follow a real worker through these.
+// ---- The programs that are wrong today, as they are. The driver has to follow them through these.
 
-model batch_today {
+model ingest_shadow_today {
     ..one_loop;
     const ENDS_ON_ERROR = true;
     const WAITS_FOR_ITS_JOB = true;
+    const DIES_OF_A_STOP = true;
     invariants = [
         State::waits_after_an_error,
         State::takes_nothing_after_a_stop,
         State::a_locked_row_has_a_claim,
     ];
-}
-
-model batch_with_errors_today {
-    ..batch_today;
-    const STOPS = 0;
-    const KILLS = 0;
-    const ERRORS = 4;
-    const STALLS = 0;
-}
-
-model ingest_shadow_today {
-    ..batch_today;
-    const DIES_OF_A_STOP = true;
     step_properties = [
         State::counts_only_failures,
         State::a_processed_job_stays_so,
@@ -590,9 +589,9 @@ model process_torrent_today {
 
 // ---- The real workers
 
-// The batch worker does what batch_today says.
-test batch_worker_today {
-    model = batch_today;
+// The batch worker does what one loop has to.
+test batch_worker {
+    model = one_loop;
     mode = drive;
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-queue-worker.sh";
@@ -601,55 +600,73 @@ test batch_worker_today {
     steps = 20;
     strategy = random;
     disabled_every = 10;
-    // It has no grace to end.
+    // A few short runs do not get to every action. Those of all its tests together do.
     coverage = partial;
 }
 
-// That is not what one loop has to do. It ends on an error:
-test known_bug_batch_ends_on_an_error {
-    ..batch_worker_today;
-    model = one_loop;
-    shrink = false;
-    expect = diverges;
-}
-
-// And it goes on with its job, however long that takes:
-test known_bug_batch_waits_for_its_job {
-    ..known_bug_batch_ends_on_an_error;
-    model = one_loop_without_errors;
-    args = ["batch", "stops=2", "kills=1", "polls=0", "errors=0", "stalls=1"];
-    expect = refused_enabled;
-}
-
-// A supervisor that starts it again at once makes it poll without a pause:
-test bug_batch_is_restarted_at_once {
-    ..known_bug_batch_ends_on_an_error;
-    args = ["batch", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=1", "restarted-at-once"];
-}
-
-test batch_worker_with_errors_today {
-    ..batch_worker_today;
-    model = batch_with_errors_today;
+test batch_worker_with_errors {
+    ..batch_worker;
+    model = one_loop_with_errors;
     args = ["batch", "stops=0", "kills=0", "polls=1", "errors=4", "stalls=0"];
     strategy = coverage;
     seeds = 2;
 }
 
+test batch_worker_with_stops {
+    ..batch_worker;
+    model = one_loop_with_stops;
+    args = ["batch", "stops=6", "kills=0", "polls=0", "errors=0", "stalls=0"];
+    strategy = coverage;
+    seeds = 4;
+}
+
+// The COMMIT of a job that it dropped gets through later, or it does not.
+test batch_worker_with_hanging_commits {
+    ..batch_worker_with_stops;
+    model = one_loop_with_hanging_commits;
+    args = ["batch", "stops=6", "kills=0", "polls=0", "errors=0", "stalls=0", "commits-hang"];
+    seeds = 1;
+    // Long enough for one of each.
+    steps = 28;
+}
+
+// With a grace of an hour it goes on with its job after a stop, as it did before #53:
+test bug_batch_waits_for_its_job {
+    ..batch_worker_with_stops;
+    args = ["batch", "stops=6", "kills=0", "polls=0", "errors=0", "stalls=0", "waits-for-its-job"];
+    // It stops at the first.
+    seeds = 30;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+// A supervisor that ends it at an error and starts it again makes it poll without a pause:
+test bug_batch_is_restarted_at_once {
+    ..batch_worker_with_errors;
+    args = ["batch", "stops=0", "kills=0", "polls=1", "errors=4", "stalls=0", "restarted-at-once"];
+    shrink = false;
+    expect = diverges;
+}
+
 test ingest_shadow_today {
-    ..batch_worker_today;
+    ..batch_worker;
     model = ingest_shadow_today;
     args = ["ingest-shadow", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=1"];
 }
 
+// That is not what one loop has to do. It ends on an error:
 test known_bug_ingest_shadow_ends_on_an_error {
-    ..known_bug_batch_ends_on_an_error;
+    ..ingest_shadow_today;
     model = one_loop_without_stops;
     args = ["ingest-shadow", "stops=0", "kills=1", "polls=1", "errors=2", "stalls=1"];
     strategy = coverage;
+    shrink = false;
+    expect = diverges;
 }
 
+// And it dies of a stop:
 test known_bug_ingest_shadow_dies_of_a_stop {
-    ..known_bug_batch_ends_on_an_error;
+    ..known_bug_ingest_shadow_ends_on_an_error;
     model = one_loop_without_errors;
     args = ["ingest-shadow", "stops=2", "kills=1", "polls=0", "errors=0", "stalls=1"];
     strategy = coverage;
@@ -657,7 +674,7 @@ test known_bug_ingest_shadow_dies_of_a_stop {
 
 // The process_torrent worker already does all that one loop has to, unless its claim hangs.
 test process_torrent_worker {
-    ..batch_worker_today;
+    ..batch_worker;
     model = one_loop_without_stalls;
     args = ["process-torrent", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=0"];
 }
@@ -678,7 +695,7 @@ test process_torrent_worker_with_stops {
 
 // Then it takes a job after the stop:
 test known_bug_process_torrent_claims_after_a_stop {
-    ..batch_worker_today;
+    ..batch_worker;
     model = process_torrent_today;
     args = ["process-torrent", "stops=1", "kills=0", "polls=0", "errors=0", "stalls=1"];
     seeds = 30;
