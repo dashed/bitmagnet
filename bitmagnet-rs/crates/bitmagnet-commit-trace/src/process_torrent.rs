@@ -99,10 +99,6 @@ pub enum RecordError {
     File(#[from] std::io::Error),
     #[error("the model has no words for this row: {why}: {row}")]
     Row { why: &'static str, row: String },
-    #[error(
-        "{label} is already filed under {content}, so a job that files it there would not show"
-    )]
-    AlreadyFiled { label: String, content: String },
     #[error("the worker's reply is not what the database shows: {0:?}")]
     Contradicted(Poll),
 }
@@ -123,8 +119,8 @@ pub struct Recorder {
     trace: Trace,
     image: Image,
     torrents: Vec<Torrent>,
-    /// What each torrent was filed under before the run, by label.
-    filed_before: BTreeMap<String, BTreeSet<String>>,
+    /// The rows that filed each torrent before the run, by label.
+    filed_before: BTreeMap<String, BTreeMap<String, String>>,
     jobs: Vec<Job>,
     polls: Vec<Poll>,
     undecided: bool,
@@ -136,7 +132,7 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// If the database refuses, or a job's work could not be told from what is there.
+    /// If the database refuses, or has a job that cannot be put in the terms of the model.
     pub async fn start(
         run: &str,
         url: &str,
@@ -149,16 +145,6 @@ impl Recorder {
             .iter()
             .map(|torrent| Ok((torrent.label.clone(), filed_under(&image, torrent)?)))
             .collect::<Result<BTreeMap<_, _>, RecordError>>()?;
-        for torrent in &torrents {
-            if let Some(content) = &torrent.content {
-                if filed_before[&torrent.label] == BTreeSet::from([content.clone()]) {
-                    return Err(RecordError::AlreadyFiled {
-                        label: torrent.label.clone(),
-                        content: content.clone(),
-                    });
-                }
-            }
-        }
         let mut recorder = Self {
             observer,
             trace: match std::env::var_os(TRACE_DIR_ENV) {
@@ -199,6 +185,12 @@ impl Recorder {
     #[must_use]
     pub fn connect_as(&self, author: &str) -> PgConnectOptions {
         self.observer.connect_as(author)
+    }
+
+    /// The rows after the commits so far. [`Self::finish`] checks them against the database.
+    #[must_use]
+    pub fn image(&self) -> &Image {
+        &self.image
     }
 
     /// Records what was committed since the last call, by somebody other than the worker.
@@ -247,8 +239,10 @@ impl Recorder {
                 return Err(RecordError::Contradicted(poll));
             }
             let state = self.state(&self.image)?;
-            if reply == Reply::Failed && !settled {
-                self.trace.step("crash", (), state.clone());
+            match reply {
+                Reply::Failed if !settled => self.trace.step("crash", (), state.clone()),
+                Reply::Refused => self.trace.step("leave", (), state.clone()),
+                _ => {}
             }
             self.trace.step("polled", (), state);
         }
@@ -363,9 +357,10 @@ impl JobRow {
     }
 }
 
-/// What a torrent is filed under: `type/source/id` of each of its rows, with `-` for a NULL.
-fn filed_under(image: &Image, torrent: &Torrent) -> Result<BTreeSet<String>, RecordError> {
-    let mut filed = BTreeSet::new();
+/// The rows that file a torrent, each with what it is filed under: `type/source/id`, with `-`
+/// for a NULL.
+fn filed_under(image: &Image, torrent: &Torrent) -> Result<BTreeMap<String, String>, RecordError> {
+    let mut filed = BTreeMap::new();
     for text in image.rows("torrent_contents") {
         let row: Value = serde_json::from_str(text).map_err(|_| RecordError::Row {
             why: "not JSON",
@@ -373,12 +368,13 @@ fn filed_under(image: &Image, torrent: &Torrent) -> Result<BTreeSet<String>, Rec
         })?;
         if row["info_hash"] == format!("\\x{}", torrent.info_hash) {
             let part = |column: &str| row[column].as_str().unwrap_or("-").to_owned();
-            filed.insert(format!(
+            let under = format!(
                 "{}/{}/{}",
                 part("content_type"),
                 part("content_source"),
                 part("content_id")
-            ));
+            );
+            filed.insert(text.to_owned(), under);
         }
     }
     Ok(filed)
@@ -389,7 +385,7 @@ fn filed_under(image: &Image, torrent: &Torrent) -> Result<BTreeSet<String>, Rec
 fn state(
     image: &Image,
     torrents: &[Torrent],
-    filed_before: &BTreeMap<String, BTreeSet<String>>,
+    filed_before: &BTreeMap<String, BTreeMap<String, String>>,
     jobs: &[Job],
 ) -> Result<Map<String, Value>, RecordError> {
     let mut rows = BTreeMap::new();
@@ -443,11 +439,12 @@ fn state(
     let mut persisted = BTreeSet::new();
     let mut misfiled = BTreeSet::new();
     for torrent in torrents {
+        // Filing it again as it was filed before writes a new row, with a new time.
         let filed = filed_under(image, torrent)?;
         if filed == filed_before[&torrent.label] {
             continue;
         }
-        if torrent.content.iter().eq(&filed) {
+        if torrent.content.iter().eq(filed.values()) {
             persisted.insert(&torrent.label);
         } else {
             misfiled.insert(&torrent.label);

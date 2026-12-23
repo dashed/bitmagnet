@@ -432,7 +432,8 @@ async fn every_commit_of_a_split_is_a_step_of_the_model() {
         ],
         inferred: &["classify", "publish_nothing"],
         // No torrent is carved out of a job here, and only broken workers owe an insert.
-        not_taken: &["insert_owed", "publish", "reject"],
+        // Nor is there a reason to give a job back.
+        not_taken: &["insert_owed", "leave", "publish", "reject"],
         unobserved: UNOBSERVED,
     });
 }
@@ -448,7 +449,7 @@ async fn a_job_that_is_given_back_leaves_no_commit() {
     let mut stage = Stage::set(
         "commits-refusal",
         pool,
-        vec![torrent(HASH_FOUND, "Good", Some("movie/tmdb/777"))],
+        vec![torrent(HASH_FOUND, "Locked", Some("movie/tmdb/777"))],
         vec![("/authentication", answer(401, None, "{}"))],
     )
     .await;
@@ -465,11 +466,23 @@ async fn a_job_that_is_given_back_leaves_no_commit() {
         undone: Some(0),
     };
     assert_eq!(run.polls, [refused]);
-    assert_eq!(steps(&run.recording), ["enqueue", "polled"]);
+    assert_eq!(steps(&run.recording), ["enqueue", "leave", "polled"]);
     let verdict = COMMITS.read(&run.recording);
     assert!(matches!(verdict, Verdict::Conforms(_)), "{verdict}");
-    let end = run.recording.end.expect("nothing is open");
+    let end = run.recording.end.as_ref().expect("nothing is open");
     assert_eq!(end["rows"], json!([[["found"], ["Active"]]]));
+
+    // Without that reason, the model does not let a job lie: a worker that gives every job back
+    // is refused, and so is one that says there was none.
+    let mut idle = run.recording.clone();
+    idle.lines.remove(2);
+    for mut no_reason in [run.recording, idle] {
+        no_reason.lines[0] = no_reason.lines[0].replace("Locked", "Good");
+        let Verdict::Refused(refusal) = COMMITS.read(&no_reason) else {
+            panic!("{}", COMMITS.read(&no_reason));
+        };
+        assert_eq!((refusal.line, refusal.reason), (3, Reason::NotEnabled));
+    }
 }
 
 /// An error does not say how the transaction ended. While it is open, nothing is claimed about

@@ -23,16 +23,20 @@ const PUBLISH_FIRST: Bool;
 const ONE_JOB_PER_POLL: Bool;
 // Remember every row that a job has had (`rows`). Only the trace models do.
 const KEEP_ROWS: Bool;
+// The worker is the queue's only consumer. Beside Go it leaves Go every job that it can't do.
+const SOLE: Bool;
 
 // Good: persisted. Refused: a hint or association that is carved out. Flaky: each run may
 // fail it. TooBig: the loader refuses the whole job it is in.
 // Clashing: good alone, but two of them can't be persisted together, so their job is refused.
+// Locked: TMDB has to be asked, and turns the worker's key down. Only a trace has one.
 type Kind =
     | Good
     | Refused
     | Flaky
     | TooBig
     | Clashing
+    | Locked
 
 // What became of a row of queue_jobs. Nothing here makes a row `Missing`: it is what a
 // recorder reports for a row that was there and is gone, so that it can't pass for settled.
@@ -97,7 +101,7 @@ impl State {
 
     // For a trace: an empty queue, before the test's producer adds its jobs.
     action empty_queue() -> State {
-        let kind = one_of(maps({t for t: Torrent}, {Good, Refused, Flaky, TooBig, Clashing}));
+        let kind = one_of(maps({t for t: Torrent}, {k for k: Kind}));
         State {
             kind,
             active: {},
@@ -121,9 +125,14 @@ impl State {
         }
     }
 
-    // One poll of the worker has returned, so it holds no claim.
+    // One poll of the worker has returned, so it holds no claim. It took a job, unless none was
+    // due: a job that has failed waits before it runs again, and one that was left stays so.
     action polled(self) -> State {
         require self.phase == Idle;
+        require self.claimed
+        || all job in self.active.keys() {
+            self.active[job] > 0 || self.may_leave(job)
+        };
         Self {
             ..self,
             claimed: false,
@@ -207,7 +216,7 @@ impl State {
     // The loader or the composer refuses the whole job.
     action split_or_fail(self, job: Set<Torrent>) -> State {
         require self.phase == Idle && job in self.active.keys() && !self.claimed;
-        require self.refused_whole(job);
+        require SOLE && self.refused_whole(job);
         let children = {{t} for t in job};
         if job.len() == 1 && SINGLE_FAILS {
             self.fail(job)
@@ -237,7 +246,7 @@ impl State {
     // Some of the job can be persisted. Nothing is written yet.
     action classify(self, job: Set<Torrent>) -> State {
         require self.phase == Idle && job in self.active.keys() && !self.claimed;
-        require !self.refused_whole(job);
+        require !self.refused_whole(job) && !self.may_leave(job);
         let flaked = one_of(self.flaky(job).subsets());
         let bad = self.refused_alone(job) | flaked;
         require bad != job;
@@ -251,9 +260,28 @@ impl State {
     // None of it can.
     action reject(self, job: Set<Torrent>) -> State {
         require self.phase == Idle && job in self.active.keys() && !self.claimed;
-        require !self.refused_whole(job);
+        require !self.refused_whole(job) && !self.may_leave(job);
         require self.refused_alone(job) | self.flaky(job) == job;
         if self.flaky(job) == {} { self.fail(job) } else { self.retry_or_fail(job) }
+    }
+
+    fn may_leave(self, job: Set<Torrent>) -> Bool {
+        (
+            exists t in job {
+                self.kind[t] == Locked
+            }
+        )
+        || !SOLE && (self.refused_whole(job) || self.refused_alone(job) != {})
+    }
+
+    // The worker gives the job back as it was, for a reason.
+    action leave(self) -> State {
+        let job = one_of(self.active.keys());
+        require self.phase == Idle && !self.claimed && self.may_leave(job);
+        Self {
+            ..self,
+            claimed: ONE_JOB_PER_POLL,
+        }
     }
 
     // On a statement of its own, before the persist.
@@ -331,6 +359,7 @@ impl State {
                 self.classify(job),
                 self.reject(job),
             },
+            self.leave(),
             self.publish(),
             self.publish_nothing(),
             self.persist(),
@@ -379,6 +408,13 @@ impl State {
     fn good_torrents_never_fail(self) -> Bool {
         all t in self.failed {
             !(self.kind[t] in {Good, Clashing})
+        }
+    }
+
+    // Beside Go, only a job that has run out of retries fails.
+    fn only_flaky_ones_fail(self) -> Bool {
+        all t in self.failed {
+            self.kind[t] == Flaky
         }
     }
 
@@ -431,6 +467,7 @@ model sole_worker {
     const PUBLISH_FIRST = true;
     const ONE_JOB_PER_POLL = false;
     const KEEP_ROWS = false;
+    const SOLE = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -497,6 +534,27 @@ model rows_agree {
     fairness = [];
 }
 
+// The worker beside Go: a job that it can't do is still there for Go, as it was.
+model beside_go {
+    ..sole_worker;
+    type Torrent = {t1, t2};
+    const SOLE = false;
+    invariants = [
+        State::no_torrent_lost,
+        State::only_flaky_ones_fail,
+    ];
+    properties = [];
+    fairness = [];
+}
+
+// `--sole` while Go still runs fails jobs that Go could do.
+model bug_sole_beside_go {
+    ..beside_go;
+    const SOLE = true;
+    invariants = [State::only_flaky_ones_fail];
+    expect = invariant(State::only_flaky_ones_fail);
+}
+
 // What check-traces.sh checks the real worker's runs against. The recorder sees the database
 // between polls, so what the worker does within one is hidden. `spock check` stops at the
 // first states here (`only_for_traces`), which `spock trace` doesn't read.
@@ -515,6 +573,7 @@ model traces {
         State::split_or_fail,
         State::classify,
         State::reject,
+        State::leave,
         State::publish,
         State::publish_nothing,
         State::persist,
@@ -543,4 +602,16 @@ model commits {
         State::classify,
         State::publish_nothing,
     ];
+}
+
+// The jobs that bitmagnet-live-parity's job_parity generates, with a label for each torrent of
+// the request. `missing` is one that doesn't exist.
+model generated {
+    ..commits;
+    type Torrent = {t1, t2, t3, missing};
+}
+
+model generated_beside_go {
+    ..generated;
+    const SOLE = false;
 }
