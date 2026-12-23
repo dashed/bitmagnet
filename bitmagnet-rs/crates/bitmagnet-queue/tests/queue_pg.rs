@@ -160,7 +160,7 @@ async fn every_kind_of_claim_gives_up_on_a_held_lock() {
         let store = store.clone();
         async move {
             if queue == PROCESS_TORRENT {
-                let admission = ProcessTorrentAdmission::Sole { max_priority: 0 };
+                let admission = ProcessTorrentAdmission::Sole;
                 store
                     .consume_admitted_process_torrent_with(admission, &[], |_| async {
                         JobVerdict::Complete
@@ -3101,4 +3101,65 @@ async fn queue_runtime_matches_go_contract() {
         .expect("drop queue shadow role");
 
     pool.close().await;
+}
+
+/// Whoever is the queue's only consumer has to take every job, or the ones it
+/// leaves wait for ever. Beside Go, a worker leaves Go the jobs above its bound.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_sole_worker_takes_a_job_at_every_priority() {
+    // Producers use 0, 4, 10 and 20. Nothing in the table keeps others out.
+    const PRIORITIES: [i32; 9] = [i32::MIN, -1, 0, 4, 10, 19, 20, 21, i32::MAX];
+    let pool = connect().await;
+    let store = QueueStore::new(pool.clone());
+    for (admission, left) in [
+        (ProcessTorrentAdmission::Sole, vec![]),
+        (
+            ProcessTorrentAdmission::Organic { max_priority: 20 },
+            vec![21, i32::MAX],
+        ),
+    ] {
+        reset(&pool).await;
+        for (n, priority) in PRIORITIES.into_iter().enumerate() {
+            let payload = format!(r#"{{"InfoHashes":["{n:040x}"]}}"#);
+            for status in ["pending", "retry"] {
+                let id = format!("{status}-{priority}");
+                seed(
+                    &pool,
+                    &id,
+                    PROCESS_TORRENT,
+                    status,
+                    priority,
+                    -1,
+                    0,
+                    1,
+                    &payload,
+                )
+                .await;
+            }
+        }
+        loop {
+            let outcome = store
+                .consume_admitted_process_torrent_with(admission, &[], |_| async {
+                    JobVerdict::Complete
+                })
+                .await
+                .expect("claim");
+            match outcome {
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }) => {}
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => break,
+                other => panic!("{admission:?}: {other:?}"),
+            }
+        }
+        for status in ["pending", "retry"] {
+            let waiting: Vec<i32> = sqlx::query_scalar(
+                "SELECT priority FROM queue_jobs WHERE status = $1::queue_job_status ORDER BY 1",
+            )
+            .bind(status)
+            .fetch_all(&pool)
+            .await
+            .expect("read what waits");
+            assert_eq!(waiting, left, "{admission:?}, {status}");
+        }
+    }
 }

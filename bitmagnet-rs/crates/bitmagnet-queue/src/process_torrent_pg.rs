@@ -204,12 +204,12 @@ FOR UPDATE SKIP LOCKED \
 LIMIT 1"
 );
 
-/// Go's own claim with `priority <= $2`, whatever the payload. `$1` is the
+/// Go's own claim, whatever the payload and the priority. `$1` is the
 /// exclusion list.
 ///
-/// It is [`ORGANIC_PROCESS_TORRENT_CLAIM_SQL`] without the payload predicate,
-/// so it runs on `queue_jobs_claim_idx` the same way, its bound checked on the
-/// index tuples, and never reads a payload to choose a row.
+/// It is [`ORGANIC_PROCESS_TORRENT_CLAIM_SQL`] without the payload predicate
+/// and the priority bound, so it runs on `queue_jobs_claim_idx` the same way
+/// and never reads a payload to choose a row.
 ///
 /// Public only so the migration-backed plan test can `EXPLAIN` it.
 pub const SOLE_PROCESS_TORRENT_CLAIM_SQL: &str = "\
@@ -219,7 +219,6 @@ SELECT id, fingerprint, queue, status::text AS status, payload::text AS payload,
 FROM queue_jobs \
 WHERE queue = 'process_torrent' AND status IN ('pending','retry') \
   AND run_after <= clock_timestamp() \
-  AND priority <= $2 \
   AND id <> ALL($1::text[]) \
 ORDER BY (status = 'retry'), priority, run_after \
 FOR UPDATE SKIP LOCKED \
@@ -240,11 +239,13 @@ pub enum ProcessTorrentAdmission {
     /// Not a superset of [`Self::FlagsOffOrOn`]: an explicit payload above
     /// the bound stays with Go.
     Organic { max_priority: i32 },
-    /// Every payload at a priority of at most `max_priority`
-    /// ([`SOLE_PROCESS_TORRENT_CLAIM_SQL`]), for a worker that is the queue's
-    /// only consumer. The handler serves the [`Self::Organic`] payloads and
-    /// fails the rest.
-    Sole { max_priority: i32 },
+    /// Every payload at every priority ([`SOLE_PROCESS_TORRENT_CLAIM_SQL`]),
+    /// for a worker that is the queue's only consumer. The handler serves the
+    /// [`Self::Organic`] payloads and fails the rest.
+    ///
+    /// It takes no bound: a job above one would wait for ever, with nobody
+    /// else to claim it.
+    Sole,
 }
 
 impl ProcessTorrentAdmission {
@@ -255,16 +256,16 @@ impl ProcessTorrentAdmission {
             Self::FlagsOff => ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
             Self::FlagsOffOrOn => ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL,
             Self::Organic { .. } => ORGANIC_PROCESS_TORRENT_CLAIM_SQL,
-            Self::Sole { .. } => SOLE_PROCESS_TORRENT_CLAIM_SQL,
+            Self::Sole => SOLE_PROCESS_TORRENT_CLAIM_SQL,
         }
     }
 
-    /// The claim's priority bound, `$2`; the explicit claims have none.
+    /// The claim's priority bound, `$2`. Only the organic claim has one.
     #[must_use]
     pub const fn max_priority(self) -> Option<i32> {
         match self {
-            Self::FlagsOff | Self::FlagsOffOrOn => None,
-            Self::Organic { max_priority } | Self::Sole { max_priority } => Some(max_priority),
+            Self::FlagsOff | Self::FlagsOffOrOn | Self::Sole => None,
+            Self::Organic { max_priority } => Some(max_priority),
         }
     }
 }
@@ -411,17 +412,15 @@ mod tests {
         );
     }
 
-    /// The sole claim is the organic one without its payload predicate: the
-    /// same select list, bound, exclusion, order and locking.
+    /// The sole claim is the organic one without its payload predicate and
+    /// its bound: the same select list, exclusion, order and locking.
     #[test]
-    fn the_sole_claim_is_the_organic_claim_without_its_payload_predicate() {
+    fn the_sole_claim_is_the_organic_claim_without_its_predicate_and_bound() {
         assert_eq!(
             SOLE_PROCESS_TORRENT_CLAIM_SQL,
-            ORGANIC_PROCESS_TORRENT_CLAIM_SQL.replacen(
-                &format!(" AND {ORGANIC_PAYLOAD_PREDICATE}"),
-                "",
-                1
-            )
+            ORGANIC_PROCESS_TORRENT_CLAIM_SQL
+                .replacen(&format!(" AND {ORGANIC_PAYLOAD_PREDICATE}"), "", 1)
+                .replacen(" AND priority <= $2 ", "", 1)
         );
         assert!(!SOLE_PROCESS_TORRENT_CLAIM_SQL.contains("payload @>"));
         assert!(!SOLE_PROCESS_TORRENT_CLAIM_SQL.contains("CASE"));
@@ -442,7 +441,7 @@ mod tests {
             ORGANIC_PROCESS_TORRENT_CLAIM_SQL
         );
         assert_eq!(
-            ProcessTorrentAdmission::Sole { max_priority: 0 }.claim_sql(),
+            ProcessTorrentAdmission::Sole.claim_sql(),
             SOLE_PROCESS_TORRENT_CLAIM_SQL
         );
         for (admission, bound) in [
@@ -452,7 +451,7 @@ mod tests {
                 ProcessTorrentAdmission::Organic { max_priority: 4 },
                 Some(4),
             ),
-            (ProcessTorrentAdmission::Sole { max_priority: 20 }, Some(20)),
+            (ProcessTorrentAdmission::Sole, None),
         ] {
             assert_eq!(admission.max_priority(), bound, "{admission:?}");
             assert_eq!(
