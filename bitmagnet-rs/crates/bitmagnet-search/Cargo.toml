@@ -65,3 +65,9 @@ path = "src/bin/bitmagnet-pathsearch-backfill.rs"
 
 [lints]
 workspace = true
+
+# A program that `spock test` talks to on stdin and stdout.
+[[test]]
+name = "follow_drive"
+path = "tests/follow_drive.rs"
+harness = false

@@ -264,6 +264,36 @@ docs/dev/rust-rewrite/spec/index_follow/check.sh
 
 ### Driving the real followers
 
+The `test` blocks in `index_follow.spock` have Spock pick the steps, and the real follower take them:
+torrents are written, classified and deleted, all at once or one by one; time passes; a tick starts,
+and asks its index to refresh a page; that page fails, loses its answer, or the process is killed.
+After each step the driver (`bitmagnet-search/tests/follow_drive.rs`) reads back the rows from
+PostgreSQL, the watermark from its file, and the documents with the server's own search. Each must be
+what the model says.
+
+The follower runs in a process of its own, with a page of two rows, or one. A kill is a `SIGKILL`, and
+the next process opens the same files. PostgreSQL fails because a table is missing, and a commit or the
+watermark because the file cannot be written. Two things are not real: the clock, which the driver
+sets, and the lost answer.
+
+| Test | The follower | Must |
+| --- | --- | --- |
+| `main_follower`, `main_follower_longer`, `path_follower` | As it is | Agree at every step |
+| `before_a_large_window_is_refused` | Fails a window with more deletions than a page, as before | Be caught |
+| `before_a_classification_is_ignored` | Does not read `torrent_contents`, as before | Be caught |
+| `bug_saves_first` | Moves the watermark before the pages | Be caught |
+| `bug_keeps_dead_documents` | Refreshes only the torrents that PostgreSQL still has | Be caught |
+| `bug_short_lag` | Reads up to a time that is closer to now | Be caught |
+| `known_limit_a_late_commit_for_real` | As it is, with a commit as late as the lag | Break the promise |
+
+```sh
+export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable'
+spock test docs/dev/rust-rewrite/spec/index_follow.spock
+```
+
+The database must be migrated. The driver empties it, and takes no other name. It must not run as root,
+who can write to any file.
+
 `bitmagnet-search/tests/follow_pg` runs the real loop on PostgreSQL, with an index on disk:
 
 - `loop_pg` runs the loop as the servers do, with a limit of two, over two ticks and a restart.
@@ -275,8 +305,7 @@ docs/dev/rust-rewrite/spec/index_follow/check.sh
 - `cases` has the limits below, and what an operator does about them.
 
 ```sh
-BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable' \
-  cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
+cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
 ```
 
 `EPHYRA_SEED` picks other histories, and `BITMAGNET_SEARCH_HISTORIES` sets how many.

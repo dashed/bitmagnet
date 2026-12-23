@@ -21,14 +21,14 @@ const DATABASE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
 const DATABASE_NAME: &str = "bitmagnet_search_follow_test";
 
 /// Every torrent's name has this word, so one query lists the whole index.
-pub const EVERY_NAME: &str = "probe";
+pub(crate) const EVERY_NAME: &str = "probe";
 
-pub fn database_url() -> String {
+pub(crate) fn database_url() -> String {
     std::env::var(DATABASE_URL).unwrap_or_else(|_| panic!("{DATABASE_URL} must be set"))
 }
 
 /// Connect to the disposable database, and empty it.
-pub async fn empty_database() -> PgPool {
+pub(crate) async fn empty_database() -> PgPool {
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(&database_url())
@@ -46,14 +46,14 @@ pub async fn empty_database() -> PgPool {
     pool
 }
 
-pub fn hash(number: u32) -> Vec<u8> {
+pub(crate) fn hash(number: u32) -> Vec<u8> {
     let mut hash = vec![0xab; 20];
     hash[16..].copy_from_slice(&number.to_be_bytes());
     hash
 }
 
 /// Add a torrent, or change one, at `at` (epoch seconds). It gets no content row.
-pub async fn put_torrent(pool: &PgPool, number: u32, name: &str, at: i64) {
+pub(crate) async fn put_torrent(pool: &PgPool, number: u32, name: &str, at: i64) {
     sqlx::query(
         "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
          VALUES ($1, $2, 1, false, to_timestamp($3), to_timestamp($3)) \
@@ -69,7 +69,12 @@ pub async fn put_torrent(pool: &PgPool, number: u32, name: &str, at: i64) {
 }
 
 /// Classify a torrent at `at`, as the processor does: its earlier rows go.
-pub async fn set_content_type(pool: &PgPool, number: u32, content_type: Option<&str>, at: i64) {
+pub(crate) async fn set_content_type(
+    pool: &PgPool,
+    number: u32,
+    content_type: Option<&str>,
+    at: i64,
+) {
     let mut tx = pool.begin().await.expect("begin");
     sqlx::query("DELETE FROM torrent_contents WHERE info_hash = $1")
         .bind(hash(number))
@@ -91,7 +96,7 @@ pub async fn set_content_type(pool: &PgPool, number: u32, content_type: Option<&
 }
 
 /// Delete torrents in one transaction, whose trigger records one time for all.
-pub async fn delete(pool: &PgPool, numbers: &[u32], at: i64) {
+pub(crate) async fn delete(pool: &PgPool, numbers: &[u32], at: i64) {
     let hashes: Vec<Vec<u8>> = numbers.iter().copied().map(hash).collect();
     let mut tx = pool.begin().await.expect("begin");
     sqlx::query("DELETE FROM torrents WHERE info_hash = ANY($1)")
@@ -111,7 +116,7 @@ pub async fn delete(pool: &PgPool, numbers: &[u32], at: i64) {
 }
 
 /// What a search should find, read from PostgreSQL: a name and a type per row.
-pub async fn expected(pool: &PgPool) -> BTreeMap<Vec<u8>, Vec<String>> {
+pub(crate) async fn expected(pool: &PgPool) -> BTreeMap<Vec<u8>, Vec<String>> {
     let rows = sqlx::query(
         "SELECT t.info_hash, t.name, coalesce(tc.content_type, '') AS content_type \
          FROM torrents t JOIN torrent_contents tc USING (info_hash) ORDER BY 1, 3",
@@ -131,7 +136,7 @@ pub async fn expected(pool: &PgPool) -> BTreeMap<Vec<u8>, Vec<String>> {
 }
 
 /// Every document that a search of the index returns.
-pub async fn documents(server: &SearchServer) -> Vec<TorrentDocument> {
+pub(crate) async fn documents(server: &SearchServer) -> Vec<TorrentDocument> {
     let response = server
         .search(Request::new(SearchRequest {
             query: EVERY_NAME.to_owned(),
@@ -166,7 +171,7 @@ pub async fn documents(server: &SearchServer) -> Vec<TorrentDocument> {
 }
 
 /// What a search does find, in the form of [`expected`].
-pub async fn found(server: &SearchServer) -> BTreeMap<Vec<u8>, Vec<String>> {
+pub(crate) async fn found(server: &SearchServer) -> BTreeMap<Vec<u8>, Vec<String>> {
     let mut found: BTreeMap<Vec<u8>, Vec<String>> = BTreeMap::new();
     for document in documents(server).await {
         let kind = bitmagnet_model::ContentType::from_proto_value(document.content_type)
@@ -184,14 +189,14 @@ pub async fn found(server: &SearchServer) -> BTreeMap<Vec<u8>, Vec<String>> {
 
 /// Counts the loop's own log lines: how its ticks ended.
 #[derive(Clone, Default)]
-pub struct Ticks(Arc<Mutex<(u32, u32)>>);
+pub(crate) struct Ticks(Arc<Mutex<(u32, u32)>>);
 
 impl Ticks {
-    pub fn complete(&self) -> u32 {
+    pub(crate) fn complete(&self) -> u32 {
         self.0.lock().expect("ticks").0
     }
 
-    pub fn failed(&self) -> u32 {
+    pub(crate) fn failed(&self) -> u32 {
         self.0.lock().expect("ticks").1
     }
 }
@@ -218,8 +223,8 @@ impl<S: tracing::Subscriber> Layer<S> for Ticks {
 }
 
 /// The real loop over an index on disk. Dropping it is a stop without warning.
-pub struct Running {
-    pub server: SearchServer,
+pub(crate) struct Running {
+    pub(crate) server: SearchServer,
     task: JoinHandle<()>,
 }
 
@@ -229,16 +234,16 @@ impl Drop for Running {
     }
 }
 
-pub fn watermark(dir: &Path) -> Option<i64> {
+pub(crate) fn watermark(dir: &Path) -> Option<i64> {
     read_watermark(&dir.join("watermark")).expect("read the watermark")
 }
 
-pub fn set_watermark(dir: &Path, epoch: i64) {
+pub(crate) fn set_watermark(dir: &Path, epoch: i64) {
     write_watermark(&dir.join("watermark"), epoch).expect("write the watermark");
 }
 
 /// Start the loop on the index in `dir`, with `cap` as every read limit.
-pub async fn start(dir: &Path, cap: usize) -> Running {
+pub(crate) async fn start(dir: &Path, cap: usize) -> Running {
     let server = SearchServer::open(&dir.join("index")).expect("open the index");
     let config = FollowConfig {
         postgres_dsn: database_url(),
@@ -256,7 +261,7 @@ pub async fn start(dir: &Path, cap: usize) -> Running {
 }
 
 /// Stop the loop, and wait until the index can be opened again.
-pub async fn stop(running: Running) {
+pub(crate) async fn stop(running: Running) {
     let Running { server, task } = &running;
     let _ = server;
     task.abort();
@@ -267,7 +272,7 @@ pub async fn stop(running: Running) {
 }
 
 /// Wait until `done`, for at most `seconds`. Says whether it came to that.
-pub async fn within(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
+pub(crate) async fn within(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < end {
         if done() {
@@ -278,7 +283,7 @@ pub async fn within(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-pub fn block_on<T>(work: impl std::future::Future<Output = T>) -> T {
+pub(crate) fn block_on<T>(work: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

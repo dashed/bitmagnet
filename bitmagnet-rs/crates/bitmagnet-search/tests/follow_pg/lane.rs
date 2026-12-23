@@ -19,11 +19,11 @@ use tonic::Request;
 use super::fixture::*;
 
 /// The lag of every follower here, in seconds.
-pub const LAG: i64 = 1;
+pub(crate) const LAG: i64 = 1;
 
 /// What a tick's planned error or kill does to the refresh of a page.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Failure {
+pub(crate) enum Failure {
     BeforeCommit,
     /// The commit is on disk, and the follower gets an error.
     AnswerLost,
@@ -33,7 +33,7 @@ pub enum Failure {
 
 /// What goes wrong in a tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Trouble {
+pub(crate) enum Trouble {
     None,
     /// At this refresh of the tick, counted from zero.
     Refresh(u32, Failure),
@@ -44,7 +44,7 @@ pub enum Trouble {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Event {
+pub(crate) enum Event {
     /// A page of torrents was refreshed, and the follower was told so ..
     Page(Vec<InfoHash>),
     /// .. or was not told.
@@ -56,9 +56,9 @@ pub enum Event {
 }
 
 /// PostgreSQL's torrents: the name, and the ids of their content rows.
-pub type Truth = BTreeMap<Vec<u8>, (String, Vec<String>)>;
+pub(crate) type Truth = BTreeMap<Vec<u8>, (String, Vec<String>)>;
 
-pub async fn truth(pool: &PgPool) -> Truth {
+pub(crate) async fn truth(pool: &PgPool) -> Truth {
     sqlx::query(
         "SELECT t.info_hash, t.name, \
          array_remove(array_agg(tc.id ORDER BY tc.id), NULL) AS rows \
@@ -73,7 +73,7 @@ pub async fn truth(pool: &PgPool) -> Truth {
 }
 
 /// An index that a follower keeps, as these tests read it.
-pub trait Subject: FollowedIndex + Clone {
+pub(crate) trait Subject: FollowedIndex + Clone {
     const NAME: &'static str;
     /// The binary that builds it from nothing.
     const BACKFILL: &'static str;
@@ -153,7 +153,7 @@ impl Subject for PathSearchServer {
 }
 
 /// The hashes that a query of the path index returns.
-pub async fn candidates(index: &PathSearchServer, query: &str) -> Vec<Vec<u8>> {
+pub(crate) async fn candidates(index: &PathSearchServer, query: &str) -> Vec<Vec<u8>> {
     let request = PathCandidatesRequest {
         query: query.to_owned(),
         limit: 100,
@@ -241,8 +241,8 @@ impl<I: Subject> FollowedIndex for Flaky<I> {
 }
 
 /// One index with its follower and its files.
-pub struct Lane<I: Subject> {
-    pub dir: tempfile::TempDir,
+pub(crate) struct Lane<I: Subject> {
+    pub(crate) dir: tempfile::TempDir,
     config: FollowConfig,
     pool: PgPool,
     running: Option<(Flaky<I>, Follower<Flaky<I>>)>,
@@ -250,7 +250,7 @@ pub struct Lane<I: Subject> {
 
 impl<I: Subject> Lane<I> {
     /// An empty index whose watermark is `begin`.
-    pub fn new(pool: &PgPool, begin: i64, config: FollowConfig) -> Self {
+    pub(crate) fn new(pool: &PgPool, begin: i64, config: FollowConfig) -> Self {
         let dir = tempfile::tempdir().expect("a directory for the index");
         set_watermark(dir.path(), begin);
         let config = FollowConfig {
@@ -270,7 +270,7 @@ impl<I: Subject> Lane<I> {
     }
 
     /// End the process, if it runs, and start it again.
-    pub fn start(&mut self) {
+    pub(crate) fn start(&mut self) {
         self.stop();
         let flaky = Flaky {
             index: I::open(&self.dir.path().join("index")),
@@ -284,27 +284,27 @@ impl<I: Subject> Lane<I> {
     }
 
     /// Start again after a kill. A process that is up keeps what it has in memory.
-    pub fn start_if_down(&mut self) {
+    pub(crate) fn start_if_down(&mut self) {
         if self.running.is_none() {
             self.start();
         }
     }
 
-    pub fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         self.running = None;
     }
 
-    pub fn index(&self) -> &I {
+    pub(crate) fn index(&self) -> &I {
         &self.running.as_ref().expect("running").0.index
     }
 
-    pub fn watermark(&self) -> i64 {
+    pub(crate) fn watermark(&self) -> i64 {
         watermark(self.dir.path()).expect("a watermark")
     }
 
     /// One tick of the follower at the time `now`, and what the index saw of it. After
     /// a kill, the process is down.
-    pub async fn tick(&mut self, now: i64, trouble: Trouble) -> Vec<Event> {
+    pub(crate) async fn tick(&mut self, now: i64, trouble: Trouble) -> Vec<Event> {
         let (flaky, follower) = self.running.as_mut().expect("running");
         let blocker = self.dir.path().join("watermark.tmp");
         match trouble {
