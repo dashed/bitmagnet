@@ -199,6 +199,7 @@ async fn real_pg_torrent_reprocess_matches_go_with_isolated_writer() {
 #[ignore = "requires the Go-verified disposable PostgreSQL torrent-reprocess database"]
 async fn real_pg_torrent_reprocess_refuses_banned_deletions_before_any_write() {
     const BANNED: &str = "b00000000000000000000000000000000000000b";
+    const MISSING: &str = "e000000000000000000000000000000000000001";
     let Some(admin_dsn) = test_dsn("BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_ADMIN_DATABASE_URL")
     else {
         eprintln!("torrent reprocess parity admin DSN is not set; skipping");
@@ -240,27 +241,27 @@ async fn real_pg_torrent_reprocess_refuses_banned_deletions_before_any_write() {
     let dump = read_corpus_file("dump.sql");
     let seeded = dump_state(&admin_pool, &dump).await;
 
+    let reprocess = async |info_hashes: &[&str]| {
+        let request = Request::new(
+            "mutation TorrentReprocess($input: TorrentReprocessInput!) \
+             { torrent { reprocess(input: $input) } }",
+        )
+        .variables(Variables::from_json(json!({
+            "input": {
+                "infoHashes": info_hashes,
+                "apisDisabled": true,
+                "localSearchDisabled": true,
+            }
+        })));
+        project_response(
+            serde_json::to_value(schema.execute(request).await).expect("response JSON"),
+        )
+    };
+
     // A classified torrent, the banned one, and a missing hash: Go publishes
     // a retry for the missing hash, blocks and deletes the banned torrent,
     // and persists the classified one.
-    let request = Request::new(
-        "mutation TorrentReprocess($input: TorrentReprocessInput!) \
-         { torrent { reprocess(input: $input) } }",
-    )
-    .variables(Variables::from_json(json!({
-        "input": {
-            "infoHashes": [
-                "1000000000000000000000000000000000000001",
-                BANNED,
-                "e000000000000000000000000000000000000001",
-            ],
-            "apisDisabled": true,
-            "localSearchDisabled": true,
-        }
-    })));
-    let response = project_response(
-        serde_json::to_value(schema.execute(request).await).expect("response JSON"),
-    );
+    let response = reprocess(&["1000000000000000000000000000000000000001", BANNED, MISSING]).await;
     let message = response["errors"][0]["message"]
         .as_str()
         .unwrap_or_default();
@@ -272,6 +273,13 @@ async fn real_pg_torrent_reprocess_refuses_banned_deletions_before_any_write() {
         response["data"],
         json!({ "torrent": { "reprocess": null } })
     );
+
+    // Without the classified torrent Go ignores the deletion, and so does this.
+    let ignored = reprocess(&[BANNED]).await;
+    assert_eq!(ignored["errors"], json!([]));
+    let failed = reprocess(&[BANNED, MISSING]).await;
+    assert_eq!(failed["errors"][0]["message"], "missing 1 info hashes");
+
     let mut failures = Vec::new();
     diff_json(
         "state",

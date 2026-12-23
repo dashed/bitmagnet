@@ -19,11 +19,26 @@ use crate::reader::{Reader, Recording};
 pub const COMMITS: Reader = Reader {
     spec: "docs/dev/rust-rewrite/spec/sole_settlement.spock",
     model: "commits",
-    fields: &["active", "failed", "misfiled", "persisted", "rows"],
+    fields: &[
+        "active",
+        "deleted",
+        "failed",
+        "misfiled",
+        "persisted",
+        "rows",
+    ],
 };
 
 /// The model's fields that no line gives. `kind` is given once, by the first line.
-pub const UNOBSERVED: &[&str] = &["claimed", "crashes", "failed_twice", "phase", "wanted"];
+pub const UNOBSERVED: &[&str] = &[
+    "changes",
+    "claimed",
+    "crashes",
+    "failed_twice",
+    "phase",
+    "wanted",
+    "wrongly_deleted",
+];
 
 /// The tables a job can touch.
 pub const TABLES: &[&str] = &[
@@ -103,6 +118,10 @@ pub enum RecordError {
         "{label} is already filed under {content}, so a job that files it there would not show"
     )]
     AlreadyFiled { label: String, content: String },
+    /// The worker can delete a torrent in a commit of its own, before it writes the rest, and
+    /// the model has one step for both. `delete_jobs.spock` covers deletions.
+    #[error("{label} has no row in torrents, and deletions are not covered commit by commit")]
+    DeletionNotCovered { label: String },
     #[error("the worker's reply is not what the database shows: {0:?}")]
     Contradicted(Poll),
 }
@@ -363,6 +382,19 @@ impl JobRow {
     }
 }
 
+fn has_row(image: &Image, torrent: &Torrent) -> Result<bool, RecordError> {
+    for text in image.rows("torrents") {
+        let row: Value = serde_json::from_str(text).map_err(|_| RecordError::Row {
+            why: "not JSON",
+            row: text.to_owned(),
+        })?;
+        if row["info_hash"] == format!("\\x{}", torrent.info_hash) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// What a torrent is filed under: `type/source/id` of each of its rows, with `-` for a NULL.
 fn filed_under(image: &Image, torrent: &Torrent) -> Result<BTreeSet<String>, RecordError> {
     let mut filed = BTreeSet::new();
@@ -440,6 +472,13 @@ fn state(
             row: (*text).to_owned(),
         });
     }
+    for torrent in torrents {
+        if !has_row(image, torrent)? {
+            return Err(RecordError::DeletionNotCovered {
+                label: torrent.label.clone(),
+            });
+        }
+    }
     let mut persisted = BTreeSet::new();
     let mut misfiled = BTreeSet::new();
     for torrent in torrents {
@@ -459,6 +498,8 @@ fn state(
             "active".to_owned(),
             pairs(active.iter().map(|job| json!(job)).collect()),
         ),
+        // Said on every line, so that a torrent which should be gone and is not gets noticed.
+        ("deleted".to_owned(), json!([])),
         ("failed".to_owned(), json!(failed)),
         ("misfiled".to_owned(), json!(misfiled)),
         ("persisted".to_owned(), json!(persisted)),

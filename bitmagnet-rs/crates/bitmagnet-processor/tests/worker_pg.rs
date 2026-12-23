@@ -43,6 +43,8 @@ use sqlx::{PgPool, Row};
 mod beside_go;
 #[path = "worker_pg/committed_effects.rs"]
 mod committed_effects;
+#[path = "worker_pg/deletes.rs"]
+mod deletes;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
 
@@ -1807,8 +1809,7 @@ async fn concurrent_blocking_flushes_keep_every_writers_hashes() {
 // --- Blocking failures under a least-privilege role ------------------------
 
 /// The repository's synthetic banned-keyword fixture (the classifier smoke
-/// test's): the core workflow deletes it. Go acknowledges a deletion-only batch
-/// without blocking, so its job also carries a torrent that classifies.
+/// test's): the core workflow deletes it.
 const BANNED_NAME: &str = "Synthetic paedo marker.txt";
 const PROBE_ROLE: &str = "bitmagnet_blocking_probe";
 const BLOCKING_FAILURES: &str = "bitmagnet_process_torrent_worker_blocking_failures_total";
@@ -2045,7 +2046,7 @@ const HASH_BANNED_LATER: &str = "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
 const HASH_KEPT_LATER: &str = "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8";
 
 /// Seed and enqueue a job that blocks and deletes `banned` beside a torrent
-/// that classifies (Go acknowledges a deletion-only batch without blocking).
+/// that classifies.
 async fn enqueue_blocking_job(pool: &PgPool, banned: &str, kept: &str) -> String {
     seed_torrent(pool, banned, BANNED_NAME, 1_000).await;
     seed_torrent(pool, kept, "Synthetic Story.m4b", 60_000_000).await;
@@ -3796,6 +3797,26 @@ fn tmdb_worker_retrying<T: Transport + 'static>(
     worker_config: ProcessTorrentWorkerConfig,
     key_check_retry: Option<KeyCheckRetry>,
 ) -> ProcessTorrentWorker {
+    let manager = Arc::new(PersistentBlockingManager::new(pool.clone()));
+    tmdb_worker_blocking_with(
+        pool,
+        tmdb,
+        parallelism,
+        worker_config,
+        key_check_retry,
+        manager,
+    )
+}
+
+/// [`tmdb_worker_retrying`] over the test's own blocking manager.
+fn tmdb_worker_blocking_with<T: Transport + 'static>(
+    pool: &PgPool,
+    tmdb: &Arc<T>,
+    parallelism: usize,
+    worker_config: ProcessTorrentWorkerConfig,
+    key_check_retry: Option<KeyCheckRetry>,
+    manager: Arc<dyn bitmagnet_processor::BlockingManager>,
+) -> ProcessTorrentWorker {
     let config = TmdbConfig {
         key_check_retry,
         base_url: "http://tmdb.invalid/3".to_owned(),
@@ -3820,7 +3841,7 @@ fn tmdb_worker_retrying<T: Transport + 'static>(
         .expect("compile embedded classifier")
         .with_classify_parallelism(NonZeroUsize::new(parallelism).expect("nonzero"))
         .expect("classify pool"),
-        Arc::new(PersistentBlockingManager::new(pool.clone())),
+        manager,
         worker_config,
     )
 }
@@ -6589,6 +6610,13 @@ impl SpecTrace {
             .await;
     }
 
+    /// The test has just written a torrent, while a job that has read it is
+    /// stalled.
+    async fn changed(&mut self, pool: &PgPool, info_hash: &str) {
+        self.record(pool, "change", &serde_json::json!([Self::label(info_hash)]))
+            .await;
+    }
+
     /// A poll of the worker has just returned.
     async fn polled(&mut self, pool: &PgPool) {
         self.record(pool, "polled", &serde_json::json!([])).await;
@@ -6613,7 +6641,8 @@ impl SpecTrace {
     }
 
     /// The active jobs with the runs that failed so far, the torrents that
-    /// failed rows name, and the torrents whose associations a job changed.
+    /// failed rows name, the torrents that are gone, and the others whose
+    /// associations a job changed.
     async fn observe(&self, pool: &PgPool) -> serde_json::Map<String, Value> {
         let mut active = Vec::new();
         let mut failed = BTreeSet::new();
@@ -6647,14 +6676,17 @@ impl SpecTrace {
                 other => panic!("unexpected job status {other}"),
             }
         }
-        let mut persisted = BTreeSet::new();
+        let (mut deleted, mut persisted) = (BTreeSet::new(), BTreeSet::new());
         for (info_hash, seeded) in &self.seeded {
-            if associations(pool, info_hash).await != *seeded {
+            if !torrent_exists(pool, info_hash).await {
+                deleted.insert(Self::label(info_hash));
+            } else if associations(pool, info_hash).await != *seeded {
                 persisted.insert(Self::label(info_hash));
             }
         }
         serde_json::Map::from_iter([
             ("active".to_owned(), serde_json::json!(active)),
+            ("deleted".to_owned(), serde_json::json!(deleted)),
             ("failed".to_owned(), serde_json::json!(failed)),
             ("persisted".to_owned(), serde_json::json!(persisted)),
         ])
