@@ -45,7 +45,7 @@ for config in *.cfg; do
   fi
 done
 
-if ((failures > 0 || graded < 11)); then
-  echo "$failures of $graded failed; at least 11 must be graded"
+if ((failures > 0 || graded < 12)); then
+  echo "$failures of $graded failed; at least 12 must be graded"
   exit 1
 fi

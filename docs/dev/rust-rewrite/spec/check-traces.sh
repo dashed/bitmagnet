@@ -32,13 +32,18 @@ check() {
   fi
 }
 
-for run in carve redo retry-key-check-500 retry-transport split split-rollback transport-error; do
+for run in carve delete-alone delete-beside-failed delete-changed delete-redo redo \
+  retry-key-check-500 retry-transport split split-rollback transport-error; do
   check traces "$run" matches
 done
 check traces_split_a_single_torrent split refused
 check traces_publish_after_the_settle carve refused
 check traces_publish_after_the_settle redo refused
 check traces_publish_after_the_settle transport-error refused
+check traces_delete_needs_a_neighbour delete-alone refused
+check traces_delete_needs_a_neighbour delete-beside-failed refused
+check traces_deletes_a_changed_torrent delete-changed refused
+check traces_deletes_a_changed_torrent delete-alone matches
 
 if ((failures > 0)); then
   echo "$failures failed"

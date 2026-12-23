@@ -28,9 +28,9 @@ use crate::supported_subset::{
 };
 use crate::{
     load_writer_torrents, project_torrent_persistence, resolved_workflow, BlockingManager,
-    BoxError, ContentPersistence, ContentPersistenceKey, MaterializeError, Materializer,
-    PersistError, TorrentContentPersistence, WriteSet, WriterLoadError, WriterLoadedTorrent,
-    WriterProjectionError,
+    BoxError, ContentPersistence, ContentPersistenceKey, InputVersion, MaterializeError,
+    Materializer, PersistError, TorrentContentPersistence, WriteSet, WriterLoadError,
+    WriterLoadedTorrent, WriterProjectionError,
 };
 
 pub use bitmagnet_queue::ActiveJobInsertReceipt as RetryPublishReceipt;
@@ -173,7 +173,8 @@ impl std::error::Error for WriterFailures {}
 /// one entry for every row in `write_set.torrent_contents`. The fields are
 /// private so callers cannot break that keyset after validation. Holding this
 /// value performs no database mutation. Complete attached content is keyed by
-/// its three-column identity in a separate, equally validated map.
+/// its three-column identity in a separate, equally validated map. So is the
+/// version of each torrent to delete that the classifier read.
 ///
 /// Failed hashes remain canonical in the write-set for comparison. The plan also
 /// carries separate ordered retry intent, because queue payload order and missing-
@@ -185,6 +186,7 @@ pub struct WriterPlan {
     write_set: WriteSet,
     persistence: BTreeMap<String, TorrentContentPersistence>,
     content_persistence: BTreeMap<ContentPersistenceKey, ContentPersistence>,
+    delete_targets: BTreeMap<String, InputVersion>,
     retry_info_hashes: Vec<String>,
     retry_job: Option<QueueJob>,
     failures: WriterFailures,
@@ -212,6 +214,13 @@ impl WriterPlan {
         &self.content_persistence
     }
 
+    /// Borrow the classified version of each torrent in the write-set's
+    /// `delete_info_hashes`. The writer deletes no other version.
+    #[must_use]
+    pub fn delete_targets(&self) -> &BTreeMap<String, InputVersion> {
+        &self.delete_targets
+    }
+
     /// Hashes that a persisting writer must republish before persisting successes.
     ///
     /// Missing requested hashes form an order- and duplicate-preserving prefix;
@@ -223,7 +232,7 @@ impl WriterPlan {
     }
 
     /// Borrow the canonical partial-failure retry job, when this plan has both
-    /// successful rows and failed hashes.
+    /// work (torrents to classify or to delete) and failed hashes.
     ///
     /// An all-failed plan deliberately has no retry job: Go returns the source
     /// job's error instead of publishing a replacement in that case.
@@ -236,21 +245,6 @@ impl WriterPlan {
     #[must_use]
     pub fn failures(&self) -> &WriterFailures {
         &self.failures
-    }
-
-    /// Consume the validated plan into the transaction kernel's three inputs.
-    ///
-    /// This is a low-level escape hatch that discards retry publication intent.
-    /// Persisting callers should use [`persist_writer_plan`] instead.
-    #[must_use]
-    pub fn into_parts(
-        self,
-    ) -> (
-        WriteSet,
-        BTreeMap<String, TorrentContentPersistence>,
-        BTreeMap<ContentPersistenceKey, ContentPersistence>,
-    ) {
-        (self.write_set, self.persistence, self.content_persistence)
     }
 }
 
@@ -287,7 +281,7 @@ impl RetryPublisher for QueueStore {
 pub struct PersistWriterPlanReceipt {
     /// Present only for a partial-success plan that published retry intent.
     pub retry: Option<RetryPublishReceipt>,
-    /// False only for Go's deletion-only pre-persist acknowledgement path.
+    /// False only for a plan with nothing to classify, delete or retry.
     pub persisted: bool,
 }
 
@@ -299,8 +293,11 @@ pub struct PersistWriterPlanReceipt {
 /// transaction, so a later persistence failure leaves the retry durable, exactly
 /// as Go does. An all-failed plan returns [`PersistWriterPlanError::AllFailed`]
 /// without publishing or persisting; the source queue job remains responsible for
-/// its ordinary retry lifecycle. A deletion-only plan also returns without calling
-/// the kernel, preserving Go's second pre-persist early return.
+/// its ordinary retry lifecycle.
+///
+/// A deletion is work like a classification: it does not wait for another torrent
+/// of the job to succeed. Go differs. It ignores the deletions of a job in which
+/// no torrent is classified, and acknowledges or fails that job without them.
 pub async fn persist_writer_plan<B, R>(
     pool: &PgPool,
     plan: &WriterPlan,
@@ -324,6 +321,7 @@ trait WriterPlanPersister: Send + Sync {
         write_set: &'a WriteSet,
         persistence: &'a BTreeMap<String, TorrentContentPersistence>,
         content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
+        delete_targets: &'a BTreeMap<String, InputVersion>,
         empty_episode_objects: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<(), PersistError>>;
 }
@@ -342,6 +340,7 @@ where
         write_set: &'a WriteSet,
         persistence: &'a BTreeMap<String, TorrentContentPersistence>,
         content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
+        delete_targets: &'a BTreeMap<String, InputVersion>,
         empty_episode_objects: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<(), PersistError>> {
         Box::pin(persist_write_set_with_episode_objects(
@@ -349,6 +348,7 @@ where
             write_set,
             persistence,
             content_persistence,
+            delete_targets,
             empty_episode_objects,
             self.blocking_manager,
         ))
@@ -364,10 +364,8 @@ where
     R: RetryPublisher + ?Sized,
     P: WriterPlanPersister + ?Sized,
 {
-    if plan.write_set.torrent_contents.is_empty() {
+    if !plan.write_set.has_work() {
         return if plan.retry_info_hashes().is_empty() {
-            // Go's processor has a second early return before `persist`: a
-            // deletion-only batch is acknowledged without blocking or deleting.
             Ok(PersistWriterPlanReceipt {
                 retry: None,
                 persisted: false,
@@ -403,6 +401,7 @@ where
             &plan.write_set,
             &plan.persistence,
             &plan.content_persistence,
+            &plan.delete_targets,
             &plan.empty_episode_objects,
         )
         .await
@@ -572,7 +571,21 @@ fn compose_writer_plan_in(
     let content_persistence = materialized.content_persistence;
     let empty_episode_objects = materialized.empty_episode_objects;
     let persistence = project_persistence(&write_set, &indexed, &content_persistence)?;
-    validate_persistence_input(&write_set, &persistence, &content_persistence)?;
+    // The validation refuses a deletion that has no version here.
+    let delete_targets = write_set
+        .delete_info_hashes
+        .iter()
+        .filter_map(|info_hash| {
+            let torrent = indexed.get(info_hash.as_str())?;
+            Some((info_hash.clone(), torrent.input_version.clone()))
+        })
+        .collect();
+    validate_persistence_input(
+        &write_set,
+        &persistence,
+        &content_persistence,
+        &delete_targets,
+    )?;
     let carved = carved_causes(params, carved);
     if !carved.is_empty() {
         write_set
@@ -602,15 +615,12 @@ fn compose_writer_plan_in(
     if retry_set != canonical_failed_set {
         return Err(WriterPlanError::FailureLedgerMismatch);
     }
-    let retry_job = compose_retry_job(
-        params,
-        &retry_info_hashes,
-        !write_set.torrent_contents.is_empty(),
-    )?;
+    let retry_job = compose_retry_job(params, &retry_info_hashes, write_set.has_work())?;
     Ok(WriterPlan {
         write_set,
         persistence,
         content_persistence,
+        delete_targets,
         retry_info_hashes,
         retry_job,
         failures,
@@ -692,9 +702,9 @@ fn carved_causes(
 fn compose_retry_job(
     params: &ProcessTorrentParams,
     retry_info_hashes: &[String],
-    has_successful_rows: bool,
+    has_work: bool,
 ) -> Result<Option<QueueJob>, WriterPlanError> {
-    if retry_info_hashes.is_empty() || !has_successful_rows {
+    if retry_info_hashes.is_empty() || !has_work {
         return Ok(None);
     }
 
@@ -1128,7 +1138,7 @@ mod tests {
     use crate::load::{ContentAmbiguity, HintAdmission};
     use crate::{
         BlockingManager, BoxError, ClassifierFailure, ContentPersistence, ContentPersistenceKey,
-        LoadedTorrent, PersistError, TorrentContentPersistence, TorrentContentWrite,
+        InputVersion, LoadedTorrent, PersistError, TorrentContentPersistence, TorrentContentWrite,
         TorrentSnapshot, WriteSet, WriterLoadedTorrent, WriterProjectionError,
     };
 
@@ -1140,6 +1150,7 @@ mod tests {
     fn loaded(info_hash: &str) -> WriterLoadedTorrent {
         WriterLoadedTorrent {
             reusable_content_fully_hydrated: false,
+            input_version: InputVersion::default(),
             loaded: LoadedTorrent {
                 info_hash: info_hash.to_owned(),
                 classifier_input: ClassifierInput {
@@ -1214,12 +1225,13 @@ mod tests {
             })
             .collect();
         let retry_info_hashes = write_set.failed_info_hashes.clone();
-        let retry_job = compose_retry_job(
-            params,
-            &retry_info_hashes,
-            !write_set.torrent_contents.is_empty(),
-        )
-        .expect("compose retry fixture");
+        let retry_job = compose_retry_job(params, &retry_info_hashes, write_set.has_work())
+            .expect("compose retry fixture");
+        let delete_targets = write_set
+            .delete_info_hashes
+            .iter()
+            .map(|info_hash| (info_hash.clone(), InputVersion::default()))
+            .collect();
         let failures = if retry_info_hashes.is_empty() {
             WriterFailures::default()
         } else {
@@ -1233,6 +1245,7 @@ mod tests {
             write_set,
             persistence,
             content_persistence: BTreeMap::new(),
+            delete_targets,
             retry_info_hashes,
             retry_job,
             failures,
@@ -1328,6 +1341,7 @@ mod tests {
             _write_set: &'a WriteSet,
             _persistence: &'a BTreeMap<String, TorrentContentPersistence>,
             _content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
+            _delete_targets: &'a BTreeMap<String, InputVersion>,
             _empty_episode_objects: &'a BTreeSet<String>,
         ) -> BoxFuture<'a, Result<(), PersistError>> {
             Box::pin(async move {
@@ -1694,31 +1708,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletion_only_matches_go_second_early_return() {
-        let params = supported_params();
-        let plan = plan(
-            &params,
-            WriteSet {
-                delete_info_hashes: vec![HASH_A.to_owned()],
-                delete_ids: vec![format!("{HASH_A}:movie:?:?")],
-                ..WriteSet::default()
+    async fn a_deletion_is_work_and_neither_a_failure_nor_an_empty_job_is() {
+        struct Case {
+            name: &'static str,
+            deleted: &'static [&'static str],
+            failed: &'static [&'static str],
+            /// What happens, in order, and whether the job reports success.
+            events: &'static [&'static str],
+            ok: bool,
+        }
+        let cases = [
+            Case {
+                name: "only deletions",
+                deleted: &[HASH_A, HASH_B],
+                failed: &[],
+                events: &["persist"],
+                ok: true,
             },
-        );
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let publisher = FakeRetryPublisher::new(Arc::clone(&events), false);
-        let persister = FakePersister {
-            events: Arc::clone(&events),
-            fail: false,
-        };
+            Case {
+                name: "a deletion beside a failure",
+                deleted: &[HASH_A],
+                failed: &[HASH_B],
+                events: &["publish", "persist"],
+                ok: true,
+            },
+            Case {
+                name: "only failures",
+                deleted: &[],
+                failed: &[HASH_B],
+                events: &[],
+                ok: false,
+            },
+            Case {
+                name: "nothing",
+                deleted: &[],
+                failed: &[],
+                events: &[],
+                ok: true,
+            },
+        ];
+        let owned = |hashes: &[&str]| hashes.iter().map(|&hash| hash.to_owned()).collect();
+        for case in cases {
+            let plan = plan(
+                &supported_params(),
+                WriteSet {
+                    delete_info_hashes: owned(case.deleted),
+                    failed_info_hashes: owned(case.failed),
+                    ..WriteSet::default()
+                },
+            );
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let publisher = FakeRetryPublisher::new(Arc::clone(&events), false);
+            let persister = FakePersister {
+                events: Arc::clone(&events),
+                fail: false,
+            };
 
-        let receipt = persist_writer_plan_with(&plan, &publisher, &persister)
-            .await
-            .expect("Go acknowledges deletion-only batches before persist");
+            let outcome = persist_writer_plan_with(&plan, &publisher, &persister).await;
 
-        assert_eq!(receipt.retry, None);
-        assert!(!receipt.persisted);
-        assert!(events.lock().expect("events mutex").is_empty());
-        assert!(publisher.jobs.lock().expect("jobs mutex").is_empty());
+            let name = case.name;
+            assert_eq!(outcome.is_ok(), case.ok, "{name}");
+            assert_eq!(
+                outcome.is_ok_and(|receipt| receipt.persisted),
+                case.events.contains(&"persist"),
+                "{name}"
+            );
+            assert_eq!(
+                events.lock().expect("events mutex").as_slice(),
+                case.events,
+                "{name}"
+            );
+            let retried: Vec<Value> = (publisher.jobs.lock().expect("jobs mutex").iter())
+                .map(|job| serde_json::from_str(&job.payload).expect("payload"))
+                .map(|payload: Value| payload["InfoHashes"].clone())
+                .collect();
+            let publishes = case.events.contains(&"publish");
+            let expected: Vec<Value> =
+                (publishes.then(|| case.failed.into()).into_iter()).collect();
+            assert_eq!(retried, expected, "{name}");
+        }
     }
 
     #[tokio::test]
