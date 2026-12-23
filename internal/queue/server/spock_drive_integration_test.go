@@ -3,7 +3,6 @@
 package server
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +16,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
+	"github.com/bitmagnet-io/bitmagnet/internal/spockdrive"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.uber.org/zap"
@@ -59,55 +59,7 @@ func TestSpockDrive(t *testing.T) {
 
 	defer func() { _ = d.workerLetsGo() }()
 
-	serveDrive(t, d.answer)
-}
-
-// serveDrive answers spock's requests, one JSON line each, until it quits.
-func serveDrive(t *testing.T, answer func(driveRequest) (map[string]any, error)) {
-	t.Helper()
-
-	in := bufio.NewScanner(os.Stdin)
-	out := json.NewEncoder(os.Stdout)
-
-	for in.Scan() {
-		var request driveRequest
-		if err := json.Unmarshal(in.Bytes(), &request); err != nil {
-			t.Fatalf("request %q: %v", in.Text(), err)
-		}
-
-		if request.Op == "quit" {
-			return
-		}
-
-		reply := map[string]any{}
-
-		state, err := answer(request)
-		if err != nil {
-			reply["error"] = err.Error()
-		} else {
-			reply["state"] = state
-		}
-
-		if err := out.Encode(reply); err != nil {
-			t.Fatalf("reply: %v", err)
-		}
-	}
-
-	if err := in.Err(); err != nil {
-		t.Fatalf("read requests: %v", err)
-	}
-}
-
-// The requests, besides "quit", that serveDrive leaves to its caller.
-const (
-	driveReset = "reset"
-	driveStep  = "step"
-)
-
-type driveRequest struct {
-	Op     string            `json:"op"`
-	Action string            `json:"action"`
-	Args   []json.RawMessage `json:"args"`
+	spockdrive.Serve(t, d.answer)
 }
 
 // queueDrive is the queue's three parties: the Go queue server under test, a worker that
@@ -128,13 +80,13 @@ type queueDrive struct {
 	heldTicks int
 }
 
-func (d *queueDrive) answer(request driveRequest) (map[string]any, error) {
+func (d *queueDrive) answer(request spockdrive.Request) (map[string]any, error) {
 	var err error
 
 	switch request.Op {
-	case driveReset:
+	case spockdrive.Reset:
 		err = d.reset()
-	case driveStep:
+	case spockdrive.Step:
 		err = d.step(request.Action, request.Args)
 	default:
 		err = fmt.Errorf("unknown op %q", request.Op)
@@ -168,7 +120,7 @@ func (d *queueDrive) step(action string, args []json.RawMessage) error {
 			due      bool
 		)
 
-		if err := unmarshalArgs(args, &job, &priority, &due); err != nil {
+		if err := spockdrive.Args(args, &job, &priority, &due); err != nil {
 			return err
 		}
 
@@ -176,7 +128,7 @@ func (d *queueDrive) step(action string, args []json.RawMessage) error {
 	case "State::tick":
 		return d.tick()
 	case "State::go_polls":
-		if err := unmarshalArgs(args, &d.succeeds); err != nil {
+		if err := spockdrive.Args(args, &d.succeeds); err != nil {
 			return err
 		}
 
@@ -188,14 +140,14 @@ func (d *queueDrive) step(action string, args []json.RawMessage) error {
 		return err
 	case "State::restart":
 		var mode string
-		if err := unmarshalArgs(args, &mode); err != nil {
+		if err := spockdrive.Args(args, &mode); err != nil {
 			return err
 		}
 
 		return d.restart(mode)
 	case "State::worker_claims":
 		var job string
-		if err := unmarshalArgs(args, &job); err != nil {
+		if err := spockdrive.Args(args, &job); err != nil {
 			return err
 		}
 
@@ -444,18 +396,4 @@ func driveStatus(status model.QueueJobStatus) (name string, waiting bool, err er
 	default:
 		return "", false, fmt.Errorf("unknown job status %q", status)
 	}
-}
-
-func unmarshalArgs(args []json.RawMessage, into ...any) error {
-	if len(args) != len(into) {
-		return fmt.Errorf("got %d arguments, want %d", len(args), len(into))
-	}
-
-	for i, arg := range args {
-		if err := json.Unmarshal(arg, into[i]); err != nil {
-			return fmt.Errorf("argument %d: %w", i, err)
-		}
-	}
-
-	return nil
 }

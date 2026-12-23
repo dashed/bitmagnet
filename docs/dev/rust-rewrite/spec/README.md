@@ -20,6 +20,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
+| `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 
 ## What the broken variants show
 
@@ -334,6 +335,85 @@ It found that the worker beside Go forgot the oldest entry of a full exclusion l
 once, so with more refused jobs than the list holds it claimed them in a loop. The shortest case is
 two refused jobs and a list of one.
 
+## An import stream
+
+`POST /import` reads items and saves them in groups of 100, each with one job. This part exists only
+in Go, and [#40](https://github.com/dashed/bitmagnet/issues/40) decides whether it is ported. The
+models and the driver are meant to serve a Rust version too.
+
+`import_stream.spock` has what a group writes and what the caller is told. Its broken variant
+`bug_notes_before_the_commit` is the code before
+[#55](https://github.com/dashed/bitmagnet/issues/55): the stream remembered a new source before the
+commit, so after a rollback the next group didn't create it, and failed too.
+
+`import_close/ImportClose.tla` has the lock, the sender, a cancel, the pause that saves a partly
+filled group, and `Close`. `Owner = FALSE` is the code before
+[#54](https://github.com/dashed/bitmagnet/issues/54). There, the sender held the lock and handed each
+item to a loop. The shortest way to block it:
+
+1. A sender takes the lock.
+2. The context ends, and the loop turns to `Close`, which waits for the lock.
+3. The sender waits for the loop to take its item.
+
+Now whoever holds the lock takes items in, saves a group or closes the import, and waits only for the
+database.
+
+```sh
+docs/dev/rust-rewrite/spec/worker_loop/check.sh docs/dev/rust-rewrite/spec/import_close ImportClose 11
+```
+
+| Rule | Before | Now |
+| --- | --- | --- |
+| Every call returns, also after a cancel | **No** | Holds |
+| When `Close` returns, each accepted item is saved or reported | Only after `Drain` | Holds |
+| Nothing of an import keeps running after its caller | **No,** after a bad line | Holds |
+| An item is saved or reported without another call | Holds without a cancel | Holds |
+| Without a cancel or a fault, everything is saved | Holds after `Drain` | Holds |
+
+`bug_patched_sender_close_without_drain` is a smaller patch, where a cancel only frees the sender.
+It still needs `Drain`.
+
+`drive-go-importer.sh` takes the steps of `import_stream.spock` with the real importer, and the
+database must match after each. It calls what the timer calls, instead of waiting for it. For
+`cancel_during_a_save` it holds a group in PostgreSQL, lets a second sender wait for the lock, and
+then ends the context.
+
+```sh
+POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' \
+  spock test docs/dev/rust-rewrite/spec --filter import_stream
+```
+
+Four `bug_` tests must fail:
+
+- `bug_hands_over_with_the_lock` has the old way of taking items in, kept in
+  `hand_over_integration_test.go`. The second sender never returns.
+- `bug_notes_before_the_commit` skips a source whose group was rolled back.
+- `bug_refuses_everything` breaks none of the rules, and is caught because the model allows the step.
+- `bug_drops_the_last_group` closes without saving what is in memory.
+
+The importer's code from before both fixes was driven once in the same way, and the model rejects it
+for each of the two.
+
+Neither model sees that the timer fires, that a job's torrents are in random order, or that the
+database leaves the caller's context alone once the import is closed. The Go tests check these.
+
+`TestGeneratedImports` runs seeded streams with up to three senders, faults, a cancel and a `Close`
+at any moment. Ephyra has no Go side, so this uses a small generator of its own, which does not
+shrink. `IMPORT_SEED` picks the streams and `IMPORT_TESTS` their number.
+
+```sh
+POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' \
+  go test -race -tags integration ./internal/importer/...
+```
+
+Two things are left as they were:
+
+- **A disconnect doesn't cancel an import.** The server doesn't pass the end of a request on to its
+  handlers, so what has arrived is saved.
+- **A group still fails if a waiting job names the same torrents in the same order.** The job's order
+  is random, so in practice that takes a group of one or a few torrents. A stream whose last group is
+  one torrent fails there if it is sent again too soon.
+
 ## Comparing whole jobs with Go
 
 The models say who runs a job and when. What a job writes has no model, because there Go's own code
@@ -403,5 +483,10 @@ longer needed. The model has two limits to keep in mind:
 - `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
+- `import_stream.spock` has two sources with two torrents each and groups of two, and one fault, which
+  strikes after the sources are written. It leaves out a commit whose answer is lost
+  ([#52](https://github.com/dashed/bitmagnet/issues/52)): such a group is reported as failed and may be
+  saved. `ImportClose.tla` has one caller, four items, groups of two and calls of up to three items.
+  Both assume that a transaction ends.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
   made up. It generates no job of more than three torrents, and only short file lists.

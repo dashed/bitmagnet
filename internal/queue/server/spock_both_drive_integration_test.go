@@ -23,6 +23,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
+	"github.com/bitmagnet-io/bitmagnet/internal/spockdrive"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -121,12 +122,12 @@ func TestSpockDriveBoth(t *testing.T) {
 	}()
 
 	if start == bothSameTorrent {
-		serveDrive(t, (&sameTorrentDrive{d}).answer)
+		spockdrive.Serve(t, (&sameTorrentDrive{d}).answer)
 
 		return
 	}
 
-	serveDrive(t, d.answer)
+	spockdrive.Serve(t, d.answer)
 }
 
 func driveDSN(t *testing.T, database, application string) string {
@@ -179,13 +180,13 @@ type bothDrive struct {
 	settles map[string][]string
 }
 
-func (d *bothDrive) answer(request driveRequest) (map[string]any, error) {
+func (d *bothDrive) answer(request spockdrive.Request) (map[string]any, error) {
 	var err error
 
 	switch request.Op {
-	case driveReset:
+	case spockdrive.Reset:
 		err = d.reset()
-	case driveStep:
+	case spockdrive.Step:
 		err = d.step(request.Action, request.Args)
 	default:
 		err = fmt.Errorf("unknown op %q", request.Op)
@@ -253,7 +254,7 @@ func (d *bothDrive) step(action string, args []json.RawMessage) error {
 			due, hasTorrent bool
 		)
 
-		if err := unmarshalArgs(args, &job, &priority, &due, &hasTorrent); err != nil {
+		if err := spockdrive.Args(args, &job, &priority, &due, &hasTorrent); err != nil {
 			return err
 		}
 
@@ -266,7 +267,7 @@ func (d *bothDrive) step(action string, args []json.RawMessage) error {
 		return d.enqueue(job, priority, due)
 	case "torrent_arrives":
 		var job string
-		if err := unmarshalArgs(args, &job); err != nil {
+		if err := spockdrive.Args(args, &job); err != nil {
 			return err
 		}
 
@@ -281,14 +282,14 @@ func (d *bothDrive) step(action string, args []json.RawMessage) error {
 		return d.withWorks(args, d.goLosesItsClaim)
 	case "go_restarts":
 		var mode string
-		if err := unmarshalArgs(args, &mode); err != nil {
+		if err := spockdrive.Args(args, &mode); err != nil {
 			return err
 		}
 
 		return d.goRestarts(mode)
 	case "switch_go":
 		var to string
-		if err := unmarshalArgs(args, &to); err != nil {
+		if err := spockdrive.Args(args, &to); err != nil {
 			return err
 		}
 
@@ -297,7 +298,7 @@ func (d *bothDrive) step(action string, args []json.RawMessage) error {
 		return d.goRestarts(to)
 	case "switch_rust":
 		var to string
-		if err := unmarshalArgs(args, &to); err != nil {
+		if err := spockdrive.Args(args, &to); err != nil {
 			return err
 		}
 
@@ -319,7 +320,7 @@ func (d *bothDrive) step(action string, args []json.RawMessage) error {
 
 func (*bothDrive) withWorks(args []json.RawMessage, step func(bool) error) error {
 	var works bool
-	if err := unmarshalArgs(args, &works); err != nil {
+	if err := spockdrive.Args(args, &works); err != nil {
 		return err
 	}
 
