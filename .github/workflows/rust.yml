@@ -1132,6 +1132,9 @@ jobs:
         run: |
           npm install --global --ignore-scripts everystate@0.4.6
           docs/dev/rust-rewrite/spec/worker_loop/check.sh
+      - name: Check the model of how an import stream is closed
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/worker_loop/check.sh docs/dev/rust-rewrite/spec/import_close ImportClose 11
       # These #[ignore]d tests connect to migrated, sentinel-named writer
       # databases. They truncate and seed tables, so both remain disposable.
       - name: Run live-PG (ignored) tests
@@ -1158,6 +1161,9 @@ jobs:
           # `spock test` passes when it finds no test.
           spock test docs/dev/rust-rewrite/spec --list --json | jq -e 'length > 0'
           spock test docs/dev/rust-rewrite/spec
+      - name: Run the Go importer's PostgreSQL tests
+        working-directory: ${{ github.workspace }}
+        run: go test -tags integration -count=1 ./internal/importer/...
       - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
         env:
           CGO_ENABLED: "0"
