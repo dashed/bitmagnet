@@ -88,6 +88,8 @@ def from_spock_test(text):
             ended += " before its first step"
         if not report["passed"]:
             ended += f"{UNLIKE_SPEC} {report['expected']}: {report.get('detail')}"
+            if report.get("replay"):
+                ended += f"\n  {report['replay']}\n"
         details = f"{report['actions_covered']} of {report['actions_total']} actions"
         if report["failed_seed"] is not None:
             details += f", seed {report['failed_seed']}"
@@ -160,7 +162,10 @@ def undone(recorded, field):
 
 
 def traces():
-    directory = Path(sys.argv[2] if len(sys.argv) > 2 else os.environ["SPOCK_TRACE_DIR"])
+    directory = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("SPOCK_TRACE_DIR")
+    if not directory:
+        raise NoVerdict("no folder of recorded runs is given")
+    directory = Path(directory)
     names = {f"{run.parent.name}/{run.stem}::traces" for run in directory.glob("*/*.jsonl")}
     names |= {line.removeprefix("trace ") for line in expected("trace")}
     with tempfile.TemporaryDirectory() as scratch:

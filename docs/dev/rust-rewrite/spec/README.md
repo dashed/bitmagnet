@@ -21,6 +21,49 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | **No,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 
+## What CI has to run
+
+A tool can pass although it checked less than it should: `spock test` passes without a `test` block,
+Cargo and Go pass when a filter matches nothing, and `spock trace` accepts a recording that stops
+early. So `campaigns.txt` lists each model, chart, driver, recorded run and generated campaign, and
+how it must end. The last step of a job compares that with what the tools reported, and fails if
+
+- a line did not run, or ended in another way: another rule, another step, fewer runs
+- something ran that has no line, or ran twice
+- a tool or a recording was missing or broken
+
+**To add a model, a `test` block, a chart or an Ephyra property, add its line to `campaigns.txt`.**
+Without it the job fails and prints the line. A `drive-*.sh` that no `test` block starts fails the
+job too. A pull request that takes a line out, or changes one, gets a warning that shows it.
+
+```sh
+docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
+docs/dev/rust-rewrite/spec/campaigns_test.py      # the verdict on real reports with one thing wrong
+```
+
+In these two jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
+
+| Contract | Code it is about | Model or generator | Driver or reader | What runs it |
+| --- | --- | --- | --- | --- |
+| Go on standby | `internal/queue/server` | `queue_standby.spock` | `drive-go-queue.sh`, `spock_drive_integration_test.go` | `campaigns.py drivers` |
+| Both workers, and one torrent | `internal/queue/server`, `internal/processor`, `bitmagnet-queue`, `bitmagnet-processor` | `both_workers.spock`, `same_torrent.spock` | `drive-both-workers.sh`, `spock_both_drive_integration_test.go`, `worker_pg/beside_go.rs` | `campaigns.py drivers` |
+| A sole worker | `bitmagnet-processor` | `sole_settlement.spock` | `SpecTrace` in `worker_pg.rs` | `cargo test --test worker_pg`, then `campaigns.py traces` |
+| The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
+| Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
+| Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
+| Batches | `internal/processor/batch/queue`, `bitmagnet-queue` | `batch_queue.spock` | no driver yet; one fixed case each in Go and in `queue_pg.rs` | `campaigns.py models`, `go test`, `cargo test --test queue_pg` |
+| Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
+
+A change to any of these files, or to a migration, starts both jobs whole. There is no selection
+within a job.
+
+What this does not show:
+
+- A test that no step runs. A new Ephyra test needs its step in the workflow before it can be missed.
+- Where a driver that must diverge does so. `spock test` 0.18 reports only that it did, and after how
+  many steps, which the job prints. It must have taken at least one step first.
+- That a recorded run is complete, beyond its number of lines.
+
 ## What the broken variants show
 
 - **Go off before sole, or sole off before Go is back:** the queue has no full consumer.
@@ -38,17 +81,19 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 
 With `SPOCK_TRACE_DIR` set, the sole-mode tests in `worker_pg.rs` record what the database holds
 after each poll: the active jobs and their failed runs, the torrents that failed jobs name, and the
-torrents whose associations changed. `check-traces.sh` then asks whether `sole_settlement.spock`
+torrents whose associations changed. `campaigns.py traces` then asks whether `sole_settlement.spock`
 allows each run.
 
 ```sh
 SPOCK_TRACE_DIR=/tmp/traces cargo test -p bitmagnet-processor --test worker_pg -- \
   --ignored --test-threads=1
-docs/dev/rust-rewrite/spec/check-traces.sh /tmp/traces
+docs/dev/rust-rewrite/spec/campaigns.py traces /tmp/traces
 ```
 
-The script also checks that models of broken workers refuse some of the runs. Without that, a
-recording too partial to show a rule would pass unnoticed. CI runs both in the PostgreSQL job.
+It also checks that models of broken workers refuse some of the runs, and that the model of the
+worker refuses a run in which one fact was changed. Without that, a recording too partial to show a
+rule would pass unnoticed. CI runs both in the PostgreSQL job. A run is recorded once: the tests fail
+if the folder already holds it, so an old recording cannot stand in for a new one.
 
 ## Driving the real Go queue server
 
@@ -146,7 +191,7 @@ exclusion list, the timed flush of blocked hashes, shutdown, a kill and a restar
 who writes each variable in the code.
 
 ```sh
-docs/dev/rust-rewrite/spec/worker_loop/check.sh
+docs/dev/rust-rewrite/spec/campaigns.py charts
 ```
 
 | Rule | In the model |

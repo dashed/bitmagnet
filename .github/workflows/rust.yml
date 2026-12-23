@@ -156,6 +156,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
+      - name: Start the record of what runs
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Build the Go oracle
         working-directory: ${{ github.workspace }}
         env:
@@ -165,6 +167,9 @@ jobs:
         run: |
           BITMAGNET_LIVE_ORACLE="$RUNNER_TEMP/liveoracle" \
             cargo test -p bitmagnet-live-parity --test live_parity -- --ignored
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
 
   docker:
     name: docker build (search sidecar)
@@ -1086,6 +1091,9 @@ jobs:
       POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The last step compares campaigns.txt with the base of a pull request.
+          fetch-depth: 2
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23.6"
@@ -1117,6 +1125,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
+      # From here on, a test binary in which no test runs fails its step.
+      - name: Start the record of what runs
+        working-directory: ${{ github.workspace }}
+        run: |
+          docs/dev/rust-rewrite/spec/campaigns_test.py
+          docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Run process_torrent_batch PostgreSQL differential
         working-directory: ${{ github.workspace }}
         run: |
@@ -1131,13 +1145,10 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           npm install --global --ignore-scripts everystate@0.4.6
-          docs/dev/rust-rewrite/spec/worker_loop/check.sh
+          docs/dev/rust-rewrite/spec/campaigns.py charts
       # These #[ignore]d tests connect to migrated, sentinel-named writer
       # databases. They truncate and seed tables, so both remain disposable.
       - name: Run live-PG (ignored) tests
-        env:
-          # worker_pg's sole-mode tests record their runs here.
-          SPOCK_TRACE_DIR: ${{ runner.temp }}/spock-traces
         run: |
           cargo test -p bitmagnet-db -- --ignored
           cargo test -p bitmagnet-dht-crawler --test pipeline_pg -- --ignored --test-threads=1
@@ -1149,15 +1160,13 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           npm install --global spock-cli@0.18.0
-          spock check docs/dev/rust-rewrite/spec
-          docs/dev/rust-rewrite/spec/check-traces.sh "$RUNNER_TEMP/spock-traces"
+          docs/dev/rust-rewrite/spec/campaigns.py models
+          docs/dev/rust-rewrite/spec/campaigns.py traces
       - name: Run the Go queue's PostgreSQL tests, and drive it and the Rust worker through their Spock models
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/queue/server ./internal/processor/batch/queue
-          # `spock test` passes when it finds no test.
-          spock test docs/dev/rust-rewrite/spec --list --json | jq -e 'length > 0'
-          spock test docs/dev/rust-rewrite/spec
+          docs/dev/rust-rewrite/spec/campaigns.py drivers
       - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
         env:
           CGO_ENABLED: "0"
@@ -1420,3 +1429,8 @@ jobs:
             -p bitmagnet-torznab --test parity_pg -- \
             --ignored --exact real_pg_router_matches_go_goldens_without_mutation \
             --test-threads=1
+      # A step above can pass although a model, a driver or a generated campaign is gone from it.
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py verdict

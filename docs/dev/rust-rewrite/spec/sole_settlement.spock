@@ -384,7 +384,7 @@ model no_redo_fails_once {
     expect = ok;
 }
 
-// What check-traces.sh checks the real worker's runs against. The recorder sees the database
+// What `campaigns.py traces` checks the real worker's runs against. The recorder sees the database
 // between polls, so what the worker does within one is hidden. `spock check` stops at the
 // first states here (`only_for_traces`), which `spock trace` doesn't read.
 model traces {
@@ -408,7 +408,7 @@ model traces {
     ];
 }
 
-// Broken workers, which the recorded runs must not match (check-traces.sh).
+// Broken workers, which the recorded runs must not match (campaigns.txt).
 model traces_split_a_single_torrent {
     ..traces;
     const SINGLE_FAILS = false;
