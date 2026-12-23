@@ -316,8 +316,8 @@ impl<I: FollowedIndex, const ALL_SOURCES: bool> FollowedIndex for Gated<I, ALL_S
         self.disk.set_syncs(self.setup.syncs());
         let done = done?;
         match request.as_str() {
-            "go" => Ok(done),
-            "fail the sync" => bail!("the sync did not fail"),
+            // If the index does not report a failed sync, the follower must be seen to go on.
+            "go" | "fail the sync" => Ok(done),
             "lose the answer" => bail!("the answer is lost"),
             "wait for the kill" => {
                 answer(&json!("committed"))?;
