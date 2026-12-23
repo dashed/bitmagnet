@@ -52,6 +52,55 @@ docs/dev/rust-rewrite/spec/check-traces.sh /tmp/traces
 The script also checks that models of broken workers refuse some of the runs. Without that, a
 recording too partial to show a rule would pass unnoticed. CI runs both in the PostgreSQL job.
 
+## Checking each commit of the worker
+
+Those recordings show what is in the database between two polls. They leave out processed rows, and
+one poll can commit several times, so a job whose row is gone looks like one that was settled.
+`worker_pg/committed_effects.rs` records the same worker commit by commit, and asks the model
+`commits` in `sole_settlement.spock`, in which every step that writes is a line of the trace. One
+split succeeds. The `COMMIT` of another fails, and it succeeds at the next poll, beside a child that
+is queued already.
+
+The commands above run this too. Afterwards come the tests of the parts it is made of. One compares
+the reader with what `check-traces.sh` expects of the older runs in `/tmp/traces`:
+
+```sh
+SPOCK_TRACE_DIR=/tmp/traces cargo test -p bitmagnet-commit-trace \
+  --test observer_pg --test recorded -- --ignored --test-threads=1
+```
+
+The parts are in `bitmagnet-commit-trace`, which only tests use:
+
+- **`observer`** knows no queue. Triggers in the test database copy each write inside its own
+  transaction, so a rollback leaves no copy. The last thing a transaction does is to take the next
+  number from a row that stays locked until it has committed, so the numbers are the commit order. A
+  sequence, which a rollback does not turn back, counts the writes that were undone. While a
+  transaction is still open, its outcome is reported as unknown.
+- **`process_torrent`** puts rows in the model's terms: which torrents a job names from its payload,
+  what became of each row by its id, and whether a torrent has the content that the test expects.
+- **`reader`** gives the trace to `spock_trace`, and compares its last state with what a new
+  connection reads. A run can conform, be refused at a line for a reason, end before the database
+  does, or be no trace at all, and these are different answers.
+
+| Spoilt on purpose | Answer |
+| --- | --- |
+| The settle deletes the job's row | Refused at the split: `rows` |
+| One child is not inserted | Refused at the split: `active`, `rows` |
+| A torrent gets another film | Refused at the persist: `misfiled`, `persisted` |
+| The last commit is cut off | The model allows it. The database ends elsewhere |
+| A field is missing or has a bad value | Malformed, not refused |
+
+The first three are done by a trigger beneath the real worker, which reports success each time. To
+check another program, write its projection and use the other two parts as they are.
+
+What this does not show:
+
+- The worker's own state, such as a claim that is held. No line gives it, so Spock fills it in, and
+  the test lists these fields. A commit that failed a job could be two steps and is not named.
+- Columns that the model does not have, such as `error`, `priority` or the content's title. The test
+  compares the new jobs' rows with Go's itself.
+- A race between two commits: the observer lets only one through at a time.
+
 ## Driving the real Go queue server
 
 `spock test` picks steps from `queue_standby.spock`, such as a tick, a poll or a restart. For each
@@ -152,6 +201,37 @@ next request.
 The model leaves out changed flags and pages that overlap only in part. Those give different
 fingerprints, so they don't conflict. A torrent that arrives between the two batches shifts the pages
 after it, so Go's limit matters most when a request is repeated soon.
+
+### Driving the real batch worker
+
+For each step that `spock test` picks from the `driven` models, `drive-batch-worker.sh` has the real
+code take it, on a copy of the migrated database:
+
+- **The batch jobs:** the program `bitmagnet-process-torrent-batch`, in a process of its own. A
+  trigger in the copy holds it between its insert and its settle. From there a step lets it settle, or
+  kills it with SIGKILL.
+- **The page jobs:** the queue's own claim and settle. The handler is a stand-in that only reads the
+  torrents, so the driver can see whether a job started after a request.
+- **A failed insert:** a trigger raises an error, and the worker's own retry follows.
+
+The driver decides which job is due, by moving `run_after`. After every step it reads the state back:
+each batch job with its failures, each page's payload, flags and priority, which rows are locked, and
+whether an insert changed a job that was waiting. Every state must also satisfy `nothing_is_dropped`.
+
+A test passes the model's bounds to the driver (`kills=1 failures=1`), because the real worker has
+none. Spock also asks for steps that the model forbids, one in ten, and the worker must refuse them.
+
+`bug_strict_insert` is the insert as it was before migration 37, and `bug_resets_active` starts a
+waiting job over. Both must fail. `known_limit_a_running_job_is_enough_for_real` shows in the real
+worker what skipping gives up.
+
+```sh
+export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
+spock test docs/dev/rust-rewrite/spec/batch_queue.spock
+```
+
+The worker polls once a second, so a run takes about 7 seconds. Groups of seeds can run at the same
+time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
 
 ## The worker's loop
 
@@ -297,6 +377,8 @@ longer needed. The model has two limits to keep in mind:
   jobs all succeed. Their driven runs interleave whole steps: a claim, the work and a settle. TMDB knows no title there, and "down"
   is an error that the driver returns. In the model, a worker that hangs keeps its job locked. Its
   10-minute job timeout, which the model leaves out, ends that.
+- `batch_queue.spock` has two batches over the same four pages, and one batch worker. Its driven runs
+  kill the worker between its insert and its settle, not in the middle of a statement.
 - Only `queue_standby.spock` and `both_workers.spock` have time, in whole ticks. Whether 15 minutes is the right lag is not
   modelled.
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist never

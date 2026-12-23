@@ -48,10 +48,18 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# Records what the worker committed, and checks it against docs/dev/rust-rewrite/spec.
+bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 # Generates the schedules that worker_pg drives the worker's loop through.
 ephyra = "=0.0.1"
 # Captures the abstain guard's log lines, which the parity harness reads.
 tracing-subscriber.workspace = true
+
+# A program that `spock test` talks to on stdin and stdout.
+[[test]]
+name = "batch_drive"
+path = "tests/batch_drive.rs"
+harness = false
 
 [[bin]]
 name = "bitmagnet-ingest-shadow"
