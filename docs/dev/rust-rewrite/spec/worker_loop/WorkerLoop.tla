@@ -6,7 +6,8 @@
 \* Variable   Written in the code by
 \* loop       ProcessTorrentWorker::run_until, drain, run_then_flush (worker.rs)
 \* status     the claim transaction (claim.rs); retry backoff
-\* step       persist_write_set: block, then the write transaction (persist.rs)
+\* step       persist_writer_plan and persist_write_set: block, then the write
+\*            transaction (writer_plan.rs, persist.rs)
 \* buffer     BlockingManager::block and flush_locked (bitmagnet-blocking)
 \* gone       both of the above: flush_locked deletes the torrents it adds
 \* filter     flush_locked only, in the transaction that deletes the torrents
@@ -25,7 +26,8 @@ CONSTANTS
     NoTimedFlush,       \* hashes are flushed only by a later job or at shutdown
     NoFinalFlush,       \* the process exits without flushing
     DropsFailedFlush,   \* a failed flush empties the buffer
-    PollsAfterStop      \* a stop that arrives during a flush is not noticed
+    PollsAfterStop,     \* a stop that arrives during a flush is not noticed
+    SkipsDeletes        \* a job may be processed without blocking and deleting its torrent
 
 Jobs == Blocking \cup Stuck \cup Plain      \* numbers, in claim order
 None == 0
@@ -191,6 +193,13 @@ Persist(j) ==
     /\ gone' = IF j \in Blocking THEN gone \cup {j} ELSE gone
     /\ UNCHANGED <<loop, back, job, status, buffer, filter, lost, listVars, flushDue, stop, outcome>>
 
+\* Go, and the worker before #47, when no other torrent of the job is classified.
+SkipDelete(j) ==
+    /\ SkipsDeletes
+    /\ loop = "job" /\ job = j /\ step = "claimed" /\ MustBlock(j)
+    /\ step' = "persisted"
+    /\ UNCHANGED <<loop, back, job, status, hashVars, listVars, flushDue, stop, outcome>>
+
 EndJob(j, next) ==
     /\ job' = None /\ step' = "none"
     /\ status' = [status EXCEPT ![j] = next]
@@ -267,7 +276,7 @@ ExitFlushFailed ==
 LoopStep ==
     \/ StopAtTop \/ FlushAtTop \/ StartPoll \/ IdleEnds
     \/ \E j \in Jobs : Claim(j) \/ BlockBuffers(j) \/ BlockFlushes(j) \/ Persist(j)
-                       \/ Settle(j) \/ Abstain(j)
+                       \/ SkipDelete(j) \/ Settle(j) \/ Abstain(j)
     \/ TimedFlushCommits \/ ExitFlushed \/ ExitNothingPending
 
 Next ==
@@ -303,6 +312,9 @@ TypeOK ==
 \* A deleted torrent's hash is in the filter or on its way there, so the crawler
 \* does not bring the torrent back. Only a kill or a failed last flush loses one.
 DeletedIsRemembered == gone \subseteq buffer \cup filter \cup lost
+
+\* A job that is reported as processed has deleted its torrent.
+ProcessedMeansDeleted == \A j \in Blocking : status[j] = "processed" => j \in gone
 
 \* An exit that reports success leaves nothing in memory.
 CleanExitFlushesAll == loop = "exited" /\ outcome # "failed" => buffer = {}

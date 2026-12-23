@@ -48,6 +48,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# Reads the persisted filter of blocked torrents without the manager under test.
+bitmagnet-bloom = { path = "../bitmagnet-bloom" }
 # Records what the worker committed, and checks it against docs/dev/rust-rewrite/spec.
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 # Generates the schedules that worker_pg drives the worker's loop through.
@@ -59,6 +61,11 @@ tracing-subscriber.workspace = true
 [[test]]
 name = "batch_drive"
 path = "tests/batch_drive.rs"
+harness = false
+
+[[test]]
+name = "delete_drive"
+path = "tests/delete_drive.rs"
 harness = false
 
 [[bin]]

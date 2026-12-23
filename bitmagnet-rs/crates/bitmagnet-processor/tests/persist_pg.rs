@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 
 use bitmagnet_model::{Content, ContentAttribute, ContentCollection, ContentType};
 use bitmagnet_processor::{
-    load_torrents, load_writer_plan, persist_write_set, read_live_snapshot, BlockingManager,
-    BoxError, ContentPersistence, ContentPersistenceKey, ContentWrite, LiveTorrentState,
-    Materializer, ShadowRuntime, TorrentContentPersistence, TorrentContentWrite, WriteSet,
-    WriterDriftField,
+    load_torrents, load_writer_plan, load_writer_torrents, persist_write_set, read_live_snapshot,
+    BlockingManager, BoxError, ContentPersistence, ContentPersistenceKey, ContentWrite,
+    LiveTorrentState, Materializer, ShadowRuntime, TorrentContentPersistence, TorrentContentWrite,
+    WriteSet, WriterDriftField,
 };
 use bitmagnet_queue::{
     DequeuedJob, ProcessTorrentParams, ProtocolId, QueueJobStatus, ShadowJobEnvelopeV1,
@@ -273,11 +273,23 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         ..WriteSet::default()
     };
 
+    let to_delete = ProcessTorrentParams {
+        info_hashes: vec![ProtocolId::from_hex(HASH_C).unwrap()],
+        ..ProcessTorrentParams::default()
+    };
+    let delete_targets = load_writer_torrents(&pool, &to_delete)
+        .await
+        .expect("read the torrent to delete")
+        .into_iter()
+        .map(|torrent| (torrent.loaded.info_hash, torrent.input_version))
+        .collect();
+
     persist_write_set(
         &pool,
         &write_set,
         &metadata(&rows),
         &BTreeMap::new(),
+        &delete_targets,
         &blocker,
     )
     .await
@@ -375,6 +387,7 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         &pool,
         &rollback,
         &metadata(std::slice::from_ref(&rollback_row)),
+        &BTreeMap::new(),
         &BTreeMap::new(),
         &blocker,
     )
@@ -520,6 +533,7 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         runtime_plan.write_set(),
         runtime_plan.persistence(),
         runtime_plan.content_persistence(),
+        &BTreeMap::new(),
         &runtime_blocker,
     )
     .await
@@ -553,6 +567,7 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         runtime_plan.write_set(),
         runtime_plan.persistence(),
         runtime_plan.content_persistence(),
+        &BTreeMap::new(),
         &runtime_blocker,
     )
     .await
@@ -578,6 +593,7 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         &pool,
         &stale_write_set,
         &metadata(&stale_write_set.torrent_contents),
+        &BTreeMap::new(),
         &BTreeMap::new(),
         &runtime_blocker,
     )
@@ -1043,6 +1059,7 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
         &write_set,
         &torrent_persistence,
         &content_persistence,
+        &BTreeMap::new(),
         &blocker,
     )
     .await
@@ -1109,6 +1126,7 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
         &write_set,
         &torrent_persistence,
         &content_persistence,
+        &BTreeMap::new(),
         &blocker,
     )
     .await
@@ -1170,6 +1188,7 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
         &write_set,
         &torrent_persistence,
         &content_persistence,
+        &BTreeMap::new(),
         &blocker,
     )
     .await

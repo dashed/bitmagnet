@@ -67,7 +67,8 @@ hashes collected from that batch before `persist` can block or delete them.
 `PreparedWriteSet::is_empty` includes whole-info-hash deletes, and an offline
 regression test freezes that correctness improvement. Exact parity is claimed
 for the pre-transaction blocking boundary once Go reaches `persist`, not for
-that Go orchestration bug.
+that Go orchestration bug. Until Milestone 15 the writer plan returned early as
+Go does, so the worker never reached this.
 
 The writer-plan checkpoint composes the bounded writer loader,
 the real materializer, and the pure volatile-field projection into the exact
@@ -106,11 +107,10 @@ receipt on success and carries it on any later persistence error instead of
 discarding evidence of the durable side effect. Publish failure prevents any blocker or
 live-table mutation; a later persistence failure deliberately does not retract the
 already-durable retry. When every classification failed it returns an error without
-publishing or persisting so the source queue job owns ordinary retry handling. It
-also freezes Go's second early return: a plan with no classified
-`torrent_contents` and no failed hashes is acknowledged without invoking the
-kernel, even if it contains delete signals. The kernel's independently callable
-deletion-only correctness improvement described above remains unchanged.
+publishing or persisting so the source queue job owns ordinary retry handling. A
+plan with nothing to classify, delete or retry is acknowledged without invoking the
+kernel. Go does that even if the plan contains delete signals, and Rust did until
+Milestone 15.
 
 The plan also retains a structured ordered failure ledger separate from its
 canonical comparison set. One aggregate missing-hash cause preserves the original
@@ -132,7 +132,7 @@ Focused fake-based tests freeze exact retry JSON/fingerprint bytes, missing-hash
 order and multiplicity independent of the canonical comparison set, publish-
 before-persist ordering, exact joined failure rendering, publish-failure
 short-circuiting, retry survival and receipt retention after a late persistence
-error, all-failed handling, the deletion-only early return, and
+error, all-failed handling, deletions as work of their own, and
 the public seam's publish-failure short circuit before both the blocker and a
 closed database pool. No consumer, application wiring, migration, Tantivy
 dual-write, or live PostgreSQL mutation was added by this checkpoint. Direct
@@ -566,6 +566,8 @@ lines: 120,300 `torrent_contents`, 120,310 surviving torrents, 11
 payload, and fingerprint, including the 122 Go-shaped partial-failure
 replacements). In B the Rust worker settled every admitted job except the four
 with sourced explicit hints, which it abstained from and Go then processed.
+(That run predates Milestone 15. The seeded deletion-only job now differs from A:
+Rust deletes its torrents.)
 `run_after`, `ran_at`, write timestamps, generated IDs, and bloom-filter bytes
 are excluded (Go's backoff jitter and filter decrement start are random).
 The first run measured B's Rust phase at 1,209 s (about 100 torrents per
@@ -1872,3 +1874,73 @@ The panic test now expects `api_key=REDACTED` under both admissions
 (`a_panic_is_stored_with_its_api_key_redacted`). Its gates ran with the
 gather bound's (Milestone 13). Mutation: 1, killed: the panic text redacted
 under sole only again, killed by that test.
+
+## Milestone 15: a deletion is work
+
+**The defect** ([#47](https://github.com/dashed/bitmagnet/issues/47)). Go's
+`Process` returns before `persist` when it has classified no torrent. If the
+classifier deletes every torrent of a job, the job ends `processed` and nothing is
+deleted, blocked or audited. If the job's other torrents failed, the job fails and
+the deletions are dropped with it. The worker did the same.
+
+**The rule.** A plan has work if it classifies a torrent or deletes one
+(`WriteSet::has_work`). Whether a deletion happens does not depend on the other
+torrents of its job:
+
+| the job's torrents | worker | Go |
+|---|---|---|
+| only deletions | blocks and deletes them, `processed` | `processed`, nothing done |
+| deletions and failures | publishes the retry job for the failures, blocks and deletes, `processed` | the job fails, nothing done |
+| deletions and classified torrents, with or without failures | as Go | blocks, writes and deletes |
+| only failures | as Go: the job fails, nothing is written | |
+| none | nothing is written; sole mode refuses the payload | `processed` |
+
+This is a deliberate difference from Go, whose behaviour is left alone. In
+`job_parity` it is the one named exception, `undo_go_skips_lone_deletes`. When Go
+has skipped a deletion, the test checks that Go changed nothing, runs Go again with
+one more torrent that it classifies, and compares the worker with that result. All
+the rest of such a job is still compared.
+
+**What is deleted is what was classified.** The loader reads an `InputVersion` for
+each torrent in the snapshot that it classifies from: the `xmin` of the torrent's
+row, of its hint and of its `torrent_contents` rows. A plan has a version for
+exactly the torrents that it deletes, or the kernel refuses it
+(`DeleteTargetMismatch`). Just before it blocks, the kernel reads the versions again:
+
+- **Another version** (renamed, deleted and back, a new hint, another worker's
+  classification): `DeleteTargetsChanged`. Nothing is blocked or written, for the
+  job's other torrents either, and the job takes Go's retry path. The next run
+  classifies what is there by then.
+- **No torrent:** it is gone as wanted. The hash is blocked, and the job settles.
+- **New seeders or sources** do not count. The classifier does not read them.
+
+The check stands before the block because nothing can be taken back after it: the
+manager deletes every torrent whose hash it holds, at once or at a later flush.
+
+**A failed deletion** fails the attempt, whatever step fails. The job is retried,
+and after its last retry it is `failed` with the error.
+
+**Limits.**
+
+- A torrent that changes after the check and before the deletion commits is still
+  deleted. Closing that needs the check, the block and the deletion in one
+  transaction.
+- If the deletion commits and the settle does not, the next run misses the torrent
+  and fails with `missing 1 info hashes`, though the deletion is done. A torrent
+  deleted beside a classified one always had this.
+- As in Go, a blocked hash can stay in memory until the next flush (Milestone 6),
+  after its torrent is gone and its job has settled.
+- A hash whose flush failed also stays in memory, and the next flush deletes its
+  torrent without another look. If the torrent was renamed and classified in
+  between, it is deleted all the same. This is older than this milestone, and
+  `known_limit_the_real_worker_deletes_later` in `delete_jobs.spock` reproduces it
+  with the real worker.
+- The GraphQL mutation `torrent.reprocess` has no authority to block. It still
+  ignores deletions when it classifies nothing, as Go does, and refuses them
+  otherwise.
+
+**Jobs that already ended this way** cannot be identified. A `processed` row stores
+its payload and no list of what the classifier decided, and these rows are removed
+after their retention. A torrent that exists, has no `torrent_contents` row and was
+named by a `processed` job is a candidate, but one with an older association is not
+found that way, and a later change of the torrent looks the same.
