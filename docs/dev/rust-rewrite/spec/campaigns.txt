@@ -1,0 +1,358 @@
+# What has to run in CI, and how it has to end. campaigns.py compares this with what the tools
+# report. A line that did not run fails the job, and so does a campaign that has no line here: the
+# job prints the line to add. A pull request that takes a line out, or changes one, says so.
+#
+# KIND NAME  END, under the job of .github/workflows/rust.yml that runs it
+
+[test-pg]
+
+tool spock       0.18.0
+tool everystate  0.4.6
+
+# spock check. A good model that ends after fewer than 100 states says so here.
+model batch_queue::skips_active                                           ok
+model batch_queue::known_limit_a_running_job_is_enough                    invariant State::every_page_is_read_again
+model batch_queue::known_limit_a_leftover_drops_the_rest                  invariant State::nothing_is_dropped
+model batch_queue::one_batch_drops_nothing                                ok
+model batch_queue::known_limit_a_redo_fails                               invariant State::no_batch_job_fails
+model batch_queue::bug_no_next_chunk                                      invariant State::nothing_is_dropped
+model batch_queue::bug_settles_before_the_insert                          invariant State::nothing_is_dropped
+model batch_queue::skips_active_and_inserts_fail                          ok
+model batch_queue::known_limit_failing_every_time_drops_the_rest          invariant State::nothing_is_dropped
+model batch_queue::driven                                                 ok
+model batch_queue::driven_alone                                           ok
+model batch_queue::driven_slow_pages                                      invariant State::every_page_is_read_again
+
+model both_workers::both                                                  ok
+model both_workers::bug_go_takes_a_locked_job                             invariant State::one_worker_per_job
+model both_workers::bug_rust_takes_a_locked_job                           invariant State::each_job_settles_once
+model both_workers::every_job_settles_beside_active_go                    ok
+model both_workers::every_job_settles_beside_go_on_standby                ok
+model both_workers::known_limit_a_hung_worker_keeps_its_job               property State::every_job_settles
+model both_workers::known_limit_the_worker_beside_go_is_not_enough_alone  property State::every_job_settles
+model both_workers::driven                                                ok
+model both_workers::a_sole_worker_settles_every_job                       ok
+model both_workers::a_sole_worker_settles_each_job_once                   ok
+model both_workers::handoff                                               ok
+model both_workers::every_job_settles_after_a_handoff                     ok
+model both_workers::bug_unguarded_handoff                                 invariant State::every_job_is_in_reach
+model both_workers::driven_alone                                          ok
+model both_workers::driven_handoff                                        ok
+
+model queue_ownership::guarded_rollout                                    ok
+model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
+model queue_ownership::bug_wrong_order_strands_a_job                      property State::every_job_settles
+model queue_ownership::bug_image_ignores_sole                             invariant State::queue_is_served
+model queue_ownership::known_limit_key_never_fixed                        property State::every_job_settles
+model queue_ownership::known_limit_sole_beside_go                         invariant State::sole_leaves_go_its_jobs
+model queue_ownership::bug_sole_has_a_priority_bound                      invariant State::every_job_is_in_reach
+model queue_ownership::bug_sole_has_a_priority_bound_strands_a_job        property State::every_job_settles
+
+model queue_standby::standby                                              ok
+model queue_standby::standby_without_the_worker                           ok
+model queue_standby::standby_beside_a_failing_worker                      ok
+model queue_standby::bug_standby_ignores_the_lag                          invariant State::standby_waits_for_the_lag
+model queue_standby::bug_go_takes_a_locked_job                            invariant State::one_consumer_per_job
+model queue_standby::bug_only_successes_are_counted                       invariant State::every_claim_is_counted
+model queue_standby::known_limit_standby_takes_a_backlog                  invariant State::standby_takes_only_what_the_worker_tried
+model queue_standby::known_limit_a_restart_resets_the_count               invariant State::zero_means_go_took_nothing
+model queue_standby::driven                                               ok
+
+model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
+model same_torrent::one_worker_keeps_one_row                              ok in only 51 states
+model same_torrent::bug_only_rust_deletes_all_others                      invariant State::at_most_one_row
+model same_torrent::bug_only_go_deletes_all_others                        invariant State::at_most_one_row
+model same_torrent::both_delete_all_others                                ok
+model same_torrent::known_limit_the_older_answer_can_win                  invariant State::the_row_is_current
+model same_torrent::both_lock_before_reading                              ok in only 77 states
+model same_torrent::driven                                                ok
+
+model sole_settlement::sole_worker                                        ok
+model sole_settlement::bug_split_outside_the_settle                       invariant State::no_torrent_lost
+model sole_settlement::bug_split_a_single_torrent                         invariant State::no_torrent_lost
+model sole_settlement::bug_publish_after_the_settle                       invariant State::no_torrent_lost
+model sole_settlement::known_limit_carved_twice                           invariant State::fails_once
+model sole_settlement::no_redo_fails_once                                 ok
+model sole_settlement::traces                                             ok in only 0 states
+model sole_settlement::traces_split_a_single_torrent                      ok in only 0 states
+model sole_settlement::traces_publish_after_the_settle                    ok in only 0 states
+model sole_settlement::rows_agree                                         ok
+model sole_settlement::commits                                            ok in only 0 states
+model sole_settlement::bug_delete_needs_a_neighbour                       invariant State::no_torrent_lost
+model sole_settlement::bug_delete_fails_with_its_neighbour                invariant State::good_torrents_never_fail
+model sole_settlement::bug_deletes_a_changed_torrent                      invariant State::deletes_what_it_read
+model sole_settlement::known_limit_deleted_then_missing                   invariant State::deleted_never_fail
+model sole_settlement::no_redo_misses_nothing                             ok
+model sole_settlement::traces_delete_needs_a_neighbour                    ok in only 0 states
+model sole_settlement::traces_deletes_a_changed_torrent                   ok in only 0 states
+model sole_settlement::beside_go                                          ok
+model sole_settlement::bug_delete_fails_beside_go                         invariant State::only_flaky_ones_fail
+model sole_settlement::bug_sole_beside_go                                 invariant State::only_flaky_ones_fail
+model sole_settlement::generated                                          ok in only 0 states
+model sole_settlement::generated_beside_go                                ok in only 0 states
+
+model import_stream::import_stream                                        ok
+model import_stream::notes_at_commit                                      ok
+model import_stream::bug_notes_before_the_commit                          step_property State::only_a_fault_fails_a_group
+model import_stream::bug_close_drops_the_last_group                       invariant State::every_item_has_an_outcome
+model import_stream::bug_close_hides_a_failure                            invariant State::a_good_answer_means_saved
+model import_stream::open_stream                                          ok
+
+model delete_jobs::delete_jobs                                            ok
+model delete_jobs::delete_jobs_without_a_flush                            ok
+model delete_jobs::bug_delete_needs_a_neighbour                           invariant State::nothing_is_skipped
+model delete_jobs::bug_no_second_look                                     invariant State::deletes_what_it_read
+model delete_jobs::known_limit_a_failed_flush_deletes_later               invariant State::deletes_what_it_read
+model delete_jobs::driven                                                 ok
+model delete_jobs::known_limit_driven                                     invariant State::deletes_what_it_read
+model delete_jobs::driven_without_a_flush                                 ok
+model delete_jobs::driven_as_before                                       ok
+model delete_jobs::driven_without_a_second_look                           ok
+
+model index_follow::pages                                                 ok
+model index_follow::one_torrent                                           ok
+model index_follow::bug_refuses_a_large_window                            property State::the_index_catches_up
+model index_follow::bug_cuts_a_large_window                               invariant State::the_watermark_is_true
+model index_follow::bug_pages_by_time                                     invariant State::the_watermark_is_true
+model index_follow::bug_trusts_deletions                                  invariant State::the_watermark_is_true
+model index_follow::bug_one_batch                                         invariant State::the_watermark_is_true
+model index_follow::bug_moves_first                                       invariant State::the_watermark_is_true
+model index_follow::bug_ignores_the_classification                        invariant State::the_watermark_is_true
+model index_follow::known_limit_a_commit_later_than_the_lag               invariant State::the_watermark_is_true
+model index_follow::known_limit_pruned_before_it_is_read                  invariant State::the_watermark_is_true
+model index_follow::path_index                                            ok
+model index_follow::driven                                                ok
+model index_follow::driven_longer                                         ok
+model index_follow::driven_path                                           ok
+model index_follow::driven_late                                           invariant State::the_watermark_is_true
+
+# everystate, for each configuration of a chart
+chart worker_loop/WorkerLoop                              ok
+chart worker_loop/blocked_then_full_list                  ok
+chart worker_loop/bug_drops_failed_flush                  invariant DeletedIsRemembered
+chart worker_loop/bug_forgets_oldest                      invariant NoSpin
+chart worker_loop/bug_no_final_flush                      invariant CleanExitFlushesAll
+chart worker_loop/bug_no_timed_flush                      liveness FilterCatchesUp
+chart worker_loop/bug_polls_after_stop                    action-property NoPollAfterStop
+chart worker_loop/full_list                               ok
+chart worker_loop/known_limit_full_list_blocks_the_queue  liveness GoodJobsSettle
+chart worker_loop/known_limit_kill_loses_a_hash           invariant NeverLosesAHash
+chart worker_loop/two_blocking_jobs                       ok
+chart worker_loop/bug_skips_a_delete                      invariant ProcessedMeansDeleted
+
+chart import_close/before_without_a_cancel                      ok
+chart import_close/before_without_faults                        ok
+chart import_close/bug_admits_after_close                       liveness ItemsGetAnOutcome
+chart import_close/bug_before_a_cancel_blocks_the_sender        liveness CallsReturn
+chart import_close/bug_before_an_unclosed_import_keeps_running  liveness NothingKeepsRunning
+chart import_close/bug_before_close_without_drain               invariant SuccessMeansSaved
+chart import_close/bug_close_drops_the_last_group               invariant SuccessMeansSaved
+chart import_close/bug_no_save_in_a_pause                       liveness ItemsGetAnOutcome
+chart import_close/bug_patched_sender_close_without_drain       invariant SuccessMeansSaved
+chart import_close/owner                                        ok
+chart import_close/owner_without_faults                         ok
+
+chart index_follow/IndexFollow                                  ok
+chart index_follow/bug_goes_on_after_an_error                   invariant WatermarkIsTrue
+chart index_follow/bug_refuses_a_large_window                   liveness Drains
+chart index_follow/bug_saves_first                              invariant WatermarkIsTrue
+chart index_follow/bug_skips_a_spoiled_watermark                invariant WatermarkIsTrue
+chart index_follow/one_large_window                             ok
+
+# spock test: the real workers take the steps that spock picks.
+driver both_workers::both_workers                                 ok in 100 runs
+driver both_workers::bug_short_lag                                diverges
+driver both_workers::bug_high_priority_bound                      diverges
+driver both_workers::bug_forgets_refusals                         diverges
+driver both_workers::sole_worker                                  ok in 100 runs
+driver both_workers::bug_not_sole                                 diverges
+driver both_workers::handoff                                      ok in 100 runs
+driver both_workers::bug_worker_ignores_sole                      diverges
+driver both_workers::bug_go_ignores_off                           diverges
+
+driver queue_standby::go_queue_server                             ok in 300 runs
+driver queue_standby::bug_short_lag                               diverges
+driver queue_standby::bug_worker_without_a_lock                   diverges
+
+driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
+driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
+
+driver batch_queue::batch_worker                                  ok in 12 runs
+driver batch_queue::batch_worker_alone                            ok in 12 runs
+driver batch_queue::bug_strict_insert                             diverges
+driver batch_queue::bug_resets_active                             refused_enabled
+driver batch_queue::known_limit_a_running_job_is_enough_for_real  invariant(State::every_page_is_read_again)
+
+driver import_stream::go_importer                                 ok in 200 runs
+driver import_stream::go_importer_while_open                      ok in 60 runs
+driver import_stream::bug_notes_before_the_commit                 diverges
+driver import_stream::bug_hands_over_with_the_lock                diverges
+driver import_stream::bug_refuses_everything                      refused_enabled before its first step
+driver import_stream::bug_drops_the_last_group                    diverges
+
+driver delete_jobs::delete_worker                                 ok in 27 runs
+driver delete_jobs::delete_worker_without_a_flush                 ok in 27 runs
+driver delete_jobs::bug_deletes_nothing                           diverges
+driver delete_jobs::bug_needs_a_neighbour                         diverges
+driver delete_jobs::is_not_as_before                              diverges
+driver delete_jobs::looks_twice                                   diverges
+driver delete_jobs::known_limit_the_real_worker_deletes_later     invariant(State::deletes_what_it_read)
+
+driver index_follow::main_follower                                ok in 40 runs
+driver index_follow::main_follower_longer                         ok in 40 runs
+driver index_follow::path_follower                                ok in 40 runs
+driver index_follow::before_a_large_window_is_refused             refused_enabled
+driver index_follow::before_a_classification_is_ignored           diverges
+driver index_follow::bug_saves_first                              diverges
+driver index_follow::bug_keeps_dead_documents                     diverges
+driver index_follow::bug_short_lag                                diverges
+driver index_follow::known_limit_a_late_commit_for_real           invariant(State::the_watermark_is_true)
+
+# spock trace: the runs of the real worker that worker_pg records, against models in the spec that
+# their folder names. A run whose name starts with a model's is checked against that model, and any
+# other against `traces`. In RUN~FIELD, the last step of the run leaves FIELD as it was.
+trace sole_settlement/carve::traces                                          matches all 4 lines
+trace sole_settlement/delete-alone::traces                                   matches all 3 lines
+trace sole_settlement/delete-beside-failed::traces                           matches all 3 lines
+trace sole_settlement/delete-beside-good::traces                             matches all 3 lines
+trace sole_settlement/delete-changed::traces                                 matches all 5 lines
+trace sole_settlement/delete-redo::traces                                    matches all 6 lines
+trace sole_settlement/redo::traces                                           matches all 6 lines
+trace sole_settlement/retry-key-check-500::traces                            matches all 5 lines
+trace sole_settlement/retry-transport::traces                                matches all 5 lines
+trace sole_settlement/split::traces                                          matches all 6 lines
+trace sole_settlement/split-rollback::traces                                 matches all 7 lines
+trace sole_settlement/transport-error::traces                                matches all 3 lines
+
+trace sole_settlement/split::traces_split_a_single_torrent                   diverges at line 5
+trace sole_settlement/redo::traces_publish_after_the_settle                  diverges at line 3
+trace sole_settlement/delete-alone::traces_delete_needs_a_neighbour          diverges at line 3
+trace sole_settlement/delete-beside-failed::traces_delete_needs_a_neighbour  diverges at line 3
+trace sole_settlement/delete-beside-good::traces_delete_needs_a_neighbour    matches all 3 lines
+trace sole_settlement/delete-changed::traces_deletes_a_changed_torrent       diverges at line 4
+trace sole_settlement/delete-alone::traces_deletes_a_changed_torrent         matches all 3 lines
+
+trace sole_settlement/split~persisted::traces                                diverges at line 6
+trace sole_settlement/transport-error~persisted::traces                      diverges at line 3
+
+# One line for each commit. The last five runs are of workers made to lose, misplace or skip something.
+trace sole_settlement/commits-split::commits                                 matches all 13 lines
+trace sole_settlement/commits-rollback::commits                              matches all 14 lines
+trace sole_settlement/commits-to-spoil::commits                              matches all 13 lines
+trace sole_settlement/commits-refusal::commits                               matches all 4 lines
+trace sole_settlement/commits-lost-reply::commits                            matches all 4 lines
+trace sole_settlement/commits-stop-at-commit::commits                        matches all 13 lines
+trace sole_settlement/commits-stop-at-insert::commits                        matches all 15 lines
+trace sole_settlement/commits-stop-in-time::commits                          matches all 13 lines
+trace sole_settlement/commits-missing-parent::commits                        diverges at line 3
+trace sole_settlement/commits-missing-child::commits                         diverges at line 3
+trace sole_settlement/commits-wrong-association::commits                     diverges at line 10
+trace sole_settlement/commits-skips-a-delete-alone::commits                  diverges at line 3
+trace sole_settlement/commits-skips-a-delete-beside-good::commits            diverges at line 3
+
+# Here the recorder must stop at the deletion: the model has no words for one commit by commit.
+trace sole_settlement/commits-deletes-alone::commits                         matches all 2 lines
+trace sole_settlement/commits-deletes-beside-good::commits                   matches all 2 lines
+
+# The fixed jobs of job_parity, commit by commit. The models of the last two are of the other mode.
+trace sole_settlement/generated-carved-out::generated                        matches all 9 lines
+trace sole_settlement/generated-failed-for-good::generated                   matches all 4 lines
+trace sole_settlement/generated-processed::generated                         matches all 5 lines
+trace sole_settlement/generated-put-off::generated                           matches all 4 lines
+trace sole_settlement/generated-split-at-the-second-attempt::generated       matches all 16 lines
+trace sole_settlement/generated-split-beside-a-child-that-waits-already::generated  matches all 15 lines
+trace sole_settlement/generated-split-with-a-missing-torrent::generated      matches all 16 lines
+trace sole_settlement/generated-split::generated                             matches all 14 lines
+trace sole_settlement/generated_beside_go-left-to-go-for-one-torrent::generated_beside_go  matches all 4 lines
+trace sole_settlement/generated_beside_go-left-to-go::generated_beside_go    matches all 4 lines
+trace sole_settlement/generated_beside_go-put-off-beside-go::generated_beside_go  matches all 4 lines
+trace sole_settlement/generated-failed-for-good::generated_beside_go         diverges at line 3
+trace sole_settlement/generated_beside_go-left-to-go::generated              diverges at line 3
+
+# Ephyra, against the real code
+generated worker_loop             passed 60 tests
+generated deletes                 passed 80 tests
+generated job_parity              passed 1500 tests
+generated index_follow_histories  passed 80 tests
+generated index_follow_loop       passed 60 tests
+
+# Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
+# needs a line. A skipped one ran no test.
+test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
+test worker_pg::worker_loop::an_altered_run_is_refused           ok
+test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
+test worker_pg::committed_effects::every_commit_of_a_split_is_a_step_of_the_model  ok
+test worker_pg::committed_effects::a_job_that_is_given_back_leaves_no_commit  ok
+test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
+test worker_pg::committed_effects::a_worker_that_loses_or_misplaces_something_is_refused  ok
+test worker_pg::committed_effects::a_cut_or_malformed_run_is_told_from_a_refused_one  ok
+test worker_pg::committed_effects::a_deletion_is_not_covered_and_a_skipped_one_is_refused  ok
+test worker_pg::committed_effects::a_stop_during_a_split_leaves_all_of_it_or_nothing  ok
+test worker_pg::deletes::a_deletion_does_not_depend_on_the_other_torrents_of_its_job  ok
+test worker_pg::deletes::a_failed_deletion_is_tried_again_and_then_reported  ok
+test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted  ok
+test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
+test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
+
+test reader::a_good_run_conforms                                                      ok
+test reader::each_refusal_has_its_own_reason                                          ok
+test reader::a_run_that_stops_early_ends_elsewhere                                    ok
+test reader::what_is_no_trace_is_not_refused                                          ok
+test reader::a_model_that_is_not_there_is_no_verdict                                  ok
+test reader::a_campaign_without_runs_fails                                            ok
+test reader::a_campaign_that_misses_a_step_fails                                      ok
+
+test recorded::the_reader_agrees_with_the_binary_on_the_recorded_runs                 ok
+
+test observer_pg::overlapping_transactions_are_in_commit_order                        ok
+test observer_pg::what_was_rolled_back_is_counted_and_not_committed                   ok
+test observer_pg::an_open_transaction_is_unknown_until_it_ends                        ok
+test observer_pg::a_writer_with_other_settings_leaves_the_same_rows                   ok
+test observer_pg::a_write_that_was_not_recorded_is_found_out                          ok
+test observer_pg::it_runs_only_where_it_may_and_cleans_up                             ok
+test observer_pg::a_restart_forgets_what_came_before                                  ok
+test observer_pg::a_restart_waits_for_an_open_transaction                             ok
+
+test job_parity::controls::each_outcome_is_a_run_of_the_model                         ok
+test job_parity::controls::a_deletion_does_not_depend_on_its_neighbours               ok
+test job_parity::controls::broken_workers_are_rejected_for_what_they_do               ok
+
+test importer.test::TestGroupsAreSaved                                                ok
+test importer.test::TestTheCallersContextIsLeftAlone                                  ok
+test importer.test::TestCloseSavesWhatImportTook                                      ok
+test importer.test::TestCancelWhileASenderWaits                                       ok
+test importer.test::TestARolledBackSourceIsCreatedAgain                               ok
+test importer.test::TestGeneratedImports                                              ok
+test importer.test::TestSpockDrive                                                    skipped
+
+test httpserver.test::TestImport                                                      ok
+test httpserver.test::TestARepeatedImport                                             ok
+test httpserver.test::TestABadLineClosesTheImport                                     ok
+test httpserver.test::TestAClashDoesNotFailTheNextGroup                               ok
+test httpserver.test::TestADisconnectEndsTheImport                                    ok
+
+test follow_pg::cases::the_path_index_passes_as_many_deletions_as_its_limit_and_more  ok
+test follow_pg::cases::a_commit_later_than_the_lag_is_missed_until_a_rewind           ok
+test follow_pg::cases::a_deletion_pruned_before_it_is_read_needs_a_new_index          ok
+test follow_pg::cases::a_backfill_hands_over_to_the_follower                          ok
+test follow_pg::cases::a_spoiled_watermark_stops_the_start                            ok
+test follow_pg::histories::every_history_ends_in_a_clean_rebuild                      ok
+test follow_pg::loop_model::the_follower_follows_its_model                            ok
+test follow_pg::loop_model::a_kill_between_the_commit_and_the_save_and_altered_runs   ok
+test follow_pg::loop_pg::three_deletions_at_one_time_and_a_cap_of_two                 ok
+test follow_pg::loop_pg::exactly_as_many_deletions_as_the_cap                         ok
+test follow_pg::loop_pg::a_window_without_changes                                     ok
+test follow_pg::loop_pg::deleted_added_again_and_deleted                              ok
+test follow_pg::loop_pg::classified_long_after_the_torrent_was_added                  ok
+test follow_pg::loop_pg::a_deleted_v2_torrent                                         ok
+
+[live-go-parity]
+
+generated video_content        passed 20000 tests
+generated search_tokens        passed 20000 tests
+generated search_query         passed 20000 tests
+generated title_normalization  passed 20000 tests
+generated file_extension       passed 20000 tests
+generated title_distance       passed 20000 tests
+generated best_title_match     passed 20000 tests
+generated classification       passed 20000 tests

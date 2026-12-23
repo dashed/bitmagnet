@@ -14,7 +14,7 @@ use bitmagnet_queue::{
 
 use crate::scenario::{Details, Hint, Job, Kind, Scenario, Title, Torrent};
 use crate::settlement::{Around, Fate, Objection, Polled, Settled, DELETES};
-use crate::{has_torrent, judge, store, Sides};
+use crate::{has_torrent, judge, store, unlisted, Sides};
 
 fn torrent(name: &str) -> Torrent {
     Torrent {
@@ -170,8 +170,18 @@ fn each_outcome_is_a_run_of_the_model() {
     ];
     let mut campaign = Campaign::default();
     for (name, scenario, around, fate) in cases {
+        // `campaigns.txt` lists each of these runs, for the `spock` binary.
+        let run = format!(
+            "{}-{name}",
+            if scenario.job.sole {
+                "generated"
+            } else {
+                "generated_beside_go"
+            }
+        );
+        let run = run.replace(' ', "-").to_lowercase();
         let (expected, settled, wrong) =
-            judge(&sides, &scenario, around, &|| sides.poll(&scenario));
+            judge(&sides, &run, &scenario, around, &|| sides.poll(&scenario));
         assert_eq!(expected.fate, fate, "{name}");
         assert_eq!(expected.excluded, None, "{name}");
         assert!(wrong.is_empty(), "{name}: {}", wrong.join("\n"));
@@ -251,9 +261,13 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
     };
     for ((name, scenario, fate), salt) in cases.into_iter().zip(0..) {
         let scenario = own_hashes(salt, scenario);
-        let (expected, settled, wrong) = judge(&sides, &scenario, Around::default(), &|| {
-            sides.poll(&scenario)
-        });
+        let (expected, settled, wrong) = judge(
+            &sides,
+            &unlisted(&scenario),
+            &scenario,
+            Around::default(),
+            &|| sides.poll(&scenario),
+        );
         assert_eq!(expected.fate, fate, "{name}");
         assert!(wrong.is_empty(), "{name}: {}", wrong.join("\n"));
         let deletes = fate != Fate::LeftToGo;
@@ -268,7 +282,13 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
     // A worker that does what Go does: it reports success, and deletes nothing.
     let scenario = own_hashes(100, alone(true));
     let poll = || by_hand(&sides, &scenario, ByHand::SettlesOnly);
-    let (_, settled, wrong) = judge(&sides, &scenario, Around::default(), &poll);
+    let (_, settled, wrong) = judge(
+        &sides,
+        &unlisted(&scenario),
+        &scenario,
+        Around::default(),
+        &poll,
+    );
     assert_eq!(settled.left_out, None);
     assert_eq!(
         refusal(&settled.objections),
@@ -369,7 +389,14 @@ fn settled_by_hand(sides: &Sides, scenario: &Scenario, how: ByHand) -> Settled {
             sides.poll(scenario)
         }
     };
-    judge(sides, scenario, Around::default(), &poll).1
+    judge(
+        sides,
+        &unlisted(scenario),
+        scenario,
+        Around::default(),
+        &poll,
+    )
+    .1
 }
 
 /// The line and the reason of the model's refusal, if it is among `objections`.

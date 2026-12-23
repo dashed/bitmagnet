@@ -406,23 +406,23 @@ impl Sides {
         })
     }
 
-    /// Runs the job, recording every commit, and says what is wrong with them.
-    /// `poll` is one poll of the worker.
+    /// Runs the job, recording every commit as `name`, and says what is wrong with
+    /// them. `poll` is one poll of the worker.
     pub(crate) fn settle(
         &self,
+        name: &str,
         scenario: &Scenario,
         around: Around,
         expected: &Expected,
         poll: &dyn Fn() -> Polled,
     ) -> Settled {
         self.runtime.block_on(store::seed(&self.rust_db, scenario));
-        let name = format!("job_parity-{:016x}", scenario.salt);
         let torrents = expected.torrents.clone();
         let observer = self.observer.lock().expect("the observer").take();
         let recorder = self.runtime.block_on(async {
             match observer {
-                Some(observer) => Recorder::resume(&name, observer, torrents).await,
-                None => Recorder::start(&name, &self.rust_url, &self.rust_name, torrents).await,
+                Some(observer) => Recorder::resume(name, observer, torrents).await,
+                None => Recorder::start(name, &self.rust_url, &self.rust_name, torrents).await,
             }
         });
         let mut recorder = recorder.expect("start recording");

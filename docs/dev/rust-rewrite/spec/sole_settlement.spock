@@ -712,7 +712,7 @@ model bug_sole_beside_go {
     expect = invariant(State::only_flaky_ones_fail);
 }
 
-// What check-traces.sh checks the real worker's runs against. The recorder sees the database
+// What `campaigns.py traces` checks the real worker's runs against. The recorder sees the database
 // between polls, so what the worker does within one is hidden. `spock check` stops at the
 // first states here (`only_for_traces`), which `spock trace` doesn't read.
 model traces {
@@ -740,8 +740,8 @@ model traces {
     ];
 }
 
-// Broken workers, which the recorded runs must not match (check-traces.sh). They have no rules,
-// so that only a mismatch with the run can refuse it.
+// Broken workers, which the recorded runs must not match (campaigns.txt). They have no rules, so
+// that only a mismatch with the run can refuse it.
 // With rules, the broken worker would break one between two lines, whatever the run says.
 model traces_split_a_single_torrent {
     ..traces;

@@ -34,6 +34,7 @@ mod tmdb;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -394,11 +395,20 @@ fn without_jobs(run: &Run) -> Run {
     run
 }
 
+/// The name of a run that only its test judges, in a folder that `campaigns.py
+/// traces` does not read. Shrinking runs a scenario again, so each has a number.
+fn unlisted(scenario: &Scenario) -> String {
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    format!("job_parity/{run:05}-{:016x}", scenario.salt)
+}
+
 /// Runs the job on both sides. The worker, of which `poll` is one poll, must do
 /// with it what the contract says, and where Go does the same, commit the same.
-/// Returns what is wrong.
+/// Its commits are recorded as `name`. Returns what is wrong.
 fn judge(
     sides: &Sides,
+    name: &str,
     scenario: &Scenario,
     around: Around,
     poll: &dyn Fn() -> Polled,
@@ -418,7 +428,7 @@ fn judge(
     }
     let expected = sides.expect(scenario, around, &go);
     sides.tmdb.set(&scenario.titles);
-    let rust = sides.settle(scenario, around, &expected, poll);
+    let rust = sides.settle(name, scenario, around, &expected, poll);
     describe(scenario, &go);
     let mut wrong: Vec<String> = rust.objections.iter().map(ToString::to_string).collect();
     match (rust.fate, &expected.others) {
@@ -457,7 +467,9 @@ fn go_and_the_worker_commit_the_same() {
         |staged: Staged| {
             let Staged { scenario, around } = staged;
             let (expected, rust, wrong) =
-                judge(&sides, &scenario, around, &|| sides.poll(&scenario));
+                judge(&sides, &unlisted(&scenario), &scenario, around, &|| {
+                    sides.poll(&scenario)
+                });
             classify(true, rust.fate.label());
             classify(rust.verdict.is_some(), "replayed by Spock");
             if let Some(reason) = rust.left_out {

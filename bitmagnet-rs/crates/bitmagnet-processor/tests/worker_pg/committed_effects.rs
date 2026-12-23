@@ -5,7 +5,7 @@
 //! every commit is a line, every row of the queue is accounted for, and the last line is
 //! compared with what a new connection reads.
 //!
-//! With `SPOCK_TRACE_DIR` set, `check-traces.sh` gives the same runs to the `spock` binary.
+//! With `SPOCK_TRACE_DIR` set, `campaigns.py traces` gives the same runs to the `spock` binary.
 
 use bitmagnet_commit_trace::observer::{Commit, HistoryError, Look, Write};
 use bitmagnet_commit_trace::process_torrent::{
@@ -706,7 +706,12 @@ async fn a_deletion_is_not_covered_and_a_skipped_one_is_refused() {
             remove_fault(&pool).await;
             seed_tmdb_fixture(&pool).await;
             seed_torrent(&pool, HASH_A, BANNED_NAME, 1_000).await;
-            let mut stage = Stage::set("commits-deletion", pool, torrents(), vec![]).await;
+            let run = format!(
+                "commits-{}-{}",
+                if deletes { "deletes" } else { "skips-a-delete" },
+                if alone { "alone" } else { "beside-good" }
+            );
+            let mut stage = Stage::set(&run, pool, torrents(), vec![]).await;
             stage.enqueue(job).await;
             if !deletes {
                 // A trigger that returns no row drops the statement's effect.

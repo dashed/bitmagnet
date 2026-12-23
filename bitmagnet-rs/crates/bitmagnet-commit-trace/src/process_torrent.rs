@@ -5,6 +5,8 @@
 //! `torrent_contents`. What the worker says it did is only compared with that.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -162,7 +164,8 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// If the database refuses, or has a job that cannot be put in the terms of the model.
+    /// If the database refuses, or has a job that cannot be put in the terms of the model, or the
+    /// run has a file already.
     pub async fn start(
         run: &str,
         url: &str,
@@ -203,13 +206,7 @@ impl Recorder {
         };
         let mut recorder = Self {
             observer,
-            trace: match std::env::var_os(TRACE_DIR_ENV) {
-                Some(dir) if !dir.is_empty() => {
-                    let dir = PathBuf::from(dir).join("sole_settlement");
-                    Trace::to_file(dir.join(format!("{run}.jsonl")))?
-                }
-                _ => Trace::new(),
-            },
+            trace: trace_of(run, std::env::var_os(TRACE_DIR_ENV))?,
             image,
             torrents,
             before,
@@ -454,6 +451,21 @@ impl JobRow {
     }
 }
 
+/// The lines of `run`, which also go to its file if there is a folder `dir`.
+fn trace_of(run: &str, dir: Option<OsString>) -> Result<Trace, RecordError> {
+    let Some(dir) = dir.filter(|dir| !dir.is_empty()) else {
+        return Ok(Trace::new());
+    };
+    let dir = PathBuf::from(dir).join("sole_settlement");
+    let file = dir.join(format!("{run}.jsonl"));
+    // `to_file` would replace an earlier run, and nothing would check that one.
+    if file.exists() {
+        let why = format!("{} is there already", file.display());
+        return Err(std::io::Error::new(ErrorKind::AlreadyExists, why).into());
+    }
+    Ok(Trace::to_file(file)?)
+}
+
 /// Those of `torrents` that have a row, by label.
 fn present(image: &Image, torrents: &[Torrent]) -> Result<BTreeSet<String>, RecordError> {
     let mut hashes = BTreeSet::new();
@@ -657,5 +669,27 @@ impl Effects {
             (WORKER, [], [], true) => Some(("persist", json!([]))),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_run_replaces_another() {
+        let dir = std::env::temp_dir().join(format!("commit-trace-{}", std::process::id()));
+        let record = |run: &str| trace_of(run, Some(dir.clone().into()));
+        record("one").expect("a new run").init(Map::new());
+        let file = dir.join("sole_settlement/one.jsonl");
+        let lines = std::fs::read_to_string(&file).expect("its file");
+
+        let again = record("one").err().map(|error| error.to_string());
+        let another = record("folder/one").map(drop);
+        let left = std::fs::read_to_string(&file).expect("its file");
+        std::fs::remove_dir_all(&dir).expect("remove the folder");
+        assert!(again.is_some_and(|why| why.ends_with("one.jsonl is there already")));
+        another.expect("another run");
+        assert_eq!((lines.lines().count(), left), (1, lines));
     }
 }
