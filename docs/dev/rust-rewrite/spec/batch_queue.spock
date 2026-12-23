@@ -1,8 +1,8 @@
 // How process_torrent_batch jobs queue the work of a reprocess, chunk by chunk.
 //
 // Code: internal/processor/batch (Planner) and its queue/handler.go; in Rust, bitmagnet-queue
-// batch.rs, batch_handler.rs and insert_process_torrent_batch_plan_strict (producer_pg.rs).
-// Go and Rust behave alike here.
+// batch.rs, batch_handler.rs and the function process_torrent_batch_enqueue_plan, which
+// migration 37 changed to skip active rows. Go still fails on them.
 //
 // A batch job queues one process_torrent job for each page of torrents in its chunk, and one
 // batch job for the next chunk. All of them are inserted by one statement, which commits before
@@ -17,7 +17,8 @@ const CHUNKS: Nat;
 const CHUNK: Nat;
 const MAX_RETRIES: Nat;
 const CRASHES: Nat;
-// An insert that meets an active row skips that row. Today it fails the whole statement.
+// An insert that meets an active row skips that row, as in Rust. In Go it fails the whole
+// statement.
 const SKIPS_ACTIVE: Bool;
 // The next chunk's job is in the same statement as the pages.
 const CONTINUES: Bool;
@@ -36,10 +37,14 @@ type Phase =
 struct State {
     // The active batch jobs, with the runs that failed so far.
     batches: Map<Row, 0..=MAX_RETRIES>,
-    // The active process_torrent jobs, by page.
+    // The active process_torrent jobs, by page, and those a worker is running. A running job's
+    // row stays active until it settles.
     pages: Set<Nat>,
-    // What each batch asked for that no job has run since.
+    running: Set<Nat>,
+    // What each batch asked for that no job has finished since.
     owed: Set<(Batch, Nat)>,
+    // What each batch asked for that no job has started on since.
+    unread: Set<(Batch, Nat)>,
     started: Set<Batch>,
     failed: Set<Row>,
     phase: Phase,
@@ -51,7 +56,9 @@ impl State {
         State {
             batches: {},
             pages: {},
+            running: {},
             owed: {},
+            unread: {},
             started: {},
             failed: {},
             phase: Idle,
@@ -75,6 +82,7 @@ impl State {
             started: self.started | {batch},
             batches: self.batches.update((batch, 0), 0),
             owed: self.owed | {(batch, page) for page in State::all_pages()},
+            unread: self.unread | {(batch, page) for page in State::all_pages()},
         }
     }
 
@@ -156,12 +164,23 @@ impl State {
         }
     }
 
-    // A process_torrent worker runs a page. That serves every batch that asked for it before.
-    action process(self, page: Nat) -> State {
-        require page in self.pages;
+    // A process_torrent worker claims a page and reads its torrents ..
+    action begin(self, page: Nat) -> State {
+        require page in self.pages - self.running;
+        Self {
+            ..self,
+            running: self.running | {page},
+            unread: {o for o in self.unread if o.1 != page},
+        }
+    }
+
+    // .. and settles it. That serves every batch that asked for the page before.
+    action finish(self, page: Nat) -> State {
+        require page in self.running;
         Self {
             ..self,
             pages: self.pages - {page},
+            running: self.running - {page},
             owed: {o for o in self.owed if o.1 != page},
         }
     }
@@ -173,9 +192,7 @@ impl State {
             },
             self.settle(),
             self.insert_late(),
-            any page in self.pages {
-                self.process(page)
-            },
+            any page in self.pages { self.begin(page), self.finish(page), },
         }
     }
 
@@ -201,6 +218,18 @@ impl State {
         }
     }
 
+    // Stronger: a job starts on every page after the request, so it reads what the torrents are
+    // at that time.
+    fn every_page_is_read_again(self) -> Bool {
+        all (_, page) in self.unread {
+            page in self.pages - self.running
+            || self.in_memory(page)
+            || exists (_, chunk) in self.batches.keys() {
+                chunk * CHUNK <= page
+            }
+        }
+    }
+
     fn in_memory(self, page: Nat) -> Bool {
         match self.phase {
             Settled { row } => row.1 * CHUNK <= page,
@@ -217,7 +246,7 @@ impl State {
     }
 }
 
-// The design to move to: an active job already does the work, so the insert skips it.
+// Rust: an active job already does the work, so the insert skips it.
 model skips_active {
     type Batch = {a, b};
     const CHUNKS = 2;
@@ -238,7 +267,18 @@ model skips_active {
     deadlock = false;
 }
 
-// Go and Rust today: one page job left over from an earlier batch, such as one that waits for
+// What skipping gives up: a page whose job is running when the request comes is not run again, so
+// a change made after that job read the torrents waits for the next request.
+model known_limit_a_running_job_is_enough {
+    ..skips_active;
+    const CRASHES = 0;
+    invariants = [State::every_page_is_read_again];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::every_page_is_read_again);
+}
+
+// Go: one page job left over from an earlier batch, such as one that waits for
 // its retry, fails the whole chunk. After the batch job's retries, the rest is never queued.
 model known_limit_a_leftover_drops_the_rest {
     ..skips_active;
@@ -250,7 +290,7 @@ model known_limit_a_leftover_drops_the_rest {
     expect = invariant(State::nothing_is_dropped);
 }
 
-// One batch alone drops nothing today, even when its process is killed ..
+// In Go, one batch alone drops nothing, even when its process is killed ..
 model one_batch_drops_nothing {
     ..known_limit_a_leftover_drops_the_rest;
     type Batch = {a};
