@@ -55,18 +55,19 @@ recording too partial to show a rule would pass unnoticed. CI runs both in the P
 Those recordings show what is in the database between two polls. They leave out processed rows, and
 one poll can commit several times, so a job whose row is gone looks like one that was settled.
 `worker_pg/committed_effects.rs` records the same worker commit by commit, and asks the model
-`commits` in `sole_settlement.spock`, in which every step that writes is a line of the trace.
+`commits` in `sole_settlement.spock`, in which every step that writes is a line of the trace. One
+split succeeds. The `COMMIT` of another fails, and it succeeds at the next poll, beside a child that
+is queued already.
 
-The commands above run it too. The tests of the parts it is made of come after them, because one
-compares the reader with the `spock` binary on the runs in `/tmp/traces`:
+The commands above run this too. Afterwards come the tests of the parts it is made of. One compares
+the reader with what `check-traces.sh` expects of the older runs in `/tmp/traces`:
 
 ```sh
 SPOCK_TRACE_DIR=/tmp/traces cargo test -p bitmagnet-commit-trace \
   --test observer_pg --test recorded -- --ignored --test-threads=1
 ```
 
-It has a split that succeeds, and one whose `COMMIT` fails and that succeeds at the next poll, next
-to a child that is queued already. The parts are in `bitmagnet-commit-trace`, which only tests use:
+The parts are in `bitmagnet-commit-trace`, which only tests use:
 
 - **`observer`** knows no queue. Triggers in the test database copy each write inside its own
   transaction, so a rollback leaves no copy. The last thing a transaction does is to take the next
