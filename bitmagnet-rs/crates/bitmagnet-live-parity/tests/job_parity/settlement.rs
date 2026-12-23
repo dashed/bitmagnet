@@ -321,6 +321,9 @@ pub(crate) enum Objection {
     },
     /// It says one thing, and the database shows another.
     Contradicted(Poll),
+    /// The queue holds something that no job here leads to, and the model
+    /// cannot express.
+    NoWords(String),
     /// The columns of the job's row that are not as this end leaves them.
     Job(Vec<String>),
     /// Jobs that should have been queued, and jobs that should not.
@@ -506,6 +509,10 @@ impl Sides {
                 objections.push(Objection::Contradicted(poll));
                 BTreeSet::new()
             }
+            Err(error @ RecordError::Row { .. }) => {
+                objections.push(Objection::NoWords(error.to_string()));
+                BTreeSet::new()
+            }
             Err(error) => panic!("record the poll: {error}"),
         }
     }
@@ -609,10 +616,12 @@ impl Sides {
         expected: &Expected,
         objections: &mut Vec<Objection>,
     ) -> Option<Verdict> {
-        let (recorded, observer) = self
-            .runtime
-            .block_on(recorder.pause())
-            .expect("a whole history");
+        let (recorded, observer) = match self.runtime.block_on(recorder.pause()) {
+            Ok(recorded) => recorded,
+            // It is among the objections since its commit.
+            Err(RecordError::Row { .. }) if !objections.is_empty() => return None,
+            Err(error) => panic!("no whole history: {error}"),
+        };
         *self.observer.lock().expect("the observer") = Some(observer);
         if expected.excluded.is_some() {
             return None;
