@@ -4,20 +4,14 @@ package server
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
-	"os"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+	"github.com/bitmagnet-io/bitmagnet/internal/database/databasetest"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
-	migrationssql "github.com/bitmagnet-io/bitmagnet/migrations"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/stdlib"
-	goose "github.com/pressly/goose/v3"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.uber.org/zap"
 	"gorm.io/driver/postgres"
@@ -149,62 +143,23 @@ func drain(t *testing.T, h serverHandler) {
 	t.Fatal("handleJob kept finding jobs")
 }
 
-// newIntegrationQuery creates a database named for this test on the
-// POSTGRES_DSN server, migrates it, and drops it when the test ends. It never
-// touches the database the DSN names.
+// newIntegrationQuery opens a database of this test's own ([databasetest.New]).
 func newIntegrationQuery(t *testing.T) *dao.Query {
 	t.Helper()
 
-	dsn := os.Getenv("POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("POSTGRES_DSN not set, skipping integration test")
-	}
-
-	admin, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatalf("open admin connection: %v", err)
-	}
-
-	t.Cleanup(func() { _ = admin.Close() })
-
-	name := fmt.Sprintf("bitmagnet_queue_server_test_%d", time.Now().UnixNano())
-	if _, err := admin.Exec("CREATE DATABASE " + name); err != nil {
-		t.Fatalf("create test database: %v", err)
-	}
-
-	cfg, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		t.Fatalf("parse POSTGRES_DSN: %v", err)
-	}
-
-	cfg.Database = name
-	sqlDB := stdlib.OpenDB(*cfg)
-
-	t.Cleanup(func() {
-		_ = sqlDB.Close()
-
-		if _, err := admin.Exec("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)"); err != nil {
-			t.Errorf("drop test database %s: %v", name, err)
-		}
-	})
-
-	goose.SetBaseFS(migrationssql.FS)
-	goose.SetLogger(goose.NopLogger())
-
-	if err := goose.SetDialect("postgres"); err != nil {
-		t.Fatalf("set goose dialect: %v", err)
-	}
-
-	if err := goose.UpContext(context.Background(), sqlDB, "."); err != nil {
-		t.Fatalf("migrate test database: %v", err)
-	}
-
-	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
+	db, err := gorm.Open(
+		postgres.Open(databasetest.New(t, "bitmagnet_queue_server_test")),
+		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)},
+	)
 	if err != nil {
 		t.Fatalf("open gorm: %v", err)
 	}
+
+	t.Cleanup(func() {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
 
 	return dao.Use(db)
 }

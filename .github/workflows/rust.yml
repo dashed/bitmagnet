@@ -1158,6 +1158,13 @@ jobs:
           # `spock test` passes when it finds no test.
           spock test docs/dev/rust-rewrite/spec --list --json | jq -e 'length > 0'
           spock test docs/dev/rust-rewrite/spec
+      - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest)
+          BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
+            cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
       - name: Run GraphQL PostgreSQL read parity
         working-directory: ${{ github.workspace }}
         run: |
