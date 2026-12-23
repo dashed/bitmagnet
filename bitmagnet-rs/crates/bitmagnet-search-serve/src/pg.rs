@@ -8,12 +8,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use bitmagnet_db::{ReadError, Reader};
 pub use bitmagnet_search_query::{
     AggregationGroup, AggregationItem, Aggregations, Criteria, HydrateOptions, SearchBuildConfig,
     SearchOptions, SearchResult, SearchResultItem,
 };
 use chrono::Utc;
 use sqlx::{PgPool, Row};
+use tokio::time::Instant;
 
 use crate::metrics::{PathsearchMetrics, PathsearchPhase, RefineMetadataCandidateState};
 
@@ -147,11 +149,15 @@ impl QueryOptions {
     }
 }
 
-/// Search dependency used by the bounded composer.
+/// Search dependency used by the bounded composer. Nothing that it does may go on after `until`.
 #[async_trait::async_trait]
 pub trait PgSearchBackend: Send + Sync {
     /// Execute one fully shaped Lane-S PostgreSQL request.
-    async fn torrent_content(&self, request: SearchRequest) -> crate::Result<SearchResult>;
+    async fn torrent_content(
+        &self,
+        request: SearchRequest,
+        until: Instant,
+    ) -> crate::Result<SearchResult>;
 
     /// Execute one bounded L3 candidate chunk.
     ///
@@ -161,14 +167,16 @@ pub trait PgSearchBackend: Send + Sync {
     async fn candidate_torrent_content(
         &self,
         request: SearchRequest,
+        until: Instant,
     ) -> crate::Result<SearchResult> {
-        self.torrent_content(request).await
+        self.torrent_content(request, until).await
     }
 
     /// Read authoritative counts and compressed sizes without selecting blobs.
     async fn refine_metadata(
         &self,
         ids: &[bitmagnet_model::InfoHash],
+        until: Instant,
     ) -> crate::Result<HashMap<bitmagnet_model::InfoHash, RefineMetadata>>;
 
     /// Aggregate the requested facets over an already-refined candidate set.
@@ -177,7 +185,11 @@ pub trait PgSearchBackend: Send + Sync {
     /// error here declines aggregation rather than the whole route. The
     /// concrete backend uses the grouped-facet fast path; see
     /// [`bitmagnet_search_query::fetch_aggregations_grouped_for_candidates`].
-    async fn refined_aggregations(&self, request: SearchRequest) -> crate::Result<Aggregations>;
+    async fn refined_aggregations(
+        &self,
+        request: SearchRequest,
+        until: Instant,
+    ) -> crate::Result<Aggregations>;
 }
 
 /// Concrete sqlx implementation of the composer PostgreSQL dependency.
@@ -213,13 +225,14 @@ impl PgSearch {
     /// `octet_length(files_data)` fallback supplies the size — exactly as it
     /// already does for a present-but-NULL value. Once the column appears the
     /// process adopts the fast summary-first path after its next restart.
-    async fn summary_has_compressed_bytes(&self) -> crate::Result<bool> {
+    async fn summary_has_compressed_bytes(&self, reader: Reader<'_>) -> crate::Result<bool> {
         self.summary_has_compressed_bytes
             .get_or_try_init(|| async {
-                sqlx::query_scalar::<_, bool>(SUMMARY_HAS_COMPRESSED_BYTES_SQL)
-                    .fetch_one(&self.pool)
+                let row = reader
+                    .fetch_one(sqlx::query(SUMMARY_HAS_COMPRESSED_BYTES_SQL))
                     .await
-                    .map_err(|error| crate::Error::Pg(error.to_string()))
+                    .map_err(read_error)?;
+                row.try_get(0).map_err(pg_error)
             })
             .await
             .copied()
@@ -261,36 +274,41 @@ impl PgSearch {
         &self,
         options: &SearchOptions,
         hydrate: HydrateOptions,
+        until: Instant,
     ) -> crate::Result<SearchResult> {
-        bitmagnet_search_query::search(&self.pool, options, &self.build_config, hydrate)
-            .await
-            .map_err(|error| crate::Error::Pg(error.to_string()))
+        let reader = Reader::until(&self.pool, until);
+        Ok(bitmagnet_search_query::search(reader, options, &self.build_config, hydrate).await?)
     }
 }
 
 #[async_trait::async_trait]
 impl PgSearchBackend for PgSearch {
-    async fn torrent_content(&self, request: SearchRequest) -> crate::Result<SearchResult> {
-        self.search(&request.options, request.hydrate).await
+    async fn torrent_content(
+        &self,
+        request: SearchRequest,
+        until: Instant,
+    ) -> crate::Result<SearchResult> {
+        self.search(&request.options, request.hydrate, until).await
     }
 
     async fn candidate_torrent_content(
         &self,
         request: SearchRequest,
+        until: Instant,
     ) -> crate::Result<SearchResult> {
-        bitmagnet_search_query::search_candidates(
-            &self.pool,
+        Ok(bitmagnet_search_query::search_candidates(
+            Reader::until(&self.pool, until),
             &request.options,
             &self.build_config,
             request.hydrate,
         )
-        .await
-        .map_err(|error| crate::Error::Pg(error.to_string()))
+        .await?)
     }
 
     async fn refine_metadata(
         &self,
         ids: &[bitmagnet_model::InfoHash],
+        until: Instant,
     ) -> crate::Result<HashMap<bitmagnet_model::InfoHash, RefineMetadata>> {
         // Candidate composition can preserve duplicate hashes until its final
         // page de-duplication. Metadata is keyed by hash, so probe and account
@@ -300,6 +318,7 @@ impl PgSearchBackend for PgSearch {
             return Ok(HashMap::new());
         }
 
+        let reader = Reader::until(&self.pool, until);
         let requested = bytea_values(&ids);
         // Summary-first: once the 00026 backfill lands, torrent_file_summary
         // carries both the authoritative file_count AND compressed_bytes, so a
@@ -309,7 +328,7 @@ impl PgSearchBackend for PgSearch {
         // dominated the phase. Before that column exists (rolling deploy /
         // pre-backfill), we read file_count alone and route every candidate
         // through the torrents fallback rather than erroring on a missing column.
-        let has_compressed_bytes = self.summary_has_compressed_bytes().await?;
+        let has_compressed_bytes = self.summary_has_compressed_bytes(reader).await?;
         let summary_sql = if has_compressed_bytes {
             SUMMARY_COUNTS_SQL
         } else {
@@ -317,11 +336,10 @@ impl PgSearchBackend for PgSearch {
         };
         let summary_rows = {
             let _timer = self.subphase_timer(PathsearchPhase::RefineMetadataSummary);
-            sqlx::query(summary_sql)
-                .bind(&requested)
-                .fetch_all(&self.pool)
+            reader
+                .fetch_all(sqlx::query(summary_sql).bind(&requested))
                 .await
-                .map_err(|error| crate::Error::Pg(error.to_string()))?
+                .map_err(read_error)?
         };
 
         let summary_row_count = summary_rows.len();
@@ -333,14 +351,9 @@ impl PgSearchBackend for PgSearch {
         let mut covered = HashSet::with_capacity(summary_row_count);
         let mut null_bytes_count = 0_usize;
         for row in summary_rows {
-            let raw: Vec<u8> = row
-                .try_get("info_hash")
-                .map_err(|error| crate::Error::Pg(error.to_string()))?;
-            let info_hash = bitmagnet_model::InfoHash::from_slice(&raw)
-                .map_err(|error| crate::Error::Pg(error.to_string()))?;
-            let count: i64 = row
-                .try_get("file_count")
-                .map_err(|error| crate::Error::Pg(error.to_string()))?;
+            let raw: Vec<u8> = row.try_get("info_hash").map_err(pg_error)?;
+            let info_hash = bitmagnet_model::InfoHash::from_slice(&raw).map_err(pg_error)?;
+            let count: i64 = row.try_get("file_count").map_err(pg_error)?;
             let compressed_bytes = if has_compressed_bytes {
                 try_get_compressed_bytes(&row, info_hash)?
             } else {
@@ -410,22 +423,16 @@ impl PgSearchBackend for PgSearch {
         let miss_values = bytea_values(&misses);
         let torrent_rows = {
             let _timer = self.subphase_timer(PathsearchPhase::RefineMetadataTorrents);
-            sqlx::query(TORRENT_REFINE_METADATA_SQL)
-                .bind(&miss_values)
-                .fetch_all(&self.pool)
+            reader
+                .fetch_all(sqlx::query(TORRENT_REFINE_METADATA_SQL).bind(&miss_values))
                 .await
-                .map_err(|error| crate::Error::Pg(error.to_string()))?
+                .map_err(read_error)?
         };
 
         for row in torrent_rows {
-            let raw: Vec<u8> = row
-                .try_get("info_hash")
-                .map_err(|error| crate::Error::Pg(error.to_string()))?;
-            let info_hash = bitmagnet_model::InfoHash::from_slice(&raw)
-                .map_err(|error| crate::Error::Pg(error.to_string()))?;
-            let count: Option<i64> = row
-                .try_get("file_count")
-                .map_err(|error| crate::Error::Pg(error.to_string()))?;
+            let raw: Vec<u8> = row.try_get("info_hash").map_err(pg_error)?;
+            let info_hash = bitmagnet_model::InfoHash::from_slice(&raw).map_err(pg_error)?;
+            let count: Option<i64> = row.try_get("file_count").map_err(pg_error)?;
             let compressed_bytes = try_get_compressed_bytes(&row, info_hash)?;
             // Precedence: summary file_count wins where present; torrents fills a
             // missing count. compressed_bytes is NULL on a covered summary hit, so
@@ -441,15 +448,31 @@ impl PgSearchBackend for PgSearch {
         Ok(metadata)
     }
 
-    async fn refined_aggregations(&self, request: SearchRequest) -> crate::Result<Aggregations> {
-        bitmagnet_search_query::fetch_aggregations_grouped_for_candidates(
-            &self.pool,
-            &request.options,
-            &self.build_config,
-            Utc::now(),
+    async fn refined_aggregations(
+        &self,
+        request: SearchRequest,
+        until: Instant,
+    ) -> crate::Result<Aggregations> {
+        Ok(
+            bitmagnet_search_query::fetch_aggregations_grouped_for_candidates(
+                Reader::until(&self.pool, until),
+                &request.options,
+                &self.build_config,
+                Utc::now(),
+            )
+            .await?,
         )
-        .await
-        .map_err(|error| crate::Error::Pg(error.to_string()))
+    }
+}
+
+fn pg_error(error: impl std::fmt::Display) -> crate::Error {
+    crate::Error::Pg(error.to_string())
+}
+
+fn read_error(error: ReadError) -> crate::Error {
+    match error {
+        ReadError::TimedOut => crate::Error::TimedOut,
+        ReadError::Database(error) => pg_error(error),
     }
 }
 
@@ -481,9 +504,7 @@ fn try_get_compressed_bytes(
     row: &sqlx::postgres::PgRow,
     info_hash: bitmagnet_model::InfoHash,
 ) -> crate::Result<Option<u64>> {
-    let compressed_bytes: Option<i64> = row
-        .try_get("compressed_bytes")
-        .map_err(|error| crate::Error::Pg(error.to_string()))?;
+    let compressed_bytes: Option<i64> = row.try_get("compressed_bytes").map_err(pg_error)?;
     compressed_bytes
         .map(|bytes| {
             u64::try_from(bytes).map_err(|_| {
@@ -636,7 +657,10 @@ mod tests {
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
             .expect("lazy test DSN");
         let backend = PgSearch::new(pool, SearchBuildConfig::default());
-        assert_eq!(backend.refine_metadata(&[]).await.unwrap(), HashMap::new());
+        assert_eq!(
+            backend.refine_metadata(&[], Instant::now()).await.unwrap(),
+            HashMap::new()
+        );
     }
 
     #[tokio::test]

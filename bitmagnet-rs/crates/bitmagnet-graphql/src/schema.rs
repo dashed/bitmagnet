@@ -231,6 +231,7 @@ mod tests {
     use super::{build_runtime_schema, build_runtime_search_schema, build_schema};
     use crate::health::RuntimeConfig;
     use crate::schema::search::{self, SearchRequest, SearchResult, SearchRuntime};
+    use bitmagnet_service::times::SearchTimes;
 
     struct FakeSearchRuntime {
         called: Arc<AtomicBool>,
@@ -238,9 +239,14 @@ mod tests {
 
     #[async_trait]
     impl SearchRuntime for FakeSearchRuntime {
+        fn times(&self) -> SearchTimes {
+            SearchTimes::DEFAULT
+        }
+
         async fn pg_torrent_content(
             &self,
             _request: SearchRequest,
+            _until: tokio::time::Instant,
         ) -> search::Result<SearchResult> {
             self.called.store(true, Ordering::Relaxed);
             Ok(SearchResult {

@@ -14,6 +14,10 @@ use bitmagnet_model::{
     BlobFile, Content, ContentType, InfoHash, Torrent, TorrentContent, UnixMicros,
 };
 use bitmagnet_proto::v1::SortBy;
+pub use bitmagnet_search_serve::{Missing, PathAnswer, Reason};
+use tokio::time::Instant;
+
+use crate::times::SearchTimes;
 
 /// Errors crossing the search integration seam.
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +28,12 @@ pub enum Error {
     /// A backend rejected a request.
     #[error("{0}")]
     Backend(String),
+    /// Too many searches at once.
+    #[error("too many searches at once")]
+    Busy,
+    /// The time was over, and there is nothing to show for it.
+    #[error("the search reached its time limit")]
+    TimedOut,
 }
 
 /// Result alias for search runtime operations.
@@ -532,8 +542,15 @@ pub struct FilePathTypeaheadRequest {
 /// Resolver-callable runtime contract.
 #[async_trait::async_trait]
 pub trait SearchRuntime: Send + Sync {
+    /// How long one search may take. There is no default, so that no server is without a limit.
+    fn times(&self) -> SearchTimes;
+
     /// Execute the authoritative plain PostgreSQL search path.
-    async fn pg_torrent_content(&self, _request: SearchRequest) -> Result<SearchResult> {
+    async fn pg_torrent_content(
+        &self,
+        _request: SearchRequest,
+        _until: Instant,
+    ) -> Result<SearchResult> {
         Err(Error::NotConfigured("PostgreSQL torrent-content search"))
     }
 
@@ -545,8 +562,8 @@ pub trait SearchRuntime: Send + Sync {
         _limit: u32,
         _offset: u32,
         _sorts: Vec<SortBy>,
-    ) -> Result<(SearchResult, bool)> {
-        Ok((SearchResult::default(), false))
+    ) -> Result<PathAnswer<SearchResult>> {
+        Ok(PathAnswer::Unsuited)
     }
 
     /// Attempt collapsed-path composition.
@@ -589,7 +606,11 @@ pub trait SearchRuntime: Send + Sync {
     }
 
     /// Execute the L2 file-search fallback.
-    async fn file_search(&self, _request: FileSearchRequest) -> Result<FileRowsResult> {
+    async fn file_search(
+        &self,
+        _request: FileSearchRequest,
+        _until: Instant,
+    ) -> Result<FileRowsResult> {
         Err(Error::NotConfigured("L2 file search"))
     }
 
@@ -643,7 +664,11 @@ pub trait SearchRuntime: Send + Sync {
 struct DisabledSearchRuntime;
 
 #[async_trait::async_trait]
-impl SearchRuntime for DisabledSearchRuntime {}
+impl SearchRuntime for DisabledSearchRuntime {
+    fn times(&self) -> SearchTimes {
+        SearchTimes::default()
+    }
+}
 
 /// Cloneable async-graphql data wrapper around the runtime trait object.
 #[derive(Clone)]

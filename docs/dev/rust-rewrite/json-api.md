@@ -81,10 +81,16 @@ for its own search. Each backend searches at most once for a request.
 | PostgreSQL's own search fails                                             | error `unavailable`                                            |
 | PostgreSQL's own search takes too long                                    | error `timed_out`                                              |
 
-What the Rust code does today instead:
+A search has 20 seconds, 8 of them for its part with the index. Both are settings, and a server does
+not start without a limit. Each statement tells PostgreSQL how much time is left, so a query ends with
+its search, and also when the client leaves. The index may be 120 seconds behind: its follower reads
+every 5 seconds and saves a watermark that is 30 seconds old, so about 36 seconds is normal.
 
-- With no turn in time, and with no row in time, the client gets an empty page and no error. Go does the
-  same on purpose, so that a broad search does not also make PostgreSQL search. The error keeps that.
-- PostgreSQL's own search has no time limit, and it goes on after the client has left.
-- The age of the index is not checked unless `SEARCH_PATHSEARCH_MAX_WATERMARK_LAG` is set.
-- When the index fails, Rust lets PostgreSQL search. Go returns the error.
+The Rust GraphQL server uses the same code. It differs from Go in this:
+
+- Go answers with an empty page when a search gets no turn, or no row in time. Rust answers with an
+  error. In both, PostgreSQL is not asked to search as well.
+- Go returns the error of a failing index. Rust lets PostgreSQL search.
+- Go has no time limit for PostgreSQL's own search.
+- Go checks how far the index is behind only if `SEARCH_PATHSEARCH_MAX_WATERMARK_LAG` is set. Rust
+  checks by default, and an index that does not say how far it is counts as too far behind.

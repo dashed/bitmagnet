@@ -9,4 +9,5 @@ pub mod lane_s;
 pub mod present;
 pub mod runtime;
 pub mod search;
+pub mod times;
 pub mod torrents;

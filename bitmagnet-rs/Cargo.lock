@@ -1322,6 +1322,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bitmagnet-common",
+ "bitmagnet-db",
  "bitmagnet-model",
  "bitmagnet-proto",
  "bitmagnet-search-query",

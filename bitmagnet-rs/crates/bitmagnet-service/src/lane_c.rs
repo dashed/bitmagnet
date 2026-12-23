@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bitmagnet_search_serve as lane_c;
+use tokio::time::Instant;
 
 use super::lane_s::{
     from_lane_s_search_result, from_lane_s_search_result_item, to_lane_s_hydrate_options,
@@ -11,9 +12,10 @@ use super::lane_s::{
 };
 use super::search::{
     self, FileFacetsRequest, FileFacetsResult, FilePathTypeaheadRequest, FileRow, FileRowsResult,
-    FileSearchRequest, Filters, PathGroup, QueryOptions, SearchRequest, SearchResult,
+    FileSearchRequest, Filters, PathAnswer, PathGroup, QueryOptions, SearchRequest, SearchResult,
     SearchRuntime,
 };
+use super::times::SearchTimes;
 
 /// GraphQL runtime decorator that delegates L3/L1 routes to Lane C and keeps
 /// PostgreSQL/L2 operations on its underlying runtime.
@@ -42,8 +44,16 @@ impl LaneCSearchRuntime {
 
 #[async_trait]
 impl SearchRuntime for LaneCSearchRuntime {
-    async fn pg_torrent_content(&self, request: SearchRequest) -> search::Result<SearchResult> {
-        self.base.pg_torrent_content(request).await
+    fn times(&self) -> SearchTimes {
+        self.base.times()
+    }
+
+    async fn pg_torrent_content(
+        &self,
+        request: SearchRequest,
+        until: Instant,
+    ) -> search::Result<SearchResult> {
+        self.base.pg_torrent_content(request, until).await
     }
 
     async fn torrent_content(
@@ -53,8 +63,8 @@ impl SearchRuntime for LaneCSearchRuntime {
         limit: u32,
         offset: u32,
         sorts: Vec<bitmagnet_proto::v1::SortBy>,
-    ) -> search::Result<(SearchResult, bool)> {
-        let (result, served) = self
+    ) -> search::Result<PathAnswer<SearchResult>> {
+        let answer = self
             .lane_c
             .torrent_content(
                 to_lane_c_filters(filters),
@@ -65,7 +75,7 @@ impl SearchRuntime for LaneCSearchRuntime {
             )
             .await
             .map_err(lane_c_error)?;
-        Ok((from_lane_s_search_result(result), served))
+        Ok(answer.map(from_lane_s_search_result))
     }
 
     async fn collapse_paths(
@@ -146,8 +156,12 @@ impl SearchRuntime for LaneCSearchRuntime {
             .map_err(lane_c_error)
     }
 
-    async fn file_search(&self, request: FileSearchRequest) -> search::Result<FileRowsResult> {
-        self.base.file_search(request).await
+    async fn file_search(
+        &self,
+        request: FileSearchRequest,
+        until: Instant,
+    ) -> search::Result<FileRowsResult> {
+        self.base.file_search(request, until).await
     }
 
     async fn file_search_facets(
@@ -242,7 +256,11 @@ fn from_lane_c_file_rows(result: lane_c::FileRowsResult) -> FileRowsResult {
 }
 
 fn lane_c_error(error: lane_c::Error) -> search::Error {
-    search::Error::Backend(error.to_string())
+    match error {
+        lane_c::Error::Busy => search::Error::Busy,
+        lane_c::Error::TimedOut => search::Error::TimedOut,
+        error => search::Error::Backend(error.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -252,12 +270,17 @@ mod tests {
     use bitmagnet_model::{BlobFile, InfoHash};
 
     use super::*;
+    use crate::search::Missing;
 
     #[derive(Default)]
     struct BaseRuntime;
 
     #[async_trait]
     impl SearchRuntime for BaseRuntime {
+        fn times(&self) -> SearchTimes {
+            SearchTimes::DEFAULT
+        }
+
         fn features(&self) -> search::SearchFeatures {
             search::SearchFeatures {
                 file_search_enabled: true,
@@ -289,7 +312,7 @@ mod tests {
             limit: u32,
             offset: u32,
             _sorts: Vec<bitmagnet_proto::v1::SortBy>,
-        ) -> lane_c::Result<(lane_c::SearchResult, bool)> {
+        ) -> lane_c::Result<PathAnswer<lane_c::SearchResult>> {
             self.calls.lock().expect("calls lock").push("torrent");
             if self.fail_torrent {
                 return Err(lane_c::Error::Other("boom".to_owned()));
@@ -305,16 +328,16 @@ mod tests {
                 extension: "mkv".to_owned(),
                 size: 99,
             });
-            Ok((
-                lane_c::SearchResult {
+            Ok(PathAnswer::Served {
+                result: lane_c::SearchResult {
                     total_count: 1,
                     total_count_is_estimate: false,
                     has_next_page: false,
                     items: vec![item],
                     aggregations: lane_c::Aggregations::new(),
                 },
-                true,
-            ))
+                missing: [Missing::Facets].into(),
+            })
         }
 
         async fn collapse_paths(
@@ -506,11 +529,14 @@ mod tests {
             max_size: 100,
         };
 
-        let (result, served) = runtime
+        let answer = runtime
             .torrent_content(filters.clone(), local_query_options(), 11, 3, Vec::new())
             .await
             .expect("torrent route");
-        assert!(served);
+        let PathAnswer::Served { result, missing } = answer else {
+            panic!("not served: {answer:?}");
+        };
+        assert_eq!(missing, [Missing::Facets].into());
         assert_eq!(result.total_count, 1);
         assert_eq!(result.items[0].refine_files[0].path, "dir/torrent.mkv");
 

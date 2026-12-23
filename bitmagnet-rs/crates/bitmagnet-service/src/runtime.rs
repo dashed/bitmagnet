@@ -10,6 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bitmagnet_model::InfoHash;
 use bitmagnet_search_query as lane_s_query;
+use tokio::time::{timeout_at, Instant};
 
 use super::file_search_client::{FileSearchClientError, L2FileRowsResult, L2FileSearchBackend};
 use super::lane_s::{
@@ -21,6 +22,7 @@ use super::search::{
     FileSearchRequest, SearchBuildConfig, SearchFeatures, SearchRequest, SearchResult,
     SearchRuntime,
 };
+use super::times::SearchTimes;
 
 /// Errors while adapting PG/L2 results to the GraphQL runtime.
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +44,7 @@ pub struct PgL2SearchRuntime {
     l2: Arc<dyn L2FileSearchBackend>,
     features: SearchFeatures,
     build_config: SearchBuildConfig,
+    times: SearchTimes,
 }
 
 impl PgL2SearchRuntime {
@@ -52,12 +55,14 @@ impl PgL2SearchRuntime {
         l2: Arc<dyn L2FileSearchBackend>,
         features: SearchFeatures,
         build_config: SearchBuildConfig,
+        times: SearchTimes,
     ) -> Self {
         Self {
             lane_s,
             l2,
             features,
             build_config,
+            times,
         }
     }
 
@@ -68,12 +73,19 @@ impl PgL2SearchRuntime {
         l2: L,
         features: SearchFeatures,
         build_config: SearchBuildConfig,
+        times: SearchTimes,
     ) -> Self
     where
         S: LaneSSearchBackend + 'static,
         L: L2FileSearchBackend + 'static,
     {
-        Self::new(Arc::new(lane_s), Arc::new(l2), features, build_config)
+        Self::new(
+            Arc::new(lane_s),
+            Arc::new(l2),
+            features,
+            build_config,
+            times,
+        )
     }
 
     /// Borrow the Lane-S backend for a larger composition root.
@@ -91,45 +103,63 @@ impl PgL2SearchRuntime {
 
 #[async_trait]
 impl SearchRuntime for PgL2SearchRuntime {
-    async fn pg_torrent_content(&self, request: SearchRequest) -> search::Result<SearchResult> {
+    fn times(&self) -> SearchTimes {
+        self.times
+    }
+
+    async fn pg_torrent_content(
+        &self,
+        request: SearchRequest,
+        until: Instant,
+    ) -> search::Result<SearchResult> {
         let result = self
             .lane_s
             .search(
                 to_lane_s_search_options(request.options),
                 to_lane_s_build_config(request.build),
                 to_lane_s_hydrate_options(request.hydrate),
+                until,
             )
             .await
-            .map_err(runtime_error)?;
+            .map_err(RuntimeAdapterError::from)?;
         Ok(from_lane_s_search_result(result))
     }
 
-    async fn file_search(&self, request: FileSearchRequest) -> search::Result<FileRowsResult> {
-        let rows = self
-            .l2
-            .search_files(&request)
-            .await
-            .map_err(runtime_error)?;
-        hydrate_l2_file_rows(self.lane_s.as_ref(), rows, self.build_config)
-            .await
-            .map_err(runtime_error)
+    async fn file_search(
+        &self,
+        request: FileSearchRequest,
+        until: Instant,
+    ) -> search::Result<FileRowsResult> {
+        let rows = async {
+            let rows = self.l2.search_files(&request).await?;
+            hydrate_l2_file_rows(self.lane_s.as_ref(), rows, self.build_config, until).await
+        };
+        match timeout_at(until, rows).await {
+            Ok(rows) => Ok(rows?),
+            Err(_) => Err(search::Error::TimedOut),
+        }
     }
 
     async fn file_search_facets(
         &self,
         request: FileFacetsRequest,
     ) -> search::Result<FileFacetsResult> {
-        self.l2.facets(&request).await.map_err(runtime_error)
+        Ok(self
+            .l2
+            .facets(&request)
+            .await
+            .map_err(RuntimeAdapterError::from)?)
     }
 
     async fn file_path_typeahead(
         &self,
         request: FilePathTypeaheadRequest,
     ) -> search::Result<Vec<String>> {
-        self.l2
+        Ok(self
+            .l2
             .path_typeahead(&request)
             .await
-            .map_err(runtime_error)
+            .map_err(RuntimeAdapterError::from)?)
     }
 
     fn features(&self) -> SearchFeatures {
@@ -147,6 +177,7 @@ pub async fn hydrate_l2_file_rows(
     lane_s: &dyn LaneSSearchBackend,
     result: L2FileRowsResult,
     build_config: SearchBuildConfig,
+    until: Instant,
 ) -> std::result::Result<FileRowsResult, RuntimeAdapterError> {
     if result.hits.is_empty() {
         return Ok(FileRowsResult {
@@ -186,6 +217,7 @@ pub async fn hydrate_l2_file_rows(
                 files_data: false,
                 max_files_data_bytes: None,
             },
+            until,
         )
         .await?;
 
@@ -223,8 +255,15 @@ pub async fn hydrate_l2_file_rows(
     })
 }
 
-fn runtime_error(error: impl std::fmt::Display) -> search::Error {
-    search::Error::Backend(error.to_string())
+impl From<RuntimeAdapterError> for search::Error {
+    fn from(error: RuntimeAdapterError) -> Self {
+        match error {
+            RuntimeAdapterError::LaneS(LaneSBackendError::Search(
+                lane_s_query::SearchQueryError::TimedOut,
+            )) => Self::TimedOut,
+            error => Self::Backend(error.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -264,6 +303,7 @@ mod tests {
             options: lane_s_query::SearchOptions,
             config: lane_s_query::SearchBuildConfig,
             hydrate: lane_s_query::HydrateOptions,
+            _until: Instant,
         ) -> super::super::lane_s::Result<lane_s_query::SearchResult> {
             self.calls.lock().expect("calls lock").push(LaneSCall {
                 options,
@@ -338,6 +378,7 @@ mod tests {
                 file_extensions_jsonb: true,
                 popularity_sort_default: true,
             },
+            SearchTimes::DEFAULT.deadline(),
         )
         .await
         .expect("hydrate rows");
@@ -421,6 +462,7 @@ mod tests {
                 has_next_page: false,
             },
             SearchBuildConfig::default(),
+            SearchTimes::DEFAULT.deadline(),
         )
         .await
         .expect("empty page");
@@ -436,6 +478,7 @@ mod tests {
                 ..L2FileRowsResult::default()
             },
             SearchBuildConfig::default(),
+            SearchTimes::DEFAULT.deadline(),
         )
         .await
         .expect_err("missing identity hydration must fail");

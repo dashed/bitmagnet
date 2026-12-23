@@ -3,6 +3,7 @@
 //! Set `BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL` to a disposable PostgreSQL
 //! database. The test uses one connection and temporary tables only.
 
+use bitmagnet_db::Reader;
 use bitmagnet_model::InfoHash;
 use bitmagnet_search_query::{
     fetch_aggregations, fetch_aggregations_grouped_for_candidates, Criteria, FacetRequest,
@@ -12,9 +13,15 @@ use bitmagnet_search_serve::{PathsearchMetrics, PgSearch, PgSearchBackend, Searc
 use sqlx::postgres::PgPoolOptions;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 
 fn info_hash(byte: u8) -> InfoHash {
     InfoHash::new([byte; bitmagnet_model::INFO_HASH_LEN])
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(60)
 }
 
 fn refine_candidate_count(state: &str) -> u64 {
@@ -104,7 +111,7 @@ async fn refine_metadata_candidate_metrics_are_conservative_across_schemas_and_f
     .expect("insert goose26 fallback rows");
     PgSearch::new(pool, SearchBuildConfig::default())
         .with_metrics(metrics.clone())
-        .refine_metadata(&[covered, null_bytes, covered, missing, null_bytes])
+        .refine_metadata(&[covered, null_bytes, covered, missing, null_bytes], soon())
         .await
         .expect("read duplicate-bearing goose26 metadata");
     assert_refine_candidate_counts([3, 2, 1, 1, 1, 0, 2]);
@@ -148,7 +155,7 @@ async fn refine_metadata_candidate_metrics_are_conservative_across_schemas_and_f
     .expect("insert pre-00026 fallback rows");
     PgSearch::new(pool, SearchBuildConfig::default())
         .with_metrics(metrics.clone())
-        .refine_metadata(&[summary, absent, summary])
+        .refine_metadata(&[summary, absent, summary], soon())
         .await
         .expect("read duplicate-bearing pre-00026 metadata");
     assert_refine_candidate_counts([5, 3, 1, 2, 1, 1, 4]);
@@ -184,7 +191,7 @@ async fn refine_metadata_candidate_metrics_are_conservative_across_schemas_and_f
     .expect("insert failed-fallback summary");
     let error = PgSearch::new(pool, SearchBuildConfig::default())
         .with_metrics(metrics)
-        .refine_metadata(&[failed, failed])
+        .refine_metadata(&[failed, failed], soon())
         .await
         .expect_err("incompatible torrents relation must fail fallback");
     assert!(error.to_string().contains("files_count"));
@@ -255,7 +262,7 @@ async fn refine_metadata_prefers_summary_and_falls_back_only_for_misses() {
     .expect("insert torrents rows");
 
     let metadata = PgSearch::new(pool, SearchBuildConfig::default())
-        .refine_metadata(&[covered, null_bytes, no_summary, unknown])
+        .refine_metadata(&[covered, null_bytes, no_summary, unknown], soon())
         .await
         .expect("read summary-first refine metadata");
 
@@ -330,7 +337,7 @@ async fn refine_metadata_skips_torrents_probe_when_fully_covered() {
     .expect("insert covered summary rows");
 
     let metadata = PgSearch::new(pool, SearchBuildConfig::default())
-        .refine_metadata(&[a, b])
+        .refine_metadata(&[a, b], soon())
         .await
         .expect("fully covered set must not query the (absent) torrents relation");
 
@@ -398,7 +405,7 @@ async fn refine_metadata_falls_back_when_summary_lacks_compressed_bytes_column()
     .expect("insert torrents rows");
 
     let metadata = PgSearch::new(pool, SearchBuildConfig::default())
-        .refine_metadata(&[has_summary, no_summary])
+        .refine_metadata(&[has_summary, no_summary], soon())
         .await
         .expect("pre-00026 schema must serve via the torrents fallback, not error");
 
@@ -484,12 +491,18 @@ async fn grouped_aggregations_match_per_value_on_scalar_facets() {
     let parity = |options: SearchOptions| {
         let pool = pool.clone();
         async move {
-            let per_value = fetch_aggregations(&pool, &options, &config, now)
-                .await
-                .expect("per-value aggregations");
-            let grouped = fetch_aggregations_grouped_for_candidates(&pool, &options, &config, now)
-                .await
-                .expect("grouped aggregations");
+            let per_value =
+                fetch_aggregations(Reader::without_limit(&pool), &options, &config, now)
+                    .await
+                    .expect("per-value aggregations");
+            let grouped = fetch_aggregations_grouped_for_candidates(
+                Reader::without_limit(&pool),
+                &options,
+                &config,
+                now,
+            )
+            .await
+            .expect("grouped aggregations");
             assert_eq!(
                 grouped, per_value,
                 "grouped fast path must equal the per-value map byte-for-byte"

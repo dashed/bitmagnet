@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use bitmagnet_search_query as lane_s;
+use tokio::time::Instant;
 
 use super::search as local;
 
@@ -26,12 +27,13 @@ pub type Result<T> = std::result::Result<T, LaneSBackendError>;
 /// PostgreSQL.
 #[async_trait]
 pub trait LaneSSearchBackend: Send + Sync {
-    /// Execute one complete Lane-S search.
+    /// Execute one complete Lane-S search, which ends at `until` at the latest.
     async fn search(
         &self,
         options: lane_s::SearchOptions,
         config: lane_s::SearchBuildConfig,
         hydrate: lane_s::HydrateOptions,
+        until: Instant,
     ) -> Result<lane_s::SearchResult>;
 }
 
@@ -62,8 +64,10 @@ impl LaneSSearchBackend for SqlxLaneSSearchBackend {
         options: lane_s::SearchOptions,
         config: lane_s::SearchBuildConfig,
         hydrate: lane_s::HydrateOptions,
+        until: Instant,
     ) -> Result<lane_s::SearchResult> {
-        Ok(lane_s::search(&self.pool, &options, &config, hydrate).await?)
+        let reader = lane_s::Reader::until(&self.pool, until);
+        Ok(lane_s::search(reader, &options, &config, hydrate).await?)
     }
 }
 

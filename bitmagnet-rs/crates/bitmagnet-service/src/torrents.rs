@@ -1,11 +1,14 @@
 //! Torrent search: which backend answers, and with what request.
 
+use std::collections::BTreeSet;
+
 use bitmagnet_search_query::file_type_extensions;
+use tokio::time::{timeout_at, Instant};
 
 use crate::search::{
-    Criteria, FacetRequest, Filters, HydrateOptions, OrderDirection, QueryOptions, Result,
-    SearchBuildConfig, SearchOptions, SearchRequest, SearchResult, SearchRuntime,
-    TorrentContentFacet, TorrentContentOrder, TorrentContentOrderField,
+    Criteria, Error, FacetRequest, Filters, HydrateOptions, Missing, OrderDirection, PathAnswer,
+    QueryOptions, Reason, Result, SearchBuildConfig, SearchOptions, SearchRequest, SearchResult,
+    SearchRuntime, TorrentContentFacet, TorrentContentOrder, TorrentContentOrderField,
 };
 
 /// The page size of a request that names none.
@@ -114,26 +117,64 @@ impl TorrentQuery {
     }
 }
 
-/// Answers one torrent search. With `keep_files`, an item from the path index has the files that
-/// were read for it.
+/// The backend that answered a torrent search, and what its answer can lack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// The path index, and PostgreSQL for the torrents that it named.
+    PathIndex {
+        /// What there was no time or no memory for.
+        missing: BTreeSet<Missing>,
+    },
+    /// PostgreSQL alone.
+    PostgreSql {
+        /// Why the path index did not answer, if this search could have used it. PostgreSQL finds
+        /// less: it knows the names of a torrent's files only up to a size limit, and matches
+        /// whole words. So an empty page here does not mean that there is nothing.
+        fallback: Option<Reason>,
+    },
+}
+
+/// The answer to one torrent search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TorrentAnswer {
+    /// The page, the count and the facets.
+    pub result: SearchResult,
+    /// Where they come from.
+    pub source: Source,
+}
+
+/// Answers one torrent search, within the runtime's time limit. With `keep_files`, an item from
+/// the path index has the files that were read for it.
+///
+/// The path index answers if it can. Otherwise PostgreSQL searches in the time that is left, and
+/// the answer says why. When the index found torrents and there was no turn or no time to read one
+/// of them, the search ends with an error: a second search would only add to the load.
 ///
 /// # Errors
 ///
-/// What the backend that ran reports.
+/// What the backend that ran reports, and [`Error::TimedOut`] at the limit.
 pub async fn search_torrents(
     runtime: &dyn SearchRuntime,
     query: TorrentQuery,
     keep_files: bool,
-) -> Result<SearchResult> {
+) -> Result<TorrentAnswer> {
+    let until = runtime.times().deadline();
     let mut plan = query.plan(runtime.search_build_config());
     plan.composer.retain_refine_files = keep_files;
 
-    if runtime.typeahead_enabled()
-        && plan.suits_path_index
-        && runtime.eligible(&plan.filters.query)
-        && runtime.healthy()
-    {
-        let (result, served) = runtime
+    timeout_at(until, route(runtime, plan, until))
+        .await
+        .unwrap_or(Err(Error::TimedOut))
+}
+
+async fn route(
+    runtime: &dyn SearchRuntime,
+    plan: SearchPlan,
+    until: Instant,
+) -> Result<TorrentAnswer> {
+    let mut fallback = None;
+    if runtime.typeahead_enabled() && plan.suits_path_index {
+        let answer = runtime
             .torrent_content(
                 plan.filters,
                 plan.composer,
@@ -142,12 +183,22 @@ pub async fn search_torrents(
                 Vec::new(),
             )
             .await?;
-        if served {
-            return Ok(result);
-        }
+        fallback = match answer {
+            PathAnswer::Served { result, missing } => {
+                return Ok(TorrentAnswer {
+                    result,
+                    source: Source::PathIndex { missing },
+                });
+            }
+            PathAnswer::Unsuited => None,
+            PathAnswer::Declined(reason) => Some(reason),
+        };
     }
 
-    runtime.pg_torrent_content(plan.pg).await
+    Ok(TorrentAnswer {
+        result: runtime.pg_torrent_content(plan.pg, until).await?,
+        source: Source::PostgreSql { fallback },
+    })
 }
 
 /// The extensions of the file types that the query keeps.

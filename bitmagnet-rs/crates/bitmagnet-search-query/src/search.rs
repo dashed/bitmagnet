@@ -12,8 +12,8 @@ use crate::query::{
 };
 use crate::result::SearchResult;
 use crate::{SearchBuildConfig, SearchOptions};
+use bitmagnet_db::Reader;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OrderClause {
@@ -41,7 +41,7 @@ pub fn build_search_query(
 /// facet queries. `has_next_page` uses Go's `limit + 1` over-fetch and removes
 /// the sentinel row before returning the hydrated page.
 pub async fn search(
-    pool: &PgPool,
+    reader: Reader<'_>,
     options: &SearchOptions,
     config: &SearchBuildConfig,
     hydrate: HydrateOptions,
@@ -58,13 +58,13 @@ pub async fn search(
         if options.limit == Some(0) && !options.has_next_page {
             Ok(Vec::new())
         } else {
-            membership.fetch_with(pool, hydrate).await
+            membership.fetch_with(reader, hydrate).await
         }
     };
 
     let total_count = async {
         if options.total_count {
-            fetch_total_count(pool, options, config, now).await
+            fetch_total_count(reader, options, config, now).await
         } else {
             Ok((0, false))
         }
@@ -73,7 +73,7 @@ pub async fn search(
     let (mut items, (total_count, total_count_is_estimate), aggregations) = futures::try_join!(
         items,
         total_count,
-        fetch_aggregations(pool, options, config, now),
+        fetch_aggregations(reader, options, config, now),
     )?;
 
     let has_next_page = options.limit.is_some_and(|limit| {
@@ -102,14 +102,14 @@ pub async fn search(
 /// fail-closed prevents this optimized path from silently skipping requested
 /// count, page, or facet work.
 pub async fn search_candidates(
-    pool: &PgPool,
+    reader: Reader<'_>,
     options: &SearchOptions,
     config: &SearchBuildConfig,
     hydrate: HydrateOptions,
 ) -> Result<SearchResult> {
     validate_candidate_options(options)?;
     let membership = build_search_query_at(options, config, Utc::now())?;
-    let items = membership.fetch_candidates_with(pool, hydrate).await?;
+    let items = membership.fetch_candidates_with(reader, hydrate).await?;
     Ok(SearchResult {
         total_count: 0,
         total_count_is_estimate: false,

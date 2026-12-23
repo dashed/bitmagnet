@@ -22,6 +22,7 @@ use bitmagnet_graphql::{
     admit_pg, build_runtime_search_schema, DisabledFileSearchBackend, PgAdmissionError,
     PgL2SearchRuntime, RuntimeConfig, SearchRuntime, SqlxLaneSSearchBackend,
 };
+use bitmagnet_service::times::SearchTimes;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
 
@@ -80,6 +81,7 @@ async fn full_router_uses_one_exact_reader_without_mutation() {
         DisabledFileSearchBackend,
         SearchFeatures::default(),
         SearchBuildConfig::default(),
+        SearchTimes::DEFAULT,
     ));
     let schema = build_runtime_search_schema(
         "full-reader-pg".to_owned(),

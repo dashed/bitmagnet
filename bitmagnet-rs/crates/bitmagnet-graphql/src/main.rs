@@ -16,6 +16,7 @@ use axum::response::{Html, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bitmagnet_db::PgPool;
+use bitmagnet_service::times::SearchTimes;
 use clap::{Args as ClapArgs, Parser};
 use serde::Serialize;
 use tracing::{info, warn};
@@ -340,11 +341,11 @@ struct SearchArgs {
     )]
     pathsearch_health_interval: Duration,
 
-    /// Maximum accepted L3 watermark lag; zero disables the lag gate.
+    /// Maximum accepted L3 watermark lag; zero disables the lag gate. Go's default is zero.
     #[arg(
         long,
         env = "SEARCH_PATHSEARCH_MAX_WATERMARK_LAG",
-        default_value = "0",
+        default_value = "120s",
         value_parser = parse_go_duration
     )]
     pathsearch_max_watermark_lag: Duration,
@@ -405,7 +406,17 @@ struct SearchArgs {
     )]
     pathsearch_retained_byte_budget: u64,
 
-    /// End-to-end L3 candidate plus exact-refine deadline.
+    /// How long one search may take, with all that it asks PostgreSQL and the indexes.
+    #[arg(
+        long,
+        env = "SEARCH_TIME_LIMIT",
+        default_value = "20s",
+        value_parser = parse_go_duration
+    )]
+    search_time_limit: Duration,
+
+    /// End-to-end L3 candidate plus exact-refine deadline. It is a part of the time of the search,
+    /// so it must be shorter; zero uses the default.
     #[arg(
         long,
         env = "SEARCH_PATHSEARCH_ROUTE_TIMEOUT",
@@ -422,7 +433,7 @@ struct SearchArgs {
     )]
     pathsearch_max_concurrent_refines: i32,
 
-    /// Time a blob-decode refine waits for a concurrency slot.
+    /// Time a blob-decode refine waits for a concurrency slot; zero waits until the route deadline.
     #[arg(
         long,
         env = "SEARCH_PATHSEARCH_SLOT_WAIT",
@@ -553,11 +564,19 @@ fn build_search_runtime(
     } else {
         Arc::new(bitmagnet_graphql::DisabledFileSearchBackend)
     };
+    let route_timeout = if args.pathsearch_route_timeout.is_zero() {
+        SearchTimes::DEFAULT.index()
+    } else {
+        args.pathsearch_route_timeout
+    };
+    let times = SearchTimes::new(args.search_time_limit, route_timeout)
+        .context("SEARCH_TIME_LIMIT and SEARCH_PATHSEARCH_ROUTE_TIMEOUT")?;
     let base: Arc<dyn SearchRuntime> = Arc::new(bitmagnet_graphql::PgL2SearchRuntime::new(
         lane_s,
         l2,
         features,
         build_config,
+        times,
     ));
 
     let (lane_c, pathsearch_health_poller): (
@@ -579,10 +598,10 @@ fn build_search_runtime(
             max_refine_decompressed_bytes: args.pathsearch_max_refine_decompressed_bytes,
             refine_decoded_byte_budget: args.pathsearch_refine_decoded_byte_budget,
             retained_byte_budget: args.pathsearch_retained_byte_budget,
-            route_timeout: args.pathsearch_route_timeout,
+            route_timeout: times.index(),
             max_concurrent_refines: usize::try_from(args.pathsearch_max_concurrent_refines)
                 .unwrap_or(0),
-            slot_wait: args.pathsearch_slot_wait,
+            slot_wait: (!args.pathsearch_slot_wait.is_zero()).then_some(args.pathsearch_slot_wait),
         };
         let normalized = composer_config.normalized();
         anyhow::ensure!(
@@ -641,7 +660,8 @@ fn build_search_runtime(
             health_state,
             bitmagnet_search_serve::HealthConfig {
                 interval: health_interval,
-                max_watermark_lag: args.pathsearch_max_watermark_lag,
+                max_watermark_lag: (!args.pathsearch_max_watermark_lag.is_zero())
+                    .then_some(args.pathsearch_max_watermark_lag),
             },
             Some(pathsearch_metrics),
         );
@@ -1303,6 +1323,7 @@ fn parse_go_duration(value: &str) -> Result<Duration, String> {
 
 #[cfg(test)]
 mod tests {
+    use bitmagnet_service::times::SearchTimes;
     use std::ffi::OsString;
     use std::sync::{Arc, Mutex};
 
@@ -1317,7 +1338,7 @@ mod tests {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    const ARGS_ENV_KEYS: [&str; 49] = [
+    const ARGS_ENV_KEYS: [&str; 50] = [
         "LISTEN_ADDR",
         "BITMAGNET_GRAPHQL_EXPECTED_GOOSE_VERSION",
         "BITMAGNET_GRAPHQL_MUTATIONS_ENABLED",
@@ -1361,6 +1382,7 @@ mod tests {
         "SEARCH_PATHSEARCH_ROUTE_TIMEOUT",
         "SEARCH_PATHSEARCH_MAX_CONCURRENT_REFINES",
         "SEARCH_PATHSEARCH_SLOT_WAIT",
+        "SEARCH_TIME_LIMIT",
         "SEARCH_FEATURES_DROP_COMPATIBLE_READS",
         "SEARCH_FEATURES_GATE_FILE_EXTENSIONS_JSONB",
         "SEARCH_FEATURES_POPULARITY_SORT_DEFAULT",
@@ -1515,7 +1537,10 @@ mod tests {
         assert_eq!(defaults.search.pathsearch_max_candidates, 2_000);
         assert_eq!(defaults.search.pathsearch_max_decode_candidates, 200);
         assert_eq!(defaults.search.pathsearch_health_interval.as_secs(), 15);
-        assert!(defaults.search.pathsearch_max_watermark_lag.is_zero());
+        assert_eq!(
+            defaults.search.pathsearch_max_watermark_lag,
+            bitmagnet_search_serve::DEFAULT_MAX_WATERMARK_LAG
+        );
         assert_eq!(defaults.search.pathsearch_max_refine_files, 300_000);
         assert_eq!(defaults.search.pathsearch_refine_file_budget, 300_000);
         assert_eq!(defaults.search.pathsearch_max_chunk_torrents, 1_024);
@@ -1529,7 +1554,13 @@ mod tests {
             134_217_728
         );
         assert_eq!(defaults.search.pathsearch_retained_byte_budget, 67_108_864);
-        assert_eq!(defaults.search.pathsearch_route_timeout.as_secs(), 8);
+        assert_eq!(
+            SearchTimes::new(
+                defaults.search.search_time_limit,
+                defaults.search.pathsearch_route_timeout
+            ),
+            Ok(SearchTimes::DEFAULT)
+        );
         assert_eq!(defaults.search.pathsearch_max_concurrent_refines, 0);
         assert!(defaults.search.pathsearch_slot_wait.is_zero());
         assert!(!defaults.search.features_drop_compatible_reads);
@@ -1875,7 +1906,10 @@ mod tests {
         );
         let error = lifecycle
             .runtime
-            .file_search(bitmagnet_graphql::schema::search::FileSearchRequest::default())
+            .file_search(
+                bitmagnet_graphql::schema::search::FileSearchRequest::default(),
+                SearchTimes::DEFAULT.deadline(),
+            )
             .await
             .expect_err("product-on plus backend-off must fail loud");
         assert!(error.to_string().contains("file search is disabled"));

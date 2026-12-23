@@ -81,6 +81,9 @@ pub use query::{
 pub use result::{SearchResult, SearchResultItem, TorrentSourceInfo};
 pub use search::{build_search_query, search, search_candidates};
 
+// Re-exported so that callers can name where a search reads from.
+pub use bitmagnet_db::Reader;
+
 // Re-exported so Lane T and tests can name these without a direct
 // `bitmagnet-model` dependency.
 pub use bitmagnet_model::{

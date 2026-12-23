@@ -66,10 +66,10 @@ async fn search_with_runtime(
     input: TorrentContentSearchQueryInput,
     include_files: bool,
 ) -> Result<TorrentContentSearchResult> {
-    let result = search_torrents(runtime, torrent_query(&input)?, include_files)
+    let answer = search_torrents(runtime, torrent_query(&input)?, include_files)
         .await
         .map_err(backend_error)?;
-    map_search_result(result, include_files)
+    map_search_result(answer.result, include_files)
 }
 
 pub(super) async fn collapse_paths(
@@ -186,7 +186,11 @@ async fn file_search_with_runtime(
         ));
     }
 
-    let result = runtime.file_search(request).await.map_err(backend_error)?;
+    let until = runtime.times().deadline();
+    let result = runtime
+        .file_search(request, until)
+        .await
+        .map_err(backend_error)?;
     map_file_rows_result(result)
 }
 
@@ -1401,7 +1405,10 @@ mod tests {
 
     use bitmagnet_model::{Content as ModelContent, FilesStatus as ModelFilesStatus};
     use bitmagnet_service::present::query_escape;
+    use bitmagnet_service::search::{PathAnswer, Reason};
+    use bitmagnet_service::times::SearchTimes;
     use bitmagnet_service::torrents::SearchPlan;
+    use tokio::time::Instant;
 
     use super::*;
     use crate::schema::inputs::{
@@ -1452,7 +1459,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl SearchRuntime for MockRuntime {
-        async fn pg_torrent_content(&self, request: SearchRequest) -> search::Result<SearchResult> {
+        fn times(&self) -> SearchTimes {
+            SearchTimes::DEFAULT
+        }
+
+        async fn pg_torrent_content(
+            &self,
+            request: SearchRequest,
+            _until: Instant,
+        ) -> search::Result<SearchResult> {
             self.pg_calls.fetch_add(1, AtomicOrdering::Relaxed);
             self.captured_pg.lock().unwrap().push(request);
             Ok(self.pg_result.clone())
@@ -1465,7 +1480,7 @@ mod tests {
             limit: u32,
             offset: u32,
             _sorts: Vec<bitmagnet_proto::v1::SortBy>,
-        ) -> search::Result<(SearchResult, bool)> {
+        ) -> search::Result<PathAnswer<SearchResult>> {
             self.composer_calls.fetch_add(1, AtomicOrdering::Relaxed);
             self.captured_composer
                 .lock()
@@ -1474,7 +1489,14 @@ mod tests {
             if self.composer_error {
                 return Err(search::Error::Backend("composer failed".into()));
             }
-            Ok((self.composer_result.clone(), self.composer_served))
+            Ok(if self.composer_served {
+                PathAnswer::Served {
+                    result: self.composer_result.clone(),
+                    missing: Default::default(),
+                }
+            } else {
+                PathAnswer::Declined(Reason::IndexFailed)
+            })
         }
 
         async fn collapse_paths(
@@ -1505,7 +1527,11 @@ mod tests {
             Ok((self.file_result.clone(), self.file_route_served))
         }
 
-        async fn file_search(&self, request: FileSearchRequest) -> search::Result<FileRowsResult> {
+        async fn file_search(
+            &self,
+            request: FileSearchRequest,
+            _until: Instant,
+        ) -> search::Result<FileRowsResult> {
             self.l2_file_calls.fetch_add(1, AtomicOrdering::Relaxed);
             self.captured_file.lock().unwrap().push(request);
             Ok(self.file_result.clone())
