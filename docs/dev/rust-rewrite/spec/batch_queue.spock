@@ -285,7 +285,7 @@ model skips_active {
     const CHUNK = 2;
     const MAX_RETRIES = 2;
     const CRASHES = 2;
-    const FAILURES = 1;
+    const FAILURES = 0;
     const SKIPS_ACTIVE = true;
     const CONTINUES = true;
     const SETTLES_FIRST = false;
@@ -300,12 +300,19 @@ model skips_active {
     deadlock = false;
 }
 
+// The same when inserts fail for another reason, but not on every run of a job.
+model skips_active_and_inserts_fail {
+    ..skips_active;
+    const CRASHES = 0;
+    const FAILURES = 2;
+}
+
 // What skipping gives up: a page whose job is running when the request comes is not run again, so
 // a change made after that job read the torrents waits for the next request.
 model known_limit_a_running_job_is_enough {
     ..skips_active;
     const CRASHES = 0;
-    const FAILURES = 0;
+    next = State::drive;
     invariants = [State::every_page_is_read_again];
     properties = [];
     fairness = [];
@@ -330,7 +337,6 @@ model known_limit_failing_every_time_drops_the_rest {
 model known_limit_a_leftover_drops_the_rest {
     ..skips_active;
     const CRASHES = 0;
-    const FAILURES = 0;
     const SKIPS_ACTIVE = false;
     invariants = [State::nothing_is_dropped];
     properties = [];
@@ -373,11 +379,20 @@ model bug_settles_before_the_insert {
 // stopped between its insert and its settle, where it goes on or is killed.
 model driven {
     ..skips_active;
-    const FAILURES = 3;
+    const CRASHES = 1;
+    const FAILURES = 1;
     next = State::drive;
     invariants = [];
     properties = [];
     fairness = [];
+}
+
+// One batch, with enough failures to end one of its jobs.
+model driven_alone {
+    ..driven;
+    type Batch = {a};
+    const CRASHES = 2;
+    const FAILURES = 3;
 }
 
 test batch_worker {
@@ -389,6 +404,11 @@ test batch_worker {
     steps = 30;
     strategy = random;
     disabled_every = 10;
+}
+
+test batch_worker_alone {
+    ..batch_worker;
+    model = driven_alone;
 }
 
 // The insert as it was before migration 37, so a leftover job fails it:
@@ -406,13 +426,8 @@ test bug_resets_active {
 }
 
 // The limit, in the real worker: a page job that has read its torrents is enough for a later request.
-model driven_reads_again {
-    ..driven;
-    invariants = [State::every_page_is_read_again];
-}
-
 test known_limit_a_running_job_is_enough_for_real {
     ..batch_worker;
-    model = driven_reads_again;
+    model = known_limit_a_running_job_is_enough;
     expect = invariant(State::every_page_is_read_again);
 }
