@@ -66,7 +66,10 @@ impl Driven {
             )
             .expect("compile embedded classifier"),
             Arc::new(manager.clone()),
-            sole_config(20),
+            ProcessTorrentWorkerConfig {
+                sole: true,
+                ..organic_config(20)
+            },
         );
         Self {
             proxy,
