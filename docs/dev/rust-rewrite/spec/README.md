@@ -505,11 +505,11 @@ now and the ones that a power cut would leave. Each must be what the model says.
 
 The follower runs in a process of its own, with pages of one or two rows. A kill is a `SIGKILL`, and
 the next process opens the same files. PostgreSQL fails because a table is missing, and a commit or
-the watermark because the file cannot be written. Three things are not real: the clock, which the
-driver sets, the lost answer, and the power cut. For that one the index lies on a directory
-(`tests/support/disk.rs`) that keeps the names of its last sync, and the next process gets only
-those, with the watermark as it was. This is the outcome that loses the most names. The contents of
-a file, which Tantivy syncs itself, are never lost here.
+the watermark because the file cannot be written. Not real are the clock, which the driver sets, a
+lost answer, a failed sync, and a power cut. For the last two the index lies on a directory
+(`tests/support/disk.rs`) that keeps the names of its last sync. After a power cut the next process
+gets only those, with the watermark as it was. This is the outcome that loses the most names. The
+contents of a file, which Tantivy syncs itself, are never lost here.
 
 The drive found one more bug. Tantivy's writer stops its indexing threads for a commit, and starts
 none again when one of them failed. After one commit on a full disk, the main server answered every

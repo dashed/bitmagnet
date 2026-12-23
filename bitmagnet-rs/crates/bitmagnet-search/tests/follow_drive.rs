@@ -5,11 +5,11 @@
 //! What is real: the follower, in a process of its own, which is killed with
 //! `SIGKILL`; PostgreSQL, whose trigger records the deletions; and the Tantivy index
 //! and the watermark file, on disk. The errors are real too: a table is missing, or a
-//! directory cannot be written. Only a lost answer is made up.
+//! directory cannot be written. Only a lost answer and a failed sync are made up.
 //! What stands in: the driver sets the clock and the time of each change. The follower
 //! stops where it asks its index to refresh a batch, and goes on when spock says so. The
-//! index lies on a [`Disk`], which can fail a sync, and can lose what was not synced when
-//! the driver cuts the power.
+//! index lies on a [`Disk`], which fails that sync, and which can lose what was not synced
+//! when the driver cuts the power.
 //!
 //! Every reply is read back: the rows from PostgreSQL, the watermark from its file, and
 //! the documents with the server's own search over a second reader of the index files.
@@ -153,7 +153,7 @@ impl Setup {
         self.lag - i64::from(self.bug == "short-lag")
     }
 
-    /// What follows a commit.
+    /// How the syncs after a commit go.
     fn syncs(&self) -> Syncs {
         if self.bug == "skips-the-sync" {
             Syncs::Skipped
@@ -201,20 +201,19 @@ async fn follow<I: Opens>(setup: &Setup) -> Result<()> {
     let disk = Disk::open(&setup.dir)?;
     disk.set_syncs(setup.syncs());
     let index = I::open_on(disk.clone())?;
-    let setup_of_index = setup.clone();
     // The sources are a constant of the index, so the follower without one is another type.
     if setup.bug == "ignores-contents" {
         let gated = Gated::<I, false> {
             index,
             disk,
-            setup: setup_of_index,
+            setup: setup.clone(),
         };
         return tick_on_request(Follower::new(pool.clone(), gated, config)?, &pool, setup).await;
     }
     let gated = Gated::<I, true> {
         index,
         disk,
-        setup: setup_of_index,
+        setup: setup.clone(),
     };
     tick_on_request(Follower::new(pool.clone(), gated, config)?, &pool, setup).await
 }
