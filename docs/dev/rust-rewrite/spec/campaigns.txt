@@ -2,7 +2,8 @@
 # report. A line that did not run fails the job, and so does a campaign that has no line here: the
 # job prints the line to add. A pull request that takes a line out, or changes one, says so.
 #
-# KIND NAME  END, under the job of .github/workflows/rust.yml that runs it
+# KIND NAME  END, under the job of .github/workflows/rust.yml that runs it. A job may come more than
+# once.
 
 [test-pg]
 
@@ -169,6 +170,10 @@ chart index_follow/bug_saves_first                              invariant Waterm
 chart index_follow/bug_skips_a_spoiled_watermark                invariant WatermarkIsTrue
 chart index_follow/one_large_window                             ok
 
+[drive-pg]
+
+tool spock  0.18.0
+
 # spock test: the real workers take the steps that spock picks.
 driver both_workers::both_workers                                 ok in 100 runs
 driver both_workers::bug_short_lag                                diverges
@@ -225,6 +230,8 @@ driver index_follow::bug_saves_first                              diverges
 driver index_follow::bug_keeps_dead_documents                     diverges
 driver index_follow::bug_short_lag                                diverges
 driver index_follow::known_limit_a_late_commit_for_real           invariant(State::the_watermark_is_true)
+
+[test-pg]
 
 # spock trace: the runs of the real worker that worker_pg records, against models in the spec that
 # their folder names. A run whose name starts with a model's is checked against that model, and any
@@ -291,8 +298,6 @@ trace sole_settlement/generated_beside_go-left-to-go::generated              div
 generated worker_loop             passed 60 tests
 generated deletes                 passed 80 tests
 generated job_parity              passed 1500 tests
-generated index_follow_histories  passed 80 tests
-generated index_follow_loop       passed 60 tests
 
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
@@ -337,6 +342,11 @@ test observer_pg::a_restart_waits_for_an_open_transaction                       
 test job_parity::controls::each_outcome_is_a_run_of_the_model                         ok
 test job_parity::controls::a_deletion_does_not_depend_on_its_neighbours               ok
 test job_parity::controls::broken_workers_are_rejected_for_what_they_do               ok
+
+[drive-pg]
+
+generated index_follow_histories  passed 80 tests
+generated index_follow_loop       passed 60 tests
 
 test importer.test::TestGroupsAreSaved                                                ok
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok
