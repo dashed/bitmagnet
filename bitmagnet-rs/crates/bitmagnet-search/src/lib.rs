@@ -30,6 +30,7 @@ pub mod schema;
 pub mod server;
 pub mod tokenizer;
 pub mod transform;
+mod writer;
 
 /// The generated `bitmagnet.v1` protobuf + gRPC bindings this sidecar serves.
 pub use bitmagnet_proto::v1 as proto;

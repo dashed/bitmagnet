@@ -77,22 +77,43 @@ pub async fn stream_torrents_with_files(
         .fetch_all(pool)
         .await?;
 
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let raw: Vec<u8> = row.try_get("info_hash")?;
-        let info_hash =
-            InfoHash::from_slice(&raw).map_err(|e| DbError::Decode(format!("info_hash: {e}")))?;
-        out.push(TorrentWithBlob {
-            info_hash,
-            name: row.try_get("name")?,
-            size: row.try_get("size")?,
-            files_status: row.try_get("files_status")?,
-            files_count: row.try_get("files_count")?,
-            published_at: row.try_get("published_at")?,
-            files_data: row.try_get("files_data")?,
-        });
-    }
-    Ok(out)
+    rows.iter().map(torrent_with_blob).collect()
+}
+
+fn torrent_with_blob(row: &PgRow) -> Result<TorrentWithBlob> {
+    let raw: Vec<u8> = row.try_get("info_hash")?;
+    Ok(TorrentWithBlob {
+        info_hash: InfoHash::from_slice(&raw)
+            .map_err(|e| DbError::Decode(format!("info_hash: {e}")))?,
+        name: row.try_get("name")?,
+        size: row.try_get("size")?,
+        files_status: row.try_get("files_status")?,
+        files_count: row.try_get("files_count")?,
+        published_at: row.try_get("published_at")?,
+        files_data: row.try_get("files_data")?,
+    })
+}
+
+/// SQL for [`read_torrents_with_files`]: the columns of [`STREAM_SQL`].
+const READ_INFO_HASHES_SQL: &str = "\
+SELECT info_hash, name, size, files_status::text AS files_status, \
+files_count::bigint AS files_count, \
+CAST(EXTRACT(EPOCH FROM created_at) AS bigint) AS published_at, \
+files_data \
+FROM torrents \
+WHERE info_hash = ANY($1::bytea[])";
+
+/// Reads these torrents as they are now. One that does not exist is left out.
+pub async fn read_torrents_with_files(
+    pool: &PgPool,
+    info_hashes: &[InfoHash],
+) -> Result<Vec<TorrentWithBlob>> {
+    let info_hashes: Vec<&[u8]> = info_hashes.iter().map(InfoHash::as_slice).collect();
+    let rows = sqlx::query(READ_INFO_HASHES_SQL)
+        .bind(info_hashes)
+        .fetch_all(pool)
+        .await?;
+    rows.iter().map(torrent_with_blob).collect()
 }
 
 /// SQL for [`stream_changed_torrents`]. The L2 delta carve: torrents whose
@@ -149,91 +170,7 @@ pub async fn stream_changed_torrents(
         .fetch_all(pool)
         .await?;
 
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let raw: Vec<u8> = row.try_get("info_hash")?;
-        let info_hash =
-            InfoHash::from_slice(&raw).map_err(|e| DbError::Decode(format!("info_hash: {e}")))?;
-        out.push(TorrentWithBlob {
-            info_hash,
-            name: row.try_get("name")?,
-            size: row.try_get("size")?,
-            files_status: row.try_get("files_status")?,
-            files_count: row.try_get("files_count")?,
-            published_at: row.try_get("published_at")?,
-            files_data: row.try_get("files_data")?,
-        });
-    }
-    Ok(out)
-}
-
-/// One changed torrent key from the 00024 follow contract.
-///
-/// `updated_at_cursor` is `updated_at::text`, bound back as `$3::timestamptz`
-/// by [`stream_changed_torrent_keys`]. Keeping the cursor textual avoids an
-/// extra timestamp dependency while preserving sub-second keyset precision.
-#[derive(Debug, Clone)]
-pub struct ChangedTorrentKey {
-    /// 20-byte info hash.
-    pub info_hash: InfoHash,
-    /// Exact text representation of `torrents.updated_at` for tuple keyset
-    /// pagination.
-    pub updated_at_cursor: String,
-}
-
-/// SQL for [`stream_changed_torrent_keys`]. This is the production 00024 follow
-/// contract: a lagged half-open `(since, until]` carve on `torrents.updated_at`
-/// plus raw tuple keyset pagination on `(updated_at, info_hash)`.
-///
-/// Do not wrap `updated_at` in a cast/expression in the `WHERE` tuple or
-/// `ORDER BY`; the production btree is on the raw `(updated_at, info_hash)`
-/// columns.
-const STREAM_CHANGED_KEYS_SQL: &str = "\
-SELECT info_hash, updated_at::text AS updated_at_cursor \
-FROM torrents \
-WHERE updated_at > to_timestamp($1) \
-AND updated_at <= to_timestamp($2) \
-AND ($3::timestamptz IS NULL OR (updated_at, info_hash) > ($3::timestamptz, $4::bytea)) \
-AND octet_length(info_hash) = 20 \
-ORDER BY updated_at ASC, info_hash ASC \
-LIMIT $5";
-
-/// Reads up to `limit` v1 torrent keys changed in `(since_epoch, until_epoch]`,
-/// ordered by the production `(updated_at, info_hash)` keyset.
-///
-/// Pass the last returned [`ChangedTorrentKey`] as `after` to fetch the next
-/// page. The SQL deliberately keeps `updated_at` raw in the tuple compare so
-/// `torrents_updated_at_info_hash_idx` remains usable.
-pub async fn stream_changed_torrent_keys(
-    pool: &PgPool,
-    since_epoch: i64,
-    until_epoch: i64,
-    after: Option<&ChangedTorrentKey>,
-    limit: i64,
-) -> Result<Vec<ChangedTorrentKey>> {
-    let after_updated_at = after.map(|key| key.updated_at_cursor.clone());
-    let after_info_hash: Option<Vec<u8>> = after.map(|key| key.info_hash.as_slice().to_vec());
-
-    let rows = sqlx::query(STREAM_CHANGED_KEYS_SQL)
-        .bind(since_epoch)
-        .bind(until_epoch)
-        .bind(after_updated_at)
-        .bind(after_info_hash)
-        .bind(limit)
-        .fetch_all(pool)
-        .await?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let raw: Vec<u8> = row.try_get("info_hash")?;
-        let info_hash =
-            InfoHash::from_slice(&raw).map_err(|e| DbError::Decode(format!("info_hash: {e}")))?;
-        out.push(ChangedTorrentKey {
-            info_hash,
-            updated_at_cursor: row.try_get("updated_at_cursor")?,
-        });
-    }
-    Ok(out)
+    rows.iter().map(torrent_with_blob).collect()
 }
 
 /// One `torrent_contents` row joined with its torrent and (when classified) its
@@ -750,21 +687,6 @@ mod tests {
         assert!(STREAM_CHANGED_SQL.contains("LIMIT $4"));
         assert!(STREAM_CHANGED_SQL.contains("files_data"));
         assert!(STREAM_CHANGED_SQL.contains("files_count::bigint"));
-    }
-
-    #[test]
-    fn changed_keys_sql_uses_raw_updated_at_tuple_keyset() {
-        // The main-search follow loop relies on the production
-        // (updated_at, info_hash) btree. The column must stay raw in the
-        // keyset tuple and ORDER BY; only bound parameters are cast.
-        assert!(STREAM_CHANGED_KEYS_SQL.contains("FROM torrents"));
-        assert!(STREAM_CHANGED_KEYS_SQL.contains("updated_at > to_timestamp($1)"));
-        assert!(STREAM_CHANGED_KEYS_SQL.contains("updated_at <= to_timestamp($2)"));
-        assert!(STREAM_CHANGED_KEYS_SQL
-            .contains("(updated_at, info_hash) > ($3::timestamptz, $4::bytea)"));
-        assert!(STREAM_CHANGED_KEYS_SQL.contains("octet_length(info_hash) = 20"));
-        assert!(STREAM_CHANGED_KEYS_SQL.contains("ORDER BY updated_at ASC, info_hash ASC"));
-        assert!(!STREAM_CHANGED_KEYS_SQL.contains("EXTRACT(EPOCH FROM updated_at)"));
     }
 
     #[test]
