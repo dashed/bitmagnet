@@ -23,6 +23,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust, until a flush of the blocking filter fails. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
+| `search_route.spock` | With an index that is behind, stalls or breaks, does each torrent search get one answer in time, and is an error never shown as "no results"? | Yes in the design of the [JSON API](../json-api.md). **No in the code today.** An index that falls behind can still hide a new torrent until the next health check |
 
 ## What CI has to run
 
@@ -69,6 +70,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| How a torrent search picks its backend | none yet: design only | `search_route.spock` | none yet | `campaigns.py models` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
 A change to any of these files, or to a migration, starts both jobs whole. There is no selection
