@@ -1,0 +1,684 @@
+//! What becomes of a job, by the contract, and whether the worker did that.
+//!
+//! [`Sides::expect`] works out the outcome before the worker runs: from the
+//! request, `bitmagnet-processor/CONTRACT.md`, and what Go makes of each torrent
+//! alone. [`Sides::settle`] then runs the worker, records what each transaction
+//! commits, and compares: its reply, the job's row, the jobs it queued, what it
+//! wrote besides, and whether `sole_settlement.spock` allows the whole run.
+//! Nothing here is taken from the worker's receipts.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Mutex;
+
+use bitmagnet_commit_trace::process_torrent::{
+    Poll, RecordError, Recorder, Reply, Torrent as Observed, COMMITS,
+};
+use bitmagnet_commit_trace::reader::{Checker, Reader, Refusal, Verdict};
+use bitmagnet_queue::{AdmittedConsumeOutcome, ConsumeOutcome};
+use serde_json::{json, Value};
+use sqlx::Connection;
+
+use crate::scenario::Scenario;
+use crate::store::{self, Committed};
+use crate::{differences, without_jobs, Run, Sides};
+
+/// The models of the worker beside Go, and of the one that is alone.
+pub(crate) fn checkers() -> [Mutex<Checker>; 2] {
+    ["generated_beside_go", "generated"].map(|model| {
+        let checker = Reader { model, ..COMMITS }.open();
+        Mutex::new(checker.expect("sole_settlement.spock"))
+    })
+}
+
+/// The priority of a job that was queued beside the scenario's, so that it runs
+/// after it.
+const LAST: i32 = 20;
+
+/// More polls than any job here needs, with those that it queues.
+const MAX_POLLS: usize = 12;
+
+/// How a job ends. The queue's API has one of these for each poll, and only the
+/// first two are Go's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fate {
+    Processed,
+    /// Every torrent failed, and the job runs again later.
+    PutOff,
+    /// The worker abstains: the job is as it was, for Go to take.
+    LeftToGo,
+    /// Terminal: alone, the worker does not run it again.
+    FailedForGood,
+    /// Alone, the worker replaces it with a job for each torrent.
+    Split,
+}
+
+impl Fate {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Processed => "processed",
+            Self::PutOff => "put off",
+            Self::LeftToGo => "left to Go",
+            Self::FailedForGood => "failed for good",
+            Self::Split => "split",
+        }
+    }
+}
+
+/// Why the model has no words for a job.
+pub(crate) const EXCLUSIONS: [&str; 2] = [
+    "the classifier deletes a torrent",
+    "a child fares otherwise after its neighbours",
+];
+
+/// What must become of a scenario's job.
+pub(crate) struct Expected {
+    pub(crate) fate: Fate,
+    /// The request's torrents in the model's terms.
+    torrents: Vec<Observed>,
+    /// The hashes of each job that the worker has to queue.
+    queues: Vec<Vec<String>>,
+    /// What Go leaves for the torrents that the worker does not refuse: after
+    /// the job without the others, or after a job for each if it is split.
+    pub(crate) others: Option<Run>,
+    /// One of [`EXCLUSIONS`]. Everything else about the job is still checked.
+    pub(crate) excluded: Option<&'static str>,
+}
+
+/// What Go makes of a torrent that has a job to itself.
+struct Alone {
+    fails: bool,
+    /// What it is filed under, as `movie/tmdb/42`, if the job wrote that.
+    filed: Option<String>,
+    /// The `content` row that this names.
+    content: Option<String>,
+}
+
+impl Alone {
+    fn of(run: &Run, hash: &str) -> Self {
+        let filed = filed(&run.committed, hash);
+        let content = filed.as_ref().and_then(|filed| {
+            let mut rows = run.committed["content"].iter();
+            rows.find(|row| {
+                let row = parsed(row);
+                let key = ["type", "source", "id"].map(|column| part(&row, column));
+                key.join("/") == *filed
+            })
+        });
+        Self {
+            fails: run.error.is_some(),
+            content: content.cloned(),
+            filed,
+        }
+    }
+}
+
+fn parsed(row: &str) -> Value {
+    serde_json::from_str(row).expect("a row")
+}
+
+fn part(row: &Value, column: &str) -> String {
+    row[column].as_str().unwrap_or("-").to_owned()
+}
+
+/// What the job that has just run filed the torrent under.
+fn filed(committed: &Committed, hash: &str) -> Option<String> {
+    let rows = committed["torrent_contents"].iter().map(|row| parsed(row));
+    let mut new = rows
+        .filter(|row| row["info_hash"] == format!("\\x{hash}") && row["updated_at"] == "now")
+        .map(|row| {
+            ["content_type", "content_source", "content_id"]
+                .map(|column| part(&row, column))
+                .join("/")
+        });
+    let filed = new.next();
+    assert!(new.next().is_none(), "{hash} is filed twice");
+    filed
+}
+
+impl Sides {
+    /// Works out what must become of the job. `go` is what Go made of it.
+    pub(crate) fn expect(&self, scenario: &Scenario, around: Around, go: &Run) -> Expected {
+        let sole = scenario.job.sole;
+        let hashes = scenario.requested();
+        let refused: BTreeSet<String> = (0..scenario.torrents.len())
+            .filter(|torrent| scenario.is_refused(*torrent))
+            .map(|torrent| scenario.info_hash(torrent))
+            .collect();
+        let mut expected = Expected {
+            fate: Fate::LeftToGo,
+            torrents: Vec::new(),
+            queues: Vec::new(),
+            others: None,
+            excluded: None,
+        };
+        // Beside Go, one refused torrent is enough, whatever the others are.
+        let alone: BTreeMap<&String, Alone> = if !sole && !refused.is_empty() {
+            BTreeMap::new()
+        } else {
+            let accepted = hashes
+                .iter()
+                .filter(|hash| scenario.exists(hash) && !refused.contains(*hash));
+            accepted
+                .map(|hash| {
+                    let alone = if hashes.len() == 1 {
+                        Alone::of(go, hash)
+                    } else {
+                        let run = self.run_go_on(scenario, &[std::slice::from_ref(hash)]);
+                        Alone::of(&run, hash)
+                    };
+                    (hash, alone)
+                })
+                .collect()
+        };
+        let deleted = |hash: &String| {
+            let alone = alone.get(hash);
+            alone.is_some_and(|t| !t.fails && t.filed.is_none())
+        };
+        if hashes.iter().any(deleted) {
+            expected.excluded = Some(EXCLUSIONS[0]);
+        }
+        // Two torrents that would store one title differently.
+        let clashes = |hash: &String| {
+            alone.get(hash).is_some_and(|t| {
+                let mut others = alone.values().filter(|other| other.filed == t.filed);
+                t.content.is_some() && others.any(|other| other.content != t.content)
+            })
+        };
+        let fails = |hash: &String| alone.get(hash).map_or(!scenario.exists(hash), |t| t.fails);
+        for hash in &hashes {
+            let kind = match hash {
+                hash if refused.contains(hash) => "Refused",
+                hash if fails(hash) => "Flaky",
+                hash if clashes(hash) => "Clashing",
+                _ => "Good",
+            };
+            expected.torrents.push(Observed {
+                content: alone.get(hash).and_then(|t| t.filed.clone()),
+                info_hash: hash.clone(),
+                label: scenario.label(hash).to_owned(),
+                kind: kind.to_owned(),
+            });
+        }
+        let bad = |hash: &&String| refused.contains(*hash) || fails(hash);
+        // A job that classifies nothing leaves its deletions, as Go does (#65).
+        let done = |hash: &String| !bad(&hash) && !deleted(hash);
+        let nothing_done = !hashes.iter().any(done);
+        expected.fate = if hashes.iter().any(clashes) {
+            if sole {
+                Fate::Split
+            } else {
+                Fate::LeftToGo
+            }
+        } else if !sole && !refused.is_empty() {
+            Fate::LeftToGo
+        } else if nothing_done && hashes.iter().any(fails) {
+            Fate::PutOff
+        } else if nothing_done && !refused.is_empty() {
+            Fate::FailedForGood
+        } else {
+            Fate::Processed
+        };
+        let accepted = hashes.iter().filter(|hash| !refused.contains(*hash));
+        let accepted: Vec<String> = accepted.cloned().collect();
+        match expected.fate {
+            Fate::Split => {
+                expected.queues = hashes.iter().map(|hash| vec![hash.clone()]).collect();
+                let mut jobs: Vec<&[String]> = accepted.iter().map(std::slice::from_ref).collect();
+                if around.child_waits && accepted.first() == hashes.first() {
+                    // That one was queued behind the others.
+                    jobs.rotate_left(1);
+                }
+                let after = self.run_go_on(scenario, &jobs);
+                for torrent in &mut expected.torrents {
+                    let filed = filed(&after.committed, &torrent.info_hash);
+                    if filed.is_some() != torrent.content.is_some() {
+                        expected.excluded = Some(EXCLUSIONS[1]);
+                    }
+                    torrent.content = filed;
+                }
+                expected.others = Some(after);
+            }
+            Fate::Processed => {
+                let bad: Vec<String> = hashes.iter().filter(bad).cloned().collect();
+                if !bad.is_empty() {
+                    expected.queues = vec![bad];
+                }
+            }
+            Fate::PutOff | Fate::LeftToGo | Fate::FailedForGood => {}
+        }
+        if [Fate::Processed, Fate::PutOff].contains(&expected.fate) && !refused.is_empty() {
+            expected.others = Some(self.run_go_on(scenario, &[&accepted]));
+        }
+        expected
+    }
+}
+
+impl Expected {
+    /// Whether everything that is to be queued fails at its first run, so that
+    /// it can run to its end here: nothing waits for a retry.
+    fn ends_soon(&self) -> bool {
+        self.fate == Fate::Split
+            || !self.queues.is_empty()
+                && self.queues.iter().flatten().all(|hash| {
+                    let mut torrents = self.torrents.iter();
+                    torrents.any(|t| t.info_hash == *hash && t.kind == "Refused")
+                })
+    }
+
+    /// The rows of the jobs that are to be queued, as [`queued`] gives them.
+    fn rows(&self, scenario: &Scenario) -> Vec<String> {
+        let row = |hashes: &Vec<String>| {
+            let payload = scenario.republished(hashes);
+            let mut row = json!({
+                "queue": "process_torrent",
+                "payload": parsed(&payload),
+                "status": "pending",
+                "retries": 0,
+                "max_retries": 2,
+                "priority": 0,
+                "error": null,
+                "ran_at": null,
+                "deadline": null,
+                "archival_duration": "168:00:00",
+            });
+            if hashes.len() == 1 {
+                row["fingerprint"] =
+                    json!(bitmagnet_queue::fingerprint("process_torrent", &payload));
+            }
+            canonical(row)
+        };
+        self.queues.iter().map(row).collect()
+    }
+}
+
+/// A job's row without what differs from run to run. The order of its torrents
+/// is Go's to choose, and the fingerprint covers it.
+fn canonical(mut row: Value) -> String {
+    let hashes = row["payload"]["InfoHashes"].as_array_mut();
+    let hashes = hashes.expect("a job names its torrents");
+    let several = hashes.len() > 1;
+    hashes.sort_by_key(Value::to_string);
+    let columns = row.as_object_mut().expect("a row");
+    for column in ["id", "created_at", "run_after"] {
+        columns.remove(column);
+    }
+    if several {
+        columns.remove("fingerprint");
+    }
+    let sorted: BTreeMap<_, _> = columns.iter().collect();
+    json!(sorted).to_string()
+}
+
+/// What the worker did wrong. A job can have several of these.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Objection {
+    /// It says that the job ended otherwise than the contract does.
+    Reply {
+        expected: Fate,
+        found: Fate,
+        text: String,
+    },
+    /// It says one thing, and the database shows another.
+    Contradicted(Poll),
+    /// The columns of the job's row that are not as this end leaves them.
+    Job(Vec<String>),
+    /// Jobs that should have been queued, and jobs that should not.
+    Queue {
+        missing: Vec<String>,
+        unexpected: Vec<String>,
+    },
+    /// Tables that a job with this end leaves alone.
+    Wrote(BTreeSet<String>),
+    /// After the queued jobs ran too, the rows are not Go's.
+    After(String),
+    /// The model does not allow what was committed.
+    Model {
+        refusal: Refusal,
+        lines: Vec<String>,
+    },
+}
+
+impl fmt::Display for Objection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Model { refusal, lines } => {
+                writeln!(
+                    f,
+                    "the model refuses line {}: {:?}",
+                    refusal.line, refusal.reason
+                )?;
+                write!(f, "{}\nthe run:\n{}", refusal.report, lines.join("\n"))
+            }
+            Self::After(differences) => write!(f, "after the queued jobs:\n{differences}"),
+            other => write!(f, "{other:#?}"),
+        }
+    }
+}
+
+/// How a poll ended, and the error or reason that came with it. `None` if there
+/// was no job. An error says nothing of what was committed.
+pub(crate) type Polled = Result<Option<(Fate, String)>, String>;
+
+/// What the worker did with a scenario's job.
+pub(crate) struct Settled {
+    pub(crate) fate: Fate,
+    pub(crate) run: Run,
+    pub(crate) objections: Vec<Objection>,
+    /// Spock's answer, unless the job is excluded.
+    pub(crate) verdict: Option<Verdict>,
+}
+
+/// What may happen around a job that is split.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Around {
+    /// The job of its first torrent is queued already.
+    pub(crate) child_waits: bool,
+    /// The first COMMIT that settles a job fails.
+    pub(crate) commit_fails: bool,
+}
+
+impl Sides {
+    /// One poll of the real worker.
+    pub(crate) fn poll(&self, scenario: &Scenario) -> Polled {
+        let worker = &self.rust[usize::from(scenario.job.sole)];
+        let outcome = self.runtime.block_on(worker.run_once());
+        Ok(match outcome.map_err(|error| error.to_string())? {
+            AdmittedConsumeOutcome::Settled(outcome) => match outcome {
+                ConsumeOutcome::Empty => None,
+                ConsumeOutcome::Processed { .. } => Some((Fate::Processed, String::new())),
+                ConsumeOutcome::RetryScheduled { .. } => Some((Fate::PutOff, String::new())),
+                ConsumeOutcome::Failed { error, .. } => Some((Fate::FailedForGood, error)),
+            },
+            AdmittedConsumeOutcome::Abstained { reason, .. } => Some((Fate::LeftToGo, reason)),
+            AdmittedConsumeOutcome::Split { .. } => Some((Fate::Split, String::new())),
+        })
+    }
+
+    /// Runs the job, recording every commit, and says what is wrong with them.
+    /// `poll` is one poll of the worker.
+    pub(crate) fn settle(
+        &self,
+        scenario: &Scenario,
+        around: Around,
+        expected: &Expected,
+        poll: &dyn Fn() -> Polled,
+    ) -> Settled {
+        self.runtime.block_on(store::seed(&self.rust_db, scenario));
+        let name = format!("job_parity-{:016x}", scenario.salt);
+        let torrents = expected.torrents.clone();
+        let observer = self.observer.lock().expect("the observer").take();
+        let recorder = self.runtime.block_on(async {
+            match observer {
+                Some(observer) => Recorder::resume(&name, observer, torrents).await,
+                None => Recorder::start(&name, &self.rust_url, &self.rust_name, torrents).await,
+            }
+        });
+        let mut recorder = recorder.expect("start recording");
+        let job = self.enqueue(&self.producer, &scenario.payload(), scenario.job.priority);
+        let split = expected.fate == Fate::Split;
+        if around.child_waits && split {
+            let child = scenario.republished(&expected.queues[0]);
+            self.enqueue(&self.producer, &child, LAST);
+        }
+        self.runtime
+            .block_on(recorder.committed())
+            .expect("record the jobs");
+        let mut objections = Vec::new();
+        if around.commit_fails && split {
+            self.fail_a_commit(&mut recorder, poll, &mut objections);
+        }
+
+        let before = jobs(&recorder);
+        let (fate, text) = poll()
+            .expect("poll the queue")
+            .expect("the worker did not claim the job");
+        let known = self.record(&mut recorder, reply(Some(fate)), &mut objections);
+        let run = Run {
+            error: self.error_of(&job, fate),
+            committed: self.runtime.block_on(store::read(&self.rust_db, &job)),
+            asked: self.tmdb.asked("rust"),
+        };
+        if fate != expected.fate {
+            objections.push(Objection::Reply {
+                expected: expected.fate,
+                found: fate,
+                text,
+            });
+        }
+        let after = jobs(&recorder);
+        let wrong = wrong_columns(&before[&job], after.get(&job), expected.fate);
+        if !wrong.is_empty() {
+            objections.push(Objection::Job(wrong));
+        }
+        let queue = |jobs: &BTreeMap<String, Value>| -> Vec<String> {
+            let others = jobs.iter().filter(|(id, _)| **id != job);
+            others.map(|(_, row)| canonical(row.clone())).collect()
+        };
+        let mut wanted = queue(&before);
+        for row in expected.rows(scenario) {
+            // A job that waits already is not queued again, whatever its priority.
+            let same = |other: &String| parsed(other)["fingerprint"] == parsed(&row)["fingerprint"];
+            if around.child_waits && wanted.iter().any(same) {
+                continue;
+            }
+            wanted.push(row);
+        }
+        let (missing, unexpected) = apart(&wanted, &queue(&after));
+        if !missing.is_empty() || !unexpected.is_empty() {
+            objections.push(Objection::Queue {
+                missing,
+                unexpected,
+            });
+        }
+        if expected.fate != Fate::Processed && !known.is_empty() {
+            objections.push(Objection::Wrote(known));
+        }
+
+        if objections.is_empty() && expected.ends_soon() {
+            self.run_the_queue(&mut recorder, expected, poll, &mut objections);
+        }
+        let verdict = self.replay(recorder, scenario, expected, &mut objections);
+        Settled {
+            fate,
+            run,
+            objections,
+            verdict,
+        }
+    }
+
+    /// Records a poll. Returns the tables that it wrote to, besides the queue.
+    fn record(
+        &self,
+        recorder: &mut Recorder,
+        reply: Reply,
+        objections: &mut Vec<Objection>,
+    ) -> BTreeSet<String> {
+        match self.runtime.block_on(recorder.polled(reply)) {
+            Ok(look) => {
+                let writes = look.commits.into_iter().flat_map(|commit| commit.writes);
+                writes
+                    .map(|write| write.relation)
+                    .filter(|relation| relation != "queue_jobs")
+                    .collect()
+            }
+            Err(RecordError::Contradicted(poll)) => {
+                objections.push(Objection::Contradicted(poll));
+                BTreeSet::new()
+            }
+            Err(error) => panic!("record the poll: {error}"),
+        }
+    }
+
+    /// The job's error as Go's handler returns it, if it is to run again.
+    fn error_of(&self, job: &str, fate: Fate) -> Option<Vec<String>> {
+        if fate != Fate::PutOff {
+            return None;
+        }
+        let error: String = self
+            .runtime
+            .block_on(
+                sqlx::query_scalar("SELECT error FROM queue_jobs WHERE id = $1")
+                    .bind(job)
+                    .fetch_one(&self.rust_db),
+            )
+            .expect("the job's error");
+        // Go's queue server adds this to what the handler returns.
+        let error = error
+            .strip_prefix("job failed to process: ")
+            .expect("Go's wording");
+        Some(crate::lines(error))
+    }
+
+    /// Polls once while no job can commit as processed. Nothing may come of it.
+    fn fail_a_commit(
+        &self,
+        recorder: &mut Recorder,
+        poll: &dyn Fn() -> Polled,
+        objections: &mut Vec<Objection>,
+    ) {
+        let before = recorder.image().clone();
+        self.outside(
+            "CREATE FUNCTION no_commit() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'the settle does not commit'; END $$; \
+             CREATE CONSTRAINT TRIGGER no_commit AFTER UPDATE ON queue_jobs \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
+             WHEN (NEW.status = 'processed') EXECUTE FUNCTION no_commit()",
+        );
+        let outcome = poll();
+        self.outside("DROP FUNCTION no_commit() CASCADE");
+        let error = outcome.expect_err("the settle fails");
+        assert!(error.contains("the settle does not commit"), "{error}");
+        self.record(recorder, Reply::Failed, objections);
+        if *recorder.image() != before {
+            objections.push(Objection::Job(vec!["written by a rollback".to_owned()]));
+        }
+    }
+
+    /// Changes the worker's database, on a connection of its own.
+    fn outside(&self, sql: &'static str) {
+        self.runtime.block_on(async {
+            let mut connection = sqlx::PgConnection::connect(&self.rust_url)
+                .await
+                .expect("connect");
+            sqlx::raw_sql(sql)
+                .execute(&mut connection)
+                .await
+                .expect("change the database");
+        });
+    }
+
+    /// Runs the jobs that the worker queued. In the end every table is as Go
+    /// leaves it.
+    fn run_the_queue(
+        &self,
+        recorder: &mut Recorder,
+        expected: &Expected,
+        poll: &dyn Fn() -> Polled,
+        objections: &mut Vec<Objection>,
+    ) {
+        for _ in 0..MAX_POLLS {
+            let polled = poll().expect("poll the queue");
+            self.record(
+                recorder,
+                reply(polled.as_ref().map(|(fate, _)| *fate)),
+                objections,
+            );
+            if polled.is_none() || !objections.is_empty() {
+                break;
+            }
+        }
+        let go = expected.others.as_ref().expect("Go ran the others");
+        let rust = Run {
+            committed: self.runtime.block_on(store::read(&self.rust_db, "")),
+            // These are of the last job alone.
+            ..go.clone()
+        };
+        let differences = differences(&without_jobs(go), &without_jobs(&rust));
+        if !differences.is_empty() {
+            objections.push(Objection::After(differences));
+        }
+    }
+
+    /// Ends the recording: the commits must lead to what a new connection reads,
+    /// and the model must allow them.
+    fn replay(
+        &self,
+        recorder: Recorder,
+        scenario: &Scenario,
+        expected: &Expected,
+        objections: &mut Vec<Objection>,
+    ) -> Option<Verdict> {
+        let (recorded, observer) = self
+            .runtime
+            .block_on(recorder.pause())
+            .expect("a whole history");
+        *self.observer.lock().expect("the observer") = Some(observer);
+        if expected.excluded.is_some() {
+            return None;
+        }
+        let checker = &self.models[usize::from(scenario.job.sole)];
+        let mut checker = checker.lock().expect("Spock failed earlier");
+        let verdict = checker.read(&recorded.recording);
+        match &verdict {
+            Verdict::Conforms(_) => {}
+            Verdict::Refused(refusal) => objections.push(Objection::Model {
+                refusal: refusal.clone(),
+                lines: recorded.recording.lines,
+            }),
+            other => panic!("{other}\n{}", recorded.recording.lines.join("\n")),
+        }
+        Some(verdict)
+    }
+}
+
+/// What a fate looks like to the recorder.
+fn reply(fate: Option<Fate>) -> Reply {
+    match fate {
+        None => Reply::Idle,
+        Some(Fate::LeftToGo) => Reply::Refused,
+        Some(_) => Reply::Settled,
+    }
+}
+
+/// The rows of the queue by id, as the commits so far left them.
+fn jobs(recorder: &Recorder) -> BTreeMap<String, Value> {
+    let rows = recorder.image().rows("queue_jobs").map(parsed);
+    rows.map(|row| (part(&row, "id"), row)).collect()
+}
+
+/// The columns of a job's row that are not as a job with this `fate` has them.
+fn wrong_columns(before: &Value, after: Option<&Value>, fate: Fate) -> Vec<String> {
+    let Some(after) = after else {
+        return vec!["the row is gone".to_owned()];
+    };
+    let (status, changes): (_, &[&str]) = match fate {
+        Fate::Processed | Fate::Split => ("processed", &["ran_at", "status"]),
+        Fate::PutOff => ("retry", &["error", "ran_at", "run_after", "status"]),
+        Fate::FailedForGood => ("failed", &["error", "ran_at", "status"]),
+        Fate::LeftToGo => ("pending", &[]),
+    };
+    let columns = before.as_object().expect("a row").keys();
+    columns
+        .filter(|column| {
+            let changed = before[*column] != after[*column];
+            changed != changes.contains(&column.as_str())
+                || *column == "status" && after["status"] != status
+        })
+        .map(|column| format!("{column}: {} became {}", before[column], after[column]))
+        .collect()
+}
+
+/// What only `wanted` has, and what only `found` has.
+fn apart(wanted: &[String], found: &[String]) -> (Vec<String>, Vec<String>) {
+    let only = |rows: &[String], others: &[String]| {
+        let mut only = rows.to_vec();
+        for other in others {
+            if let Some(at) = only.iter().position(|row| row == other) {
+                only.remove(at);
+            }
+        }
+        only
+    };
+    (only(wanted, found), only(found, wanted))
+}

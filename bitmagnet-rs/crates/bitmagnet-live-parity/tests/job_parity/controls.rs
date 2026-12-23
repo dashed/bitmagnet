@@ -1,0 +1,394 @@
+//! One job for each outcome, and workers that get an outcome wrong.
+//!
+//! The broken workers are written by hand in SQL. Each must be rejected for
+//! what it did, and the same worker without its fault must pass.
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+
+use bitmagnet_commit_trace::process_torrent::UNOBSERVED;
+use bitmagnet_commit_trace::reader::{Campaign, Expected as Covers, Reason};
+use bitmagnet_queue::{
+    insert_job_idempotent_with_executor, process_torrent_job, ProcessTorrentParams, QueueJobOptions,
+};
+
+use crate::scenario::{Details, Hint, Job, Kind, Scenario, Title, Torrent};
+use crate::settlement::{Around, Fate, Objection, Polled, Settled};
+use crate::{judge, Sides};
+
+fn torrent(name: &str) -> Torrent {
+    Torrent {
+        name: vec![name.to_owned()],
+        size: 700_000_000,
+        status: "single",
+        files: Vec::new(),
+        published: false,
+        seeders: None,
+        hint: None,
+        rows: Vec::new(),
+        tagged: false,
+        banned: false,
+    }
+}
+
+/// A torrent that is hinted to be a movie, which `content` names.
+fn hinted(name: &str, content: Option<(&'static str, &str)>) -> Torrent {
+    let content = content.map(|(source, id)| (source, id.to_owned()));
+    Torrent {
+        hint: Some(Hint {
+            content_type: "movie",
+            content,
+            episodes: None,
+            languages: None,
+            video_resolution: None,
+            video_source: None,
+            video_codec: None,
+            video_3d: None,
+            video_modifier: None,
+            release_group: None,
+        }),
+        ..torrent(name)
+    }
+}
+
+/// One with a hint that the worker does not take.
+fn refused(name: &str) -> Torrent {
+    let mut torrent = hinted(name, None);
+    let hint = torrent.hint.as_mut().expect("just made");
+    hint.video_source = Some("bogus");
+    torrent
+}
+
+fn scenario(torrents: Vec<Torrent>, sole: bool) -> Scenario {
+    Scenario {
+        // The database cannot find this one by its IMDb id, and TMDB can.
+        titles: vec![Title {
+            id: 650,
+            kind: Kind::Movie,
+            name: "Stalker",
+            original_name: "Stalker",
+            year: Some(1999),
+            local: true,
+            tmdb: true,
+            details: Details::default(),
+        }],
+        torrents,
+        job: Job {
+            sole,
+            priority: 10,
+            flags: [Some(true), None, None],
+            ..Job::default()
+        },
+        salt: 0x5e77_1e00,
+    }
+}
+
+/// Two of the three disagree about the movie that they share.
+fn clashing(sole: bool) -> Scenario {
+    let torrents = vec![
+        hinted("Stalker.1999.1080p.mkv", Some(("tmdb", "650"))),
+        hinted("Stalker.1999.720p.mkv", Some(("imdb", "tt0000650"))),
+        torrent("It.2021.mkv"),
+    ];
+    scenario(torrents, sole)
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_JOB_ORACLE and POSTGRES_DSN"]
+fn each_outcome_is_a_run_of_the_model() {
+    let sides = Sides::start();
+    let calm = Around::default();
+    let with_missing = |mut scenario: Scenario| {
+        scenario.job.missing = Some(true);
+        scenario
+    };
+    let one = || torrent("It.2021.mkv");
+    let cases = [
+        (
+            "processed",
+            scenario(vec![one()], true),
+            calm,
+            Fate::Processed,
+        ),
+        ("split", clashing(true), calm, Fate::Split),
+        (
+            "split beside a child that waits already",
+            clashing(true),
+            Around {
+                child_waits: true,
+                ..calm
+            },
+            Fate::Split,
+        ),
+        (
+            "split at the second attempt",
+            clashing(true),
+            Around {
+                commit_fails: true,
+                ..calm
+            },
+            Fate::Split,
+        ),
+        (
+            "split with a missing torrent",
+            with_missing(clashing(true)),
+            calm,
+            Fate::Split,
+        ),
+        ("left to Go", clashing(false), calm, Fate::LeftToGo),
+        (
+            "left to Go for one torrent",
+            scenario(vec![one(), refused("Matrix.mkv")], false),
+            calm,
+            Fate::LeftToGo,
+        ),
+        (
+            "failed for good",
+            scenario(vec![refused("Matrix.mkv")], true),
+            calm,
+            Fate::FailedForGood,
+        ),
+        // The refused one fails for good too, in a job of its own.
+        (
+            "carved out",
+            scenario(vec![one(), refused("Matrix.mkv")], true),
+            calm,
+            Fate::Processed,
+        ),
+        (
+            "put off",
+            with_missing(scenario(vec![], true)),
+            calm,
+            Fate::PutOff,
+        ),
+        (
+            "put off beside Go",
+            with_missing(scenario(vec![], false)),
+            calm,
+            Fate::PutOff,
+        ),
+    ];
+    let mut campaign = Campaign::default();
+    for (name, scenario, around, fate) in cases {
+        let (expected, settled, wrong) =
+            judge(&sides, &scenario, around, &|| sides.poll(&scenario));
+        assert_eq!(expected.fate, fate, "{name}");
+        assert_eq!(expected.excluded, None, "{name}");
+        assert!(wrong.is_empty(), "{name}: {}", wrong.join("\n"));
+        campaign.add(name, &settled.verdict.expect("not excluded"));
+    }
+    campaign.finish(&Covers {
+        seen: &[
+            "crash",
+            "enqueue",
+            "leave",
+            "persist",
+            "polled",
+            "publish",
+            "settle",
+            "split_or_fail",
+        ],
+        // A commit that fails a job, or puts it off, is a line without a name.
+        inferred: &["classify", "publish_nothing", "reject"],
+        // Only a broken worker owes an insert.
+        not_taken: &["insert_owed"],
+        unobserved: UNOBSERVED,
+    });
+}
+
+/// What a worker written by hand does with the job that it claims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ByHand {
+    Splits,
+    LosesAChild,
+    LosesTheFlags,
+    /// It commits before it queues the children.
+    SettlesFirst,
+    GivesBack,
+    Fails,
+}
+
+/// One poll of that worker. It reports what it was asked to do, not its fault.
+fn by_hand(sides: &Sides, scenario: &Scenario, how: ByHand) -> Polled {
+    sides.runtime.block_on(async {
+        let mut tx = sides.rust_db.begin().await.expect("begin");
+        let id: String = sqlx::query_scalar(
+            "SELECT id FROM queue_jobs WHERE status = 'pending' \
+             ORDER BY priority, run_after LIMIT 1 FOR UPDATE",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .expect("claim the job");
+        if how == ByHand::GivesBack {
+            tx.rollback().await.expect("roll back");
+            return Ok(Some((Fate::LeftToGo, "by hand".to_owned())));
+        }
+        if how == ByHand::Fails {
+            sqlx::query(
+                "UPDATE queue_jobs SET status = 'failed', ran_at = now(), \
+                 error = 'by hand' WHERE id = $1",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .expect("fail the job");
+            tx.commit().await.expect("commit");
+            return Ok(Some((Fate::FailedForGood, "by hand".to_owned())));
+        }
+        const SETTLE: &str =
+            "UPDATE queue_jobs SET status = 'processed', ran_at = now() WHERE id = $1";
+        if how == ByHand::SettlesFirst {
+            let settle = sqlx::query(SETTLE).bind(&id).execute(&mut *tx);
+            settle.await.expect("settle the job");
+            tx.commit().await.expect("commit");
+            tx = sides.rust_db.begin().await.expect("begin");
+        }
+        let mut request = scenario.clone();
+        if how == ByHand::LosesTheFlags {
+            request.job.flags = [None; 3];
+        }
+        let mut hashes = scenario.requested();
+        if how == ByHand::LosesAChild {
+            hashes.pop();
+        }
+        for hash in hashes {
+            let params: ProcessTorrentParams =
+                serde_json::from_str(&request.republished(&[hash])).expect("a payload");
+            let child = process_torrent_job(&params, QueueJobOptions::default()).expect("a job");
+            insert_job_idempotent_with_executor(&mut *tx, &child)
+                .await
+                .expect("queue a child");
+        }
+        if how != ByHand::SettlesFirst {
+            let settle = sqlx::query(SETTLE).bind(&id).execute(&mut *tx);
+            settle.await.expect("settle the job");
+        }
+        tx.commit().await.expect("commit");
+        Ok(Some((Fate::Split, String::new())))
+    })
+}
+
+/// The scenario's job at the hands of that worker. The real one runs whatever is
+/// queued after it.
+fn settled_by_hand(sides: &Sides, scenario: &Scenario, how: ByHand) -> Settled {
+    let first = Cell::new(true);
+    let poll = || {
+        if first.replace(false) {
+            by_hand(sides, scenario, how)
+        } else {
+            sides.poll(scenario)
+        }
+    };
+    judge(sides, scenario, Around::default(), &poll).1
+}
+
+/// The line and the reason of the model's refusal, if it is among `objections`.
+fn refusal(objections: &[Objection]) -> Option<(u32, &Reason)> {
+    objections.iter().find_map(|objection| match objection {
+        Objection::Model { refusal, .. } => Some((refusal.line, &refusal.reason)),
+        _ => None,
+    })
+}
+
+/// The torrents that queued jobs name.
+fn named(rows: &[String]) -> BTreeSet<String> {
+    let rows = rows
+        .iter()
+        .map(|row| -> serde_json::Value { serde_json::from_str(row).expect("a row") });
+    rows.map(|row| {
+        row["payload"]["InfoHashes"][0]
+            .as_str()
+            .expect("a hash")
+            .to_owned()
+    })
+    .collect()
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_JOB_ORACLE and POSTGRES_DSN"]
+fn broken_workers_are_rejected_for_what_they_do() {
+    let sides = Sides::start();
+    let split = clashing(true);
+    let last = split.requested().pop().expect("a torrent");
+    // The poll is the third line: before it come the empty queue and the job.
+    const POLL: u32 = 3;
+
+    // Without a fault, the worker written by hand is as good as the real one.
+    let fine = settled_by_hand(&sides, &split, ByHand::Splits);
+    assert_eq!(fine.objections, []);
+    let beside_go = clashing(false);
+    let fine = settled_by_hand(&sides, &beside_go, ByHand::GivesBack);
+    assert_eq!(fine.objections, []);
+
+    // A child is missing: the queue lacks it, and the split is no step of the model.
+    let lost = settled_by_hand(&sides, &split, ByHand::LosesAChild).objections;
+    let [Objection::Queue {
+        missing,
+        unexpected,
+    }, Objection::Model { .. }] = &lost[..]
+    else {
+        panic!("{lost:#?}");
+    };
+    assert_eq!(
+        (named(missing), unexpected.len()),
+        (BTreeSet::from([last]), 0)
+    );
+    let fields = Reason::fields(["active", "rows"]);
+    assert_eq!(refusal(&lost), Some((POLL, &fields)));
+
+    // Wrong flags: the model has no flags, so only the rows of the queue tell.
+    let flags = settled_by_hand(&sides, &split, ByHand::LosesTheFlags).objections;
+    let [Objection::Queue {
+        missing,
+        unexpected,
+    }] = &flags[..]
+    else {
+        panic!("{flags:#?}");
+    };
+    assert_eq!(named(missing), named(unexpected));
+    assert_eq!(missing.len(), 3);
+    let has_flags = |rows: &[String]| rows.iter().all(|row| row.contains("local_search_enabled"));
+    assert!(has_flags(missing) && !has_flags(unexpected));
+
+    // Settled early: the database ends as it should, so only the order tells.
+    let early = settled_by_hand(&sides, &split, ByHand::SettlesFirst).objections;
+    assert!(matches!(early[..], [Objection::Model { .. }]), "{early:#?}");
+    assert_eq!(refusal(&early), Some((POLL, &Reason::NotEnabled)));
+
+    // Failed, where the job is Go's to take.
+    let failed = settled_by_hand(&sides, &beside_go, ByHand::Fails).objections;
+    let [Objection::Reply {
+        expected, found, ..
+    }, Objection::Job(columns), Objection::Model { .. }] = &failed[..]
+    else {
+        panic!("{failed:#?}");
+    };
+    assert_eq!((*expected, *found), (Fate::LeftToGo, Fate::FailedForGood));
+    let columns: BTreeSet<_> = columns.iter().filter_map(|c| c.split(':').next()).collect();
+    assert_eq!(columns, BTreeSet::from(["error", "ran_at", "status"]));
+    let fields = Reason::fields(["active", "failed", "rows"]);
+    assert_eq!(refusal(&failed), Some((POLL, &fields)));
+
+    // Refused, whatever it is: a job that can be split, and one that is as good as any.
+    for (scenario, fate) in [
+        (split, Fate::Split),
+        (
+            scenario(vec![torrent("It.2021.mkv")], true),
+            Fate::Processed,
+        ),
+        (
+            scenario(vec![torrent("It.2021.mkv")], false),
+            Fate::Processed,
+        ),
+    ] {
+        let idle = settled_by_hand(&sides, &scenario, ByHand::GivesBack).objections;
+        let reply = idle.iter().find_map(|objection| match objection {
+            Objection::Reply {
+                expected, found, ..
+            } => Some((*expected, *found)),
+            _ => None,
+        });
+        assert_eq!(reply, Some((fate, Fate::LeftToGo)), "{idle:#?}");
+        assert_eq!(refusal(&idle), Some((POLL, &Reason::NotEnabled)));
+    }
+}

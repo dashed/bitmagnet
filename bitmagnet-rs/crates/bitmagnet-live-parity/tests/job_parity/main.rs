@@ -6,6 +6,13 @@
 //! [`tmdb`] serves. Then every table that a job can touch, the job's error, and
 //! what each side asked TMDB must be the same.
 //!
+//! Go cannot say what the worker must do with a job that it leaves alone,
+//! splits or carves up. [`settlement`] works that out from the request and the
+//! worker's contract. It also records what the worker commits, and has Spock
+//! check that very run against `docs/dev/rust-rewrite/spec/sole_settlement.spock`.
+//! [`staging`] adds what chance rarely makes, and [`controls`] has one job for
+//! each ending, and workers that are wrong on purpose.
+//!
 //! Needs the Go oracle and a PostgreSQL server, where Go creates the databases:
 //!
 //! ```sh
@@ -14,32 +21,40 @@
 //!   cargo test -p bitmagnet-live-parity --test job_parity -- --ignored
 //! ```
 
+mod controls;
 mod scenario;
+mod settlement;
+mod staging;
 mod store;
 mod tmdb;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bitmagnet_blocking::BlockingManager;
+use bitmagnet_commit_trace::observer::Observer;
+use bitmagnet_commit_trace::process_torrent::{PRODUCER, WORKER};
+use bitmagnet_commit_trace::reader::Checker;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_live_parity::oracle::GoProcess;
 use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
 use bitmagnet_queue::{
-    process_torrent_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome,
-    ProcessTorrentParams, QueueJobOptions, QueueStore,
+    process_torrent_job, ActiveJobInsertReceipt, ProcessTorrentParams, QueueJobOptions, QueueStore,
 };
 use bitmagnet_resolver::LiveContentResolver;
 use bitmagnet_tmdb::{TmdbClient, TmdbConfig};
 use ephyra::prelude::*;
 use ephyra::TestResult;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 use tokio::runtime::Runtime;
 
-use scenario::{scenario, shrink, Scenario};
+use scenario::Scenario;
+use settlement::{Around, Expected, Fate, Polled, Settled};
+use staging::{shrink_staged, staged, Staged};
 use store::Committed;
 use tmdb::Tmdb;
 
@@ -51,22 +66,24 @@ struct Sides {
     /// The worker beside Go, and the one that is alone.
     rust: [ProcessTorrentWorker; 2],
     rust_db: PgPool,
+    /// What queues the jobs there. The observer tells it from the worker.
+    producer: PgPool,
+    rust_url: String,
+    rust_name: String,
+    /// Records the worker's commits. Kept from one job to the next, since it is
+    /// slow to set up.
+    observer: Mutex<Option<Observer>>,
+    /// What Spock checks each worker's commits with.
+    models: [Mutex<Checker>; 2],
 }
 
 /// What became of a job on one side.
+#[derive(Clone)]
 struct Run {
     /// The job's error, its lines sorted, since Go joins them as they come.
     error: Option<Vec<String>>,
     committed: Committed,
     asked: Vec<String>,
-}
-
-enum Worker {
-    Ran(Run),
-    /// It left the job to Go, or without Go it failed it, for this reason.
-    Refused(String, Committed),
-    /// Without Go, it split the job so that only some torrents are refused.
-    Split,
 }
 
 fn lines(error: &str) -> Vec<String> {
@@ -88,13 +105,21 @@ impl Sides {
         )
         .expect("start the Go oracle");
         let databases: BTreeMap<String, String> = go.read().expect("the databases");
-        let connect = |side: &str| {
+        let connect = |side: &str, author: &str| {
+            let options = PgConnectOptions::from_str(&databases[side]).expect("a database's URL");
             let pool = PgPoolOptions::new()
                 .max_connections(8)
-                .connect(&databases[side]);
+                .connect_with(options.application_name(author));
             runtime.block_on(pool).expect("connect to a database")
         };
-        let (go_db, rust_db) = (connect("go"), connect("rust"));
+        let (go_db, rust_db) = (connect("go", PRODUCER), connect("rust", WORKER));
+        let producer = connect("rust", PRODUCER);
+        let rust_url = databases["rust"].clone();
+        let name = rust_url
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.split('?').next());
+        let rust_name = name.expect("a database's name").to_owned();
         let config = TmdbConfig {
             base_url: format!("{tmdb_url}/rust"),
             rate_limit: Duration::ZERO,
@@ -128,17 +153,20 @@ impl Sides {
             go_db,
             rust,
             rust_db,
+            producer,
+            rust_url,
+            rust_name,
+            observer: Mutex::default(),
+            models: settlement::checkers(),
         }
     }
 
-    /// Seeds one side and queues the job there. Returns the job's id.
-    fn prepare(&self, pool: &PgPool, scenario: &Scenario) -> String {
+    /// Queues a job. Returns its id.
+    fn enqueue(&self, pool: &PgPool, payload: &str, priority: i32) -> String {
         self.runtime.block_on(async {
-            store::seed(pool, scenario).await;
-            let params: ProcessTorrentParams =
-                serde_json::from_str(&scenario.payload()).expect("a payload");
+            let params: ProcessTorrentParams = serde_json::from_str(payload).expect("a payload");
             let options = QueueJobOptions {
-                priority: scenario.job.priority,
+                priority,
                 ..QueueJobOptions::default()
             };
             let job = process_torrent_job(&params, options).expect("a job");
@@ -154,86 +182,31 @@ impl Sides {
     }
 
     fn run_go(&self, scenario: &Scenario) -> Run {
-        let job = self.prepare(&self.go_db, scenario);
+        self.ask_go(scenario, &[scenario.payload()])
+    }
+
+    /// Runs a job for each group of hashes, one after the other, on what the
+    /// scenario starts with.
+    fn run_go_on(&self, scenario: &Scenario, jobs: &[&[String]]) -> Run {
+        let payloads: Vec<String> = jobs.iter().map(|job| scenario.republished(job)).collect();
+        self.ask_go(scenario, &payloads)
+    }
+
+    fn ask_go(&self, scenario: &Scenario, payloads: &[String]) -> Run {
+        self.runtime.block_on(store::seed(&self.go_db, scenario));
+        self.tmdb.set(&scenario.titles);
+        let job = self.enqueue(&self.go_db, &scenario.payload(), scenario.job.priority);
         let mut go = self.go.lock().expect("the Go oracle failed earlier");
-        let error: Option<String> = go.ask(&scenario.payload()).expect("run the job in Go");
+        let mut error: Option<String> = None;
+        for payload in payloads {
+            error = go.ask(payload).expect("run the job in Go");
+        }
         Run {
             error: error.as_deref().map(lines),
             committed: self.runtime.block_on(store::read(&self.go_db, &job)),
             asked: self.tmdb.asked("go"),
         }
     }
-
-    fn run_rust(&self, scenario: &Scenario) -> Worker {
-        let job = self.prepare(&self.rust_db, scenario);
-        let outcome = self
-            .runtime
-            .block_on(self.rust[usize::from(scenario.job.sole)].run_once())
-            .expect("poll the queue");
-        let committed = self.runtime.block_on(store::read(&self.rust_db, &job));
-        let error = match outcome {
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }) => None,
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. }) => {
-                let error: String = self
-                    .runtime
-                    .block_on(
-                        sqlx::query_scalar("SELECT error FROM queue_jobs WHERE id = $1")
-                            .bind(&job)
-                            .fetch_one(&self.rust_db),
-                    )
-                    .expect("the job's error");
-                // Go's queue server adds this to what the handler returns.
-                let error = error
-                    .strip_prefix("job failed to process: ")
-                    .expect("Go's wording");
-                Some(lines(error))
-            }
-            AdmittedConsumeOutcome::Abstained { reason, .. } => {
-                return Worker::Refused(reason, committed)
-            }
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { error, .. }) => {
-                return Worker::Refused(error, committed)
-            }
-            AdmittedConsumeOutcome::Split { .. } => return Worker::Split,
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => {
-                panic!("the worker did not claim the job")
-            }
-        };
-        Worker::Ran(Run {
-            error,
-            committed,
-            asked: self.tmdb.asked("rust"),
-        })
-    }
-}
-
-/// A refused torrent keeps the others of its job from matching Go as a whole.
-/// Still, each torrent is as Go leaves it, or as it was `before` and waiting in
-/// a job. Returns the torrents of which neither is true.
-///
-/// Where Go cannot even read a hint, it fails the whole job, and there is no
-/// result of Go's to match: then the worker may save the others.
-fn lost(scenario: &Scenario, go: &Run, rust: &Run, before: &Committed) -> Vec<String> {
-    let rows = |committed: &Committed, hash: &str| -> Vec<String> {
-        ["torrent_contents", "torrent_tags", "torrents"]
-            .iter()
-            .flat_map(|table| &committed[table])
-            .filter(|row| row.contains(hash))
-            .cloned()
-            .collect()
-    };
-    let mut errors = go.error.iter().flatten();
-    let unreadable = errors.any(|line| line.starts_with("sql: Scan error"));
-    (scenario.info_hashes())
-        .filter(|hash| {
-            let now = rows(&rust.committed, hash);
-            let mut jobs = rust.committed["queue_jobs"].iter();
-            let waits = rust.error.is_some() || jobs.any(|job| job.contains(hash.as_str()));
-            let untouched = now == rows(before, hash);
-            let as_go_leaves_it = now == rows(&go.committed, hash);
-            !(as_go_leaves_it && !unreadable || untouched && waits || !untouched && unreadable)
-        })
-        .collect()
 }
 
 /// What the two sides disagree about, or nothing.
@@ -324,7 +297,59 @@ const REACHED: &[&str] = &[
     "asks /tv",
     "a match",
     "a new title",
+    // Each way in which a job can end, and what Spock has seen of them.
+    "processed",
+    "put off",
+    "left to Go",
+    "failed for good",
+    "split",
+    "refused in part",
+    "replayed by Spock",
 ];
+
+/// Whether a line of a job's error is about a torrent that the worker refuses.
+fn is_refusal(line: &str) -> bool {
+    line.starts_with("hint: ") || line.starts_with("ambiguous: ")
+}
+
+/// `run` without the queue, which [`settlement`] checks by the contract.
+fn without_jobs(run: &Run) -> Run {
+    let mut run = run.clone();
+    run.committed.remove("queue_jobs");
+    run
+}
+
+/// Runs the job on both sides. The worker, of which `poll` is one poll, must do
+/// with it what the contract says, and where Go does the same, commit the same.
+/// Returns what is wrong.
+fn judge(
+    sides: &Sides,
+    scenario: &Scenario,
+    around: Around,
+    poll: &dyn Fn() -> Polled,
+) -> (Expected, Settled, Vec<String>) {
+    let go = sides.run_go(scenario);
+    let expected = sides.expect(scenario, around, &go);
+    sides.tmdb.set(&scenario.titles);
+    let rust = sides.settle(scenario, around, &expected, poll);
+    describe(scenario, &go);
+    let mut wrong: Vec<String> = rust.objections.iter().map(ToString::to_string).collect();
+    match (rust.fate, &expected.others) {
+        (Fate::Processed | Fate::PutOff, None) => wrong.push(differences(&go, &rust.run)),
+        // The rest of the job is as Go leaves it without the refused torrents. If
+        // it fails, its error has a line more for each of these.
+        (Fate::Processed | Fate::PutOff, Some(others)) => {
+            let mut rust = rust.run.clone();
+            if let Some(error) = &mut rust.error {
+                error.retain(|line| !is_refusal(line));
+            }
+            wrong.push(differences(&without_jobs(others), &without_jobs(&rust)));
+        }
+        _ => {}
+    }
+    wrong.retain(|wrong| !wrong.is_empty());
+    (expected, rust, wrong)
+}
 
 #[test]
 #[ignore = "needs BITMAGNET_JOB_ORACLE and POSTGRES_DSN"]
@@ -337,45 +362,17 @@ fn go_and_the_worker_commit_the_same() {
         .no_regressions();
     let report = check(
         &config,
-        scenario.with_shrink(shrink),
-        |scenario: Scenario| {
-            sides.tmdb.set(&scenario.titles);
-            let go = sides.run_go(&scenario);
-            let rust = sides.run_rust(&scenario);
-            describe(&scenario, &go);
-            match rust {
-                Worker::Ran(rust) => {
-                    let differences = differences(&go, &rust);
-                    if differences.is_empty() {
-                        return TestResult::Pass;
-                    }
-                    if !scenario.job.sole || !scenario.has_refusable_torrent() {
-                        return TestResult::fail(format!("{}\n{differences}", scenario.payload()));
-                    }
-                    classify(true, "refused in part");
-                    let job = sides.prepare(&sides.rust_db, &scenario);
-                    let before = sides.runtime.block_on(store::read(&sides.rust_db, &job));
-                    let lost = lost(&scenario, &go, &rust, &before);
-                    TestResult::check(lost.is_empty(), format!("lost {lost:?}\n{differences}"))
-                }
-                Worker::Split => {
-                    classify(true, "split");
-                    TestResult::check(scenario.may_be_refused(), "split without a reason")
-                }
-                Worker::Refused(reason, committed) => {
-                    classify(true, "refused");
-                    if !scenario.may_be_refused() {
-                        return TestResult::fail(format!("refused: {reason}"));
-                    }
-                    // A refused job is as if the worker had never seen it.
-                    let job = sides.prepare(&sides.rust_db, &scenario);
-                    let before = sides.runtime.block_on(store::read(&sides.rust_db, &job));
-                    TestResult::check(
-                        committed == before,
-                        format!("refused, and yet it wrote: {reason}"),
-                    )
-                }
-            }
+        staged.with_shrink(shrink_staged),
+        |staged: Staged| {
+            let Staged { scenario, around } = staged;
+            let (expected, rust, wrong) =
+                judge(&sides, &scenario, around, &|| sides.poll(&scenario));
+            classify(true, rust.fate.label());
+            classify(true, expected.excluded.unwrap_or("replayed by Spock"));
+            let in_part = rust.fate == Fate::Processed && expected.others.is_some();
+            classify(in_part, "refused in part");
+            let report = format!("{}\n{}", scenario.payload(), wrong.join("\n"));
+            TestResult::check(wrong.is_empty(), report)
         },
     );
     println!("{report}");
@@ -384,6 +381,19 @@ fn go_and_the_worker_commit_the_same() {
         let seen = report.labels.get(*label).copied().unwrap_or_default();
         assert!(seen * 100 >= report.tests, "{label}: {seen} jobs");
     }
-    let refused = report.labels.get("refused").copied().unwrap_or_default();
-    assert!(refused * 4 <= report.tests, "refused {refused} jobs");
+    let count = |label: &str| report.labels.get(label).copied().unwrap_or_default();
+    let replayed = count("replayed by Spock");
+    println!("{} jobs: {replayed} replayed by Spock", report.tests);
+    for reason in settlement::EXCLUSIONS {
+        println!("  {} not: {reason}", count(reason));
+    }
+    let excluded: u64 = settlement::EXCLUSIONS
+        .iter()
+        .map(|reason| count(reason))
+        .sum();
+    assert_eq!(
+        replayed + excluded,
+        report.tests,
+        "every job is one or the other"
+    );
 }

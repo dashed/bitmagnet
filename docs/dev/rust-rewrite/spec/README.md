@@ -36,6 +36,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
   should have, or is working on.
 - **Either side claiming a row the other has locked:** both work on the job, and it settles twice.
 - **Publishing the retry job after the settle:** a crash between the two loses the carved torrents.
+- **A sole worker while Go still runs:** it fails jobs that Go could do.
 
 ## Checking the real worker
 
@@ -60,7 +61,8 @@ one poll can commit several times, so a job whose row is gone looks like one tha
 `worker_pg/committed_effects.rs` records the same worker commit by commit, and asks the model
 `commits` in `sole_settlement.spock`, in which every step that writes is a line of the trace. One
 split succeeds. The `COMMIT` of another fails, and it succeeds at the next poll, beside a child that
-is queued already.
+is queued already. In three more, the worker's own loop is told to stop in the middle of the split.
+The queue then holds all of it or nothing, and the next worker goes on from there.
 
 The commands above run this too. Afterwards come the tests of the parts it is made of. One compares
 the reader with what `check-traces.sh` expects of the older runs in `/tmp/traces`:
@@ -100,6 +102,7 @@ What this does not show:
   the test lists these fields. A commit that failed a job could be two steps and is not named.
 - Columns that the model does not have, such as `error`, `priority` or the content's title. The test
   compares the new jobs' rows with Go's itself.
+- What a job deletes. The model has no deletions, so generated jobs with one are not replayed.
 - A race between two commits: the observer lets only one through at a time.
 
 ## Driving the real Go queue server
@@ -431,9 +434,36 @@ rematch, turn each classifier flag on or off, name torrents that are gone or nam
 have an importer's priority. TMDB can fail or send a bad date. In 40% of the jobs the worker runs
 with `--sole`.
 
-The worker may refuse a job only where its contract gives a reason, and then nothing may change.
-With `--sole`, each torrent must be as Go leaves it, or untouched and waiting in a job. A worker that
-refuses too much fails the test, and so does a run that misses one of the situations it is for.
+Go has no answer for a job that the worker leaves alone, splits or carves up. There the contract
+says what must happen, and the test works it out from the request, before the worker runs:
+
+- **Left to Go:** the job's row and every other table are as they were.
+- **Split:** the job is processed, and there is one new job for each torrent, with exactly the
+  request's mode and flags. A child that was queued already is not queued twice. Then the worker runs
+  the new jobs, and the result must be what Go commits for them one by one.
+- **Refused in part:** the rest of the job is as Go leaves it without those torrents, and a retry job
+  names exactly them.
+- **Failed for good:** only where each torrent is refused by itself.
+
+The rows are read on a new connection, not taken from the worker's answer. A tenth of the jobs
+get two torrents that can't be saved together, since chance makes almost none. In some, a child is
+already waiting, or the first `COMMIT` fails.
+
+The same run is also recorded [commit by commit](#checking-each-commit-of-the-worker) and must be a
+run of the model `generated`, or of `generated_beside_go`. The test prints how many jobs were
+replayed, and how many were not for which reason. It fails if any kind of ending is rarer than one
+job in a hundred.
+
+`job_parity/controls.rs` has one fixed job for each ending. It also has workers that are wrong on
+purpose, and each must be rejected for what it does:
+
+| Worker | Rejected by |
+| --- | --- |
+| Loses a child of a split | The expected jobs, and the model: `active`, `rows` |
+| Loses the flags of the new jobs | The expected jobs. The model has no flags |
+| Settles the job before it adds the children | The model. The end is the same |
+| Fails a job that it should leave to Go | The reply, the job's row, and the model |
+| Gives every job back | The reply, and the model: `leave` had no reason |
 
 ```sh
 go test -tags integration -c -o /tmp/joboracle ./internal/processor/processortest
