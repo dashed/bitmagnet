@@ -237,8 +237,9 @@ impl Drive {
             Some("buffer") => Duration::from_secs(86_400),
             other => bail!("flush or buffer, not {other:?}"),
         };
-        // This trigger drops a deletion by the worker without an error.
-        let swallows = match words.next() {
+        // Puts back what the worker deletes, as that commits. Up to then the
+        // torrent is gone, so the worker reports success.
+        let undoes = match words.next() {
             None => "false",
             Some("deletes-nothing") => "true",
             // Go's rule, and the worker's before #47.
@@ -254,21 +255,20 @@ impl Drive {
             .await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE drive_fault (what text); \
-             CREATE FUNCTION drive_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-               IF current_setting('application_name') = '{WORKER}' AND {swallows} THEN \
+             CREATE FUNCTION drive_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF current_setting('application_name') <> '{WORKER}' THEN \
                  RETURN NULL; \
                END IF; \
-               RETURN OLD; END $$; \
-             CREATE TRIGGER drive_delete BEFORE DELETE ON torrents FOR EACH ROW \
-               EXECUTE FUNCTION drive_delete(); \
-             CREATE FUNCTION drive_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-               IF current_setting('application_name') = '{WORKER}' \
-                  AND EXISTS (SELECT FROM drive_fault WHERE what = 'commit') THEN \
+               IF EXISTS (SELECT FROM drive_fault WHERE what = 'commit') THEN \
                  RAISE EXCEPTION 'drive: this commit fails'; \
                END IF; \
-               IF current_setting('application_name') = '{WORKER}' \
-                  AND EXISTS (SELECT FROM drive_fault WHERE what = 'lose') THEN \
+               IF EXISTS (SELECT FROM drive_fault WHERE what = 'lose') THEN \
                  PERFORM pg_advisory_xact_lock_shared({BARRIER}); \
+               END IF; \
+               IF {undoes} THEN \
+                 INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, \
+                   updated_at) VALUES (OLD.info_hash, OLD.name, OLD.size, OLD.private, \
+                   OLD.files_status, OLD.created_at, OLD.updated_at); \
                END IF; \
                RETURN NULL; END $$; \
              CREATE CONSTRAINT TRIGGER drive_commit AFTER DELETE ON torrents \
@@ -740,8 +740,7 @@ impl Drive {
             "failed_settles": self.failed_settles,
             "lost_replies": self.lost_replies,
         });
-        // After a lost reply it can't tell a hash that waits from one in the filter.
-        if !self.flushes && self.lost_replies == 0 {
+        if !self.flushes {
             state["buffer"] = json!(buffer);
         }
         Ok(state)

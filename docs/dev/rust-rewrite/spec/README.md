@@ -279,10 +279,10 @@ The URL names a migrated database that nothing else is connected to. The driver 
 
 - `delete_worker` and `delete_worker_without_a_flush` must match the model: with a flush in every job
   that deletes, and with hashes that wait. 27 seeds give the three torrents every mix of kinds.
-- `late_flush_spares_what_came_since` and `late_flush_after_a_failure_spares_what_came_since` must
-  match too. They aim at the steps that random runs seldom take in this order: hashes wait, because
-  no flush was due, one failed, or its reply was lost. A torrent is renamed or comes back, may be
-  classified, and then comes the flush.
+- `late_flush_spares_what_came_since` must match too. It aims at steps that random runs seldom take in
+  this order: hashes wait, a torrent is renamed or comes back, it may be classified, and then comes
+  the flush. `late_flush_after_a_failure_spares_what_came_since` starts with a flush that fails, and
+  `late_flush_after_a_lost_reply_spares_what_came_since` also has one that is committed unheard.
 - `bug_deletes_nothing` and `bug_needs_a_neighbour` break the deletion in the database, and must
   fail. The second is Go's rule, and the worker's before
   [#47](https://github.com/dashed/bitmagnet/issues/47).
@@ -528,7 +528,7 @@ longer needed. The model has two limits to keep in mind:
   model's: no run asks the real installs to refuse a move.
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist
   fails only when a torrent to delete has changed. The check and the deletion are one step there; in
-  the code a torrent can still change between them. There is one worker and no Go beside it.
+  the code the deletion compares once more. There is one worker and no Go beside it.
 - `delete_jobs.spock` has three torrents and one job at a time. A torrent changes between the read and
   the write or between two jobs, not between the last check and the deletion, nor during a flush.
   `worker_pg` has tests for those. The model has no rule for a torrent that comes back after its hash

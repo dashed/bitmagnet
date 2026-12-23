@@ -814,7 +814,7 @@ fn grouping(g: &mut Source) -> Grouping {
 /// Remembers the blocked hashes. Unlike the real manager it deletes no torrent,
 /// so here the worker's own transaction has to.
 #[derive(Default)]
-struct Blocked(Mutex<BTreeSet<String>>);
+pub(super) struct Blocked(Mutex<BTreeSet<String>>);
 
 impl BlockingManager for Blocked {
     fn block<'a>(&'a self, targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
