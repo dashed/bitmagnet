@@ -3,8 +3,7 @@ name: Checks
 on:
   push:
     branches:
-      - main
-      - develop
+      - alberto/my-fork
   pull_request:
 
 jobs:

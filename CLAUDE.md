@@ -1,5 +1,8 @@
 # BitMagnet Development Reference
 
+`alberto/my-fork` is the main branch. Open every pull request against it in `dashed/bitmagnet`, and
+none in the original project. [FORK_WORKFLOW.md](FORK_WORKFLOW.md) has the steps.
+
 ## Build & Run Commands
 
 - Build Go app: `task build`
