@@ -48,6 +48,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# Generates the schedules that worker_pg drives the worker's loop through.
+ephyra = "=0.0.1"
 # Captures the abstain guard's log lines, which the parity harness reads.
 tracing-subscriber.workspace = true
 

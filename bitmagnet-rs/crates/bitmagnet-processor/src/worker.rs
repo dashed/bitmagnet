@@ -49,18 +49,18 @@
 //! each.
 //!
 //! Each abstention is counted with a `reason` label: `payload`, `hint`,
-//! `ambiguous`, `resolver`, `conflict`, or `unsupported`.
+//! `ambiguous`, `resolver`, `conflict`, or `unsupported`. The job is excluded
+//! from the worker's claims for a cool-off, and the next claim follows at once.
+//! A full exclusion list forgets nothing: an abstention it cannot record makes
+//! the loop sleep a check interval, as after an empty poll, so a backlog larger
+//! than the list is claimed once per interval, not in a loop.
 //!
 //! With [`ProcessTorrentWorkerConfig::sole`] the worker is the queue's only
 //! consumer ([`ProcessTorrentAdmission::Sole`]): it claims every due row up
 //! to the organic bound, whatever its payload, since no one else will. It
 //! still abstains only on a TMDB 401, which needs a new key. Nothing short of
 //! a restart clears the client's 401 latch, so such a job stays excluded from
-//! the worker's claims for the life of the process, and the next claim
-//! follows at once. A full exclusion list forgets nothing: an abstention it
-//! cannot record makes the loop sleep a check interval, as after an empty
-//! poll, so a backlog larger than the list is claimed once per interval, not
-//! in a loop. Otherwise it
+//! the worker's claims for the life of the process. Otherwise it
 //! keeps Go's granularity, the torrent, for what it cannot process, and
 //! settles `failed` at once, with Go's handler prefix and an explicit cause,
 //! what no retry would change, rather than wait for a consumer that is not
@@ -547,8 +547,8 @@ impl ProcessTorrentWorker {
     }
 
     /// [`Self::run_once`], and whether the loop sleeps before the next poll:
-    /// after an empty or failed poll, or an abstention the queue's only
-    /// consumer could not exclude.
+    /// after an empty or failed poll, or an abstention that did not fit the
+    /// exclusion list.
     async fn poll(&self) -> (Result<AdmittedConsumeOutcome, QueuePgError>, bool) {
         let started = Instant::now();
         self.liveness.arm(
@@ -604,9 +604,9 @@ impl ProcessTorrentWorker {
     /// The loop self-chains after a claim. When no admitted job was eligible
     /// or the attempt failed with a database error it sleeps `check_interval`,
     /// like Go's `serverHandler.start`, moved by a uniform draw within
-    /// `±check_jitter` (none by default). So it does after an abstention the
-    /// queue's only consumer could not exclude, its exclusion list being
-    /// full. Errors never end the loop.
+    /// `±check_jitter` (none by default). So it does after an abstention that
+    /// it could not exclude, the exclusion list being full. Errors never end
+    /// the loop.
     ///
     /// A job in flight when `shutdown` resolves gets `shutdown_grace` to
     /// settle. After that it is dropped, which rolls back its claim
@@ -989,20 +989,12 @@ impl ProcessTorrentWorker {
     }
 
     /// Exclude the abstained `job` from this worker's claims, and whether it
-    /// was. Beside Go a full list forgets its oldest entry. The queue's only
-    /// consumer forgets none: a forgotten row is the first one its next claim
-    /// would take, so the claims would cycle over the backlog without end. It
-    /// leaves the job unexcluded instead, and warns the first time its list
-    /// is full.
+    /// was. A full list forgets no entry: a forgotten row is the first one the
+    /// next claim would take, so the claims would cycle over the backlog
+    /// without end. It leaves the job unexcluded instead, and warns the first
+    /// time it is full.
     fn exclude(&self, job: &DequeuedJob) -> bool {
         let mut excluded = self.excluded.lock().expect("exclusion list lock");
-        if !self.is_sole() {
-            excluded.push_back((job.id.clone(), Instant::now()));
-            while excluded.len() > self.config.max_excluded {
-                excluded.pop_front();
-            }
-            return true;
-        }
         let recorded = excluded.len() < self.config.max_excluded;
         if recorded {
             excluded.push_back((job.id.clone(), Instant::now()));

@@ -1124,6 +1124,12 @@ jobs:
             -p bitmagnet-queue --test batch_selection_pg -- \
             --ignored --exact batch_selection_matches_go_postgres_oracle \
             --test-threads=1
+      # worker_pg asks everystate whether the model allows each run of the worker.
+      - name: Install Everystate, and check the model of the worker's loop
+        working-directory: ${{ github.workspace }}
+        run: |
+          npm install --global --ignore-scripts everystate@0.4.6
+          docs/dev/rust-rewrite/spec/worker_loop/check.sh
       # These #[ignore]d tests connect to migrated, sentinel-named writer
       # databases. They truncate and seed tables, so both remain disposable.
       - name: Run live-PG (ignored) tests
