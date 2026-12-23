@@ -291,6 +291,7 @@ test importer.test::TestGroupsAreSaved                                          
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok
 test importer.test::TestCloseSavesWhatImportTook                                      ok
 test importer.test::TestCancelWhileASenderWaits                                       ok
+test importer.test::TestCancelWhileAQueryIsSent                                       ok
 test importer.test::TestARolledBackSourceIsCreatedAgain                               ok
 test importer.test::TestGeneratedImports                                              ok
 test importer.test::TestSpockDrive                                                    skipped
