@@ -1,0 +1,385 @@
+// Which jobs Go claims from a queue it shares with the Rust worker, active or on standby.
+//
+// Code: internal/queue/server (handleJob, newServerHandler, QUEUE_SERVER_STANDBY_QUEUES,
+// QUEUE_SERVER_STANDBY_LAG and bitmagnet_queue_jobs_claimed_total). The `test` blocks run that
+// code against PostgreSQL, one step at a time (spock_drive_integration_test.go).
+//
+// Time passes in ticks. For the real code a tick is 5 minutes, so the default lag is 3.
+
+type Job;
+
+const LAG: Nat;
+const MAX_RETRIES: Nat;
+// Jobs stop ageing here, to keep the check finite.
+const HORIZON: Nat;
+const RESTARTS: Bool;
+const WORKER: Bool;
+// What the design relies on. Each is true in the code, and a `bug_` model turns one off.
+const STANDBY_WAITS: Bool;
+const SKIPS_LOCKED: Bool;
+const COUNTS_FAILURES: Bool;
+
+type Mode =
+    | Active
+    | Standby
+
+type Status =
+    | Pending
+    | Retry
+    | Processed
+    | Failed
+
+struct State {
+    mode: Mode,
+    // The queue's rows.
+    status: Map<Job, Status>,
+    priority: Map<Job, 0..=1>,
+    retries: Map<Job, 0..=MAX_RETRIES>,
+    // Whole ticks since run_after, for the rows still to run. -1 is not due yet.
+    overdue: Map<Job, -1..=HORIZON>,
+    // The row the worker has locked while it works on it.
+    held: Set<Job>,
+    // jobs_claimed_total of the running process, by mode.
+    claims: Map<Mode, Nat>,
+    #taken: Map<Mode, Nat>,
+    #taken_early: Set<Job>,
+    #taken_while_held: Set<Job>,
+    #worker_tried: Set<Job>,
+    #standby_took: Set<Job>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            mode: Standby,
+            status: {},
+            priority: {},
+            retries: {},
+            overdue: {},
+            held: {},
+            claims: {Active -> 0, Standby -> 0},
+            #taken: {Active -> 0, Standby -> 0},
+            #taken_early: {},
+            #taken_while_held: {},
+            #worker_tried: {},
+            #standby_took: {},
+        }
+    }
+
+    action enqueue(self, j: Job, priority: Int, due: Bool) -> State {
+        require !(j in self.status.keys());
+        Self {
+            ..self,
+            status: self.status.update(j, Pending),
+            priority: self.priority.update(j, priority),
+            retries: self.retries.update(j, 0),
+            overdue: self.overdue.update(j, if due { 0 } else { -1 }),
+        }
+    }
+
+    action tick(self) -> State {
+        Self {
+            ..self,
+            overdue:
+                {
+                    j -> if self.overdue[j] < HORIZON {
+                        self.overdue[j] + 1
+                    } else {
+                        self.overdue[j]
+                    } for j in self.overdue.keys()
+                },
+        }
+    }
+
+    fn lag(self) -> Int {
+        if self.mode == Standby { LAG } else { 0 }
+    }
+
+    // The rows handleJob's WHERE and SKIP LOCKED leave.
+    fn claimable(self) -> Set<Job> {
+        {
+            j for j in self.overdue.keys() if self.overdue[j] >= (
+                if STANDBY_WAITS {
+                    self.lag()
+                } else {
+                    0
+                }
+            )
+            && (SKIPS_LOCKED ==> !(j in self.held))
+        }
+    }
+
+    // ORDER BY status = 'retry', priority, run_after.
+    fn comes_before(self, a: Job, b: Job) -> Bool {
+        let retry_a = self.status[a] == Retry;
+        let retry_b = self.status[b] == Retry;
+        if retry_a != retry_b {
+            retry_b
+        } else if self.priority[a] != self.priority[b] {
+            self.priority[a] < self.priority[b]
+        } else {
+            self.overdue[a] > self.overdue[b]
+        }
+    }
+
+    // One poll of Go's handler. It takes the first claimable job and settles it, or does nothing.
+    // Two jobs that differ by less than a tick may go in either order.
+    action go_polls(self, succeeds: Bool) -> State {
+        let jobs = self.claimable();
+        if jobs == {} {
+            self
+        } else {
+            let j = one_of(
+                {
+                    a for a in jobs if all b in jobs {
+                        !self.comes_before(b, a)
+                    }
+                }
+            );
+            let runs = if self.status[j] == Retry { self.retries[j] + 1 } else { self.retries[j] };
+            let to = if succeeds { Processed } else if runs < MAX_RETRIES { Retry } else { Failed };
+            let counted = if succeeds || COUNTS_FAILURES { 1 } else { 0 };
+            Self {
+                ..self,
+                status: self.status.update(j, to),
+                retries: self.retries.update(j, runs),
+                overdue:
+                    if to == Retry { self.overdue.update(j, -1) } else { self.overdue.remove(j) },
+                claims: self.claims.update(self.mode, self.claims[self.mode] + counted),
+                #taken: self.#taken.update(self.mode, self.#taken[self.mode] + 1),
+                #taken_early:
+                    if self.overdue[j] < self.lag() {
+                        self.#taken_early | {j}
+                    } else {
+                        self.#taken_early
+                    },
+                #taken_while_held: self.#taken_while_held | (self.held & {j}),
+                #standby_took:
+                    if self.mode == Standby {
+                        self.#standby_took | {j}
+                    } else {
+                        self.#standby_took
+                    },
+            }
+        }
+    }
+
+    // A new process, whose counters start at zero.
+    action restart(self, mode: Mode) -> State {
+        require RESTARTS;
+        Self {
+            ..self,
+            mode,
+            claims: {Active -> 0, Standby -> 0},
+            #taken: {Active -> 0, Standby -> 0},
+        }
+    }
+
+    // The worker takes a due job. Which ones it admits is up to it.
+    action worker_claims(self, j: Job) -> State {
+        require WORKER && self.held == {};
+        require j in self.overdue.keys() && self.overdue[j] >= 0;
+        Self {
+            ..self,
+            held: {j},
+            #worker_tried: self.#worker_tried | {j},
+        }
+    }
+
+    action worker_settles(self, j: Job) -> State {
+        require j in self.held && j in self.overdue.keys();
+        Self {
+            ..self,
+            held: {},
+            status: self.status.update(j, Processed),
+            overdue: self.overdue.remove(j),
+        }
+    }
+
+    // It abstained or died: its transaction rolls back and the row is as it was.
+    action worker_lets_go(self) -> State {
+        require self.held != {};
+        Self {
+            ..self,
+            held: {},
+        }
+    }
+
+    action go_works(self) -> State {
+        any succeeds: Bool {
+            self.go_polls(succeeds)
+        }
+    }
+
+    action worker_finishes(self) -> State {
+        any {
+            any j: Job {
+                self.worker_settles(j)
+            },
+            self.worker_lets_go(),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any j: Job,
+            priority in {0, 1},
+            due: Bool {
+                self.enqueue(j, priority, due)
+            },
+            self.tick(),
+            self.go_works(),
+            any mode in {Active, Standby} {
+                self.restart(mode)
+            },
+            any j: Job {
+                self.worker_claims(j)
+            },
+            self.worker_finishes(),
+        }
+    }
+
+    fn standby_waits_for_the_lag(self) -> Bool {
+        self.#taken_early == {}
+    }
+
+    fn one_consumer_per_job(self) -> Bool {
+        self.#taken_while_held == {}
+    }
+
+    // Zero standby claims is what says Go is no longer needed, so none may go uncounted.
+    fn every_claim_is_counted(self) -> Bool {
+        self.claims == self.#taken
+    }
+
+    fn standby_takes_only_what_the_worker_tried(self) -> Bool {
+        self.#standby_took <= self.#worker_tried
+    }
+
+    fn zero_means_go_took_nothing(self) -> Bool {
+        self.claims[Standby] == 0 ==> self.#standby_took == {}
+    }
+
+    fn every_job_settles() -> Temporal {
+        all j: Job {
+            leads_to(
+                fn(s: State) {
+                    j in s.overdue.keys()
+                },
+                fn(s: State) {
+                    !(j in s.overdue.keys())
+                },
+            )
+        }
+    }
+}
+
+model standby {
+    type Job = {j1, j2};
+    const LAG = 3;
+    const MAX_RETRIES = 1;
+    const HORIZON = 4;
+    const RESTARTS = true;
+    const WORKER = true;
+    const STANDBY_WAITS = true;
+    const SKIPS_LOCKED = true;
+    const COUNTS_FAILURES = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::standby_waits_for_the_lag,
+        State::one_consumer_per_job,
+        State::every_claim_is_counted,
+    ];
+    deadlock = false;
+}
+
+// The way back: with no worker at all, Go on standby settles every job by itself.
+model standby_without_the_worker {
+    ..standby;
+    const WORKER = false;
+    const RESTARTS = false;
+    properties = [State::every_job_settles];
+    fairness = [
+        weakly_fair(fn(s: State) { s.tick() }),
+        weakly_fair(fn(s: State) { s.go_works() }),
+    ];
+}
+
+// A worker that takes jobs and never settles one can't keep them from Go either.
+model standby_beside_a_failing_worker {
+    ..standby_without_the_worker;
+    const WORKER = true;
+    fairness = [
+        weakly_fair(fn(s: State) { s.tick() }),
+        strongly_fair(fn(s: State) { s.go_works() }),
+        weakly_fair(fn(s: State) { s.worker_finishes() }),
+    ];
+}
+
+model bug_standby_ignores_the_lag {
+    ..standby;
+    const STANDBY_WAITS = false;
+    expect = invariant(State::standby_waits_for_the_lag);
+}
+
+model bug_go_takes_a_locked_job {
+    ..standby;
+    const SKIPS_LOCKED = false;
+    expect = invariant(State::one_consumer_per_job);
+}
+
+model bug_only_successes_are_counted {
+    ..standby;
+    const COUNTS_FAILURES = false;
+    expect = invariant(State::every_claim_is_counted);
+}
+
+// A standby claim doesn't show that the worker skipped the job: Go also takes a backlog that
+// the worker hasn't reached.
+model known_limit_standby_takes_a_backlog {
+    ..standby;
+    const RESTARTS = false;
+    invariants = [State::standby_takes_only_what_the_worker_tried];
+    expect = invariant(State::standby_takes_only_what_the_worker_tried);
+}
+
+// The counter forgets at a restart: read it as an increase over the 7 days, not as its value.
+model known_limit_a_restart_resets_the_count {
+    ..standby;
+    invariants = [State::zero_means_go_took_nothing];
+    expect = invariant(State::zero_means_go_took_nothing);
+}
+
+// What the tests below steer the real code through.
+model driven {
+    ..standby;
+    type Job = {j1, j2, j3};
+    symmetry = [Job];
+}
+
+// spock picks each step, and drive-go-queue.sh takes it with the real handleJob on PostgreSQL.
+test go_queue_server {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-go-queue.sh";
+    seeds = 300;
+    steps = 40;
+    // Finds a wrong claim order several times sooner than `coverage` does.
+    strategy = random;
+}
+
+// Broken on purpose, so the test must fail. A lag one tick short:
+test bug_short_lag {
+    ..go_queue_server;
+    args = ["short-lag"];
+    expect = diverges;
+}
+
+// A worker that works on a job without locking its row, so Go takes it too:
+test bug_worker_without_a_lock {
+    ..go_queue_server;
+    args = ["worker-without-a-lock"];
+    expect = diverges;
+}

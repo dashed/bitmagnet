@@ -14,6 +14,7 @@ on:
     branches: [main, develop, alberto/my-fork]
     paths:
       - "bitmagnet-rs/**"
+      - "docs/dev/rust-rewrite/spec/**"
       - "go.mod"
       - "go.sum"
       - "**/*.go"
@@ -42,6 +43,7 @@ on:
   pull_request:
     paths:
       - "bitmagnet-rs/**"
+      - "docs/dev/rust-rewrite/spec/**"
       - "go.mod"
       - "go.sum"
       - "**/*.go"
@@ -1109,6 +1111,13 @@ jobs:
           npm install --global spock-cli@0.18.0
           spock check docs/dev/rust-rewrite/spec
           docs/dev/rust-rewrite/spec/check-traces.sh "$RUNNER_TEMP/spock-traces"
+      - name: Run the Go queue server's PostgreSQL tests, and drive it through its Spock model
+        working-directory: ${{ github.workspace }}
+        run: |
+          go test -tags integration -count=1 ./internal/queue/server
+          # `spock test` passes when it finds no test.
+          spock test docs/dev/rust-rewrite/spec --list --json | jq -e 'length > 0'
+          spock test docs/dev/rust-rewrite/spec
       - name: Run GraphQL PostgreSQL read parity
         working-directory: ${{ github.workspace }}
         run: |
