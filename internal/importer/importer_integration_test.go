@@ -551,6 +551,8 @@ func (s schedule) check(
 	}
 
 	for _, group := range groups {
+		require.LessOrEqual(t, len(group), int(s.bufferSize))
+
 		if len(group) == int(s.bufferSize) {
 			seen["full group"]++
 		} else {
