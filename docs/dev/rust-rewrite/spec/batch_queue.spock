@@ -17,6 +17,8 @@ const CHUNKS: Nat;
 const CHUNK: Nat;
 const MAX_RETRIES: Nat;
 const CRASHES: Nat;
+// How often an insert fails for another reason, such as a lost connection.
+const FAILURES: Nat;
 // An insert that meets an active row skips that row, as in Rust. In Go it fails the whole
 // statement.
 const SKIPS_ACTIVE: Bool;
@@ -41,14 +43,18 @@ struct State {
     // row stays active until it settles.
     pages: Set<Nat>,
     running: Set<Nat>,
+    // The waiting jobs that an insert changed. There must be none: a job keeps its own delay and
+    // retries.
+    disturbed: Set<Nat>,
     // What each batch asked for that no job has finished since.
-    owed: Set<(Batch, Nat)>,
+    #owed: Set<(Batch, Nat)>,
     // What each batch asked for that no job has started on since.
     unread: Set<(Batch, Nat)>,
     started: Set<Batch>,
     failed: Set<Row>,
     phase: Phase,
     crashes: 0..=CRASHES,
+    failures: 0..=FAILURES,
 }
 
 impl State {
@@ -57,12 +63,14 @@ impl State {
             batches: {},
             pages: {},
             running: {},
-            owed: {},
+            disturbed: {},
+            #owed: {},
             unread: {},
             started: {},
             failed: {},
             phase: Idle,
             crashes: 0,
+            failures: 0,
         }
     }
 
@@ -81,7 +89,7 @@ impl State {
             ..self,
             started: self.started | {batch},
             batches: self.batches.update((batch, 0), 0),
-            owed: self.owed | {(batch, page) for page in State::all_pages()},
+            #owed: self.#owed | {(batch, page) for page in State::all_pages()},
             unread: self.unread | {(batch, page) for page in State::all_pages()},
         }
     }
@@ -122,7 +130,14 @@ impl State {
                 ..inserted,
                 phase: Inserted { row },
             }
-        } else if self.batches[row] < MAX_RETRIES {
+        } else {
+            self.count_failure(row)
+        }
+    }
+
+    // The job is tried again later while it has retries left.
+    fn count_failure(self, row: Row) -> State {
+        if self.batches[row] < MAX_RETRIES {
             Self {
                 ..self,
                 batches: self.batches.update(row, self.batches[row] + 1),
@@ -133,6 +148,16 @@ impl State {
                 batches: self.batches.remove(row),
                 failed: self.failed | {row},
             }
+        }
+    }
+
+    // The batch worker claims one job, and its insert fails. Nothing of it stays.
+    action fail(self, row: Row) -> State {
+        require self.phase == Idle && row in self.batches.keys() && self.failures < FAILURES;
+        let counted = self.count_failure(row);
+        Self {
+            ..counted,
+            failures: self.failures + 1,
         }
     }
 
@@ -181,7 +206,7 @@ impl State {
             ..self,
             pages: self.pages - {page},
             running: self.running - {page},
-            owed: {o for o in self.owed if o.1 != page},
+            #owed: {o for o in self.#owed if o.1 != page},
         }
     }
 
@@ -191,25 +216,32 @@ impl State {
                 self.run(row)
             },
             self.settle(),
-            self.insert_late(),
             any page in self.pages { self.begin(page), self.finish(page), },
         }
     }
 
-    action next(self) -> State {
+    // What the real worker is driven through: everything but the broken order.
+    action drive(self) -> State {
         any {
             any batch in {b for b: Batch} {
                 self.start(batch)
             },
             self.work(),
+            any row in self.batches.keys() {
+                self.fail(row)
+            },
             self.crash(),
         }
+    }
+
+    action next(self) -> State {
+        any { self.drive(), self.insert_late(), }
     }
 
     // What a batch asked for is queued, or a batch job that will get to it is. It need not be
     // this batch's own: another one over the same torrents does the same work.
     fn nothing_is_dropped(self) -> Bool {
-        all (_, page) in self.owed {
+        all (_, page) in self.#owed {
             page in self.pages
             || self.in_memory(page)
             || exists (_, chunk) in self.batches.keys() {
@@ -253,6 +285,7 @@ model skips_active {
     const CHUNK = 2;
     const MAX_RETRIES = 2;
     const CRASHES = 2;
+    const FAILURES = 1;
     const SKIPS_ACTIVE = true;
     const CONTINUES = true;
     const SETTLES_FIRST = false;
@@ -272,10 +305,24 @@ model skips_active {
 model known_limit_a_running_job_is_enough {
     ..skips_active;
     const CRASHES = 0;
+    const FAILURES = 0;
     invariants = [State::every_page_is_read_again];
     properties = [];
     fairness = [];
     expect = invariant(State::every_page_is_read_again);
+}
+
+// A batch job whose insert fails on all of its runs ends as failed, and the rest of the batch with
+// it. Go and Rust alike.
+model known_limit_failing_every_time_drops_the_rest {
+    ..skips_active;
+    type Batch = {a};
+    const CRASHES = 0;
+    const FAILURES = 3;
+    invariants = [State::nothing_is_dropped];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::nothing_is_dropped);
 }
 
 // Go: one page job left over from an earlier batch, such as one that waits for
@@ -283,6 +330,7 @@ model known_limit_a_running_job_is_enough {
 model known_limit_a_leftover_drops_the_rest {
     ..skips_active;
     const CRASHES = 0;
+    const FAILURES = 0;
     const SKIPS_ACTIVE = false;
     invariants = [State::nothing_is_dropped];
     properties = [];
@@ -318,4 +366,53 @@ model bug_settles_before_the_insert {
     ..bug_no_next_chunk;
     const CONTINUES = true;
     const SETTLES_FIRST = true;
+}
+
+// What the real Rust worker is held to, step by step: drive-batch-worker.sh and
+// bitmagnet-processor/tests/batch_drive.rs. Its worker is the real program, on PostgreSQL. It is
+// stopped between its insert and its settle, where it goes on or is killed.
+model driven {
+    ..skips_active;
+    const FAILURES = 3;
+    next = State::drive;
+    invariants = [];
+    properties = [];
+    fairness = [];
+}
+
+test batch_worker {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-batch-worker.sh";
+    seeds = 30;
+    steps = 30;
+    strategy = random;
+    disabled_every = 10;
+}
+
+// The insert as it was before migration 37, so a leftover job fails it:
+test bug_strict_insert {
+    ..batch_worker;
+    args = ["strict-insert"];
+    expect = diverges;
+}
+
+// An insert that starts a waiting job over:
+test bug_resets_active {
+    ..batch_worker;
+    args = ["resets-active"];
+    expect = diverges;
+}
+
+// The limit, in the real worker: a page job that has read its torrents is enough for a later request.
+model driven_reads_again {
+    ..driven;
+    invariants = [State::every_page_is_read_again];
+}
+
+test known_limit_a_running_job_is_enough_for_real {
+    ..batch_worker;
+    model = driven_reads_again;
+    expect = invariant(State::every_page_is_read_again);
 }
