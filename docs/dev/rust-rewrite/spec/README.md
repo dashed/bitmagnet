@@ -327,13 +327,13 @@ time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
 
 In `delete_jobs.spock`, jobs name torrents that the classifier deletes, classifies or fails on, in
 any mix. A torrent can be renamed, deleted or brought back while a job runs, and also between jobs,
-while its hash waits in the worker's memory for a flush. A deletion, a flush and a settle can fail,
-and a flush can be committed without the worker hearing of it.
+while its hash waits in the worker's memory for a flush. A deletion, a flush and a settle can fail.
+[`lost_replies.spock`](#a-commit-whose-reply-is-lost) has the flush that is committed without the
+worker hearing of it.
 
 `drive-delete-worker.sh` has the real sole worker take the steps that `spock test` picks, on
 PostgreSQL. The driver stops the worker from outside, with a table lock and a trigger, once it has
-read a job's torrents and once it wants to settle. It calls the timed flush itself, between jobs, and
-for a lost reply it gives up on the flush while the commit waits for a lock.
+read a job's torrents and once it wants to settle. It calls the timed flush itself, between jobs.
 After every step it reads the torrents, the jobs, the audit rows and the blocking filter from the
 database. TMDB is a stand-in that always fails.
 
@@ -348,9 +348,7 @@ The URL names a migrated database that nothing else is connected to. The driver 
   that deletes, and with hashes that wait. 27 seeds give the three torrents every mix of kinds.
 - `late_flush` must match too. It aims at steps that random runs seldom take in
   this order: hashes wait, a torrent is renamed or comes back, it may be classified, and then comes
-  the flush. In `late_flush_after_a_failure` the hashes wait because a flush failed. In
-  `late_flush_after_a_lost_reply` the next one is committed unheard, and only then does a torrent
-  come back.
+  the flush. In `late_flush_after_a_failure` the hashes wait because a flush failed.
 - `bug_deletes_nothing` and `bug_needs_a_neighbour` break the deletion in the database, and must
   fail. The second is Go's rule, and the worker's before
   [#47](https://github.com/dashed/bitmagnet/issues/47).

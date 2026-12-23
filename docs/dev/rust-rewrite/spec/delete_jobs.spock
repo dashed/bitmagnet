@@ -13,12 +13,11 @@ type Torrent;
 const MAX_RETRIES: Nat;
 // Jobs that can wait at once.
 const JOBS: Nat;
-// How often someone else writes a torrent, a commit of a deletion fails, a settle fails, and the
-// reply to a flush is lost.
+// How often someone else writes a torrent, a commit of a deletion fails, and a settle fails.
+// lost_replies.spock has the commits whose reply is lost.
 const CHANGES: Nat;
 const FAILED_COMMITS: Nat;
 const FAILED_SETTLES: Nat;
-const LOST_REPLIES: Nat;
 // Each job that deletes flushes at once. Otherwise its hashes wait in the worker's memory for the
 // timed flush. A hash whose flush failed waits in either case.
 const FLUSHES: Bool;
@@ -78,7 +77,6 @@ struct State {
     changes: 0..=CHANGES,
     failed_commits: 0..=FAILED_COMMITS,
     failed_settles: 0..=FAILED_SETTLES,
-    lost_replies: 0..=LOST_REPLIES,
     // Torrents that some job named since anyone else wrote them; those deleted for what they no
     // longer were; those that a flush blocked although they are there; and those that failed
     // although nothing was wrong with them. Only rules read these.
@@ -107,7 +105,6 @@ impl State {
             changes: 0,
             failed_commits: 0,
             failed_settles: 0,
-            lost_replies: 0,
             wanted: {},
             wrongly_deleted: {},
             wrongly_blocked: {},
@@ -337,19 +334,6 @@ impl State {
         }
     }
 
-    // It is committed, but the worker doesn't hear of it, and still has the hashes.
-    action lose_a_flush(self) -> State {
-        require self.worker == Idle && self.lost_replies < LOST_REPLIES;
-        // The driver catches the commit of a deletion.
-        require self.there(self.buffer) - self.stale != {};
-        Self {
-            ..self.flushed(),
-            buffer: self.buffer,
-            stale: self.stale,
-            lost_replies: self.lost_replies + 1,
-        }
-    }
-
     action settle(self) -> State {
         require self.worker == Settling;
         let settled = Self {
@@ -396,16 +380,10 @@ impl State {
         }
     }
 
-    action next_or_lost(self) -> State {
-        any { self.next(), self.lose_a_flush(), }
-    }
-
     // The way to a good torrent that could be deleted: a torrent changes while a job deletes it, or
-    // while its hash waits, with or without a failure. If a reply can be lost, that comes first. The
-    // torrent may be classified, and then comes the flush. Random runs of `next_or_lost` seldom come
-    // across it.
+    // while its hash waits, with or without a failure. The torrent may be classified, and then comes
+    // the flush. Random runs of `next` seldom come across it.
     action next_to_a_late_flush(self) -> State {
-        let waiting = if self.lost_replies == LOST_REPLIES { self.buffer } else { {} };
         any {
             self.work(),
             any job in {t for t: Torrent}.subsets() {
@@ -416,14 +394,13 @@ impl State {
                     self.enqueue(job)
                 }
             },
-            any t in waiting | self.claimed,
+            any t in self.buffer | self.claimed,
             kind in {Banned, Plain} {
                 self.change(t, kind)
             },
             self.fail_to_write(),
-            self.lose_a_flush(),
             {
-                require waiting & self.stale != {};
+                require self.buffer & self.stale != {};
                 self.flush()
             },
         }
@@ -484,13 +461,12 @@ model delete_jobs {
     const CHANGES = 1;
     const FAILED_COMMITS = 0;
     const FAILED_SETTLES = 1;
-    const LOST_REPLIES = 1;
     const FLUSHES = true;
     const FLUSH = Careful;
     const DELETES_ALONE = true;
     const RECHECKS = true;
     init = State::init;
-    next = State::next_or_lost;
+    next = State::next;
     invariants = [
         State::nothing_is_skipped,
         State::deletes_what_it_read,
@@ -511,7 +487,6 @@ model driven {
     next = State::next;
     const CHANGES = 1;
     const FAILED_COMMITS = 1;
-    const LOST_REPLIES = 0;
     invariants = [
         State::nothing_is_skipped,
         State::deletes_what_it_read,
@@ -539,11 +514,6 @@ model late_flush_after_a_failure {
     ..driven;
     const FAILED_SETTLES = 0;
     next = State::next_to_a_late_flush;
-}
-
-model late_flush_after_a_lost_reply {
-    ..late_flush_after_a_failure;
-    const LOST_REPLIES = 1;
 }
 
 // Go, and the worker before #47: a job that only deletes ends as processed with nothing done.
@@ -617,11 +587,6 @@ test late_flush_after_a_failure {
     ..delete_worker;
     model = late_flush_after_a_failure;
     disabled_every = 0;
-}
-
-test late_flush_after_a_lost_reply {
-    ..late_flush_after_a_failure;
-    model = late_flush_after_a_lost_reply;
 }
 
 // Broken on purpose, so the tests must fail. A worker that deletes nothing and reports success:

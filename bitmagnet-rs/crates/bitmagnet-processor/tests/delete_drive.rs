@@ -16,8 +16,6 @@
 //!   jobs fails because the filter's table is gone for the moment.
 //!
 //! The driver calls the flush itself, as the worker's loop does when it is due.
-//! A flush's reply is lost because the driver gives up on it while its commit
-//! waits for that same lock, as the worker does after its flush timeout.
 //!
 //! Every reply is read back from the database. The driver keeps no copy of the
 //! model's state. It remembers only what the database forgets: the changes and
@@ -225,7 +223,6 @@ struct Drive {
     changes: u64,
     failed_commits: u64,
     failed_settles: u64,
-    lost_replies: u64,
 }
 
 impl Drive {
@@ -261,9 +258,6 @@ impl Drive {
                END IF; \
                IF EXISTS (SELECT FROM drive_fault WHERE what = 'commit') THEN \
                  RAISE EXCEPTION 'drive: this commit fails'; \
-               END IF; \
-               IF EXISTS (SELECT FROM drive_fault WHERE what = 'lose') THEN \
-                 PERFORM pg_advisory_xact_lock_shared({BARRIER}); \
                END IF; \
                IF {undoes} THEN \
                  INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, \
@@ -324,7 +318,6 @@ impl Drive {
             changes: 0,
             failed_commits: 0,
             failed_settles: 0,
-            lost_replies: 0,
         })
     }
 
@@ -358,7 +351,7 @@ impl Drive {
             mix /= kinds;
         }
         self.filter = self.persisted_filter().await?;
-        (self.changes, self.lost_replies) = (0, 0);
+        self.changes = 0;
         (self.failed_commits, self.failed_settles) = (0, 0);
         Ok(())
     }
@@ -389,10 +382,6 @@ impl Drive {
             }
             ("flush", None) => self.flush().await?,
             ("fail_to_flush", None) => self.fail_to_flush().await?,
-            ("lose_a_flush", None) => {
-                self.lose_a_flush().await?;
-                true
-            }
             ("write", Some(Stopped::Reading)) => {
                 self.write().await?;
                 true
@@ -404,8 +393,8 @@ impl Drive {
             },
             ("fail_to_settle", Some(Stopped::Settling)) => self.fail_to_settle().await?,
             (
-                "enqueue" | "read_job" | "change" | "flush" | "fail_to_flush" | "lose_a_flush"
-                | "write" | "fail_to_write" | "settle" | "fail_to_settle",
+                "enqueue" | "read_job" | "change" | "flush" | "fail_to_flush" | "write"
+                | "fail_to_write" | "settle" | "fail_to_settle",
                 _,
             ) => false,
             _ => return Ok("unsupported"),
@@ -543,32 +532,6 @@ impl Drive {
                 Ok(true)
             }
         }
-    }
-
-    /// Needs a waiting hash whose torrent the flush deletes. Its commit is what
-    /// the trigger stops.
-    async fn lose_a_flush(&mut self) -> Result<()> {
-        self.fail_next("lose").await?;
-        let manager = self.manager.clone();
-        let mut flush = manager.finalize();
-        while self.stopped().await?.is_none() {
-            tokio::select! {
-                flushed = &mut flush => bail!("the flush did not wait: {flushed:?}"),
-                () = tokio::time::sleep(Duration::from_millis(2)) => {}
-            }
-        }
-        // Nobody polls the flush from here on, so nobody hears of its commit.
-        sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(BARRIER)
-            .execute(&mut self.barrier)
-            .await?;
-        // Returns once the commit has let go of it.
-        lock_barrier(&mut self.barrier).await?;
-        drop(flush);
-        self.fail_next("").await?;
-        self.filter = self.persisted_filter().await?;
-        self.lost_replies += 1;
-        Ok(())
     }
 
     /// Lets the worker go on, until it wants to settle or has given the job back.
@@ -737,7 +700,6 @@ impl Drive {
             "changes": self.changes,
             "failed_commits": self.failed_commits,
             "failed_settles": self.failed_settles,
-            "lost_replies": self.lost_replies,
         });
         if !self.flushes {
             state["buffer"] = json!(buffer);

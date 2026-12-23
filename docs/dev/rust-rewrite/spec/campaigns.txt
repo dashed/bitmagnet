@@ -103,7 +103,6 @@ model delete_jobs::driven                                                 ok
 model delete_jobs::driven_without_a_flush                                 ok
 model delete_jobs::late_flush                                             ok
 model delete_jobs::late_flush_after_a_failure                             ok
-model delete_jobs::late_flush_after_a_lost_reply                          ok
 model delete_jobs::bug_delete_needs_a_neighbour                           invariant State::nothing_is_skipped
 model delete_jobs::bug_no_second_look                                     invariant State::deletes_what_it_read
 model delete_jobs::bug_a_flush_deletes_what_is_there                      invariant State::deletes_what_it_read
@@ -207,7 +206,6 @@ driver delete_jobs::delete_worker                                 ok in 27 runs
 driver delete_jobs::delete_worker_without_a_flush                 ok in 27 runs
 driver delete_jobs::late_flush                                    ok in 27 runs
 driver delete_jobs::late_flush_after_a_failure                    ok in 27 runs
-driver delete_jobs::late_flush_after_a_lost_reply                 ok in 27 runs
 driver delete_jobs::bug_deletes_nothing                           diverges
 driver delete_jobs::bug_needs_a_neighbour                         diverges
 driver delete_jobs::is_not_as_before                              diverges
