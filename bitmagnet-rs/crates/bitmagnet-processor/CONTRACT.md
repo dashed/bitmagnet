@@ -1549,6 +1549,26 @@ image and the older one, which required it. Without a live materializer
 `--sole` does nothing. Off, nothing changes: the same claim SQL, the same
 key-set check, the same abstentions, and stored errors are not rewritten.
 
+**Priorities.** Producers of `process_torrent` jobs use 0 (the DHT crawler, and
+the retry job for a job's failed torrents), 4 or 10 (`process_torrent_batch`,
+and migration 00032 admits no other) and 20 (the importer). The column is an
+`integer` with no constraint, so a row can hold any other value. Beside Go the
+bound leaves those to Go; a sole worker takes them all. Before Go goes off,
+this shows what is waiting, and at which priority:
+
+```sql
+SET default_transaction_read_only = on;
+SET statement_timeout = '20s';
+SELECT queue, status, priority, count(*) AS jobs,
+       count(*) FILTER (WHERE run_after <= now()) AS due, min(created_at) AS oldest
+FROM queue_jobs
+WHERE status IN ('pending', 'retry')
+GROUP BY queue, status, priority ORDER BY queue, status, priority;
+```
+
+It is a look at one moment. What makes the handoff safe is that the last
+consumer has no bound.
+
 **The claim** (`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is the organic claim without
 its payload predicate and its bound: the same select list, exclusion list, `ORDER BY (status = 'retry'), priority, run_after` and
 `FOR UPDATE SKIP LOCKED`. It runs on Go's `queue_jobs_claim_idx` and never
