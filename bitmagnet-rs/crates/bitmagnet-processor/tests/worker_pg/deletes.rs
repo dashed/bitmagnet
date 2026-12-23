@@ -419,7 +419,7 @@ async fn a_torrent_that_changed_since_it_was_read_is_not_deleted() {
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn deletions_follow_the_model_of_sole_mode() {
     let pool = connect().await;
-    let run = |job: &'static [&'static str]| {
+    let run = |name: &'static str, job: &'static [&'static str]| {
         let pool = pool.clone();
         async move {
             seed_with_doomed(&pool).await;
@@ -431,10 +431,6 @@ async fn deletions_follow_the_model_of_sole_mode() {
             let kinds: Vec<_> = (kinds.into_iter())
                 .filter(|(hash, _)| job.contains(hash))
                 .collect();
-            let name = match job.len() {
-                1 => "delete-alone",
-                _ => "delete-beside-failed",
-            };
             let mut trace = SpecTrace::start(&pool, name, &kinds).await;
             enqueue_raw_at(&pool, &payload(job), 10).await;
             trace.enqueued(&pool).await;
@@ -444,8 +440,9 @@ async fn deletions_follow_the_model_of_sole_mode() {
             assert_eq!(left(HASH_A).await, DELETED, "{name}");
         }
     };
-    run(&[HASH_A]).await;
-    run(&[HASH_A, HASH_UNKNOWN]).await;
+    run("delete-alone", &[HASH_A]).await;
+    run("delete-beside-good", &[HASH_A, HASH_LOCAL]).await;
+    run("delete-beside-failed", &[HASH_A, HASH_UNKNOWN]).await;
 
     // The torrent changes while the worker works on it.
     seed_with_doomed(&pool).await;

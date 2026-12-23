@@ -544,18 +544,20 @@ model traces {
 }
 
 // Broken workers, which the recorded runs must not match (check-traces.sh).
+// The models of broken workers have no rules, so that only a mismatch with the run can refuse it.
+// With rules, the broken worker would break one between two lines, whatever the run says.
 model traces_split_a_single_torrent {
     ..traces;
     const SINGLE_FAILS = false;
+    invariants = [];
 }
 
 model traces_publish_after_the_settle {
     ..traces;
     const PUBLISH_FIRST = false;
+    invariants = [];
 }
 
-// These two have no rules, so that only a mismatch with the run can refuse it. With rules, the
-// broken worker would break one between two lines, whatever the run says.
 model traces_delete_needs_a_neighbour {
     ..traces;
     const DELETES_ALONE = false;
