@@ -472,10 +472,8 @@ impl State {
         self.deleted <= self.filter | self.buffer | self.#forgotten
     }
 
-    // This looks one step after the flush. Spock never asks the real worker for a step that breaks a
-    // rule, and the worker has to match that flush first.
     fn only_banned_torrents_are_deleted(self) -> Bool {
-        self.#wrongly_deleted == {} || self.at == Persisting
+        self.#wrongly_deleted == {}
     }
 
     fn no_deleted_torrent_fails(self) -> Bool {
