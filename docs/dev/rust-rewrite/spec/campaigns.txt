@@ -139,7 +139,7 @@ driver import_stream::go_importer                                 ok in 200 runs
 driver import_stream::go_importer_while_open                      ok in 60 runs
 driver import_stream::bug_notes_before_the_commit                 diverges
 driver import_stream::bug_hands_over_with_the_lock                diverges
-driver import_stream::bug_refuses_everything                      refused_enabled
+driver import_stream::bug_refuses_everything                      refused_enabled before its first step
 driver import_stream::bug_drops_the_last_group                    diverges
 
 # spock trace: the runs of the real worker that worker_pg records, against models in the spec that
