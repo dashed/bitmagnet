@@ -25,52 +25,68 @@ pub struct Request<'a> {
     pub torrent: Option<&'a Value>,
 }
 
-struct Oracle {
-    _child: Child,
-    stdin: ChildStdin,
+/// A Go test binary that answers a line of input with a line of output.
+pub struct GoProcess {
+    child: Child,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
 }
 
-impl Oracle {
-    fn start() -> Result<Self> {
-        let path = std::env::var_os(ORACLE_ENV).with_context(|| {
-            format!("set {ORACLE_ENV} to the output of `go test -c ./internal/classifier`")
-        })?;
+impl GoProcess {
+    /// Starts `test` of the binary that `path_env` names, which `setting`, an
+    /// environment variable and its value, turns from a test into a server.
+    pub fn start(path_env: &str, package: &str, test: &str, setting: (&str, &str)) -> Result<Self> {
+        let path = std::env::var_os(path_env)
+            .with_context(|| format!("set {path_env} to the output of `go test -c {package}`"))?;
         let mut child = Command::new(&path)
-            .args(["-test.run=^TestLiveOracle$", "-test.timeout=0"])
-            .env("BITMAGNET_LIVE_ORACLE_SERVE", "1")
+            .args([&format!("-test.run=^{test}$"), "-test.timeout=0"])
+            .env(setting.0, setting.1)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .with_context(|| format!("start {}", path.display()))?;
-        let stdin = child.stdin.take().context("oracle stdin")?;
+        let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().context("oracle stdout")?);
         Ok(Self {
-            _child: child,
+            child,
             stdin,
             stdout,
         })
     }
 
-    fn ask<T: DeserializeOwned>(&mut self, request: &Request<'_>) -> Result<T> {
-        let mut line = serde_json::to_string(request)?;
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes())?;
-        self.stdin.flush()?;
+    pub fn ask<T: DeserializeOwned>(&mut self, request: &str) -> Result<T> {
+        let stdin = self.stdin.as_mut().context("oracle stdin")?;
+        writeln!(stdin, "{request}")?;
+        stdin.flush()?;
+        self.read()
+            .with_context(|| format!("ask the Go oracle {request}"))
+    }
 
+    /// The next line that Go writes.
+    pub fn read<T: DeserializeOwned>(&mut self) -> Result<T> {
         let mut answer = String::new();
-        ensure!(
-            self.stdout.read_line(&mut answer)? > 0,
-            "the Go oracle exited on {request:?}"
-        );
+        ensure!(self.stdout.read_line(&mut answer)? > 0, "Go exited");
         serde_json::from_str(&answer).with_context(|| format!("decode {answer:?}"))
     }
 }
 
-fn shared() -> MutexGuard<'static, Oracle> {
-    static ORACLE: OnceLock<Mutex<Oracle>> = OnceLock::new();
+impl Drop for GoProcess {
+    /// Lets Go end its test, and so clean up.
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+fn shared() -> MutexGuard<'static, GoProcess> {
+    static ORACLE: OnceLock<Mutex<GoProcess>> = OnceLock::new();
     ORACLE
-        .get_or_init(|| Mutex::new(Oracle::start().expect("start the Go oracle")))
+        .get_or_init(|| {
+            let serve = ("BITMAGNET_LIVE_ORACLE_SERVE", "1");
+            let package = "./internal/classifier";
+            let oracle = GoProcess::start(ORACLE_ENV, package, "TestLiveOracle", serve);
+            Mutex::new(oracle.expect("start the Go oracle"))
+        })
         .lock()
         .expect("the Go oracle failed earlier in this run")
 }
@@ -78,5 +94,8 @@ fn shared() -> MutexGuard<'static, Oracle> {
 /// Ask the Go code. Panics when it cannot answer: a property must never pass
 /// because Go was missing.
 pub fn go<T: DeserializeOwned>(request: &Request<'_>) -> T {
-    shared().ask(request).expect("an answer from the Go oracle")
+    let request = serde_json::to_string(request).expect("a request");
+    shared()
+        .ask(&request)
+        .expect("an answer from the Go oracle")
 }

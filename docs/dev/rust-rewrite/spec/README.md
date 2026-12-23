@@ -197,6 +197,46 @@ It found that the worker beside Go forgot the oldest entry of a full exclusion l
 once, so with more refused jobs than the list holds it claimed them in a loop. The shortest case is
 two refused jobs and a list of one.
 
+## Comparing whole jobs with Go
+
+The models say who runs a job and when. What a job writes has no model, because there Go's own code
+is the specification. `bitmagnet-live-parity/tests/job_parity` compares the two directly. For each
+job that [Ephyra](https://github.com/datadog-labs/ephyra) generates, Go's real handler runs it on one
+database and the real worker on another with the same rows. Both ask the same stand-in for TMDB. Then
+these must be the same:
+
+- every row in the tables that a job can touch, read back from PostgreSQL
+- the job's error, and the retry job
+- what each side asked TMDB
+
+A job has up to three torrents, with importer hints, earlier rows, files and tags. It can ask for a
+rematch, turn each classifier flag on or off, name torrents that are gone or name one twice, and
+have an importer's priority. TMDB can fail or send a bad date. In 40% of the jobs the worker runs
+with `--sole`.
+
+The worker may refuse a job only where its contract gives a reason, and then nothing may change.
+With `--sole`, each torrent must be as Go leaves it, or untouched and waiting in a job. A worker that
+refuses too much fails the test, and so does a run that misses one of the situations it is for.
+
+```sh
+go test -tags integration -c -o /tmp/joboracle ./internal/processor/processortest
+cd bitmagnet-rs
+BITMAGNET_JOB_ORACLE=/tmp/joboracle \
+  POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' \
+  cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
+```
+
+`EPHYRA_TESTS` sets the number of jobs and `EPHYRA_SEED` picks others. CI runs 1,500 of them in the
+PostgreSQL job.
+
+One difference is left as it is: Go cuts a film's runtime to 16 bits, and the worker stores what TMDB
+says, so they differ above 65,535 minutes.
+
+Production runs an older Go release line (`go-queue-handoff-p0-342b86e0`). With `databasetest` and
+`processortest` copied there, its oracle builds unchanged and commits the same as the worker, checked
+by hand on 16,000 jobs. The exception is the word positions in `tsv` for a title that is already
+stored: that line reads the title's attributes in no fixed order, which `509daebb` fixed here.
+
 ## Reading the standby counter
 
 Rollout step 5 ends when `bitmagnet_queue_jobs_claimed_total{mode="standby"}` shows that Go is no
@@ -222,3 +262,5 @@ longer needed. The model has two limits to keep in mind:
 - `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
+- The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
+  made up. It generates no job of more than three torrents, and only short file lists.

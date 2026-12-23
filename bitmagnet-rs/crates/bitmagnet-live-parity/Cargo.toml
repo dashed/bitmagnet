@@ -20,5 +20,17 @@ futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+[dev-dependencies]
+# tests/job_parity runs whole jobs: the real worker, over the scenario's TMDB.
+axum = "0.8"
+bitmagnet-blocking = { path = "../bitmagnet-blocking" }
+bitmagnet-content-search = { path = "../bitmagnet-content-search" }
+bitmagnet-processor = { path = "../bitmagnet-processor" }
+bitmagnet-queue = { path = "../bitmagnet-queue" }
+bitmagnet-resolver = { path = "../bitmagnet-resolver" }
+bitmagnet-tmdb = { path = "../bitmagnet-tmdb" }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+
 [lints]
 workspace = true
