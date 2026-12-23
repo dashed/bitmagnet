@@ -41,7 +41,6 @@ use sqlx::{Connection as _, PgConnection, PgPool};
 
 /// Names a migrated database. The driver works in a copy of it.
 const TEMPLATE_URL: &str = "BITMAGNET_QUEUE_TEST_DATABASE_URL";
-const WORKER: &str = "drive-queue-worker";
 
 /// The least that the programs take. A worker that polls again sooner has not waited.
 const INTERVAL: Duration = Duration::from_secs(1);
@@ -136,7 +135,7 @@ enum At {
 
 struct Process {
     child: Child,
-    /// Its `application_name`, which no other process has.
+    /// Its `application_name`, which no other process on the server has.
     name: String,
     stopping: bool,
 }
@@ -149,6 +148,8 @@ struct Workers {
     proxy: Arc<Proxy>,
     /// Has `torrents` locked while a handler must not go on.
     handlers: PgConnection,
+    /// The server's process for that connection.
+    holder: i32,
     process: Option<Process>,
     started: u64,
     hurried: bool,
@@ -180,6 +181,14 @@ LEFT JOIN pg_locks lock ON lock.locktype = 'transactionid' AND lock.granted \
 LEFT JOIN pg_stat_activity session ON session.pid = lock.pid \
 WHERE job.queue = $1";
 
+/// The worker's sessions that wait for the lock on `torrents`, which the driver
+/// has: a handler. A wait for any other lock says nothing here. PostgreSQL makes
+/// even transactions of different databases wait for each other, for a moment,
+/// when they commit a notification.
+const HELD: &str = "\
+SELECT pid FROM pg_stat_activity \
+WHERE application_name = $1 AND $2 = ANY (pg_blocking_pids(pid))";
+
 impl Workers {
     async fn new(settings: Settings, url: String) -> Result<Self> {
         let pool = PgPoolOptions::new()
@@ -197,6 +206,9 @@ impl Workers {
         }
         let mut handlers = PgConnection::connect(&url).await?;
         hold_handlers(&mut handlers).await?;
+        let holder = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut handlers)
+            .await?;
         let url = reqwest::Url::parse(&url)?;
         let server = url.socket_addrs(|| Some(5432))?;
         Ok(Self {
@@ -206,6 +218,7 @@ impl Workers {
             proxy: Proxy::start(*server.first().context("the server's address")?).await?,
             url,
             handlers,
+            holder,
             process: None,
             started: 0,
             hurried: false,
@@ -246,7 +259,10 @@ impl Workers {
 
     fn spawn(&mut self) -> Result<()> {
         self.started += 1;
-        let name = format!("{WORKER}-{}", self.started);
+        // The server's lists of sessions and locks have those of other drivers too. Only this one
+        // has a database of this name.
+        let database = self.url.path().trim_start_matches('/');
+        let name = format!("{database}-{}", self.started);
         let mut dsn = self.url.clone();
         dsn.set_ip_host(self.proxy.address.ip())
             .and_then(|()| dsn.set_port(Some(self.proxy.address.port())))
@@ -332,14 +348,24 @@ impl Workers {
     /// Whether the worker's handler waits for the driver's lock.
     async fn handler_waits(&mut self) -> Result<bool> {
         let name = self.process()?.name.clone();
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM pg_locks lock JOIN pg_stat_activity session USING (pid) \
-             WHERE NOT lock.granted AND lock.relation = 'torrents'::regclass \
-             AND session.application_name = $1)",
-        )
-        .bind(name)
-        .fetch_one(&self.pool)
-        .await?)
+        let held: Vec<i32> = sqlx::query_scalar(HELD)
+            .bind(name)
+            .bind(self.holder)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(!held.is_empty())
+    }
+
+    /// Ends the connection of a handler that waits for the driver's lock.
+    async fn end_handler(&self, worker: &str) -> Result<()> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT pg_terminate_backend(pid) FROM ({HELD}) held"
+        )))
+        .bind(worker)
+        .bind(self.holder)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Waits for the process to end, or for its claim with this number.
@@ -417,13 +443,7 @@ impl Workers {
         }
         // A handler that waits for a lock does not see that its worker is gone.
         self.wait_until("the dead worker's connections stay", async |workers| {
-            sqlx::query(
-                "SELECT pg_terminate_backend(session.pid) FROM pg_stat_activity session \
-                 WHERE application_name = $1 AND wait_event_type = 'Lock'",
-            )
-            .bind(&name)
-            .execute(&workers.pool)
-            .await?;
+            workers.end_handler(&name).await?;
             let still: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
             )
@@ -478,7 +498,9 @@ impl Workers {
 
     async fn processed(&self, job: &'static str) -> Result<()> {
         self.wait_until("the job is not processed", async |workers| {
-            Ok(workers.rows().await?[job].status == "processed")
+            let row = &workers.rows().await?[job];
+            // The new status shows a moment before the transaction's lock is gone.
+            Ok(row.status == "processed" && row.owner.is_none())
         })
         .await
     }
@@ -630,13 +652,7 @@ impl Workers {
         }
         let next = self.proxy.polls();
         let name = self.process()?.name.clone();
-        sqlx::query(
-            "SELECT pg_terminate_backend(pid) FROM pg_locks JOIN pg_stat_activity USING (pid) \
-             WHERE NOT granted AND relation = 'torrents'::regclass AND application_name = $1",
-        )
-        .bind(name)
-        .execute(&self.pool)
-        .await?;
+        self.end_handler(&name).await?;
         self.wait_until("the job's failure is not stored", async |workers| {
             Ok(workers.rows().await?[job].status == "retry")
         })
@@ -728,7 +744,12 @@ impl Workers {
         self.proxy.set_claims(Claims::Pass);
         if self.process()?.stopping {
             // The jobs are due since the stop.
+            let deadline = Instant::now() + TIMEOUT;
             while self.ended()?.is_none() && !self.late {
+                ensure!(
+                    Instant::now() < deadline,
+                    "the worker neither takes a job nor ends within {TIMEOUT:?}"
+                );
                 self.late = self.handler_waits().await?;
                 pause().await;
             }
