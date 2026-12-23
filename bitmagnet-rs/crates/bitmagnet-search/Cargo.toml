@@ -10,6 +10,8 @@ description = "Tantivy search index + gRPC sidecar for bitmagnet (Phase 1 skelet
 [dependencies]
 bitmagnet-proto = { path = "../bitmagnet-proto" }
 bitmagnet-common = { path = "../bitmagnet-common" }
+# The app-query parser, shared with the PostgreSQL readers.
+bitmagnet-fts = { path = "../bitmagnet-fts" }
 # `bitmagnet-model`: the indexer maps the proto `ContentType` enum to its
 # canonical string via `ContentType::from_proto_value`; the backfill bin also
 # decodes file blobs and builds proto docs from these domain types.
