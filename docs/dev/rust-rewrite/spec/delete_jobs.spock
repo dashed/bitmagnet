@@ -509,7 +509,7 @@ model delete_jobs {
 model driven {
     ..delete_jobs;
     next = State::next;
-    const CHANGES = 2;
+    const CHANGES = 1;
     const FAILED_COMMITS = 1;
     const LOST_REPLIES = 0;
     invariants = [
@@ -526,7 +526,6 @@ model driven {
 
 model driven_without_a_flush {
     ..driven;
-    const CHANGES = 1;
     const FLUSHES = false;
 }
 

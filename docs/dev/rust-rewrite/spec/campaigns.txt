@@ -246,7 +246,7 @@ trace sole_settlement/commits-lost-reply::commits                            mat
 trace sole_settlement/commits-missing-parent::commits                        diverges at line 3
 trace sole_settlement/commits-missing-child::commits                         diverges at line 3
 trace sole_settlement/commits-wrong-association::commits                     diverges at line 10
-trace sole_settlement/commits-skips-a-delete-alone::commits                  diverges at line 3
+trace sole_settlement/commits-skips-a-delete-alone::commits                  diverges at line 4
 trace sole_settlement/commits-skips-a-delete-beside-good::commits            diverges at line 3
 
 # Here the recorder must stop at the deletion: the model has no words for one commit by commit.

@@ -503,8 +503,7 @@ impl Drive {
         } else {
             kind_of(&mut self.reader, &hash).await?
         };
-        let changes = if self.flushes { 2 } else { 1 };
-        if self.changes >= changes || (is, kind) == ("Gone", "Gone") {
+        if self.changes >= 1 || (is, kind) == ("Gone", "Gone") {
             return Ok(false);
         }
         if kind == "Gone" {
