@@ -234,6 +234,22 @@ impl State {
         }
     }
 
+    // The page jobs are slow: the real worker gets to the limit of skipping them soon.
+    action drive_slow_pages(self) -> State {
+        any {
+            any batch in {b for b: Batch} {
+                self.start(batch)
+            },
+            any row in self.batches.keys() {
+                self.run(row)
+            },
+            self.settle(),
+            any page in self.pages {
+                self.begin(page)
+            },
+        }
+    }
+
     action next(self) -> State {
         any { self.drive(), self.insert_late(), }
     }
@@ -382,7 +398,6 @@ model driven {
     const CRASHES = 1;
     const FAILURES = 1;
     next = State::drive;
-    invariants = [];
     properties = [];
     fairness = [];
 }
@@ -393,6 +408,13 @@ model driven_alone {
     type Batch = {a};
     const CRASHES = 2;
     const FAILURES = 3;
+    // A job that fails every time drops the rest: a known limit, above.
+    invariants = [];
+}
+
+model driven_slow_pages {
+    ..known_limit_a_running_job_is_enough;
+    next = State::drive_slow_pages;
 }
 
 test batch_worker {
@@ -400,6 +422,7 @@ test batch_worker {
     mode = drive;
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-batch-worker.sh";
+    args = ["kills=1", "failures=1"];
     seeds = 30;
     steps = 30;
     strategy = random;
@@ -409,25 +432,30 @@ test batch_worker {
 test batch_worker_alone {
     ..batch_worker;
     model = driven_alone;
+    args = ["kills=2", "failures=3"];
 }
 
 // The insert as it was before migration 37, so a leftover job fails it:
 test bug_strict_insert {
     ..batch_worker;
-    args = ["strict-insert"];
+    args = ["kills=1", "failures=1", "strict-insert"];
     expect = diverges;
 }
 
 // An insert that starts a waiting job over:
 test bug_resets_active {
     ..batch_worker;
-    args = ["resets-active"];
-    expect = diverges;
+    args = ["kills=1", "failures=1", "resets-active"];
+    // It waits for a running job, so the worker does not take a step that it should.
+    expect = refused_enabled;
 }
 
 // The limit, in the real worker: a page job that has read its torrents is enough for a later request.
 test known_limit_a_running_job_is_enough_for_real {
     ..batch_worker;
-    model = known_limit_a_running_job_is_enough;
+    model = driven_slow_pages;
+    args = ["kills=0", "failures=0"];
+    // No kill and no failure to see.
+    coverage = partial;
     expect = invariant(State::every_page_is_read_again);
 }

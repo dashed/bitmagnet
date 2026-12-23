@@ -51,28 +51,56 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn main() -> Result<()> {
     // `cargo test` runs this too. Only spock talks to it.
-    let Ok(variant) = std::env::var("SPOCK_DRIVE_BATCH") else {
+    let Ok(settings) = std::env::var("SPOCK_DRIVE_BATCH") else {
         println!("SPOCK_DRIVE_BATCH not set: run by spock test");
         return Ok(());
     };
+    let settings = Settings::read(&settings)?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?
-        .block_on(serve(&variant))
+        .block_on(serve(&settings))
 }
 
-async fn serve(variant: &str) -> Result<()> {
+/// What a test in the spec passes: `kills=1 failures=1 [strict-insert | resets-active]`.
+struct Settings {
+    /// The model's bounds. The real worker has none, so the driver refuses what goes past them.
+    kills: u64,
+    failures: u64,
+    bug: Option<String>,
+}
+
+impl Settings {
+    fn read(settings: &str) -> Result<Self> {
+        let (mut kills, mut failures, mut bug) = (None, None, None);
+        for setting in settings.split_whitespace() {
+            match setting.split_once('=') {
+                Some(("kills", most)) => kills = Some(most.parse()?),
+                Some(("failures", most)) => failures = Some(most.parse()?),
+                None => bug = Some(setting.to_owned()),
+                _ => bail!("unknown setting {setting:?}"),
+            }
+        }
+        Ok(Self {
+            kills: kills.context("kills=N not given")?,
+            failures: failures.context("failures=N not given")?,
+            bug,
+        })
+    }
+}
+
+async fn serve(settings: &Settings) -> Result<()> {
     let template =
         std::env::var(TEMPLATE_URL).with_context(|| format!("{TEMPLATE_URL} not set"))?;
     let database = Database::copy(&template).await?;
-    let served = answer_all(variant, &database).await;
+    let served = answer_all(settings, &database).await;
     let dropped = database.drop().await;
     served.and(dropped)
 }
 
-async fn answer_all(variant: &str, database: &Database) -> Result<()> {
-    let mut drive = Drive::new(variant, database.url.clone()).await?;
+async fn answer_all(settings: &Settings, database: &Database) -> Result<()> {
+    let mut drive = Drive::new(settings, database.url.clone()).await?;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
         let reply = match request["op"].as_str() {
@@ -164,10 +192,12 @@ struct Drive {
     disturbed: BTreeSet<u64>,
     kills: u64,
     failures: u64,
+    most_kills: u64,
+    most_failures: u64,
 }
 
 impl Drive {
-    async fn new(variant: &str, url: String) -> Result<Self> {
+    async fn new(settings: &Settings, url: String) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(12)
             .connect(&url)
@@ -197,7 +227,9 @@ impl Drive {
         .execute(&pool)
         .await
         .context("install the barrier and the fault")?;
-        misconfigure(variant, &pool).await?;
+        if let Some(bug) = &settings.bug {
+            misconfigure(bug, &pool).await?;
+        }
         let mut barrier = PgConnection::connect(&url).await?;
         lock(&mut barrier).await?;
         Ok(Self {
@@ -212,18 +244,20 @@ impl Drive {
             disturbed: BTreeSet::new(),
             kills: 0,
             failures: 0,
+            most_kills: settings.kills,
+            most_failures: settings.failures,
         })
     }
 
     /// A new run. A worker that waits for work lives on, as it would.
     async fn reset(&mut self) -> Result<()> {
-        if self.at_barrier().await? {
-            self.kill().await?;
-        }
         for (_, job) in std::mem::take(&mut self.running) {
             job.claim.abort();
             // Its transaction ends before the tables are emptied.
             let _ = job.claim.await;
+        }
+        if !self.locked(PROCESS_TORRENT_BATCH).await?.is_empty() {
+            self.kill().await?;
         }
         sqlx::raw_sql("TRUNCATE queue_jobs, torrents CASCADE")
             .execute(&self.pool)
@@ -291,7 +325,7 @@ impl Drive {
     }
 
     /// Lets the worker claim this job, and waits until it has inserted and wants to settle, or
-    /// has settled because the insert failed.
+    /// has settled because the insert failed. Refused if it waits for a running job instead.
     async fn claim_batch(&mut self, row: &(String, u64)) -> Result<bool> {
         if self.at_barrier().await? {
             return Ok(false);
@@ -307,6 +341,9 @@ impl Drive {
         loop {
             if self.at_barrier().await? || self.runs_of(&job.id).await? != job.ran_at {
                 return Ok(true);
+            }
+            if self.waits_for_a_row().await? {
+                return Ok(false);
             }
             if let Some(status) = self.worker.as_mut().context("a worker")?.try_wait()? {
                 bail!("the worker ended by itself: {status}");
@@ -340,6 +377,9 @@ impl Drive {
     }
 
     async fn fail(&mut self, row: (String, u64)) -> Result<bool> {
+        if self.failures == self.most_failures {
+            return Ok(false);
+        }
         sqlx::raw_sql("INSERT INTO drive_fault DEFAULT VALUES")
             .execute(&self.pool)
             .await?;
@@ -374,7 +414,7 @@ impl Drive {
     }
 
     async fn crash(&mut self) -> Result<bool> {
-        if !self.at_barrier().await? {
+        if self.kills == self.most_kills || !self.at_barrier().await? {
             return Ok(false);
         }
         self.make_due(PROCESS_TORRENT_BATCH, None).await?;
@@ -648,6 +688,18 @@ impl Drive {
         .await?)
     }
 
+    /// The worker waits for a job that someone else has claimed. No insert should.
+    async fn waits_for_a_row(&self) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name = $1 \
+             AND datname = current_database() AND wait_event_type = 'Lock' \
+             AND wait_event <> 'advisory')",
+        )
+        .bind(WORKER_NAME)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     async fn unlock(&mut self) -> Result<()> {
         let held: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
             .bind(BARRIER)
@@ -671,10 +723,12 @@ impl Drive {
     }
 
     async fn stop(mut self) -> Result<()> {
-        self.kill().await?;
+        // The worker may wait for one of these.
         for (_, job) in std::mem::take(&mut self.running) {
             job.claim.abort();
+            let _ = job.claim.await;
         }
+        self.kill().await?;
         self.pool.close().await;
         Ok(())
     }
@@ -801,16 +855,15 @@ fn spawn_worker(url: &str) -> Result<Child> {
 }
 
 /// The mistakes that the tests in the spec must catch, made in the function that inserts.
-async fn misconfigure(variant: &str, pool: &PgPool) -> Result<()> {
+async fn misconfigure(bug: &str, pool: &PgPool) -> Result<()> {
     const SKIP: &str = "ON CONFLICT (fingerprint) WHERE status IN ('pending', 'retry') DO NOTHING";
-    let instead = match variant {
-        "faithful" => return Ok(()),
+    let instead = match bug {
         "strict-insert" => "",
         "resets-active" => {
             "ON CONFLICT (fingerprint) WHERE status IN ('pending', 'retry') \
              DO UPDATE SET status = 'pending', retries = 0, run_after = EXCLUDED.run_after"
         }
-        _ => bail!("unknown SPOCK_DRIVE_BATCH {variant:?}"),
+        _ => bail!("unknown bug {bug:?}"),
     };
     let function: String = sqlx::query_scalar(
         "SELECT pg_get_functiondef('public.process_torrent_batch_enqueue_plan'::regproc)",
