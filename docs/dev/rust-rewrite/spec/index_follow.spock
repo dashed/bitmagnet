@@ -448,29 +448,28 @@ impl State {
 
     action fail(self, how: Failure) -> State {
         require self.failures < FAILURES;
-        match self.phase {
-            Asked { since, until, after, rest } => {
-                let is_kept = how in {AnswerLost, SaveFails, KilledAfterCommit};
-                let left = Self {
-                    ..self,
-                    index: if is_kept { self.with(self.held(after)) } else { self.index },
-                };
-                // The file is not written before the last batch.
-                let next = left.go_on(since, until, Some(after), rest);
-                if how == SaveFails && next.phase != Idle {
-                    Self {
-                        ..next,
-                        failures: self.failures + 1,
-                    }
-                } else {
-                    left.stopped()
-                }
-            },
-            _ => {
-                require how == Killed;
-                self.stopped()
-            },
+        require let Asked { since, until, after, rest } = self.phase;
+        let is_kept = how in {AnswerLost, SaveFails, KilledAfterCommit};
+        let left = Self {
+            ..self,
+            index: if is_kept { self.with(self.held(after)) } else { self.index },
+        };
+        // The file is not written before the last batch.
+        let next = left.go_on(since, until, Some(after), rest);
+        if how == SaveFails && next.phase != Idle {
+            Self {
+                ..next,
+                failures: self.failures + 1,
+            }
+        } else {
+            left.stopped()
         }
+    }
+
+    // The process ends between two ticks, and the next one goes on from the same files.
+    action restart(self) -> State {
+        require self.phase == Idle;
+        self
     }
 
     action drive(self) -> State {
@@ -486,6 +485,7 @@ impl State {
             any how: Failure {
                 self.fail(how)
             },
+            self.restart(),
         }
     }
 

@@ -475,6 +475,13 @@ impl Drive {
             }
             "take_up" => self.take_up()?,
             "refresh" => self.refresh()?,
+            "restart" => {
+                let is_idle = self.asked.is_empty();
+                if is_idle {
+                    self.restart()?;
+                }
+                is_idle
+            }
             "fail" => self.fail(args[0].as_str().context("a failure")?).await?,
             _ => return Ok(None),
         }))
@@ -617,7 +624,7 @@ impl Drive {
     }
 
     async fn fail(&mut self, how: &str) -> Result<bool> {
-        if self.failures >= self.setup.failures || (self.asked.is_empty() && how != "Killed") {
+        if self.failures >= self.setup.failures || self.asked.is_empty() {
             return Ok(false);
         }
         match how {
