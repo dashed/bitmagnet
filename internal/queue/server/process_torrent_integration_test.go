@@ -35,7 +35,7 @@ func init() {
 
 // newProcessTorrent wires the process_torrent handler the way the app does, from the real
 // processor, classifier and search, over a TMDB that knows no title.
-func newProcessTorrent(t *testing.T, dsn string) server.ProcessTorrent {
+func newProcessTorrent(t *testing.T, dsn string, askedTmdb func()) server.ProcessTorrent {
 	t.Helper()
 
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
@@ -52,6 +52,7 @@ func newProcessTorrent(t *testing.T, dsn string) server.ProcessTorrent {
 	})
 
 	noTitles := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		askedTmdb()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"results":[]}`))
 	}))

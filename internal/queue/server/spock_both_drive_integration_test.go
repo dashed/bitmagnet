@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,8 @@ const (
 	bothShortLag          = "short-lag"
 	bothHighPriorityBound = "high-priority-bound"
 	bothForgetsRefusals   = "forgets-refusals"
+	// Not a mistake: the steps of same_torrent.spock.
+	bothSameTorrent = "same-torrent"
 )
 
 // ProcessTorrent is Go's real process_torrent handler, and a payload that asks it for one torrent.
@@ -54,9 +57,10 @@ type ProcessTorrent struct {
 	Payload func(infoHash string) (string, error)
 }
 
-// NewProcessTorrent builds it for a database. process_torrent_integration_test.go sets it from
-// outside this package, which the processor's queue handler imports.
-var NewProcessTorrent func(t *testing.T, dsn string) ProcessTorrent
+// NewProcessTorrent builds it for a database, and calls askedTmdb before TMDB answers a request.
+// process_torrent_integration_test.go sets it from outside this package, which the processor's
+// queue handler imports.
+var NewProcessTorrent func(t *testing.T, dsn string, askedTmdb func()) ProcessTorrent
 
 // TestSpockDriveBoth isn't a test of its own. `spock test` starts it through
 // docs/dev/rust-rewrite/spec/drive-both-workers.sh and names the steps of both_workers.spock.
@@ -66,7 +70,7 @@ func TestSpockDriveBoth(t *testing.T) {
 	switch variant {
 	case "":
 		t.Skip("SPOCK_DRIVE_BOTH not set, run by spock test")
-	case bothFaithful, bothShortLag, bothHighPriorityBound, bothForgetsRefusals:
+	case bothFaithful, bothShortLag, bothHighPriorityBound, bothForgetsRefusals, bothSameTorrent:
 	default:
 		t.Fatalf("unknown SPOCK_DRIVE_BOTH %q", variant)
 	}
@@ -84,9 +88,22 @@ func TestSpockDriveBoth(t *testing.T) {
 		goSide:  &goSide{claims: openDriveQuery(t, driveDSN(t, name, bothGoClaims))},
 		rust:    &rustSide{variant: variant, dsn: driveDSN(t, name, bothRust)},
 	}
-	d.goSide.work = NewProcessTorrent(t, driveDSN(t, name, "drive-go-work"))
+	d.goSide.pausesAtTmdb = variant == bothSameTorrent
+	d.goSide.work = NewProcessTorrent(t, driveDSN(t, name, "drive-go-work"), d.goSide.askedTmdb)
 
-	defer d.rust.kill()
+	defer func() {
+		if err := d.stop(); err != nil {
+			t.Errorf("stop the workers: %v", err)
+		}
+
+		d.rust.kill()
+	}()
+
+	if variant == bothSameTorrent {
+		serveDrive(t, (&sameTorrentDrive{d}).answer)
+
+		return
+	}
 
 	serveDrive(t, d.answer)
 }
@@ -140,9 +157,9 @@ func (d *bothDrive) answer(request driveRequest) (map[string]any, error) {
 	var err error
 
 	switch request.Op {
-	case "reset":
+	case driveReset:
 		err = d.reset()
-	case "step":
+	case driveStep:
 		err = d.step(request.Action, request.Args)
 	default:
 		err = fmt.Errorf("unknown op %q", request.Op)
@@ -155,22 +172,10 @@ func (d *bothDrive) answer(request driveRequest) (map[string]any, error) {
 	return d.state()
 }
 
-// reset also has to work after a step that broke the rules, such as two claims of one job. It keeps
-// the Rust process when it can, since a new one compiles the classifier again.
+// reset keeps the Rust process when it can, since a new one compiles the classifier again.
 func (d *bothDrive) reset() error {
-	if d.goSide.held != "" {
-		if err := d.breakClaim(bothGoClaims); err != nil {
-			return err
-		}
-
-		// The claim is gone, so this ends with an error of no interest.
-		_ = d.goSide.finish(false)
-	}
-
-	if d.rust.held || len(d.refused) > 0 {
-		if err := d.killRust(); err != nil {
-			return err
-		}
+	if err := d.stop(); err != nil {
+		return err
 	}
 
 	for _, table := range []string{"queue_jobs", "torrent_contents", "torrents"} {
@@ -182,6 +187,25 @@ func (d *bothDrive) reset() error {
 	d.refused, d.settles = map[string]bool{}, map[string][]string{}
 
 	return d.goRestarts("Active")
+}
+
+// stop leaves no worker in the middle of a job, wherever the last run ended. It also has to work
+// after a step that broke the rules, such as two claims of one job.
+func (d *bothDrive) stop() error {
+	if d.goSide.held != "" {
+		if err := d.breakClaim(bothGoClaims); err != nil {
+			return err
+		}
+
+		// The claim is gone, so this ends with an error of no interest.
+		_ = d.goSide.finish(false)
+	}
+
+	if d.rust.held || len(d.refused) > 0 {
+		return d.killRust()
+	}
+
+	return nil
 }
 
 func (d *bothDrive) step(action string, args []json.RawMessage) error {
@@ -621,11 +645,15 @@ func (d *bothDrive) state() (map[string]any, error) {
 	}, nil
 }
 
-// goSide is Go's queue server with its real handler, which waits for the driver before it works.
+// goSide is Go's queue server with its real handler. It waits for the driver before it works, or
+// at its first request to TMDB, when it has read the torrent and has written nothing.
 type goSide struct {
-	claims  *dao.Query
-	work    ProcessTorrent
-	handler serverHandler
+	claims       *dao.Query
+	work         ProcessTorrent
+	handler      serverHandler
+	pausesAtTmdb bool
+	// The job that runs and has not asked TMDB for anything yet.
+	unpaused atomic.Pointer[string]
 
 	entered chan string
 	works   chan bool
@@ -643,6 +671,12 @@ func (g *goSide) restart(config Config) error {
 		Name: driveQueue,
 		Handler: lazy.New(func() (handler.Handler, error) {
 			return handler.New(driveQueue, func(ctx context.Context, job model.QueueJob) error {
+				if g.pausesAtTmdb {
+					g.unpaused.Store(&job.ID)
+
+					return g.work.Handler(ctx, job)
+				}
+
 				g.entered <- job.ID
 
 				if !<-g.works {
@@ -655,6 +689,13 @@ func (g *goSide) restart(config Config) error {
 	}}, newJobsClaimedTotal())
 
 	return err
+}
+
+func (g *goSide) askedTmdb() {
+	if job := g.unpaused.Swap(nil); job != nil {
+		g.entered <- *job
+		<-g.works
+	}
 }
 
 func (g *goSide) poll() error {

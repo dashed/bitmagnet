@@ -1,0 +1,217 @@
+// Two jobs for the same torrent, one with Go and one with the Rust worker.
+//
+// Code: processor.Process and persist in internal/processor, and load_writer_torrents and
+// persist_write_set in bitmagnet-processor. Both read the torrent and its content rows, classify,
+// and then write in a second transaction: delete the rows they saw, except the one they write.
+// The claim locks the job, and nothing locks the torrent.
+//
+// The torrent's type stands for all that a classification depends on. An import with a hint
+// changes it and queues a job in one transaction, whatever the workers are doing.
+
+type Job;
+
+type Worker =
+    | Go
+    | Rust
+
+type Kind =
+    | Movie
+    | Show
+
+// Who runs.
+const WORKERS: Set<Worker>;
+// Who deletes every other row of the torrent when it writes, under a lock on the torrent,
+// instead of the rows it saw. No one does today.
+const DELETES_ALL_OTHERS: Set<Worker>;
+// Who also takes a lock on the torrent before it reads, and keeps it until it has written.
+const LOCKS_BEFORE_READING: Set<Worker>;
+
+struct State {
+    // What a classification of the torrent gives now.
+    kind: Kind,
+    // The torrent's rows in torrent_contents.
+    rows: Set<Kind>,
+    waiting: Set<Job>,
+    done: Set<Job>,
+    // The job that a worker has claimed, and what it read then.
+    claimed: Map<Worker, Job>,
+    read: Map<Worker, Kind>,
+    saw: Map<Worker, Set<Kind>>,
+}
+
+impl State {
+    action init() -> State {
+        State { kind: Movie, rows: {}, waiting: {}, done: {}, claimed: {}, read: {}, saw: {}, }
+    }
+
+    action import(self, j: Job, kind: Kind) -> State {
+        require !(j in self.waiting) && !(j in self.done);
+        Self {
+            ..self,
+            kind,
+            waiting: self.waiting | {j},
+        }
+    }
+
+    fn unclaimed(self) -> Set<Job> {
+        {
+            j for j in self.waiting if all w in self.claimed.keys() {
+                self.claimed[w] != j
+            }
+        }
+    }
+
+    fn locked_out(self, w: Worker) -> Bool {
+        w in LOCKS_BEFORE_READING && (LOCKS_BEFORE_READING & self.claimed.keys()) != {}
+    }
+
+    // A poll with nothing to claim changes nothing.
+    action reads(self, w: Worker) -> State {
+        require w in WORKERS && !(w in self.claimed.keys()) && !self.locked_out(w);
+        let jobs = self.unclaimed();
+        if jobs == {} {
+            self
+        } else {
+            let j = one_of(jobs);
+            Self {
+                ..self,
+                claimed: self.claimed.update(w, j),
+                read: self.read.update(w, self.kind),
+                saw: self.saw.update(w, self.rows),
+            }
+        }
+    }
+
+    action writes(self, w: Worker) -> State {
+        require w in self.claimed.keys();
+        let kept = if w in DELETES_ALL_OTHERS { {} } else { self.rows - self.saw[w] };
+        Self {
+            ..self,
+            rows: kept | {self.read[w]},
+            waiting: self.waiting - {self.claimed[w]},
+            done: self.done | {self.claimed[w]},
+            claimed: self.claimed.remove(w),
+            read: self.read.remove(w),
+            saw: self.saw.remove(w),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any j: Job,
+            kind in {Movie, Show} {
+                self.import(j, kind)
+            },
+            any w in {Go, Rust} {
+                self.reads(w)
+            },
+            any w in {Go, Rust} {
+                self.writes(w)
+            },
+        }
+    }
+
+    fn at_most_one_row(self) -> Bool {
+        all a in self.rows,
+        b in self.rows {
+            a == b
+        }
+    }
+
+    // With every job done, the row is what the torrent gives now.
+    fn the_row_is_current(self) -> Bool {
+        self.waiting == {} && self.done != {} ==> self.kind in self.rows
+    }
+}
+
+// What production runs until Go stops.
+model known_limit_two_rows_for_one_torrent {
+    type Job = {j1, j2};
+    const WORKERS = {Go, Rust};
+    const DELETES_ALL_OTHERS = {};
+    const LOCKS_BEFORE_READING = {};
+    init = State::init;
+    next = State::next;
+    symmetry = [Job];
+    invariants = [State::at_most_one_row];
+    deadlock = false;
+    expect = invariant(State::at_most_one_row);
+}
+
+model one_worker_keeps_one_row {
+    ..known_limit_two_rows_for_one_torrent;
+    type Job = {j1, j2, j3};
+    const WORKERS = {Go};
+    invariants = [
+        State::at_most_one_row,
+        State::the_row_is_current,
+    ];
+    expect = ok;
+}
+
+// Changing one side is not enough.
+model bug_only_rust_deletes_all_others {
+    ..known_limit_two_rows_for_one_torrent;
+    const DELETES_ALL_OTHERS = {Rust};
+}
+
+model bug_only_go_deletes_all_others {
+    ..known_limit_two_rows_for_one_torrent;
+    const DELETES_ALL_OTHERS = {Go};
+}
+
+model both_delete_all_others {
+    ..known_limit_two_rows_for_one_torrent;
+    type Job = {j1, j2, j3};
+    const DELETES_ALL_OTHERS = {Go, Rust};
+    expect = ok;
+}
+
+// It keeps one row, which can still be the older answer: the last to write wins.
+model known_limit_the_older_answer_can_win {
+    ..both_delete_all_others;
+    invariants = [State::the_row_is_current];
+    expect = invariant(State::the_row_is_current);
+}
+
+model both_lock_before_reading {
+    ..known_limit_two_rows_for_one_torrent;
+    type Job = {j1, j2, j3};
+    const LOCKS_BEFORE_READING = {Go, Rust};
+    invariants = [
+        State::at_most_one_row,
+        State::the_row_is_current,
+    ];
+    expect = ok;
+}
+
+// What the tests below steer the real code through.
+model driven {
+    ..known_limit_two_rows_for_one_torrent;
+    type Job = {j1, j2, j3};
+    invariants = [];
+    expect = ok;
+}
+
+// spock picks each step, and drive-both-workers.sh takes it with the real handler of each worker,
+// which stops at its first request to TMDB: after it has read, and before it writes.
+test both_workers_on_one_torrent {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-both-workers.sh";
+    args = ["same-torrent"];
+    seeds = 100;
+    steps = 20;
+    strategy = random;
+    // What a worker has read is its own, so the driver leaves out `read` and `saw`.
+    coverage = partial;
+}
+
+// The real workers do leave two rows, so a model that forbids it must not match them. Whoever
+// fixes them has to change `driven` too, and then this test.
+test known_limit_the_real_workers_leave_two_rows {
+    ..both_workers_on_one_torrent;
+    model = both_delete_all_others;
+    expect = diverges;
+}
