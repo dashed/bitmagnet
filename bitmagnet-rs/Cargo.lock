@@ -1280,10 +1280,12 @@ dependencies = [
  "bitmagnet-model",
  "bitmagnet-proto",
  "clap",
+ "ephyra",
  "fst",
  "futures",
  "memmap2",
  "serde_json",
+ "sqlx",
  "tantivy",
  "tempfile",
  "tokio",
@@ -1291,6 +1293,7 @@ dependencies = [
  "tonic",
  "tonic-health",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -6,6 +6,7 @@
 //! values for L1/L2 exact refinement.
 
 pub mod document;
+mod follow;
 pub mod index;
 pub mod indexer;
 pub mod prefix;
