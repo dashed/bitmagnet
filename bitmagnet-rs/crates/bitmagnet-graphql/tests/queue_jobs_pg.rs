@@ -52,10 +52,8 @@ async fn real_pg_queue_jobs_matches_go_without_mutation() {
     assert_eq!(head.version, EXPECTED_GOOSE_VERSION);
     assert!(matches!(
         admit_pg(&pool, EXPECTED_GOOSE_VERSION - 1).await,
-        Err(PgAdmissionError::Head(GooseHeadMismatch::Unexpected {
-            required: 35,
-            actual: 36,
-        }))
+        Err(PgAdmissionError::Head(GooseHeadMismatch::Unexpected { required, actual }))
+            if required == EXPECTED_GOOSE_VERSION - 1 && actual == EXPECTED_GOOSE_VERSION
     ));
     assert_goose_mismatch_precedes_listener_bind(&reader_dsn).await;
 
@@ -254,12 +252,16 @@ async fn assert_goose_mismatch_precedes_listener_bind(dsn: &str) {
     let occupied = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback listener");
     let listen_addr = occupied.local_addr().expect("reserved listener address");
     let output = mismatch_process(dsn, &listen_addr.to_string()).await;
-    assert!(!output.status.success(), "Goose-35 process must fail");
+    assert!(
+        !output.status.success(),
+        "a process that requires an older schema must fail"
+    );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains(&format!(
-            "Goose migration head is {EXPECTED_GOOSE_VERSION}; required version 35"
+            "Goose migration head is {EXPECTED_GOOSE_VERSION}; required version {}",
+            EXPECTED_GOOSE_VERSION - 1
         )),
         "typed Goose mismatch must be the process failure: {stderr}"
     );
