@@ -17,7 +17,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_ownership.spock` | Does some consumer settle every kind of job through the rollout and back, in any order the guards allow? | Yes, once a rejected TMDB key is replaced |
 | `sole_settlement.spock` | Can carving, splitting, a retry or a crash lose a torrent, or fail a good one? | No, with 3 torrents and up to 2 crashes |
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
-| `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole |
+| `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
@@ -144,6 +144,21 @@ and `sole_worker` pass in the same run, because a broken worker fails them all.
 must take a due job at any priority, and fail and retry a job where beside Go it would refuse it.
 `bug_not_sole` runs the same steps with the settings it has beside Go, and must fail: that worker
 leaves the jobs above its bound, and the ones it refuses, to a Go that is no longer there.
+
+### The handoff
+
+`handoff` moves the queue from one to the other. In any order that the install guards allow, Spock
+puts Go on standby, turns it off or turns it on again, and makes the worker sole or puts it back
+beside Go, up to six times in a run. Jobs keep arriving meanwhile, and the worker can be replaced
+while it has a job. Each side gets its own setting: `QUEUE_SERVER_STANDBY_QUEUES` and
+`QUEUE_SERVER_DISABLED_QUEUES`, read by the code that starts Go's handlers, and the worker's `sole`.
+
+There are two guards: Go goes off only when the worker is sole, and the worker leaves sole only when
+Go is not off. Without them the model leaves a job that nobody takes, after one move.
+
+The driver says which settings it asked for, so it is the queue that shows whether they took effect.
+After Go is turned off, Spock still has it poll, and it must take nothing. Two tests get a side that
+ignores its setting, and must fail: `bug_go_ignores_off` and `bug_worker_ignores_sole`.
 
 ### Two jobs for one torrent
 
@@ -461,6 +476,8 @@ longer needed. The model has two limits to keep in mind:
   kill the worker between its insert and its settle, not in the middle of a statement.
 - Only `queue_standby.spock` and `both_workers.spock` have time, in whole ticks. Whether 15 minutes is the right lag is not
   modelled.
+- In `both_workers.spock` a move is one step, and Go moves only between its jobs. The guards are the
+  model's: no run asks the real installs to refuse a move.
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist never
   fails, and there is one worker and no Go beside it.
 - `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off

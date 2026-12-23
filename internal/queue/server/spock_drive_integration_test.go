@@ -188,32 +188,36 @@ func (d *queueDrive) restart(mode string) error {
 	d.mode = mode
 	d.claimed = newJobsClaimedTotal()
 
-	var err error
-	d.handler, err = driveServerHandler(d.query, config, registrations, d.claimed)
+	handlers, err := driveServerHandlers(d.query, config, registrations, d.claimed)
+	if err != nil {
+		return err
+	}
 
-	return err
+	d.handler = handlers[0]
+
+	return nil
 }
 
-// driveServerHandler builds the first registration's handler the way server.New does.
-func driveServerHandler(
+// driveServerHandlers builds a handler for each queue that is not disabled, the way server.New does.
+func driveServerHandlers(
 	query *dao.Query,
 	config Config,
 	registrations []RegisteredHandler,
 	claimed *prometheus.CounterVec,
-) (serverHandler, error) {
+) ([]serverHandler, error) {
 	enabled, disabled, err := selectHandlerRegistrations(registrations, config.DisabledQueues)
 	if err != nil {
-		return serverHandler{}, err
+		return nil, err
 	}
 
 	standby, err := selectStandbyQueues(registrations, disabled, config.StandbyQueues, config.StandbyLag)
 	if err != nil {
-		return serverHandler{}, err
+		return nil, err
 	}
 
 	handlers, err := realizeHandlers(enabled)
 	if err != nil {
-		return serverHandler{}, err
+		return nil, err
 	}
 
 	srv := server{
@@ -224,7 +228,12 @@ func driveServerHandler(
 		logger:        zap.NewNop().Sugar(),
 	}
 
-	return srv.newServerHandler(handlers[0], nil), nil
+	servers := make([]serverHandler, 0, len(handlers))
+	for _, h := range handlers {
+		servers = append(servers, srv.newServerHandler(h, nil))
+	}
+
+	return servers, nil
 }
 
 // enqueue puts run_after half a tick from now, so the seconds a run takes never move a job
