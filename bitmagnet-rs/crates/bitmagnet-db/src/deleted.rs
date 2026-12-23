@@ -21,21 +21,10 @@
 //! in a later window again; tombstoning an already-absent hash is harmless.
 
 use bitmagnet_model::InfoHash;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 
-use crate::error::{DbError, Result};
-
-/// SQL for [`read_deleted_torrents`]. Same window contract as the change carve
-/// (`stream_changed_torrents`): half-open `(since, until]` on epoch-second
-/// bounds. Deletions are rare, so a single bounded read (no keyset) suffices;
-/// `LIMIT $3` is a runaway guard, not pagination.
-const READ_DELETED_SQL: &str = "\
-SELECT info_hash \
-FROM deleted_torrents \
-WHERE deleted_at > to_timestamp($1) \
-AND deleted_at <= to_timestamp($2) \
-ORDER BY deleted_at ASC \
-LIMIT $3";
+use crate::changes::{read_changed_torrent_keys, ChangeSource};
+use crate::error::Result;
 
 /// SQL for [`prune_deleted_torrents`]. A merge-base cut is inclusive: every
 /// deletion at or before it has been folded into the new base.
@@ -43,32 +32,37 @@ const PRUNE_DELETED_SQL: &str = "\
 DELETE FROM deleted_torrents \
 WHERE deleted_at <= to_timestamp($1)";
 
-/// Reads the info hashes of torrents hard-deleted in the half-open window
-/// `(since_epoch, until_epoch]` from the `deleted_torrents` audit table.
-/// Returns at most `limit` hashes (deletes are rare; a full window normally
-/// fits one read — a truncated read just means the NEXT delta run picks the
-/// rest up, since the watermark only advances to `until_epoch`).
+/// Reads the info hashes of all torrents hard-deleted in the half-open window
+/// `(since_epoch, until_epoch]` from the `deleted_torrents` audit table, in pages
+/// of `page_size`. The result is never cut short: a caller moves its watermark to
+/// `until_epoch`, and would not see the missing rows again.
+///
+/// A caller that need not hold them all at once reads the pages itself, with
+/// [`read_changed_torrent_keys`].
 pub async fn read_deleted_torrents(
     pool: &PgPool,
     since_epoch: i64,
     until_epoch: i64,
-    limit: i64,
+    page_size: i64,
 ) -> Result<Vec<InfoHash>> {
-    let rows = sqlx::query(READ_DELETED_SQL)
-        .bind(since_epoch)
-        .bind(until_epoch)
-        .bind(limit)
-        .fetch_all(pool)
+    let mut out = Vec::new();
+    let mut after = None;
+    loop {
+        let page = read_changed_torrent_keys(
+            pool,
+            ChangeSource::Deleted,
+            since_epoch,
+            until_epoch,
+            after.as_ref(),
+            page_size,
+        )
         .await?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let raw: Vec<u8> = row.try_get("info_hash")?;
-        let info_hash =
-            InfoHash::from_slice(&raw).map_err(|e| DbError::Decode(format!("info_hash: {e}")))?;
-        out.push(info_hash);
+        if page.is_empty() {
+            return Ok(out);
+        }
+        out.extend(page.iter().map(|key| key.info_hash));
+        after = page.into_iter().last();
     }
-    Ok(out)
 }
 
 /// Delete audit tombstones at or before `cutoff_epoch`, returning the number of
@@ -87,16 +81,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deleted_sql_shape() {
-        // The window contract must mirror the change carve: half-open
-        // (since, until] so a lagged watermark never double-reads or skips.
-        assert!(READ_DELETED_SQL.contains("FROM deleted_torrents"));
-        assert!(READ_DELETED_SQL.contains("deleted_at > to_timestamp($1)"));
-        assert!(READ_DELETED_SQL.contains("deleted_at <= to_timestamp($2)"));
-        assert!(READ_DELETED_SQL.contains("LIMIT $3"));
-    }
-
-    #[test]
     fn prune_deleted_sql_shape() {
         assert!(PRUNE_DELETED_SQL.contains("DELETE FROM deleted_torrents"));
         assert!(PRUNE_DELETED_SQL.contains("deleted_at <= to_timestamp($1)"));
@@ -108,11 +92,11 @@ mod tests {
     ///
     /// ```sh
     /// BITMAGNET_POSTGRES_DSN=postgres://postgres@localhost/bitmagnet \
-    ///   cargo test -p bitmagnet-db deleted::tests::prune_removes_only_rows_at_or_before_cutoff -- --ignored
+    ///   cargo test -p bitmagnet-db deleted::tests -- --ignored
     /// ```
     #[tokio::test]
     #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
-    async fn prune_removes_only_rows_at_or_before_cutoff() {
+    async fn prune_keeps_newer_rows_and_a_read_returns_all_of_them() {
         let mut config = crate::DbConfig::from_env().expect("postgres config from env");
         config.max_connections = 1;
         let pool = crate::connect(&config).await.expect("connect to postgres");
@@ -147,5 +131,22 @@ mod tests {
             .await
             .expect("read retained tombstones");
         assert_eq!(newer, vec![InfoHash::from_slice(&[3; 20]).unwrap()]);
+
+        // Three more at one time, and a v2 hash, which no index has.
+        for hash in [vec![6_u8; 20], vec![5; 20], vec![4; 20], vec![9; 32]] {
+            sqlx::query("INSERT INTO deleted_torrents VALUES ($1, to_timestamp($2))")
+                .bind(hash)
+                .bind(cutoff + 10)
+                .execute(&pool)
+                .await
+                .expect("seed deleted torrent");
+        }
+        for page_size in [0, 1, 2, 3, 4, 10] {
+            let all = read_deleted_torrents(&pool, cutoff, cutoff + 20, page_size)
+                .await
+                .expect("read the whole window");
+            let bytes: Vec<u8> = all.iter().map(|hash| hash.as_slice()[0]).collect();
+            assert_eq!(bytes, [3, 4, 5, 6], "pages of {page_size}");
+        }
     }
 }

@@ -608,20 +608,20 @@ test delete_worker_without_a_flush {
     args = ["buffer"];
 }
 
-test late_flush_spares_what_came_since {
+test late_flush {
     ..delete_worker_without_a_flush;
     model = late_flush;
     disabled_every = 0;
 }
 
-test late_flush_after_a_failure_spares_what_came_since {
+test late_flush_after_a_failure {
     ..delete_worker;
     model = late_flush_after_a_failure;
     disabled_every = 0;
 }
 
-test late_flush_after_a_lost_reply_spares_what_came_since {
-    ..late_flush_after_a_failure_spares_what_came_since;
+test late_flush_after_a_lost_reply {
+    ..late_flush_after_a_failure;
     model = late_flush_after_a_lost_reply;
 }
 
@@ -648,25 +648,25 @@ test is_not_as_before {
 }
 
 test looks_twice {
-    ..late_flush_after_a_failure_spares_what_came_since;
+    ..late_flush_after_a_failure;
     model = bug_no_second_look;
     expect = diverges;
 }
 
 test spares_what_came_back {
-    ..late_flush_spares_what_came_since;
+    ..late_flush;
     model = bug_a_flush_deletes_what_is_there;
     expect = diverges;
 }
 
 test blocks_only_what_is_gone {
-    ..late_flush_spares_what_came_since;
+    ..late_flush;
     model = bug_a_flush_blocks_what_it_keeps;
     expect = diverges;
 }
 
 test does_flush {
-    ..late_flush_spares_what_came_since;
+    ..late_flush;
     model = bug_a_flush_forgets;
     expect = diverges;
 }

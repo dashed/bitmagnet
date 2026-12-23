@@ -693,7 +693,7 @@ async fn a_torrent_that_changed_after_the_last_look_is_not_deleted() {
     }
 }
 
-/// The runs that `check-traces.sh` checks against `sole_settlement.spock`.
+/// The runs that `campaigns.py traces` checks against `sole_settlement.spock`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn deletions_follow_the_model_of_sole_mode() {
