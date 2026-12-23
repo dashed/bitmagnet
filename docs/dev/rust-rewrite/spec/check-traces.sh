@@ -42,7 +42,7 @@ check traces_publish_after_the_settle transport-error refused
 
 # The runs of worker_pg/committed_effects.rs, which have a line for each commit. The last three
 # are of workers made to lose or misplace a row.
-for run in split rollback refusal lost-reply to-spoil; do
+for run in split rollback refusal lost-reply to-spoil stop-in-time stop-at-insert stop-at-commit; do
   check commits "sole_settlement/commits-$run" matches
 done
 check commits sole_settlement/commits-missing-parent refused
