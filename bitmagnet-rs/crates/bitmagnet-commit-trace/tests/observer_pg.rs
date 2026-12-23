@@ -230,6 +230,51 @@ async fn a_write_that_was_not_recorded_is_found_out() {
     }
 }
 
+/// The second run has nothing of the first, nor of what was written between the two.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable PostgreSQL"]
+async fn a_restart_forgets_what_came_before() {
+    let mut observer = observe().await;
+    let mut writer = connect(&observer, "writer").await;
+    let insert = |id: u8| format!("INSERT INTO commit_trace_test.parents VALUES ({id})");
+    execute(&mut writer, &insert(1)).await;
+    execute(&mut writer, &format!("BEGIN; {}; ROLLBACK", insert(2))).await;
+    assert_eq!(observer.history().await.expect("a run").commits.len(), 1);
+    execute(&mut writer, &insert(3)).await;
+
+    observer.restart().await.expect("restart");
+    assert_eq!(observer.start_image().rows(PARENTS).count(), 3);
+    execute(&mut writer, &format!("BEGIN; {}; ROLLBACK", insert(4))).await;
+    execute(&mut writer, &insert(5)).await;
+    let look = observer.look().await.expect("look");
+    assert_eq!(look.undone, Some(1));
+    let history = observer.finish().await.expect("the second run");
+    let commits: Vec<_> = history.commits.iter().map(summary).collect();
+    assert_eq!(commits, ["writer: parents ->5"]);
+}
+
+/// A writer that is not done holds the restart up, so no commit falls between two runs.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable PostgreSQL"]
+async fn a_restart_waits_for_an_open_transaction() {
+    let mut observer = observe().await;
+    let mut writer = connect(&observer, "writer").await;
+    execute(
+        &mut writer,
+        "BEGIN; INSERT INTO commit_trace_test.parents VALUES (1)",
+    )
+    .await;
+    let commit = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        execute(&mut writer, "COMMIT").await;
+    };
+    let ((), restarted) = tokio::join!(commit, observer.restart());
+    restarted.expect("restart");
+    // The new run begins with the row that the first one ended with.
+    assert_eq!(observer.start_image().rows(PARENTS).count(), 2);
+    assert!(observer.finish().await.expect("a run").commits.is_empty());
+}
+
 /// The observer adds triggers, so it refuses a database that is not the one it was promised,
 /// and leaves nothing behind.
 #[tokio::test]

@@ -407,13 +407,38 @@ impl Observer {
         }
     }
 
-    /// Reads the tables on a new connection, removes the triggers, and checks the history.
-    /// Commits since the last look belong to it too.
+    /// Begins another run, from the rows of now, and forgets the last one. Between two runs the
+    /// tables can be changed freely. This saves making the triggers again.
+    ///
+    /// # Errors
+    ///
+    /// If PostgreSQL refuses, for one because a transaction that has written does not end.
+    pub async fn restart(&mut self) -> Result<(), ObserverError> {
+        let mut tx = self.connection.begin().await?;
+        // TRUNCATE waits for whoever has written, and keeps writers out until this commits.
+        run(
+            &mut tx,
+            "SET LOCAL lock_timeout = '10s'; \
+             TRUNCATE committed_effects.writes, committed_effects.commits; \
+             UPDATE committed_effects.clock SET position = 0; \
+             ALTER SEQUENCE committed_effects.attempts RESTART"
+                .to_owned(),
+        )
+        .await?;
+        self.start = read(&mut tx, &self.tables).await?;
+        tx.commit().await?;
+        self.commits.clear();
+        self.undone = 0;
+        Ok(())
+    }
+
+    /// Reads the tables on a new connection, and checks the history. Commits since the last look
+    /// belong to it too.
     ///
     /// # Errors
     ///
     /// If the commits do not lead to what the database holds.
-    pub async fn finish(mut self) -> Result<History, ObserverError> {
+    pub async fn history(&mut self) -> Result<History, ObserverError> {
         self.look().await?;
         let mut independent =
             PgConnection::connect_with(&self.options.clone().application_name("reader")).await?;
@@ -426,16 +451,26 @@ impl Observer {
         let end = read(&mut tx, &self.tables).await?;
         tx.rollback().await?;
         independent.close().await?;
-        run(&mut self.connection, "SET lock_timeout = '10s'".to_owned()).await?;
-        run(&mut self.connection, REMOVE.to_owned()).await?;
-        self.connection.close().await?;
         let history = History {
-            start: self.start,
-            commits: self.commits,
+            start: self.start.clone(),
+            commits: self.commits.clone(),
             end,
         };
         history.check()?;
         Ok(history)
+    }
+
+    /// Removes the triggers. Returns the [history](Self::history).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::history`].
+    pub async fn finish(mut self) -> Result<History, ObserverError> {
+        let history = self.history().await;
+        run(&mut self.connection, "SET lock_timeout = '10s'".to_owned()).await?;
+        run(&mut self.connection, REMOVE.to_owned()).await?;
+        self.connection.close().await?;
+        history
     }
 }
 
