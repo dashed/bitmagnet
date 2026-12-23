@@ -210,6 +210,8 @@ func TestConfigEnvMapKnownGood(t *testing.T) {
 		"GRAPHQL_SHADOW_LOG_DISCREPANCIES":      "graphql_shadow.log_discrepancies",
 		"POSTGRES_HOST":                         "postgres.host",
 		"QUEUE_SERVER_DISABLED_QUEUES":          "queue_server.disabled_queues",
+		"QUEUE_SERVER_STANDBY_QUEUES":           "queue_server.standby_queues",
+		"QUEUE_SERVER_STANDBY_LAG":              "queue_server.standby_lag",
 		"WEBUI_DEFAULT_FRONTEND":                "webui.default_frontend",
 	}
 

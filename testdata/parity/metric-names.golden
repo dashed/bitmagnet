@@ -29,6 +29,7 @@ bitmagnet_meta_info_requester_concurrency{}
 bitmagnet_meta_info_requester_duration_seconds{}
 bitmagnet_meta_info_requester_error_total{}
 bitmagnet_meta_info_requester_success_total{}
+bitmagnet_queue_jobs_claimed_total{mode,queue}
 bitmagnet_search_pathsearch_doc_count{}
 bitmagnet_search_pathsearch_health_checks_total{result}
 bitmagnet_search_pathsearch_healthy{}
