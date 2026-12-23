@@ -1061,7 +1061,8 @@ async fn an_abstained_job_never_blocks_or_spins_and_its_exclusion_is_bounded() {
         AdmittedConsumeOutcome::Abstained { job, .. } if job.id == abstaining
     ));
 
-    // Cap: with room for one exclusion, a second abstention evicts the first.
+    // Cap: with room for one exclusion, the second abstention is not recorded,
+    // and evicts nothing.
     let second = enqueue(&store, &supported_params(&[HASH_SOURCED_2])).await;
     let capped = ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),
@@ -1080,7 +1081,7 @@ async fn an_abstained_job_never_blocks_or_spins_and_its_exclusion_is_bounded() {
             other => panic!("expected an abstention, got {other:?}"),
         }
     }
-    assert_eq!(seen, vec![abstaining.clone(), second, abstaining]);
+    assert_eq!(seen, vec![abstaining, second.clone(), second]);
     let unchanged: (String, i32) =
         sqlx::query_as("SELECT status::text, retries FROM queue_jobs WHERE id = $1")
             .bind(&seen[0])
