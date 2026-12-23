@@ -1,12 +1,14 @@
 use std::fs;
 use std::process::Command;
 
-#[test]
-fn rust_report_matches_go_byte_for_byte() {
+/// Reruns the fixture's tape through the Rust binary, requires its report to
+/// equal Go's byte for byte, and returns Go's report.
+fn rerun_matches_go(fixture_name: &str) -> serde_json::Value {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../testdata/parity/classifier-tape-rerun/example");
+        .join("../../../testdata/parity/classifier-tape-rerun")
+        .join(fixture_name);
     let output_dir = std::env::temp_dir().join(format!(
-        "bitmagnet-tape-rerun-cross-language-{}",
+        "bitmagnet-tape-rerun-cross-language-{fixture_name}-{}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&output_dir);
@@ -26,7 +28,13 @@ fn rust_report_matches_go_byte_for_byte() {
     let actual = fs::read(&rust_report).expect("read Rust report");
     assert_eq!(actual, expected, "Rust and Go rerun reports differ");
 
-    let report: serde_json::Value = serde_json::from_slice(&expected).expect("decode Go report");
+    fs::remove_dir_all(output_dir).expect("remove output dir");
+    serde_json::from_slice(&expected).expect("decode Go report")
+}
+
+#[test]
+fn rust_report_matches_go_byte_for_byte() {
+    let report = rerun_matches_go("example");
     let records = report["records"].as_array().expect("report records");
     assert_eq!(report["schema"], "bitmagnet.classifier-tape-rerun/v2");
     assert_eq!(
@@ -87,6 +95,30 @@ fn rust_report_matches_go_byte_for_byte() {
         );
         assert!(record["classification"]["error"].is_string());
     }
+}
 
-    fs::remove_dir_all(output_dir).expect("remove output dir");
+/// Go's recorder writes `delete_content_types` by name; Rust reads those bytes
+/// and must reach Go's verdict on each subject.
+#[test]
+fn delete_content_types_report_matches_go_byte_for_byte() {
+    let report = rerun_matches_go("delete-content-types");
+    let outcomes: Vec<_> = report["records"]
+        .as_array()
+        .expect("report records")
+        .iter()
+        .map(|record| {
+            (
+                record["subject"].as_str().expect("subject"),
+                record["outcome"].as_str().expect("outcome"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("00000000000000000000000000000000de1e7e01", "deleted"),
+            ("00000000000000000000000000000000de1e7e02", "completed"),
+            ("00000000000000000000000000000000de1e7e03", "deleted"),
+        ]
+    );
 }

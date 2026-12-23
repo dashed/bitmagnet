@@ -138,4 +138,24 @@ func (t FlagType) celVal(rawVal any) (ref.Val, error) {
 	return nil, fmt.Errorf("could not convert type %T to %s", rawVal, t)
 }
 
+// rawVal is the inverse of celVal: it renders a flag's CEL value in the form
+// celVal accepts, the form the flag has in the classifier config and in job
+// payloads. A tape records flags this way so that Go's and Rust's tape readers
+// can hand them back to the classifier. A content type list holds protobuf
+// enum numbers, which JSON would return as float64s, so it goes back to names.
+func (t FlagType) rawVal(val ref.Val) any {
+	if t == FlagTypeContentTypeList {
+		if contentTypes, ok := val.Value().([]protobuf.Classification_ContentType); ok {
+			names := make([]any, len(contentTypes))
+			for i, ct := range contentTypes {
+				names[i] = ct.String()
+			}
+
+			return names
+		}
+	}
+
+	return val.Value()
+}
+
 type compiledFlags map[string]ref.Val

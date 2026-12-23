@@ -516,3 +516,50 @@ mod action_entry_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod recorded_flag_tests {
+    use super::*;
+
+    /// Reads the cross-language fixture Go's recorder wrote under a non-empty
+    /// `delete_content_types` (`TestTapeRerunDeleteContentTypesGolden`).
+    #[test]
+    fn reads_the_delete_content_types_go_records() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../testdata/parity/classifier-tape-rerun/delete-content-types/tape");
+        let digest = crate::core_config_digest().expect("core config digest");
+        let replay = Replay::load(dir, &digest).expect("load the Go-recorded fixture");
+
+        let mut records: Vec<_> = replay.subjects().collect();
+        records.sort_by(|a, b| a.subject.cmp(&b.subject));
+        let lists: Vec<_> = records
+            .iter()
+            .map(|record| {
+                let mut flags = flags_from_record(&record.flags).expect("recorded flags");
+                match flags.remove("delete_content_types") {
+                    Some(FlagValue::ContentTypeList(content_types)) => content_types,
+                    other => panic!("{}: delete_content_types is {other:?}", record.subject),
+                }
+            })
+            .collect();
+
+        assert_eq!(
+            lists,
+            [
+                vec![ContentType::Movie],
+                vec![ContentType::TvShow, ContentType::Music],
+                vec![ContentType::Music, ContentType::TvShow],
+            ]
+        );
+    }
+
+    /// Go's recorder used to write the CEL value, protobuf enum numbers. A
+    /// tape in that shape must fail loudly rather than run under other flags.
+    #[test]
+    fn refuses_content_types_recorded_as_numbers() {
+        let recorded = serde_json::json!({"delete_content_types": [1]});
+        let error = flags_from_record(recorded.as_object().expect("an object"))
+            .expect_err("a numeric content type must be refused");
+        assert!(error.contains("non-string"), "unexpected error: {error}");
+    }
+}

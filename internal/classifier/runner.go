@@ -94,7 +94,7 @@ func (r runner) Run(
 			ctx,
 			subject,
 			workflow,
-			effectiveFlagValues(cfs),
+			effectiveFlagValues(r.flagDefinitions, cfs),
 			newTapeClassifierInput(subject, t),
 			newTapeProcessorState(t),
 		)
@@ -174,11 +174,12 @@ func classifierSubject(ctx context.Context, t model.Torrent) string {
 // effectiveFlagValues renders the flag state the classification actually ran
 // under -- compiled defaults with the run's overrides applied -- rather than
 // just the overrides, since it is the effective state that decides which
-// enrichment actions execute.
-func effectiveFlagValues(flags map[string]ref.Val) map[string]any {
+// enrichment actions execute. Each value is in its raw form (FlagType.rawVal),
+// so a replay can pass the recorded flags straight back to Run.
+func effectiveFlagValues(definitions flagDefinitions, flags map[string]ref.Val) map[string]any {
 	values := make(map[string]any, len(flags))
 	for name, value := range flags {
-		values[name] = value.Value()
+		values[name] = definitions[name].rawVal(value)
 	}
 
 	return values
