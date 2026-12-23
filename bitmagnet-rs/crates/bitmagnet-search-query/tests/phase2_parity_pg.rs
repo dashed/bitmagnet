@@ -21,12 +21,12 @@ use bitmagnet_diff::{
 };
 use bitmagnet_search_query::{
     search, Aggregations, HydrateOptions, SearchBuildConfig, SearchOptions, SearchResult,
-    SearchResultItem,
+    SearchResultItem, UnixMicros,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sqlx::{PgPool, Row};
-use std::collections::{BTreeMap, BTreeSet};
+use sqlx::PgPool;
+use std::collections::BTreeSet;
 use tokio::runtime::Handle;
 
 const SUBSYSTEM: &str = "searchquery_phase2";
@@ -55,46 +55,13 @@ impl Driver for Phase2SearchDriver {
             &input.config,
             HydrateOptions::default(),
         ))?;
-        let ids = result
-            .items
-            .iter()
-            .map(|item| item.torrent_content.id.clone())
-            .collect::<Vec<_>>();
-        let micros = self
-            .handle
-            .block_on(fetch_published_at_micros(&self.pool, &ids))?;
-        Ok(project_result(result, &micros))
+        Ok(project_result(result))
     }
 }
 
-async fn fetch_published_at_micros(pool: &PgPool, ids: &[String]) -> Result<BTreeMap<String, i64>> {
-    if ids.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let rows = sqlx::query(
-        "SELECT id, floor(EXTRACT(EPOCH FROM published_at) * 1000000)::bigint AS published_at_micros \
-         FROM torrent_contents WHERE id = ANY($1::text[])",
-    )
-    .bind(ids)
-    .fetch_all(pool)
-    .await?;
-    let mut values = BTreeMap::new();
-    for row in rows {
-        values.insert(
-            row.try_get::<String, _>("id")?,
-            row.try_get::<i64, _>("published_at_micros")?,
-        );
-    }
-    Ok(values)
-}
-
-fn project_result(result: SearchResult, micros: &BTreeMap<String, i64>) -> Value {
+fn project_result(result: SearchResult) -> Value {
     let infer_ids = result.items.iter().map(infer_id).collect::<Vec<_>>();
-    let items = result
-        .items
-        .iter()
-        .map(|item| project_item(item, micros))
-        .collect::<Vec<_>>();
+    let items = result.items.iter().map(project_item).collect::<Vec<_>>();
 
     json!({
         "total_count": result.total_count,
@@ -121,7 +88,7 @@ fn project_aggregations(aggregations: Aggregations) -> Value {
     Value::Object(output)
 }
 
-fn project_item(item: &SearchResultItem, micros: &BTreeMap<String, i64>) -> Value {
+fn project_item(item: &SearchResultItem) -> Value {
     let mut sources = item.torrent_sources.clone();
     sources.sort_by(|left, right| left.key.cmp(&right.key));
     let sources = sources
@@ -133,10 +100,10 @@ fn project_item(item: &SearchResultItem, micros: &BTreeMap<String, i64>) -> Valu
                 "import_id": source.import_id,
                 "seeders": source.seeders,
                 "leechers": source.leechers,
-                "published_at": source.published_at,
+                "published_at": source.published_at.map(UnixMicros::seconds),
                 "seen_count": source.seen_count,
-                "first_seen_at": source.first_seen_at,
-                "last_seen_at": source.last_seen_at,
+                "first_seen_at": source.first_seen_at.seconds(),
+                "last_seen_at": source.last_seen_at.seconds(),
             })
         })
         .collect::<Vec<_>>();
@@ -189,10 +156,10 @@ fn project_item(item: &SearchResultItem, micros: &BTreeMap<String, i64>) -> Valu
         "info_hash_v1": item.info_hash_v1.as_ref().map(|value| hex_lower(value)),
         "info_hash_v2": item.info_hash_v2.as_ref().map(|value| hex_lower(value)),
         "query_string_rank": normalized_f64(item.query_string_rank),
-        "published_at": item.published_at,
-        "published_at_micros": micros.get(&item.torrent_content.id),
-        "created_at": item.torrent_content_created_at,
-        "updated_at": item.torrent_content_updated_at,
+        "published_at": item.published_at.seconds(),
+        "published_at_micros": item.published_at,
+        "created_at": item.torrent_content_created_at.seconds(),
+        "updated_at": item.torrent_content_updated_at.seconds(),
         "torrent_content": {
             "id": item.torrent_content.id,
             "info_hash": item.torrent_content.info_hash.to_string(),
@@ -212,15 +179,15 @@ fn project_item(item: &SearchResultItem, micros: &BTreeMap<String, i64>) -> Valu
             "published_at": item.torrent_content.published_at,
             "size": item.torrent_content.size,
             "files_count": item.torrent_content.files_count,
-            "created_at": item.torrent_content_created_at,
-            "updated_at": item.torrent_content_updated_at,
+            "created_at": item.torrent_content_created_at.seconds(),
+            "updated_at": item.torrent_content_updated_at.seconds(),
         },
         "torrent": {
             "name": item.torrent.name,
             "size": item.torrent.size,
             "private": item.torrent.private,
-            "created_at": item.torrent_created_at,
-            "updated_at": item.torrent_updated_at,
+            "created_at": item.torrent_created_at.seconds(),
+            "updated_at": item.torrent_updated_at.seconds(),
             "files_status": item.torrent.files_status.as_str(),
             "extension": item.torrent.extension,
             "files_count": item.torrent.files_count,
@@ -233,8 +200,8 @@ fn project_item(item: &SearchResultItem, micros: &BTreeMap<String, i64>) -> Valu
         "tags": tags,
         "content": content,
         "dht_seen_count": item.dht_seen_count,
-        "dht_first_seen_at": item.dht_first_seen_at,
-        "dht_last_seen_at": item.dht_last_seen_at,
+        "dht_first_seen_at": item.dht_first_seen_at.map(UnixMicros::seconds),
+        "dht_last_seen_at": item.dht_last_seen_at.map(UnixMicros::seconds),
     })
 }
 

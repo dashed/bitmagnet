@@ -29,6 +29,7 @@ const EXPECTED_GOOSE_VERSION: i64 = bitmagnet_db::NEWEST_MIGRATION;
 const READER_ROLE: &str = "bitmagnet_graphql_full_reader_ci";
 const HASH_ONE: &str = "0000000000000000000000000000000000000001";
 const HASH_TWO: &str = "0000000000000000000000000000000000000002";
+const HASH_THREE: &str = "0000000000000000000000000000000000000003";
 const ABSENT_HASH: &str = "ffffffffffffffffffffffffffffffffffffffff";
 const TABLES: [&str; 13] = [
     "content",
@@ -88,6 +89,7 @@ async fn full_router_uses_one_exact_reader_without_mutation() {
     );
 
     assert_search_facets_and_hydration(&schema).await;
+    assert_times_keep_their_fractions(&schema).await;
     assert_direct_and_queue_reads(&schema).await;
 
     let after = table_fingerprints(&admin_pool).await;
@@ -407,6 +409,31 @@ async fn assert_search_facets_and_hydration(schema: &bitmagnet_graphql::Schema) 
             "missing {facet} aggregation: {aggregations:?}"
         );
     }
+}
+
+/// The Go oracle gives this torrent times with fractions of a second.
+async fn assert_times_keep_their_fractions(schema: &bitmagnet_graphql::Schema) {
+    let response = schema
+        .execute(format!(
+            r#"{{ torrentContent {{ search(input: {{ infoHashes: ["{HASH_THREE}"] }}) {{
+              items {{ publishedAt createdAt updatedAt torrent {{ createdAt updatedAt }} }}
+            }} }} }}"#
+        ))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let data = serde_json::to_value(response.data).expect("encode search response");
+    assert_eq!(
+        data["torrentContent"]["search"]["items"],
+        serde_json::json!([{
+            "publishedAt": "2025-01-01T02:00:00.750123Z",
+            "createdAt": "2025-01-01T02:00:00.75Z",
+            "updatedAt": "2025-01-01T02:00:00.75Z",
+            "torrent": {
+                "createdAt": "2025-01-01T02:00:00.75Z",
+                "updatedAt": "2025-01-01T02:00:00.75Z",
+            },
+        }])
+    );
 }
 
 async fn assert_direct_and_queue_reads(schema: &bitmagnet_graphql::Schema) {

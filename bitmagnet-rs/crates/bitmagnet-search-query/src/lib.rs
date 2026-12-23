@@ -84,5 +84,5 @@ pub use search::{build_search_query, search, search_candidates};
 // Re-exported so Lane T and tests can name these without a direct
 // `bitmagnet-model` dependency.
 pub use bitmagnet_model::{
-    Content, ContentType, FileType, FilesStatus, InfoHash, Torrent, TorrentContent,
+    Content, ContentType, FileType, FilesStatus, InfoHash, Torrent, TorrentContent, UnixMicros,
 };

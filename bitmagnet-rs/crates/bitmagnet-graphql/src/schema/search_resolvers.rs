@@ -3,13 +3,14 @@
 use std::collections::{BTreeSet, HashSet};
 
 use async_graphql::{Context, Error, MaybeUndefined, Result, ID};
-use bitmagnet_model::{file_extension_from_path, ContentType as ModelContentType};
-use bitmagnet_service::present::{bytes_hex, episodes_label, magnet_uri, natural_cmp};
+use bitmagnet_model::{file_extension_from_path, ContentType as ModelContentType, UnixMicros};
+use bitmagnet_service::present::{
+    bytes_hex, episodes_label, magnet_uri, natural_cmp, rfc3339_micros,
+};
 use bitmagnet_service::torrents::{
     refine_only_query_options, search_torrents, TorrentQuery, DEFAULT_AGGREGATION_BUDGET,
     DEFAULT_PAGE_SIZE, MAX_PATH_SEARCH_LIMIT,
 };
-use chrono::{DateTime as ChronoDateTime, SecondsFormat, Utc};
 
 use super::enums::{
     ContentType, FacetLogic as GraphqlFacetLogic, FileFacetField, FileType, FilesStatus, Language,
@@ -943,13 +944,11 @@ fn map_content(content: &bitmagnet_model::Content, item: &SearchResultItem) -> R
         },
         external_links: Vec::<ExternalLink>::new(),
         created_at: timestamp(
-            content
-                .created_at
+            item.content_created_at
                 .unwrap_or(item.torrent_content_created_at),
         )?,
         updated_at: timestamp(
-            content
-                .updated_at
+            item.content_updated_at
                 .unwrap_or(item.torrent_content_updated_at),
         )?,
     })
@@ -1091,10 +1090,10 @@ fn map_non_null_string_agg<O>(
     Ok(Some(values.into_iter().map(|(value, _)| value).collect()))
 }
 
-fn timestamp(epoch: i64) -> Result<DateTime> {
-    ChronoDateTime::<Utc>::from_timestamp(epoch, 0)
-        .map(|value| DateTime(value.to_rfc3339_opts(SecondsFormat::Secs, true)))
-        .ok_or_else(|| Error::new(format!("timestamp {epoch} is out of range")))
+fn timestamp(moment: UnixMicros) -> Result<DateTime> {
+    rfc3339_micros(moment)
+        .map(DateTime)
+        .ok_or_else(|| Error::new(format!("timestamp {} is out of range", moment.0)))
 }
 
 fn parse_hash20(value: &Hash20) -> Result<bitmagnet_model::InfoHash> {
@@ -1659,7 +1658,7 @@ mod tests {
             name: "Movie Name".into(),
             size: 5_000_000_000,
             content_type: Some(ModelContentType::Movie),
-            published_at: 1_700_000_000,
+            published_at: UnixMicros::from_seconds(1_700_000_000),
             seeders: Some(11),
             leechers: Some(2),
             files_count: Some(1),
@@ -1691,8 +1690,8 @@ mod tests {
                 files_count: Some(1),
             },
             torrent_content_video_modifier: Some("REMUX".into()),
-            torrent_content_created_at: 1_600_000_000,
-            torrent_content_updated_at: 1_700_000_001,
+            torrent_content_created_at: UnixMicros::from_seconds(1_600_000_000),
+            torrent_content_updated_at: UnixMicros::from_seconds(1_700_000_001),
             torrent: bitmagnet_model::Torrent {
                 info_hash,
                 name: "Movie Name".into(),
@@ -1710,8 +1709,8 @@ mod tests {
                 extension: String::new(),
                 size: 5_000_000_000,
             }],
-            torrent_created_at: 1_600_000_000,
-            torrent_updated_at: 1_700_000_001,
+            torrent_created_at: UnixMicros::from_seconds(1_600_000_000),
+            torrent_updated_at: UnixMicros::from_seconds(1_700_000_001),
             torrent_meta_version: Some(2),
             torrent_sources: vec![RuntimeTorrentSourceInfo {
                 key: "dht".into(),
@@ -1720,8 +1719,8 @@ mod tests {
                 seeders: Some(11),
                 leechers: Some(2),
                 seen_count: 7,
-                first_seen_at: 1_600_000_000,
-                last_seen_at: 1_700_000_001,
+                first_seen_at: UnixMicros::from_seconds(1_600_000_000),
+                last_seen_at: UnixMicros::from_seconds(1_700_000_001),
             }],
             torrent_tags: vec!["trusted".into()],
             content: Some(ModelContent {
@@ -1745,10 +1744,12 @@ mod tests {
                 collections: Vec::new(),
                 attributes: Vec::new(),
             }),
+            content_created_at: Some(UnixMicros(1_500_000_000_000_000)),
+            content_updated_at: Some(UnixMicros(1_500_000_001_250_000)),
             title: "Movie (2024)".into(),
             dht_seen_count: 7,
-            dht_first_seen_at: Some(1_600_000_000),
-            dht_last_seen_at: Some(1_700_000_001),
+            dht_first_seen_at: Some(UnixMicros::from_seconds(1_600_000_000)),
+            dht_last_seen_at: Some(UnixMicros::from_seconds(1_700_000_001)),
             query_string_rank: 0.75,
         }
     }
@@ -1759,8 +1760,8 @@ mod tests {
         let mapped = map_search_item(item, false).unwrap();
         let content = mapped.content.expect("sample content is present");
 
-        assert_eq!(content.created_at.0, timestamp(1_500_000_000).unwrap().0);
-        assert_eq!(content.updated_at.0, timestamp(1_500_000_001).unwrap().0);
+        assert_eq!(content.created_at.0, "2017-07-14T02:40:00Z");
+        assert_eq!(content.updated_at.0, "2017-07-14T02:40:01.25Z");
     }
 
     fn aggregation_group(values: &[(&str, &str)]) -> AggregationGroup {

@@ -176,7 +176,7 @@ impl<'a> From<&'a SearchResultItem> for ResultFields<'a> {
             name: &row.name,
             size: row.size,
             content_type: row.content_type,
-            published_at: row.published_at,
+            published_at: row.published_at.seconds(),
             seeders: row.seeders,
             leechers: row.leechers,
             files_attr_count: row.files_attr_count,

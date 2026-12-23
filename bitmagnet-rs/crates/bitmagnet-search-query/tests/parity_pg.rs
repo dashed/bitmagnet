@@ -45,7 +45,7 @@ impl Driver for SearchQueryDriver {
                         "info_hash": item.info_hash.to_string(),
                         "info_hash_v1": item.info_hash_v1.map(|bytes| hex_lower(&bytes)),
                         "info_hash_v2": item.info_hash_v2.map(|bytes| hex_lower(&bytes)),
-                        "published_at": item.published_at,
+                        "published_at": item.published_at.seconds(),
                         "seeders": item.seeders,
                         "leechers": item.leechers,
                         "release_year": item.release_year,

@@ -1347,6 +1347,7 @@ dependencies = [
  "bitmagnet-proto",
  "bitmagnet-search-query",
  "bitmagnet-search-serve",
+ "chrono",
  "thiserror 2.0.18",
  "tokio",
  "tonic",

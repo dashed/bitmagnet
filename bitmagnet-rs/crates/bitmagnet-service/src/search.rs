@@ -10,7 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use bitmagnet_model::{BlobFile, Content, ContentType, InfoHash, Torrent, TorrentContent};
+use bitmagnet_model::{
+    BlobFile, Content, ContentType, InfoHash, Torrent, TorrentContent, UnixMicros,
+};
 use bitmagnet_proto::v1::SortBy;
 
 /// Errors crossing the search integration seam.
@@ -299,10 +301,10 @@ pub struct TorrentSourceInfo {
     pub leechers: Option<u32>,
     /// Number of observations.
     pub seen_count: u32,
-    /// First observation epoch seconds.
-    pub first_seen_at: i64,
-    /// Last observation epoch seconds.
-    pub last_seen_at: i64,
+    /// First observation.
+    pub first_seen_at: UnixMicros,
+    /// Last observation.
+    pub last_seen_at: UnixMicros,
 }
 
 /// One expanded Lane-S result item.
@@ -316,8 +318,8 @@ pub struct SearchResultItem {
     pub size: u64,
     /// Classified content type.
     pub content_type: Option<ContentType>,
-    /// Publication epoch seconds.
-    pub published_at: i64,
+    /// Publication.
+    pub published_at: UnixMicros,
     /// Maximum seeders.
     pub seeders: Option<u32>,
     /// Maximum leechers.
@@ -348,18 +350,18 @@ pub struct SearchResultItem {
     pub torrent_content: TorrentContent,
     /// Supplemental video modifier database value.
     pub torrent_content_video_modifier: Option<String>,
-    /// Torrent-content creation epoch seconds.
-    pub torrent_content_created_at: i64,
-    /// Torrent-content update epoch seconds.
-    pub torrent_content_updated_at: i64,
+    /// Torrent-content creation.
+    pub torrent_content_created_at: UnixMicros,
+    /// Torrent-content update.
+    pub torrent_content_updated_at: UnixMicros,
     /// Hydrated torrent row.
     pub torrent: Torrent,
     /// Decoded files retained only by exact refine.
     pub refine_files: Vec<BlobFile>,
-    /// Torrent creation epoch seconds.
-    pub torrent_created_at: i64,
-    /// Torrent update epoch seconds.
-    pub torrent_updated_at: i64,
+    /// Torrent creation.
+    pub torrent_created_at: UnixMicros,
+    /// Torrent update.
+    pub torrent_updated_at: UnixMicros,
     /// BEP meta version.
     pub torrent_meta_version: Option<u16>,
     /// Hydrated source associations.
@@ -368,14 +370,18 @@ pub struct SearchResultItem {
     pub torrent_tags: Vec<String>,
     /// Hydrated content metadata.
     pub content: Option<Content>,
+    /// Content creation. [`Content`] itself has only whole seconds.
+    pub content_created_at: Option<UnixMicros>,
+    /// Content update. [`Content`] itself has only whole seconds.
+    pub content_updated_at: Option<UnixMicros>,
     /// Go-compatible derived display title.
     pub title: String,
     /// DHT observation count.
     pub dht_seen_count: i32,
-    /// First DHT observation epoch seconds.
-    pub dht_first_seen_at: Option<i64>,
-    /// Last DHT observation epoch seconds.
-    pub dht_last_seen_at: Option<i64>,
+    /// First DHT observation.
+    pub dht_first_seen_at: Option<UnixMicros>,
+    /// Last DHT observation.
+    pub dht_last_seen_at: Option<UnixMicros>,
     /// PostgreSQL text-search rank, or zero for browse queries.
     pub query_string_rank: f64,
 }

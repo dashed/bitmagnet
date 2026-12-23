@@ -168,6 +168,8 @@ pub fn from_lane_s_search_result_item(item: lane_s::SearchResultItem) -> local::
             .collect(),
         torrent_tags: item.torrent_tags,
         content: item.content,
+        content_created_at: item.content_created_at,
+        content_updated_at: item.content_updated_at,
         title: item.title,
         dht_seen_count: item.dht_seen_count,
         dht_first_seen_at: item.dht_first_seen_at,
@@ -279,7 +281,7 @@ fn to_lane_s_facet(facet: local::FacetRequest) -> lane_s::FacetRequest {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use bitmagnet_model::{BlobFile, InfoHash};
+    use bitmagnet_model::{BlobFile, InfoHash, UnixMicros};
 
     use super::*;
 
@@ -398,10 +400,10 @@ mod tests {
             import_id: Some("id".to_owned()),
             seeders: Some(5),
             leechers: Some(2),
-            published_at: Some(99),
+            published_at: Some(UnixMicros(99)),
             seen_count: 7,
-            first_seen_at: 10,
-            last_seen_at: 20,
+            first_seen_at: UnixMicros(10),
+            last_seen_at: UnixMicros(20),
         }];
 
         let aggregations = BTreeMap::from([(

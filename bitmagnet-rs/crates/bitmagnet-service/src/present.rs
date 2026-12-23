@@ -2,6 +2,9 @@
 
 use std::cmp::Ordering;
 
+use bitmagnet_model::UnixMicros;
+use chrono::{DateTime, SecondsFormat, Utc};
+
 use crate::search::{Episodes, SearchResultItem};
 
 /// Compares labels as Go's `natsort` does: runs of digits by their value.
@@ -131,6 +134,20 @@ pub fn episodes_label(episodes: &Episodes) -> String {
         .join(", ")
 }
 
+/// Writes a moment as Go does (`time.RFC3339Nano`): only the digits of a second that matter.
+#[must_use]
+pub fn rfc3339(moment: DateTime<Utc>) -> String {
+    let text = moment.to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let digits = text.trim_end_matches('Z').trim_end_matches('0');
+    format!("{}Z", digits.trim_end_matches('.'))
+}
+
+/// Writes a moment from the database. `None` is a year that chrono does not have.
+#[must_use]
+pub fn rfc3339_micros(moment: UnixMicros) -> Option<String> {
+    DateTime::from_timestamp_micros(moment.0).map(rfc3339)
+}
+
 fn contiguous_ranges(values: &[i32]) -> Vec<(i32, i32)> {
     let Some(&first) = values.first() else {
         return Vec::new();
@@ -154,5 +171,32 @@ fn format_range(start: i32, end: i32) -> String {
         format!("{start:02}")
     } else {
         format!("{start:02}-{end:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moment_keeps_only_the_digits_that_matter() {
+        for (input, expected) in [
+            ("2024-06-01T00:00:00Z", "2024-06-01T00:00:00Z"),
+            ("2024-06-01T10:20:30Z", "2024-06-01T10:20:30Z"),
+            ("2024-06-01T00:00:00.123Z", "2024-06-01T00:00:00.123Z"),
+            ("2024-06-01T00:00:00.123400Z", "2024-06-01T00:00:00.1234Z"),
+            (
+                "2024-06-01T00:00:00.123456789Z",
+                "2024-06-01T00:00:00.123456789Z",
+            ),
+        ] {
+            assert_eq!(rfc3339(input.parse().expect("a moment")), expected);
+        }
+        // Before 1970 the fraction still counts forward.
+        assert_eq!(
+            rfc3339_micros(UnixMicros(-250_000)).as_deref(),
+            Some("1969-12-31T23:59:59.75Z")
+        );
+        assert_eq!(rfc3339_micros(UnixMicros(i64::MAX)), None);
     }
 }

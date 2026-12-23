@@ -1412,7 +1412,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use bitmagnet_model::{serialize_files, BlobFile, FilesStatus, Torrent};
+    use bitmagnet_model::{serialize_files, BlobFile, FilesStatus, Torrent, UnixMicros};
     use bitmagnet_proto::v1::{
         PathCandidate, PathCandidatesResponse, PathSearchHealth, SuggestResponse,
     };
@@ -2828,19 +2828,19 @@ mod tests {
     async fn file_rows_default_size_and_torrent_field_sorts_are_deterministic() {
         let mut missing = item_with_files(1, vec![file(0, "movie-missing.mkv", "mkv", 100)]);
         missing.seeders = None;
-        missing.published_at = 10;
-        missing.torrent_content_updated_at = 30;
+        missing.published_at = UnixMicros(10);
+        missing.torrent_content_updated_at = UnixMicros(30);
         missing.dht_last_seen_at = None;
         let mut newest = item_with_files(2, vec![file(0, "movie-new.mkv", "mkv", 900)]);
         newest.seeders = Some(19);
-        newest.published_at = 30;
-        newest.torrent_content_updated_at = 10;
-        newest.dht_last_seen_at = Some(30);
+        newest.published_at = UnixMicros(30);
+        newest.torrent_content_updated_at = UnixMicros(10);
+        newest.dht_last_seen_at = Some(UnixMicros(30));
         let mut older = item_with_files(3, vec![file(0, "movie-old.mkv", "mkv", 500)]);
         older.seeders = Some(8);
-        older.published_at = 20;
-        older.torrent_content_updated_at = 20;
-        older.dht_last_seen_at = Some(20);
+        older.published_at = UnixMicros(20);
+        older.torrent_content_updated_at = UnixMicros(20);
+        older.dht_last_seen_at = Some(UnixMicros(20));
 
         let candidates = Arc::new(FakeCandidates::returning(&[id(1), id(2), id(3)], 3));
         let pg = Arc::new(FakePg::new(

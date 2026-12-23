@@ -13,6 +13,7 @@ bitmagnet-proto = { path = "../bitmagnet-proto" }
 bitmagnet-search-query = { path = "../bitmagnet-search-query" }
 bitmagnet-search-serve = { path = "../bitmagnet-search-serve" }
 async-trait = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true, features = ["transport"] }
