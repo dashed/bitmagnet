@@ -50,6 +50,54 @@ docs/dev/rust-rewrite/spec/check-traces.sh /tmp/traces
 The script also checks that models of broken workers refuse some of the runs. Without that, a
 recording too partial to show a rule would pass unnoticed. CI runs both in the PostgreSQL job.
 
+## Checking each commit of the worker
+
+Those recordings show what is in the database between two polls. They leave out processed rows, and
+one poll can commit several times, so a job whose row is gone looks like one that was settled.
+`worker_pg/committed_effects.rs` records the same worker commit by commit, and asks the model
+`commits` in `sole_settlement.spock`, in which every step that writes is a line of the trace.
+
+The commands above run it too. The tests of the parts it is made of come after them, because one
+compares the reader with the `spock` binary on the runs in `/tmp/traces`:
+
+```sh
+SPOCK_TRACE_DIR=/tmp/traces cargo test -p bitmagnet-commit-trace \
+  --test observer_pg --test recorded -- --ignored --test-threads=1
+```
+
+It has a split that succeeds, and one whose `COMMIT` fails and that succeeds at the next poll, next
+to a child that is queued already. The parts are in `bitmagnet-commit-trace`, which only tests use:
+
+- **`observer`** knows no queue. Triggers in the test database copy each write inside its own
+  transaction, so a rollback leaves no copy. The last thing a transaction does is to take the next
+  number from a row that stays locked until it has committed, so the numbers are the commit order. A
+  sequence, which a rollback does not turn back, counts the writes that were undone. While a
+  transaction is still open, its outcome is reported as unknown.
+- **`process_torrent`** puts rows in the model's terms: which torrents a job names from its payload,
+  what became of each row by its id, and whether a torrent has the content that the test expects.
+- **`reader`** gives the trace to `spock_trace`, and compares its last state with what a new
+  connection reads. A run can conform, be refused at a line for a reason, end before the database
+  does, or be no trace at all, and these are different answers.
+
+| Spoilt on purpose | Answer |
+| --- | --- |
+| The settle deletes the job's row | Refused at the split: `rows` |
+| One child is not inserted | Refused at the split: `active`, `rows` |
+| A torrent gets another film | Refused at the persist: `misfiled`, `persisted` |
+| The last commit is cut off | The model allows it. The database ends elsewhere |
+| A field is missing or has a bad value | Malformed, not refused |
+
+The first three are done by a trigger beneath the real worker, which reports success each time. To
+check another program, write its projection and use the other two parts as they are.
+
+What this does not show:
+
+- The worker's own state, such as a claim that is held. No line gives it, so Spock fills it in, and
+  the test lists these fields. A commit that failed a job could be two steps and is not named.
+- Columns that the model does not have, such as `error`, `priority` or the content's title. The test
+  compares the new jobs' rows with Go's itself.
+- A race between two commits: the observer lets only one through at a time.
+
 ## Driving the real Go queue server
 
 `spock test` picks steps from `queue_standby.spock`, such as a tick, a poll or a restart. For each
