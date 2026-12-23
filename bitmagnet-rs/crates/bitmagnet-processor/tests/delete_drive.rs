@@ -12,12 +12,14 @@
 //! - It locks `torrent_hints`. The worker reads that table after it has taken
 //!   its snapshot of a job's torrents, so what is written then is news to it.
 //! - A trigger on the settle waits for a lock that the driver holds.
-//! - Two other triggers make a commit or a settle fail.
+//! - Two other triggers make a commit or a settle fail. A flush between two
+//!   jobs fails because the filter's table is gone for the moment.
+//!
+//! The driver calls the flush itself, as the worker's loop does when it is due.
 //!
 //! Every reply is read back from the database. The driver keeps no copy of the
 //! model's state. It remembers only what the database forgets: the changes and
-//! the failures it caused, the torrents it put into jobs, and the ones that went
-//! away although they were no longer what the worker had read.
+//! the failures it caused.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, Write as _};
@@ -26,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use async_trait::async_trait;
-use bitmagnet_blocking::BlockingManager;
+use bitmagnet_blocking::{BlockingFinalizeOutcome, BlockingFinalizer as _, BlockingManager};
 use bitmagnet_bloom::{StableBloomFilter, StableBloomGeometry};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
@@ -46,7 +48,6 @@ const TEMPLATE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
 
 // The model's constants, for the steps that it does not allow.
 const JOBS: usize = 1;
-const CHANGES: u64 = 2;
 const FAILED_COMMITS: u64 = 1;
 const FAILED_SETTLES: u64 = 1;
 
@@ -222,8 +223,6 @@ struct Drive {
     changes: u64,
     failed_commits: u64,
     failed_settles: u64,
-    wanted: BTreeSet<String>,
-    wrongly_deleted: BTreeSet<&'static str>,
 }
 
 impl Drive {
@@ -318,8 +317,6 @@ impl Drive {
             changes: 0,
             failed_commits: 0,
             failed_settles: 0,
-            wanted: BTreeSet::new(),
-            wrongly_deleted: BTreeSet::new(),
         })
     }
 
@@ -354,8 +351,6 @@ impl Drive {
         }
         self.filter = self.persisted_filter().await?;
         (self.changes, self.failed_commits, self.failed_settles) = (0, 0, 0);
-        self.wanted.clear();
-        self.wrongly_deleted.clear();
         Ok(())
     }
 
@@ -378,11 +373,13 @@ impl Drive {
         let took = match (action.rsplit("::").next().unwrap_or_default(), stopped) {
             ("enqueue", None) => self.enqueue(&job()?).await?,
             ("read_job", None) => self.read_job(&job()?).await?,
-            ("change", Some(Stopped::Reading)) => {
+            ("change", None | Some(Stopped::Reading)) => {
                 let torrent = args[0].as_str().context("a torrent")?;
-                self.change(torrent, args[1].as_str().context("a kind")?)
+                self.change(torrent, args[1].as_str().context("a kind")?, stopped)
                     .await?
             }
+            ("flush", None) => self.flush().await?,
+            ("fail_to_flush", None) => self.fail_to_flush().await?,
             ("write", Some(Stopped::Reading)) => {
                 self.write().await?;
                 true
@@ -394,8 +391,8 @@ impl Drive {
             },
             ("fail_to_settle", Some(Stopped::Settling)) => self.fail_to_settle().await?,
             (
-                "enqueue" | "read_job" | "change" | "write" | "fail_to_write" | "settle"
-                | "fail_to_settle",
+                "enqueue" | "read_job" | "change" | "flush" | "fail_to_flush" | "write"
+                | "fail_to_write" | "settle" | "fail_to_settle",
                 _,
             ) => false,
             _ => return Ok("unsupported"),
@@ -420,11 +417,7 @@ impl Drive {
             .store
             .insert_job_idempotent(&process_torrent_job(&params, options)?)
             .await?;
-        let inserted = matches!(receipt, ActiveJobInsertReceipt::Inserted { .. });
-        if inserted {
-            self.wanted.extend(job.iter().cloned());
-        }
-        Ok(inserted)
+        Ok(matches!(receipt, ActiveJobInsertReceipt::Inserted { .. }))
     }
 
     /// Lets the worker claim this job, and waits until it has read the torrents.
@@ -480,16 +473,29 @@ impl Drive {
         Ok(read)
     }
 
-    /// Someone else writes a torrent that the worker has read.
-    async fn change(&mut self, torrent: &str, kind: &str) -> Result<bool> {
-        let read = self.read().await?;
-        let Some(row) = read.get(torrent).filter(|row| row.was == "Banned") else {
+    /// Someone else writes a torrent: one that the worker has read to delete it,
+    /// or any between two jobs whose hash is not in the filter.
+    async fn change(
+        &mut self,
+        torrent: &str,
+        kind: &str,
+        stopped: Option<Stopped>,
+    ) -> Result<bool> {
+        let hash = self.hash(torrent);
+        let is = if stopped.is_some() {
+            match self.read().await?.get(torrent) {
+                Some(row) if row.was == "Banned" => row.is,
+                _ => return Ok(false),
+            }
+        } else if self.is_filtered(torrent)? {
             return Ok(false);
+        } else {
+            kind_of(&mut self.reader, &hash).await?
         };
-        if self.changes >= CHANGES || (row.is, kind) == ("Gone", "Gone") {
+        let changes = if self.flushes { 2 } else { 1 };
+        if self.changes >= changes || (is, kind) == ("Gone", "Gone") {
             return Ok(false);
         }
-        let hash = self.hash(torrent);
         if kind == "Gone" {
             sqlx::query("DELETE FROM torrents WHERE info_hash = decode($1, 'hex')")
                 .bind(&hash)
@@ -504,26 +510,35 @@ impl Drive {
         Ok(true)
     }
 
+    async fn flush(&mut self) -> Result<bool> {
+        let flushed = self.manager.finalize().await?;
+        self.filter = self.persisted_filter().await?;
+        Ok(flushed != BlockingFinalizeOutcome::NothingPending)
+    }
+
+    async fn fail_to_flush(&mut self) -> Result<bool> {
+        if self.failed_commits >= FAILED_COMMITS {
+            return Ok(false);
+        }
+        let rename = "ALTER TABLE bloom_filters RENAME TO bloom_filters_away";
+        sqlx::raw_sql(rename).execute(&self.pool).await?;
+        let flushed = self.manager.finalize().await;
+        let rename = "ALTER TABLE bloom_filters_away RENAME TO bloom_filters";
+        sqlx::raw_sql(rename).execute(&self.pool).await?;
+        match flushed {
+            Ok(BlockingFinalizeOutcome::NothingPending) => Ok(false),
+            Ok(flushed) => bail!("the flush did not fail: {flushed:?}"),
+            Err(_) => {
+                self.failed_commits += 1;
+                Ok(true)
+            }
+        }
+    }
+
     /// Lets the worker go on, until it wants to settle or has given the job back.
     async fn write(&mut self) -> Result<()> {
-        let read = self.read().await?;
-        let mut to_keep = Vec::new();
-        for torrent in TORRENTS {
-            let hash = self.hash(torrent);
-            let is = kind_of(&mut self.reader, &hash).await?;
-            let touched = read.get(torrent).is_some_and(|row| row.touched);
-            if is != "Gone" && (is != "Banned" || touched) {
-                to_keep.push(torrent);
-            }
-        }
         execute(&mut self.reader, "COMMIT").await?;
         self.run_to_a_stop().await?;
-        for torrent in to_keep {
-            let hash = self.hash(torrent);
-            if kind_of(&mut self.reader, &hash).await? == "Gone" {
-                self.wrongly_deleted.insert(torrent);
-            }
-        }
         self.filter = self.persisted_filter().await?;
         if self.stopped().await?.is_some() {
             return Ok(());
@@ -620,6 +635,7 @@ impl Drive {
 
     async fn state(&mut self) -> Result<Value> {
         let stopped = self.stopped().await?;
+        let names = TORRENTS.map(|name| (name, self.hash(name)));
         let (mut read, mut touched) = (BTreeMap::new(), BTreeSet::new());
         if stopped == Some(Stopped::Reading) {
             for (name, row) in self.read().await? {
@@ -640,33 +656,31 @@ impl Drive {
             .filter(|job| job.status == "failed")
             .flat_map(|job| job.torrents.clone())
             .collect();
-        let mut torrent = Vec::new();
-        for name in TORRENTS {
-            // What was written while the worker waits is not committed before it goes on.
-            let hash = self.hash(name);
-            let kind = if stopped == Some(Stopped::Reading) {
-                kind_of(&mut self.reader, &hash).await?
-            } else {
-                kind_of(&mut *self.pool.acquire().await?, &hash).await?
-            };
-            torrent.push(json!([name, kind]));
-        }
-        let audited = if stopped == Some(Stopped::Reading) {
-            hashes(&mut self.reader, "deleted_torrents").await?
+        // What was written while the worker waits is not committed before it goes on.
+        let mut others = self.pool.acquire().await?;
+        let sees = if stopped == Some(Stopped::Reading) {
+            &mut self.reader
         } else {
-            hashes(&mut *self.pool.acquire().await?, "deleted_torrents").await?
+            &mut *others
         };
-        let classified = hashes(&mut *self.pool.acquire().await?, "torrent_contents").await?;
+        let mut torrent = Vec::new();
+        for (name, hash) in names {
+            torrent.push(json!([name, kind_of(sees, &hash).await?]));
+        }
+        let audited = hashes(sees, "deleted_torrents").await?;
+        let classified = hashes(sees, "torrent_contents").await?;
         let named = |hashes: Vec<String>| -> Result<BTreeSet<_>> {
             hashes.iter().map(|hash| self.torrent(hash)).collect()
         };
         let (mut filter, mut buffer) = (BTreeSet::new(), BTreeSet::new());
         for name in TORRENTS {
-            let hash: InfoHash = self.hash(name).parse()?;
-            if (self.filter.as_ref()).is_some_and(|filter| filter.test(hash.as_slice())) {
+            if self.is_filtered(name)? {
                 filter.insert(name);
-            } else if !self.flushes && self.manager.filter(&[hash]).await?.is_empty() {
-                buffer.insert(name);
+            } else if !self.flushes {
+                let hash: InfoHash = self.hash(name).parse()?;
+                if self.manager.filter(&[hash]).await?.is_empty() {
+                    buffer.insert(name);
+                }
             }
         }
         let mut state = json!({
@@ -687,8 +701,6 @@ impl Drive {
             "changes": self.changes,
             "failed_commits": self.failed_commits,
             "failed_settles": self.failed_settles,
-            "wanted": self.wanted,
-            "wrongly_deleted": self.wrongly_deleted,
         });
         if !self.flushes {
             state["buffer"] = json!(buffer);
@@ -742,6 +754,12 @@ impl Drive {
             .into_iter()
             .flat_map(|job| job.torrents.iter().map(|torrent| (*torrent).to_owned()))
             .collect())
+    }
+
+    /// Whether the persisted filter has the torrent's hash.
+    fn is_filtered(&self, torrent: &str) -> Result<bool> {
+        let hash: InfoHash = self.hash(torrent).parse()?;
+        Ok((self.filter.as_ref()).is_some_and(|filter| filter.test(hash.as_slice())))
     }
 
     async fn persisted_filter(&self) -> Result<Option<StableBloomFilter>> {
