@@ -26,6 +26,7 @@ on:
       - "internal/processor/**"
       - "internal/tape/**"
       - "migrations/**"
+      - "testdata/file-extension-fixtures.json"
       - "testdata/parity/classifier-attach/**"
       - "testdata/parity/classifier-tape-rerun/**"
       - "testdata/parity/graphql-torrent-files/**"
@@ -55,6 +56,7 @@ on:
       - "internal/processor/**"
       - "internal/tape/**"
       - "migrations/**"
+      - "testdata/file-extension-fixtures.json"
       - "testdata/parity/classifier-attach/**"
       - "testdata/parity/classifier-tape-rerun/**"
       - "testdata/parity/graphql-torrent-files/**"
@@ -136,6 +138,33 @@ jobs:
         with:
           workspaces: bitmagnet-rs
       - run: cargo test --workspace
+
+  live-go-parity:
+    name: live Go parity (generated inputs)
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+      - name: Build the Go oracle
+        working-directory: ${{ github.workspace }}
+        env:
+          CGO_ENABLED: "0"
+        run: go test -c -o "$RUNNER_TEMP/liveoracle" ./internal/classifier
+      - name: Compare the Rust parsers and classifier with Go
+        run: |
+          BITMAGNET_LIVE_ORACLE="$RUNNER_TEMP/liveoracle" \
+            cargo test -p bitmagnet-live-parity --test live_parity -- --ignored
 
   docker:
     name: docker build (search sidecar)
@@ -291,6 +320,7 @@ jobs:
       - fmt
       - clippy
       - test
+      - live-go-parity
       - cargo-deny
       - test-pg
     runs-on: ubuntu-latest
@@ -581,6 +611,7 @@ jobs:
       - fmt
       - clippy
       - test
+      - live-go-parity
       - cargo-deny
       - test-pg
     runs-on: ubuntu-latest

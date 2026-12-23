@@ -18,6 +18,8 @@ members = [
     "crates/bitmagnet-graphql",
     "crates/bitmagnet-queue",
     "crates/bitmagnet-release",
+    # Property tests against the running Go code; see its lib.rs.
+    "crates/bitmagnet-live-parity",
     "crates/bitmagnet-classifier",
     "crates/bitmagnet-processor",
     # B′-0 seam placeholders. Registered up-front (with stub `lib.rs`es) so the

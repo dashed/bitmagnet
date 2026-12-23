@@ -1067,6 +1067,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-live-parity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bitmagnet-classifier",
+ "bitmagnet-fts",
+ "bitmagnet-model",
+ "bitmagnet-release",
+ "bitmagnet-textmatch",
+ "ephyra",
+ "futures",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bitmagnet-metainfo"
 version = "0.1.0"
 dependencies = [
@@ -1201,6 +1217,7 @@ dependencies = [
  "anyhow",
  "bitmagnet-common",
  "bitmagnet-db",
+ "bitmagnet-fts",
  "bitmagnet-model",
  "bitmagnet-proto",
  "clap",
@@ -2046,6 +2063,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75030f3c4f45dafd7586dd6780965a8c7e8e285a5ecb86713e63a79c5b2766f3"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "ephyra"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd1a1caa1aec3df700ce0d4d791f725cbea8db09c6df739f1768c84bf3f44d67"
+dependencies = [
+ "ephyra-macros",
+ "rand_chacha 0.9.0",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ephyra-macros"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f9ccd9870afa5da6d9450ec5d7a1f5815cc4ef27c06b12cb8e0726796d5c9f9"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
 ]
 
 [[package]]

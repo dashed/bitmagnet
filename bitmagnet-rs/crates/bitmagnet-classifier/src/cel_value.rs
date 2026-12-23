@@ -25,10 +25,9 @@ use cel::common::value::Val;
 use cel::{ExecutionError, Value};
 use serde::Serialize;
 
-use crate::model::{
-    file_extension_from_path, file_type_from_extension, ClassifierInput, ContentType, FileType,
-    FilesStatus,
-};
+use bitmagnet_model::file_extension_from_path;
+
+use crate::model::{file_type_from_extension, ClassifierInput, ContentType, FileType, FilesStatus};
 use crate::result::Classification;
 
 /// One file in the CEL `torrent.files` list.
@@ -88,22 +87,17 @@ fn hint_present(input: &ClassifierInput) -> bool {
         .is_some_and(|h| !h.content_type.is_empty())
 }
 
-/// Torrent `BaseName()` — the name with a trailing `.<extension>` stripped when
-/// the single-file extension is set.
-fn torrent_base_name(name: &str, extension: Option<&str>) -> String {
-    match extension {
-        Some(ext) => name[..name.len().saturating_sub(ext.len() + 1)].to_string(),
-        None => name.to_string(),
-    }
-}
-
-/// File `BasePath()` — the path with a trailing `.<extension>` stripped when the
-/// file extension is set.
-fn file_base_path(path: &str, extension: Option<&str>) -> String {
-    match extension {
-        Some(ext) => path[..path.len().saturating_sub(ext.len() + 1)].to_string(),
-        None => path.to_string(),
-    }
+/// Torrent `BaseName()` and file `BasePath()`: `path` without a trailing
+/// `.<extension>`, when the extension is set.
+///
+/// Go drops that many **bytes**. The extension is lower-cased, so it can be
+/// shorter than what it stands for: `x.K` (U+212A, three bytes) has the
+/// extension `k`. Go then cuts inside the character and its regexes read each
+/// leftover byte as U+FFFD, which is what the lossy conversion yields.
+fn without_extension(path: &str, extension: Option<&str>) -> String {
+    let dropped = extension.map_or(0, |ext| ext.len() + 1);
+    let kept = path.len().saturating_sub(dropped);
+    String::from_utf8_lossy(&path.as_bytes()[..kept]).into_owned()
 }
 
 /// File `BaseName()` — the last `/`-separated segment of `BasePath()`.
@@ -141,7 +135,7 @@ pub(crate) fn build_cel_torrent(input: &ClassifierInput) -> CelTorrent {
         }
         Some(FilesStatus::Single) => {
             let ext = input.extension.clone();
-            let base = torrent_base_name(&input.name, ext.as_deref());
+            let base = without_extension(&input.name, ext.as_deref());
             let ft = ext
                 .as_deref()
                 .and_then(file_type_from_extension)
@@ -166,7 +160,7 @@ pub(crate) fn build_cel_torrent(input: &ClassifierInput) -> CelTorrent {
                 } else {
                     Some(f.extension.clone())
                 };
-                let base_path = file_base_path(&f.path, ext.as_deref());
+                let base_path = without_extension(&f.path, ext.as_deref());
                 // f.FileType() derives from f.Path (fileTypeFromPath), NOT the
                 // pre-set extension field.
                 let file_type = file_extension_from_path(&f.path)
@@ -195,7 +189,7 @@ pub(crate) fn build_cel_torrent(input: &ClassifierInput) -> CelTorrent {
 
     CelTorrent {
         info_hash: String::new(),
-        base_name: torrent_base_name(&input.name, input.extension.as_deref()),
+        base_name: without_extension(&input.name, input.extension.as_deref()),
         name: input.name.clone(),
         size,
         extension: input.extension.clone().unwrap_or_default(),
@@ -420,6 +414,25 @@ impl Indexer for LazyResult {
                 .into_indexer()
                 .ok_or(ExecutionError::NoSuchOverload)?
                 .steal(key),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_extension;
+
+    #[test]
+    fn a_base_name_drops_the_extensions_bytes_as_go_does() {
+        for (path, extension, want) in [
+            ("Movie.mkv", Some("mkv"), "Movie"),
+            ("Movie.mkv", None, "Movie.mkv"),
+            // `K` is U+212A: three bytes in the name, one in the extension.
+            ("Movie.m\u{212a}v", Some("mkv"), "Movie.m"),
+            // Go keeps one leftover byte of the character.
+            ("x.\u{212a}", Some("k"), "x.\u{fffd}"),
+        ] {
+            assert_eq!(without_extension(path, extension), want, "{path:?}");
         }
     }
 }

@@ -106,10 +106,14 @@ fn lex_app_query(raw: &str) -> Vec<QToken> {
             '"' => {
                 let (value, next) = read_quoted(&chars, i);
                 i = next;
-                // Go only emits a TokenQuoted when the content is non-empty;
-                // an empty `""` is consumed and skipped.
                 if !value.is_empty() {
                     out.push(QToken::Quoted(value));
+                } else if chars.get(i).is_some_and(|&next| !is_query_word_char(next)) {
+                    // Go emits nothing for an empty `""` and stays in the same
+                    // pass: it looks for a word run, and without one skips the
+                    // next character whatever it is. An operator there is
+                    // lost: `a""|b` is `a & b`.
+                    i += 1;
                 }
             }
             _ if is_query_word_char(c) => {
@@ -327,6 +331,17 @@ mod tests {
                 "'Sn`' <-> ly <-> 'shTyr@'",
             ),
             ("ampersand prefix", "&eacute;", "eacute"),
+            // Not in the Go table: found by bitmagnet-live-parity, answers
+            // recorded from Go.
+            ("operator after empty quotes", "a\"\"|b", "a & b"),
+            ("followed-by after empty quotes", "a\"\".b", "a & b"),
+            ("parens after empty quotes", "\"\"(a | b) c", "a | b & c"),
+            ("word after empty quotes", "a | \"\"b", "a | b"),
+            (
+                "space, then operator after empty quotes",
+                "a \"\" | b",
+                "a | b",
+            ),
         ];
 
         for (name, input, want) in tests {

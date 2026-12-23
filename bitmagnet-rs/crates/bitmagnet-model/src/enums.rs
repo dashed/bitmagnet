@@ -290,8 +290,12 @@ impl FromStr for FilesStatus {
 /// Returns `None` when there is no extension: no dot, a dot at the start of a
 /// path segment (e.g. `.gitignore`, `dir/.x`), a dot directly preceded by
 /// another dot, or a trailing component that is not purely `[a-z0-9]`.
+///
+/// Go and PostgreSQL lower-case one character to one character, so `İ`
+/// becomes `i` and `a.avİ` has the extension `avi`. Rust appends a combining
+/// dot, which would hide the extension; no other character expands.
 pub fn file_extension_from_path(path: &str) -> Option<String> {
-    let lower = path.to_lowercase();
+    let lower = path.replace('İ', "i").to_lowercase();
     let dot = lower.rfind('.')?;
     // Need a character before the dot that is neither '/' nor '.'.
     let before = lower[..dot].chars().next_back()?;

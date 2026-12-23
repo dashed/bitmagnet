@@ -9,14 +9,15 @@
 //! *string*, then Postgres matches `tsv @@ tsquery` and ranks with `ts_rank_cd`
 //! (see `internal/database/query/query.go`). We reproduce both halves:
 //!
-//! 1. [`app_query_to_tsquery`] is a faithful port of Go `AppQueryToTsquery`
-//!    (`internal/database/fts/tsquery.go`): it lexes the app query and emits the
+//! 1. [`app_query_to_tsquery`], shared from `bitmagnet-fts`, is a faithful port
+//!    of Go `AppQueryToTsquery` (`internal/database/fts/tsquery.go`): it lexes
+//!    the app query and emits the
 //!    exact same `tsquery` string Postgres would see. The operators are the ones
 //!    the Go lexer recognises — `&` (and; also the default between bare words),
 //!    `|` (or), `.` (followed-by → `<->`), `!` (negation), `*` (prefix → `:*`),
-//!    plus quotes and parens. Each word is tokenised through the *shared*
-//!    [`crate::tokenizer`] (the identical routine the index writer registers as
-//!    its analyzer), so query lexemes equal indexed terms byte-for-byte.
+//!    plus quotes and parens. It tokenises each word as [`crate::tokenizer`],
+//!    the index writer's analyzer, does; both are held to the same Go corpus, so
+//!    query lexemes equal indexed terms byte-for-byte.
 //! 2. [`tsquery_to_tantivy`] parses that `tsquery` string with Postgres operator
 //!    precedence (`!` > `<->` > `&` > `|`) into a Tantivy [`Query`]. Plain
 //!    lexemes are searched across the four weight tiers `text_a..d` with the
@@ -44,13 +45,13 @@ use tantivy::{
     DocAddress, Index, IndexReader, Order, Score, Searcher, TantivyDocument, TantivyError, Term,
 };
 
+pub use bitmagnet_fts::app_query_to_tsquery;
 use bitmagnet_model::ContentType as ModelContentType;
 
 use crate::proto::{
     Pagination, SearchFilters, SearchHit, SearchRequest, SearchResponse, SortBy, TorrentDocument,
 };
 use crate::schema::Fields;
-use crate::tokenizer::tokenize_flat;
 
 /// Page size used when a request carries no [`Pagination`] message at all.
 const DEFAULT_LIMIT: usize = 20;
@@ -120,14 +121,6 @@ pub fn run_search(
 pub fn tsquery_to_tantivy(schema: &Schema, tsquery: &str) -> tantivy::Result<Box<dyn Query>> {
     let fields = Fields::from_schema(schema)?;
     Ok(lower(&parse_tsquery(tsquery), &fields))
-}
-
-/// Port of Go `fts.AppQueryToTsquery`: turn a user-facing app query into the
-/// Postgres `tsquery` string Postgres would match against. Pure and
-/// deterministic, so it is asserted byte-for-byte against the Go test vectors.
-#[must_use]
-pub fn app_query_to_tsquery(raw: &str) -> String {
-    tokens_to_tsquery(&lex_app_query(raw))
 }
 
 // ===========================================================================
@@ -237,273 +230,6 @@ fn push_u64_range(
 }
 
 // ===========================================================================
-// Stage 1: app query  ->  Postgres tsquery string  (port of Go tsquery.go)
-// ===========================================================================
-
-/// Lexed app-query tokens, mirroring Go `queryLexer.readQueryToken`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum QToken {
-    OpenParens,
-    CloseParens,
-    /// `&` — and (also the default operator between two operands).
-    And,
-    /// `|` — or.
-    Or,
-    /// `.` — followed-by (`<->`).
-    FollowedBy,
-    /// `!` — negation.
-    Negation,
-    /// `*` — prefix wildcard.
-    Wildcard,
-    /// A `"…"` quoted run (value is the raw, un-tokenised content).
-    Quoted(String),
-    /// A maximal run of word characters (value is the raw run).
-    Phrase(String),
-}
-
-/// Pending connective between two emitted operands.
-#[derive(Clone, Copy)]
-enum PendingOp {
-    And,
-    Or,
-    FollowedBy,
-}
-
-/// Word-character test for the app-query lexer: Go `lexer.IsWordChar`
-/// (`unicode.IsLetter || unicode.IsDigit`), read from the Go-generated
-/// [`crate::tokenizer::is_go_word_char`] table.
-///
-/// 🚨 Do NOT "simplify" this to `char::is_alphanumeric()`. That predicate is
-/// 12,322 code points wider than Go's — it accepts `² ³ ¹ ¼ ½ ¾ ①②③` and the
-/// rest of `No`/`Nl`/`Other_Alphabetic`, which Go treats as separators. The
-/// consequence is not cosmetic: a wider word-char class merges what Go sees as
-/// two operands into one run, which changes the tsquery **operator** from `&`
-/// to `<->`. `<->` (adjacency) is strictly narrower than `&` (conjunction), so
-/// Rust silently returns a SUBSET of Go's results. Re-deriving the lexemes
-/// downstream does not undo an operator change.
-fn is_query_word_char(c: char) -> bool {
-    crate::tokenizer::is_go_word_char(c)
-}
-
-/// Lex `raw` into [`QToken`]s. Faithful to Go's lexer: operator chars first,
-/// then a `"`-quoted string, then a word run, else skip one character.
-fn lex_app_query(raw: &str) -> Vec<QToken> {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            '(' => {
-                out.push(QToken::OpenParens);
-                i += 1;
-            }
-            ')' => {
-                out.push(QToken::CloseParens);
-                i += 1;
-            }
-            '&' => {
-                out.push(QToken::And);
-                i += 1;
-            }
-            '|' => {
-                out.push(QToken::Or);
-                i += 1;
-            }
-            '.' => {
-                out.push(QToken::FollowedBy);
-                i += 1;
-            }
-            '!' => {
-                out.push(QToken::Negation);
-                i += 1;
-            }
-            '*' => {
-                out.push(QToken::Wildcard);
-                i += 1;
-            }
-            '"' => {
-                let (value, next) = read_quoted(&chars, i);
-                i = next;
-                // Go only emits a TokenQuoted when the content is non-empty;
-                // an empty `""` is consumed and skipped.
-                if !value.is_empty() {
-                    out.push(QToken::Quoted(value));
-                }
-            }
-            _ if is_query_word_char(c) => {
-                let start = i;
-                while i < chars.len() && is_query_word_char(chars[i]) {
-                    i += 1;
-                }
-                out.push(QToken::Phrase(chars[start..i].iter().collect()));
-            }
-            _ => i += 1, // unrecognised separator — skip (Go `l.Read()`).
-        }
-    }
-
-    out
-}
-
-/// Read a quoted run starting at the opening quote `chars[start]`, returning the
-/// unescaped content and the index just past the closing quote (or EOF). A
-/// doubled quote (`""`) is an escaped literal quote. Mirrors Go
-/// `ftsLexer.readQuotedString`, including its lenient handling of an unterminated
-/// quote (returns the content read so far).
-fn read_quoted(chars: &[char], start: usize) -> (String, usize) {
-    let quote = chars[start];
-    let mut i = start + 1;
-    let mut value = String::new();
-
-    while i < chars.len() {
-        let ch = chars[i];
-        i += 1;
-        if ch == quote {
-            if i < chars.len() && chars[i] == quote {
-                i += 1; // escaped quote: consume the second, keep one.
-                value.push(ch);
-            } else {
-                return (value, i); // closing quote.
-            }
-        } else {
-            value.push(ch);
-        }
-    }
-
-    (value, i) // EOF before a closing quote.
-}
-
-/// Quote a lexeme for the `tsquery` string the way Go `quoteLexeme(_, false)`
-/// does: bare if it is all `[0-9A-Za-z_]`, else single-quoted with `'` doubled.
-fn quote_lexeme(word: &str) -> String {
-    if word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', "''"))
-    }
-}
-
-/// Port of Go `appQueryTokensToTsquery`: fold the lexed tokens into a `tsquery`
-/// string, inserting the pending connective (default `&`) before each operand,
-/// expanding quoted/phrase runs through [`tokenize_flat`] joined by `<->`, and
-/// recursing into parentheses.
-fn tokens_to_tsquery(tokens: &[QToken]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let mut operator: Option<PendingOp> = None;
-    let mut negated = false;
-    let mut i = 0;
-
-    while i < tokens.len() {
-        match &tokens[i] {
-            QToken::And => operator = Some(PendingOp::And),
-            QToken::Or => operator = Some(PendingOp::Or),
-            QToken::FollowedBy => operator = Some(PendingOp::FollowedBy),
-            QToken::Negation => negated = true,
-            QToken::Quoted(value) | QToken::Phrase(value) => {
-                // A word run is a single phrase, so all its lexemes are adjacent
-                // (`<->`); separate operands are joined by the pending operator.
-                let lexemes = tokenize_flat(value);
-                if !lexemes.is_empty() {
-                    let expr = lexemes
-                        .iter()
-                        .map(|w| quote_lexeme(w))
-                        .collect::<Vec<_>>()
-                        .join(" <-> ");
-                    add_expr(
-                        &mut parts,
-                        &mut operator,
-                        &mut negated,
-                        expr,
-                        tokens,
-                        &mut i,
-                    );
-                }
-            }
-            QToken::OpenParens => {
-                let inner = collect_parens(tokens, i);
-                i += inner.len(); // advance past the inner tokens (Go: `i += len`).
-                let parens_expr = tokens_to_tsquery(&inner);
-                if !parens_expr.is_empty() {
-                    let expr = format!("({parens_expr})");
-                    add_expr(
-                        &mut parts,
-                        &mut operator,
-                        &mut negated,
-                        expr,
-                        tokens,
-                        &mut i,
-                    );
-                }
-            }
-            // A wildcard not consumed by a preceding operand, and a stray close
-            // paren, are ignored — exactly as Go's switch leaves them unhandled.
-            QToken::Wildcard | QToken::CloseParens => {}
-        }
-        i += 1;
-    }
-
-    parts.join(" ")
-}
-
-/// Emit one operand `expr` into `parts`, prefixing the pending connective (only
-/// when something precedes it) and a negation, and absorbing a following
-/// wildcard as a `:*` suffix (advancing `i` past it). Resets the pending
-/// operator/negation. Mirrors Go's `addExpr` closure.
-fn add_expr(
-    parts: &mut Vec<String>,
-    operator: &mut Option<PendingOp>,
-    negated: &mut bool,
-    mut expr: String,
-    tokens: &[QToken],
-    i: &mut usize,
-) {
-    if !parts.is_empty() {
-        parts.push(
-            match operator {
-                Some(PendingOp::Or) => "|",
-                Some(PendingOp::FollowedBy) => "<->",
-                _ => "&", // explicit `&` or the default between operands.
-            }
-            .to_owned(),
-        );
-    }
-    if *negated {
-        parts.push("!".to_owned());
-    }
-    if matches!(tokens.get(*i + 1), Some(QToken::Wildcard)) {
-        expr.push_str(":*");
-        *i += 1;
-    }
-    parts.push(expr);
-
-    *operator = None;
-    *negated = false;
-}
-
-/// Collect the tokens inside the parentheses opened at `open`, excluding the
-/// matching close paren (an unmatched open runs to the end). Mirrors Go's
-/// depth-tracking loop.
-fn collect_parens(tokens: &[QToken], open: usize) -> Vec<QToken> {
-    let mut depth = 1usize;
-    let mut inner = Vec::new();
-    for tok in &tokens[open + 1..] {
-        match tok {
-            QToken::OpenParens => depth += 1,
-            QToken::CloseParens => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            _ => {}
-        }
-        inner.push(tok.clone());
-    }
-    inner
-}
-
-// ===========================================================================
 // Stage 2: tsquery string  ->  AST  ->  Tantivy query
 // ===========================================================================
 
@@ -538,6 +264,32 @@ enum TsTok {
     Or,
     Followed,
     Lexeme { text: String, prefix: bool },
+}
+
+/// Read a quoted lexeme starting at the opening quote `chars[start]`, returning
+/// its unescaped content and the index just past the closing quote (or EOF). A
+/// doubled quote is a literal one.
+fn read_quoted(chars: &[char], start: usize) -> (String, usize) {
+    let quote = chars[start];
+    let mut i = start + 1;
+    let mut value = String::new();
+
+    while i < chars.len() {
+        let ch = chars[i];
+        i += 1;
+        if ch == quote {
+            if i < chars.len() && chars[i] == quote {
+                i += 1; // escaped quote: consume the second, keep one.
+                value.push(ch);
+            } else {
+                return (value, i); // closing quote.
+            }
+        } else {
+            value.push(ch);
+        }
+    }
+
+    (value, i) // EOF before a closing quote.
 }
 
 /// Tokenise a `tsquery` string. Whitespace separates tokens; `<…>` (only `<->`
