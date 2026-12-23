@@ -118,11 +118,18 @@ CommitUnanswered ==
     /\ loop = "applying" /\ broken /\ EndTick
     /\ indexed' = indexed \cup {<<window, page + 1>>}
 SaveFails == loop = "saving" /\ broken /\ EndTick /\ UNCHANGED indexed
+\* The file has its new name, and the loop gets an error.
+SaveUnanswered ==
+    /\ loop = "saving" /\ broken
+    /\ loop' = "waiting" /\ saved' = window
+    /\ window' = 0 /\ page' = 0
+    /\ UNCHANGED <<indexed, readable, known, broken>>
 
 ---------------------------------------------------------------------------
 LoopStep ==
     \/ Open \/ ReadPage \/ ReadNoMore \/ Commit \/ Save
-    \/ Refuse \/ ReadFails \/ CommitFails \/ CommitUnanswered \/ SaveFails
+    \/ Refuse \/ ReadFails \/ CommitFails \/ CommitUnanswered
+    \/ SaveFails \/ SaveUnanswered
 
 Next ==
     \/ LoopStep \/ Start \/ StartAtThePresent

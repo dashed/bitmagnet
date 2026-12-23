@@ -6,7 +6,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use super::fixture::*;
 
 /// The limit on every read.
-const CAP: i64 = 2;
+const CAP: usize = 2;
 
 /// Index torrents `1..=torrents`, change the database, then run the loop for two
 /// ticks, restart it, and compare the watermark, the hits and PostgreSQL.
@@ -20,7 +20,7 @@ async fn catches_up_after(torrents: u32, change: impl AsyncFnOnce(&sqlx::PgPool,
     let begin = current_epoch() - 600;
     for number in 1..=torrents {
         put_torrent(&pool, number, &format!("old{number}"), begin + 10).await;
-        classify(&pool, number, None, begin + 10).await;
+        set_content_type(&pool, number, None, begin + 10).await;
     }
     set_watermark(dir.path(), begin);
     let running = start(dir.path(), CAP).await;
@@ -97,7 +97,7 @@ async fn deleted_added_again_and_deleted() {
         delete(pool, &[1, 2, 3, 4], at).await;
         for number in [1, 2] {
             put_torrent(pool, number, "again", at + 1).await;
-            classify(pool, number, Some("movie"), at + 1).await;
+            set_content_type(pool, number, Some("movie"), at + 1).await;
         }
         delete(pool, &[1], at + 2).await;
     })
@@ -110,9 +110,9 @@ async fn deleted_added_again_and_deleted() {
 #[ignore = "requires BITMAGNET_SEARCH_TEST_DATABASE_URL, a disposable migrated database"]
 async fn classified_long_after_the_torrent_was_added() {
     catches_up_after(2, async |pool, at| {
-        classify(pool, 1, Some("movie"), at).await;
+        set_content_type(pool, 1, Some("movie"), at).await;
         put_torrent(pool, 3, "new3", at - 60).await;
-        classify(pool, 3, Some("movie"), at).await;
+        set_content_type(pool, 3, Some("movie"), at).await;
     })
     .await;
 }

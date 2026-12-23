@@ -69,7 +69,7 @@ pub async fn put_torrent(pool: &PgPool, number: u32, name: &str, at: i64) {
 }
 
 /// Classify a torrent at `at`, as the processor does: its earlier rows go.
-pub async fn classify(pool: &PgPool, number: u32, content_type: Option<&str>, at: i64) {
+pub async fn set_content_type(pool: &PgPool, number: u32, content_type: Option<&str>, at: i64) {
     let mut tx = pool.begin().await.expect("begin");
     sqlx::query("DELETE FROM torrent_contents WHERE info_hash = $1")
         .bind(hash(number))
@@ -230,7 +230,7 @@ impl Drop for Running {
 }
 
 pub fn watermark(dir: &Path) -> Option<i64> {
-    read_watermark(&dir.join("watermark"))
+    read_watermark(&dir.join("watermark")).expect("read the watermark")
 }
 
 pub fn set_watermark(dir: &Path, epoch: i64) {
@@ -238,14 +238,14 @@ pub fn set_watermark(dir: &Path, epoch: i64) {
 }
 
 /// Start the loop on the index in `dir`, with `cap` as every read limit.
-pub async fn start(dir: &Path, cap: i64) -> Running {
+pub async fn start(dir: &Path, cap: usize) -> Running {
     let server = SearchServer::open(&dir.join("index")).expect("open the index");
     let config = FollowConfig {
         postgres_dsn: database_url(),
         interval_secs: 1,
         carve_lag_secs: 1,
         batch_size: cap,
-        deleted_limit: cap,
+        key_page_size: cap as i64,
         watermark_file: dir.join("watermark"),
         ..FollowConfig::default()
     };
@@ -276,4 +276,12 @@ pub async fn within(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     done()
+}
+
+pub fn block_on<T>(work: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(work)
 }

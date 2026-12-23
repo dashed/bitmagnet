@@ -14,9 +14,9 @@
 //!   parity checker (Job A).
 //! * [`read_deleted_torrents`] / [`prune_deleted_torrents`] — the deletion-audit
 //!   window read and merge-base-gated retention prune.
-//! * [`stream_changed_torrent_keys`] +
-//!   [`stream_torrents_for_index_info_hashes`] — the 00024 incremental follow
-//!   contract for the main Tantivy sidecar.
+//! * [`read_changed_torrent_keys`] — which torrents changed in a window of time,
+//!   for the followers of the search indexes. [`stream_torrents_for_index_info_hashes`]
+//!   and [`read_torrents_with_files`] then read what they are now.
 //!
 //! All queries use the runtime [`sqlx::query()`] API (not the compile-time
 //! `query!` macros), so the crate builds and tests green without a live
@@ -25,6 +25,7 @@
 //! See `docs/rust-rewrite-plan.md`.
 
 mod agg;
+mod changes;
 mod config;
 mod deleted;
 mod error;
@@ -33,6 +34,7 @@ mod pool;
 mod stream;
 
 pub use agg::{batch_torrent_files_ext_agg, FileExtAgg};
+pub use changes::{read_changed_torrent_keys, ChangeSource, ChangedTorrentKey};
 pub use config::DbConfig;
 pub use deleted::{prune_deleted_torrents, read_deleted_torrents};
 pub use error::{DbError, Result};
@@ -42,9 +44,9 @@ pub use goose::{
 };
 pub use pool::{connect, ping};
 pub use stream::{
-    stream_changed_torrent_keys, stream_changed_torrents, stream_torrents_for_index,
-    stream_torrents_for_index_info_hashes, stream_torrents_with_files, ChangedTorrentKey,
-    TorrentForIndex, TorrentForIndexPage, TorrentWithBlob,
+    read_torrents_with_files, stream_changed_torrents, stream_torrents_for_index,
+    stream_torrents_for_index_info_hashes, stream_torrents_with_files, TorrentForIndex,
+    TorrentForIndexPage, TorrentWithBlob,
 };
 
 /// Re-exported so callers can name the pool type without depending on `sqlx`

@@ -23,6 +23,9 @@
 //! * **Idempotent.** Documents are *upserted* (delete-by-`doc_id` then add), so
 //!   re-running — or resuming over an already-indexed tail after a crash between
 //!   commits — replaces rather than duplicates.
+//! * **Hands over to the follower.** A run from nothing that read every row writes
+//!   the watermark from which the server's follow loop goes on (see
+//!   [`bitmagnet_search::follow`]). Any other run leaves the file as it is.
 //! * **Resilient.** A single undecodable file blob is logged and skipped (the
 //!   torrent_content is still indexed, just without file paths); it never aborts
 //!   the run.
@@ -32,8 +35,10 @@ use std::path::PathBuf;
 use anyhow::Context;
 use bitmagnet_db::{connect, stream_torrents_for_index, DbConfig, TorrentForIndex};
 use bitmagnet_model::BlobFile;
-use bitmagnet_search::index::{open_or_create, writer};
+use bitmagnet_search::follow::{resolve_watermark_file, seed_watermark};
+use bitmagnet_search::index::{is_empty, open_or_create, writer};
 use bitmagnet_search::indexer::upsert;
+use bitmagnet_search::pathsearch::watermark::current_epoch;
 use bitmagnet_search::schema::Fields;
 use bitmagnet_search::transform::build_document;
 use clap::Parser;
@@ -76,6 +81,11 @@ struct Args {
     /// this composite id (the `hex:type:source:id` value a prior run logged).
     #[arg(long)]
     after_id: Option<String>,
+
+    /// The server's follow-loop watermark file. A full backfill into an empty index
+    /// writes it. Defaults to `<index-path>/watermark`.
+    #[arg(long, env = "BITMAGNET_SEARCH_WATERMARK_FILE", value_name = "PATH")]
+    watermark_file: Option<PathBuf>,
 }
 
 /// Backfill must not run against the same index directory as a live server:
@@ -96,6 +106,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         "--commit-interval must be positive"
     );
 
+    // Before the first read: the server applies again what changes from here on.
+    let started_at = current_epoch();
+
     // DSN flag takes precedence; otherwise the BITMAGNET_POSTGRES_* env vars.
     let mut cfg = DbConfig::from_env().context("reading postgres config from env")?;
     if !args.postgres_dsn.is_empty() {
@@ -105,6 +118,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
     info!(index_path = %args.index_path.display(), "opening Tantivy index");
     let index = open_or_create(&args.index_path)?;
+    let from_nothing = is_empty(&index)?;
     let fields = Fields::from_schema(&index.schema()).context("resolving schema fields")?;
     let mut index_writer = writer(&index).context("allocating index writer")?;
 
@@ -122,6 +136,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let mut since_commit: u64 = 0;
     let mut blob_errors: u64 = 0;
     let mut info_hash_decode_skips: u64 = 0;
+    // Whether the scan read every row, and did not begin late or stop early.
+    let mut read_every_row = false;
 
     'pages: loop {
         let page = stream_torrents_for_index(&pool, cursor.as_deref(), args.batch_size)
@@ -133,6 +149,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 cursor = Some(last_seen_id);
                 continue;
             }
+            read_every_row = args.after_id.is_none();
             break;
         }
 
@@ -159,11 +176,17 @@ async fn run(args: Args) -> anyhow::Result<()> {
     }
 
     index_writer.commit().context("final index commit")?;
+    let watermark_file = resolve_watermark_file(&args.index_path, args.watermark_file.as_deref());
+    let watermark_seeded =
+        seed_watermark(&watermark_file, started_at, from_nothing, read_every_row)?;
     info!(
         indexed,
         blob_errors,
         info_hash_decode_skips,
         last_id = cursor.as_deref(),
+        from_nothing,
+        read_every_row,
+        watermark_seeded,
         "backfill complete"
     );
     Ok(())
@@ -211,6 +234,7 @@ mod tests {
             limit: Some(500),
             commit_interval: 100,
             after_id: None,
+            watermark_file: None,
         })
         .await
         .expect("backfill run");

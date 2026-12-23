@@ -1,0 +1,343 @@
+//! A follower of a real index on disk, whose ticks go wrong as planned.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use bitmagnet_db::ChangeSource;
+use bitmagnet_model::InfoHash;
+use bitmagnet_search::follow::{FollowConfig, FollowedIndex, Follower, Refreshed};
+use bitmagnet_search::pathsearch::PathSearchServer;
+use bitmagnet_search::proto::path_search_service_server::PathSearchService;
+use bitmagnet_search::proto::PathCandidatesRequest;
+use bitmagnet_search::SearchServer;
+use sqlx::{PgPool, Row};
+use tokio::sync::Notify;
+use tonic::Request;
+
+use super::fixture::*;
+
+/// The lag of every follower here, in seconds.
+pub const LAG: i64 = 1;
+
+/// What a tick's planned error or kill does to the refresh of a page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Failure {
+    BeforeCommit,
+    /// The commit is on disk, and the follower gets an error.
+    AnswerLost,
+    /// The commit is on disk, and the process ends before the follower goes on.
+    Killed,
+}
+
+/// What goes wrong in a tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Trouble {
+    None,
+    /// At this refresh of the tick, counted from zero.
+    Refresh(u32, Failure),
+    /// PostgreSQL has no such table while the tick runs.
+    NoTable(&'static str),
+    /// The watermark file cannot be written.
+    NoSave,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// A page of torrents was refreshed, and the follower was told so ..
+    Page(Vec<InfoHash>),
+    /// .. or was not told.
+    PageUnanswered(Vec<InfoHash>),
+    PageFailed,
+    /// The follower reported this watermark.
+    Watermark(i64),
+    Killed,
+}
+
+/// PostgreSQL's torrents: the name, and the ids of their content rows.
+pub type Truth = BTreeMap<Vec<u8>, (String, Vec<String>)>;
+
+pub async fn truth(pool: &PgPool) -> Truth {
+    sqlx::query(
+        "SELECT t.info_hash, t.name, \
+         array_remove(array_agg(tc.id ORDER BY tc.id), NULL) AS rows \
+         FROM torrents t LEFT JOIN torrent_contents tc USING (info_hash) GROUP BY 1, 2",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the torrents")
+    .into_iter()
+    .map(|row| (row.get("info_hash"), (row.get("name"), row.get("rows"))))
+    .collect()
+}
+
+/// An index that a follower keeps, as these tests read it.
+pub trait Subject: FollowedIndex + Clone {
+    const NAME: &'static str;
+    /// The binary that builds it from nothing.
+    const BACKFILL: &'static str;
+    fn open(dir: &Path) -> Self;
+    /// What a search finds, per torrent.
+    fn finds(&self, torrents: &Truth) -> impl Future<Output = BTreeMap<Vec<u8>, String>>;
+    /// What it should find.
+    fn wants(torrents: &Truth) -> BTreeMap<Vec<u8>, String>;
+}
+
+impl Subject for SearchServer {
+    const NAME: &'static str = "main";
+    const BACKFILL: &'static str = env!("CARGO_BIN_EXE_backfill");
+
+    fn open(dir: &Path) -> Self {
+        SearchServer::open(dir).expect("open the main index")
+    }
+
+    async fn finds(&self, _: &Truth) -> BTreeMap<Vec<u8>, String> {
+        let mut found: BTreeMap<Vec<u8>, Vec<String>> = BTreeMap::new();
+        for document in documents(self).await {
+            let kind = bitmagnet_model::ContentType::from_proto_value(document.content_type)
+                .map_or("?".to_owned(), |kind| kind.as_str().to_owned());
+            let id = format!("{}:{kind}:?:?", hex(&document.info_hash));
+            let torrent = found.entry(document.info_hash).or_default();
+            torrent.push(format!("{} {id}", document.torrent_name));
+        }
+        let joined = found.into_iter().map(|(hash, mut documents)| {
+            documents.sort();
+            (hash, documents.join(", "))
+        });
+        joined.collect()
+    }
+
+    /// One document per content row: a torrent without one is not in this index.
+    fn wants(torrents: &Truth) -> BTreeMap<Vec<u8>, String> {
+        let with_rows = torrents.iter().filter(|(_, (_, rows))| !rows.is_empty());
+        with_rows
+            .map(|(hash, (name, rows))| {
+                let documents: Vec<String> = rows.iter().map(|id| format!("{name} {id}")).collect();
+                (hash.clone(), documents.join(", "))
+            })
+            .collect()
+    }
+}
+
+impl Subject for PathSearchServer {
+    const NAME: &'static str = "path";
+    const BACKFILL: &'static str = env!("CARGO_BIN_EXE_bitmagnet-pathsearch-backfill");
+
+    fn open(dir: &Path) -> Self {
+        PathSearchServer::open(dir, 64 << 20, 1, None).expect("open the path index")
+    }
+
+    /// A candidate is only a hash, so look each torrent up by its current name.
+    async fn finds(&self, torrents: &Truth) -> BTreeMap<Vec<u8>, String> {
+        let mut found: BTreeMap<Vec<u8>, String> = candidates(self, EVERY_NAME)
+            .await
+            .into_iter()
+            .map(|hash| (hash, "an old name".to_owned()))
+            .collect();
+        for (hash, (name, _)) in torrents {
+            let version = name.split(' ').nth(1).expect("a version");
+            if candidates(self, version).await.contains(hash) {
+                found.insert(hash.clone(), name.clone());
+            }
+        }
+        found
+    }
+
+    fn wants(torrents: &Truth) -> BTreeMap<Vec<u8>, String> {
+        let names = torrents.iter();
+        names
+            .map(|(hash, (name, _))| (hash.clone(), name.clone()))
+            .collect()
+    }
+}
+
+/// The hashes that a query of the path index returns.
+pub async fn candidates(index: &PathSearchServer, query: &str) -> Vec<Vec<u8>> {
+    let request = PathCandidatesRequest {
+        query: query.to_owned(),
+        limit: 100,
+        oversample: 0,
+        sort: Vec::new(),
+    };
+    let response = index.path_candidates(Request::new(request)).await;
+    let candidates = response.expect("path candidates").into_inner().candidates;
+    candidates
+        .into_iter()
+        .map(|found| found.info_hash)
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The real index, with a planned failure in one of its refreshes.
+#[derive(Clone)]
+struct Flaky<I> {
+    index: I,
+    failure: Arc<Mutex<Option<(u32, Failure)>>>,
+    killed: Arc<Notify>,
+    events: Arc<Mutex<Vec<Event>>>,
+}
+
+impl<I> Flaky<I> {
+    fn saw(&self, event: Event) {
+        self.events.lock().expect("events").push(event);
+    }
+
+    /// The failure that is due at this refresh.
+    fn due(&self) -> Option<Failure> {
+        let mut planned = self.failure.lock().expect("failure");
+        match planned.as_mut() {
+            Some((0, failure)) => Some(*failure),
+            Some((left, _)) => {
+                *left -= 1;
+                None
+            }
+            None => None,
+        }
+    }
+}
+
+impl<I: Subject> FollowedIndex for Flaky<I> {
+    const SOURCES: &'static [ChangeSource] = I::SOURCES;
+
+    async fn refresh(&self, pool: &PgPool, info_hashes: &[InfoHash]) -> anyhow::Result<Refreshed> {
+        let due = self.due();
+        if due == Some(Failure::BeforeCommit) {
+            self.saw(Event::PageFailed);
+            anyhow::bail!("planned: the refresh fails");
+        }
+        let done = match self.index.refresh(pool, info_hashes).await {
+            Ok(done) => done,
+            Err(error) => {
+                self.saw(Event::PageFailed);
+                return Err(error);
+            }
+        };
+        let page = info_hashes.to_vec();
+        match due {
+            None => {
+                self.saw(Event::Page(page));
+                Ok(done)
+            }
+            Some(Failure::Killed) => {
+                self.saw(Event::Page(page));
+                self.killed.notify_one();
+                std::future::pending().await
+            }
+            Some(_) => {
+                self.saw(Event::PageUnanswered(page));
+                anyhow::bail!("planned: the answer is lost")
+            }
+        }
+    }
+
+    fn set_watermark_epoch(&self, epoch: i64) {
+        self.index.set_watermark_epoch(epoch);
+        self.saw(Event::Watermark(epoch));
+    }
+}
+
+/// One index with its follower and its files.
+pub struct Lane<I: Subject> {
+    pub dir: tempfile::TempDir,
+    config: FollowConfig,
+    pool: PgPool,
+    running: Option<(Flaky<I>, Follower<Flaky<I>>)>,
+}
+
+impl<I: Subject> Lane<I> {
+    /// An empty index whose watermark is `begin`.
+    pub fn new(pool: &PgPool, begin: i64, config: FollowConfig) -> Self {
+        let dir = tempfile::tempdir().expect("a directory for the index");
+        set_watermark(dir.path(), begin);
+        let config = FollowConfig {
+            interval_secs: 1,
+            carve_lag_secs: LAG,
+            watermark_file: dir.path().join("watermark"),
+            ..config
+        };
+        let mut lane = Self {
+            dir,
+            config,
+            pool: pool.clone(),
+            running: None,
+        };
+        lane.start();
+        lane
+    }
+
+    /// End the process, if it runs, and start it again.
+    pub fn start(&mut self) {
+        self.stop();
+        let flaky = Flaky {
+            index: I::open(&self.dir.path().join("index")),
+            failure: Arc::default(),
+            killed: Arc::default(),
+            events: Arc::default(),
+        };
+        let follower = Follower::new(self.pool.clone(), flaky.clone(), self.config.clone());
+        flaky.events.lock().expect("events").clear();
+        self.running = Some((flaky, follower.expect("start the follower")));
+    }
+
+    /// Start again after a kill. A process that is up keeps what it has in memory.
+    pub fn start_if_down(&mut self) {
+        if self.running.is_none() {
+            self.start();
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.running = None;
+    }
+
+    pub fn index(&self) -> &I {
+        &self.running.as_ref().expect("running").0.index
+    }
+
+    pub fn watermark(&self) -> i64 {
+        watermark(self.dir.path()).expect("a watermark")
+    }
+
+    /// One tick of the follower at the time `now`, and what the index saw of it. After
+    /// a kill, the process is down.
+    pub async fn tick(&mut self, now: i64, trouble: Trouble) -> Vec<Event> {
+        let (flaky, follower) = self.running.as_mut().expect("running");
+        let blocker = self.dir.path().join("watermark.tmp");
+        match trouble {
+            Trouble::None => {}
+            Trouble::Refresh(at, failure) => {
+                *flaky.failure.lock().expect("failure") = Some((at, failure));
+            }
+            Trouble::NoTable(table) => rename(&self.pool, table, "gone").await,
+            Trouble::NoSave => std::fs::create_dir(&blocker).expect("block the watermark file"),
+        }
+        let killed = tokio::select! {
+            _ = follower.step(now) => false,
+            () = flaky.killed.notified() => true,
+        };
+        *flaky.failure.lock().expect("failure") = None;
+        let mut events = std::mem::take(&mut *flaky.events.lock().expect("events"));
+        if killed {
+            events.push(Event::Killed);
+            self.stop();
+        }
+        match trouble {
+            Trouble::NoTable(table) => rename(&self.pool, "gone", table).await,
+            Trouble::NoSave => std::fs::remove_dir(&blocker).expect("unblock the watermark file"),
+            Trouble::None | Trouble::Refresh(..) => {}
+        }
+        events
+    }
+}
+
+async fn rename(pool: &PgPool, from: &str, to: &str) {
+    let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await
+        .expect("rename a table");
+}

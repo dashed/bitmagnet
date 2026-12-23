@@ -1,15 +1,17 @@
 //! Build or refresh the L3 pathsearch index from production `files_data` blobs.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Context;
 use bitmagnet_db::{connect, stream_torrents_with_files, DbConfig};
 use bitmagnet_model::InfoHash;
+use bitmagnet_search::follow::seed_watermark;
+use bitmagnet_search::index::is_empty;
 use bitmagnet_search::pathsearch::document::PathDocument;
 use bitmagnet_search::pathsearch::index::{open_or_create, writer, DEFAULT_WRITER_HEAP_BYTES};
 use bitmagnet_search::pathsearch::indexer::{delete, upsert};
 use bitmagnet_search::pathsearch::schema::Fields;
-use bitmagnet_search::pathsearch::watermark::{current_epoch, write_watermark};
+use bitmagnet_search::pathsearch::watermark::current_epoch;
 use bitmagnet_search::pathsearch::{PrefixIndexBuilder, PrefixIndexConfig, PREFIX_INDEX_FILENAME};
 use clap::Parser;
 use tracing::{info, warn};
@@ -57,9 +59,9 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     writer_threads: usize,
 
-    /// Follow-loop watermark file to seed on FULL completion so the serving pod
-    /// resumes from this backfill's snapshot epoch (no freshness gap). MUST match
-    /// the server's BITMAGNET_PATHSEARCH_WATERMARK_FILE.
+    /// Follow-loop watermark file. A full backfill into an empty index writes it, so
+    /// that the server goes on from where this backfill began. MUST match the
+    /// server's BITMAGNET_PATHSEARCH_WATERMARK_FILE.
     #[arg(
         long,
         env = "BITMAGNET_PATHSEARCH_WATERMARK_FILE",
@@ -81,12 +83,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
         "--commit-interval must be positive"
     );
 
-    // Capture the snapshot epoch BEFORE the keyset scan begins. On full
-    // completion this seeds the follow watermark, so the serving pod re-covers
-    // torrents crawled DURING the backfill instead of skipping them. Captured
-    // early on purpose: re-processing a slightly wider window is idempotent
-    // (info_hash supersession); skipping torrents is not.
-    let snapshot_epoch = current_epoch();
+    // Before the first read: the server applies again what changes from here on.
+    let started_at = current_epoch();
 
     let mut cfg = DbConfig::from_env().context("reading postgres config from env")?;
     if !args.postgres_dsn.is_empty() {
@@ -95,6 +93,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let pool = connect(&cfg).await.context("connecting to postgres")?;
 
     let index = open_or_create(&args.index_path)?;
+    let from_nothing = is_empty(&index)?;
     let fields = Fields::from_schema(&index.schema()).context("resolving pathsearch fields")?;
     let heap = args.writer_heap_mb * 1024 * 1024;
     let mut index_writer =
@@ -108,9 +107,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let mut skipped = 0_u64;
     let mut blob_errors = 0_u64;
     let mut since_commit = 0_u64;
-    // Whether the keyset scan reached the end (vs stopping early on --limit).
-    // Only a full scan may seed the follow watermark.
-    let mut completed_full_scan = false;
+    // Whether the scan read every row, and did not begin late or stop early.
+    let mut read_every_row = false;
 
     info!(
         index_path = %args.index_path.display(),
@@ -129,7 +127,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .await
             .context("reading torrents page")?;
         if page.is_empty() {
-            completed_full_scan = true;
+            read_every_row = args.after_info_hash.is_none();
             break;
         }
 
@@ -197,17 +195,20 @@ async fn run(args: Args) -> anyhow::Result<()> {
         ),
     }
 
-    let watermark_seeded =
-        seed_followup_watermark(&args.watermark_file, snapshot_epoch, completed_full_scan)
-            .context("seeding follow watermark")?;
+    let watermark_seeded = seed_watermark(
+        &args.watermark_file,
+        started_at,
+        from_nothing,
+        read_every_row,
+    )?;
     info!(
         indexed,
         skipped,
         blob_errors,
         last_info_hash = ?cursor,
-        completed_full_scan,
+        from_nothing,
+        read_every_row,
         watermark_seeded,
-        snapshot_epoch,
         "pathsearch backfill complete"
     );
     Ok(())
@@ -233,58 +234,11 @@ where
         .unwrap_or(default)
 }
 
-/// On a FULL backfill (the keyset scan reached the end), seed the follow-loop
-/// watermark to `snapshot_epoch` — captured before the scan began — so the
-/// serving pod resumes from there and re-covers torrents crawled DURING the
-/// backfill (idempotent via `info_hash` supersession) instead of starting at
-/// ~now and skipping them.
-///
-/// A PARTIAL run (stopped early by `--limit`) writes NOTHING: its index is
-/// incomplete, so claiming "all torrents up to `snapshot_epoch` are indexed"
-/// would make the follow loop skip the un-scanned remainder. Returns whether the
-/// watermark was written.
-///
-/// # Errors
-/// Returns the watermark write error.
-fn seed_followup_watermark(
-    watermark_file: &Path,
-    snapshot_epoch: i64,
-    completed_full_scan: bool,
-) -> anyhow::Result<bool> {
-    if !completed_full_scan {
-        return Ok(false);
-    }
-    write_watermark(watermark_file, snapshot_epoch).context("writing follow watermark")?;
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{run, seed_followup_watermark, Args};
+    use super::{run, Args};
     use bitmagnet_search::pathsearch::index::{open_or_create, reader};
     use bitmagnet_search::pathsearch::watermark::read_watermark;
-
-    /// A full backfill seeds the follow watermark to the snapshot epoch; a
-    /// partial (`--limit`) run writes nothing, so the follow loop won't claim
-    /// coverage the incomplete index doesn't have.
-    #[test]
-    fn seed_followup_watermark_writes_only_on_full_scan() {
-        let path =
-            std::env::temp_dir().join(format!("bitmagnet-pathsearch-seed-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-
-        assert!(!seed_followup_watermark(&path, 1_700_000_000, false).unwrap());
-        assert_eq!(
-            read_watermark(&path),
-            None,
-            "a partial backfill must not seed a watermark"
-        );
-
-        assert!(seed_followup_watermark(&path, 1_700_000_000, true).unwrap());
-        assert_eq!(read_watermark(&path), Some(1_700_000_000));
-
-        let _ = std::fs::remove_file(&path);
-    }
 
     /// End-to-end against a live PostgreSQL: a small capped path-bag backfill
     /// must open a fresh index, page through `torrents` + `files_data` blobs,

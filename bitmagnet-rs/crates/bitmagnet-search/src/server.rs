@@ -102,15 +102,14 @@ impl SearchServer {
     /// `info_hash`, then adds the current `torrent_contents` documents for that
     /// torrent. This is the supersession rule the follow contract needs: if a
     /// re-crawl drops a classification row, the stale document is removed even
-    /// though there is no new `doc_id` for it. `deleted_info_hashes` are applied
-    /// after replacements, matching the tombstone phase of the 00024 window.
+    /// though there is no new `doc_id` for it. A torrent that is gone has a
+    /// replacement without documents.
     ///
     /// # Errors
     /// Returns Tantivy write/commit/reload failures.
     pub async fn apply_follow_batch(
         &self,
         replacements: &[TorrentDocumentReplacement],
-        deleted_info_hashes: &[Vec<u8>],
     ) -> tantivy::Result<()> {
         {
             let mut writer = self.writer.lock().await;
@@ -119,9 +118,6 @@ impl SearchServer {
                 for document in &replacement.documents {
                     indexer::upsert(&writer, &self.fields, document)?;
                 }
-            }
-            for info_hash in deleted_info_hashes {
-                indexer::delete(&writer, &self.fields, info_hash);
             }
             writer.commit()?;
         }
@@ -403,13 +399,10 @@ mod tests {
         removed.content_id = "removed".to_owned();
 
         server
-            .apply_follow_batch(
-                &[TorrentDocumentReplacement {
-                    info_hash: info_hash.clone(),
-                    documents: vec![kept.clone(), removed],
-                }],
-                &[],
-            )
+            .apply_follow_batch(&[TorrentDocumentReplacement {
+                info_hash: info_hash.clone(),
+                documents: vec![kept.clone(), removed],
+            }])
             .await
             .expect("initial follow batch");
         assert_eq!(count(&server).await, 2);
@@ -419,13 +412,10 @@ mod tests {
         // supersession deletes by torrent-level info_hash before re-adding A;
         // a delete-by-new-doc_ids-only implementation would leave B behind.
         server
-            .apply_follow_batch(
-                &[TorrentDocumentReplacement {
-                    info_hash,
-                    documents: vec![kept],
-                }],
-                &[],
-            )
+            .apply_follow_batch(&[TorrentDocumentReplacement {
+                info_hash,
+                documents: vec![kept],
+            }])
             .await
             .expect("superseding follow batch");
 

@@ -4,14 +4,15 @@
 //! `grpc.health.v1.Health` service over gRPC for operators and orchestrators.
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Context;
 use bitmagnet_common::metrics::{maybe_spawn_metrics_server, register_computed_gauge};
 use bitmagnet_common::serve::{health, serve_router, shutdown_signal, Listen};
 use bitmagnet_search::follow::{
-    spawn_follow_loop, FollowConfig, DEFAULT_CARVE_LAG_SECS, DEFAULT_DELETED_LIMIT,
+    resolve_watermark_file, spawn_follow_loop, FollowConfig, DEFAULT_CARVE_LAG_SECS,
     DEFAULT_FOLLOW_BATCH_SIZE, DEFAULT_FOLLOW_INTERVAL_SECS, DEFAULT_FOLLOW_MAX_WINDOW_SECS,
+    DEFAULT_KEY_PAGE_SIZE,
 };
 use bitmagnet_search::pathsearch::watermark::current_epoch;
 use bitmagnet_search::proto::search_service_server::SearchServiceServer;
@@ -83,13 +84,14 @@ struct Args {
         env = "BITMAGNET_SEARCH_FOLLOW_BATCH_SIZE",
         default_value_t = DEFAULT_FOLLOW_BATCH_SIZE
     )]
-    follow_batch_size: i64,
+    follow_batch_size: usize,
 
-    /// Deleted-torrent runaway guard for one follow window.
+    /// How many rows that name changed torrents are read at a time. More of them only
+    /// take more reads: this is no longer a limit on deletions.
     #[arg(
         long,
         env = "BITMAGNET_SEARCH_DELETED_LIMIT",
-        default_value_t = DEFAULT_DELETED_LIMIT
+        default_value_t = DEFAULT_KEY_PAGE_SIZE
     )]
     deleted_limit: i64,
 
@@ -102,7 +104,7 @@ struct Args {
 async fn main() -> anyhow::Result<()> {
     bitmagnet_common::init_tracing();
     let args = Args::parse();
-    let watermark_file = resolved_watermark_file(&args.index_path, args.watermark_file.as_deref());
+    let watermark_file = resolve_watermark_file(&args.index_path, args.watermark_file.as_deref());
 
     let (health_reporter, health_service) = health();
     set_health_status(&health_reporter, ServingStatus::NotServing).await;
@@ -122,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
                     carve_lag_secs: args.carve_lag_secs,
                     max_window_secs: args.follow_max_window_secs,
                     batch_size: args.follow_batch_size,
-                    deleted_limit: args.deleted_limit,
+                    key_page_size: args.deleted_limit,
                     watermark_file: watermark_file.clone(),
                 },
                 server.clone(),
@@ -184,10 +186,6 @@ fn register_search_metrics(metrics_enabled: bool, server: &SearchServer) {
     );
 }
 
-fn resolved_watermark_file(index_path: &Path, explicit_watermark_file: Option<&Path>) -> PathBuf {
-    explicit_watermark_file.map_or_else(|| index_path.join("watermark"), Path::to_path_buf)
-}
-
 async fn supervise_server<F>(
     server: F,
     follow_task: Option<tokio::task::JoinHandle<()>>,
@@ -227,10 +225,10 @@ async fn set_health_status(reporter: &HealthReporter, status: ServingStatus) {
 #[cfg(test)]
 mod tests {
     use super::{
-        maybe_start_metrics, register_search_metrics, resolved_watermark_file, supervise_server,
-        watermark_age_seconds, Args,
+        maybe_start_metrics, register_search_metrics, supervise_server, watermark_age_seconds, Args,
     };
     use bitmagnet_common::metrics::gather_text;
+    use bitmagnet_search::follow::resolve_watermark_file;
     use bitmagnet_search::SearchServer;
     use clap::Parser;
     use std::ffi::OsString;
@@ -269,11 +267,11 @@ mod tests {
         .expect("explicit watermark flag parses");
 
         assert_eq!(
-            resolved_watermark_file(index_path, None),
+            resolve_watermark_file(index_path, None),
             PathBuf::from("/tmp/custom-search-index/watermark")
         );
         assert_eq!(
-            resolved_watermark_file(index_path, explicit_args.watermark_file.as_deref()),
+            resolve_watermark_file(index_path, explicit_args.watermark_file.as_deref()),
             PathBuf::from("/tmp/explicit-watermark")
         );
     }
