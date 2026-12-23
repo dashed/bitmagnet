@@ -1,6 +1,7 @@
 //! Single cases of the follower that both indexes share: the path index's own stall,
 //! the documented limits, and what an operator does about them.
 
+use std::path::Path;
 use std::process::Command;
 
 use bitmagnet_search::follow::{FollowConfig, Follower};
@@ -92,22 +93,20 @@ async fn a_deletion_pruned_before_it_is_read_needs_a_new_index() {
 }
 
 /// The index and the watermark that the real backfill leaves, with a follower on them.
+/// It needs a directory that no server has used: a stopped one may still create a lock file,
+/// because Tantivy's reader does not wait for the thread that reloads it.
 async fn backfilled<I: Subject>(pool: &PgPool) -> Lane<I> {
-    let mut lane = Lane::new(pool, BEGIN, small_pages());
-    lane.stop();
-    std::fs::remove_dir_all(lane.dir.path().join("index")).expect("an empty index");
-    std::fs::remove_file(lane.dir.path().join("watermark")).expect("no watermark");
-    backfill(&lane);
-    lane.start();
-    lane
+    let dir = tempfile::tempdir().expect("a directory for the index");
+    backfill::<I>(dir.path());
+    Lane::open(pool, dir, small_pages())
 }
 
-fn backfill<I: Subject>(lane: &Lane<I>) {
+fn backfill<I: Subject>(dir: &Path) {
     let status = Command::new(I::BACKFILL)
         .args(["--postgres-dsn", &database_url(), "--index-path"])
-        .arg(lane.dir.path().join("index"))
+        .arg(dir.join("index"))
         .arg("--watermark-file")
-        .arg(lane.dir.path().join("watermark"))
+        .arg(dir.join("watermark"))
         .stdout(std::process::Stdio::null())
         .status()
         .expect("run the backfill");
@@ -134,7 +133,7 @@ async fn a_backfill_hands_over_to_the_follower() {
         // which of them belong to deleted torrents.
         let watermark = lane.watermark();
         lane.stop();
-        backfill(&lane);
+        backfill::<I>(lane.dir.path());
         assert_eq!(lane.watermark(), watermark, "{}", I::NAME);
     }
     hands_over::<SearchServer>().await;
