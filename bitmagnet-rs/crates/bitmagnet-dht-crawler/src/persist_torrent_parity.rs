@@ -1178,8 +1178,8 @@ fn source_hashes_layout_partition_and_contract_are_exact() {
     for (path, bytes, digest) in GO_SOURCES.into_iter().chain(PREREQUISITES) {
         assert_eq!(sha256(bytes), digest, "source drift: {path}");
     }
-    assert_eq!(GO_SOURCES.len(), 44);
-    assert_eq!(NORMALIZED_AST.len(), 40);
+    assert_eq!(GO_SOURCES.len(), 45);
+    assert_eq!(NORMALIZED_AST.len(), 41);
     assert_eq!(PREREQUISITES.len(), 3);
     assert_eq!(expected_map(NORMALIZED_AST).len(), NORMALIZED_AST.len());
     assert_eq!(
