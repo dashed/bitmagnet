@@ -4,7 +4,7 @@ public import Mathlib.Data.Finset.Card
 # What the routing table of the DHT promises
 
 Written without the code: a finite set of IDs, and the rule that says which ID may join it. Nothing here
-mentions a tree, and nothing here is executed. `Refinement.lean` proves that the Rust code does this.
+mentions a tree, and nothing here is executed. `Promises.lean` proves that the Rust code does this.
 -/
 
 @[expose] public section

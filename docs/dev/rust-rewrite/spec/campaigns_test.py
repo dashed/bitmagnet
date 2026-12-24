@@ -383,6 +383,41 @@ class Theorems(unittest.TestCase):
         self.assertEqual(code, 2)
 
 
+class Proofs(unittest.TestCase):
+    """The same for bitmagnet-proofs, where only the promises have lines."""
+
+    PROMISE = ('{"name":"tree.ends","module":"Tree.Promises","theorem":true,"replaced":false,'
+               '"axioms":["propext"]}\n')
+    LEMMA = PROMISE.replace("ends", "helps").replace("Tree.Promises", "Tree.Proof.Bits")
+    CODE = LEMMA.replace("helps", "put").replace("Proof.Bits", "Translated").replace("true", "false")
+
+    def judge(self, text):
+        results, broken = campaigns.collect(campaigns.from_proofs(text))
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            wanted = {"proof tree.ends": "propext"}
+            return campaigns.compare("proofs", wanted, results, broken), printed.getvalue()
+
+    def test_only_a_promise_needs_a_line(self):
+        code, printed = self.judge(self.PROMISE + self.LEMMA)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("Holds: 1\n  proof tree.ends  propext\n", printed)
+
+    def test_one_thing_wrong(self):
+        for what, text, want in (
+            ("a promise is gone", self.LEMMA, "DID NOT RUN proof tree.ends"),
+            ("a promise is new", self.PROMISE + self.PROMISE.replace("ends", "starts"),
+             "under [proofs]:\nproof tree.starts  propext"),
+            ("a lemma is left out", self.PROMISE + self.LEMMA.replace("propext", "sorryAx"),
+             "NO VERDICT  lemma tree.helps: error: rests on sorryAx"),
+            ("a function has no translation", self.PROMISE + self.CODE.replace("propext", "tree.put"),
+             "NO VERDICT  definition tree.put: error: rests on tree.put"),
+        ):
+            with self.subTest(what):
+                code, printed = self.judge(text)
+                self.assertIn(want, printed)
+                self.assertEqual(code, 2, printed)
+
+
 class TestBinaries(unittest.TestCase):
     """ran.sh, on stand-ins that print what a test binary of Cargo or Go prints."""
 

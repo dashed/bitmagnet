@@ -14,6 +14,26 @@ open Bitmagnet
 
 namespace bitmagnet_routing_tree
 
+private theorem idOf_surjective (x : Dht.Id) : ∃ a, idOf a = x := by
+  let byte : Fin 20 → U8 := fun k => ⟨x.extractLsb' (8 * (19 - k.val)) 8⟩
+  have hl : (List.ofFn byte).length = (20#usize).val := by rw [List.length_ofFn]; rfl
+  refine ⟨Std.Array.from _ hl, BitVec.eq_of_getMsbD_eq fun i hi => ?_⟩
+  have e : ∀ h, ((Std.Array.from _ hl).val[i / 8]'h).bv = x.extractLsb' (8 * (19 - i / 8)) 8 := by
+    simp only [Std.Array.from_val, List.getElem_ofFn]
+    intro _; rfl
+  rw [msb_idOf _ hi, e, BitVec.getMsbD_eq_getLsbD, BitVec.getMsbD_eq_getLsbD,
+    BitVec.getLsbD_extractLsb']
+  have h1 : i % 8 < 8 := by omega
+  have h2 : 8 * (19 - i / 8) + (8 - 1 - i % 8) = 160 - 1 - i := by omega
+  have h3 : 8 - 1 - i % 8 < 8 := by omega
+  rw [h2]
+  simp [h1, hi, h3]
+
+/-- The 20 bytes of the code and the IDs of the specification are the same thing: each ID is spelled by
+exactly one array. So what holds for every array here holds for every ID, and the other way round. -/
+theorem each_id_has_its_bytes : Function.Bijective idOf :=
+  ⟨fun _ _ => idOf_injective, idOf_surjective⟩
+
 /-- A call that changes a tree. -/
 inductive Call where
   | put (a : RawId)
@@ -45,7 +65,7 @@ end Call
 
 open RoutingTree
 
-theorem call_spec {r t S} (h : Stands r t S) (c : Call) (hc : S.card < Usize.max) :
+private theorem call_spec {r t S} (h : Stands r t S) (c : Call) (hc : S.card < Usize.max) :
     c.run t ⦃ x => x.1 = (r.step S c.step).1 ∧ Stands r x.2 (r.step S c.step).2 ⦄ := by
   cases c with
   | put a =>
@@ -61,7 +81,7 @@ theorem call_spec {r t S} (h : Stands r t S) (c : Call) (hc : S.card < Usize.max
     refine (spec_ok _).2 ?_
     exact ⟨by simp only [Dht.Rules.step, Call.step]; rw [← h1], h2⟩
 
-theorem calls_spec {r : Dht.Rules} : ∀ (cs : List Call) {t S}, Stands r t S →
+private theorem calls_spec {r : Dht.Rules} : ∀ (cs : List Call) {t S}, Stands r t S →
     S.card + cs.length ≤ Usize.max →
     Call.runAll t cs ⦃ x => x.1 = (r.run S (cs.map Call.step)).1 ∧
       Stands r x.2 (r.run S (cs.map Call.step)).2 ⦄
@@ -206,7 +226,7 @@ inductive Within : TrieNode → Nat → Prop
   | leaf (a n) : Within (.Leaf a) n
   | branch {z o k n} : Within z n → Within o n → Within (.Branch (pair z o) k) (n + 1)
 
-theorem inside {n d l} (h : TrieNode.Holds n d l) :
+private theorem inside {n d l} (h : TrieNode.Holds n d l) :
     CountsTrue n ∧ (∃ m, Under n m ∧ m.map idOf = l) ∧ Within n (160 - d) := by
   induction h with
   | empty => exact ⟨.empty, ⟨[], .empty, rfl⟩, .empty _⟩
