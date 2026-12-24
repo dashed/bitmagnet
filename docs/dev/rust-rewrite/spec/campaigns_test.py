@@ -252,6 +252,28 @@ esac
         self.assertIn("no `test` block starts drive-b.sh; ", broken[0])
         self.assertIn("s.spock --test b --json` gave no report (exit 150)", broken[0])
 
+    def test_a_job_runs_its_own_drivers_and_those_of_nobody(self):
+        listed = [{"spec": "s.spock", "name": name, "entry": "drive-a.sh"} for name in "abc"]
+        passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
+        with tempfile.TemporaryDirectory() as scratch:
+            spock, lines = Path(scratch) / "spock", Path(scratch) / "campaigns.txt"
+            lines.write_text("[one]\ndriver s::a  ok in 300 runs\n"
+                             "[two]\ndriver s::b  ok in 300 runs\n")
+            spock.write_text(f"""#!/bin/sh
+case "$*" in
+  --version) echo 'spock 0.18.0' ;;
+  *--list*) echo '{json.dumps(listed)}' ;;
+  *) echo '{json.dumps([passes])}' | sed "s/go_queue_server/$4/" ;;
+esac
+""")
+            spock.chmod(0o755)
+            for job, ran in ("one", "ac"), ("two", "bc"), ("other", "abc"), ("", "abc"):
+                with (mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=lines, SPOCK=spock),
+                      mock.patch.dict(os.environ, GITHUB_JOB=job)):
+                    results, _ = campaigns.collect(campaigns.drivers())
+                self.assertEqual([name for name, *_ in results[1:]],
+                                 [f"driver s::{name}" for name in ran])
+
     def test_a_job_may_come_more_than_once(self):
         first, second = "generated worker_loop  passed 60 tests", "model a::b  ok"
         jobs = campaigns.sections(f"[job]\n{first}\n[other]\n{first}\n[job]\n{second}\n")

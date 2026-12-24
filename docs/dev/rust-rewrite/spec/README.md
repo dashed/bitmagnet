@@ -45,7 +45,8 @@ states) that no `trace` line names. A pull request that takes a line out, or cha
 warning that shows it.
 
 `campaigns.py drivers` runs as many `test` blocks at once as there are processors. So a driver needs a
-database of its own, and must wait for what it has to see, not for a time.
+database of its own, and must wait for what it has to see, not for a time. In CI, a job leaves out the
+drivers that the list gives to another job.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
@@ -58,7 +59,7 @@ written by hand: a recorded run against a broken model, `trace SPEC/RUN::MODEL  
 guess, the output shows the real one. A test needs a line if its module or Go package has one in the
 list, and an Ephyra property always does. When a branch changes a number, its line changes too.
 
-In these two jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
+In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
 
 | Contract | Code it is about | Model or generator | Driver or reader | What runs it |
 | --- | --- | --- | --- | --- |
@@ -73,10 +74,11 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
-| How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/tests/search_drive` | `campaigns.py drivers` |
+| How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
+| What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
-A change to any of these files, or to a migration, starts both jobs whole. There is no selection
+A change to any of these files, or to a migration, starts the jobs whole. There is no selection
 within a job.
 
 What this does not show:
@@ -769,7 +771,7 @@ text search. The path index is a small gRPC server that answers when Spock says 
 service and PostgreSQL, a relay holds each statement of a search until Spock lets it go or cuts its
 connection. The service's clock stands still but for the steps in which time passes.
 
-After each step the driver (`bitmagnet-service/tests/search_drive`) reads from both networks which
+After each step the driver (`bitmagnet-service/src/search_drive`) reads from both networks which
 backend has a question of which search, and how many it got. An answer must have the torrents and the
 facets that the driver wrote. When a search is over, no backend may still work on it.
 
