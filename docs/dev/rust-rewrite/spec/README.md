@@ -576,6 +576,14 @@ What can be left over:
   missing, and publishes a retry job for it, which fails after its three runs. If the job has nothing
   else to write, it fails itself. `known_limit_a_deleted_torrent_fails` is this case. Go deletes before
   it settles too.
+  `known_limit_the_real_worker_fails_a_deleted_torrent` has the real worker do it: it deletes the
+  torrent, its settle fails, and after three more runs the job has `failed`.
+- **A deleted torrent whose hash is forgotten**
+  ([#34](https://github.com/dashed/bitmagnet/issues/34)). A worker's first deletion writes the filter
+  at once. The hashes of the next ones wait in memory for up to 5 minutes. In
+  `known_limit_the_real_worker_forgets_a_hash` the real worker is killed in between: the torrent is
+  gone, the filter doesn't have its hash, and the crawler can save it again. Go keeps hashes in
+  memory too. See [where a blocked hash is kept](#where-a-blocked-hash-is-kept).
 - **A second retry job.** If the first one has ended when the job runs again, another is published.
 - **Used-up runs.** A fault before the settle costs the job one of its three runs. After three, a good
   job is `failed`. Its row names the torrents until the queue deletes it, after 7 days.

@@ -465,6 +465,37 @@ impl State {
         }
     }
 
+    // One job after the other, each of a torrent to delete.
+    action deletes(self) -> State {
+        any {
+            self.work(),
+            any t: Torrent {
+                {
+                    require self.torrent[t] == Banned;
+                    self.enqueue({t})
+                }
+            },
+        }
+    }
+
+    // The first deletion of a worker flushes. After the next one its hash is only in memory, and the
+    // worker is killed.
+    action next_until_a_kill_after_a_deletion(self) -> State {
+        any {
+            self.deletes(),
+            {
+                require exists t in self.deleted {
+                    t in self.buffer
+                };
+                self.kill()
+            },
+        }
+    }
+
+    action next_until_a_settle_fails_after_a_deletion(self) -> State {
+        any { self.deletes(), self.settle_fails(), }
+    }
+
     // A torrent that a job named is classified, deleted, in an active job, or named by a failed
     // one.
     fn nothing_is_lost(self) -> Bool {
@@ -486,6 +517,10 @@ impl State {
     // Only a kill forgets a hash, never a lost reply.
     fn deletions_are_blocked(self) -> Bool {
         self.deleted <= self.filter | self.buffer | self.#forgotten
+    }
+
+    fn no_hash_is_forgotten(self) -> Bool {
+        self.deleted <= self.filter | self.buffer
     }
 
     fn only_banned_torrents_are_deleted(self) -> Bool {
@@ -558,6 +593,22 @@ model known_limit_a_deleted_torrent_fails {
     expect = invariant(State::no_deleted_torrent_fails);
 }
 
+// A worker that is killed forgets the hashes that its flushes have not written (#34).
+model known_limit_a_kill_forgets_a_hash {
+    ..lost_replies;
+    const PRODUCED = 2;
+    const FAULTS = 1;
+    invariants = [State::no_hash_is_forgotten];
+    next = State::next_until_a_kill_after_a_deletion;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+// The job has deleted its torrent, runs again, and finds it missing.
+model after_a_deletion_the_torrent_fails {
+    ..known_limit_a_deleted_torrent_fails;
+    next = State::next_until_a_settle_fails_after_a_deletion;
+}
+
 model without_a_fault_no_deleted_torrent_fails {
     ..known_limit_a_deleted_torrent_fails;
     const FAULTS = 0;
@@ -595,6 +646,23 @@ test real_worker {
 test real_worker_after_a_lost_flush {
     ..real_worker;
     model = after_a_lost_flush;
+}
+
+// The two limits, in the real worker.
+test known_limit_the_real_worker_forgets_a_hash {
+    ..real_worker;
+    model = known_limit_a_kill_forgets_a_hash;
+    coverage = partial;
+    shrink = false;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+test known_limit_the_real_worker_fails_a_deleted_torrent {
+    ..real_worker;
+    model = after_a_deletion_the_torrent_fails;
+    coverage = partial;
+    shrink = false;
+    expect = invariant(State::no_deleted_torrent_fails);
 }
 
 // Broken on purpose, so the tests must fail. A worker that takes a commit whose reply is missing

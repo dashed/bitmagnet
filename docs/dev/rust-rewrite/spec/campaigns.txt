@@ -134,6 +134,8 @@ model lost_replies::jobs_end_once_faults_stop                             ok
 model lost_replies::bug_takes_silence_for_success                         invariant State::nothing_is_lost
 model lost_replies::bug_takes_success_for_silence                         invariant State::no_run_fails_for_nothing
 model lost_replies::known_limit_a_deleted_torrent_fails                   invariant State::no_deleted_torrent_fails
+model lost_replies::known_limit_a_kill_forgets_a_hash                     invariant State::no_hash_is_forgotten
+model lost_replies::after_a_deletion_the_torrent_fails                    invariant State::no_deleted_torrent_fails
 model lost_replies::without_a_fault_no_deleted_torrent_fails              ok
 model lost_replies::after_a_lost_flush                                    ok
 model lost_replies::bug_a_lost_flush_deletes_again                        invariant State::only_banned_torrents_are_deleted
@@ -299,6 +301,8 @@ driver delete_jobs::does_flush                                    diverges
 
 driver lost_replies::real_worker                                  ok in 54 runs
 driver lost_replies::real_worker_after_a_lost_flush               ok in 54 runs
+driver lost_replies::known_limit_the_real_worker_forgets_a_hash           invariant(State::no_hash_is_forgotten)
+driver lost_replies::known_limit_the_real_worker_fails_a_deleted_torrent  invariant(State::no_deleted_torrent_fails)
 driver lost_replies::bug_real_worker_takes_silence_for_success    diverges
 driver lost_replies::bug_real_worker_takes_success_for_silence    diverges
 driver lost_replies::bug_a_failed_commit_is_there                 diverges
