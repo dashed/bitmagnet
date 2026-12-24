@@ -8,7 +8,9 @@
     campaigns.py drivers         spock test, which drives the real workers (needs POSTGRES_DSN)
     campaigns.py theorems        lake build, and the axioms of each theorem in bitmagnet-lean
     campaigns.py proofs          the same for bitmagnet-proofs, whose theorems are about translated Rust
-    campaigns.py harnesses       cargo kani, on each crate of bitmagnet-rs that has a proof harness
+    campaigns.py harnesses [CRATE...]
+                                 cargo kani, on these crates of bitmagnet-rs, or on each that has a
+                                 proof harness
 
 Each compares the lines of its own kind. In CI, `start DIR` comes first and prints the variables
 that make a job keep in DIR what it ran. `verdict` comes last and compares the job's whole section.
@@ -510,10 +512,26 @@ def kani(crates, *options):
         return report.read_text()
 
 
+def crate_of(line):
+    """The crate that a line about a harness names, as Cargo writes it."""
+    return line.split()[1].partition("::")[0].replace("_", "-")
+
+
+def with_harnesses():
+    """The crates with a proof harness, and those that have one on the list."""
+    return sorted({file.relative_to(WORKSPACE / "crates").parts[0]
+                   for file in WORKSPACE.glob("crates/*/src/**/*.rs") if "kani::proof" in file.read_text()}
+                  | set(map(crate_of, expected("harness"))))
+
+
 def harnesses():
-    crates = sorted({file.relative_to(WORKSPACE / "crates").parts[0]
-                     for file in WORKSPACE.glob("crates/*/src/**/*.rs") if "kani::proof" in file.read_text()})
-    yield from from_kani(kani(crates))
+    every = with_harnesses()
+    # CI gives each of its machines some of the crates.
+    named = [crates.split() for file in WORKFLOWS.glob("*.yml") for crates in re.findall(
+        r"campaigns\.py harnesses((?: [a-z-]+)*)$", file.read_text(), re.M)]
+    if [] not in named and (left := set(every).difference(*named)):
+        raise NoVerdict(f"no job runs the harnesses of {', '.join(sorted(left))}")
+    yield from from_kani(kani(sys.argv[2:] or every))
 
 
 # The list, and the comparison.
@@ -685,7 +703,7 @@ def everywhere(directory, skipped=()):
 
 def of_no_job():
     """The sections of the list that no job compares with what it ran."""
-    comparing = re.compile(rf"campaigns\.py ({'|'.join(['verdict', *KINDS])})$", re.M)
+    comparing = re.compile(rf"campaigns\.py ({'|'.join(['verdict', *KINDS])}( bitmagnet-[a-z-]+)*)$", re.M)
     compared = {job[1] for file in WORKFLOWS.glob("*.yml") for job in re.finditer(
         r"(?ms)^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:$|\Z)", file.read_text())
         if comparing.search(job[2])}
@@ -752,6 +770,8 @@ def main():
         job = this_job() if "driver" in kinds else None
         wanted = expected(*kinds, job=job) | {
             name: ended for name, ended in expected("tool").items() if name in tools}
+        if command == "harnesses" and (crates := sys.argv[2:]):
+            wanted = {name: ended for name, ended in wanted.items() if name in tools or crate_of(name) in crates}
         job = job or next(job for job, lines in sections(LIST.read_text()).items()
                           if any(line.startswith(f"{kinds[0]} ") for line in lines))
         return compare(job, wanted, results, broken)

@@ -985,15 +985,30 @@ harness bitmagnet_bloom::proofs::test_and_add_answers_like_test_and_leaves_what_
 harness bitmagnet_bloom::proofs::test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero          2 covers, any_cell_of for bloom_index, take_one_from_the_run for decrement_adjacent, held for get_cell, name_of for hash_kernel, hold for set_cell
 harness bitmagnet_bloom::proofs::writing_a_cell_changes_its_bits_and_no_others                         3 covers
 
+harness bitmagnet_dht::compact::proofs::a_list_with_a_part_of_an_entry_is_an_error              3 covers
+harness bitmagnet_dht::compact::proofs::a_node_of_ipv4_in_a_list_of_ipv6_is_an_error            2 covers
+harness bitmagnet_dht::compact::proofs::a_node_of_ipv6_in_a_list_of_ipv4_is_an_error            2 covers
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv4_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv6_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::an_id_is_40_lowercase_hexadecimal_digits_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::an_ipv4_address_is_written_as_specified_and_read_back   1 covers
 harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_as_specified_and_read_back   1 covers
+harness bitmagnet_dht::compact::proofs::each_id_of_a_list_is_read_from_its_place                3 covers
+harness bitmagnet_dht::compact::proofs::each_ipv4_node_of_a_list_is_read_from_its_place         3 covers
+harness bitmagnet_dht::compact::proofs::each_ipv6_node_of_a_list_is_read_from_its_place         3 covers
 harness bitmagnet_dht::compact::proofs::only_40_lowercase_hexadecimal_digits_are_an_id          3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_20_bytes_are_ids                        3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_26_or_38_bytes_are_nodes                3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_6_or_18_bytes_are_addresses             4 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_read_as_specified                       2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_written_as_specified                    2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified                2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified             2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
+
+harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
+harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
 
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
