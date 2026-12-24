@@ -418,6 +418,14 @@ fn found_before() -> Vec<(&'static str, Scenario)> {
         ("a star is no word", films(), without_a_word("*")),
         ("a quote is no word", films(), without_a_word("\"")),
         (
+            "a time frame can be longer than Go's durations",
+            vec![Torrent::plain("a", Files::Unknown)],
+            Search {
+                published_at: Some("300y"),
+                ..Search::default()
+            },
+        ),
+        (
             "a source can be called null",
             vec![Torrent::plain("a", Files::Unknown).with_sources(&[2, 3])],
             Search {
