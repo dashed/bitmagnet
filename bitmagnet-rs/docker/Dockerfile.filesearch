@@ -30,12 +30,15 @@ RUN apt-get update \
 # the same.
 #
 # Cargo keeps DuckDB's sources in a folder with a hash in its name, which differs between the two
-# builds. So the compiler gets to see them under a name that stays.
+# builds. So the compiler gets to see them under a name that stays. One of DuckDB's headers has the time
+# of the compile in a constant that nothing uses. ccache would take that for another source, so the
+# time stays the same too.
 COPY --chmod=755 <<'EOF' /usr/local/bin/c++-for-cargo
 #!/bin/bash
 [[ $CARGO_MANIFEST_LINKS == duckdb && " $* " == *" -c "* ]] || exec c++ "$@"
 ln -sn "$OUT_DIR" /duckdb 2>/dev/null
 [[ $(readlink /duckdb) == "$OUT_DIR" ]] || { echo "DuckDB is compiled twice in this build" >&2; exit 1; }
+export SOURCE_DATE_EPOCH=0
 exec ccache c++ "${@//"$OUT_DIR"//duckdb}"
 EOF
 # The real build starts this where ccache has nothing for it. Compiling DuckDB again would only be slow,
