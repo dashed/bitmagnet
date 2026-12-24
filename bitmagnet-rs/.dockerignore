@@ -1,11 +1,14 @@
 # Keep the Docker build context small and the layer cache stable.
-# The builder only needs Cargo manifests, the lockfile, crates/ and proto/.
+# The builder only needs Cargo manifests, the lockfile, crates/, proto/, and the
+# script that compiles them in layers.
 target/
 **/target/
 .git/
 .gitignore
 .github/
 docs/
-docker/
+docker/*
+!docker/layers.py
+!docker/workspace.py
 *.md
 .dockerignore

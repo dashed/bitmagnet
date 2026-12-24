@@ -7,7 +7,7 @@
 A pull request is checked out as a merge, so its changes are those against the merge's first
 parent. Everywhere else, and whenever something is unclear, every image is built.
 
-What an image is made of stands in its Dockerfile: the packages behind `cargo build -p`, and what
+What an image is made of stands in its Dockerfile: the packages that layers.py builds, and what
 `COPY` takes from outside of `bitmagnet-rs`. Of the files that all images share, only the part
 counts that this one uses: of `Cargo.toml` and `Cargo.lock` its dependencies, and of the workflow
 the job that builds it. That the lock file fits to all manifests is checked by the clippy job.
@@ -18,83 +18,29 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-RUST = ROOT / "bitmagnet-rs"
+from workspace import RUST, Parts, named
+
+ROOT = RUST.parent
 WORKFLOW = ".github/workflows/rust.yml"
 MANIFEST = "bitmagnet-rs/Cargo.toml"
 LOCK = "bitmagnet-rs/Cargo.lock"
 
 
-def crates():
-    """The crates of the workspace: their directory, and the packages that each needs."""
-    found = {}
-    for file in RUST.glob("crates/*/Cargo.toml"):
-        manifest = tomllib.loads(file.read_text())
-        # Dependencies of tests do not get into an image.
-        tables = [manifest, *manifest.get("target", {}).values()]
-        needs = {spec.get("package", name) if isinstance(spec, dict) else name
-                 for table in tables for kind in ("dependencies", "build-dependencies")
-                 for name, spec in table.get(kind, {}).items()}
-        found[manifest["package"]["name"]] = file.parent.name, needs
-    return found
-
-
 class Image:
-    def __init__(self, name, workspace):
+    def __init__(self, name):
         self.name = name
         text = (RUST / f"docker/Dockerfile.{name}").read_text()
         commands = re.sub(r"\\\n", " ", re.sub(r"(?m)^\s*#.*\n", "", text))
-        todo = [package for line in re.findall(r"cargo build[^\n]*", commands)
-                for package in re.findall(r"(?:-p|--package)[ =](\S+)", line)]
-        if not todo:
+        packages = [package for line in re.findall(r"layers\.py skeleton[^\n]*", commands)
+                    for package in named(line)]
+        if not packages:
             raise SystemExit(f"the Dockerfile of {name} names no package")
-        # The crates of the workspace that are in it, and all packages that these name.
-        self.crates, self.needs = {}, set()
-        while todo:
-            package = todo.pop()
-            if package in workspace and package not in self.crates:
-                self.crates[package], needs = workspace[package]
-                self.needs |= needs
-                todo += needs
+        self.parts = Parts(packages)
+        self.directories = {directory for directory, _ in self.parts.crates.values()}
         self.copied = {path.removeprefix("./").rstrip("/")
                        for line in re.findall(r"(?m)^COPY +(?!--from)(.*)$", commands)
                        for path in line.split()[:-1]} - {".", "", "bitmagnet-rs"}
-
-    def manifest(self, text):
-        """What the manifest of the workspace says for this image."""
-        manifest = tomllib.loads(text)
-        workspace = manifest["workspace"]
-        workspace.pop("members")
-        # An alias can stand for another package, so it stays.
-        workspace["dependencies"] = {
-            name: spec for name, spec in workspace.get("dependencies", {}).items()
-            if name in self.needs or isinstance(spec, dict) and "package" in spec}
-        return manifest
-
-    def locked(self, text):
-        """All packages from elsewhere that are in it, with their versions."""
-        packages = {}
-        for package in tomllib.loads(text)["package"]:
-            packages.setdefault(package["name"], []).append(package)
-        # An entry is a name, with the version if the file has more than one. For a crate of the
-        # workspace it also lists what only the tests use.
-        todo = [entry for crate in self.crates for package in packages.get(crate, [])
-                for entry in package.get("dependencies", []) if entry.split()[0] in self.needs]
-        seen, used = set(), set()
-        while todo:
-            entry = todo.pop()
-            if entry in seen:
-                continue
-            seen.add(entry)
-            name, *version = entry.split()
-            for package in packages[name]:
-                if "source" in package and version[:1] in ([], [package["version"]]):
-                    used.add((name, package["version"], package["source"], package.get("checksum")))
-                    todo += package.get("dependencies", [])
-        return used
 
     def job(self, text):
         """The part of the workflow that builds it."""
@@ -108,24 +54,25 @@ class Image:
         """`before` and `after` read a file as it was, and as it is now."""
         if any(file == path or file.startswith(path + "/") for path in self.copied):
             return True
-        part = {WORKFLOW: self.job, MANIFEST: self.manifest, LOCK: self.locked}.get(file)
+        part = {WORKFLOW: self.job, MANIFEST: self.parts.manifest,
+                LOCK: self.parts.locked}.get(file)
         if part:
             return part(before(file)) != part(after(file))
         parts = file.split("/")
         if parts[0] != "bitmagnet-rs" or file.endswith(".md"):
             return False
         if parts[1] == "docker":
-            return parts[2] in (f"Dockerfile.{self.name}", f"Dockerfile.{self.name}.dockerignore")
+            return parts[2] in (f"Dockerfile.{self.name}", f"Dockerfile.{self.name}.dockerignore",
+                                "layers.py", "workspace.py")
         if parts[1] == "crates":
-            return parts[2] in self.crates.values()
+            return parts[2] in self.directories
         return True
 
 
 def to_build(images, files, before, after):
-    workspace = crates()
     build = []
     for image in images:
-        why = [file for file in files if Image(image, workspace).is_changed_by(file, before, after)]
+        why = [file for file in files if Image(image).is_changed_by(file, before, after)]
         print(f"{image}: " + (f"build, because of {len(why)} files such as {why[0]}" if why
                               else "nothing that it is made of has changed"), file=sys.stderr)
         if why:
@@ -164,6 +111,8 @@ CONTROLS = [
     ("bitmagnet-rs/rust-toolchain.toml", None, ALL),
     ("bitmagnet-rs/docker/Dockerfile.search", None, ["search"]),
     ("bitmagnet-rs/docker/Dockerfile.graphql.dockerignore", None, ["graphql"]),
+    ("bitmagnet-rs/docker/layers.py", None, ALL),
+    ("bitmagnet-rs/docker/changed.py", None, []),
     ("bitmagnet-rs/README.md", None, []),
     ("internal/classifier/classifier.core.yml", None, ["graphql", *WORKERS]),
     ("internal/importer/importer.go", None, []),

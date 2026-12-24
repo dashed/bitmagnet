@@ -8,20 +8,29 @@
 # is linked against matches the runtime image.
 
 # ---- builder ----------------------------------------------------------------
-FROM rust:1.95-slim-bookworm AS builder
+FROM rust:1.95-slim-bookworm AS toolchain
 
 # protoc is required by the bitmagnet-proto build script (tonic-prost-build).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && apt-get install -y --no-install-recommends protobuf-compiler python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 
-# Copy the whole workspace; .dockerignore keeps target/ and VCS noise out.
+# The dependencies get a layer of their own, which only they can change: see layers.py.
+FROM toolchain AS skeleton
 COPY . .
+RUN docker/layers.py skeleton /skeleton -p bitmagnet-search
 
-# Build only the search sidecar, in release mode.
-RUN cargo build --release -p bitmagnet-search
+FROM toolchain AS dependencies
+COPY --from=skeleton /skeleton ./
+RUN docker/layers.py dependencies
+
+FROM dependencies AS builder
+# The whole workspace; .dockerignore keeps target/ and VCS noise out.
+COPY . .
+RUN docker/layers.py build /out \
+      bitmagnet-search backfill bitmagnet-pathsearch bitmagnet-pathsearch-backfill
 
 # ---- runtime ----------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
@@ -32,13 +41,13 @@ RUN groupadd --system --gid 65532 bitmagnet \
     && mkdir -p /var/lib/bitmagnet/search /var/lib/bitmagnet/pathsearch \
     && chown -R 65532:65532 /var/lib/bitmagnet
 
-COPY --from=builder /build/target/release/bitmagnet-search /usr/local/bin/bitmagnet-search
+COPY --from=builder /out/bitmagnet-search /usr/local/bin/bitmagnet-search
 # Main-search backfill bin (src/bin/backfill.rs auto-discovers as `backfill`);
 # shipped as bitmagnet-backfill — the k8s backfill Job's entrypoint. Was the
 # long-standing P3-plan prereq that never landed (caught by the first real Job).
-COPY --from=builder /build/target/release/backfill /usr/local/bin/bitmagnet-backfill
-COPY --from=builder /build/target/release/bitmagnet-pathsearch /usr/local/bin/bitmagnet-pathsearch
-COPY --from=builder /build/target/release/bitmagnet-pathsearch-backfill /usr/local/bin/bitmagnet-pathsearch-backfill
+COPY --from=builder /out/backfill /usr/local/bin/bitmagnet-backfill
+COPY --from=builder /out/bitmagnet-pathsearch /usr/local/bin/bitmagnet-pathsearch
+COPY --from=builder /out/bitmagnet-pathsearch-backfill /usr/local/bin/bitmagnet-pathsearch-backfill
 
 # Listen on all interfaces inside the container; the index dirs live under
 # /var/lib/bitmagnet, which the orchestrator backs with a persistent volume

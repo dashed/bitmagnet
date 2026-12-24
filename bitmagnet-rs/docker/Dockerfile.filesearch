@@ -14,27 +14,33 @@
 # only a C++ stdlib.
 
 # ---- builder ----------------------------------------------------------------
-FROM rust:1.95-slim-bookworm AS builder
+FROM rust:1.95-slim-bookworm AS toolchain
 
 # protobuf-compiler: bitmagnet-proto build script (tonic-prost-build).
 # build-essential + cmake: the duckdb crate's `bundled` feature compiles the
 # libduckdb C++ amalgamation from source (needs a C++17 toolchain + cmake).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        protobuf-compiler build-essential cmake \
+        protobuf-compiler build-essential cmake python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 
-# Copy the whole workspace; .dockerignore keeps target/ and VCS noise out.
+# The dependencies get a layer of their own, which only they can change: see layers.py.
+FROM toolchain AS skeleton
 COPY . .
+RUN docker/layers.py skeleton /skeleton \
+      -p bitmagnet-parquet --features bitmagnet-parquet/duckdb-sort \
+      -p bitmagnet-filesearch --features bitmagnet-filesearch/duckdb-engine
 
-# Build the export/refresh CLI (no DuckDB) + the sidecar server (real DuckDB
-# engine via the bundled libduckdb compile). Release mode.
-# duckdb-sort: the spilling external (extension, size) sort of the base fact
-# (--sort external) embeds DuckDB in the parquet CLI too.
-RUN cargo build --release -p bitmagnet-parquet --features duckdb-sort \
-    && cargo build --release -p bitmagnet-filesearch --features duckdb-engine
+FROM toolchain AS dependencies
+COPY --from=skeleton /skeleton ./
+RUN docker/layers.py dependencies
+
+FROM dependencies AS builder
+# The whole workspace; .dockerignore keeps target/ and VCS noise out.
+COPY . .
+RUN docker/layers.py build /out bitmagnet-filesearch bitmagnet-parquet bitmagnet-parity
 
 # ---- runtime ----------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
@@ -49,11 +55,11 @@ RUN apt-get update \
     && mkdir -p /var/lib/bitmagnet/filesearch \
     && chown -R 65532:65532 /var/lib/bitmagnet
 
-COPY --from=builder /build/target/release/bitmagnet-filesearch /usr/local/bin/bitmagnet-filesearch
-COPY --from=builder /build/target/release/bitmagnet-parquet    /usr/local/bin/bitmagnet-parquet
+COPY --from=builder /out/bitmagnet-filesearch /usr/local/bin/bitmagnet-filesearch
+COPY --from=builder /out/bitmagnet-parquet    /usr/local/bin/bitmagnet-parquet
 # G1/G2 gate harness (parity battery over two generation roots) — tiny, and
 # having it in the serving image means gates always run the exact deployed code.
-COPY --from=builder /build/target/release/bitmagnet-parity     /usr/local/bin/bitmagnet-parity
+COPY --from=builder /out/bitmagnet-parity     /usr/local/bin/bitmagnet-parity
 
 # Serve on all interfaces inside the container; generations live on a volume
 # (immutable read-only generations + `current` pointer, atomic-swapped by the
