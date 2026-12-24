@@ -122,6 +122,8 @@ model lost_replies::takes_success_for_silence                             ok
 
 model index_follow::pages                                                 ok
 model index_follow::one_torrent                                           ok
+model index_follow::a_power_cut                                           ok
+model index_follow::bug_skips_the_sync                                    invariant State::the_watermark_is_true
 model index_follow::bug_refuses_a_large_window                            property State::the_index_catches_up
 model index_follow::bug_cuts_a_large_window                               invariant State::the_watermark_is_true
 model index_follow::bug_pages_by_time                                     invariant State::the_watermark_is_true
@@ -135,6 +137,8 @@ model index_follow::path_index                                            ok
 model index_follow::driven                                                ok
 model index_follow::driven_longer                                         ok
 model index_follow::driven_path                                           ok
+model index_follow::driven_cuts                                           ok
+model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
 # everystate, for each configuration of a chart
@@ -165,6 +169,7 @@ chart import_close/owner_without_faults                         ok
 
 chart index_follow/IndexFollow                                  ok
 chart index_follow/bug_goes_on_after_an_error                   invariant WatermarkIsTrue
+chart index_follow/bug_never_cleans_up                          liveness Drains
 chart index_follow/bug_refuses_a_large_window                   liveness Drains
 chart index_follow/bug_saves_first                              invariant WatermarkIsTrue
 chart index_follow/bug_skips_a_spoiled_watermark                invariant WatermarkIsTrue
@@ -224,8 +229,11 @@ driver lost_replies::believes_a_reply                             diverges
 driver index_follow::main_follower                                ok in 40 runs
 driver index_follow::main_follower_longer                         ok in 40 runs
 driver index_follow::path_follower                                ok in 40 runs
+driver index_follow::main_follower_power_cuts                     ok in 40 runs
+driver index_follow::path_follower_power_cuts                     ok in 40 runs
 driver index_follow::before_a_large_window_is_refused             refused_enabled
 driver index_follow::before_a_classification_is_ignored           diverges
+driver index_follow::before_the_sync_is_skipped                   diverges
 driver index_follow::bug_saves_first                              diverges
 driver index_follow::bug_keeps_dead_documents                     diverges
 driver index_follow::bug_short_lag                                diverges
@@ -366,6 +374,9 @@ test httpserver.test::TestADisconnectEndsTheImport                              
 test follow_pg::cases::the_path_index_passes_as_many_deletions_as_its_limit_and_more  ok
 test follow_pg::cases::a_commit_later_than_the_lag_is_missed_until_a_rewind           ok
 test follow_pg::cases::a_deletion_pruned_before_it_is_read_needs_a_new_index          ok
+test follow_pg::cases::a_failed_sync_is_a_failed_commit                               ok
+test follow_pg::cases::a_power_cut_takes_back_nothing_that_the_watermark_covers       ok
+test follow_pg::cases::interrupted_commits_do_not_stop_the_follower                   ok
 test follow_pg::cases::a_backfill_hands_over_to_the_follower                          ok
 test follow_pg::cases::a_spoiled_watermark_stops_the_start                            ok
 test follow_pg::histories::every_history_ends_in_a_clean_rebuild                      ok

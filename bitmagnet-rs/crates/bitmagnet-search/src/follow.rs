@@ -58,6 +58,7 @@ use crate::pathsearch::watermark::{current_epoch, read_watermark, write_watermar
 use crate::proto::TorrentDocument;
 use crate::server::{SearchServer, TorrentDocumentReplacement};
 use crate::transform::build_document;
+use crate::writer::OnDisk;
 
 pub const DEFAULT_FOLLOW_INTERVAL_SECS: u64 = 15;
 pub const DEFAULT_CARVE_LAG_SECS: i64 = 30;
@@ -132,7 +133,7 @@ pub fn resolve_watermark_file(index_path: &Path, explicit: Option<&Path>) -> Pat
 const BACKFILL_OVERLAP_SECS: i64 = 3600;
 
 /// Give an index that a backfill has built the watermark that is true of it, and say
-/// whether there is one.
+/// whether there is one. `_last_commit` shows that the index is on disk before that.
 ///
 /// Only a backfill that began at `started_at` with no documents, and read every row
 /// since, knows that it has every earlier change. One that was limited or resumed
@@ -146,6 +147,7 @@ pub fn seed_watermark(
     started_at: i64,
     from_nothing: bool,
     read_every_row: bool,
+    _last_commit: &OnDisk,
 ) -> anyhow::Result<bool> {
     let is_whole = from_nothing && read_every_row;
     if is_whole {
@@ -589,16 +591,22 @@ mod tests {
         seed_watermark, window_has_backlog, Checkpoint, FollowWindow, BACKFILL_OVERLAP_SECS,
     };
     use crate::pathsearch::watermark::read_watermark;
+    use crate::writer::commit;
 
     #[test]
     fn only_a_whole_backfill_from_nothing_seeds_a_watermark() {
         let dir = tempfile::tempdir().expect("a directory");
         let file = dir.path().join("watermark");
+        let index = tantivy::Index::create_in_ram(crate::schema::build_schema());
+        let on_disk = commit(&mut crate::index::writer(&index).unwrap()).unwrap();
+        let seed = |from_nothing, read_every_row| {
+            seed_watermark(&file, 1_700_000_000, from_nothing, read_every_row, &on_disk).unwrap()
+        };
         for (from_nothing, read_every_row) in [(false, false), (true, false), (false, true)] {
-            assert!(!seed_watermark(&file, 1_700_000_000, from_nothing, read_every_row).unwrap());
+            assert!(!seed(from_nothing, read_every_row));
             assert_eq!(read_watermark(&file).unwrap(), None);
         }
-        assert!(seed_watermark(&file, 1_700_000_000, true, true).unwrap());
+        assert!(seed(true, true));
         let seeded = 1_700_000_000 - BACKFILL_OVERLAP_SECS;
         assert_eq!(read_watermark(&file).unwrap(), Some(seeded));
     }
