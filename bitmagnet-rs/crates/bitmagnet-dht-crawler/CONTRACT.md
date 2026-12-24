@@ -320,48 +320,66 @@ transaction execution.
 
 ### Owned torrent-persistence worker
 
-`DhtPersistTorrentWorker` consumes the unique torrent-persistence receiver and
-owns one sequential pipeline through an injected `DhtTorrentV2Lookup`, the pure
-planner, an injected atomic `DhtTorrentBatchWriter`, and the typed scrape input.
-Its default raw batch limit is 1,000, its first-item-relative flush interval is
-60 seconds, and its sorted unique v2 lookup chunk limit is 1,000. EOF flushes a
-final partial batch and returns `InputClosed`; unlike Go's detached generic
-batcher, no separate output buffer or task is created.
+`DhtPersistTorrentWorker` is a stage of the crawler like the others: `stage.rs`
+owns its queue, its batches, its stop and the counts of requests and scrapes. A
+batch goes to work at 1,000 requests, 60 seconds after its first one, or when
+nobody can send any more. One batch is at work at a time. Unlike Go's generic
+batcher, there is no separate output buffer.
 
-The lookup returns raw `(full v2, primary)` rows because the database v2 index
-is not unique. Each call is nonempty, sorted, unique, sequential, and bounded.
-Successful earlier chunks survive the first later lookup error, later chunks
-are skipped, and planning proceeds fail-open without retry. Duplicate stored
-rows are deterministically collapsed to the lexicographically smallest primary,
-an explicit Rust hardening over Go's unspecified final-map-row winner. A
-foreign returned key invalidates and discards its whole chunk so collaborator
-output cannot reserve unrelated planner state.
+The stage itself has three steps:
 
-Every completed nonempty raw batch reaches exactly one writer call, including
-an empty transaction plan after all projections fail. `Ok(())` is the only
-outcome that permits deterministic input-order scrape fanout. `Rejected`
-proves that no writer-eligible effect committed; `OutcomeUnknown` preserves a
-none-or-whole atomicity claim without choosing which occurred. The worker neither
-calls again nor fans out after either error, and both remain local to their batch.
-Whether a plan is tried more than once is up to the writer. A closed scrape
-route returns and counts each exact unsent request while later candidates and
-batches continue.
+1. **Lookup.** It asks which v2 hashes of the batch the database has, in calls
+   of up to 1,000 sorted hashes without repeats. The v2 index of the database is
+   not unique, so one hash can have several rows. The smallest info hash counts
+   then, while Go takes the row that happens to come last. After an error, or an
+   answer with a hash that nobody asked for, that answer is thrown away and the
+   remaining calls are left out. What is not known counts as new.
+2. **Write.** Each batch gets one call of the writer, also when no torrent of it
+   can be saved. Whether a plan is tried more than once is up to the writer.
+3. **Scrape.** Once the writer has said that the batch is saved, its torrents go
+   on to the next stage, in the order in which they came. After any other answer
+   none does. If the next stage has ended, that is counted, and the batches
+   after it are saved all the same.
 
-Shutdown is biased over intake, the batch deadline, lookup, writer completion,
-and scrape sends. It closes and drains queued input; distinguishes pre-plan
-drops, an abandoned writer future and the scrapes it never made eligible, and
-post-success scrape abandonment; and does not turn cancellation into a
-collaborator outcome. Separate saturating ledgers conserve dequeued versus
-planned inputs, planner dispositions, writer calls, projected write outcomes,
-scrape candidates, lookup calls, and lookup keys. Confirmed persisted counts
-are planned torrent records in successful writer calls, not PostgreSQL rows
-affected.
+`batch_write.rs` has what the writer's answer means, for this stage and the one
+that saves sources. `Rejected` says that nothing of the batch is saved,
+`OutcomeUnknown` that all of it is, or nothing. A stage can't scrape without a
+confirmed save, as the plan gives out its scrapes only for a `Saved`, which only
+that module makes. It can't count wrong either: the number of torrents comes from
+the books of the stage. PostgreSQL's answers become these two in one place,
+`pg_save.rs`.
 
-The worker itself injects both collaborators and executes no SQL. It does not
-construct a pool, choose timestamp authority, insert queue jobs, execute a
-classifier or scrape worker, export metrics, retry, provide exactly-once
-delivery, spawn or supervise itself, or claim live database or production
-readiness.
+When the time is up, everything is dropped where it waits, and counted by what was
+known by then:
+
+| Where the batch was | Its torrents count as |
+| --- | --- |
+| filling up, or being looked up | `shutdown_preplan_dropped` |
+| being written | `shutdown_write_abandoned`: they may be saved or not |
+| saved, waiting for room at the scrapes | `projected_persisted`. Only the scrapes that are left count as `shutdown_scrape_abandoned` |
+
+Every request that was dequeued ends in one of these counters:
+
+```text
+dequeued
+  = planner_v2_dropped
+  + planner_primary_dropped
+  + planner_projection_failed
+  + projected_persisted
+  + writer_rejected_projected
+  + writer_outcome_unknown_projected
+  + shutdown_preplan_dropped
+  + shutdown_write_abandoned
+
+writer_calls
+  = writer_successes
+  + writer_rejections
+  + writer_outcomes_unknown
+  + shutdown_writer_calls_abandoned
+```
+
+These hold once the stage has ended. `projected_persisted` counts torrents in
+batches that were confirmed, and not rows that PostgreSQL has changed.
 
 ### PostgreSQL torrent full-v2 lookup
 
@@ -556,8 +574,8 @@ cancels that future and classifies its unique projected records as
 writer that completed with an explicitly unknown outcome because dropping a
 future cannot establish what a remote backend did.
 
-`DhtSourceBatchWriteError::Rejected` proves that no writer-eligible effect from
-the batch committed. `OutcomeUnknown` preserves atomic no-proper-subset
+`DhtBatchWriteError::Rejected` proves that no writer-eligible effect from the
+batch committed. `OutcomeUnknown` preserves atomic no-proper-subset
 semantics but means none or all eligible effects may have committed, for
 example when a remote `COMMIT` succeeds before its acknowledgement is lost.
 `Ok(())` confirms completion of the whole-batch decision or transaction. A

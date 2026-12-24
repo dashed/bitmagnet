@@ -6,6 +6,9 @@
 #
 # Both fail if a function of a crate is not in its translation, but for the one that crates.txt names.
 #
+# A translation counts only once Lean has compiled it, as `campaigns.py proofs` does. Aeneas can report success
+# for code that Lean refuses, and --check only compares.
+#
 # Needs `tools.sh translator`.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"

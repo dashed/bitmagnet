@@ -28,6 +28,7 @@ const FIELDS: &[&str] = &[
     "dropped",
     "ended",
     "unsure",
+    "saved",
     "torrents",
     "sources",
     "stopped",

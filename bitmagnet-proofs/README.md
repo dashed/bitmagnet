@@ -3,10 +3,11 @@
 The theorems here are about the Rust code itself. [Charon and Aeneas](https://github.com/AeneasVerif/aeneas) turn
 a crate of `bitmagnet-rs` into Lean, and official Lean checks what is proven about the result. In
 [`bitmagnet-lean`](../bitmagnet-lean) it is different: there the definitions are written by hand, and tests
-compare them with the code.
+compare them with the code. `BatchPlan` uses one of those definitions as its specification.
 
 | Crate                    | Promise                                                                                      | Folder                                                                |
 | ------------------------ | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `bitmagnet-batch-plan`   | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                |
 | `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))             |
 | `bitmagnet-stage-ledger` | The books of a crawler stage show what became of each item and each result                   | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage)) |
 
@@ -40,6 +41,11 @@ name and not translate.
 3. `./translate.sh` writes `Translated.lean`. If Aeneas can't translate something, write it more plainly in Rust.
    Never edit the translation. The script fails if a function of the crate is not in it. One public function that
    Aeneas can't translate may be named in `crates.txt`, if all it does is call another one that is translated.
+   A translation counts only once Lean has compiled it: Aeneas can report success for code that Lean refuses.
+   It did so for `ended: self.ended || count < page_size` in a struct literal. A small function of its own for
+   the expression helped.
+   A function of the standard library also needs a theorem in Aeneas's library, or nothing can be proven about
+   its result.
 4. `Spec.lean`, `Proof/` and `Promises.lean` are written by hand. Each file is a Lean module: `module`,
    `public import`, `@[expose] public section`. A plain `import Aeneas` needs several times the memory.
 5. Each theorem of `Promises.lean` that is not `private` gets a line in `campaigns.txt`, under `[proofs]`.
@@ -61,6 +67,50 @@ name and not translate.
 - Everything around a translated crate: locks, tasks, sockets, the database, and the code that calls it.
 - Time and memory. Lean's model of Rust has no stack and no allocator.
 - Whether `Spec.lean` says the right thing. It is short, so that a person can read it.
+
+## The batch planner
+
+The specification is [`BatchPlan.lean`](../bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean) of `bitmagnet-lean`:
+what one page does to a chunk. `Spec.lean` adds the loops around it, which ask a database for one page after the
+other. The database is a function that may give any answer to any question.
+
+The translated functions do what these definitions do, for every input and without a panic: `new`,
+`wants_a_page`, `page` and `finish` each by itself, and `every_history` for the whole loop, from any state of a
+chunk. _B_ is the page size and _C_ the chunk size.
+
+| Promise                                                                                                         | Theorems                                                      |
+| --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| 1. A page is taken exactly if it has at most _B_ torrents and ascends from the chunk's last one.                | `page_is_taken_iff`                                           |
+| 2. A page that is taken becomes one plan with exactly its torrents, at priority 4 without the APIs and 10 else. | `page_becomes_one_plan`                                       |
+| 3. A chunk ends after at most max(1, _C_) pages, whatever the database answers, for sizes of 0 too.             | `chunk_ends`                                                  |
+| 4. No torrent is planned twice, and the next chunk starts right after the last one.                             | `chunk_ascends`, `next_chunk_starts_after_the_last_torrent`   |
+| 5. A chunk has at most _C + B − 1_ torrents, and its count is true.                                             | `chunk_is_bounded`, `chunk_counts_its_torrents`               |
+| 6. A selection that doesn't change goes through as a whole: the batch ends, each torrent once, in order.        | `batch_goes_through`, `a_database_can_answer_so`              |
+| 7. Hashes are compared by their first different byte, as numbers from 0 to 255.                                 | `the_first_different_byte_decides`, `each_hash_has_its_bytes` |
+
+1 and 6 are there so that a planner that refuses everything would not pass. 4 and 5 need both sizes above 0. The
+handler refuses a message with a size of 0.
+
+**Left out of the translation:** the derived `Debug` of the crate's types. No function that is translated calls
+it.
+
+**Bounds and assumptions:**
+
+- **The loops are written by hand**, `runChunk` and `runBatch` in `Proof/Run.lean`. In Rust they are in
+  `batch_handler.rs`, with the database between two pages, and in the queue. Only the functions of the crate are
+  translated.
+- **`BatchPlanner` is not translated.** It turns a plan into a job, with its JSON, and adds the job for the next
+  chunk. `tests/lean_batch_planner.rs` compares it with the definition, and `drive-batch-worker.sh` drives the
+  real worker.
+- **PostgreSQL orders `bytea` as in 7.** That is tested, not proven: `tests/batch_selection_pg.rs` gives the real
+  planner pages of the real function, with hashes that differ in each of the 20 places.
+- The assumptions about the table are in [`bitmagnet-lean`](../bitmagnet-lean/README.md#the-batch-planner): a
+  table that changes meanwhile, and a hash of zeros.
+
+**Planted bugs:** three mistakes in the definition, with the right Rust code, each stop a proof. One takes a hash
+that is equal to the last one (`ascend_spec`), one ends a chunk at a full page (`page_spec`), and one wants a page
+too many (`wants_a_page_spec`). Bugs in the Rust code have not been tried yet, so the matrix doesn't count these
+proofs.
 
 ## The routing tree
 
@@ -88,6 +138,48 @@ something that is missing.
 - At most `usize::MAX` calls after `new`. With more, a count could overflow, on paper.
 - `bitmagnet-dht` wraps the crate and converts its own type for an ID. That is not translated. Tests with the
   recorded answers of Go go through it.
+
+### Planted bugs
+
+Proofs that accept any code would be worth nothing. So each of these bugs was put into `src/lib.rs`, one at a
+time. The crate was translated again, and Lean checked all proofs against that translation. An unmodified copy
+went the same way, and all of it passes.
+
+A proof that breaks says where, and not which promise is false: another way to write the same function can
+break a proof too. So each crate also ran 20,000 random histories against `Spec.lean` written out in Rust. The
+unmodified copy gave no wrong answer. Of the others, the last column has the first one.
+
+| Bug in the Rust code                                             | Proof that stops, at the changed step | Promises without a proof      | First wrong answer                    |
+| ---------------------------------------------------------------- | ------------------------------------- | ----------------------------- | ------------------------------------- |
+| A drop leaves the cached count of a branch as it was             | `remove_spec`                         | drop                          | the count is wrong                    |
+| A branch whose last member is in the second child stays a branch | `remove_spec`                         | drop                          | the rule of admission                 |
+| A drop leaves the count of the bucket as it was                  | `drop_spec`                           | drop                          | an ID with room is refused            |
+| `put` doesn't look whether the ID is a member                    | `put_spec`                            | put                           | it is not called a member, or a panic |
+| The origin is not refused, and goes into the last bucket         | `put_spec`                            | put                           | the origin gets in                    |
+| A bucket takes one more than its capacity                        | `put_spec`                            | put                           | the rule of admission                 |
+| A refused ID still raises the count of its bucket                | `put_spec`                            | put                           | an ID with room is refused            |
+| `put` refuses every ID that is not a member                      | `put_spec`                            | put                           | an ID with room is refused            |
+| A leaf counts by its distance, and not by the rule of Go         | `leaf_closer_spec`                    | put                           | the rule of admission                 |
+| The comparison with a leaf starts one bit too late               | `closer_spec`                         | put                           | the rule of admission                 |
+| `contains` stays one level behind after the first branch         | `contains_spec`                       | put, `contains_is_membership` | a member is not found                 |
+| `closest` asks the second child for the whole limit              | `closest_spec`                        | `closest`                     | more than the limit                   |
+| `closest` starts with the branch away from the target            | `closest_spec`                        | `closest`                     | not the first ones                    |
+
+- **put** stands for `every_history`, `put_adds_or_changes_nothing`, `admission_rule`, `origin_never_gets_in` and
+  `gets_in_while_there_is_room`. All five rest on one lemma, `put_spec`, and fall together. Only the histories
+  say which of them is false.
+- **drop** stands for `every_history` and `drop_removes_exactly`. `count_is_true` keeps its proof even if a drop
+  leaves a wrong count: it speaks of a tree that stands for a set, and after such a drop nothing says any more
+  that the tree does.
+- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`.
+
+A call of the derived `Debug` in `put` tests no promise: Aeneas already refuses to translate it.
+
+Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
+room for one more than its capacity.
+
+CI doesn't run these again. For another crate do both, the proofs and the histories. If a planted bug makes a
+function disappear, Lean only complains about a missing name. Plant it in another way then.
 
 ## The books of a crawler stage
 

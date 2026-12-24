@@ -45,7 +45,7 @@ use tokio::time::{sleep_until, Instant};
 
 use crate::{
     DhtMetaInfoRequest, DhtPersistSourceReceiver, DhtPersistSourceRequest,
-    DhtRequestMetaInfoReceiver,
+    DhtPersistTorrentReceiver, DhtPersistTorrentRequest, DhtRequestMetaInfoReceiver,
 };
 
 /// What a stage does with what it takes. [`run`] does the rest.
@@ -183,6 +183,7 @@ queues! {
     DhtGetPeersReceiver => DhtInfoHashTriageRequest,
     DhtScrapeReceiver => DhtInfoHashTriageRequest,
     DhtRequestMetaInfoReceiver => DhtMetaInfoRequest,
+    DhtPersistTorrentReceiver => DhtPersistTorrentRequest,
     DhtPersistSourceReceiver => DhtPersistSourceRequest,
 }
 
@@ -291,6 +292,13 @@ impl<F> Held<F> {
     pub(crate) fn found(&mut self, result: F) {
         self.step(Ledger::find);
         self.waiting.push_back(result);
+    }
+
+    /// How many items are not [`Self::done`].
+    pub(crate) fn items(&self) -> usize {
+        self.entry
+            .as_ref()
+            .map_or(0, |entry| as_usize(entry.items()))
     }
 
     /// There is nothing more to do for so many of the items.
