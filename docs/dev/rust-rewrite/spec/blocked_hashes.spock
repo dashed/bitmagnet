@@ -6,6 +6,12 @@
 // are PostgreSQL's: the row of a torrent that is being deleted, and the advisory lock that Go and
 // Rust take before they read the filter to change it.
 //
+// The filter is here the set of hashes that were added to it. The real one ages slowly: each
+// addition lowers a few of its cells, so that a hash can be forgotten after very many others.
+// stable_filter.spock has that. It happens in each of these designs, and in Go.
+// What the rules are about is lost at once instead: a hash that never gets to the filter, or that
+// someone else overwrites there.
+//
 // delete_jobs.spock has jobs of several torrents, and lost_replies.spock each commit of a job.
 // Left out: a crawler that has asked about a hash and saves its torrent much later.
 //
@@ -25,6 +31,8 @@ const JOB_ASKS: Bool;
 // The crawler asks the database each time. Go's asks a copy of the filter, and reads it again every
 // 5 minutes.
 const CRAWLER_ASKS: Bool;
+// The filter can forget any hash at any time. The real one does it with age.
+const FORGETS: Bool;
 const MAX_RETRIES: Nat;
 // How often someone else writes a torrent or the crawler finds one, and how often something breaks.
 const CHANGES: Nat;
@@ -60,6 +68,8 @@ type Mistake =
     | ReadsAsItWaits
     // It takes the filter's lock before it has the torrent's row.
     | TakesTheFilterFirst
+    // A job that has waited too long for the filter is left alone until the process restarts.
+    | LeavesItForGood
     // Every deletion is refused.
     | DeletesNothing
 
@@ -100,6 +110,8 @@ struct State {
     at: Map<Process, At>,
     memory: Map<Process, Set<Torrent>>,
     rows: Set<Torrent>,
+    // The jobs that a process leaves alone for now, because it has waited too long for the filter.
+    left_alone: Map<Process, Set<Torrent>>,
     filter: Set<Torrent>,
     // What Go's crawler has read of the filter.
     copy: Set<Torrent>,
@@ -122,6 +134,7 @@ impl State {
             at: {p -> Idle for p: Process},
             memory: {p -> {} for p: Process},
             rows: {},
+            left_alone: {p -> {} for p: Process},
             filter: {},
             copy: {},
             changes: 0,
@@ -229,6 +242,7 @@ impl State {
     // A process takes a job and reads its torrent.
     action read(self, p: Process, t: Torrent) -> State {
         require self.at[p] == Idle
+        && !(t in self.left_alone[p])
         && all q: Process {
             !self.works_on(q, t)
         };
@@ -269,11 +283,11 @@ impl State {
     }
 
     // It begins the transaction that deletes the torrent, or gives the job back if the torrent is
-    // no longer what it read. Go does not look.
+    // no longer what it read, or gone. Go does not look.
     action delete(self, p: Process) -> State {
         require let Read { t, is_stale } = self.at[p];
         require self.is_free(t) && !self.makes(p, TakesTheFilterFirst);
-        if is_stale && self.torrent[t] != Gone && !(p in GO) {
+        if (is_stale || self.torrent[t] == Gone) && !(p in GO) {
             self.moves(p, Idle)
         } else {
             self.remembers(p, t).moves(p, Deleting { t })
@@ -312,6 +326,27 @@ impl State {
                 require false;
                 self
             },
+        }
+    }
+
+    // Someone has had the filter's lock for too long. The transaction rolls back, and the job is as it
+    // was before, with all its retries. Go waits without a limit.
+    action gives_up_waiting(self, p: Process) -> State {
+        require let Deleting { t } = self.at[p];
+        require self.keeps(p) == Filter && !self.filter_is_free();
+        let left = self.moves(p, Idle);
+        Self {
+            ..left,
+            left_alone: self.left_alone.update(p, self.left_alone[p] | {t}),
+        }
+    }
+
+    // After a while it tries again.
+    action tries_again(self, p: Process) -> State {
+        require self.left_alone[p] != {} && !self.makes(p, LeavesItForGood);
+        Self {
+            ..self,
+            left_alone: self.left_alone.update(p, {}),
         }
     }
 
@@ -486,6 +521,7 @@ impl State {
         Self {
             ..left,
             memory: self.memory.update(p, {}),
+            left_alone: self.left_alone.update(p, {}),
         }
     }
 
@@ -532,6 +568,14 @@ impl State {
         }
     }
 
+    action forget(self, t: Torrent) -> State {
+        require FORGETS && t in self.filter && self.filter_is_free();
+        Self {
+            ..self,
+            filter: self.filter - {t},
+        }
+    }
+
     // What a process does if nothing goes wrong.
     action work(self, p: Process) -> State {
         any {
@@ -543,6 +587,8 @@ impl State {
             self.commit(p),
             self.settle(p),
             self.flush(p),
+            self.gives_up_waiting(p),
+            self.tries_again(p),
         }
     }
 
@@ -555,6 +601,7 @@ impl State {
                 self.kill(p),
             },
             any t: Torrent {
+                self.forget(t),
                 self.crawl(t),
                 any kind in {Banned, Plain} {
                     self.import(t, kind)
@@ -564,8 +611,15 @@ impl State {
         }
     }
 
-    // Whoever writes the filter keeps what the others have written, Go's hashes too.
-    fn nothing_leaves_the_filter(self, next: State) -> Bool {
+    // Only the classifier deletes here, and only what it has just found to be banned.
+    fn no_good_torrent_is_deleted(self, next: State) -> Bool {
+        all t: Torrent {
+            self.torrent[t] != Plain || next.torrent[t] != Gone
+        }
+    }
+
+    // Whoever writes the filter adds to it, and keeps what the others have added, Go too.
+    fn no_write_undoes_another(self, next: State) -> Bool {
         self.filter <= next.filter
     }
 
@@ -659,6 +713,7 @@ model writes_the_filter {
     const MISTAKE = NoMistake;
     const JOB_ASKS = true;
     const CRAWLER_ASKS = true;
+    const FORGETS = false;
     const MAX_RETRIES = 2;
     const CHANGES = 1;
     const FAULTS = 2;
@@ -672,7 +727,10 @@ model writes_the_filter {
         State::processed_means_deleted,
         State::no_deadlock,
     ];
-    step_properties = [State::nothing_leaves_the_filter];
+    step_properties = [
+        State::no_write_undoes_another,
+        State::no_good_torrent_is_deleted,
+    ];
     symmetry = [
         Torrent,
         Process,
@@ -691,6 +749,30 @@ model writes_the_filter_and_ends {
         },
     ];
     symmetry = [];
+}
+
+// If the filter has forgotten the hash, a job that runs again takes its torrent for a missing one. That
+// costs its retries and ends as failed. Nothing good is deleted or blocked, and nothing hangs.
+model a_wrong_no_only_costs_work {
+    ..writes_the_filter;
+    const FORGETS = true;
+    invariants = [
+        State::blocks_only_what_is_gone,
+        State::processed_means_deleted,
+        State::no_deadlock,
+    ];
+    step_properties = [State::no_good_torrent_is_deleted];
+}
+
+model a_wrong_no_ends {
+    ..writes_the_filter_and_ends;
+    const FORGETS = true;
+}
+
+model known_limit_a_forgotten_hash_fails_its_job {
+    ..a_wrong_no_only_costs_work;
+    invariants = [State::no_deleted_torrent_fails];
+    expect = invariant(State::no_deleted_torrent_fails);
 }
 
 // A small table, or a job in queue_jobs. The transaction that deletes a torrent inserts a row, and a
@@ -713,6 +795,7 @@ model keeps_rows_and_ends {
 // whatever has a hash by the time of its flush. Its own deletions are not counted.
 model writes_the_filter_beside_go {
     ..writes_the_filter;
+    step_properties = [State::no_write_undoes_another];
     type Process = {rust, go};
     const GO = {go};
     invariants = [
@@ -809,7 +892,7 @@ model bug_reads_the_filter_as_it_waits_for_go {
     ..writes_the_filter_beside_go;
     const MISTAKE = ReadsAsItWaits;
     const FAULTS = 0;
-    expect = step_property(State::nothing_leaves_the_filter);
+    expect = step_property(State::no_write_undoes_another);
 }
 
 // Go's flush has deleted the torrent and waits for the filter, whose lock waits for the torrent.
@@ -818,6 +901,15 @@ model bug_takes_the_filter_before_the_torrent {
     const MISTAKE = TakesTheFilterFirst;
     const FAULTS = 0;
     expect = invariant(State::no_deadlock);
+}
+
+// The other process has the filter for a while. Both give up on the same job in turn, and then nobody
+// takes it.
+model bug_a_job_is_left_alone_for_good {
+    ..writes_the_filter_and_ends;
+    const MISTAKE = LeavesItForGood;
+    const FAULTS = 0;
+    expect = property(State::jobs_end);
 }
 
 model bug_a_job_does_not_ask {

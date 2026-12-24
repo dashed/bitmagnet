@@ -29,9 +29,11 @@ use sqlx::PgPool;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+mod filter;
 mod pg;
 mod versions;
 
+pub use filter::{blocked, delete_and_block, BlockError};
 pub use versions::{delete_unchanged, input_versions, still_there, DeleteTarget, InputVersion};
 
 /// Validate one persisted Go-production `blocked_torrents` stable Bloom filter.

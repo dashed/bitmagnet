@@ -24,6 +24,8 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes, if the transaction that deletes the torrent also writes the hash. **No today.** See [below](#where-a-blocked-hash-is-kept) |
 | `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Go's flush can still take two torrents in another order. See [below](#where-a-blocked-hash-is-kept) |
+| `shared_filter.spock` | Can real processes, ours and Go's, delete and block side by side without undoing each other's work or waiting for each other? | Yes, also if they are killed. **Go deletes later what it reported as failed.** See [below](#where-a-blocked-hash-is-kept) |
+| `stable_filter.spock` | Is a blocked hash found in the filter from then on? | **No.** The filter has a fixed size and forgets. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
@@ -70,6 +72,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
+| Blocked hashes | `bitmagnet-blocking`, `bitmagnet-bloom`, and Go's `internal/blocking` | `shared_filter.spock`, filters in `bitmagnet-bloom` | `drive-shared-filter.sh`, `shared_filter_drive.rs`, `filter_pg.rs`, `partial.rs` | `campaigns.py drivers`, `cargo test --test filter_pg`, `cargo test -p bitmagnet-bloom` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its three programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
@@ -431,6 +434,14 @@ The URL names a migrated database that nothing else is connected to. The driver 
 
 When the classifier deletes a torrent, its hash goes into a filter, so that the crawler does not save
 the torrent again. Go and Rust share the filter, which is one large object of 25 MB.
+
+The filter ages slowly, and so it forgets. It has a fixed size, and each hash that is added lowers a few
+cells of others. Three later additions that hit the same cell of a hash are enough, as
+`stable_filter.spock` shows, and tests with the real filters of Go and Rust. By calculation, a filter of
+this size no longer finds one hash in fifteen after a million others. Time alone changes nothing. No
+design below changes the ageing. They differ in whether a hash gets to the filter, and whether another
+writer undoes it there.
+
 `blocked_hashes.spock` compares where the hash can be until then
 ([#34](https://github.com/dashed/bitmagnet/issues/34)):
 
@@ -458,9 +469,22 @@ What each needs is shown by a `bug_` model:
   several torrents, which ours take in the order of their hashes.
 - A flush removes only the rows that it has read, in the transaction that writes the filter. It
   leaves out what has come back, and something has to start it.
+- Whoever has waited too long for the filter leaves the job as it was, and takes it again after a
+  while. If it left the job alone for good, nobody would do it.
+
+`shared_filter.spock` takes the design that was chosen, the filter at once, to real processes: two of
+ours, or one of ours and Go's manager. `drive-shared-filter.sh` starts them, stops each transaction in
+its commit, and kills processes with `SIGKILL`. After each step it compares who waits for what, which
+torrents there are and what is blocked, as PostgreSQL has them. Ours is broken on purpose in four
+tests: it reads the filter before it waits, takes the filter before the torrents, deletes later what
+it has reported as failed, or refuses.
 
 Go stays as it is. Its own deletions can still be forgotten, and a job that Go takes over after Rust
-has deleted its torrent still fails.
+has deleted its torrent still fails. If it reports that a deletion failed, it keeps the hash in memory
+and deletes the torrent with the next one.
+
+A torrent that is saved in the moment in which its hash is blocked stays, though it is blocked. Whoever
+saves a torrent does not ask the filter in the same transaction.
 
 ## The worker's loop
 

@@ -144,6 +144,9 @@ model lost_replies::takes_success_for_silence                             ok
 
 model blocked_hashes::writes_the_filter                                   ok
 model blocked_hashes::writes_the_filter_and_ends                          ok
+model blocked_hashes::a_wrong_no_only_costs_work                          ok
+model blocked_hashes::a_wrong_no_ends                                     ok
+model blocked_hashes::known_limit_a_forgotten_hash_fails_its_job          invariant State::no_deleted_torrent_fails
 model blocked_hashes::keeps_rows                                          ok
 model blocked_hashes::keeps_rows_and_ends                                 ok
 model blocked_hashes::writes_the_filter_beside_go                         ok
@@ -158,7 +161,7 @@ model blocked_hashes::bug_blocks_after_it_has_deleted                     invari
 model blocked_hashes::bug_writes_the_filter_without_the_lock              invariant State::no_hash_is_forgotten
 model blocked_hashes::bug_writes_the_filter_without_the_lock_beside_go    invariant State::no_hash_is_forgotten
 model blocked_hashes::bug_reads_the_filter_as_it_waits                    invariant State::no_hash_is_forgotten
-model blocked_hashes::bug_reads_the_filter_as_it_waits_for_go             step_property State::nothing_leaves_the_filter
+model blocked_hashes::bug_reads_the_filter_as_it_waits_for_go             step_property State::no_write_undoes_another
 model blocked_hashes::bug_takes_the_filter_before_the_torrent             invariant State::no_deadlock
 model blocked_hashes::bug_a_job_does_not_ask                              invariant State::no_deleted_torrent_fails
 model blocked_hashes::bug_deletes_nothing                                 invariant State::processed_means_deleted
@@ -169,6 +172,7 @@ model blocked_hashes::bug_a_flush_clears_what_came_meanwhile              invari
 model blocked_hashes::bug_a_flush_blocks_what_came_back                   invariant State::blocks_only_what_is_gone
 model blocked_hashes::bug_two_flushes_without_the_lock                    invariant State::no_hash_is_forgotten
 model blocked_hashes::bug_nothing_flushes                                 property State::every_hash_reaches_the_filter
+model blocked_hashes::bug_a_job_is_left_alone_for_good                    property State::jobs_end
 
 model deletion_locks::ours                                                ok
 model deletion_locks::one_torrent_beside_go                               ok
@@ -176,6 +180,15 @@ model deletion_locks::known_limit_go_has_an_order_of_its_own              deadlo
 model deletion_locks::bug_rows_in_any_order                               deadlock
 model deletion_locks::bug_the_filter_before_a_torrent                     deadlock
 model deletion_locks::bug_the_filter_before_a_torrent_beside_go           deadlock
+
+model stable_filter::stable_filter                                        ok
+model stable_filter::known_limit_a_hash_that_was_added_is_forgotten       invariant State::a_hash_that_was_added_is_found
+model stable_filter::bug_a_writer_undoes_another                          invariant State::everyones_additions_are_there
+
+model shared_filter::shared_filter                                        ok
+model shared_filter::shared_by_two_of_ours                                ok
+model shared_filter::known_limit_go_deletes_later_what_failed             invariant State::what_failed_is_left_alone
+model shared_filter::known_limit_a_torrent_is_saved_while_it_is_blocked   step_property State::what_was_blocked_is_gone
 
 model index_follow::pages                                                 ok
 model index_follow::one_torrent                                           ok
@@ -298,6 +311,14 @@ driver delete_jobs::looks_twice                                   diverges
 driver delete_jobs::spares_what_came_back                         diverges
 driver delete_jobs::blocks_only_what_is_gone                      diverges
 driver delete_jobs::does_flush                                    diverges
+
+driver shared_filter::ours_and_go                                 ok in 30 runs
+driver shared_filter::two_of_ours                                 ok in 30 runs
+driver shared_filter::known_limit_go_really_deletes_later_what_failed  invariant(State::what_failed_is_left_alone)
+driver shared_filter::bug_reads_before_the_wait                   diverges
+driver shared_filter::bug_takes_the_filter_first                  diverges
+driver shared_filter::bug_keeps_what_failed                       diverges
+driver shared_filter::bug_refuses_everything                      refused_enabled before its first step
 
 driver lost_replies::real_worker                                  ok in 54 runs
 driver lost_replies::real_worker_after_a_lost_flush               ok in 54 runs
@@ -428,6 +449,15 @@ test reader::a_campaign_without_runs_fails                                      
 test reader::a_campaign_that_misses_a_step_fails                                      ok
 
 test recorded::the_reader_agrees_with_the_binary_on_the_recorded_runs                 ok
+
+test filter_pg::deletes_and_blocks_at_once                                            ok
+test filter_pg::makes_the_first_filter                                                ok
+test filter_pg::many_at_once_make_one_filter_and_lose_nothing                         ok
+test filter_pg::a_failed_deletion_is_forgotten                                        ok
+test filter_pg::known_limit_the_manager_deletes_later_what_failed                     ok
+test filter_pg::a_damaged_filter_stops_everything                                     ok
+test filter_pg::a_lock_that_stays_taken_ends_the_wait                                 ok
+test filter_pg::keeps_what_was_written_during_the_wait                                ok
 
 test observer_pg::overlapping_transactions_are_in_commit_order                        ok
 test observer_pg::what_was_rolled_back_is_counted_and_not_committed                   ok
