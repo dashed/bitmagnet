@@ -94,6 +94,12 @@ func TestABatchThatMeetsActiveJobs(t *testing.T) {
 	b.request(t, time.Now())
 	require.Equal(t, b.hashes, b.waiting(t))
 
+	var due []string
+	require.NoError(t, b.db.Raw(
+		`SELECT payload->'InfoHashes'->>0 FROM queue_jobs WHERE queue = 'process_torrent' ORDER BY run_after`,
+	).Scan(&due).Error)
+	require.Equal(t, b.hashes, due, "in the order of the plan")
+
 	// Two are processed, one has failed and waits for its retry, and a worker has the last one.
 	require.NoError(t, b.db.Exec(
 		`UPDATE queue_jobs SET status = CASE payload->'InfoHashes'->>0
@@ -129,10 +135,11 @@ func TestABatchThatMeetsItsOwnJobs(t *testing.T) {
 	b := newBatches(t, "bitmagnet_batch_handler_redo_test")
 	cutoff := time.Now()
 
-	b.request(t, cutoff)
-	require.EqualValues(t, 5, b.count(t, `true`), "four pages and the next chunk")
-	b.request(t, cutoff)
-	require.EqualValues(t, 5, b.count(t, `true`))
+	for range 2 {
+		b.request(t, cutoff)
+		require.EqualValues(t, 4, b.count(t, `queue = 'process_torrent'`), "the pages")
+		require.EqualValues(t, 1, b.count(t, `queue = 'process_torrent_batch'`), "the next chunk")
+	}
 }
 
 // The last chunk is often empty, and then the batch ends without another job.
