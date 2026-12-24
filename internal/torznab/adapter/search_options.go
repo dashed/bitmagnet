@@ -58,8 +58,7 @@ func searchRequestToQueryOptions(r torznab.SearchRequest) ([]query.Option, error
 
 	categories := torznab.ChooseCategories(r.Cats)
 
-	var catsCriteria []query.Criteria
-
+	catsCriteria := make([]query.Criteria, 0, len(categories.IDs))
 	for _, cat := range categories.IDs {
 		catsCriteria = append(catsCriteria, query.And(categoryCriteria(r.Type, cat)...))
 	}
