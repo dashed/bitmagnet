@@ -423,8 +423,11 @@ impl Worker {
         }
         self.failures += 1;
         if let Some(job) = self.batch_jobs().await?.get(&row) {
-            ensure!(!job.due, "a failed job is due again at once");
+            ensure!(!job.due_at_once, "a failed job is due again at once");
         }
+        // Its retry is due in a few seconds, and the worker polls by itself: not before spock
+        // names it.
+        self.make_due(PROCESS_TORRENT_BATCH, None).await?;
         Ok(true)
     }
 
@@ -703,14 +706,15 @@ struct Job {
     ran_at: Option<String>,
     whole: String,
     active: bool,
-    due: bool,
+    /// Its last run left it due. Asked of the row, not of the clock, which goes on meanwhile.
+    due_at_once: bool,
     /// The runs that failed so far. The table counts retries, and starts one after the first.
     failures: i64,
 }
 
 const JOBS: &str = "\
 SELECT id, fingerprint, status::text, payload::text, priority, ran_at::text, retries::bigint, \
-       to_jsonb(queue_jobs)::text AS whole, run_after <= clock_timestamp() AS due \
+       to_jsonb(queue_jobs)::text AS whole, coalesce(run_after <= ran_at, false) AS due_at_once \
 FROM queue_jobs WHERE queue = $1";
 
 impl Job {
@@ -724,7 +728,7 @@ impl Job {
             priority: row.try_get("priority")?,
             ran_at: row.try_get("ran_at")?,
             whole: row.try_get("whole")?,
-            due: row.try_get("due")?,
+            due_at_once: row.try_get("due_at_once")?,
             active: status == "pending" || status == "retry",
             failures: if status == "retry" { retries + 1 } else { 0 },
             status,
