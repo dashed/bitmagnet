@@ -68,19 +68,16 @@ pub use tmdb_requests::{register_tmdb_request_metrics, CountingTransport};
 pub use worker::{
     register_blocking_failure_metrics, register_progress_metrics, register_sole_metrics,
     register_worker_metrics, FlushError, ProcessTorrentWorker, ProcessTorrentWorkerConfig,
-    ProgressMetrics, ShutdownFlushError, SoleMetrics, DEFAULT_ABSTAIN_COOLOFF,
-    DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT, DEFAULT_LIVENESS_SLACK,
-    DEFAULT_MAX_EXCLUDED, DEFAULT_SHUTDOWN_GRACE, JOB_DURATION_BUCKETS,
+    ProgressMetrics, ShutdownFlushError, SoleMetrics, DEFAULT_LIVENESS_SLACK,
 };
 pub use writer_load::{load_writer_torrents, WriterLoadError, WriterLoadedTorrent};
 pub use writer_plan::{
     compose_writer_plan, load_writer_plan, persist_writer_plan, validate_supported_params,
-    CarveReason, PersistWriterPlanError, PersistWriterPlanReceipt, RetryPublishReceipt,
-    RetryPublisher, WriterFailureCause, WriterFailures, WriterPlan, WriterPlanError,
+    PersistWriterPlanError, PersistWriterPlanReceipt, RetryPublishReceipt, RetryPublisher,
+    WriterFailures, WriterPlan, WriterPlanError,
 };
 pub use writer_projection::{
-    project_torrent_persistence, project_unattached_persistence, TorrentSnapshot,
-    TorrentSourceSnapshot, WriterProjectionError,
+    project_unattached_persistence, TorrentSnapshot, TorrentSourceSnapshot, WriterProjectionError,
 };
 
 /// A torrent after the processor's read/hydration step.
@@ -276,7 +273,7 @@ impl Materializer {
     /// Whether this materializer has a live resolver, and so supports the
     /// explicit flags-on subset.
     #[must_use]
-    pub fn is_live(&self) -> bool {
+    pub(crate) fn is_live(&self) -> bool {
         self.runtime.is_some()
     }
 

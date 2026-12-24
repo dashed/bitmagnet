@@ -65,7 +65,7 @@ impl GoTime {
         &self.0
     }
 
-    pub fn parsed(&self) -> Result<DateTime<FixedOffset>, chrono::ParseError> {
+    pub(crate) fn parsed(&self) -> Result<DateTime<FixedOffset>, chrono::ParseError> {
         DateTime::parse_from_rfc3339(&self.0)
     }
 }
@@ -284,7 +284,7 @@ pub fn process_torrent_batch_job(
 
 /// Default chunk size for blob migration (`DefaultChunkSize=2000`,
 /// `blobmigration/queue/message.go:28` + `handler.go:39`).
-pub const BLOB_MIGRATION_DEFAULT_CHUNK_SIZE: i64 = 2000;
+const BLOB_MIGRATION_DEFAULT_CHUNK_SIZE: i64 = 2000;
 
 /// `blob_migration` payload — `blobmigration/queue.MessageParams` (`:13-24`).
 /// **camelCase**. Only `infoHashLessOrEqual` has `omitempty`; the other four
@@ -308,7 +308,7 @@ pub struct BlobMigrationParams {
 }
 
 /// `blob_migration` queue name (`blobmigration/queue/message.go:5`).
-pub const BLOB_MIGRATION: &str = "blob_migration";
+const BLOB_MIGRATION: &str = "blob_migration";
 
 /// Build a `blob_migration` job. Mirrors `queue.NewQueueJob`: injects
 /// `ChunkSize=2000`, `NumRanges=1` (when zero) before marshaling, then

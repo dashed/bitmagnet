@@ -87,7 +87,7 @@ pub fn project_unattached_persistence(
 /// foreign-key components. Keeping the base vector as an explicit input lets
 /// the disconnected writer loader supply complete existing content and
 /// associations without changing the classifier's null resolver.
-pub fn project_torrent_persistence(
+pub(crate) fn project_torrent_persistence(
     row: &TorrentContentWrite,
     classifier_input: &ClassifierInput,
     torrent: TorrentSnapshot,

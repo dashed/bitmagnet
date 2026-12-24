@@ -15,11 +15,10 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use bitmagnet_queue::backoff::{backoff_seconds_with_jitter, envelope, JITTER_MODULUS};
-use bitmagnet_queue::message::{
+use bitmagnet_queue::{
     blob_migration_job, process_torrent_batch_job, process_torrent_job, BlobMigrationParams,
-    ProcessTorrentBatchParams, ProcessTorrentParams,
+    ProcessTorrentBatchParams, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
 };
-use bitmagnet_queue::{ProtocolId, QueueJob, QueueJobOptions};
 use serde_json::Value;
 
 fn fixtures(name: &str) -> Vec<Value> {

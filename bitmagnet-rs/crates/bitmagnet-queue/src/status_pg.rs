@@ -5,9 +5,8 @@ use sqlx::Row;
 
 use crate::{QueueJobStatus, QueuePgError, QueueStore};
 
-pub const QUEUE_JOBS_METRIC_NAME: &str = "bitmagnet_queue_jobs_total";
-pub const QUEUE_JOBS_METRIC_HELP: &str =
-    "Number of tasks enqueued; broken down by queue and status.";
+const QUEUE_JOBS_METRIC_NAME: &str = "bitmagnet_queue_jobs_total";
+const QUEUE_JOBS_METRIC_HELP: &str = "Number of tasks enqueued; broken down by queue and status.";
 
 /// One nonempty `process_torrent_batch` status group from the live queue table.
 #[derive(Debug, Clone, PartialEq, Eq)]

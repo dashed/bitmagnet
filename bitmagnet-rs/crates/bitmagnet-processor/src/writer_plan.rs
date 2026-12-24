@@ -25,18 +25,19 @@ use crate::supported_subset::{
     has_explicit_attach_flags_off, has_explicit_attach_flags_on, has_explicit_default_workflow,
     has_only_boolean_attach_flags, has_organic_workflow,
 };
+use crate::writer_projection::project_torrent_persistence;
 use crate::{
-    load_writer_torrents, project_torrent_persistence, resolved_workflow, BlockingManager,
-    BoxError, ContentPersistence, ContentPersistenceKey, InputVersion, MaterializeError,
-    Materializer, PersistError, TorrentContentPersistence, WriteSet, WriterLoadError,
-    WriterLoadedTorrent, WriterProjectionError,
+    load_writer_torrents, resolved_workflow, BlockingManager, BoxError, ContentPersistence,
+    ContentPersistenceKey, InputVersion, MaterializeError, Materializer, PersistError,
+    TorrentContentPersistence, WriteSet, WriterLoadError, WriterLoadedTorrent,
+    WriterProjectionError,
 };
 
 pub use bitmagnet_queue::ActiveJobInsertReceipt as RetryPublishReceipt;
 
 /// Why the queue's only consumer carved a loaded torrent out of its job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CarveReason {
+pub(crate) enum CarveReason {
     /// An explicit hint the writer cannot reproduce.
     Hint,
     /// Associations Go picks among by row order.
@@ -46,7 +47,7 @@ pub enum CarveReason {
 impl CarveReason {
     /// The reason's name, in a stored error and as a metric label.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Hint => "hint",
             Self::Ambiguous => "ambiguous",
@@ -56,7 +57,7 @@ impl CarveReason {
 
 /// One structured member of Go's ordered processor `errors.Join` ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WriterFailureCause {
+pub(crate) enum WriterFailureCause {
     /// One aggregate error for every requested torrent absent from the load,
     /// preserving request order and duplicate missing hashes for inspection.
     MissingHashes { info_hashes: Vec<String> },
@@ -96,8 +97,8 @@ pub struct WriterFailures {
 }
 
 impl WriterFailures {
-    #[must_use]
-    pub fn causes(&self) -> &[WriterFailureCause] {
+    #[cfg(test)]
+    pub(crate) fn causes(&self) -> &[WriterFailureCause] {
         &self.causes
     }
 
@@ -114,7 +115,7 @@ impl WriterFailures {
 
     /// The reason of each torrent carved out of the job, in order.
     #[must_use]
-    pub fn carved_reasons(&self) -> Vec<CarveReason> {
+    pub(crate) fn carved_reasons(&self) -> Vec<CarveReason> {
         self.causes
             .iter()
             .filter_map(|cause| match cause {
@@ -127,7 +128,7 @@ impl WriterFailures {
     /// Whether there are failures and every one is a carved torrent, so a
     /// retry would meet each of them again.
     #[must_use]
-    pub fn all_carved(&self) -> bool {
+    pub(crate) fn all_carved(&self) -> bool {
         !self.causes.is_empty()
             && self
                 .causes
@@ -211,13 +212,6 @@ impl WriterPlan {
     #[must_use]
     pub fn content_persistence(&self) -> &BTreeMap<ContentPersistenceKey, ContentPersistence> {
         &self.content_persistence
-    }
-
-    /// Borrow the classified version of each torrent in the write-set's
-    /// `delete_info_hashes`. The writer deletes no other version.
-    #[must_use]
-    pub fn delete_targets(&self) -> &BTreeMap<String, InputVersion> {
-        &self.delete_targets
     }
 
     /// Hashes that a persisting writer must republish before persisting successes.
@@ -1105,7 +1099,7 @@ impl WriterPlanError {
     /// What an abstain log names beyond the error text: the column or
     /// condition behind an [`Self::AttachHintUnsupported`], empty otherwise.
     #[must_use]
-    pub fn abstain_detail(&self) -> &'static str {
+    pub(crate) fn abstain_detail(&self) -> &'static str {
         match self {
             Self::AttachHintUnsupported { detail, .. } => detail,
             _ => "",
