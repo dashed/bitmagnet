@@ -116,19 +116,23 @@ class Image:
                     todo += package.get("dependencies", [])
         return used
 
-    def job(self, text):
-        """The part of the workflow that builds it."""
-        found = [job for job in re.split(r"(?m)^  (?=[a-z-]+:$)", text)
-                 if f"docker/Dockerfile.{self.name}\n" in job]
+    def jobs(self, text):
+        """The parts of the workflow that build it: one, or none in a workflow from before it."""
+        return [job for job in re.split(r"(?m)^  (?=[a-z-]+:$)", text)
+                if f"docker/Dockerfile.{self.name}\n" in job]
+
+    def job(self):
+        """The part that builds it now."""
+        found = self.jobs((ROOT / WORKFLOW).read_text())
         if len(found) != 1:
-            raise SystemExit(f"{len(found)} jobs build the image {self.name}")
+            raise SystemExit(f"{len(found)} jobs are for {self.name}")
         return found[0]
 
     def is_changed_by(self, file, before, after):
         """`before` and `after` read a file as it was, and as it is now."""
         if self.reads(file):
             return True
-        part = {WORKFLOW: self.job, MANIFEST: self.manifest, LOCK: self.locked}.get(file)
+        part = {WORKFLOW: self.jobs, MANIFEST: self.manifest, LOCK: self.locked}.get(file)
         if part:
             return part(before(file)) != part(after(file))
         parts = file.split("/")
@@ -146,7 +150,7 @@ class Tests(Image):
 
     def __init__(self, name, workspace):
         self.name = name
-        packages = re.findall(r"cargo test[^\n]* -p (\S+)", self.job((ROOT / WORKFLOW).read_text()))
+        packages = re.findall(r"cargo test[^\n]* -p (\S+)", self.job())
         if not packages:
             raise SystemExit(f"the job {name} names no package")
         # The tests of these packages need more, but those of what they need do not run.
@@ -154,11 +158,8 @@ class Tests(Image):
         self.crates, self.needs = everything_in([*packages, *for_tests], workspace)
         self.needs |= for_tests
 
-    def job(self, text):
-        found = re.findall(rf"(?ms)^  {self.name}:\n.*?(?=^  [a-z-]+:$|\Z)", text)
-        if len(found) != 1:
-            raise SystemExit(f"{len(found)} jobs are called {self.name}")
-        return found[0]
+    def jobs(self, text):
+        return re.findall(rf"(?ms)^  {self.name}:\n.*?(?=^  [a-z-]+:$|\Z)", text)
 
     def reads(self, file):
         return (not file.startswith("bitmagnet-rs/") and file != WORKFLOW
