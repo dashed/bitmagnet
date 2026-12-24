@@ -430,7 +430,8 @@ async fn facets_have_the_order_of_their_labels_and_unknown_at_the_end() {
             .map(|value| value["value"].clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(values("videoResolution"), ["V720p", "V1080p", Value::Null]);
+    let resolutions = [json!("V720p"), json!("V1080p"), Value::Null];
+    assert_eq!(values("videoResolution"), resolutions);
     // This is a tag that someone calls "null".
     assert_eq!(values("torrentTag"), ["a", "null", "z"]);
 }
