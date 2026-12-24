@@ -8,18 +8,18 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 
 /// Stands between a client and PostgreSQL, and can hold the server's answers.
-pub struct Proxy {
+pub(crate) struct Proxy {
     /// One permit for each answer that may pass.
     answers: Semaphore,
     /// Told when an answer has to wait.
-    pub holds: Notify,
+    pub(crate) holds: Notify,
 }
 
 impl Proxy {
     const OPEN: usize = 1 << 20;
 
     /// The proxy, and `options` changed to connect through it.
-    pub async fn start(options: PgConnectOptions) -> (Arc<Self>, PgConnectOptions) {
+    pub(crate) async fn start(options: PgConnectOptions) -> (Arc<Self>, PgConnectOptions) {
         let server = (options.get_host().to_owned(), options.get_port());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
         let port = listener.local_addr().expect("the proxy's address").port();
@@ -60,12 +60,12 @@ impl Proxy {
     }
 
     /// Let this many more answers pass, and hold the one after them.
-    pub fn hold_after(&self, answers: usize) {
+    pub(crate) fn hold_after(&self, answers: usize) {
         self.answers.forget_permits(Self::OPEN);
         self.answers.add_permits(answers);
     }
 
-    pub fn open(&self) {
+    pub(crate) fn open(&self) {
         self.answers.add_permits(Self::OPEN / 2);
     }
 }
