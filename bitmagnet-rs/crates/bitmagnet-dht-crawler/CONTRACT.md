@@ -345,13 +345,13 @@ The stage itself has three steps:
 `batch_write.rs` has what the writer's answer means, for this stage and the one
 that saves sources. The writer tries once, and says why that has failed:
 
-| Answer | What it means | What the stage does |
-| --- | --- | --- |
-| `Busy` | the batch is not to blame | tries the same again, without end |
-| `Rejected` | it has something that can't be saved | halves it. One item by itself is rejected |
-| `TooMuch` | it needs more time or memory than it gets | halves it. One item by itself is given up |
-| `Failed` | says little about the batch | tries the same again. After the third time it is halved, or rejected if it is one item |
-| `OutcomeUnknown` | all of it is saved, or nothing | as after `Failed`, but the batch stays whole and ends as unknown, whatever a later answer says |
+| Answer           | What it means                             | What the stage does                                                                            |
+| ---------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `Busy`           | the batch is not to blame                 | tries the same again, without end                                                              |
+| `Rejected`       | it has something that can't be saved      | halves it. One item by itself is rejected                                                      |
+| `TooMuch`        | it needs more time or memory than it gets | halves it. One item by itself is given up                                                      |
+| `Failed`         | says little about the batch               | tries the same again. After the third time it is halved, or rejected if it is one item         |
+| `OutcomeUnknown` | all of it is saved, or nothing            | as after `Failed`, but the batch stays whole and ends as unknown, whatever a later answer says |
 
 - **Before a torrent is given up that the database hasn't refused, the database
   has to save something else** (`can_save`). If it can't, the failure doesn't
@@ -372,12 +372,12 @@ the five above in one place, `pg_save.rs`.
 When the time is up, everything is dropped where it waits, and counted by what was
 known by then:
 
-| Where the batch was | Its torrents count as |
-| --- | --- |
-| filling up, or being looked up | `shutdown_preplan_dropped` |
-| being written, or waiting for the next try after an unknown outcome | `shutdown_write_abandoned`: they may be saved or not |
-| waiting for the next try | `shutdown_preplan_dropped` |
-| saved, waiting for room at the scrapes | `projected_persisted`. Only the scrapes that are left count as `shutdown_scrape_abandoned` |
+| Where the batch was                                                 | Its torrents count as                                                                      |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| filling up, or being looked up                                      | `shutdown_preplan_dropped`                                                                 |
+| being written, or waiting for the next try after an unknown outcome | `shutdown_write_abandoned`: they may be saved or not                                       |
+| waiting for the next try                                            | `shutdown_preplan_dropped`                                                                 |
+| saved, waiting for room at the scrapes                              | `projected_persisted`. Only the scrapes that are left count as `shutdown_scrape_abandoned` |
 
 Every request that was dequeued ends in one of these counters:
 
@@ -462,12 +462,12 @@ until the commit, and one that runs gets a copy.
 
 **What PostgreSQL's code says about the batch:**
 
-| Code | Answer |
-| --- | --- |
-| `22`, `23`, `54`: a value, a constraint, a row or an index entry that is too large | `Rejected` |
-| `53200`, `53400`: memory, temporary files | `TooMuch` |
-| `55P03`: a lock. `25`, `28`, `3D`, `42`, `53`, `57`: read-only, no right, no table, a full disk, a shutdown | `Busy` |
-| anything else, such as `40P01`, a deadlock | `Failed` |
+| Code                                                                                                        | Answer     |
+| ----------------------------------------------------------------------------------------------------------- | ---------- |
+| `22`, `23`, `54`: a value, a constraint, a row or an index entry that is too large                          | `Rejected` |
+| `53200`, `53400`, `57014`: memory, temporary files, time                                                    | `TooMuch`  |
+| `55P03`: a lock. `25`, `28`, `3D`, `42`, `53`, `57`: read-only, no right, no table, a full disk, a shutdown | `Busy`     |
+| anything else, such as `40P01`, a deadlock                                                                  | `Failed`   |
 
 No connection is `Busy`, and one that breaks is `Failed`.
 

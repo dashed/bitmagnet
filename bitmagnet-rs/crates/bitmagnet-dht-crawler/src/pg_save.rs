@@ -64,8 +64,8 @@ enum Says {
 /// By PostgreSQL's code for an error, or the class that it begins with.
 fn code_says(code: &str) -> Says {
     match code {
-        // Memory, and the limit for temporary files: a smaller batch needs less.
-        "53200" | "53400" => Says::TooMuch,
+        // Memory, the limit for temporary files, and the one for a statement: a smaller batch needs less.
+        "53200" | "53400" | "57014" => Says::TooMuch,
         // Somebody keeps a lock.
         "55P03" => Says::Busy,
         _ => match code.get(..2) {
@@ -237,7 +237,7 @@ mod tests {
     fn a_code_says_whether_the_batch_is_to_blame() {
         for (says, codes) in [
             (Says::Rejected, &["22001", "22021", "23505", "54000"][..]),
-            (Says::TooMuch, &["53200", "53400"]),
+            (Says::TooMuch, &["53200", "53400", "57014"]),
             (
                 Says::Busy,
                 &[
