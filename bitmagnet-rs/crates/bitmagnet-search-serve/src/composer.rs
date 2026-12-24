@@ -1123,8 +1123,9 @@ fn compare_matching_file(
         ),
         "seeders" => Some(
             left.torrent_content
+                .torrent_content
                 .seeders
-                .cmp(&right.torrent_content.seeders),
+                .cmp(&right.torrent_content.torrent_content.seeders),
         ),
         "published_at" => Some(
             left.torrent_content
@@ -2990,17 +2991,21 @@ mod tests {
     #[tokio::test]
     async fn file_rows_default_size_and_torrent_field_sorts_are_deterministic() {
         let mut missing = item_with_files(1, vec![file(0, "movie-missing.mkv", "mkv", 100)]);
-        missing.seeders = None;
+        // The numbers of the sources would give the opposite order.
+        missing.torrent_content.seeders = None;
+        missing.max_source_seeders = Some(100);
         missing.published_at = UnixMicros(10);
         missing.torrent_content_updated_at = UnixMicros(30);
         missing.dht_last_seen_at = None;
         let mut newest = item_with_files(2, vec![file(0, "movie-new.mkv", "mkv", 900)]);
-        newest.seeders = Some(19);
+        newest.torrent_content.seeders = Some(19);
+        newest.max_source_seeders = Some(1);
         newest.published_at = UnixMicros(30);
         newest.torrent_content_updated_at = UnixMicros(10);
         newest.dht_last_seen_at = Some(UnixMicros(30));
         let mut older = item_with_files(3, vec![file(0, "movie-old.mkv", "mkv", 500)]);
-        older.seeders = Some(8);
+        older.torrent_content.seeders = Some(8);
+        older.max_source_seeders = Some(50);
         older.published_at = UnixMicros(20);
         older.torrent_content_updated_at = UnixMicros(20);
         older.dht_last_seen_at = Some(UnixMicros(20));
