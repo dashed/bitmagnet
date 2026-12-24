@@ -61,13 +61,14 @@ const PULLS_FORWARD: Bool;
 type AtTheWrite =
 // The worker writes what it found, whatever has become of the torrent.
     | WritesBlindly
-    // It needs the torrent to be there.
+    // It needs the torrent to be there, as before #85.
     | NeedsTheTorrent
-    // It needs the one that it has read. Otherwise another job reads the new one.
+    // It needs what it has read: nobody has written the torrent or its content since. Otherwise it
+    // writes nothing, and a new job reads the torrent as it is now.
     | NeedsTheSame
 
-// There is one worker here, and for it the last two are both enough. Two can have jobs for the same
-// torrent at once. Then only the last is: stale_results.spock.
+// There is one worker here. If it is the only one that writes content, the last two are both enough
+// for it. Two can have jobs for the same torrent at once. Then only the last is: stale_results.spock.
 const WORKER: AtTheWrite;
 // Whether the crawler asks the filter of deleted torrents once more in the transaction that saves.
 const CRAWLER_LOOKS_AGAIN: Bool;
@@ -111,11 +112,12 @@ type Content =
 
 type Worker =
     | Idle
-    // It has claimed a job, and has read whether the torrent is there, which one it is, and its
-    // content.
-    | Working { found: Bool, which: Nat, read: Set<Content> }
-    // It has committed the content, and ends the job in a second transaction.
-    | Settling
+    // It has claimed a job, and has read whether the torrent is there, and its content. `changed`:
+    // someone has written what it read since.
+    | Working { found: Bool, read: Set<Content>, changed: Bool }
+    // It has committed what it had to write, and ends the job in a second transaction. If the
+    // torrent had changed, that one also puts it back: it adds a job that reads the torrent again.
+    | Settling { puts_back: Bool }
 
 struct State {
     torrent: Bool,
@@ -292,6 +294,7 @@ impl State {
             blocked: self.blocked || DELETES_AND_BLOCKS,
             tagged: false,
             contents: {},
+            worker: if self.torrent { self.after_a_change() } else { self.worker },
             deleted: true,
             undone: self.undone || (self.torrent && saw < self.imports),
             wanted: false,
@@ -358,12 +361,21 @@ impl State {
             ClassifiesItself => Self {
                 ..asked,
                 contents: {Unknown},
+                worker: self.after_a_change(),
                 wanted: false,
             },
         }
     }
 
     // ---- The worker
+
+    // What it is at after somebody else has written the torrent or its content.
+    fn after_a_change(self) -> Worker {
+        match self.worker {
+            Working { found, read, changed } => Working { found, read, changed: found },
+            _ => self.worker,
+        }
+    }
 
     // The next try of a job that failed has come.
     action wait_for_a_try(self, job: Nat) -> State {
@@ -380,25 +392,31 @@ impl State {
             ..self,
             waiting: self.waiting - {job},
             running: {job},
-            worker: Working { found: self.torrent, which: self.imports, read: self.contents },
+            worker: Working { found: self.torrent, read: self.contents, changed: false },
             wanted: false,
         }
     }
 
-    // It writes the content. If the torrent is gone, the job fails, and runs again later. If there is
-    // a newer one, another job comes in its place, and is due in seconds.
+    // It writes the content. If it had found no torrent, the job fails, and runs again later.
     action write(self) -> State {
-        require let Working { found, which, read } = self.worker;
-        if found && (self.torrent || WORKER == WritesBlindly) {
-            if WORKER == NeedsTheSame && which != self.imports {
-                self.give_the_job_back()
-            } else {
-                Self {
-                    ..self,
-                    torrent: true,
-                    contents: (self.contents - read) | {Film},
-                    worker: Settling,
-                }
+        require let Working { found, read, changed } = self.worker;
+        let writes = match WORKER {
+            WritesBlindly => found,
+            NeedsTheTorrent => found && self.torrent,
+            NeedsTheSame => found && !changed,
+        };
+        if writes {
+            Self {
+                ..self,
+                torrent: true,
+                contents: (self.contents - read) | {Film},
+                worker: Settling { puts_back: false },
+            }
+        } else if found && WORKER == NeedsTheSame {
+            // One that is gone needs nothing.
+            Self {
+                ..self,
+                worker: Settling { puts_back: self.torrent },
             }
         } else {
             self.fail_the_job()
@@ -407,7 +425,7 @@ impl State {
 
     // Something else goes wrong, for example the search for films.
     action fail(self) -> State {
-        require let Working { found, which, read } = self.worker;
+        require let Working { found, read, changed } = self.worker;
         require found && self.kills < KILLS;
         Self {
             ..self.fail_the_job(),
@@ -423,12 +441,16 @@ impl State {
     }
 
     action settle(self) -> State {
-        require self.worker == Settling;
-        Self {
+        require let Settling { puts_back } = self.worker;
+        let ended = Self {
             ..self,
             running: {},
             worker: Idle,
             half: self.half || self.running == {},
+        };
+        Self {
+            ..ended,
+            waiting: if puts_back { ended.with_a_job() } else { ended.waiting },
         }
     }
 
@@ -476,6 +498,7 @@ impl State {
                 found: false,
                 torrent: true,
                 waiting: self.with_a_job(),
+                worker: self.after_a_change(),
             }
         }
     }
@@ -704,15 +727,18 @@ model driven {
     const FINDS = 0;
 }
 
-// The seven changes as they were written after Go.
+// The seven changes as they were written after Go. The invariants that are left hold for them.
 model driven_as_before {
     ..driven;
     const PURGE = Waits;
     const REPROCESS = ClassifiesItself;
-    const WORKER = NeedsTheTorrent;
     const DELETES_WHAT_WAS_SEEN = false;
-    invariants = [State::one_content];
-    expect = invariant(State::one_content);
+    invariants = [
+        State::a_deleted_torrent_stays_away,
+        State::a_job_is_recorded_whole,
+        State::answers_are_true,
+        State::one_content,
+    ];
 }
 
 model purge_skips {
@@ -723,7 +749,6 @@ model purge_skips {
 model reprocess_queues {
     ..driven_as_before;
     const REPROCESS = IsHeldOrFollowed;
-    expect = ok;
 }
 
 model bug_a_worker_writes_blindly {
@@ -781,9 +806,12 @@ model before_a_purge_waits_for_the_worker {
     expect = invariant(State::nobody_waits_for_a_worker);
 }
 
+// Two that write content leave two rows. Since #85 the worker sees the other one's, and puts the
+// torrent back.
 model before_the_server_classifies_itself {
     ..changes;
     const REPROCESS = ClassifiesItself;
+    const WORKER = NeedsTheTorrent;
     expect = invariant(State::one_content);
 }
 

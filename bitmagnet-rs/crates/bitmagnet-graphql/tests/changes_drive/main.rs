@@ -10,7 +10,8 @@
 //! its connection. A job fails because the search for films does.
 //!
 //! What the state says is read from the database, from the gates and from the answers. The driver
-//! remembers what the worker has read and which torrent a user saw, as nobody else can see that.
+//! remembers what the worker has read, whether its write wrote anything, and which torrent a user
+//! saw, as nobody else can see that.
 //!
 //! Go's importer is not here. What it leaves in the database is written in its place.
 //!
@@ -44,8 +45,8 @@ use bitmagnet_graphql::schema::{
 use bitmagnet_model::{Content, ContentType, InfoHash};
 use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
 use bitmagnet_queue::{
-    fingerprint, process_torrent_job, AdmittedConsumeOutcome, ConsumeOutcome, ProcessTorrentParams,
-    ProtocolId, QueueJob, QueueJobOptions, QueueStore,
+    process_torrent_job, AdmittedConsumeOutcome, ConsumeOutcome, ProcessTorrentParams, ProtocolId,
+    QueueJob, QueueJobOptions, QueueStore,
 };
 use chrono::{DateTime, Utc};
 use drive::{Database, Drive};
@@ -123,6 +124,8 @@ struct Happened {
     an_import_was_deleted: bool,
     /// A reprocess met a job that waits for its next try.
     met_a_delayed_job: bool,
+    /// The worker put a torrent back that had changed.
+    put_back: bool,
 }
 
 impl Happened {
@@ -141,7 +144,8 @@ impl Happened {
                 && self.failed
                 && self.a_purge_waited
                 && self.an_import_was_deleted
-                && self.met_a_delayed_job,
+                && self.met_a_delayed_job
+                && self.put_back,
             "something did not come up: {self:?}"
         );
         Ok(())
@@ -475,8 +479,18 @@ struct Job {
     poll: Poll,
     /// What was there as it read.
     found: bool,
-    which: u32,
     read: BTreeSet<&'static str>,
+    version: Option<Version>,
+    /// Its write is over, and wrote nothing though the torrent was there.
+    puts_back: bool,
+}
+
+/// Which rows a torrent has in `torrents` and `torrent_contents`. PostgreSQL gives a row another
+/// number each time that someone writes it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+struct Version {
+    torrent: String,
+    contents: String,
 }
 
 /// The IDs of the active jobs, by number.
@@ -629,6 +643,16 @@ impl World {
         let there = "SELECT EXISTS (SELECT FROM torrents WHERE info_hash = decode($1, 'hex'))";
         let query = sqlx::query_scalar(there).bind(self.hash());
         Ok(query.fetch_one(&self.pool).await?)
+    }
+
+    /// `None` if the torrent is not there.
+    async fn version(&self) -> Result<Option<Version>> {
+        let query = sqlx::query_as(
+            "SELECT xmin::text AS torrent, coalesce((SELECT string_agg(id || c.xmin, ' ' ORDER BY id) \
+             FROM torrent_contents c WHERE c.info_hash = t.info_hash), '') AS contents \
+             FROM torrents t WHERE info_hash = decode($1, 'hex')",
+        );
+        Ok(query.bind(self.hash()).fetch_optional(&self.pool).await?)
     }
 
     async fn contents(&self) -> Result<BTreeSet<&'static str>> {
@@ -793,17 +817,17 @@ impl World {
         .bind(id)
         .execute(&self.pool)
         .await?;
-        let (found, read) = (self.is_there().await?, self.contents().await?);
+        let (version, read) = (self.version().await?, self.contents().await?);
         self.gate.hold(&[READS_THE_HINTS, SETTLES]);
         let worker = Arc::clone(&self.worker);
         let poll = async move { worker.run_once().await.map_err(|error| error.to_string()) };
         let poll = tokio::spawn(poll);
-        let which = self.imports;
         self.job = Some(Job {
             poll,
-            found,
-            which,
+            found: version.is_some(),
             read,
+            version,
+            puts_back: false,
         });
         self.run_to_a_stop().await?;
         for (id, run_after) in others {
@@ -833,11 +857,17 @@ impl World {
         if self.gate.held() != Some(READS_THE_HINTS) {
             return Ok(false);
         }
+        let before = self.version().await?;
         self.gate.pass();
         self.run_to_a_stop().await?;
         if self.gate.held().is_none() {
             self.has_failed().await?;
+            return Ok(true);
         }
+        let wrote = self.version().await? != before;
+        let job = self.job.as_mut().context("a job")?;
+        job.puts_back = before.is_some() && !wrote;
+        self.happened.put_back |= job.puts_back;
         Ok(true)
     }
 
@@ -897,13 +927,8 @@ impl World {
         }
         self.imports += 1;
         self.add_the_torrent().await?;
-        let jobs = self.jobs().await?;
-        let mut job = self.job()?;
-        if jobs.running.contains_key(&1) && jobs.waiting.is_empty() {
-            job.fingerprint = fingerprint(&job.queue, &format!("{}#2", job.payload));
-        }
         let store = QueueStore::new(self.pool.clone());
-        store.insert_job_idempotent(&job).await?;
+        store.ensure_jobs(&[self.job()?]).await?;
         Ok(true)
     }
 
@@ -926,10 +951,23 @@ impl World {
         self.gate.pass();
         let job = self.job.take().context("a job")?;
         let ended = tokio::time::timeout(TIMEOUT, job.poll).await;
-        match ended.context("the worker did not end the job")?? {
-            Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })) => Ok(true),
-            other => bail!("the job did not settle: {other:?}"),
+        match (
+            job.puts_back,
+            ended.context("the worker did not end the job")??,
+        ) {
+            (false, Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }))) => {}
+            // The new job is due in a few seconds, which the model takes for now.
+            (true, Ok(AdmittedConsumeOutcome::Split { .. })) => {
+                sqlx::query(
+                    "UPDATE queue_jobs SET run_after = now() WHERE status = 'pending' \
+                     AND run_after BETWEEN now() AND now() + interval '1 minute'",
+                )
+                .execute(&self.pool)
+                .await?;
+            }
+            (_, other) => bail!("the job did not settle: {other:?}"),
         }
+        Ok(true)
     }
 
     async fn lose_the_worker(&mut self) -> Result<bool> {
@@ -1032,9 +1070,10 @@ impl Drive for World {
         let worker = match (&self.job, self.gate.held()) {
             (None, None) => json!("Idle"),
             (Some(job), Some(READS_THE_HINTS)) => {
-                json!({ "Working": { "found": job.found, "which": job.which, "read": job.read } })
+                let changed = job.found && self.version().await? != job.version;
+                json!({ "Working": { "found": job.found, "read": job.read, "changed": changed } })
             }
-            (Some(_), Some(SETTLES)) => json!("Settling"),
+            (Some(job), Some(SETTLES)) => json!({ "Settling": { "puts_back": job.puts_back } }),
             (_, held) => bail!("the worker is held at {held:?}"),
         };
         let requests: Vec<_> = (self.clients.iter())

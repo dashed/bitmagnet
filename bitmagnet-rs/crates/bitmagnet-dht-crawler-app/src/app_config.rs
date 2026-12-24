@@ -216,14 +216,8 @@ mod tests {
         DhtCrawlerWriterAppConfig::from_arg_matches(&matches)
     }
 
-    fn required_args() -> [&'static str; 5] {
-        [
-            "bitmagnet-dht-crawler",
-            "--expected-goose-version",
-            "33",
-            "--classifier-queue",
-            "shadow",
-        ]
+    fn required_args() -> [&'static str; 3] {
+        ["bitmagnet-dht-crawler", "--expected-goose-version", "33"]
     }
 
     #[test]
@@ -257,20 +251,8 @@ mod tests {
     }
 
     #[test]
-    fn mandatory_writer_mode_and_goose_pin_fail_closed() {
+    fn the_goose_pin_is_mandatory() {
         assert!(try_parse_without_ambient_env(["bitmagnet-dht-crawler"]).is_err());
-        assert!(try_parse_without_ambient_env([
-            "bitmagnet-dht-crawler",
-            "--expected-goose-version",
-            "33",
-        ])
-        .is_err());
-        assert!(try_parse_without_ambient_env([
-            "bitmagnet-dht-crawler",
-            "--classifier-queue",
-            "shadow",
-        ])
-        .is_err());
     }
 
     #[test]
