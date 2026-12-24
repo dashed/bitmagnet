@@ -3,6 +3,7 @@ package metainfo_test
 import (
 	"bytes"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/anacrolix/torrent/bencode"
@@ -180,4 +181,76 @@ func TestParseMetaInfoBytesWrongRequestedHash(t *testing.T) {
 	_, err := metainfo.ParseMetaInfoBytes(wrong, pureV2Bytes)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "wrong hash")
+}
+
+const (
+	v2Head = "d9:file tree"
+	v2Tail = "12:meta versioni2e4:name9:some name12:piece lengthi16384ee"
+)
+
+// deepFileTree is an info with one file in that many directories inside each other.
+func deepFileTree(depth int) []byte {
+	return []byte(v2Head + strings.Repeat("d1:a", depth) + "d0:d6:lengthi5000eee" +
+		strings.Repeat("e", depth) + v2Tail)
+}
+
+func TestParseMetaInfoBytesV2(t *testing.T) {
+	t.Parallel()
+
+	root := "11:pieces root32:" + strings.Repeat("r", 32)
+
+	for name, info := range map[string][]byte{
+		"a file":              []byte(v2Head + "d1:ad0:d6:lengthi5000e" + root + "eee" + v2Tail),
+		"an empty file":       []byte(v2Head + "d1:ad0:d6:lengthi0eeee" + v2Tail),
+		"in many directories": deepFileTree(40),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			parsed, err := metainfo.ParseMetaInfoBytes(v2Short(info), info)
+			require.NoError(t, err)
+			assert.Len(t, parsed.Info.UpvertedFiles(), 1)
+		})
+	}
+}
+
+// The crawler asks for the files and their total length of every info that is accepted.
+func TestParseMetaInfoBytesRefuses(t *testing.T) {
+	t.Parallel()
+
+	for name, info := range map[string][]byte{
+		"no piece length": []byte(v2Head + "d1:ad0:d6:lengthi5000eeee" +
+			"12:meta versioni2e4:name9:some namee"),
+		"a negative piece length": []byte(v2Head + "d1:ad0:d6:lengthi5000eeee" +
+			"12:meta versioni2e4:name9:some name12:piece lengthi-1ee"),
+		"no piece length and no files": []byte("d12:meta versioni2e4:name9:some namee"),
+		"a short pieces root": []byte(v2Head + "d1:ad0:d6:lengthi5000e" +
+			"11:pieces root3:abceee" + v2Tail),
+		"a long pieces root": []byte(v2Head + "d1:ad0:d6:lengthi5000e" +
+			"11:pieces root33:" + strings.Repeat("r", 33) + "eee" + v2Tail),
+		"a short pieces root among others": []byte(v2Head + "d1:ad0:d6:lengthi1e11:pieces root3:abcee" +
+			"1:bd0:d6:lengthi1eeee" + v2Tail),
+		"a deep file tree": deepFileTree(10_000),
+		"a large file tree that is copied often": []byte(v2Head + strings.Repeat("d1:a", 60) +
+			"d0:d6:lengthi5000e1:x8000000:" + strings.Repeat("x", 8_000_000) + "ee" +
+			strings.Repeat("e", 60) + v2Tail),
+		"a long integer": []byte("d1:zi" + strings.Repeat("1", 100_000) + "e" +
+			"6:lengthi5000e4:name9:some name12:piece lengthi16384e6:pieces0:e"),
+		"deep lists": []byte("d1:z" + strings.Repeat("l", 10*1024*1024)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			parsed, err := metainfo.ParseMetaInfoBytes(v2Short(info), info)
+			if err == nil {
+				parsed.Info.TotalLength()
+			}
+
+			require.Error(t, err)
+
+			var panicked interface{ Panicked() any }
+
+			assert.NotErrorAs(t, err, &panicked, "only the recover has stopped this: %s", err)
+		})
+	}
 }

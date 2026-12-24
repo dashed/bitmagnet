@@ -8,6 +8,7 @@ import (
 	mi "github.com/anacrolix/torrent/metainfo"
 	infohashv2 "github.com/anacrolix/torrent/types/infohash-v2"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 )
 
 // ParsedInfo is the result of parsing and verifying a raw info dictionary: the
@@ -45,6 +46,10 @@ func ParseMetaInfoBytes(infoHash protocol.ID, metaInfoBytes []byte) (ParsedInfo,
 		return ParsedInfo{}, errors.New("info bytes have wrong hash")
 	}
 
+	if checkErr := untrusted.Check(metaInfoBytes); checkErr != nil {
+		return ParsedInfo{}, fmt.Errorf("error checking info bytes: %w", checkErr)
+	}
+
 	var info Info
 	if unmarshalErr := bencode.Unmarshal(metaInfoBytes, &info); unmarshalErr != nil {
 		return ParsedInfo{}, fmt.Errorf("error unmarshaling info bytes: %w", unmarshalErr)
@@ -61,10 +66,29 @@ func ParseMetaInfoBytes(infoHash protocol.ID, metaInfoBytes []byte) (ParsedInfo,
 	}
 
 	if info.HasV2() {
+		if v2Err := checkV2(&info); v2Err != nil {
+			return ParsedInfo{}, v2Err
+		}
+
 		hashV2 := protocol.InfoHashV2(v2)
 		parsed.InfoHashV2 = &hashV2
 		parsed.MetaVersion = 2
 	}
 
 	return parsed, nil
+}
+
+// checkV2 finds the values for which the methods of Info that list the files panic.
+func checkV2(info *Info) (err error) {
+	if info.PieceLength < 1 {
+		return errors.New("info has no piece length")
+	}
+
+	info.FileTree.Walk(nil, func(_ []string, entry *mi.FileTree) {
+		if size := len(entry.File.PiecesRoot); size != 0 && size != 32 {
+			err = errors.New("info has a pieces root of the wrong size")
+		}
+	})
+
+	return err
 }
