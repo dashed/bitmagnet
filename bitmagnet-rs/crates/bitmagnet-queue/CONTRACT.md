@@ -243,6 +243,10 @@ connection of its own, or a look that takes very long. If it ever happens, the f
 to write. Then look for claims that hang: sessions that stay `idle in transaction` with a lock on
 the rows of `queue_jobs` that have this payload.
 
+A call always ends. If others keep adding the copy that it is about to add, it looks again, and
+after 1,000 such rounds for one job it raises `QJ001`. Contention does not get there. A trigger on
+`queue_jobs` that drops the insert without an error does.
+
 What it does not promise: when the job runs, since a job that has failed waits for its next
 try, and that only one job has a torrent. If number 1 has ended while a copy waits, the next
 caller adds number 1 once more, which costs a run and nothing else.

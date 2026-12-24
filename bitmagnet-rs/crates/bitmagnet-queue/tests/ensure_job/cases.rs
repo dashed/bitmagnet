@@ -454,6 +454,58 @@ async fn there_is_a_limit_to_the_copies() {
     database.drop().await;
 }
 
+/// A trigger drops the insert of one job without an error. The call must end all the
+/// same, as its transaction may hold locks, and it must not pass for a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
+async fn an_insert_that_is_dropped_is_an_error() {
+    let database = Database::copy("dropped").await;
+    let jobs = [job(&list(&[A])), job(&list(&[B]))];
+    let last = jobs.iter().map(|job| &job.fingerprint).max().unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE FUNCTION drop_insert() RETURNS trigger LANGUAGE plpgsql \
+         AS 'BEGIN RETURN NULL; END'; \
+         CREATE TRIGGER drop_insert BEFORE INSERT ON queue_jobs FOR EACH ROW \
+         WHEN (NEW.fingerprint = '{last}') EXECUTE FUNCTION drop_insert();"
+    )))
+    .execute(&database.pool)
+    .await
+    .unwrap();
+
+    let mut transaction = database.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = '60s'")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    let refused = ensure_jobs_after_commit(&mut transaction, &jobs).await;
+    assert_eq!(sqlstate(refused), "QJ001");
+    // The other job was added before. A caller that ignores the error does not keep it.
+    transaction.commit().await.unwrap();
+    assert_eq!(database.active_jobs().await, []);
+    database.drop().await;
+}
+
+/// The limit to the rounds is one for each job, however many are in one call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
+async fn more_jobs_that_run_than_rounds_get_a_copy_each() {
+    let database = Database::copy("many").await;
+    let jobs: Vec<_> = (0..1001)
+        .map(|torrent| job(&[format!("{torrent:040x}")]))
+        .collect();
+    let store = QueueStore::new(database.pool.clone());
+    store.ensure_jobs(&jobs).await.unwrap();
+    let mut run = database.pool.begin().await.unwrap();
+    sqlx::query("SELECT FROM queue_jobs FOR UPDATE")
+        .execute(&mut *run)
+        .await
+        .unwrap();
+    store.ensure_jobs(&jobs).await.unwrap();
+    assert_eq!(database.active_jobs().await.len(), 2 * jobs.len());
+    drop(run);
+    database.drop().await;
+}
+
 /// Nothing is sent if one of the jobs is invalid. A caller hands in jobs, and
 /// cannot make a copy itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

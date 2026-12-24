@@ -344,7 +344,8 @@ in the transaction that makes the change:
 2. Otherwise look at the job and its copies. If one waits, lock its row until the commit. No worker
    can claim it before, so it reads the change.
 3. Otherwise each of them runs, or did so during the look. Insert the next copy, which has the same
-   payload and a fingerprint of its own, and start at 2 again if someone else was faster.
+   payload and a fingerprint of its own, and start at 2 again if someone else was faster. After 1,000
+   rounds that is an error, so a call always ends.
 
 `ensure_job.spock` takes these steps one after the other, with two transactions that also fail, and
 with jobs that are claimed, end, fail, and put back what they did not do. The look is one statement,
@@ -931,7 +932,7 @@ longer needed. The model has two limits to keep in mind:
   kill the worker between its insert and its settle, not in the middle of a statement.
 - `ensure_job.spock` has two torrents and no time. A job that waits for its next try counts as one that
   waits, however long that takes. When a job puts torrents back, that and its end are one step, with
-  the look in it. The limit of 100 copies is not in the model, but in the cases of
+  the look in it. The limits of 100 copies and 1,000 rounds are not in the model, but in the cases of
   `tests/ensure_job`.
 - `queue_worker.spock` has two jobs, two stops, one kill, two errors and one claim that hangs. A pause
   is a step without a length, and the driver measures the real one. The driven programs run one at a
