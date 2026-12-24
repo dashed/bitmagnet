@@ -1526,8 +1526,10 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 `held for get_cell`: a function of the code, and what stands for it. A cover is a situation that the proof has to
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
-reached, and a run without one of Kani's checks. The list has names and not statements: a proof that gets weaker under
-its old name shows only in the diff.
+reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 33 places, one at a time, and
+names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
+anything. CI runs them again if a proof or the code that it is about changes.
 
 ### The filter of the blocked torrents
 
@@ -1542,8 +1544,9 @@ two filters of production with 10 and 100 million cells:
   says before. `test` finds an entry if and only if none of its cells is zero.
 - Right after `add`, `test` finds the entry, wherever the decrement starts. With two bits a cell, as in production, it
   still does after two more entries.
-- A stream of a wrong length is an error. One of the right length is accepted if and only if its header is right, and
-  what was written is read back unchanged.
+- A stream of a wrong length is an error, and nothing of it is read. One of the right length is accepted if and only if
+  its header is right.
+- A filter is written byte by byte as Go writes it. With the line above: what was written is read back unchanged.
 
 **Not true: once added, always found.** The filter forgets on purpose: other entries age it. After three more an entry
 can be gone, if each decrement hits one of its cells. The proof reaches that case, and the test
@@ -1557,7 +1560,7 @@ What this rests on:
   its own proof says. Each stand-in refuses the calls that the proof about the real function leaves out.
 - An entry stands for any five cells. That leaves out no entry, since its cells depend only on its bytes and the
   geometry. That its hash is the one of Go is for the recorded cases.
-- What is about whole entries and about the stream is for five hash functions, as in production.
+- What is about whole entries and about the bytes of a stream is for five hash functions, as in production.
 - The loop of a decrement has an invariant and no bound. That it ends is plain: it is a `for` over a range.
 
 ### Compact addresses, nodes and IDs
@@ -1565,8 +1568,10 @@ What this rests on:
 `compact.rs` in `bitmagnet-dht`, for every value, and for strings of any length:
 
 - An address and a node are written byte by byte as BEP 5 and BEP 32 say, and read back unchanged.
-- Only strings of 6 or 18 bytes are addresses, and only those of 20 bytes are IDs. Any other is an error with its length.
-- An ID is written as 40 lowercase hexadecimal digits, and read back unchanged.
+- Only strings of 6 or 18 bytes are addresses, only those of 26 or 38 are nodes, and only those of 20 are IDs. Any
+  other is an error with its length.
+- An ID is written as 40 lowercase hexadecimal digits, and read back unchanged. No other text is an ID. The proofs are
+  about the digits as an array. That `to_hex` makes a `String` of them is left to the tests.
 
 Lists of nodes and IDs, and the messages around them, are not proven yet.
 
