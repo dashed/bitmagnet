@@ -172,8 +172,7 @@ impl Layout {
         match change {
             Change::Rebuild { base, until } => self.rebuild(base, until)?,
             Change::Delta { delta, until } => {
-                let current = self.current(Kind::Delta).ok().flatten();
-                if current.and_then(|dir| number_of(&dir)) >= Some(number_at(until)) {
+                if self.delta_until().ok().flatten() >= Some(until) {
                     info!(until, "a delta with these changes is there already");
                 } else {
                     self.name_delta(delta, until)?;
@@ -266,15 +265,14 @@ impl Layout {
             if let Some(dir) = &dir {
                 Layer::new(Kind::Delta, dir).check()?;
             }
-            self.delta_mark()?;
-            Ok(dir)
+            self.delta_until()
         });
-        let delta = delta.unwrap_or_else(|error| {
+        let until = delta.unwrap_or_else(|error| {
             warn!("making a new delta: {error:#}");
             None
         });
         // An older delta would hide what is newer in the segments.
-        if delta.and_then(|dir| number_of(&dir)) < Some(number_at(cut)) {
+        if until < Some(cut) {
             let empty = self.draft(Kind::Delta)?;
             Sinks::create(empty.dir(), SortMode::None, true)?.finish(empty.dir())?;
             self.name_delta(empty.finish()?, cut)?;
@@ -287,6 +285,15 @@ impl Layout {
             write(&self.watermark_path(), &cut.to_string())?;
         }
         self.names()
+    }
+
+    /// The current delta has the changes up to here. Older versions of this tool gave it a number
+    /// that is some seconds later, and synced neither the link nor the mark.
+    fn delta_until(&self) -> Result<Option<i64>> {
+        let dir = self.current(Kind::Delta)?;
+        let number = dir.and_then(|dir| number_of(&dir));
+        let number = number.map(|number| i64::try_from(number).unwrap_or(i64::MAX));
+        Ok(number.min(self.delta_mark()?))
     }
 
     fn rebuild(&self, base: Finished, until: i64) -> Result<()> {
@@ -623,6 +630,26 @@ mod tests {
         layout.publish(Change::Delta { delta, until }).unwrap()
     }
 
+    /// Files that no name leads to, as a killed command can leave them.
+    fn unnamed(layout: &Layout, kind: Kind, name: &str) -> PathBuf {
+        let dir = layout.kind_dir(kind).join(name);
+        fs::create_dir_all(&dir).unwrap();
+        write_files(kind, &dir);
+        dir
+    }
+
+    /// As the version before this module left it: a base, and a delta with changes up to `mark`.
+    fn older_tree(name: &str, base: &str, delta: &str, mark: &str) -> Layout {
+        let layout = tree(name);
+        for (kind, name) in [(Kind::Base, base), (Kind::Delta, delta)] {
+            unnamed(&layout, kind, name);
+            std::os::unix::fs::symlink(name, layout.current_link(kind)).unwrap();
+        }
+        fs::write(layout.watermark_path(), "100").unwrap();
+        fs::write(layout.delta_mark_path(), mark).unwrap();
+        layout
+    }
+
     /// `from`, `to` and tier of each segment.
     fn windows(names: &Names) -> Vec<(i64, i64, u8)> {
         let segments = names.segments().iter();
@@ -639,19 +666,9 @@ mod tests {
         format!("{:#}", result.unwrap_err())
     }
 
-    /// As the version before this module left it, after a compaction and a delta.
     #[test]
     fn the_tree_of_an_older_version_is_read_and_goes_on() {
-        let layout = tree("older");
-        for (kind, name) in [(Kind::Base, "v130"), (Kind::Delta, "v130-empty")] {
-            let dir = layout.kind_dir(kind).join(name);
-            fs::create_dir_all(&dir).unwrap();
-            write_files(kind, &dir);
-            std::os::unix::fs::symlink(name, layout.current_link(kind)).unwrap();
-        }
-        fs::write(layout.watermark_path(), "100").unwrap();
-        fs::write(layout.delta_mark_path(), "100").unwrap();
-
+        let layout = older_tree("older", "v130", "v130-empty", "100");
         let names = layout.begin().unwrap();
         assert_eq!((names.cut, names.shown), (100, 100));
         assert!(names.base.unwrap().ends_with("v130"));
@@ -668,6 +685,24 @@ mod tests {
             }
         );
         assert_eq!(watermark(&layout), Some(200));
+    }
+
+    /// Its delta had the number of the time at which it was written, 30 seconds after the last
+    /// change in it.
+    #[test]
+    fn a_seal_replaces_an_older_delta_with_a_later_number() {
+        let layout = older_tree("later-number", "v130", "v190", "160");
+        assert_eq!(layout.begin().unwrap().shown, 160);
+        // It has not all that this segment has.
+        let names = seal(&layout, 100, 180).unwrap();
+        assert_eq!((names.cut, names.shown), (180, 180));
+        assert!(!names.delta.unwrap().ends_with("v190"));
+
+        // A tree from before the mark: nothing says what the delta has.
+        let layout = older_tree("no-mark", "v130", "v190", "160");
+        fs::remove_file(layout.delta_mark_path()).unwrap();
+        assert_eq!(layout.begin().unwrap().shown, 100);
+        assert_eq!(seal(&layout, 100, 180).unwrap().shown, 180);
     }
 
     #[test]
