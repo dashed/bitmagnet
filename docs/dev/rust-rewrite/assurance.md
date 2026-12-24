@@ -20,6 +20,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Part | Guarantee | Now | Target | Priority |
 | --- | --- | --- | --- | --- |
 | DHT messages | [Every packet from the network becomes a message that keeps the rules, or an error](#dht-decoder) | none | L5 | P0 |
+| DHT messages | [No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop](#dht-loop) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true](#dht-routing-tree) | none | L5 | P0 |
 | DHT messages | [The node table, the hash table and the map by address agree with each other after every change](#dht-table) | none | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | none | L5 | P1 |
@@ -67,6 +68,25 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 - **Way to L5:** Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length.
 - **Done when:** The harnesses run in CI, each kind of message is shown to be reachable, and two planted bugs for each rule are refused.
 - **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38)
+
+### dht-loop
+
+No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
+- **Choke points:** `send_dht_reply\(` only in `bitmagnet-dht/src/dht_concurrent_supervisor.rs`; `DhtConcurrentSupervisor::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`
+- **Ways around it:** A panic in the loop or in the responder ends it, on purpose.
+- **Now:** L1, L2, L3. A failed reply has no way to the end of the loop: the one function that sends replies returns nothing.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_loop.spock`
+- **Evidence:** `model dht_loop::*`, `driver dht_loop::*`
+- **Controls:** in the same campaigns
+- **Bounds:** 12 queries, 12 failed receives, 2 replies and 2 refusals at a time, with a scripted socket and a paused clock. Real sockets have a few fixed cases.
+- **Missing:** A proof of the waits, and one that the responder and the decoder never panic.
+- **Architecture:** None for the waits: `failed_receive.rs` has no clock and no error in it.
+- **Way to L5:** Kani on `wait_after` for every number of failures. The panics belong to `dht-decoder` and to the responder.
+- **Done when:** The harness runs in CI, and a wait of nothing and a loop that never gives up are refused.
+- **Depends on:** dht-decoder
 
 ### dht-routing-tree
 
@@ -575,7 +595,7 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 | **One stage of the crawler**<br>`bitmagnet-dht-crawler/src/pipeline_supervisor.rs` | A hash lost without a trace, a stage that misses the stop, a limit that one stage counts differently | Six copies, of about 100 lines each. | A trait with two functions, work and hand on. All else is the module's. |
 | **A write for the version that was read**<br>`bitmagnet-blocking/src/versions.rs` | An old result over a new one, a deletion of what came back | The classifier's deletions use it. | The save of classifications, see [#85](https://github.com/dashed/bitmagnet/pull/85). |
 | **Proof that a file is on disk**<br>`bitmagnet-common/src/on_disk.rs` | A watermark or a manifest that names what a power cut can take back | The Parquet tool uses it for all files, and the search index for its watermark. The writer of the search index has an `OnDisk` of its own, for what Tantivy has written. | None. |
-| **The wait after a failure**<br>`bitmagnet-common/src/backoff.rs` | A loop without a pause, an overflow after many failures | One function for the followers of the search index and of Parquet, and for the check of the TMDB key. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves. Found in:<br>`bitmagnet-queue/src/backoff.rs`<br>`bitmagnet-tmdb/src/transport.rs` | A proof for every interval and every number of failures. |
+| **The wait after a failure**<br>`bitmagnet-common/src/backoff.rs` | A loop without a pause, an overflow after many failures | One function for the followers of the search index and of Parquet, for the check of the TMDB key and for a receive that fails in the DHT. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves. Found in:<br>`bitmagnet-queue/src/backoff.rs`<br>`bitmagnet-tmdb/src/transport.rs` | A proof for every interval and every number of failures. |
 | **The frame of a program**<br>`bitmagnet-program/src/frame.rs` | A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit | The DHT crawler and the DHT observer run in it. All others wait for a signal by themselves, without a limit for their stop. Found in:<br>`bitmagnet-common/src/serve.rs`<br>`bitmagnet-filesearch/src/main.rs`<br>`bitmagnet-graphql/src/main.rs`<br>`bitmagnet-parquet/src/bin/bitmagnet-parquet.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs`<br>`bitmagnet-search/src/bin/bitmagnet-pathsearch.rs`<br>`bitmagnet-search/src/main.rs`<br>`bitmagnet-torznab/src/main.rs` | The programs of the queue. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame. |
 | **The HTTP server of a program**<br>`bitmagnet-program/src/http.rs` | A client that keeps a connection by sending nothing, or keeps a program from ending. A server that spins if the process has no file descriptor left | The frame makes it, so the two DHT programs have it. The others call `axum::serve`, which sets no limit for a request's head. Found in:<br>`bitmagnet-graphql/src/main.rs`<br>`bitmagnet-torznab/src/main.rs` | The JSON API, see [#84](https://github.com/dashed/bitmagnet/pull/84), then Torznab. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44). |
 | **A decision without I/O**<br>`bitmagnet-queue/src/batch.rs` | A rule that only a test with a database can check | The batch planner, the routing tree, the decoder and the filter are like this already. | The same for the stages' bookkeeping, for what the worker does with each torrent, and for the follower's next window. Only such code can be proven. |

@@ -79,6 +79,23 @@ model ensure_job::bug_no_lock_on_the_job_that_waits                       invari
 model ensure_job::bug_the_own_job_is_not_marked_first                     invariant State::every_change_is_read
 model ensure_job::bug_no_fixed_order                                      invariant State::no_deadlock
 
+model dht_loop::dht                                  ok
+model dht_loop::bug_ends_at_a_failed_reply           invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_ends_at_a_failed_refusal         invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_ends_at_one_failed_receive       invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_ends_after_some_failures_in_all  invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_never_gives_up                   invariant State::a_socket_that_is_gone_ends_it
+model dht_loop::bug_does_not_pause                   invariant State::it_never_spins
+model dht_loop::bug_forgets_the_pause                invariant State::it_never_spins
+model dht_loop::bug_stays_quiet                      invariant State::it_tries_again_in_time
+model dht_loop::bug_stop_waits_for_the_pause         invariant State::a_stop_ends_it_at_once
+model dht_loop::bug_loses_the_count                  invariant State::every_query_is_accounted_for
+model dht_loop::bug_keeps_the_place                  invariant State::a_place_is_taken_only_by_a_send
+model dht_loop::bug_drops_the_siblings               invariant State::every_query_is_accounted_for
+model dht_loop::bug_leaves_a_send_behind             invariant State::no_send_outlives_it
+model dht_loop::real_limit                           ok
+model dht_loop::driven                               ok in only 1 states
+
 model crawler_stages::room_for_one                               ok
 model crawler_stages::room_for_two                               ok
 model crawler_stages::one_move_at_a_time                         ok
@@ -348,6 +365,12 @@ driver queue_standby::bug_worker_without_a_lock                   diverges
 
 driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
 driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
+
+driver dht_loop::dht_loop                              ok in 150 runs
+driver dht_loop::dht_loop_to_every_corner              ok in 50 runs
+driver dht_loop::bug_dht_loop_stops_at_a_failed_reply  diverges
+driver dht_loop::bug_dht_loop_never_tries_again        diverges
+driver dht_loop::bug_dht_loop_refuses_everything       refused_enabled before its first step
 
 driver batch_queue::batch_worker                  ok in 12 runs
 driver batch_queue::batch_worker_alone            ok in 12 runs

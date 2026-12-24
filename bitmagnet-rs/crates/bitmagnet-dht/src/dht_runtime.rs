@@ -9,11 +9,11 @@ use tokio::task::{JoinError, JoinHandle};
 use crate::{
     assert_dht_channel_capacity, dht_discovery_channel, CryptoTransactionIdIssuer, DhtClient,
     DhtClientError, DhtConcurrentSupervisor, DhtConcurrentSupervisorExit, DhtDiscoveryReceiver,
-    DhtDiscoveryStatsHandle, DhtDispatcher, DhtDriverError, DhtInboundRateLimiter, DhtInboundStats,
+    DhtDiscoveryStatsHandle, DhtDispatcher, DhtInboundRateLimiter, DhtInboundStats,
     DhtOutboundRateLimiter, DhtRateLimitWaitError, DhtResponder, DhtRuntimeHealthHandle,
     FindNodeResult, GetPeersResult, GetPeersScrapeResult, Id20, KTable, PingResult,
-    SampleInfoHashesResult, TokioIpv4UdpError, TokioIpv4UdpTransport, TokioIpv4UdpWeakSendError,
-    TokioIpv4UdpWeakSender, TransactionRegistry,
+    ReceiveDispatchError, SampleInfoHashesResult, TokioIpv4UdpError, TokioIpv4UdpTransport,
+    TokioIpv4UdpWeakSendError, TokioIpv4UdpWeakSender, TransactionRegistry,
 };
 
 const CLIENT_SUFFIX: &[u8; 8] = b"-BM0001-";
@@ -89,16 +89,13 @@ pub enum DhtRuntimeStartError {
     Transport(#[source] TokioIpv4UdpError),
 }
 
-/// The exact driver failure type owned by the production runtime task.
-pub type DhtRuntimeDriverError = DhtDriverError<TokioIpv4UdpError, TokioIpv4UdpError>;
-
 /// A terminal result from the owned DHT task.
 #[derive(Debug)]
 pub enum DhtRuntimeExit {
     /// Graceful shutdown won before another receive or joined query handler.
     Shutdown,
-    /// The receive, reply-encode, or reply-send boundary failed.
-    Failed(DhtRuntimeDriverError),
+    /// The socket is gone: several receives in a row have failed.
+    Failed(ReceiveDispatchError<TokioIpv4UdpError>),
 }
 
 /// The typed query failure surfaced by a runtime client handle.
@@ -392,9 +389,9 @@ fn go_server_query_was_successful<T>(result: &Result<T, DhtRuntimeClientError>) 
 /// not a crawler:
 /// batching, known-node filtering, and query scheduling remain downstream.
 ///
-/// Unlike Go's swallowed query-reply send errors, an admitted or rejection send
-/// failure terminates this owned task through its typed driver error. No outer
-/// responder timeout is applied by this runtime yet.
+/// A reply that cannot be sent is counted and logged, and the task goes on, as in
+/// Go. A receive that fails is tried again a few times, where Go ends the
+/// process at once. No outer responder timeout is applied by this runtime yet.
 pub struct DhtRuntime {
     local_addr: SocketAddrV4,
     local_id: Id20,
@@ -1278,9 +1275,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_until_shutdown_observes_natural_failure_and_panic_exactly() {
-        let failed = DhtRuntimeExit::Failed(DhtDriverError::Receive(
-            crate::ReceiveDispatchError::Transport(TokioIpv4UdpError::ReceiveIo(
-                std::io::Error::other("synthetic runtime receive failure"),
+        let failed = DhtRuntimeExit::Failed(ReceiveDispatchError::Transport(
+            TokioIpv4UdpError::ReceiveIo(std::io::Error::other(
+                "synthetic runtime receive failure",
             )),
         ));
         let (runtime, client, registry, local_addr) =
@@ -1288,8 +1285,8 @@ mod tests {
         let remote = SocketAddr::V4(local_addr);
         let exit = runtime.run_until_shutdown(pending()).await.unwrap();
         match exit {
-            DhtRuntimeExit::Failed(DhtDriverError::Receive(
-                crate::ReceiveDispatchError::Transport(TokioIpv4UdpError::ReceiveIo(error)),
+            DhtRuntimeExit::Failed(ReceiveDispatchError::Transport(
+                TokioIpv4UdpError::ReceiveIo(error),
             )) => assert_eq!(error.to_string(), "synthetic runtime receive failure"),
             other => panic!("unexpected natural runtime exit: {other:?}"),
         }
@@ -1337,10 +1334,8 @@ mod tests {
     #[tokio::test]
     async fn run_until_shutdown_biases_equal_ready_signal_and_preserves_task_result() {
         let (finished_tx, finished_rx) = oneshot::channel();
-        let failed = DhtRuntimeExit::Failed(DhtDriverError::Receive(
-            crate::ReceiveDispatchError::Transport(TokioIpv4UdpError::ReceiveIo(
-                std::io::Error::other("equal-ready runtime failure"),
-            )),
+        let failed = DhtRuntimeExit::Failed(ReceiveDispatchError::Transport(
+            TokioIpv4UdpError::ReceiveIo(std::io::Error::other("equal-ready runtime failure")),
         ));
         let (runtime, _client, _registry, local_addr) = synthetic_runtime(async move {
             finished_tx.send(()).unwrap();
@@ -1361,8 +1356,8 @@ mod tests {
         assert!(polled.load(Ordering::SeqCst));
         assert!(dropped.load(Ordering::SeqCst));
         match exit {
-            DhtRuntimeExit::Failed(DhtDriverError::Receive(
-                crate::ReceiveDispatchError::Transport(TokioIpv4UdpError::ReceiveIo(error)),
+            DhtRuntimeExit::Failed(ReceiveDispatchError::Transport(
+                TokioIpv4UdpError::ReceiveIo(error),
             )) => assert_eq!(error.to_string(), "equal-ready runtime failure"),
             other => panic!("unexpected equal-ready runtime exit: {other:?}"),
         }
