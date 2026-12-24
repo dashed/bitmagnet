@@ -290,7 +290,8 @@ injectable `SearchClient` boundary.
    self-close `<foo/>`. Force expanded form or normalize both sides.
 2. **Attribute/text escaping**: Go escapes `"`→`&#34;`, `'`→`&#39;`, `\t`→`&#x9;`,
    `\n`→`&#xA;`, `\r`→`&#xD;`; quick-xml defaults to `&quot;`/`&apos;`. Torrent
-   names (item `title`, `dn=` in the magnet) are the live blast radius.
+   names (item `title`, `dn=` in the magnet) are the live blast radius. A character that
+   XML can't hold, such as `U+0001`, becomes `U+FFFD`. With it, no client could read the page.
 3. **Namespaced `response`**: Go renders the newznab-namespaced element with an
    `xmlns="http://www.newznab.com/DTD/2010/feeds/attributes/"` attribute; the
    Rust writer must place the same xmlns (and NOT re-declare the torznab prefix

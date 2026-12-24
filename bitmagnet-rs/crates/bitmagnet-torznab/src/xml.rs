@@ -161,6 +161,8 @@ fn push_escaped_xml(output: &mut String, value: &str) {
             '\t' => output.push_str("&#x9;"),
             '\n' => output.push_str("&#xA;"),
             '\r' => output.push_str("&#xD;"),
+            // XML has no way to write these, and a client can't read a page with one.
+            '\0'..='\x1f' | '\u{fffe}' | '\u{ffff}' => output.push(char::REPLACEMENT_CHARACTER),
             _ => output.push(character),
         }
     }
@@ -537,6 +539,21 @@ mod tests {
         push_escaped_xml(&mut escaped, "&<>\"'\t\n\r");
 
         assert_eq!(escaped, "&amp;&lt;&gt;&#34;&#39;&#x9;&#xA;&#xD;");
+    }
+
+    #[test]
+    fn a_character_that_xml_refuses_is_replaced() {
+        let mut escaped = String::new();
+        push_escaped_xml(&mut escaped, "a\0\u{1}\u{b}\u{1f}\u{fffe}\u{ffff}b");
+        assert_eq!(
+            escaped,
+            "a\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}b"
+        );
+
+        let allowed = " \u{7f}\u{80}\u{9f}\u{d7ff}\u{e000}\u{fffd}\u{10000}\u{10ffff}";
+        escaped.clear();
+        push_escaped_xml(&mut escaped, allowed);
+        assert_eq!(escaped, allowed);
     }
 
     #[test]
