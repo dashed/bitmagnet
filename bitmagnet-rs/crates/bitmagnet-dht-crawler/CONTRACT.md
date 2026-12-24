@@ -81,20 +81,20 @@ Rust-consumer checkpoint is `7c49c4be0a5d8465d234b4c63d2ac5bf190572ca`.
 The scraped-source route checkpoint is
 `a76591e92430ceb65fc7eb62af4ffbbaa791dad7`. The frozen Go scrape-oracle
 checkpoint is `c6b365ab0a62000351baf76ec78cfca38506b5ee`, and its fixture SHA-256
-is `f0a3ffb41b375b3f29210f09fc64b6792cf452f8b49bd8f058263eb6f34c2a80`.
+is `4b798adf530cca0ecb0741979065d79e0b5291b5f7699ac6c5f535e9606af2da`.
 The owned scrape-worker checkpoint is
 `c9921be38a9d68a9812d4647bf1c33b74812ad5f`, and its strict Rust-consumer
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`c2f8b9c6b6b1ae50399002de9690847faac82a7c663fa8206e9b63bdf69f85ea`.
+`1811c6f69eef93f6719d57f52609bab0079ccfc32ba2916a6ba08c73e271bee9`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
-`e3b966631fcd035b721a6e505b2c368eb8c5c52f2e206c4465872f3d09ea0507`.
+`6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`384b56f97b94806af9313e9f7c2fde0a5014436c166970673345816d05ade21c`.
+`dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -601,7 +601,7 @@ state rather than across an arbitrary concurrent snapshot.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`384b56f97b94806af9313e9f7c2fde0a5014436c166970673345816d05ade21c`,
+`dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -1029,7 +1029,7 @@ identity against the raw dictionary before returning `ParsedInfo`.
 
 The strict test-only consumer pins the seven-row, 35,519-byte LF JSONL oracle
 at SHA-256
-`e3b966631fcd035b721a6e505b2c368eb8c5c52f2e206c4465872f3d09ea0507`.
+`6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2`.
 It recursively rejects unknown fields, rejects duplicate structural and map
 keys, requires explicit nullable branch keys, and pins the seven IDs,
 classifications, executions, five source digests, two dependency digests,
@@ -1175,16 +1175,18 @@ post-timeout suffix claim.
 
 After discovery, absent or empty peer values return the exact helper error
 `no peers found`; the responder put and any discovery prefix remain, while no
-address drop, hash put, or metainfo handoff occurs. Nonempty values are copied
-in order, with duplicates, into both KTable hash peers and the metainfo request.
+address drop, hash put, or metainfo handoff occurs. Of nonempty values, at most
+200 are taken, in a random order and with duplicates, into both KTable hash
+peers and the metainfo request. The recorder seeds the random order so that it
+keeps the order of the reply.
 The hash put is synchronous and precedes the cancellation-aware metainfo send,
 so cancellation cannot retract the responder or hash mutations. The KTable may
 later collapse peers by IP and keep the final port, while the metainfo payload
-retains the full ordered vector.
+retains the whole vector.
 
 The eight-line fixture is
 `testdata/parity/dht/dht_crawler_get_peers.jsonl`, with SHA-256
-`e01e22ed70a87da3eef35b0a6ab6b09993c912f4c647f22f34bc953c4cf316bd`.
+`e034b1eb6ddcc03dca492a04ae8106f69bd72440bf1c34b524735192f756963f`.
 It fixes one source-only row, three exact runtime rows, three deliberate
 Rust-owned-shutdown-delta rows, and one Go-only lane-error row. Runtime rows
 execute the actual `runGetPeers` and `requestPeersForHash` through a manual
@@ -1244,6 +1246,15 @@ after one recursive delivery it abandons the remaining nodes, future hash put,
 and future metainfo request; after `PutHash` it can abandon only the blocked
 metainfo request. The guards account those owned deltas exactly. Rust stores no
 Go error cause in KTable and does not reproduce the swallowed Go lane error.
+
+Go has four limits that this port does not have yet. It takes at most 200 peers
+of a get-peers reply and at most 20 new hashes of a sample, both in a random
+order. It asks the peers of one hash for at most five minutes. It refuses a query
+that would wait for more than 20 seconds for its turn, and then keeps the node in
+its table. And if PostgreSQL refuses a value of a batch of torrents, Go divides
+the batch until only the torrent with that value is left out. This port counts
+such a batch as `Rejected`. The strict consumers replay rows in which none of
+these limits is reached.
 
 ## Lifecycle, cancellation, and accounting
 
@@ -1373,7 +1384,7 @@ than a guarantee for every concurrently observed intermediate snapshot.
 Go oracle commit `6aece7ac7605507aaf5ccdcc9adf2497170b071d` generated
 `testdata/parity/dht/dht_crawler_info_hash_triage.jsonl`. The checked fixture's
 SHA-256 is
-`69e6028cd0fca93787173b1c79a294a08479004bc0cd5843e0a199906dd3d4c9`.
+`1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1`.
 It contains exactly seven ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`);
@@ -1399,13 +1410,13 @@ The source row binds exact SHA-256 values for fifteen live Go files:
 - `internal/dhtcrawler/config.go`:
   `b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef`;
 - `internal/dhtcrawler/crawler.go`:
-  `ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6`;
+  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
 - `internal/dhtcrawler/factory.go`:
-  `ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6`;
+  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
 - `internal/dhtcrawler/infohash_triage.go`:
   `7950da30f12ec9d54ba830c7465a749d4625ad0fd7e0aa2bebbdc4cef2027f02`;
 - `internal/dhtcrawler/sample_infohashes.go`:
-  `483b9037673dce82f9026f2aec9448812f804c13484fd0bd2f55fcfc70a52983`;
+  `3bf0715b5c4d377a9044a474b9d5ef80425abba4967ec2f33ae14713d846b86e`;
 - `internal/model/files_status_enum.go`:
   `5f723e62282dcc82e2037c96d1423f81075cddca24b14e29a544340f5650e9a0`;
 - `internal/model/null.go`:
@@ -1475,7 +1486,7 @@ whitespace checks. Those gates use no live PostgreSQL instance.
 
 Go oracle checkpoint `c6b365ab0a62000351baf76ec78cfca38506b5ee`
 generated `testdata/parity/dht/dht_crawler_scrape.jsonl` with SHA-256
-`f0a3ffb41b375b3f29210f09fc64b6792cf452f8b49bd8f058263eb6f34c2a80`.
+`4b798adf530cca0ecb0741979065d79e0b5291b5f7699ac6c5f535e9606af2da`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
@@ -1554,7 +1565,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`384b56f97b94806af9313e9f7c2fde0a5014436c166970673345816d05ade21c`.
+`dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1653,7 +1664,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`c2f8b9c6b6b1ae50399002de9690847faac82a7c663fa8206e9b63bdf69f85ea`.
+`1811c6f69eef93f6719d57f52609bab0079ccfc32ba2916a6ba08c73e271bee9`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
@@ -1675,22 +1686,23 @@ It contains exactly eight ordered rows:
    reporting short name, small size, and invalid UTF-8; one
    `Block(ctx, [hash], false)` call; ignored block failure; no later peer; and
    no persistence-input handoff;
-6. `cancellation_during_first_request_error_continues_remaining_peers_with_same_cancelled_context`
-   (`RUNTIME_WITH_OWNED_SHUTDOWN_DELTA`) freezes Go continuing to the next peer
-   with the same already-cancelled context after the pending first request
-   returns `context.Canceled`;
+6. `cancellation_during_first_request_asks_no_other_peer`
+   (`RUNTIME_WITH_OWNED_SHUTDOWN_DELTA`) freezes Go asking no other peer after
+   the pending first request returns `context.Canceled`;
 7. `cancelled_before_scripted_success_still_checks_ban_and_eagerly_evaluates_unavailable_persist_in`
-   (`RUNTIME_WITH_OWNED_SHUTDOWN_DELTA`) freezes that continuation reaching a
-   scripted success, still running the banning check, eagerly evaluating
-   `persistTorrents.In()`, and delivering nothing while the unbuffered send is
-   unavailable; and
+   (`RUNTIME_WITH_OWNED_SHUTDOWN_DELTA`) freezes a first request that succeeds
+   although the context was cancelled meanwhile: Go still runs the banning
+   check, eagerly evaluates `persistTorrents.In()`, and delivers nothing while
+   the unbuffered send is unavailable; and
 8. `lane_error_is_swallowed` (`GO_ONLY_LANE`) freezes `runRequestMetaInfo`
    returning after its manual input lane errors without invoking a callback.
 
 `doRequestMetaInfo` attempts peers sequentially in input order, including
-duplicates, and passes the shared callback context, original hash, and exact
-peer address to every requester call. Request failures fall through. The first
-request success is checked for banning and, if allowed, returned immediately;
+duplicates, and passes the original hash and exact peer address to every
+requester call, with a context that ends with the shared callback context and
+after five minutes for all peers of the hash together. It asks no other peer
+once that context has ended. Request failures fall through. The first request
+success is checked for banning and, if allowed, returned immediately;
 remaining peers are not attempted. If banning fails, Go calls
 `Block(ctx, []protocol.ID{hash}, false)`, ignores that call's error, returns the
 ban error, and stops. The `false` argument disables an explicit flush request;
@@ -1761,8 +1773,7 @@ default banning checker:
    small-size, and invalid-UTF-8 default ban, blocks the original requested hash
    with `false`, ignores the scripted block error, and emits no output;
 5. row six cancels actual owned work during the pending first request, proving
-   that Rust drops the current and remaining suffix instead of continuing with
-   a cancelled context; and
+   that Rust drops the current and remaining suffix, as Go does; and
 6. row seven fills the real 1,000-slot torrent route, reaches its actual blocked
    send, and proves shutdown cancellation preserves the committed prefix while
    the pending persistence request never commits.

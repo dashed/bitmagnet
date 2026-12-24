@@ -2,6 +2,7 @@ package model
 
 import (
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -213,6 +214,70 @@ func (t Torrent) TagNames() []string {
 	return tagNames
 }
 
+// longestEarlierSuffixes returns for each string how long the longest suffix is that it has in common
+// with one of those before it.
+//
+// If the strings are ordered by their reversed bytes, those with the longest common suffix are next to
+// each other. The strings are taken out of that order from the last to the first, so the neighbours of
+// each one are the nearest of those before it.
+func longestEarlierSuffixes(strs []string) []int {
+	order := make([]int, len(strs))
+	for i := range order {
+		order[i] = i
+	}
+
+	slices.SortFunc(order, func(a, b int) int {
+		x, y := strs[a], strs[b]
+
+		l := commonSuffixLength(x, y)
+		if l == len(x) || l == len(y) {
+			return len(x) - len(y)
+		}
+
+		return int(x[len(x)-l-1]) - int(y[len(y)-l-1])
+	})
+
+	previous, next := make([]int, len(strs)), make([]int, len(strs))
+
+	for at, i := range order {
+		previous[i], next[i] = -1, -1
+
+		if at > 0 {
+			previous[i] = order[at-1]
+		}
+
+		if at < len(order)-1 {
+			next[i] = order[at+1]
+		}
+	}
+
+	lengths := make([]int, len(strs))
+
+	for i := len(strs) - 1; i >= 0; i-- {
+		before, after := previous[i], next[i]
+
+		if before >= 0 {
+			lengths[i] = commonSuffixLength(strs[i], strs[before])
+			next[before] = after
+		}
+
+		if after >= 0 {
+			lengths[i] = max(lengths[i], commonSuffixLength(strs[i], strs[after]))
+			previous[after] = before
+		}
+	}
+
+	return lengths
+}
+
+func commonSuffixLength(a, b string) (l int) {
+	for l < len(a) && l < len(b) && a[len(a)-l-1] == b[len(b)-l-1] {
+		l++
+	}
+
+	return l
+}
+
 // fileSearchStrings returns a list of strings extracted from file paths, for inclusion in the text search vector.
 // To reduce duplication, common prefixes and suffixes are deduplicated.
 func (t Torrent) fileSearchStrings() []string {
@@ -240,22 +305,10 @@ outer:
 
 	searchStrings := make([]string, 0, len(firstPass))
 
+	suffixLengths := longestEarlierSuffixes(firstPass)
+
 	for i := range firstPass {
-		longestSuffixLength := 0
-
-		for j := range i {
-			l := 0
-
-			for l < len(firstPass[i]) &&
-				l < len(firstPass[j]) &&
-				firstPass[i][len(firstPass[i])-l-1] == firstPass[j][len(firstPass[j])-l-1] {
-				l++
-			}
-
-			if l > longestSuffixLength {
-				longestSuffixLength = l
-			}
-		}
+		longestSuffixLength := suffixLengths[i]
 
 		for longestSuffixLength != 0 &&
 			lexer.IsWordChar(rune(firstPass[i][len(firstPass[i])-longestSuffixLength])) {
