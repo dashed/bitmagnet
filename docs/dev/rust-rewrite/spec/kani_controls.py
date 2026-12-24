@@ -20,6 +20,7 @@ BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
 SCRAPE = "bitmagnet-dht", "src/scrape.rs", "scrape::proofs"
 INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
+MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs::message"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 
@@ -206,6 +207,27 @@ CONTROLS = {
          ("Id20::from_slice(value).map_err", "Id20::from_slice(&value[..value.len().min(20)]).map_err")),
         ("every ID is zero", "a_string_of_20_bytes_is_read_as_an_id", "id.as_bytes()[place] == ",
          ("Id20::from_slice(value).map_err", "Id20::from_slice(value).map(|_| Id20::ZERO).map_err")),
+    ],
+    MESSAGE: [
+        ("an odd entry costs the whole list", "an_odd_entry_costs_no_other_address", "a list of strings is refused",
+         ("values.extend(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1));",
+          "values.push(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1)"
+          ".map_err(|_| self.unexpected_end())?);")),
+        ("an odd entry costs the addresses before it", "an_odd_entry_costs_no_other_address", "next.next() == Some(&address)",
+         ("values.extend(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1));",
+          "match CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1) {"
+          " Ok(value) => values.push(value), Err(_) => values.clear() }")),
+        ("a list of addresses comes out backwards", "the_addresses_of_a_list_come_out_in_order", "next.next() == Some(&address)",
+         ("values.extend(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1));",
+          "values.insert(0, CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1)"
+          ".map_err(|_| self.unexpected_end())?);")),
+        ("an ip without a port costs the message", "an_ip_without_a_port_costs_nothing", "read == Ok(expected)",
+         ("message.observed_addr = CompactAddr::decode(self.parse_bytes(\"ip\")?.1).ok();",
+          "message.observed_addr = Some(CompactAddr::decode(self.parse_bytes(\"ip\")?.1)"
+          ".map_err(|_| self.unexpected_end())?);")),
+        ("an ip is left out", "an_ip_without_a_port_costs_nothing", "read == Ok(expected)",
+         ("message.observed_addr = CompactAddr::decode(self.parse_bytes(\"ip\")?.1).ok();",
+          "self.parse_bytes(\"ip\")?;")),
     ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",
