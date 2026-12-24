@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::slice::ChunksExact;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -185,18 +186,26 @@ pub(crate) fn encode_nodes(
     Ok(output)
 }
 
+/// The entries of a list. Nothing stands between them, so their width says where each is.
+fn entries(value: &[u8], width: usize) -> Option<ChunksExact<'_, u8>> {
+    value
+        .len()
+        .is_multiple_of(width)
+        .then(|| value.chunks_exact(width))
+}
+
 pub(crate) fn decode_nodes(
     value: &[u8],
     ipv6: bool,
 ) -> Result<Vec<CompactNode>, CompactCodecError> {
     let width = if ipv6 { 38 } else { 26 };
-    if !value.len().is_multiple_of(width) {
-        return Err(CompactCodecError::MisalignedNodeList {
+    entries(value, width)
+        .ok_or(CompactCodecError::MisalignedNodeList {
             length: value.len(),
             width,
-        });
-    }
-    value.chunks_exact(width).map(CompactNode::decode).collect()
+        })?
+        .map(CompactNode::decode)
+        .collect()
 }
 
 pub(crate) fn encode_samples(samples: &[Id20]) -> Vec<u8> {
@@ -208,16 +217,10 @@ pub(crate) fn encode_samples(samples: &[Id20]) -> Vec<u8> {
 }
 
 pub(crate) fn decode_samples(value: &[u8]) -> Result<Vec<Id20>, CompactCodecError> {
-    if !value.len().is_multiple_of(20) {
-        return Err(CompactCodecError::MisalignedInfoHashes(value.len()));
-    }
-    Ok(value
-        .as_chunks::<20>()
-        .0
-        .iter()
-        .copied()
-        .map(Id20)
-        .collect())
+    entries(value, 20)
+        .ok_or(CompactCodecError::MisalignedInfoHashes(value.len()))?
+        .map(Id20::from_slice)
+        .collect()
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

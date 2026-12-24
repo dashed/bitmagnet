@@ -1,4 +1,5 @@
-//! Proofs about compact addresses, nodes and IDs, run by Kani. Each holds for every value.
+//! Proofs about compact addresses, nodes and IDs, alone and in lists, run by Kani. Each holds for every
+//! value, and those with a length in their name for lists up to that length.
 //!
 //! The expected bytes are those of the specifications. BEP 5: "the 4-byte IP address is in network
 //! byte order with the 2 byte port in network byte order concatenated onto the end", and for a node
@@ -209,4 +210,191 @@ fn only_strings_of_26_or_38_bytes_are_nodes() {
     kani::cover!(value.len() == 26, "IPv4");
     kani::cover!(value.len() == 38, "IPv6");
     kani::cover!(value.len() == 6, "an address without an ID");
+}
+
+/// For a list of any length: entry `number` is what stands `number` widths from its start. With the
+/// proofs about one node and one ID, that says what `decode` makes of it.
+fn each_entry_is_read_from_its_place<const WIDTH: usize>() {
+    let value: &[u8] = kani::arbitrary::any_slice_ref_unbounded();
+
+    let entries = entries(value, WIDTH);
+
+    assert_eq!(entries.is_some(), value.len() % WIDTH == 0);
+    if let Some(mut entries) = entries {
+        assert_eq!(entries.len(), value.len() / WIDTH);
+        let number = kani::any();
+        let entry = entries.nth(number);
+        assert_eq!(entry.is_some(), number < value.len() / WIDTH);
+        if let Some(entry) = entry {
+            assert_eq!(entry.len(), WIDTH);
+            let place = kani::any_where(|&place: &usize| place < WIDTH);
+            assert_eq!(entry[place], value[number * WIDTH + place]);
+            kani::cover!(number == 0 && value.len() == WIDTH, "the only one");
+            kani::cover!(
+                number == 7 && value.len() == 8 * WIDTH,
+                "the last one of eight"
+            );
+        }
+    }
+    kani::cover!(value.len() == WIDTH + 1, "a byte too many");
+}
+
+#[kani::proof]
+fn each_id_of_a_list_is_read_from_its_place() {
+    each_entry_is_read_from_its_place::<20>();
+}
+
+#[kani::proof]
+fn each_ipv4_node_of_a_list_is_read_from_its_place() {
+    each_entry_is_read_from_its_place::<26>();
+}
+
+#[kani::proof]
+fn each_ipv6_node_of_a_list_is_read_from_its_place() {
+    each_entry_is_read_from_its_place::<38>();
+}
+
+/// For a list of any length that has a part of an entry.
+#[kani::proof]
+#[kani::unwind(2)]
+fn a_list_with_a_part_of_an_entry_is_an_error() {
+    let value: &[u8] = kani::arbitrary::any_slice_ref_unbounded();
+    let length = value.len();
+    kani::assume(length % 20 != 0 && length % 26 != 0 && length % 38 != 0);
+
+    let nodes = |width| Err(CompactCodecError::MisalignedNodeList { length, width });
+    assert_eq!(decode_nodes(value, false), nodes(26));
+    assert_eq!(decode_nodes(value, true), nodes(38));
+    assert_eq!(
+        decode_samples(value),
+        Err(CompactCodecError::MisalignedInfoHashes(length))
+    );
+    kani::cover!(length == 27, "a byte too many");
+    kani::cover!(length == 37, "a byte too few");
+}
+
+fn up_to_8() -> usize {
+    kani::any_where(|&count| count <= 8)
+}
+
+fn up_to_8_nodes_are_read_as_specified<const BYTES: usize>(ipv6: bool) {
+    let (bytes, count): ([u8; BYTES], _) = (kani::any(), up_to_8());
+    let width = BYTES / 8;
+
+    let Ok(nodes) = decode_nodes(&bytes[..count * width], ipv6) else {
+        panic!("a list of whole nodes is refused");
+    };
+
+    assert_eq!(nodes.len(), count);
+    let number = kani::any_where(|&number: &usize| number < count);
+    let place = kani::any_where(|&place: &usize| place < width);
+    assert_eq!(nodes[number].addr.ip.is_ipv6(), ipv6);
+    assert_eq!(
+        bytes[number * width + place],
+        specified_for(nodes[number], place)
+    );
+    kani::cover!(count == 1, "one");
+    kani::cover!(count == 8 && number == 7 && place == width - 1, "eight");
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn up_to_8_ipv4_nodes_are_read_as_specified() {
+    up_to_8_nodes_are_read_as_specified::<{ 8 * 26 }>(false);
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn up_to_8_ipv6_nodes_are_read_as_specified() {
+    up_to_8_nodes_are_read_as_specified::<{ 8 * 38 }>(true);
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn up_to_8_ids_are_read_as_specified() {
+    let (bytes, count): ([u8; 8 * 20], _) = (kani::any(), up_to_8());
+
+    let Ok(ids) = decode_samples(&bytes[..count * 20]) else {
+        panic!("a list of whole IDs is refused");
+    };
+
+    assert_eq!(ids.len(), count);
+    let number = kani::any_where(|&number: &usize| number < count);
+    let place = kani::any_where(|&place: &usize| place < 20);
+    assert_eq!(bytes[number * 20 + place], ids[number].0[place]);
+    kani::cover!(count == 1, "one");
+    kani::cover!(count == 8 && number == 7 && place == 19, "eight");
+}
+
+fn any_node(addr: CompactAddr) -> CompactNode {
+    CompactNode {
+        id: Id20(kani::any()),
+        addr,
+    }
+}
+
+fn up_to_8_nodes_are_written_as_specified(any_address: fn() -> CompactAddr, ipv6: bool) {
+    let nodes = [(); 8].map(|()| any_node(any_address()));
+    let (count, width) = (up_to_8(), if ipv6 { 38 } else { 26 });
+
+    let Ok(written) = encode_nodes(&nodes[..count], ipv6) else {
+        panic!("nodes of the right family are refused");
+    };
+
+    assert_eq!(written.len(), count * width);
+    let number = kani::any_where(|&number: &usize| number < count);
+    let place = kani::any_where(|&place: &usize| place < width);
+    assert_eq!(
+        written[number * width + place],
+        specified_for(nodes[number], place)
+    );
+    kani::cover!(count == 1, "one");
+    kani::cover!(count == 8 && number == 7 && place == width - 1, "eight");
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn up_to_8_ipv4_nodes_are_written_as_specified() {
+    up_to_8_nodes_are_written_as_specified(any_ipv4, false);
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn up_to_8_ipv6_nodes_are_written_as_specified() {
+    up_to_8_nodes_are_written_as_specified(any_ipv6, true);
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn up_to_8_ids_are_written_as_specified() {
+    let ids: [Id20; 8] = [(); 8].map(|()| Id20(kani::any()));
+    let count = up_to_8();
+
+    let written = encode_samples(&ids[..count]);
+
+    assert_eq!(written.len(), count * 20);
+    let number = kani::any_where(|&number: &usize| number < count);
+    let place = kani::any_where(|&place: &usize| place < 20);
+    assert_eq!(written[number * 20 + place], ids[number].0[place]);
+    kani::cover!(count == 1, "one");
+    kani::cover!(count == 8 && number == 7 && place == 19, "eight");
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn a_list_with_a_node_of_the_other_family_is_an_error() {
+    let any_address = || if kani::any() { any_ipv4() } else { any_ipv6() };
+    let nodes = [(); 3].map(|()| any_node(any_address()));
+    let ipv6 = kani::any();
+
+    let written = encode_nodes(&nodes, ipv6);
+
+    let wrong = nodes.map(|node| node.addr.ip.is_ipv6() != ipv6);
+    assert_eq!(written.is_err(), wrong != [false; 3]);
+    if let Err(error) = written {
+        let expected = if ipv6 { "IPv6" } else { "IPv4" };
+        assert_eq!(error, CompactCodecError::WrongAddressFamily { expected });
+    }
+    kani::cover!(wrong == [false, false, true] && ipv6, "IPv4 at the end");
+    kani::cover!(wrong == [false; 3] && !ipv6, "three of IPv4");
 }

@@ -18,6 +18,7 @@ import campaigns
 
 BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
+SCRAPE = "bitmagnet-dht", "src/scrape.rs", "scrape::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
@@ -111,6 +112,39 @@ CONTROLS = {
          "text[place] == digit(half)", ("any(u8::is_ascii_uppercase)", "any(u8::is_ascii_control)")),
         ("the ID of a node is read behind its address", "a_node_with_ipv4_is_written_as_specified_and_read_back",
          "CompactNode::decode(&written) == Ok(node)", ("&value[..20]", "&value[value.len() - 20..]")),
+        ("a part of an entry at the end is left out", "each_ipv4_node_of_a_list_is_read_from_its_place",
+         "entries.is_some() == ", (".is_multiple_of(width)", ".is_multiple_of(2)")),
+        ("each family is read with the width of the other", "up_to_8_ipv4_nodes_are_read_as_specified",
+         "a list of whole nodes is refused",
+         ("if ipv6 { 38 } else { 26 };\n    entries(", "if ipv6 { 26 } else { 38 };\n    entries(")),
+        ("the eighth node of a list is left out", "up_to_8_ipv6_nodes_are_read_as_specified",
+         "nodes.len() == count",
+         ("        .map(CompactNode::decode)\n", "        .take(7)\n        .map(CompactNode::decode)\n")),
+        ("a list of IDs is read from its end", "up_to_8_ids_are_read_as_specified",
+         "bytes[number * 20 + place] == ",
+         ("        .map(Id20::from_slice)\n", "        .rev()\n        .map(Id20::from_slice)\n")),
+        ("a node of IPv4 is written into a list of IPv6",
+         "a_list_with_a_node_of_the_other_family_is_an_error", "written.is_err() == ",
+         ("node.addr.ip.is_ipv6() != ipv6", "node.addr.ip.is_ipv6() && !ipv6")),
+        ("a list of nodes is written from its end", "up_to_8_ipv4_nodes_are_written_as_specified",
+         "written[number * width + place] == ", ("for node in nodes {", "for node in nodes.iter().rev() {")),
+        ("the nodes of a list lose the end of their addresses",
+         "up_to_8_ipv6_nodes_are_written_as_specified", "written.len() == count * width",
+         ("extend_from_slice(&node.encode())", "extend_from_slice(&node.encode()[..26])")),
+        ("the first ID of a list is written again at the end", "up_to_8_ids_are_written_as_specified",
+         "written.len() == count * 20",
+         ("for sample in samples {", "for sample in samples.iter().chain(samples.first()) {")),
+    ],
+    SCRAPE: [
+        ("the bits of a byte are counted from the highest", "an_index_sets_its_own_bit_and_no_other",
+         "bit(&filter, position) == ", ("|= 1 << (index % 8)", "|= 128 >> (index % 8)")),
+        ("an index clears the other bits of its byte", "an_index_sets_its_own_bit_and_no_other",
+         "bit(&filter, position) == ", ("|= 1 << (index % 8)", "= 1 << (index % 8)")),
+        ("no index is the last bit", "an_index_sets_its_own_bit_and_no_other",
+         "bit(&filter, position) == ", ("index % SCRAPE_BLOOM_BITS;", "index % (SCRAPE_BLOOM_BITS - 1);")),
+        ("what follows a scrape filter is left out", "only_strings_of_256_bytes_are_scrape_filters",
+         "value.len() == 256",
+         ("SCRAPE_BLOOM_BYTES] = value\n", "SCRAPE_BLOOM_BYTES] = value[..value.len().min(SCRAPE_BLOOM_BYTES)]\n")),
     ],
     BACKOFF: [
         ("the wait has no limit, as it was", "the_wait_is_the_formula_up_to_the_longest_wait",
