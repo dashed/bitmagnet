@@ -150,7 +150,7 @@ func TestGenerateDHTPingFindNodeSupervisorParity(t *testing.T) {
 	scenarios := []pingFindNodeSupervisorScenario{
 		{
 			id: "unknown_method_204", goTerminal: "method_unknown_reply_sent",
-			rustTerminal: "reply_sent", wire: query("U1", dht.QGetPeers), source: remote,
+			rustTerminal: "reply_sent", wire: query("U1", "unknown"), source: remote,
 			responseErr: dhtresponder.ErrMethodUnknown,
 		},
 		{
