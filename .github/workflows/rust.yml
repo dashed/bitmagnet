@@ -96,9 +96,9 @@ defaults:
   run:
     working-directory: bitmagnet-rs
 
-# The jobs that take longest, drive-pg, stores-pg and test-pg, go on after a step that failed, so that
-# one run shows everything that is wrong. If several fail, begin with the first: a later one can fail
-# because of what that one left in the database.
+# The long jobs with PostgreSQL, drive-pg, stores-pg, test-pg and test-search-pg, go on after a step that
+# failed, so that one run shows everything that is wrong. If several fail, begin with the first: a later
+# one can fail because of what that one left in the database.
 #
 # All caches together get 10 GB, and the oldest go first. Only the main line saves any, because
 # another pull request cannot read what one has saved.
@@ -259,32 +259,42 @@ jobs:
           workspaces: bitmagnet-rs
           save-if: ${{ github.event_name == 'push' }}
       - name: Start the record of what runs
+        id: ready
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       # Go fills the database, and writes down what its own search finds there. The Rust search then
       # has to find the same.
       - name: Compare the search queries with Go
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           (cd .. && go test -tags integration -count=1 ./internal/parity \
             -run '^TestGenerateSearchQueryParityFixtures$')
           cargo test -p bitmagnet-search-query --test parity_pg --test candidate_hydration_pg -- \
             --ignored --test-threads=1
+      - name: Compare the whole search with Go
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
           (cd .. && go test -tags integration -count=1 ./internal/parity \
             -run '^TestGeneratePhase2SearchQueryParityFixtures$')
           cargo test -p bitmagnet-search-query --test phase2_parity_pg -- --ignored
       - name: Check that the committed fixtures are what Go finds
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: git diff --exit-code -- ../testdata/parity/searchquery
       - name: Search where a day, a week, a month and a year begin
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           (cd .. && go test -tags integration -count=1 ./internal/database/search \
             -run '^TestPeriodsMeetInPostgreSQL$')
           cargo test -p bitmagnet-search-query --test time_frames_pg -- --ignored
       - name: Search for a text without a word
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-search-query --test without_words_pg -- --ignored
       - name: Fill the indexes from that database
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           cargo test -p bitmagnet-search --bin backfill --bin bitmagnet-pathsearch-backfill -- \
             --ignored --test-threads=1
       - name: Refine search results from PostgreSQL
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-search-serve --test pg_adapter_pg -- --ignored --test-threads=1
       - name: Keep the record for every-test-ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -968,7 +978,7 @@ jobs:
 
   # Beside test-pg and not in it, so that the two run at once.
   drive-pg:
-    name: live-PG programs (Spock drives the workers, the importer and the index followers)
+    name: live-PG programs (Spock drives them through their models)
     runs-on: ubuntu-latest
     # A test that hangs would hold it for 6 hours.
     timeout-minutes: 45
