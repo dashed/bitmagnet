@@ -87,14 +87,14 @@ The owned scrape-worker checkpoint is
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`1811c6f69eef93f6719d57f52609bab0079ccfc32ba2916a6ba08c73e271bee9`.
+`f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
 `6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc`.
+`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -601,7 +601,7 @@ state rather than across an arbitrary concurrent snapshot.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc`,
+`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -1565,7 +1565,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc`.
+`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1664,7 +1664,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`1811c6f69eef93f6719d57f52609bab0079ccfc32ba2916a6ba08c73e271bee9`.
+`f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
