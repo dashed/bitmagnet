@@ -73,7 +73,7 @@ def places(file, name, path):
 
 # Up to the first line that is only a brace. If a string of a test has such a line, the rest of
 # the module counts as production code, so that is a false alarm and hides nothing.
-TESTS = re.compile(r"^#\[cfg\((?:all\()?test\b[^\n]*\]\n(?:#\[[^\n]*\n)*"
+TESTS = re.compile(r"^#\[cfg\((?:all\()?(?:test|kani)\b[^\n]*\]\n(?:#\[[^\n]*\n)*"
                    r"(?:pub(?:\([a-z]+\))? )?mod \w+ \{\n.*?^\}$", re.MULTILINE | re.DOTALL)
 
 
@@ -84,11 +84,11 @@ def without_tests(text):
 
 
 def production():
-    """The text of the Rust programs and libraries, without tests and comments."""
+    """The text of the Rust programs and libraries, without tests, proofs and comments."""
     sources = {file: file.read_text() for file in CRATES.glob("*/src/**/*.rs")}
     only_in_tests = set()
     for file, text in sources.items():
-        for name, path in modules(text, r"#\[cfg\((?:all\()?test\b[^\n]*\]\n"):
+        for name, path in modules(text, r"#\[cfg\((?:all\()?(?:test|kani)\b[^\n]*\]\n"):
             only_in_tests |= places(file, name, path)
     # The modules of such a module are for tests as well.
     look_at = only_in_tests & sources.keys()

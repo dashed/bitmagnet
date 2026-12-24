@@ -141,12 +141,12 @@ func TestSpockDriveCleanup(t *testing.T) {
 	} {
 		proxy, dsn := newCleanupProxy(t, cleanerDSN(t, name, side, options))
 
-		var real cleaner = &goCleaner{t: t, dsn: dsn}
+		var cleans cleaner = &goCleaner{t: t, dsn: dsn}
 		if side == cleanupRust {
-			real = &rustCleaner{dsn: dsn}
+			cleans = &rustCleaner{dsn: dsn}
 		}
 
-		d.sides[side] = &cleanupSide{name: side, cleaner: real, proxy: proxy}
+		d.sides[side] = &cleanupSide{name: side, cleaner: cleans, proxy: proxy}
 	}
 
 	defer func() {
@@ -430,7 +430,7 @@ func (d *cleanupDrive) enqueue(job cleanupJob) error {
 }
 
 func (d *cleanupDrive) settle(job cleanupJob, end string, keeps int) error {
-	if err := d.worker.settle(job, end == "Processed"); err != nil {
+	if err := d.worker.settle(job, end == driveProcessed); err != nil {
 		return err
 	}
 
@@ -1040,7 +1040,7 @@ func (d *cleanupDrive) rows() ([][2]any, error) {
 				is = "Running"
 			}
 		case model.QueueJobStatusProcessed, model.QueueJobStatusFailed:
-			end := "Processed"
+			end := driveProcessed
 			if row.Status == model.QueueJobStatusFailed {
 				end = "Failed"
 			}

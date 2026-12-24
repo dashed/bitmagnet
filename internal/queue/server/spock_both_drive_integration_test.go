@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+	"github.com/bitmagnet-io/bitmagnet/internal/database/databasetest"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
@@ -108,7 +109,10 @@ func TestSpockDriveBoth(t *testing.T) {
 		mistake: mistake,
 		db:      query.QueueJob.UnderlyingDB(),
 		goSide:  &goSide{claims: openDriveQuery(t, driveDSN(t, name, bothGoClaims))},
-		rust:    &rustSide{mistake: mistake, dsn: driveDSN(t, name, bothRust)},
+		rust: &rustSide{
+			mistake: mistake,
+			dsn:     databasetest.Roles(t, driveDSN(t, name, bothRust), "process_torrent.sql"),
+		},
 	}
 	d.goSide.pausesAtTmdb = start == bothSameTorrent
 	d.goSide.work = NewProcessTorrent(t, driveDSN(t, name, "drive-go-work"), d.goSide.askedTmdb)
