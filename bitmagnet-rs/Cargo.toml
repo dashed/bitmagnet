@@ -16,6 +16,7 @@ members = [
     "crates/bitmagnet-fts",
     "crates/bitmagnet-search-serve",
     "crates/bitmagnet-service",
+    "crates/bitmagnet-api",
     "crates/bitmagnet-graphql",
     "crates/bitmagnet-queue",
     "crates/bitmagnet-release",

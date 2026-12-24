@@ -4,7 +4,9 @@ The Rust port has no GraphQL in the end (#35, #36, #44). It answers the React ap
 HTTP, with one endpoint for each thing the app does. Go keeps `/graphql` until Go is retired, and
 stays the reference for what an answer contains.
 
-Read from the code at `62570c98`. "Planned" means that nothing is built yet.
+The API is `bitmagnet-rs/crates/bitmagnet-api`. It has `POST /api/torrents/search` and
+`GET /api/version` so far, no image, and no user: the React app still sends GraphQL. The tables below
+were read from the code at `62570c98`.
 
 ## What the React app reads
 
@@ -47,11 +49,49 @@ The Go server also shows a playground on `GET /graphql`. A comment in
 repository, and the user documentation lists `/graphql` as an endpoint. So a caller that this table
 does not know is possible.
 
+## How the API works
+
+`bitmagnet-service` knows what an answer contains, and neither HTTP nor GraphQL. It has one operation,
+"search torrents", which owns the time limit, the choice between the backends, and the report of what
+is missing. `bitmagnet-api` and `bitmagnet-graphql` only translate for it.
+
+Every endpoint goes through one function (`endpoint.rs`): read the request, call the service within
+the time limit, and answer. An endpoint says only its path, its request, its answer and what to call.
+So none can forget a limit, or have errors of its own.
+
+A request that makes no sense is refused with status 400 and the name of the field: an unknown field
+or value, a text that is empty or too long, more than 100 values in a list, a page after 10,000, a
+size range that ends before it starts. Each error has the same form:
+
+```json
+{
+  "error": {
+    "code": "invalid_request",
+    "message": "101 is not from 1 to 100",
+    "temporary": false,
+    "field": "limit"
+  }
+}
+```
+
+`temporary` says whether the same request can work a little later. What PostgreSQL said is only in the
+log.
+
+`openapi.json` in the crate describes all of it. It is made from the Rust types, and a test fails if
+it is not up to date, or if a list, text or number of a request has no bound:
+
+```sh
+cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json
+```
+
+A request to change something can only be JSON with its content type. A browser does not send that to
+another site without asking it first, and the API never agrees.
+
 ## How a torrent search picks its backend
 
 `spec/search_route.spock` has this as a model, and its
-[driver](spec/README.md#driving-the-real-torrent-search) compares the code with it. The JSON API
-itself is not there yet: the GraphQL server uses the search, and leaves out where an answer came from.
+[driver](spec/README.md#driving-the-real-torrent-search) compares the code with it. The JSON API says
+where an answer came from. The Rust GraphQL server uses the same search, and leaves that out.
 
 The path index finds torrents by the files in them. It names candidates, and the search reads their
 rows from PostgreSQL and checks them. A health check asks the index at intervals, and a search trusts

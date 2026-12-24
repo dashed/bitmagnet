@@ -1,0 +1,126 @@
+//! The two real servers, on one database.
+
+use std::net::TcpListener;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context as _, Result};
+use reqwest::{Client, StatusCode};
+use serde_json::{json, Value};
+
+const GO: &str = "BITMAGNET_GO_SERVER";
+
+/// What the React app selects.
+const QUERY: &str = "query($input: TorrentContentSearchQueryInput!) {
+  torrentContent { search(input: $input) {
+    totalCount totalCountIsEstimate hasNextPage
+    items {
+      id infoHash title contentType seeders leechers dhtSeenCount dhtFirstSeenAt dhtLastSeenAt
+      publishedAt torrent { fileExtensions filesCount magnetUri name singleFile size }
+    }
+    aggregations {
+      contentType { value label count isEstimate }
+      torrentSource { value label count isEstimate }
+      torrentTag { value label count isEstimate }
+      torrentFileType { value label count isEstimate }
+      language { value label count isEstimate }
+      genre { value label count isEstimate }
+      videoResolution { value label count isEstimate }
+      videoSource { value label count isEstimate }
+    }
+  } }
+}";
+
+pub(crate) struct Servers {
+    http: Client,
+    go: Server,
+    rust: Server,
+}
+
+struct Server {
+    process: Child,
+    address: String,
+}
+
+impl Server {
+    fn start(command: &mut Command, listen: &str) -> Result<Self> {
+        // Free now, and nobody else asks for it before the server does.
+        let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let address = format!("127.0.0.1:{port}");
+        let process = command
+            .env(listen, &address)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .with_context(|| format!("start {command:?}"))?;
+        Ok(Self { process, address })
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Servers {
+    pub(crate) async fn start(database: &str) -> Result<Self> {
+        let go = std::env::var_os(GO)
+            .with_context(|| format!("set {GO} to the output of `go build -o PATH .`"))?;
+        let mut go = Command::new(go);
+        go.args(["worker", "run", "--keys=http_server"])
+            // Days begin at the same time in both.
+            .env("TZ", "UTC")
+            .env("POSTGRES_DSN", database)
+            .env("TMDB_ENABLED", "false")
+            // Each test has another database under the same name.
+            .env("GORM_CACHE_CACHE_ENABLED", "false");
+        let mut rust = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
+        rust.env("BITMAGNET_POSTGRES_DSN", database);
+        let mut servers = Self {
+            http: Client::builder().timeout(Duration::from_secs(30)).build()?,
+            go: Server::start(&mut go, "HTTP_SERVER_LOCAL_ADDRESS")?,
+            rust: Server::start(&mut rust, "LISTEN_ADDR")?,
+        };
+        servers.wait().await?;
+        Ok(servers)
+    }
+
+    async fn wait(&mut self) -> Result<()> {
+        for _ in 0..300 {
+            for server in [&mut self.go, &mut self.rust] {
+                if let Some(status) = server.process.try_wait()? {
+                    bail!("a server ended: {status}");
+                }
+            }
+            let input = json!({ "limit": 1 });
+            if self.go(&input).await.is_ok() && self.rust(&json!({})).await.is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        bail!("a server does not answer");
+    }
+
+    /// Go's answer to a search, or its errors.
+    pub(crate) async fn go(&self, input: &Value) -> Result<Result<Value, Value>> {
+        let request = json!({ "query": QUERY, "variables": { "input": input } });
+        let url = format!("http://{}/graphql", self.go.address);
+        let answer = self.http.post(url).json(&request).send().await?;
+        let mut answer: Value = answer.json().await?;
+        let errors = answer["errors"].take();
+        if !errors.is_null() {
+            return Ok(Err(errors));
+        }
+        let answer = answer["data"]["torrentContent"]["search"].take();
+        ensure!(answer.is_object(), "no answer to {input}");
+        Ok(Ok(answer))
+    }
+
+    pub(crate) async fn rust(&self, body: &Value) -> Result<(StatusCode, Value)> {
+        let url = format!("http://{}/api/torrents/search", self.rust.address);
+        let answer = self.http.post(url).json(body).send().await?;
+        Ok((answer.status(), answer.json().await?))
+    }
+}

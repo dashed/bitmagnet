@@ -1,0 +1,187 @@
+//! The parts of a request. Each refuses what makes no sense while it is read, and describes the
+//! same rule in its schema.
+
+use std::borrow::Cow;
+use std::marker::PhantomData;
+
+use bitmagnet_service::query::{check_time_frame, TorrentContentFacet};
+use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
+
+/// The largest whole number that JavaScript can keep.
+pub(crate) const LARGEST_NUMBER: u64 = (1 << 53) - 1;
+
+/// A whole number from `MIN` to `MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Whole<const MIN: u64, const MAX: u64>(pub(crate) u64);
+
+impl<'de, const MIN: u64, const MAX: u64> Deserialize<'de> for Whole<MIN, MAX> {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        let value = u64::deserialize(json)?;
+        if (MIN..=MAX).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(D::Error::custom(format!(
+                "{value} is not from {MIN} to {MAX}"
+            )))
+        }
+    }
+}
+
+impl<const MIN: u64, const MAX: u64> JsonSchema for Whole<MIN, MAX> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Whole".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "integer", "minimum": MIN, "maximum": MAX })
+    }
+}
+
+/// A text of up to `MAX` characters, one of which can be seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Text<const MAX: usize>(pub(crate) String);
+
+impl<'de, const MAX: usize> Deserialize<'de> for Text<MAX> {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(json)?;
+        if value.trim().is_empty() {
+            return Err(D::Error::custom("the text is empty"));
+        }
+        // PostgreSQL cannot keep one, so nothing can match.
+        if value.contains('\0') {
+            return Err(D::Error::custom("the text has a null character"));
+        }
+        if value.chars().count() > MAX {
+            let message = format!("the text has more than {MAX} characters");
+            return Err(D::Error::custom(message));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl<const MAX: usize> JsonSchema for Text<MAX> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Text".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "string", "minLength": 1, "maxLength": MAX, "pattern": "\\S" })
+    }
+}
+
+/// From one to a hundred values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct List<T>(pub(crate) Vec<T>);
+
+/// The most values in any list of a request.
+const MOST_VALUES: usize = 100;
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for List<T> {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        let values = Vec::deserialize(json)?;
+        if (1..=MOST_VALUES).contains(&values.len()) {
+            Ok(Self(values))
+        } else {
+            let message = format!("{} values, not 1 to {MOST_VALUES}", values.len());
+            Err(D::Error::custom(message))
+        }
+    }
+}
+
+impl<T: JsonSchema> JsonSchema for List<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        format!("List_of_{}", T::schema_name()).into()
+    }
+
+    fn json_schema(schemas: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "array",
+            "items": schemas.subschema_for::<T>(),
+            "minItems": 1,
+            "maxItems": MOST_VALUES,
+        })
+    }
+}
+
+/// A facet whose values are the same in every database.
+pub(crate) trait Fixed {
+    /// Its name in the description.
+    const NAME: &'static str;
+    const FACET: TorrentContentFacet;
+
+    /// Its values, but for the one that stands for "unknown".
+    fn values() -> impl Iterator<Item = &'static str> {
+        let values = Self::FACET.fixed_values().unwrap_or_default();
+        let values = values.iter().map(|(value, _)| *value);
+        values.filter(|value| *value != "null")
+    }
+}
+
+/// One value of a facet.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ValueOf<F>(pub(crate) &'static str, PhantomData<F>);
+
+impl<'de, F: Fixed> Deserialize<'de> for ValueOf<F> {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        let given = String::deserialize(json)?;
+        F::values()
+            .find(|value| *value == given)
+            .map(|value| Self(value, PhantomData))
+            .ok_or_else(|| D::Error::custom(format!("{given:?} is not a {}", F::NAME)))
+    }
+}
+
+impl<F: Fixed> JsonSchema for ValueOf<F> {
+    fn schema_name() -> Cow<'static, str> {
+        F::NAME.into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "string", "enum": F::values().collect::<Vec<_>>() })
+    }
+}
+
+/// When something was published, in words such as `7d`, `last month` or
+/// `2024-01-01 to 2024-01-31`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimeFrame(pub(crate) String);
+
+impl<'de> Deserialize<'de> for TimeFrame {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        let Text(value) = Text::<100>::deserialize(json)?;
+        check_time_frame(&value).map_err(D::Error::custom)?;
+        Ok(Self(value))
+    }
+}
+
+impl JsonSchema for TimeFrame {
+    fn schema_name() -> Cow<'static, str> {
+        "TimeFrame".into()
+    }
+
+    fn json_schema(schemas: &mut SchemaGenerator) -> Schema {
+        let mut schema = Text::<100>::json_schema(schemas);
+        let words =
+            "A number and one of `s`, `m`, `h`, `d`, `w`, `M` and `y`; `today`, `yesterday`, \
+                     or `this` and `last` with `week`, `month` and `year`; a date; or two dates \
+                     with ` to ` between them.";
+        schema.insert("description".to_owned(), words.into());
+        let examples = ["7d", "last month", "2024-01-01 to 2024-01-31"];
+        schema.insert("examples".to_owned(), examples.into_iter().collect());
+        schema
+    }
+}

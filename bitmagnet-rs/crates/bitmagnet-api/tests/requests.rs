@@ -1,0 +1,435 @@
+//! Requests over HTTP, answered by a search that says what the test wants.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
+use bitmagnet_api::{Api, Server};
+use bitmagnet_service::query::{
+    AggregationGroup, AggregationItem, Criteria, FacetLogic, OrderDirection, SearchResult,
+    TorrentContentFacet, TorrentContentOrderField,
+};
+use bitmagnet_service::{
+    Error, Missing, Reason, Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch,
+};
+use serde_json::{json, Value};
+use tower::ServiceExt as _;
+
+type Answer = fn() -> Result<TorrentAnswer>;
+
+/// Notes each query, and gives the same answer to all. Without one it never answers.
+struct Scripted {
+    answer: Option<Answer>,
+    queries: Mutex<Vec<TorrentQuery>>,
+}
+
+#[async_trait]
+impl TorrentSearch for Scripted {
+    async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer> {
+        self.queries.lock().unwrap().push(query);
+        match self.answer {
+            Some(answer) => answer(),
+            None => std::future::pending().await,
+        }
+    }
+}
+
+fn server(answer: Option<Answer>) -> (Router, Arc<Scripted>) {
+    let torrents = Arc::new(Scripted {
+        answer,
+        queries: Mutex::default(),
+    });
+    let router = Api::new().serve(Server {
+        torrents: torrents.clone(),
+        version: "1.2.3".to_owned(),
+        time_limit: Duration::from_secs(30),
+    });
+    (router, torrents)
+}
+
+fn nothing(source: Source) -> Result<TorrentAnswer> {
+    let result = SearchResult::default();
+    Ok(TorrentAnswer { result, source })
+}
+
+fn from_postgresql() -> Result<TorrentAnswer> {
+    nothing(Source::PostgreSql { fallback: None })
+}
+
+async fn send(router: Router, request: Request<Body>) -> (StatusCode, bool, Value) {
+    let response = router.oneshot(request).await.expect("never fails");
+    let status = response.status();
+    let headers = response.headers();
+    assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+    let retry_after = headers.contains_key(header::RETRY_AFTER);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("a body");
+    let body = serde_json::from_slice(&body).expect("JSON");
+    (status, retry_after, body)
+}
+
+async fn search(router: Router, body: impl Into<Body>) -> (StatusCode, bool, Value) {
+    let request = Request::post("/api/torrents/search")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.into())
+        .expect("a request");
+    send(router, request).await
+}
+
+/// Sends `request`, and gives back what the search was asked.
+async fn asked(request: Value) -> TorrentQuery {
+    let (router, torrents) = server(Some(from_postgresql));
+    let (status, _, answer) = search(router, request.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{request}: {answer}");
+    let query = torrents.queries.lock().unwrap().pop();
+    query.expect("one search")
+}
+
+#[tokio::test]
+async fn an_empty_request_is_for_the_newest_torrents() {
+    let query = asked(json!({})).await;
+    assert_eq!((query.limit, query.offset), (20, 0));
+    assert!(query.total_count && query.has_next_page && !query.files);
+    assert_eq!((query.text, query.filter), (None, None));
+    assert!(query.facets.is_empty());
+    let [order] = query.order[..] else {
+        panic!("one order");
+    };
+    assert_eq!(order.field, TorrentContentOrderField::PublishedAt);
+    assert_eq!(order.direction, OrderDirection::Descending);
+
+    let query = asked(json!({ "query": "matrix" })).await;
+    assert_eq!(query.order[0].field, TorrentContentOrderField::Relevance);
+}
+
+#[tokio::test]
+async fn every_part_of_a_request_reaches_the_search() {
+    let query = asked(json!({
+        "query": "a\"\"|b",
+        "page": 10_000,
+        "limit": 100,
+        "order": { "by": "filesCount" },
+        "filters": {
+            "contentType": ["tv_show", null],
+            "size": { "min": 0, "max": 9_007_199_254_740_991_u64 },
+            "publishedAt": "7d",
+            "torrentSource": ["dht"],
+            "torrentTag": ["null"],
+            "torrentFileType": ["video"],
+            "language": ["fr", "en"],
+            "genre": ["tmdb:28"],
+            "videoResolution": [null, "V1080p"],
+            "videoSource": ["BluRay"],
+        },
+        "facets": ["genre", "contentType"],
+    }))
+    .await;
+    assert_eq!(query.text.as_deref(), Some("a\"\"|b"));
+    assert_eq!((query.limit, query.offset), (100, 999_900));
+    assert_eq!(query.order[0].field, TorrentContentOrderField::FilesCount);
+    assert_eq!(query.order[0].direction, OrderDirection::Ascending);
+    let size = Criteria::SizeRange {
+        min: Some(0),
+        max: Some(9_007_199_254_740_991),
+    };
+    let published_at = Criteria::PublishedAt("7d".to_owned());
+    assert_eq!(query.filter, Some(Criteria::And(vec![size, published_at])));
+
+    let facets: Vec<_> = query
+        .facets
+        .iter()
+        .map(|facet| {
+            let filter: Vec<_> = facet.filter.iter().map(String::as_str).collect();
+            (facet.facet, facet.aggregate, filter)
+        })
+        .collect();
+    use TorrentContentFacet as Facet;
+    assert_eq!(
+        facets,
+        [
+            (Facet::ContentType, true, vec!["null", "tv_show"]),
+            (Facet::TorrentSource, false, vec!["dht"]),
+            (Facet::TorrentTag, false, vec!["null"]),
+            (Facet::FileType, false, vec!["video"]),
+            (Facet::Language, false, vec!["en", "fr"]),
+            (Facet::ContentGenre, true, vec!["tmdb:28"]),
+            (Facet::VideoResolution, false, vec!["V1080p", "null"]),
+            (Facet::VideoSource, false, vec!["BluRay"]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_request_that_makes_no_sense_is_refused_and_says_where() {
+    let many = |value: Value, times: usize| Value::Array(vec![value; times]);
+    for (request, field) in [
+        (json!([]), None),
+        (json!({ "querry": "a" }), Some("querry")),
+        (json!({ "query": "" }), Some("query")),
+        (json!({ "query": " \t" }), Some("query")),
+        (json!({ "query": "a\0b" }), Some("query")),
+        (json!({ "query": "é".repeat(501) }), Some("query")),
+        (json!({ "query": 5 }), Some("query")),
+        (json!({ "page": 0 }), Some("page")),
+        (json!({ "page": 10_001 }), Some("page")),
+        (json!({ "page": "1" }), Some("page")),
+        (json!({ "limit": 0 }), Some("limit")),
+        (json!({ "limit": 101 }), Some("limit")),
+        (json!({ "limit": -1 }), Some("limit")),
+        (json!({ "limit": 1.5 }), Some("limit")),
+        (json!({ "order": {} }), Some("order")),
+        (json!({ "order": { "by": "info_hash" } }), Some("order.by")),
+        (
+            json!({ "order": { "by": "relevance", "descending": true } }),
+            Some("order.by"),
+        ),
+        (
+            json!({ "query": "a", "order": { "by": "relevance" } }),
+            Some("order.descending"),
+        ),
+        (json!({ "filters": { "size": {} } }), Some("filters.size")),
+        (
+            json!({ "filters": { "size": { "min": 2, "max": 1 } } }),
+            Some("filters.size"),
+        ),
+        (
+            json!({ "filters": { "size": { "min": 9_007_199_254_740_992_u64 } } }),
+            Some("filters.size.min"),
+        ),
+        (
+            json!({ "filters": { "publishedAt": "soon" } }),
+            Some("filters.publishedAt"),
+        ),
+        (
+            json!({ "filters": { "publishedAt": "2024-02-01 to 2024-01-01" } }),
+            Some("filters.publishedAt"),
+        ),
+        (
+            json!({ "filters": { "language": [] } }),
+            Some("filters.language"),
+        ),
+        (
+            json!({ "filters": { "language": ["en", "xx"] } }),
+            Some("filters.language[1]"),
+        ),
+        (
+            json!({ "filters": { "language": many(json!("en"), 101) } }),
+            Some("filters.language"),
+        ),
+        (
+            json!({ "filters": { "language": [null] } }),
+            Some("filters.language[0]"),
+        ),
+        (
+            json!({ "filters": { "contentType": ["null"] } }),
+            Some("filters.contentType[0]"),
+        ),
+        (
+            json!({ "filters": { "releaseYear": ["1999"] } }),
+            Some("filters.releaseYear"),
+        ),
+        (json!({ "facets": ["genre", "genre"] }), Some("facets")),
+        (json!({ "facets": ["year"] }), Some("facets[0]")),
+    ] {
+        let (router, torrents) = server(Some(from_postgresql));
+        let (status, _, answer) = search(router, request.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{request}: {answer}");
+        let error = &answer["error"];
+        assert_eq!(error["code"], "invalid_request");
+        assert_eq!(error["temporary"], false);
+        assert_eq!(error["field"].as_str(), field, "{request}: {error}");
+        assert!(torrents.queries.lock().unwrap().is_empty(), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_is_not_one_is_refused() {
+    let post = || Request::post("/api/torrents/search");
+    let json = |body: &str| {
+        let request = post().header(header::CONTENT_TYPE, "application/json; charset=utf-8");
+        request.body(Body::from(body.to_owned())).unwrap()
+    };
+    let form = post().header(header::CONTENT_TYPE, "text/plain");
+    for (request, status, code) in [
+        (json("{"), 400, "invalid_request"),
+        (json("{} {}"), 400, "invalid_request"),
+        (json(""), 400, "invalid_request"),
+        (json(&" ".repeat(256 * 1024 + 1)), 413, "too_large"),
+        (form.body(Body::from("{}")).unwrap(), 415, "not_json"),
+        (post().body(Body::from("{}")).unwrap(), 415, "not_json"),
+        (
+            Request::get("/api/torrents/search")
+                .body(Body::empty())
+                .unwrap(),
+            405,
+            "method_not_allowed",
+        ),
+        (
+            Request::get("/api/torrents").body(Body::empty()).unwrap(),
+            404,
+            "not_found",
+        ),
+    ] {
+        let at = format!("{} {}", request.method(), request.uri());
+        let (router, torrents) = server(Some(from_postgresql));
+        let (got, _, answer) = send(router, request).await;
+        assert_eq!(got.as_u16(), status, "{at}: {answer}");
+        assert_eq!(answer["error"]["code"], code, "{at}");
+        assert!(torrents.queries.lock().unwrap().is_empty(), "{at}");
+    }
+}
+
+#[tokio::test]
+async fn a_failure_is_never_an_empty_page() {
+    let cases: [(Answer, u16, &str, bool); 5] = [
+        (|| Err(Error::Busy), 503, "busy", true),
+        (|| Err(Error::TimedOut), 504, "timed_out", false),
+        (
+            || Err(Error::Unavailable("relation \"secret\"".to_owned())),
+            503,
+            "unavailable",
+            true,
+        ),
+        (
+            || Err(Error::NotConfigured("secret")),
+            503,
+            "unavailable",
+            false,
+        ),
+        (
+            || Err(Error::Refused("no such facet".to_owned())),
+            400,
+            "invalid_request",
+            false,
+        ),
+    ];
+    for (answer, status, code, temporary) in cases {
+        let (got, retry_after, answer) = search(server(Some(answer)).0, "{}").await;
+        assert_eq!(got.as_u16(), status, "{answer}");
+        assert_eq!(answer["error"]["code"], code);
+        assert_eq!(answer["error"]["temporary"], temporary);
+        assert_eq!(retry_after, temporary);
+        assert!(answer.get("items").is_none());
+        assert!(!answer.to_string().contains("secret"), "{answer}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_endpoint_can_take_longer_than_the_limit() {
+    let since = tokio::time::Instant::now();
+    let (status, _, answer) = search(server(None).0, "{}").await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(answer["error"]["code"], "timed_out");
+    assert_eq!(since.elapsed().as_secs(), 30);
+}
+
+#[tokio::test]
+async fn an_answer_says_what_it_lacks() {
+    let answer: Answer = || {
+        nothing(Source::PathIndex {
+            missing: [
+                Missing::Time,
+                Missing::Memory,
+                Missing::LargeTorrents,
+                Missing::Facets,
+            ]
+            .into(),
+        })
+    };
+    let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
+    assert_eq!(
+        answer,
+        json!({
+            "items": [],
+            "total": { "count": 0, "isEstimate": false },
+            "hasNextPage": false,
+            "facets": {},
+            "incomplete": ["time", "memory", "large_torrents", "facets"],
+            "backend": "path_index",
+        })
+    );
+
+    let fallbacks: [(Answer, &str); 5] = [
+        (|| fallback(Reason::IndexUnavailable), "index_unavailable"),
+        (|| fallback(Reason::IndexBehind), "index_behind"),
+        (|| fallback(Reason::IndexFailed), "index_failed"),
+        (|| fallback(Reason::IndexTimedOut), "index_timed_out"),
+        (
+            || fallback(Reason::CandidatesUnreadable),
+            "candidates_unreadable",
+        ),
+    ];
+    for (answer, name) in fallbacks {
+        let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
+        assert_eq!(answer["fallback"], name);
+        assert_eq!(answer["backend"], "postgresql");
+    }
+    let (_, _, answer) = search(server(Some(from_postgresql)).0, "{}").await;
+    assert_eq!(answer["backend"], "postgresql");
+    assert!(answer.get("fallback").is_none());
+}
+
+fn fallback(reason: Reason) -> Result<TorrentAnswer> {
+    nothing(Source::PostgreSql {
+        fallback: Some(reason),
+    })
+}
+
+#[tokio::test]
+async fn facets_have_the_order_of_their_labels_and_unknown_at_the_end() {
+    let answer: Answer = || {
+        let group = |values: &[(&str, &str)]| AggregationGroup {
+            label: String::new(),
+            logic: FacetLogic::Or,
+            items: values
+                .iter()
+                .map(|(value, label)| {
+                    let item = AggregationItem {
+                        label: (*label).to_owned(),
+                        count: 3,
+                        is_estimate: false,
+                    };
+                    ((*value).to_owned(), item)
+                })
+                .collect(),
+        };
+        let mut result = SearchResult::default();
+        result.aggregations = [
+            (
+                TorrentContentFacet::VideoResolution.key().to_owned(),
+                group(&[("V1080p", "1080p"), ("V720p", "720p"), ("null", "Unknown")]),
+            ),
+            (
+                TorrentContentFacet::TorrentTag.key().to_owned(),
+                group(&[("null", "null"), ("a", "a"), ("z", "z")]),
+            ),
+        ]
+        .into();
+        let source = Source::PostgreSql { fallback: None };
+        Ok(TorrentAnswer { result, source })
+    };
+    let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
+    let values = |facet: &str| {
+        let values = answer["facets"][facet].as_array().expect(facet).iter();
+        values
+            .map(|value| value["value"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values("videoResolution"), ["V720p", "V1080p", Value::Null]);
+    // This is a tag that someone calls "null".
+    assert_eq!(values("torrentTag"), ["a", "null", "z"]);
+}
+
+#[tokio::test]
+async fn the_version_is_that_of_the_server() {
+    let request = Request::get("/api/version").body(Body::empty()).unwrap();
+    let (status, _, answer) = send(server(None).0, request).await;
+    assert_eq!(
+        (status, answer),
+        (StatusCode::OK, json!({ "version": "1.2.3" }))
+    );
+}
