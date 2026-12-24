@@ -124,6 +124,7 @@ for its own search. Each backend searches at most once for a request.
 | the torrents are read, and counting them by facet fails or takes too long | the torrents, with `facets` in `incomplete`                    |
 | PostgreSQL's own search fails                                             | error `unavailable`                                            |
 | PostgreSQL's own search takes too long                                    | error `timed_out`                                              |
+| PostgreSQL's own search finds a torrent that is not in `torrents`          | error `internal`, counted in `bitmagnet_search_incomplete_results_total` |
 
 A search has 20 seconds, 8 of them for its part with the index. There it waits 4 seconds at most for
 its turn to read candidates, so that it has time left to read them. All three are settings, and a
