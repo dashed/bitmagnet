@@ -52,6 +52,9 @@ type Flaw =
     | GivesUpWhatItHas
     // GetPeers and Scrape wait for room on the way back, however long it takes.
     | WaitsForTheWayBack
+    // At a stop, the maintenance goes on until nobody can send it a node any more. So it waits for
+    // GetPeers and Scrape, and they wait for it.
+    | MaintenanceWaitsForTheWayBack
 
 // What is wrong with the crawler, on purpose or not.
 const FLAWS: Set<Flaw>;
@@ -213,10 +216,12 @@ impl State {
         self.stopped && s in {GetPeers, MetaInfo, Scrape} && !(FinishesEverything in FLAWS)
     }
 
-    // Nobody can send to this stage any more.
+    // Nobody can send to this stage any more. The maintenance is the first to close a queue. It is also
+    // what makes the pipeline a loop, so it must not wait for the stages.
     fn is_closed(self, s: Stage) -> Bool {
         match s {
-            Triage => self.stopped,
+            Triage => self.stopped
+            && (!(MaintenanceWaitsForTheWayBack in FLAWS) || ({GetPeers, Scrape} <= self.over)),
             GetPeers => Triage in self.over,
             MetaInfo => GetPeers in self.over,
             SaveTorrent => MetaInfo in self.over,
@@ -968,11 +973,32 @@ model a_stop_ends {
     fairness = [weakly_fair(fn(s: State) { s.the_database_answers() })];
 }
 
+// The crawler as it is: when the time for a stop is up, it is dropped, and no counter has what it
+// still had.
+model today {
+    ..room_for_one;
+    const FLAWS = {IsCutOffSilently};
+    invariants = [
+        State::limits_hold,
+        State::no_hash_is_twice,
+        State::counts_agree,
+        State::saved_or_not,
+        State::a_stop_waits_only_for_the_database,
+        State::a_stop_loses_no_torrent,
+    ];
+}
+
+model known_bug_a_cut_loses_hashes_silently {
+    ..today;
+    invariants = [State::a_cut_loses_no_hash_silently];
+    expect = invariant(State::a_cut_loses_no_hash_silently);
+}
+
 // The crawler before its stop was changed. A stop waited until nodes and peers had answered for
 // every hash, and a torrent that a peer had given waited for the timer of its batch. The process
-// gives a stop 20 seconds. If they were not enough, the torrent was lost, and no counter had it.
+// gives a stop 20 seconds. If they were not enough, the torrent was lost.
 model before {
-    ..room_for_one;
+    ..today;
     const FLAWS = {FinishesEverything, IsCutOffSilently};
     invariants = [
         State::limits_hold,
@@ -983,26 +1009,20 @@ model before {
     ];
 }
 
-model known_bug_a_stop_waits_for_peers {
+model before_a_stop_waited_for_peers {
     ..before;
     invariants = [State::a_stop_waits_only_for_the_database];
     expect = invariant(State::a_stop_waits_only_for_the_database);
 }
 
-model known_bug_a_torrent_waits_for_a_timer {
+model before_a_torrent_waited_for_a_timer {
     ..before;
     const BATCH = 2;
     invariants = [State::a_torrent_waits_only_for_the_database];
     expect = invariant(State::a_torrent_waits_only_for_the_database);
 }
 
-model known_bug_a_cut_loses_hashes_silently {
-    ..before;
-    invariants = [State::a_cut_loses_no_hash_silently];
-    expect = invariant(State::a_cut_loses_no_hash_silently);
-}
-
-model known_bug_a_silent_peer_holds_up_the_stop {
+model before_a_silent_peer_held_up_the_stop {
     ..a_stop_ends;
     const FLAWS = {FinishesEverything};
     expect = property(State::a_stop_ends);
@@ -1048,10 +1068,16 @@ model bug_waits_for_the_way_back {
     expect = property(State::every_hash_gets_through);
 }
 
+model bug_maintenance_waits_for_the_way_back {
+    ..a_stop_ends;
+    const FLAWS = {MaintenanceWaitsForTheWayBack};
+    expect = property(State::a_stop_ends);
+}
+
 // What the real crawler is checked against below, with more hashes. `spock check` stops at the first
 // state.
 model driven {
-    ..before;
+    ..today;
     const ITEMS = 7;
     const RESCRAPE = {5};
     const KNOWN = {6};
@@ -1078,16 +1104,6 @@ model busy_with_room_for_two {
     const INFLIGHT = 2;
     const BATCH = 2;
     const PEERS = 2;
-}
-
-model driven_until_a_stop_waits_for_peers {
-    ..busy;
-    invariants = [State::a_stop_waits_only_for_the_database];
-}
-
-model driven_until_a_torrent_waits_for_a_timer {
-    ..busy_with_room_for_two;
-    invariants = [State::a_torrent_waits_only_for_the_database];
 }
 
 model driven_until_a_cut {
@@ -1168,19 +1184,7 @@ test busy_crawler_with_room_for_two {
     ];
 }
 
-// The three faults above, in the real crawler.
-test known_bug_the_real_stop_waits_for_peers {
-    ..busy_crawler;
-    model = driven_until_a_stop_waits_for_peers;
-    expect = invariant(State::a_stop_waits_only_for_the_database);
-}
-
-test known_bug_a_real_torrent_waits_for_a_timer {
-    ..busy_crawler_with_room_for_two;
-    model = driven_until_a_torrent_waits_for_a_timer;
-    expect = invariant(State::a_torrent_waits_only_for_the_database);
-}
-
+// The fault above, in the real crawler.
 test known_bug_a_real_cut_loses_hashes_silently {
     ..busy_crawler;
     model = driven_until_a_cut;
@@ -1232,6 +1236,39 @@ test bug_works_on_one_too_many {
         "batch=1",
         "peers=1",
         "bug=one-too-many"
+    ];
+    expect = diverges;
+}
+
+// The real crawler with the stop that it had before.
+test before_the_real_crawler_asked_on_after_a_stop {
+    ..busy_crawler;
+    args = [
+        "items=24",
+        "rescrape=4,9,14,19",
+        "known=7,17",
+        "queue=1",
+        "back=1",
+        "inflight=1",
+        "batch=1",
+        "peers=1",
+        "bug=asks-on"
+    ];
+    expect = diverges;
+}
+
+test bug_the_real_maintenance_waits_for_the_way_back {
+    ..busy_crawler;
+    args = [
+        "items=24",
+        "rescrape=4,9,14,19",
+        "known=7,17",
+        "queue=1",
+        "back=1",
+        "inflight=1",
+        "batch=1",
+        "peers=1",
+        "bug=maintenance-waits"
     ];
     expect = diverges;
 }

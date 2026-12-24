@@ -25,7 +25,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
-| `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | **Not at a stop.** See [below](#the-stages-of-the-crawler) |
+| `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | **Not if the stop takes too long.** See [below](#the-stages-of-the-crawler) |
 
 ## What CI has to run
 
@@ -805,22 +805,32 @@ scaling factor of 10, the default. **The maintenance** is nine tasks that find n
 nodes that get-peers and scrape are told of go back to it over a queue of 1,000. That is the only loop.
 The wait for room there ends after a second, so the loop can't lock up.
 
-**What a stop does today.** The maintenance ends first, and the first queue closes. Each stage then
-works off its queue and what it has, and closes the next queue behind it. If one stage ends early or
-panics, all others are told to end at once: they drop their queues and what they work on, and count
-it. If all this is not over 15 of the 20 seconds that the process has, the whole crawler is dropped.
+**What a stop does.** From then on no node and no peer is asked, and those that are being asked are not
+heard out. Everything else goes on. The maintenance ends first, and the first queue closes. Each stage
+then works off its queue and what it has, and closes the next queue behind it. A hash that a node or a
+peer would have to be asked about is given up and counted, and what they gave before the stop is saved.
+So the database is all that a stop waits for. With every queue full it answers for four batches in a row
+until the crawler ends. At a second for each that is 4 s, of the 15 that the process gives a stop.
+
+If one stage ends early or panics, all others are told to end at once: they drop their queues and what
+they work on, and count it. If the stop is not over 15 of the 20 seconds that the process has, the whole
+crawler is dropped.
+
+The way back makes the pipeline a loop: the maintenance gives the stages hashes, and they give it nodes.
+A stop opens the loop there, as the maintenance does not wait for the stages. All that comes after the
+maintenance is no loop.
 
 `crawler_stages.spock` follows each hash. It is in a queue, being worked on, waiting for room in the
 next queue, or it has left for a reason that a counter has. The steps are what happens to the crawler:
 an answer, a timer, a stop. In between it does all it can. `one_move_at_a_time` checks that the order
 of its own moves makes no difference.
 
-**Three things are wrong with the stop:**
+**Three things were wrong with the stop,** and the third still is:
 
-| Model | What happens |
+| Model | What happened |
 | --- | --- |
-| `known_bug_a_stop_waits_for_peers` | After a stop, nodes and peers are still asked about every hash that is in the crawler. The last peer of a hash can take minutes to fail |
-| `known_bug_a_torrent_waits_for_a_timer` | Meanwhile, a torrent that a peer gave waits up to a minute for the timer of its batch. The process gives a stop 15 seconds, and then the torrent is lost |
+| `before_a_stop_waited_for_peers` | After a stop, nodes and peers were still asked about every hash that was in the crawler. The last peer of a hash can take minutes to fail |
+| `before_a_torrent_waited_for_a_timer` | Meanwhile, a torrent that a peer gave waited up to a minute for the timer of its batch. The process gives a stop 15 seconds, and then the torrent was lost |
 | `known_bug_a_cut_loses_hashes_silently` | A crawler that is dropped then says nothing about the hashes that it still had |
 
 Go loses all of that at once: it cancels everything when it stops.
@@ -834,9 +844,10 @@ moves any more. Then it compares who is asked about what, what is saved, and the
 
 In half of the runs there are 7 hashes and a stop at any time. Few hashes get far there, as every answer
 is as often a failure. In the other half (`busy_crawler`) there are 24, and the stop comes only after
-half of them, so that the queues fill. What needs a certain order, chance finds rarely. So the second
-fault above and the limits also have tests of their own beside the driver, step by step and without the
-model.
+half of them, so that the queues fill. What needs a certain order, chance finds rarely. So these also have
+tests of their own beside the driver, step by step and without the model: the second fault above, the
+limits, a maintenance that waits for the way back, and a stop with every queue full, at the sizes of the
+real crawler.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database

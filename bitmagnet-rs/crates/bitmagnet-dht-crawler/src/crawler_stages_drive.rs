@@ -72,8 +72,12 @@ struct Setup {
     rescrape: BTreeSet<usize>,
     known: BTreeSet<usize>,
     queue: NonZeroUsize,
+    /// For the stages that save. The model has one size for all queues.
+    save_queue: Option<NonZeroUsize>,
     back: NonZeroUsize,
     inflight: NonZeroUsize,
+    /// For the stage that asks peers. The model has one limit for all stages.
+    meta_info_inflight: Option<NonZeroUsize>,
     batch: NonZeroUsize,
     peers: usize,
     bug: Option<String>,
@@ -86,8 +90,10 @@ impl Setup {
             rescrape: BTreeSet::new(),
             known: BTreeSet::new(),
             queue: NonZeroUsize::MIN,
+            save_queue: None,
             back: NonZeroUsize::MIN,
             inflight: NonZeroUsize::MIN,
+            meta_info_inflight: None,
             batch: NonZeroUsize::MIN,
             peers: 0,
             bug: None,
@@ -101,8 +107,10 @@ impl Setup {
                 "rescrape" => setup.rescrape = several(),
                 "known" => setup.known = several(),
                 "queue" => setup.queue = NonZeroUsize::new(number()).unwrap(),
+                "save_queue" => setup.save_queue = NonZeroUsize::new(number()),
                 "back" => setup.back = NonZeroUsize::new(number()).unwrap(),
                 "inflight" => setup.inflight = NonZeroUsize::new(number()).unwrap(),
+                "meta_info_inflight" => setup.meta_info_inflight = NonZeroUsize::new(number()),
                 "batch" => setup.batch = NonZeroUsize::new(number()).unwrap(),
                 "peers" => setup.peers = number(),
                 "bug" => setup.bug = Some(value.to_owned()),
@@ -392,17 +400,24 @@ impl Crawler {
         } else {
             setup.inflight
         };
+        let save_queue = setup.save_queue.unwrap_or(setup.queue);
         let (root, triage_receiver) = dht_info_hash_triage_channel(setup.queue);
         let (get_peers_input, get_peers_receiver) =
             dht_get_peers_channel_with_capacity(setup.queue);
         let (meta_info_input, meta_info_receiver) =
             dht_request_meta_info_channel_with_capacity(setup.queue);
         let (torrent_input, torrent_receiver) =
-            dht_persist_torrent_channel_with_capacity(setup.queue);
+            dht_persist_torrent_channel_with_capacity(save_queue);
         let (scrape_input, scrape_receiver) = dht_scrape_channel_with_capacity(setup.queue);
-        let (source_input, source_receiver) = dht_persist_source_channel_with_capacity(setup.queue);
+        let (source_input, source_receiver) = dht_persist_source_channel_with_capacity(save_queue);
         let (discovery, way_back) = dht_discovery_channel(setup.back);
         let way_back_stats = discovery.stats_handle();
+        let (search, search_end) = Search::new();
+        let search = if setup.has_bug("asks-on") {
+            Search::without_end()
+        } else {
+            search
+        };
         let table = KTable::new(hash(setup.items));
 
         let (triage, triage_stats) = DhtInfoHashTriageWorker::with_config(
@@ -426,7 +441,8 @@ impl Crawler {
             discovery.clone(),
             inflight,
             get_peers_stats.clone(),
-        );
+        )
+        .searching(search.clone());
         let (request_meta_info, meta_info_stats) = DhtRequestMetaInfoWorker::with_config(
             meta_info_receiver,
             torrent_input,
@@ -434,9 +450,10 @@ impl Crawler {
             asked,
             shared.clone(),
             DhtRequestMetaInfoWorkerConfig {
-                max_inflight: inflight,
+                max_inflight: setup.meta_info_inflight.unwrap_or(inflight),
             },
         );
+        let request_meta_info = request_meta_info.searching(search.clone());
         let (persist_torrent, torrent_stats) = DhtPersistTorrentWorker::with_config(
             torrent_receiver,
             scrape_input,
@@ -456,7 +473,8 @@ impl Crawler {
             discovery,
             inflight,
             scrape_stats.clone(),
-        );
+        )
+        .searching(search);
         let (persist_source, source_stats) = DhtPersistSourceWorker::with_config(
             source_receiver,
             shared,
@@ -480,10 +498,15 @@ impl Crawler {
             }),
             maintenance: Box::new({
                 let ends = Arc::clone(&maintenance);
+                let waits = setup.has_bug("maintenance-waits");
                 move |stop| MaintenanceRun {
                     future: Box::pin(async move {
                         wait_for_stop(stop).await;
-                        drop(ends.lock().unwrap().take());
+                        let ends = ends.lock().unwrap().take();
+                        if let (true, Some(mut ends)) = (waits, ends) {
+                            // For all that could send it a node.
+                            while ends.way_back.recv().await.is_some() {}
+                        }
                         DhtCrawlerMaintenanceSupervisorExit::ShutdownBeforeStart
                     }),
                     started: Box::pin(async { true }),
@@ -491,6 +514,7 @@ impl Crawler {
                 }
             }),
             root_drop: Box::new(move || drop(root)),
+            search_end,
             triage: Box::new({
                 let over = Arc::clone(&over);
                 move |stop| noting(&over, STAGES[0], triage.run(wait_for_stop(stop)))
@@ -881,13 +905,19 @@ impl Crawler {
             ]),
             "dropped": by_stage([
                 json!(triage.shutdown_queued_dropped + triage.shutdown_batch_dropped),
-                json!(get_peers.shutdown_queued_dropped + get_peers.shutdown_tasks_cancelled),
-                json!(meta_info.shutdown_queued_dropped + meta_info.shutdown_tasks_cancelled),
+                json!(get_peers.queries_stopped
+                    + get_peers.shutdown_queued_dropped
+                    + get_peers.shutdown_tasks_cancelled),
+                json!(meta_info.stopped
+                    + meta_info.shutdown_queued_dropped
+                    + meta_info.shutdown_tasks_cancelled),
                 json!(torrent.shutdown_queued_dropped
                     + torrent.shutdown_preplan_dropped
                     + torrent.shutdown_write_abandoned
                     + torrent.shutdown_scrape_abandoned),
-                json!(scrape.shutdown_queued_dropped + scrape.shutdown_tasks_cancelled),
+                json!(scrape.queries_stopped
+                    + scrape.shutdown_queued_dropped
+                    + scrape.shutdown_tasks_cancelled),
                 json!(source.shutdown_queued_dropped
                     + source.shutdown_batch_dropped
                     + source.shutdown_write_abandoned),
@@ -968,24 +998,148 @@ fn a_batch_that_is_not_full_is_saved_when_its_timer_ends() {
     assert_eq!(crawler.state()["torrents"], json!([0]));
 }
 
-/// The stop doesn't end what the peer is asked, and so the torrent waits for
-/// its timer. When the process drops the crawler, it is lost, and not counted.
 #[test]
-fn known_bug_a_stop_leaves_a_torrent_waiting_for_its_timer() {
+fn a_stop_saves_a_torrent_that_a_peer_gave() {
     let mut crawler = crawler_with_one_torrent_in_a_batch_of_two();
     crawler.takes("stop", json!([]));
-    assert_eq!(
-        crawler.asks("MetaInfo"),
-        json!([1]),
-        "a peer is still asked"
-    );
-    assert_eq!(crawler.asks("SaveTorrent"), json!([]), "nobody saves it");
-    crawler.takes("cut", json!([]));
+    assert_eq!(crawler.asks("MetaInfo"), json!([]), "no peer is asked");
+    assert_eq!(crawler.asks("SaveTorrent"), json!([0]), "not a timer later");
+    crawler.takes("wrote", json!(["SaveTorrent", "Saved"]));
     let state = crawler.state();
-    assert_eq!(state["torrents"], json!([]));
-    for stage in STAGES {
-        assert_eq!(by_name(&state["dropped"], stage), 0, "{stage}");
+    assert_eq!(state["torrents"], json!([0]));
+    assert!(crawler.exit.is_some(), "the crawler has ended");
+    // The peer of the second hash, and the scrape of the first.
+    for (stage, dropped) in STAGES.into_iter().zip([0, 0, 1, 0, 1, 0]) {
+        assert_eq!(by_name(&state["dropped"], stage), dropped, "{stage}");
     }
+}
+
+/// The maintenance gives the stages hashes, and they give it nodes. So this loop
+/// must be cut there at a stop. Everything after it is no loop, and closes one
+/// queue after the other.
+#[test]
+fn a_stop_ends_unless_the_maintenance_waits_for_the_stages() {
+    let setup = "items=1 queue=1 back=1 inflight=1 batch=1 peers=1";
+    let mut crawler = Crawler::start(Setup::parse(setup));
+    crawler.takes("stop", json!([]));
+    assert!(crawler.exit.is_some());
+
+    let mut crawler = Crawler::start(Setup::parse(&format!("{setup} bug=maintenance-waits")));
+    crawler.takes("stop", json!([]));
+    crawler.pass_time(Duration::from_secs(24 * 60 * 60));
+    assert!(crawler.exit.is_none());
+    crawler.takes("cut", json!([]));
+    assert!(crawler.exit.is_some());
+}
+
+impl Crawler {
+    fn pass_time(&mut self, time: Duration) {
+        self.runtime.block_on(tokio::time::advance(time));
+        self.settle();
+    }
+
+    /// Everybody but the database answers, until all that waits, waits for it.
+    fn fill(&mut self) {
+        let mut next = self.offered.len();
+        loop {
+            let before = self.state();
+            while next < self.setup.items && self.offer(next) {
+                next += 1;
+            }
+            // The last batch waits for the database too.
+            if next < self.setup.items {
+                self.looked_up(true);
+            }
+            for item in self.get_peers.asked() {
+                self.answered("GetPeers", item, true, false);
+            }
+            for (item, _) in self.peers.requests.asked() {
+                assert!(self.step("got_torrent", &[json!(item), json!(false)]));
+            }
+            for item in self.scrapes.asked() {
+                self.answered("Scrape", item, true, false);
+            }
+            self.settle();
+            if self.state() == before {
+                return;
+            }
+        }
+    }
+}
+
+/// The sizes of the real crawler, and as many hashes as it can hold. Every queue
+/// is full, and every stage has its limit of results that wait for the next.
+fn full_crawler() -> Crawler {
+    const NEW: usize = 200 + 100 + 400 + 100 + 1_000 + 1_000;
+    const RESCRAPE: usize = 200 + 100 + 1_000 + 1_000;
+    const IN_TRIAGE: usize = 1_000 + 100;
+    let mut setup = Setup::parse(
+        "items=100 queue=100 save_queue=1000 back=1000 inflight=200 meta_info_inflight=400 \
+         batch=1000 peers=1",
+    );
+    setup.items = NEW + RESCRAPE + IN_TRIAGE;
+    setup.rescrape = (NEW..NEW + RESCRAPE).collect();
+    let mut crawler = Crawler::start(setup);
+    // The first hundred go on with the timer, so that the rest is whole batches.
+    for item in 0..100 {
+        assert!(crawler.offer(item));
+    }
+    crawler.pass_time(BATCH_INTERVAL);
+    assert!(crawler.looked_up(true));
+    crawler.settle();
+    crawler.fill();
+
+    let state = crawler.state();
+    let count = |field: &str, stage| by_name(&state[field], stage).as_u64().unwrap();
+    for (stage, room) in STAGES.into_iter().zip([100, 100, 100, 1_000, 100, 1_000]) {
+        assert_eq!(
+            count("sent", stage) - count("taken", stage),
+            room,
+            "{stage}"
+        );
+    }
+    for (stage, asked) in STAGES.into_iter().zip([1_000, 0, 0, 1_000, 0, 1_000]) {
+        assert_eq!(
+            crawler.asks(stage).as_array().unwrap().len(),
+            asked,
+            "{stage}"
+        );
+    }
+    crawler
+}
+
+/// The process gives a stop 15 of its 20 seconds. Here the database takes one
+/// second for each answer, and every queue is full. The longest chain of answers:
+/// for the torrents that it writes already, for those in the queue, for those that
+/// waited for room there, and then for the last scrapes.
+#[test]
+fn a_stop_with_full_queues_and_a_slow_database_ends_in_time() {
+    let mut crawler = full_crawler();
+    let started = std::time::Instant::now();
+    crawler.takes("stop", json!([]));
+    let mut seconds = 0;
+    while crawler.exit.is_none() {
+        assert!(seconds < 15, "{}", crawler.state()["over"]);
+        crawler.looked_up(true);
+        crawler.wrote("SaveTorrent", "Saved");
+        crawler.wrote("SaveSource", "Saved");
+        crawler.pass_time(Duration::from_secs(1));
+        seconds += 1;
+    }
+    println!(
+        "the stop took {seconds} s, and {:?} by the clock on the wall",
+        started.elapsed()
+    );
+    assert_eq!(seconds, 4);
+    // Whatever peers and nodes have given is saved.
+    assert_eq!(
+        crawler.database.torrents.lock().unwrap().len(),
+        1_000 + 1_000 + 400
+    );
+    assert_eq!(
+        crawler.database.sources.lock().unwrap().len(),
+        1_000 + 1_000 + 200
+    );
 }
 
 #[test]
