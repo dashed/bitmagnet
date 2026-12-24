@@ -98,19 +98,22 @@ jobs:
           # Each module with a proof has to be in one of these.
           - campaigns.py harnesses bitmagnet-bloom bitmagnet-common bitmagnet-queue
           - campaigns.py harnesses bitmagnet-dht::compact bitmagnet-dht::scrape
-          - campaigns.py harnesses bitmagnet-dht::inbound
+          - campaigns.py harnesses bitmagnet-dht::inbound::message_proofs
+          - campaigns.py harnesses bitmagnet-dht::inbound::proofs
           # Bugs planted in the code, a part of them on each machine.
           - kani_controls.py bitmagnet-bloom 1/3
           - kani_controls.py bitmagnet-bloom 2/3
           - kani_controls.py bitmagnet-bloom 3/3
-          - kani_controls.py bitmagnet-dht 1/8
-          - kani_controls.py bitmagnet-dht 2/8
-          - kani_controls.py bitmagnet-dht 3/8
-          - kani_controls.py bitmagnet-dht 4/8
-          - kani_controls.py bitmagnet-dht 5/8
-          - kani_controls.py bitmagnet-dht 6/8
-          - kani_controls.py bitmagnet-dht 7/8
-          - kani_controls.py bitmagnet-dht 8/8
+          - kani_controls.py bitmagnet-dht 1/10
+          - kani_controls.py bitmagnet-dht 2/10
+          - kani_controls.py bitmagnet-dht 3/10
+          - kani_controls.py bitmagnet-dht 4/10
+          - kani_controls.py bitmagnet-dht 5/10
+          - kani_controls.py bitmagnet-dht 6/10
+          - kani_controls.py bitmagnet-dht 7/10
+          - kani_controls.py bitmagnet-dht 8/10
+          - kani_controls.py bitmagnet-dht 9/10
+          - kani_controls.py bitmagnet-dht 10/10
           - kani_controls.py bitmagnet-common 1/1
           - kani_controls.py bitmagnet-queue 1/1
     env:
@@ -162,7 +165,7 @@ jobs:
           workspaces: bitmagnet-rs
           # All caches share 10 GB, so a pull request only reads. All parts have the same key, so one
           # of them saves: the one that builds the most.
-          save-if: ${{ github.event_name == 'push' && matrix.run == 'campaigns.py harnesses bitmagnet-dht::inbound' }}
+          save-if: ${{ github.event_name == 'push' && matrix.run == 'campaigns.py harnesses bitmagnet-dht::inbound::proofs' }}
       - name: Keep the download of Kani
         if: steps.changed.outputs.kani
         uses: actions/cache@v4

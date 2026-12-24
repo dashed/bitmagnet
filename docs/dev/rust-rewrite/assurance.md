@@ -68,8 +68,8 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 - **Choke points:** `KrpcMessage::decode_inbound\(` only in `bitmagnet-dht/src/receive.rs`; `KrpcMessage::decode\(` only in tests
 - **Ways around it:** none known
 - **Now:** none. Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends. So is that an odd entry in `values` costs no other one, an `ip` without a port nothing, and that each of the five kinds of queries brings what was in it.
-- **Evidence:** `harness bitmagnet_dht::inbound::proofs::*`
-- **Controls:** 32 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
+- **Evidence:** `harness bitmagnet_dht::inbound::proofs::*`, `harness bitmagnet_dht::inbound::message_proofs::*`
+- **Controls:** 33 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
 - **Missing:** Proofs about answers, and about messages of any form, so this has no level 5 yet.
 - **Architecture:** None before the proof: `decode_inbound` is the only way in.
 - **Way to L5:** Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length.

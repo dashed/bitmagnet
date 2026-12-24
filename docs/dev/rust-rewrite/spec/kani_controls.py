@@ -20,7 +20,7 @@ BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
 SCRAPE = "bitmagnet-dht", "src/scrape.rs", "scrape::proofs"
 INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
-MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs::message"
+MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 
@@ -242,6 +242,8 @@ CONTROLS = {
         ("the port of an announcement is cut to 8 bits", "an_announce_peer_comes_out", "read == Ok(expected)",
          ("b\"port\" => args.port = Some(self.parse_scalar_integer(\"a.port\", depth + 1)?.1),",
           "b\"port\" => args.port = Some(self.parse_scalar_integer(\"a.port\", depth + 1)?.1 & 255),")),
+        ("an implied port is overlooked", "an_announce_peer_with_an_implied_port_comes_out", "read == Ok(expected)",
+         ("args.implied_port = self.parse_bool(\"a.implied_port\", depth + 1)?", "self.parse_bool(\"a.implied_port\", depth + 1)?;")),
         ("a token is left out", "an_announce_peer_comes_out", "read == Ok(expected)",
          ("args.token = ByteString::new(self.parse_scalar_bytes(\"a.token\", depth + 1)?.1)",
           "self.parse_scalar_bytes(\"a.token\", depth + 1)?;")),

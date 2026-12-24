@@ -264,25 +264,31 @@ fn a_sample_infohashes_comes_out() {
     kani::cover!(accepted, "it is accepted");
 }
 
-/// With these two ports, and a token of 8 bytes. How a number is read has proofs of its own.
+/// With the port 6881. How a number is read has proofs of its own.
 #[kani::proof]
 #[kani::unwind(24)]
-#[kani::stub(std::str::from_utf8, super::ascii_is_text)]
+#[kani::stub(std::str::from_utf8, super::proofs::ascii_is_text)]
 fn an_announce_peer_comes_out() {
     let accepted = a_query_comes_out::<160>(b"announce_peer", |datagram, args| {
-        datagram.write(b"12:implied_porti1e");
-        args.implied_port = true;
         write_info_hash(datagram, args);
         datagram.write(b"4:porti6881e");
         args.port = Some(6881);
         write_token(datagram, args);
     });
     kani::cover!(accepted, "it is accepted");
+}
+
+/// Then the port of the datagram counts, and not the one in the message.
+#[kani::proof]
+#[kani::unwind(24)]
+#[kani::stub(std::str::from_utf8, super::proofs::ascii_is_text)]
+fn an_announce_peer_with_an_implied_port_comes_out() {
     let accepted = a_query_comes_out::<160>(b"announce_peer", |datagram, args| {
-        datagram.write(b"12:implied_porti0e");
+        datagram.write(b"12:implied_porti1e");
+        args.implied_port = true;
         write_info_hash(datagram, args);
-        datagram.write(b"4:porti51413e");
-        args.port = Some(51413);
+        datagram.write(b"4:porti6881e");
+        args.port = Some(6881);
         write_token(datagram, args);
     });
     kani::cover!(accepted, "it is accepted");
