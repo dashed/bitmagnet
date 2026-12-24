@@ -51,7 +51,8 @@ name and not translate.
 - **Aeneas's Lean library**, which says what `usize`, arrays, `Vec` and the functions of the standard library do.
 - **Lean's kernel**, and `rustc` for the program that runs.
 - **The downloads**, which are pinned in `tools.sh`: Aeneas, its library, and the compiled files of Mathlib by
-  checksum. The sources are pinned by revision, in `lake-manifest.json`.
+  checksum. The sources are pinned by revision, in `lake-manifest.json`. Nothing here checks the
+  proofs of Mathlib again, and the axioms of its theorems are those that Lean noted when it compiled them.
 
 ## What is not covered
 
