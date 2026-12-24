@@ -10,7 +10,8 @@
 //
 // A copy is the same job under a fingerprint of its own. The copies have numbers, and the job itself
 // is number 1. Whoever finds number 1 free adds it without a look, even if a copy waits: one job too
-// many does no harm.
+// many does no harm. The next number is only taken if all before it run at that moment, so there are
+// never many.
 //
 // `spock test` picks the steps, and the real code takes them on PostgreSQL, one statement at a time.
 // The jobs are claimed by the real Rust queue, or by Go's real queue server (drive-ensure-job.sh,
@@ -95,8 +96,10 @@ struct State {
     give_backs: 0..=GIVE_BACKS,
     faults: 0..=FAULTS,
     failures: 0..=FAILURES,
-    // Only a rule reads this. Someone added a copy although a job waited.
+    // Only the rules read these. Someone added a copy although a job waited.
     #needless: Bool,
+    // The most jobs with the same torrents that ever ran at once.
+    #busiest: Nat,
 }
 
 impl State {
@@ -111,6 +114,7 @@ impl State {
             faults: 0,
             failures: 0,
             #needless: false,
+            #busiest: 0,
         }
     }
 
@@ -302,9 +306,12 @@ impl State {
         require all c: Caller {
             !(job in self.holds(c))
         };
+        let beside = {other for other in self.active(job.0) if self.jobs[other] != Waiting};
         Self {
             ..self,
             jobs: self.jobs.update(job, Running { read: {t -> self.changed[t] for t in job.0} }),
+            #busiest:
+                if beside.len() + 1 > self.#busiest { beside.len() + 1 } else { self.#busiest },
         }
     }
 
@@ -411,6 +418,14 @@ impl State {
         !self.#needless
     }
 
+    // A copy with a high number needs as many workers at once. How often a torrent changes does not
+    // matter.
+    fn a_number_needs_workers(self) -> Bool {
+        all job in self.jobs.keys() {
+            job.1 <= self.#busiest + 1
+        }
+    }
+
     // PostgreSQL would end one of them, for nothing that it did.
     fn no_deadlock(self) -> Bool {
         exists c: Caller {
@@ -462,6 +477,7 @@ model ensure_job {
     invariants = [
         State::every_change_is_read,
         State::no_job_is_needless,
+        State::a_number_needs_workers,
         State::no_deadlock,
     ];
     deadlock = false;
@@ -503,6 +519,12 @@ model bug_another_job_beside_one_that_waits {
     ..ensure_job;
     const ON_ACTIVE = NeedsAnother;
     expect = invariant(State::no_job_is_needless);
+}
+
+model bug_one_more_job_for_each_change {
+    ..bug_another_job_beside_one_that_waits;
+    invariants = [State::a_number_needs_workers];
+    expect = invariant(State::a_number_needs_workers);
 }
 
 // A worker claims the job after the look, and reads the torrents before the commit.
