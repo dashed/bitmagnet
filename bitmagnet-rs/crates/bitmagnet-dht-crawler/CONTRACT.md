@@ -1306,6 +1306,20 @@ again when it comes across their hashes again.
 For a single stage, that is the `run(shutdown)` which the rest of this section is
 about. The supervisor also uses it when another stage has failed.
 
+### The loop of a stage
+
+Get-peers and scrape do not receive, limit, stop or count by themselves. That is
+`stage.rs`, whose documentation has the rules. A stage says what to do with one
+request and where the result goes.
+
+- **The limit** covers a request until its result is in the next route. So the
+  results that wait for room there are no more than `max_inflight`.
+- **The counts** are kept where a request or a result leaves the stage, whichever
+  way that is. So a request is counted once by construction.
+- **A panic** in a task closes the route, drops the other tasks as if the stage had
+  been told to end, counts them, and goes on in the caller. The supervisor sees
+  it and tells the other stages to end. Before, a panic counted nothing.
+
 ### How a stage ends early
 
 For `DhtInfoHashTriageWorker`, shutdown is biased before first input,
