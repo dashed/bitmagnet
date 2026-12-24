@@ -8,10 +8,10 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
+use crate::seldom::Seldom;
+
 /// From a failure to the next try. axum's `serve` waits as long.
 const PAUSE: Duration = Duration::from_secs(1);
-/// From one warning to the next.
-const QUIET: Duration = Duration::from_secs(60);
 
 /// The connections of one listener.
 ///
@@ -49,9 +49,7 @@ impl Connections {
 struct Trouble {
     name: &'static str,
     pause_until: Option<Instant>,
-    /// Failures since the last warning.
-    failures: u64,
-    quiet_until: Option<Instant>,
+    warnings: Seldom,
 }
 
 impl Trouble {
@@ -59,8 +57,7 @@ impl Trouble {
         Self {
             name,
             pause_until: None,
-            failures: 0,
-            quiet_until: None,
+            warnings: Seldom::new(),
         }
     }
 
@@ -79,9 +76,8 @@ impl Trouble {
                     tracing::debug!(%error, listener = self.name, "a connection broke before it was accepted");
                 }
                 Err(error) => {
-                    let now = Instant::now();
-                    self.pause_until = Some(now + PAUSE);
-                    if let Some(failures) = self.due_report(now) {
+                    self.pause_until = Some(Instant::now() + PAUSE);
+                    if let Some(failures) = self.warnings.count() {
                         tracing::warn!(
                             %error,
                             failures,
@@ -92,16 +88,6 @@ impl Trouble {
                 }
             }
         }
-    }
-
-    /// Counts a failure, and says how many there were if it is time for a warning.
-    fn due_report(&mut self, now: Instant) -> Option<u64> {
-        self.failures += 1;
-        if self.quiet_until.is_some_and(|until| now < until) {
-            return None;
-        }
-        self.quiet_until = Some(now + QUIET);
-        Some(std::mem::take(&mut self.failures))
     }
 }
 
@@ -155,7 +141,7 @@ mod tests {
         let next = trouble.outlast(|| std::future::ready(left.pop().unwrap()));
         assert_eq!(next.await, "next");
         assert_eq!(start.elapsed(), Duration::ZERO);
-        assert_eq!(trouble.failures, 0);
+        assert_eq!(trouble.warnings.count(), Some(1), "nothing was counted");
     }
 
     #[tokio::test(start_paused = true)]
@@ -200,21 +186,5 @@ mod tests {
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
         assert_eq!(stop.elapsed(), Duration::ZERO);
-    }
-
-    #[test]
-    fn it_warns_at_once_and_then_once_a_minute_with_the_number_of_failures() {
-        let start = Instant::now();
-        let mut trouble = Trouble::new("test");
-        let reported = (0..=180)
-            .filter_map(|second| {
-                let now = start + Duration::from_secs(second);
-                trouble.due_report(now).map(|failures| (second, failures))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(reported, [(0, 1), (60, 60), (120, 60), (180, 60)]);
-        // Much later, after a time without a failure.
-        let later = start + Duration::from_secs(10_000);
-        assert_eq!(trouble.due_report(later), Some(1));
     }
 }
