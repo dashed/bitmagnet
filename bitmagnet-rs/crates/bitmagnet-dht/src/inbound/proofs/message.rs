@@ -52,20 +52,6 @@ impl<const SIZE: usize> Datagram<SIZE> {
         self.end += length;
         start..self.end
     }
-
-    /// Writes any number with this many digits, and gives it back.
-    fn write_number(&mut self, digits: usize) -> i64 {
-        self.write(b"i");
-        let mut number = 0;
-        for place in 0..digits {
-            let digit = self.bytes[self.end];
-            kani::assume(digit.is_ascii_digit() && (place > 0 || digit != b'0'));
-            number = 10 * number + i64::from(digit - b'0');
-            self.end += 1;
-        }
-        self.write(b"e");
-        number
-    }
 }
 
 /// The address that a string holds, if it holds one.
@@ -244,6 +230,12 @@ fn write_info_hash<const SIZE: usize>(datagram: &mut Datagram<SIZE>, args: &mut 
     args.info_hash = unless_zero(id(&datagram.bytes[info_hash]));
 }
 
+fn write_token<const SIZE: usize>(datagram: &mut Datagram<SIZE>, args: &mut MessageArgs) {
+    datagram.write(b"5:token");
+    let token = datagram.write_any(8);
+    args.token = ByteString::new(&datagram.bytes[token]);
+}
+
 #[kani::proof]
 #[kani::unwind(24)]
 fn a_ping_comes_out() {
@@ -268,7 +260,7 @@ fn a_sample_infohashes_comes_out() {
     a_query_comes_out::<112>(b"sample_infohashes", write_target);
 }
 
-/// With a port of 4 digits and a token of 8 bytes.
+/// With these two ports, and a token of 8 bytes. How a number is read has proofs of its own.
 #[kani::proof]
 #[kani::unwind(24)]
 #[kani::stub(std::str::from_utf8, super::ascii_is_text)]
@@ -277,10 +269,15 @@ fn an_announce_peer_comes_out() {
         datagram.write(b"12:implied_porti1e");
         args.implied_port = true;
         write_info_hash(datagram, args);
-        datagram.write(b"4:port");
-        args.port = Some(datagram.write_number(4));
-        datagram.write(b"5:token");
-        let token = datagram.write_any(8);
-        args.token = ByteString::new(&datagram.bytes[token]);
+        datagram.write(b"4:porti6881e");
+        args.port = Some(6881);
+        write_token(datagram, args);
+    });
+    a_query_comes_out::<160>(b"announce_peer", |datagram, args| {
+        datagram.write(b"12:implied_porti0e");
+        write_info_hash(datagram, args);
+        datagram.write(b"4:porti51413e");
+        args.port = Some(51413);
+        write_token(datagram, args);
     });
 }

@@ -1038,7 +1038,7 @@ harness bitmagnet_dht::inbound::proofs::message::a_get_peers_comes_out          
 harness bitmagnet_dht::inbound::proofs::message::a_list_of_one_address_brings_it              2 covers
 harness bitmagnet_dht::inbound::proofs::message::a_ping_comes_out                             1 covers
 harness bitmagnet_dht::inbound::proofs::message::a_sample_infohashes_comes_out                1 covers
-harness bitmagnet_dht::inbound::proofs::message::an_announce_peer_comes_out                   1 covers
+harness bitmagnet_dht::inbound::proofs::message::an_announce_peer_comes_out                   2 covers
 harness bitmagnet_dht::inbound::proofs::message::an_ip_without_a_port_costs_nothing           2 covers
 harness bitmagnet_dht::inbound::proofs::message::an_odd_entry_costs_no_other_address          1 covers
 harness bitmagnet_dht::inbound::proofs::message::three_addresses_of_a_list_come_out_in_order  1 covers
