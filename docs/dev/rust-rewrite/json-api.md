@@ -100,8 +100,9 @@ The Rust GraphQL server uses the same code. It differs from Go in this:
 ## Torrents with an equal value have no fixed order yet
 
 Many torrents share a value: no seeders, the same date, the same name. PostgreSQL may give equal rows
-in another order each time, so a torrent can be on two pages or on none. A last key `id` fixes that. Orders by date, size, files, seeders and leechers already end with `info_hash`, which is not
-enough: a torrent can have several rows, one for each content.
+in another order each time, so a torrent can be on two pages or on none. A last key `id` fixes that.
+Orders by date, size, files, seeders and leechers already end with `info_hash`, which is not enough:
+a torrent can have several rows, one for each content.
 
 What the key costs, in milliseconds on PostgreSQL 16, with 1.5 million rows of which 1.1 million are
 equal. These are single runs on a busy machine with made-up rows, so only large differences mean

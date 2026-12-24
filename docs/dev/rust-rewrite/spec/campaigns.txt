@@ -307,6 +307,19 @@ driver index_follow::bug_keeps_dead_documents                     diverges
 driver index_follow::bug_short_lag                                diverges
 driver index_follow::known_limit_a_late_commit_for_real           invariant(State::the_watermark_is_true)
 
+driver search_route::one_search_at_a_time                         ok in 40 runs
+driver search_route::two_searches_at_once                         ok in 40 runs
+driver search_route::two_searches_that_do_not_wait                ok in 40 runs
+driver search_route::before_an_overload_is_empty                  diverges
+driver search_route::before_late_rows_are_empty                   diverges
+driver search_route::before_postgresql_has_no_limit               diverges
+driver search_route::bug_a_failure_is_empty                       diverges
+driver search_route::bug_always_falls_back                        diverges
+driver search_route::bug_always_refuses                           diverges
+driver search_route::bug_never_trusts_again                       diverges
+driver search_route::bug_hides_the_fallback                       diverges
+driver search_route::bug_hides_lost_facets                        diverges
+
 [test-pg]
 
 # spock trace: the runs of the real worker that worker_pg records, against models in the spec that
