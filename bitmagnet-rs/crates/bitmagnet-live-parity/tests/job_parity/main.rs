@@ -46,7 +46,8 @@ use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_live_parity::oracle::GoProcess;
 use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
 use bitmagnet_queue::{
-    process_torrent_job, ActiveJobInsertReceipt, ProcessTorrentParams, QueueJobOptions, QueueStore,
+    fingerprint, process_torrent_job, ActiveJobInsertReceipt, ProcessTorrentParams, QueueJob,
+    QueueJobOptions, QueueStore, PROCESS_TORRENT,
 };
 use bitmagnet_resolver::LiveContentResolver;
 use bitmagnet_tmdb::{TmdbClient, TmdbConfig};
@@ -173,15 +174,20 @@ impl Sides {
         }
     }
 
-    /// Queues a job. Returns its id.
+    /// Queues a job with exactly this payload, as Go would. Returns its id.
     fn enqueue(&self, pool: &PgPool, payload: &str, priority: i32) -> String {
         self.runtime.block_on(async {
-            let params: ProcessTorrentParams = serde_json::from_str(payload).expect("a payload");
             let options = QueueJobOptions {
                 priority,
                 ..QueueJobOptions::default()
             };
-            let job = process_torrent_job(&params, options).expect("a job");
+            let any = process_torrent_job(&ProcessTorrentParams::default(), options);
+            // `ProcessTorrentParams` would drop repeats before the worker sees them.
+            let job = QueueJob {
+                fingerprint: fingerprint(PROCESS_TORRENT, payload),
+                payload: payload.to_owned(),
+                ..any.expect("a job")
+            };
             match QueueStore::new(pool.clone())
                 .insert_job_idempotent(&job)
                 .await

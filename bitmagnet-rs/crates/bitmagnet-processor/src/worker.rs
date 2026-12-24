@@ -2121,12 +2121,15 @@ mod tests {
         };
         assert_eq!(reason, AbstainReason::Ambiguous);
         let asked = jobs.iter().map(|job| {
-            let params: ProcessTorrentParams = serde_json::from_str(&job.payload).unwrap();
-            (params.info_hashes, job.priority)
+            let payload: serde_json::Value = serde_json::from_str(&job.payload).unwrap();
+            (payload["InfoHashes"].clone(), job.priority)
         });
         assert_eq!(
             asked.collect::<Vec<_>>(),
-            [(ids(&[&other, &hash]), 10), (ids(&[&third]), 10)]
+            [
+                (serde_json::json!([other, hash]), 10),
+                (serde_json::json!([third]), 10)
+            ]
         );
     }
 
