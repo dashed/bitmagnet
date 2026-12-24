@@ -613,9 +613,9 @@ batches = writer_calls
 ```
 
 `shutdown_queued_dropped` is excluded because those occurrences never left the
-route. Counters are saturating and monotonic. A snapshot reads each atomic
-independently with relaxed ordering, so conservation is promised at terminal
-state rather than across an arbitrary concurrent snapshot.
+route. Counters never go down. A snapshot has the counts of requests of one moment,
+and reads the others one by one, so their equations are promised only at terminal
+state.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
@@ -838,9 +838,10 @@ has no equality to the number of successful queries. Once the crawler has stoppe
 equation. The exit's four fields correspond respectively to
 `shutdown_queued_dropped`, `shutdown_tasks_cancelled`,
 `shutdown_recursive_nodes_dropped`, and
-`shutdown_persist_source_dropped`. Every counter is saturating and monotonic;
-`DhtScrapeWorkerStatsHandle::snapshot` reads fields independently with relaxed
-ordering, so cross-field conservation is promised only after worker exit.
+`shutdown_persist_source_dropped`. No counter ever goes down.
+`DhtScrapeWorkerStatsHandle::snapshot` has the counts of requests and results of one
+moment, and reads the others one by one, so their equations are promised only after
+worker exit.
 
 The strict consumer records these deliberate Rust deltas from the frozen Go
 oracle: Rust owns and joins bounded tasks; input EOF is typed; shutdown closes
@@ -969,9 +970,9 @@ Completed tasks, completed block calls, and completed persistence sends retain
 their normal classification equations. Queued shutdown drops were never
 dequeued and remain separate. The peers of a request count from when the work on
 it begins. If a stop drops the request before that, it counts as cancelled, and
-its peers are in no counter. Every counter is saturating and monotonic;
-snapshots read fields independently with relaxed ordering, so conservation is
-promised only after exit.
+its peers are in no counter. No counter ever goes down. The counts of requests,
+results and blocking calls are of one moment in a snapshot. The others are read one
+by one, so their equations are promised only after exit.
 
 Fifteen focused worker tests freeze defaults, type and default-checker shape,
 saturation, empty/all-failed behavior, ordered duplicates and first success,
@@ -1327,6 +1328,10 @@ Get-peers, scrape, request-metainfo and source persistence do not receive, colle
 batches, limit, stop or count by themselves. That is `stage.rs`, whose
 documentation has the rules. A stage says what to do with a request or a batch and
 where the results go.
+
+The numbers are in a crate of their own, `bitmagnet-stage-ledger`, which has no I/O,
+no tasks and no clock. `stage.rs` tells it what happens and can't write a number
+itself. Its model `stage_ledger.spock` is proven for every number of requests.
 
 - **The limit** covers a request until its result is in the next route. So the
   results that wait for room there are no more than `max_inflight`.

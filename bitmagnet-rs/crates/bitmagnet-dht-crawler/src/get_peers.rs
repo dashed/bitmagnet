@@ -12,12 +12,13 @@ use bitmagnet_dht::{
     DhtDiscoverySender, DhtGetPeersReceiver, DhtInfoHashTriageRequest, DhtRuntimeClient,
     GetPeersResult, Id20, KTable, KTableCommand, KTableHashPeer,
 };
+use bitmagnet_stage_ledger::HandedOn;
 
 use crate::node_query::{
     Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
-use crate::stage::{self, Counter, Ended, HandedOn, Held, Singles, Stage, StageCounts};
+use crate::stage::{self, as_usize, handed_on, Books, Counter, Ended, Held, Singles, Stage};
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -65,7 +66,7 @@ struct AnswerCounts {
 /// Cloneable, sender-free view of `get_peers` worker counters.
 #[derive(Clone, Default)]
 pub struct DhtGetPeersWorkerStatsHandle {
-    items: Arc<StageCounts>,
+    items: Books,
     nodes: Arc<NodeQueryCounts>,
     answers: Arc<AnswerCounts>,
 }
@@ -132,9 +133,9 @@ pub struct DhtGetPeersWorkerStats {
 }
 
 impl DhtGetPeersWorkerStatsHandle {
-    /// Read each saturating counter independently with relaxed ordering.
-    ///
-    /// Cross-field conservation is guaranteed only after worker exit.
+    /// The counts of requests and results are of one moment, so their sums are right
+    /// then. The others are read one by one, and theirs are right once the worker has
+    /// ended.
     #[must_use]
     pub fn snapshot(&self) -> DhtGetPeersWorkerStats {
         let Self {
@@ -142,10 +143,11 @@ impl DhtGetPeersWorkerStatsHandle {
             nodes,
             answers,
         } = self;
+        let items = items.counts();
         DhtGetPeersWorkerStats {
-            dequeued: items.taken.get(),
+            dequeued: items.taken,
             queries_started: nodes.started.get(),
-            tasks_completed: items.worked.get(),
+            tasks_completed: items.worked,
             queries_succeeded: nodes.succeeded.get(),
             queries_failed: nodes.failed.get(),
             queries_stopped: nodes.stopped.get(),
@@ -159,12 +161,12 @@ impl DhtGetPeersWorkerStatsHandle {
             responses_with_peers: answers.with_peers.get(),
             peer_values: answers.peer_values.get(),
             put_hash_commands: answers.put_hash_commands.get(),
-            meta_info_queued: items.handed_on.get(),
-            meta_info_closed_dropped: items.refused.get(),
-            shutdown_queued_dropped: items.queue_dropped.get(),
-            shutdown_tasks_cancelled: items.dropped.get(),
+            meta_info_queued: items.handed_on,
+            meta_info_closed_dropped: items.refused,
+            shutdown_queued_dropped: items.queue_dropped,
+            shutdown_tasks_cancelled: items.dropped,
             shutdown_recursive_nodes_dropped: nodes.nodes_task_dropped.get(),
-            shutdown_meta_info_dropped: items.results_dropped.get(),
+            shutdown_meta_info_dropped: items.results_dropped,
         }
     }
 }
@@ -187,9 +189,9 @@ pub struct DhtGetPeersWorker {
 
 impl DhtGetPeersWorker {
     #[cfg(test)]
-    pub(crate) const fn config_for_test(&self) -> DhtGetPeersWorkerConfig {
+    pub(crate) fn config_for_test(&self) -> DhtGetPeersWorkerConfig {
         DhtGetPeersWorkerConfig {
-            max_inflight: self.core.max_inflight,
+            max_inflight: self.core.stats.items.at_once(),
         }
     }
 
@@ -269,7 +271,6 @@ pub(super) struct DhtGetPeersWorkerCore {
     table: KTable,
     meta_info: DhtRequestMetaInfoInput,
     discovery: DhtDiscoverySender,
-    max_inflight: NonZeroUsize,
     search: Search,
     stats: DhtGetPeersWorkerStatsHandle,
 }
@@ -286,12 +287,12 @@ impl DhtGetPeersWorkerCore {
         max_inflight: NonZeroUsize,
         stats: DhtGetPeersWorkerStatsHandle,
     ) -> Self {
+        stats.items.begin(max_inflight);
         Self {
             input,
             table,
             meta_info,
             discovery,
-            max_inflight,
             search: Search::without_end(),
             stats,
         }
@@ -363,24 +364,23 @@ impl DhtGetPeersWorkerCore {
             before_hand_on,
             answers: Arc::clone(&self.stats.answers),
         };
-        let counts = &self.stats.items;
-        let nodes = &self.stats.nodes;
-        match stage::run(
+        let ended = stage::run(
             stage,
             &mut self.input,
             Singles,
-            self.max_inflight,
-            counts,
+            &self.stats.items,
             time_is_up,
         )
-        .await
-        {
+        .await;
+        let counts = self.stats.items.counts();
+        let nodes = &self.stats.nodes;
+        match ended {
             Ended::Done => DhtGetPeersWorkerExit::InputClosed,
             Ended::TimeIsUp => DhtGetPeersWorkerExit::Shutdown {
-                queued_dropped: counts.queue_dropped.as_usize(),
-                tasks_cancelled: counts.dropped.as_usize(),
+                queued_dropped: as_usize(counts.queue_dropped),
+                tasks_cancelled: as_usize(counts.dropped),
                 recursive_nodes_dropped: nodes.nodes_task_dropped.as_usize(),
-                meta_info_requests_dropped: counts.results_dropped.as_usize(),
+                meta_info_requests_dropped: as_usize(counts.results_dropped),
             },
         }
     }
@@ -429,7 +429,7 @@ impl Stage for GetPeersStage {
         if let Some(before) = &self.before_hand_on {
             before(request.clone()).await;
         }
-        self.meta_info.send(request).await.into()
+        handed_on(self.meta_info.send(request).await)
     }
 }
 
