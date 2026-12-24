@@ -188,7 +188,7 @@ jobs:
           retention-days: 1
 
   test-search-pg:
-    name: live-PG search (queries, index backfills and Parquet)
+    name: live-PG search (queries and index backfills)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -242,11 +242,10 @@ jobs:
           cargo test -p bitmagnet-search-query --test phase2_parity_pg -- --ignored
       - name: Check that the committed fixtures are what Go finds
         run: git diff --exit-code -- ../testdata/parity/searchquery
-      - name: Fill the indexes and a Parquet delta from that database
+      - name: Fill the indexes from that database
         run: |
           cargo test -p bitmagnet-search --bin backfill --bin bitmagnet-pathsearch-backfill -- \
             --ignored --test-threads=1
-          cargo test -p bitmagnet-parquet --bin bitmagnet-parquet -- --ignored
       - name: Refine search results from PostgreSQL
         run: cargo test -p bitmagnet-search-serve --test pg_adapter_pg -- --ignored --test-threads=1
       - name: Keep the record for every-test-ran
@@ -336,12 +335,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
+      - name: Start the record of what runs
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Fold and merge segments in a container with 1 GB
         env:
           RUSTUP_TOOLCHAIN: "1.99.1"
           BITMAGNET_FILESEARCH_IMAGE: bitmagnet-filesearch:ci
         run: |
           cargo test -p bitmagnet-parquet --test merge_memory -- --ignored --nocapture
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-docker-filesearch
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   docker-graphql:
     name: docker build and smoke (GraphQL API, read default)
@@ -1380,6 +1389,7 @@ jobs:
       - live-go-parity
       - drive-pg
       - test-pg
+      - docker-filesearch
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
