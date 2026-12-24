@@ -952,7 +952,8 @@ jobs:
       - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
         working-directory: ${{ github.workspace }}
         run: |
-          go test -tags integration -count=1 ./internal/queue/server ./internal/processor/batch/queue
+          go test -tags integration -count=1 ./internal/queue ./internal/queue/server \
+            ./internal/processor/batch/queue ./internal/dhtcrawler
           docs/dev/rust-rewrite/spec/campaigns.py drivers
       # follow_pg empties its database, runs the real backfills, and asks everystate
       # whether the model allows each run of the loop.
@@ -1166,6 +1167,14 @@ jobs:
           (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest)
           BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
             cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
+      - name: Send generated requests to the Torznab feeds of Go and Rust, and compare the answers
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/feedoracle" ./internal/torznab)
+          BITMAGNET_FEED_ORACLE="$RUNNER_TEMP/feedoracle" \
+            cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored --nocapture
+          cargo test -p bitmagnet-torznab --lib xml:: -- --nocapture
       - name: Check the Spock models, and the worker's recorded runs against them
         working-directory: ${{ github.workspace }}
         run: |
