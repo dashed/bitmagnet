@@ -15,7 +15,7 @@ use crate::mapping::to_search_params;
 use crate::request::{parse, profile_name, query_pairs, FUNCTION_CAPS};
 use crate::response::TorznabError;
 use crate::result_map::to_search_result;
-use crate::xml::XmlError;
+use crate::xml::{Document, XmlError};
 
 const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
 
@@ -120,12 +120,12 @@ where
     xml_response(to_search_result(&request, &profile, rows).to_xml())
 }
 
-fn xml_response(document: Result<Vec<u8>, XmlError>) -> AxumResponse {
+fn xml_response(document: Result<Document, XmlError>) -> AxumResponse {
     match document {
         Ok(body) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, XML_CONTENT_TYPE)],
-            body,
+            body.into_bytes(),
         )
             .into_response(),
         Err(error) => plain_error(
@@ -259,7 +259,11 @@ mod tests {
             );
             assert_eq!(
                 body,
-                profile.caps().to_xml().expect("caps XML renders"),
+                profile
+                    .caps()
+                    .to_xml()
+                    .expect("caps XML renders")
+                    .into_bytes(),
                 "{uri}"
             );
             assert!(client.calls().is_empty(), "{uri}");
@@ -379,7 +383,11 @@ mod tests {
                 Some(XML_CONTENT_TYPE),
                 "{uri}"
             );
-            assert_eq!(body, expected.to_xml().expect("error XML renders"), "{uri}");
+            assert_eq!(
+                body,
+                expected.to_xml().expect("error XML renders").into_bytes(),
+                "{uri}"
+            );
             assert!(client.calls().is_empty(), "{uri}");
         }
     }

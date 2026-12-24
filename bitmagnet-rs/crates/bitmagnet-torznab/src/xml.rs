@@ -6,6 +6,7 @@ use std::fmt;
 
 use thiserror::Error;
 
+pub(crate) use self::writer::Document;
 use self::writer::{AttributeValue, XmlWriter};
 use crate::response::{Caps, CapsSearch, Category, Channel, Item, SearchResult, TorznabError};
 
@@ -22,26 +23,26 @@ pub(crate) enum XmlError {
 
 impl Caps {
     /// Serializes this caps response with Go-compatible whitespace and escaping.
-    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Document, XmlError> {
         render_caps(self)
     }
 }
 
 impl SearchResult {
     /// Serializes this RSS response with Go-compatible whitespace and escaping.
-    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Document, XmlError> {
         render_search_result(self)
     }
 }
 
 impl TorznabError {
     /// Serializes this Torznab error with Go-compatible whitespace and escaping.
-    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Document, XmlError> {
         render_error(self)
     }
 }
 
-fn render_caps(caps: &Caps) -> Result<Vec<u8>, XmlError> {
+fn render_caps(caps: &Caps) -> Result<Document, XmlError> {
     let mut writer = XmlWriter::new();
     writer.root_start("caps", &[])?;
     writer.expanded(
@@ -123,7 +124,7 @@ fn render_category(writer: &mut XmlWriter, category: &Category) -> fmt::Result {
     writer.end("category")
 }
 
-fn render_search_result(result: &SearchResult) -> Result<Vec<u8>, XmlError> {
+fn render_search_result(result: &SearchResult) -> Result<Document, XmlError> {
     let mut writer = XmlWriter::new();
     writer.root_start(
         "rss",
@@ -208,7 +209,7 @@ fn render_item(writer: &mut XmlWriter, item: &Item) -> fmt::Result {
     writer.end("item")
 }
 
-fn render_error(error: &TorznabError) -> Result<Vec<u8>, XmlError> {
+fn render_error(error: &TorznabError) -> Result<Document, XmlError> {
     let mut writer = XmlWriter::new();
     writer.root_expanded(
         "error",
@@ -244,14 +245,16 @@ mod tests {
                 "caps_default",
                 caps("bitmagnet", 100, 100)
                     .to_xml()
-                    .expect("caps XML renders"),
+                    .expect("caps XML renders")
+                    .into_bytes(),
                 CAPS_DEFAULT,
             ),
             (
                 "search_empty",
                 SearchResult::default()
                     .to_xml()
-                    .expect("search XML renders"),
+                    .expect("search XML renders")
+                    .into_bytes(),
                 SEARCH_EMPTY,
             ),
         ];
@@ -269,7 +272,7 @@ mod tests {
             description: "missing parameter (t)".to_owned(),
         };
         assert_eq!(
-            error.to_xml().expect("error XML renders"),
+            error.to_xml().expect("error XML renders").into_bytes(),
             ERROR_MISSING_PARAMETER
         );
     }
@@ -340,7 +343,10 @@ mod tests {
         );
 
         assert_eq!(
-            result.to_xml().expect("populated search XML renders"),
+            result
+                .to_xml()
+                .expect("populated search XML renders")
+                .into_bytes(),
             expected.as_bytes()
         );
     }
@@ -358,7 +364,7 @@ mod tests {
                 ..Channel::default()
             },
         };
-        let feed = feed.to_xml().expect("search XML renders");
+        let feed = feed.to_xml().expect("search XML renders").into_bytes();
         assert!(is_a_document(&feed));
         for end in 0..feed.len() {
             assert!(!is_a_document(&feed[..end]), "the first {end} bytes");
@@ -384,7 +390,7 @@ mod tests {
                 ..Channel::default()
             },
         };
-        let xml = String::from_utf8(result.to_xml().expect("search XML renders"))
+        let xml = String::from_utf8(result.to_xml().expect("search XML renders").into_bytes())
             .expect("rendered XML is UTF-8");
 
         assert!(xml.contains("<title>&amp; &lt; &gt; &#34; &#39;</title>"));
@@ -462,7 +468,10 @@ mod tests {
             .tests(5_000)
             .no_regressions();
         let report = check(&config, texts(), |texts| {
-            let feed = feed_with(&texts).to_xml().expect("search XML renders");
+            let feed = feed_with(&texts)
+                .to_xml()
+                .expect("search XML renders")
+                .into_bytes();
             let feed = String::from_utf8(feed).expect("rendered XML is UTF-8");
             classify(
                 texts.concat().chars().any(|character| character < '\t'),
@@ -503,7 +512,7 @@ mod tests {
                 ..Channel::default()
             },
         };
-        let xml = String::from_utf8(result.to_xml().expect("search XML renders"))
+        let xml = String::from_utf8(result.to_xml().expect("search XML renders").into_bytes())
             .expect("rendered XML is UTF-8");
 
         assert!(!xml.contains("<guid>"));
@@ -513,8 +522,13 @@ mod tests {
 
     #[test]
     fn zero_caps_limits_are_omitted_from_the_expanded_element() {
-        let xml = String::from_utf8(caps("bitmagnet", 0, 0).to_xml().expect("caps XML renders"))
-            .expect("rendered XML is UTF-8");
+        let xml = String::from_utf8(
+            caps("bitmagnet", 0, 0)
+                .to_xml()
+                .expect("caps XML renders")
+                .into_bytes(),
+        )
+        .expect("rendered XML is UTF-8");
 
         assert!(xml.contains("<limits></limits>"));
     }

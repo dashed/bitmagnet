@@ -17,6 +17,16 @@ pub(super) enum AttributeValue<'a> {
 
 type Attribute<'a> = (&'static str, AttributeValue<'a>);
 
+/// A whole document. Only the writer makes one, so all of its texts are escaped.
+#[derive(Debug)]
+pub(crate) struct Document(String);
+
+impl Document {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.0.into_bytes()
+    }
+}
+
 pub(super) struct XmlWriter {
     output: String,
     depth: usize,
@@ -95,8 +105,8 @@ impl XmlWriter {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Vec<u8> {
-        self.output.into_bytes()
+    pub(super) fn finish(self) -> Document {
+        Document(self.output)
     }
 
     fn start_line(&mut self) {
@@ -165,7 +175,7 @@ const fn escape(character: char) -> Option<&'static str> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{AttributeValue, XmlWriter};
+    use super::{AttributeValue, Document, XmlWriter};
 
     /// What a client must read where `text` was written. The ranges are those of `Char` in XML 1.0.
     pub(in crate::xml) fn held(text: &str) -> String {
@@ -190,7 +200,7 @@ pub(super) mod tests {
             writer.text("element", &text).expect("a text");
             writer.end("root").expect("an end");
 
-            let xml = String::from_utf8(writer.finish()).expect("UTF-8");
+            let Document(xml) = writer.finish();
             let document = roxmltree::Document::parse(&xml).expect("a document");
             let root = document.root_element();
             assert_eq!(
@@ -207,7 +217,7 @@ pub(super) mod tests {
     fn text_is_escaped_as_go_escapes_it() {
         let mut writer = XmlWriter::new();
         writer.write_text("&<>\"'\t\n\r\u{1}\u{7f}");
-        let xml = String::from_utf8(writer.finish()).expect("UTF-8");
+        let Document(xml) = writer.finish();
         assert!(
             xml.ends_with("?>\n&amp;&lt;&gt;&#34;&#39;&#x9;&#xA;&#xD;\u{fffd}\u{7f}"),
             "{xml}"
