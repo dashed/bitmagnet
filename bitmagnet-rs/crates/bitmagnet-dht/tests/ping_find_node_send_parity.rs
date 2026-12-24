@@ -1,4 +1,4 @@
-//! Differential and ownership proof for the fakeable prepared-reply sender.
+//! Go's recorded sends of ping and find_node replies, replayed on the DHT reply sender.
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -14,10 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bitmagnet_dht::{
-    send_ping_find_node_reply, ByteString, CompactAddr, CompactNode, DatagramSender, Id20,
-    KrpcError, KrpcMessage, MessageArgs, MessageReturn, NodeTable, PingFindNodeDispatchOutcome,
-    PingFindNodeDispatcher, PingFindNodeError, PingFindNodeReply, PingFindNodeSendError,
-    RoutingNode, RoutingPutResult,
+    send_dht_reply, ByteString, CompactAddr, CompactNode, DatagramSender, DhtDispatchOutcome,
+    DhtDispatcher, DhtReply, DhtResponder, DhtResponderError, DhtSendError, Id20, KTable,
+    KrpcError, KrpcMessage, MessageArgs, MessageReturn, RoutingNode, RoutingPutResult,
 };
 use serde::Deserialize;
 use tokio::sync::oneshot;
@@ -215,7 +214,7 @@ fn empty_return(id: Id20) -> MessageReturn {
     }
 }
 
-fn send_fixture_reply(fixture: &SendFixture) -> PingFindNodeReply {
+fn send_fixture_reply(fixture: &SendFixture) -> DhtReply {
     let response = match fixture.input.kind.as_str() {
         "success" => {
             let mut response = empty_return(id(0x90));
@@ -245,7 +244,7 @@ fn send_fixture_reply(fixture: &SendFixture) -> PingFindNodeReply {
         code: 203,
         message: ByteString::new(b"missing arguments".to_vec()),
     });
-    PingFindNodeReply {
+    DhtReply {
         destination: socket_addr(fixture.input.destination),
         message: KrpcMessage {
             transaction_id: ByteString::new(hex::decode(&fixture.input.tid_hex).unwrap()),
@@ -272,7 +271,7 @@ async fn actual_go_server_send_matches_rust_call_order_bytes_and_errors() {
         let marker = TransportSentinel(Arc::new(()));
         let (mut sender, state) =
             CaptureSender::new(fixture.input.transport_fail.then(|| marker.clone()));
-        let result = send_ping_find_node_reply(&mut sender, &reply).await;
+        let result = send_dht_reply(&mut sender, &reply).await;
         let state = state.lock().unwrap();
         assert_eq!(
             state.wires.len(),
@@ -282,7 +281,7 @@ async fn actual_go_server_send_matches_rust_call_order_bytes_and_errors() {
         );
 
         if fixture.expected.go_panicked {
-            assert!(matches!(result, Err(PingFindNodeSendError::Encode(_))));
+            assert!(matches!(result, Err(DhtSendError::Encode(_))));
             assert!(state.wires.is_empty());
             continue;
         }
@@ -296,7 +295,7 @@ async fn actual_go_server_send_matches_rust_call_order_bytes_and_errors() {
         );
         if fixture.input.transport_fail {
             assert!(fixture.expected.transport_error_same);
-            let Err(PingFindNodeSendError::Transport(error)) = result else {
+            let Err(DhtSendError::Transport(error)) = result else {
                 panic!("{}: expected transport error", fixture.id)
             };
             assert!(Arc::ptr_eq(&error.0, &marker.0));
@@ -335,7 +334,7 @@ impl DatagramSender for GatedSender {
 
 #[tokio::test]
 async fn helper_awaits_backpressure_and_preserves_exact_flowinfo() {
-    let reply = PingFindNodeReply {
+    let reply = DhtReply {
         destination: SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 6881, 17, 9)),
         message: KrpcMessage {
             transaction_id: ByteString::new([0, 255, 1]),
@@ -357,7 +356,7 @@ async fn helper_awaits_backpressure_and_preserves_exact_flowinfo() {
         observations: Arc::clone(&observations),
         release: Some(release_rx),
     };
-    let mut send = Box::pin(send_ping_find_node_reply(&mut sender, &reply));
+    let mut send = Box::pin(send_dht_reply(&mut sender, &reply));
 
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(send.as_mut().poll(&mut context), Poll::Pending));
@@ -430,14 +429,12 @@ async fn all_prior_dispatch_and_responder_replies_send_once_without_consuming_ca
             .wire_hex
             .or(fixture.expected.generic202_wire_hex)
             .unwrap();
-        let reply = PingFindNodeReply {
+        let reply = DhtReply {
             destination: socket_addr(fixture.input.source),
-            message: KrpcMessage::decode(&hex::decode(&wire).unwrap()).unwrap(),
+            message: KrpcMessage::decode_inbound(&hex::decode(&wire).unwrap()).unwrap(),
         };
         let (mut sender, state) = CaptureSender::new(None);
-        send_ping_find_node_reply(&mut sender, &reply)
-            .await
-            .unwrap();
+        send_dht_reply(&mut sender, &reply).await.unwrap();
         let state = state.lock().unwrap();
         assert_eq!(state.destinations, [reply.destination], "{}", fixture.id);
         assert_eq!(hex::encode(&state.wires[0]), wire, "{}", fixture.id);
@@ -456,21 +453,23 @@ async fn all_prior_dispatch_and_responder_replies_send_once_without_consuming_ca
     let mut native_count = 0;
 
     for fixture in responder {
-        let mut table = NodeTable::new(fixture.input.origin);
+        let table = KTable::new(fixture.input.origin);
         for node in fixture.input.nodes.as_deref().unwrap_or_default() {
-            assert_eq!(table.put(routing_node(*node)), RoutingPutResult::Accepted);
+            assert_eq!(
+                table.put_node(routing_node(*node)),
+                RoutingPutResult::Accepted
+            );
         }
         let request = responder_request(&fixture.input.request);
-        let outcome = PingFindNodeDispatcher::new(&table)
-            .dispatch(destination, &request)
-            .unwrap();
+        let responder = DhtResponder::with_token_secret(table.clone(), [0x5a; 20], 300);
+        let outcome = DhtDispatcher::from_responder(responder).dispatch(destination, &request);
         let (reply, cause) = match &outcome {
-            PingFindNodeDispatchOutcome::Reply(reply) => (reply, None),
-            PingFindNodeDispatchOutcome::LocalFailure { reply, cause } => {
+            DhtDispatchOutcome::Reply(reply) => (reply, None),
+            DhtDispatchOutcome::LocalFailure { reply, cause } => {
                 native_count += 1;
                 assert_eq!(
                     cause,
-                    &PingFindNodeError::NativeIpv6Node(routing_node(
+                    &DhtResponderError::NativeIpv6Node(routing_node(
                         fixture.expected.native_ipv6_node.unwrap()
                     ))
                 );
@@ -483,7 +482,7 @@ async fn all_prior_dispatch_and_responder_replies_send_once_without_consuming_ca
             fixture.expected.wire_hex.as_deref().unwrap()
         };
         let (mut sender, state) = CaptureSender::new(None);
-        send_ping_find_node_reply(&mut sender, reply).await.unwrap();
+        send_dht_reply(&mut sender, reply).await.unwrap();
         assert_eq!(
             hex::encode(&state.lock().unwrap().wires[0]),
             expected_wire,
@@ -491,11 +490,11 @@ async fn all_prior_dispatch_and_responder_replies_send_once_without_consuming_ca
             fixture.id,
         );
         if let Some(cause) = cause {
-            assert!(matches!(cause, PingFindNodeError::NativeIpv6Node(_)));
+            assert!(matches!(cause, DhtResponderError::NativeIpv6Node(_)));
             let marker = TransportSentinel(Arc::new(()));
             let (mut failing_sender, failed_state) = CaptureSender::new(Some(marker.clone()));
-            let Err(PingFindNodeSendError::Transport(error)) =
-                send_ping_find_node_reply(&mut failing_sender, reply).await
+            let Err(DhtSendError::Transport(error)) =
+                send_dht_reply(&mut failing_sender, reply).await
             else {
                 panic!("{}: expected one transport failure", fixture.id)
             };
@@ -504,10 +503,10 @@ async fn all_prior_dispatch_and_responder_replies_send_once_without_consuming_ca
             assert_eq!(failed_state.destinations, [reply.destination]);
             assert_eq!(failed_state.wires.len(), 1);
             assert_eq!(hex::encode(&failed_state.wires[0]), expected_wire);
-            assert!(matches!(cause, PingFindNodeError::NativeIpv6Node(_)));
+            assert!(matches!(cause, DhtResponderError::NativeIpv6Node(_)));
         }
         assert_eq!(
-            table.count(),
+            table.node_count(),
             fixture.input.nodes.as_deref().unwrap_or_default().len(),
             "{}",
             fixture.id,

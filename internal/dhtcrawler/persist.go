@@ -8,10 +8,12 @@ import (
 
 	"github.com/bitmagnet-io/bitmagnet/internal/blobmigration"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+	"github.com/bitmagnet-io/bitmagnet/internal/database/persist"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
+	"github.com/bitmagnet-io/bitmagnet/internal/queue"
 	"github.com/prometheus/client_golang/prometheus"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -36,7 +38,7 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
 
 			var torrentPiecesToPersist []*model.TorrentPieces
 
-			var queueJobsToPersist []*model.QueueJob
+			var jobs []model.QueueJob
 
 			hashMap := make(map[protocol.ID]infoHashWithMetaInfo, len(is))
 
@@ -55,7 +57,7 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
 					if err != nil {
 						c.logger.Errorf("error creating queue job: %s", err.Error())
 					} else {
-						queueJobsToPersist = append(queueJobsToPersist, &job)
+						jobs = append(jobs, job)
 					}
 				}
 
@@ -130,7 +132,7 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
 
 			flushHashesToClassify()
 
-			if persistErr := c.dao.Transaction(func(tx *dao.Query) error {
+			save := func(tx *dao.Query) error {
 				if err := tx.WithContext(ctx).Torrent.Clauses(clause.OnConflict{
 					Columns: []clause.Column{{Name: string(c.dao.Torrent.InfoHash.ColumnName())}},
 					DoUpdates: clause.AssignmentColumns([]string{
@@ -169,8 +171,11 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
 						return err
 					}
 				}
-				return tx.WithContext(ctx).QueueJob.CreateInBatches(queueJobsToPersist, 10)
-			}); persistErr != nil {
+
+				return queue.EnsureJobsAfterCommit(ctx, tx, jobs...)
+			}
+
+			if persistErr := c.persistBatch(ctx, save); persistErr != nil {
 				c.logger.Errorf("error persisting torrents: %s", persistErr)
 			} else {
 				c.persistedTotal.With(prometheus.Labels{"entity": "Torrent"}).Add(float64(len(torrentsToPersist)))
@@ -187,6 +192,12 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// persistBatch saves a batch, or nothing of it. If it runs twice, the second time writes the same
+// torrents, and the job that waits for them is enough.
+func (c *crawler) persistBatch(ctx context.Context, save func(tx *dao.Query) error) error {
+	return persist.Transaction(ctx, c.logger, c.dao, save)
 }
 
 func torrentFileSummaryPersistQuery(ctx context.Context, tx *dao.Query) *gorm.DB {
