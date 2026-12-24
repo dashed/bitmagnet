@@ -255,7 +255,7 @@ fn parameter(g: &mut Source) -> String {
 
 /// Shorter lists, and shorter values.
 fn shrink_parameter(
-    parameter: &String,
+    parameter: &str,
     visit: &mut dyn FnMut(String) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     let Some((key, value)) = parameter.split_once('=') else {
@@ -285,7 +285,9 @@ pub(crate) fn request() -> BoxGen<Request> {
             visit(simplest.to_owned())
         })
     };
-    let rest = gens::vec(parameter.with_shrink(shrink_parameter)).len(0..=5);
+    let rest =
+        gens::vec(parameter.with_shrink(|whole: &String, visit| shrink_parameter(whole, visit)))
+            .len(0..=5);
     (
         one_of(PATHS, "/torznab/api"),
         one_of(FUNCTIONS, "search"),
