@@ -4,44 +4,44 @@
 //! sync of the directory that has its name. Without the first, a name can lead to an empty
 //! file. Without the last, the name can lead to the old file again, or to nothing. So whoever
 //! writes down where a file is, or what a file stands for, must first know that it is on disk.
-//! [`OnDisk`] is that knowledge, and only a sync gives it.
+//! [`OnDisk`] is that knowledge. The only way to it is [`Synced::rename`].
 
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-/// A file or a directory that a power cut cannot take back.
+/// A finished file or directory whose contents are on disk. A power cut can take back its name.
 #[derive(Debug)]
-pub struct OnDisk {
+pub struct Synced {
     path: PathBuf,
 }
 
-impl OnDisk {
-    /// Syncs a finished file, or a directory and all that is in it, and then its name.
+impl Synced {
+    /// Syncs a file, or a directory and all that is in it.
     ///
     /// # Errors
     /// Returns the first error. Linux forgets what it could not write, so a second try can
     /// succeed without it: write the files again.
     pub fn sync(path: PathBuf) -> io::Result<Self> {
         sync_all(&path)?;
-        sync_name(&path)?;
         Ok(Self { path })
     }
 
-    /// Gives it another name in the same directory. A power cut leaves it one of the two.
+    /// Gives it its name, in the same directory.
     ///
     /// # Errors
     /// Returns the error of the rename or of the sync.
-    pub fn rename(self, path: PathBuf) -> io::Result<Self> {
+    pub fn rename(self, path: PathBuf) -> io::Result<OnDisk> {
         fs::rename(&self.path, &path)?;
         sync_name(&path)?;
-        Ok(Self { path })
+        Ok(OnDisk { path })
     }
+}
 
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
+/// A file or a directory that a power cut cannot take back.
+#[derive(Debug)]
+pub struct OnDisk {
+    path: PathBuf,
 }
 
 /// Puts `contents` in the place of the file `path`. When this returns, they are on disk. After a
@@ -146,7 +146,7 @@ mod tests {
         for name in ["v1", "v2"] {
             fs::create_dir(dir.join("draft")).unwrap();
             fs::write(dir.join("draft/file"), name).unwrap();
-            let made = OnDisk::sync(dir.join("draft")).unwrap();
+            let made = Synced::sync(dir.join("draft")).unwrap();
             let made = made.rename(dir.join(name)).unwrap();
             replace_link(&link, &made).unwrap();
             assert_eq!(fs::read_to_string(link.join("file")).unwrap(), name);
@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn a_file_that_is_not_there_is_not_on_disk() {
         let dir = dir("none");
-        assert!(OnDisk::sync(dir.join("none")).is_err());
+        assert!(Synced::sync(dir.join("none")).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

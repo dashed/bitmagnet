@@ -546,17 +546,22 @@ impl State {
     fn settling() -> Seq<Act> {
         match DESIGN {
             TrustsTheManifest => [SyncBase, SyncDelta, CatchUp, SyncRoot],
-            _ => [SyncBase, SyncDelta, SyncRoot, RenewDelta, SyncDelta, SyncRoot, CatchUp, SyncRoot],
+            _ => [
+                SyncBase,
+                SyncDelta,
+                SyncRoot,
+                RenewDelta,
+                SyncDelta,
+                SyncRoot,
+                CatchUp,
+                SyncRoot,
+            ],
         }
     }
 
     // A compaction needs nothing of what is there.
     fn begun(self, c: Runner, job: Job, until: Time) -> Set<State> {
-        let settle = if job == Compact || DESIGN == DeletesFirst {
-            []
-        } else {
-            State::settling()
-        };
+        let settle = if job == Compact || DESIGN == DeletesFirst { [] } else { State::settling() };
         let rest = if job == Prune { [DeleteTheRest] } else { [Prepare { job, until }] };
         self.stops_before(c, settle ++ rest)
     }
@@ -635,14 +640,20 @@ impl State {
                 let cut = if rest.len() == 0 { until } else { rest[0].from };
                 if DESIGN == LeavesTheManifest {
                     Some(
-                        [NameBase(rows), SyncBase, NameDelta(until, {}), SyncDelta] ++
-                        [NameWatermark(until), SyncRoot]
+                        [NameBase(rows), SyncBase, NameDelta(until, {}), SyncDelta] ++ [
+                            NameWatermark(until),
+                            SyncRoot,
+                        ]
                     )
                 } else {
                     let next = NameManifest(Lists { cut, segments: rest });
                     Some(
-                        State::moves(until) ++ [NameBase(rows), SyncBase, next, SyncRoot] ++
-                        State::settling()
+                        State::moves(until) ++ [
+                            NameBase(rows),
+                            SyncBase,
+                            next,
+                            SyncRoot,
+                        ] ++ State::settling()
                     )
                 }
             },
@@ -886,7 +897,8 @@ impl State {
     fn has_met(self, goal: Goal) -> Bool {
         match goal {
             Nothing => true,
-            SealsUpTo(until) => self.synced.watermark >= until && self.synced.cut() >= until
+            SealsUpTo(until) => self.synced.watermark >= until
+            && self.synced.cut() >= until
             && State::shows(self.synced, self, until),
             ShowsUpTo(until) => State::shows(self.synced, self, until),
             HasFolded => State::unfolded(segments_of(self.synced.manifest)).len() < 2,
@@ -1077,6 +1089,8 @@ test one_after_another {
     steps = 40;
     strategy = random;
     disabled_every = 10;
+    // The program does not say what it will do next, nor does the driver know what a rule needs.
+    coverage = partial;
 }
 
 test sealed_folded_and_merged {

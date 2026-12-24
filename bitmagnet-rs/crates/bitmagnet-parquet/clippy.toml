@@ -9,8 +9,8 @@ disallowed-methods = [
   { path = "std::fs::remove_dir_all", reason = "see src/publish.rs" },
   { path = "std::fs::File::sync_all", reason = "see src/publish.rs" },
   { path = "std::fs::File::sync_data", reason = "see src/publish.rs" },
-  { path = "bitmagnet_common::on_disk::OnDisk::sync", reason = "see src/publish.rs" },
-  { path = "bitmagnet_common::on_disk::OnDisk::rename", reason = "see src/publish.rs" },
+  { path = "bitmagnet_common::on_disk::Synced::sync", reason = "see src/publish.rs" },
+  { path = "bitmagnet_common::on_disk::Synced::rename", reason = "see src/publish.rs" },
   { path = "bitmagnet_common::on_disk::replace", reason = "see src/publish.rs" },
   { path = "bitmagnet_common::on_disk::replace_link", reason = "see src/publish.rs" },
 ]

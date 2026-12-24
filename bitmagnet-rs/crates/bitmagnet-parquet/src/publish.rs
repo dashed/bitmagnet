@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, ensure, Context as _, Result};
-use bitmagnet_common::on_disk::{self, OnDisk};
+use bitmagnet_common::on_disk::{self, OnDisk, Synced};
 use tracing::{info, warn};
 
 use crate::export::Sinks;
@@ -65,7 +65,7 @@ impl Draft {
     /// Returns an error if a file is missing or not whole, or if a sync fails.
     pub fn finish(self) -> Result<Finished> {
         Layer::new(self.kind, &self.dir).check()?;
-        let files = OnDisk::sync(self.dir).context("syncing the new files")?;
+        let files = Synced::sync(self.dir).context("syncing the new files")?;
         Ok(Finished {
             kind: self.kind,
             files,
@@ -74,11 +74,11 @@ impl Draft {
     }
 }
 
-/// Files that are whole and on disk. Only these can get a name.
+/// Files that are whole, and whose contents are on disk. Only these can get a name.
 #[derive(Debug)]
 pub struct Finished {
     kind: Kind,
-    files: OnDisk,
+    files: Synced,
     _lock: File,
 }
 
