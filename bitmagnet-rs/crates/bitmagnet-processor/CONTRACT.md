@@ -10,6 +10,29 @@ the remaining runtime.
 
 Contract: [`docs/dev/rust-rewrite/phase3-contracts.md`](../../../docs/dev/rust-rewrite/phase3-contracts.md) §5 (FULL write-shadow strategy); orchestration also draws on §4 (summary-write) and §1 (queue).
 
+## Rights in the database
+
+The worker needs these rights and no others. The drivers of `docs/dev/rust-rewrite/spec/` run it
+with a role that has exactly them, from `testdata/roles/process_torrent.sql`, so a statement that
+needs one more fails there. Whoever deploys the worker can take the list from here or from that
+file.
+
+| Table | Rights | For |
+| --- | --- | --- |
+| `goose_db_version` | `SELECT` | the check at the start |
+| `queue_jobs` | `SELECT`, `INSERT`, `UPDATE (status, retries, ran_at, error, run_after)` | jobs, and those of a job that is split |
+| `torrents` | `SELECT`, `DELETE`, `UPDATE (updated_at)` | reading and deleting; `UPDATE` only for the row lock |
+| `torrent_hints` | `SELECT`, `UPDATE (updated_at)` | the same |
+| `deleted_torrents` | `SELECT (info_hash)`, `INSERT (info_hash, deleted_at)`, `UPDATE (deleted_at)` | the trigger that records a deletion runs with the worker's rights |
+| `torrents_torrent_sources` | `SELECT` | seeders, leechers and the date |
+| `torrent_contents` | `SELECT`, `INSERT`, `DELETE`, and `UPDATE` of all but `id`, `info_hash`, `created_at` and `published_at` | the result |
+| `content` | `SELECT`, `INSERT`, and `UPDATE` of all but `type`, `source`, `id` and `created_at` | the content that it found |
+| `content_attributes`, `content_collections`, `content_collections_content`, `torrent_tags` | `SELECT`, `INSERT` | what belongs to it |
+| `bloom_filters` | `SELECT`, `INSERT`, `UPDATE (oid, updated_at)` | the filter of deleted torrents |
+
+It also needs `USAGE` on the schema `public`. The filter is a large object and belongs to the role
+that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too.
+
 ## Milestone 1: write-set materialization
 
 The crate now implements the pure classifier-to-write-set boundary and gates it
@@ -1885,9 +1908,9 @@ one statement would miss a classification that it had just waited for. The torre
 locked last because the workers and the importer also come to it last, by a foreign key.
 
 To lock a row, PostgreSQL asks for `UPDATE` on at least one column of its table. So the
-worker's role needs that on `torrents` and on `torrent_hints`, which nothing in the worker
-asked for before. `GRANT UPDATE (updated_at)` is enough. Without it, every job that deletes
-fails with `permission denied`.
+worker's role needs that on `torrents` and on `torrent_hints`. `GRANT UPDATE (updated_at)` is
+enough. Without it, every job that deletes fails with `permission denied`. All its rights are
+listed under [Rights in the database](#rights-in-the-database).
 
 Go's manager, and the worker before this, deleted and blocked whatever had the hash by
 then. `BlockingManager::block`, which takes a bare hash, still does. `torrent.delete`

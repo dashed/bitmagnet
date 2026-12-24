@@ -34,6 +34,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3 | L4 | P1 |
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L2, L3 | L5 | P1 |
 | Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
+| Queue | [Each queue worker does its work with the rights that are listed for it, and no others](#worker-rights) | L3 | L3 | P1 |
 | Queue | [A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | none | L5 | P2 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
@@ -315,6 +316,22 @@ After a batch is requested, a job reads every torrent that it selects, also if e
 - **Way to L3:** It is there. The driver runs the real worker with the rights of its own role.
 - **Done when:** `known_limit_a_running_job_is_enough` is gone from campaigns.txt, which it is.
 - **Depends on:** queue-covers-change, [#32](https://github.com/dashed/bitmagnet/issues/32)
+
+### worker-rights
+
+Each queue worker does its work with the rights that are listed for it, and no others.
+
+- **Owner:** `testdata/roles/process_torrent_batch.sql`, `testdata/roles/process_torrent.sql`
+- **Programs:** `bitmagnet-processor`
+- **Ways around it:** none known
+- **Now:** L3.
+- **Evidence:** `driver batch_queue::batch_worker*`, `driver queue_worker::*_worker*`, `driver both_workers::*`, `driver lost_replies::real_worker*`
+- **Controls:** Each right taken from its role, one at a time: @@CONTROLS@@
+- **Bounds:** What the runs of these drivers execute.
+- **Missing:** The driver of the deletions, `delete_drive`, still connects as a superuser. Nothing compares the files with the roles of a deployment.
+- **Architecture:** None.
+- **Way to L3:** The drivers of the real workers connect with a role made from the file.
+- **Done when:** Every driver of a Rust program that writes connects with that program's role.
 
 ### queue-cleanup
 

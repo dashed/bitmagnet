@@ -371,6 +371,23 @@ target = 3
 needs = ["queue-covers-change", "[#32](https://github.com/dashed/bitmagnet/issues/32)"]
 
 [[guarantee]]
+id = "worker-rights"
+part = "Queue"
+promise = "Each queue worker does its work with the rights that are listed for it, and no others"
+owner = ["testdata/roles/process_torrent_batch.sql", "testdata/roles/process_torrent.sql"]
+programs = ["bitmagnet-processor"]
+levels = [3]
+evidence = ["driver batch_queue::batch_worker*", "driver queue_worker::*_worker*", "driver both_workers::*", "driver lost_replies::real_worker*"]
+controls = "Each right taken from its role, one at a time: @@CONTROLS@@"
+bounds = "What the runs of these drivers execute."
+missing = "The driver of the deletions, `delete_drive`, still connects as a superuser. Nothing compares the files with the roles of a deployment."
+change = "None."
+technique = "The drivers of the real workers connect with a role made from the file."
+accept = "Every driver of a Rust program that writes connects with that program's role."
+priority = "P1"
+target = 3
+
+[[guarantee]]
 id = "queue-cleanup"
 part = "Queue"
 promise = "A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back"

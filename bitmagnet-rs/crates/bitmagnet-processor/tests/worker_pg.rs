@@ -49,6 +49,8 @@ mod committed_effects;
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
 mod lost_replies;
+#[path = "drive/roles.rs"]
+mod roles;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
 
