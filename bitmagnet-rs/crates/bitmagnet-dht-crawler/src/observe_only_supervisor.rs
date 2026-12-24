@@ -707,9 +707,10 @@ mod tests {
                     .await
                     .unwrap();
             let (shutdown, shutdown_rx) = oneshot::channel();
-            let run = tokio::spawn(supervisor.run(async move {
+            let shutdown_rx = async move {
                 let _ = shutdown_rx.await;
-            }));
+            };
+            let run = tokio::spawn(supervisor.run(shutdown_rx, || {}));
             if round % 2 == 0 {
                 wait_for_lifecycle(&observability, DhtCrawlerPipelineObservedLifecycle::Ready)
                     .await;
