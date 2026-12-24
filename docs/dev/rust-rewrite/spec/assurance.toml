@@ -84,13 +84,23 @@ guarantees = ["backoff"]
 
 [[abstraction]]
 name = "The frame of a program"
-owner = "bitmagnet-rs/crates/bitmagnet-common/src/serve.rs"
+owner = "bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"
 rules_out = "A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit"
-state = "Three. The two DHT programs each have about 680 lines of nearly the same code beside the shared one."
-next = "One frame with signals, metrics and the limit for a stop. A program brings only its work. Needed for one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41)."
-instead_of = 'SignalKind::terminate|signal::ctrl_c\('
-left = ["bitmagnet-common/src/serve.rs", "bitmagnet-dht-crawler-app/src/process.rs", "bitmagnet-dht-observe/src/process.rs"]
-guarantees = ["crawler-stop", "worker-loop"]
+state = "The DHT observer runs in it. The DHT crawler still has its own, of about 680 lines. All others wait for a signal by themselves, without a limit for their stop."
+next = "The crawler. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame."
+instead_of = 'shutdown_signal\('
+left = [
+  "bitmagnet-common/src/serve.rs",
+  "bitmagnet-filesearch/src/main.rs",
+  "bitmagnet-graphql/src/main.rs",
+  "bitmagnet-parquet/src/bin/bitmagnet-parquet.rs",
+  "bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs",
+  "bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs",
+  "bitmagnet-search/src/bin/bitmagnet-pathsearch.rs",
+  "bitmagnet-search/src/main.rs",
+  "bitmagnet-torznab/src/main.rs",
+]
+guarantees = ["program-end", "crawler-stop", "worker-loop"]
 
 [[abstraction]]
 name = "A decision without I/O"
@@ -210,6 +220,27 @@ accept = "A stage can't be started without the stop and its clock."
 priority = "P1"
 needs = ["crawler-stages"]
 target = 4
+
+[[guarantee]]
+id = "program-end"
+part = "DHT crawler"
+promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true"
+owner = ["bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"]
+spec = ["docs/dev/rust-rewrite/spec/program_frame.spock"]
+programs = ["bitmagnet-dht-observe"]
+levels = [1, 2, 3]
+evidence = ["model program_frame::*", "driver program_frame::*"]
+bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases."
+bypasses = "`bitmagnet-dht-crawler-app` has a copy of its own. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock."
+state = "Work can't be made without the stop, and `main` can only return an end that the frame has made."
+missing = "The crawler in the frame, and a proof of the arithmetic of the limit for every limit."
+change = "The crawler moves in, and its supervisor takes the frame's clock."
+technique = "Types for the ways around it. Kani for the arithmetic, which has no I/O."
+accept = "No program with a stop of its own is left among the DHT programs, and a proof covers every limit."
+priority = "P1"
+target = 4
+[guarantee.only_in]
+'SignalKind::terminate|signal::ctrl_c\(' = ["bitmagnet-common/src/signals.rs", "bitmagnet-dht-crawler-app/src/process.rs"]
 
 [[guarantee]]
 id = "crawler-save"
