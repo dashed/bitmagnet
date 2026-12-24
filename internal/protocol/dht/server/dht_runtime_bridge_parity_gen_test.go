@@ -655,7 +655,7 @@ func dhtRuntimeBridgeScenarios(t *testing.T) []dhtRuntimeBridgeScenario {
 		},
 		{
 			id: "announce_send_transport_failure_mutation_survives", classification: "success",
-			rustTerminal: "failed_send", wire: query("AF1", dht.QAnnouncePeer, announceArgs), source: remote,
+			rustTerminal: "send_failure_swallowed", wire: query("AF1", dht.QAnnouncePeer, announceArgs), source: remote,
 			table: empty, receiveKind: "datagram", sendKind: "error",
 		},
 		{

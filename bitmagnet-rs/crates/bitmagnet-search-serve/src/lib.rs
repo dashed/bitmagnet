@@ -8,6 +8,7 @@
 
 #![warn(missing_docs)]
 
+pub mod answer;
 pub mod api;
 pub mod candidates;
 pub mod client;
@@ -19,6 +20,7 @@ pub mod metrics;
 pub mod pg;
 pub mod refine;
 
+pub use answer::{Missing, PathAnswer, Reason, Trust};
 pub use api::{Disabled, SearchServe};
 pub use candidates::{CandidateSource, HealthGate};
 pub use client::{Client, ClientConfig};
@@ -33,7 +35,7 @@ pub use config::{
 pub use filters::{FileRow, FileRowSort, FileRowsResult, Filters, PathGroup};
 pub use health::{
     gate, poll_once, poll_once_with_metrics, spawn_health_poller, spawn_health_poller_with_metrics,
-    HealthConfig, HealthState,
+    HealthConfig, HealthState, DEFAULT_MAX_WATERMARK_LAG,
 };
 pub use metrics::{PathsearchMetrics, RouteResult, ServeMetrics, ServeOutcome};
 pub use pg::{
@@ -55,6 +57,12 @@ pub enum Error {
     /// A torrent file blob could not be decoded.
     #[error("blob decode error: {0}")]
     Blob(#[from] bitmagnet_model::BlobError),
+    /// Too many searches read candidates, and this one had no turn in time.
+    #[error("too many searches at once")]
+    Busy,
+    /// The time was over before anything was read.
+    #[error("the search reached its time limit")]
+    TimedOut,
     /// A failure that does not yet have a dedicated variant.
     #[error("{0}")]
     Other(String),
@@ -62,6 +70,15 @@ pub enum Error {
 
 /// Convenient result alias for search-serving operations.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl From<bitmagnet_search_query::SearchQueryError> for Error {
+    fn from(error: bitmagnet_search_query::SearchQueryError) -> Self {
+        match error {
+            bitmagnet_search_query::SearchQueryError::TimedOut => Self::TimedOut,
+            error => Self::Pg(error.to_string()),
+        }
+    }
+}
 
 impl From<Error> for bitmagnet_common::Error {
     fn from(error: Error) -> Self {

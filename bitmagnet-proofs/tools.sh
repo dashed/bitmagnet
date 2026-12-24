@@ -45,6 +45,9 @@ case "${1:-}" in
   libraries)
     download lean-build-aeneas-x86_64-unknown-linux-gnu "$libraries"
     export MATHLIB_CACHE_DIR="$PWD/.tools/mathlib"
+    # If this is set, Aeneas's lakefile takes other options than its release was compiled with, and Lake
+    # rightly says that the compiled library is out of date.
+    unset CI
     library=.lake/packages/aeneas/backends/lean
     lake env true # clones the packages of lake-manifest.json
     # Only the parts of Mathlib and Batteries that Aeneas and the proofs here import.

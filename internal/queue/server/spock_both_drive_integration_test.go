@@ -122,12 +122,12 @@ func TestSpockDriveBoth(t *testing.T) {
 	}()
 
 	if start == bothSameTorrent {
-		spockdrive.Serve(t, (&sameTorrentDrive{d}).answer)
+		serveQueue(t, d.db, &sameTorrentDrive{d})
 
 		return
 	}
 
-	spockdrive.Serve(t, d.answer)
+	serveQueue(t, d.db, d)
 }
 
 func driveDSN(t *testing.T, database, application string) string {
@@ -178,25 +178,6 @@ type bothDrive struct {
 
 	refused map[string]bool
 	settles map[string][]string
-}
-
-func (d *bothDrive) answer(request spockdrive.Request) (map[string]any, error) {
-	var err error
-
-	switch request.Op {
-	case spockdrive.Reset:
-		err = d.reset()
-	case spockdrive.Step:
-		err = d.step(request.Action, request.Args)
-	default:
-		err = fmt.Errorf("unknown op %q", request.Op)
-	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	return d.state()
 }
 
 // reset keeps the Rust process when it can, since a new one compiles the classifier again.

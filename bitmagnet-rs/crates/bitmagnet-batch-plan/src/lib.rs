@@ -110,12 +110,18 @@ impl Chunk {
         let next = Self {
             request: self.request,
             after: hashes[hashes.len() - 1],
-            selected: self.selected.saturating_add(count),
-            ended: self.ended || count < self.request.page_size,
+            selected: add(self.selected, count),
+            ended: self.ends_after(count),
         };
         let priority = if self.request.apis_disabled { 4 } else { 10 };
         let job = Some(Plan { hashes, priority });
         Ok(Answer { job, next })
+    }
+
+    /// Whether a page of `count` torrents is the last one. It is a function of its own because Lean
+    /// doesn't accept the translation if this stands where it is used.
+    const fn ends_after(&self, count: u64) -> bool {
+        self.ended || count < self.request.page_size
     }
 
     #[must_use]
@@ -125,6 +131,16 @@ impl Chunk {
             selected: self.selected,
             done: self.ended,
         }
+    }
+}
+
+/// `u64::saturating_add`, written out. Aeneas has a model of that function, but Lean's modules can't see
+/// what it does, so nothing could be proven about it.
+const fn add(count: u64, more: u64) -> u64 {
+    if more > u64::MAX - count {
+        u64::MAX
+    } else {
+        count + more
     }
 }
 
@@ -152,4 +168,23 @@ fn is_below(low: &Hash, high: &Hash) -> bool {
         index += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add;
+
+    #[test]
+    fn add_stops_at_the_largest_number() {
+        const ENDS: [u64; 6] = [0, 1, 1 << 63, (1 << 63) - 1, u64::MAX - 1, u64::MAX];
+        for count in ENDS {
+            for more in ENDS {
+                assert_eq!(
+                    add(count, more),
+                    count.saturating_add(more),
+                    "{count} + {more}"
+                );
+            }
+        }
+    }
 }

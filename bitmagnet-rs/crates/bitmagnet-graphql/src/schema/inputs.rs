@@ -17,8 +17,8 @@ pub(crate) struct ContentTypeFacetInput {
 pub(crate) struct FileSearchFacetsInput {
     pub(crate) extensions: Option<Vec<String>>,
     pub(crate) facets: Option<Vec<FileFacetField>>,
-    pub(crate) max_size: MaybeUndefined<i32>,
-    pub(crate) min_size: MaybeUndefined<i32>,
+    pub(crate) max_size: MaybeUndefined<i64>,
+    pub(crate) min_size: MaybeUndefined<i64>,
     pub(crate) query: MaybeUndefined<String>,
 }
 
@@ -28,8 +28,8 @@ pub(crate) struct FileSearchInput {
     #[graphql(name = "infoHash")]
     pub(crate) info_hash: MaybeUndefined<Hash20>,
     pub(crate) limit: MaybeUndefined<i32>,
-    pub(crate) max_size: MaybeUndefined<i32>,
-    pub(crate) min_size: MaybeUndefined<i32>,
+    pub(crate) max_size: MaybeUndefined<i64>,
+    pub(crate) min_size: MaybeUndefined<i64>,
     pub(crate) offset: MaybeUndefined<i32>,
     pub(crate) query: MaybeUndefined<String>,
     pub(crate) sort: Option<Vec<FileSearchSortInput>>,
@@ -134,8 +134,8 @@ pub(crate) struct ReleaseYearFacetInput {
 
 #[derive(InputObject)]
 pub(crate) struct SizeRangeInput {
-    pub(crate) max: MaybeUndefined<i32>,
-    pub(crate) min: MaybeUndefined<i32>,
+    pub(crate) max: MaybeUndefined<i64>,
+    pub(crate) min: MaybeUndefined<i64>,
 }
 
 #[derive(InputObject)]
