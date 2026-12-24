@@ -75,8 +75,6 @@ jobs:
           build-args: |
             REVISION=${{ steps.source.outputs.commit }}
             SOURCE_TREE=${{ steps.source.outputs.tree }}
-          cache-from: type=gha,scope=schema-migrator
-          cache-to: type=gha,mode=max,scope=schema-migrator
       - name: Verify image contract and executable boundary
         env:
           EXPECTED_COMMIT: ${{ steps.source.outputs.commit }}
