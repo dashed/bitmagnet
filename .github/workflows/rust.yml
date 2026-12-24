@@ -389,6 +389,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
+      # Only the stage with DuckDB's objects is worth its place in the cache.
+      - name: Save the stage with DuckDB
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: bitmagnet-rs
+          file: bitmagnet-rs/docker/Dockerfile.filesearch
+          target: duckdb
+          cache-from: type=gha,scope=duckdb
+          cache-to: type=gha,mode=min,scope=duckdb
       - uses: docker/build-push-action@v6
         with:
           context: bitmagnet-rs
@@ -397,15 +407,6 @@ jobs:
           load: true
           tags: bitmagnet-filesearch:ci
           cache-from: type=gha,scope=duckdb
-      # Only the stage with DuckDB's objects is worth its place in the cache. This finds it built.
-      - if: github.event_name == 'push'
-        uses: docker/build-push-action@v6
-        with:
-          context: bitmagnet-rs
-          file: bitmagnet-rs/docker/Dockerfile.filesearch
-          target: duckdb
-          cache-from: type=gha,scope=duckdb
-          cache-to: type=gha,mode=min,scope=duckdb
       - name: Start each program of the image
         run: |
           for program in bitmagnet-filesearch bitmagnet-parquet bitmagnet-parity; do
