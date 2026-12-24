@@ -741,9 +741,11 @@ model driven_as_before {
     ];
 }
 
+// The wait is its only difference: a part is all jobs that there can be.
 model purge_skips {
     ..driven_as_before;
     const PURGE = Skips;
+    const PART = 3;
 }
 
 model reprocess_queues {
@@ -862,6 +864,9 @@ test as_before {
 }
 
 // The real functions must not fit the other models, or the steps above would not tell them apart.
+//
+// This one has to leave its model at the commit of a purge while the worker has a job. The model lets
+// the purge go on, and the real one waits, which the driver reports as a refused step.
 test a_purge_waits {
     ..as_before;
     args = [];
@@ -869,6 +874,8 @@ test a_purge_waits {
     expect = diverges;
 }
 
+// This one has to leave its model at the commit of a reprocess, in `contents`: the real one leaves the
+// server's own row, and the model none.
 test a_server_classifies {
     ..as_before;
     args = [];
