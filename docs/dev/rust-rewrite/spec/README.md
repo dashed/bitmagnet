@@ -1216,9 +1216,11 @@ longer needed. The model has two limits to keep in mind:
   has three windows of up to two pages, or one window of four. A power cut there leaves up to two
   files that are not listed, and takes back nothing: that is for the Spock model. It assumes that a
   merge ends.
-- `crawler_save.spock` has two torrents, and up to three batches with one fault or two with three. A
-  worker reads the torrents once, at the claim. A connection that is dead but not closed holds up the
-  real crawler for as long as the system keeps it, which is in no model.
+- `crawler_save.spock` has two torrents, and up to three batches with one fault or two with three. The
+  tests on the real crawler go up to four batches with six faults, so that every step is common, and that
+  far only their random runs have looked. A worker reads the torrents once, at the claim. A connection
+  that is dead but not closed holds up the real crawler for as long as the system keeps it, which is in
+  no model.
 - `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.

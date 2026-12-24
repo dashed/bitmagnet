@@ -553,6 +553,12 @@ impl State {
         }
     }
 
+    // For models that are only there for the tests on the real crawler. `spock check` then takes all
+    // states for one and stops, but a test doesn't.
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
     // Once the crawlers have saved all they get, everything is read.
     fn everything_is_read_in_the_end() -> Temporal {
         eventually(
@@ -634,6 +640,15 @@ model as_before {
     expect = invariant(State::no_batch_is_lost_for_nothing);
 }
 
+model as_before_keeps_the_other_rules {
+    ..as_before;
+    invariants = [
+        State::every_change_is_read,
+        State::answers_are_true,
+    ];
+    expect = ok;
+}
+
 // The running job has read the torrents already, and nobody reads the change.
 model bug_an_active_job_is_enough {
     ..crawler_save;
@@ -704,72 +719,87 @@ model bug_gives_up_at_once {
     expect = invariant(State::no_batch_is_lost_for_nothing);
 }
 
+// What the tests on the real crawler go through. They need every action at least once, and take steps at
+// random, so these bounds are there to make each one common. Of 1,000 random runs of each of the three
+// models below, every action was in at least 300.
+model driven {
+    ..crawler_save;
+    // Four times, so that a batch often meets one that is saved, waits or runs.
+    const SAVES = 4;
+    // A batch can fail three times. With as many again, runs also get to a kill and to lost replies. A
+    // failing statement is by far the most likely fault, and would use up fewer.
+    const FAULTS = 6;
+    // For the action `fail`.
+    const FAILURES = 1;
+    view = State::is_only_for_tests;
+}
+
+model driven_with_several_jobs {
+    ..driven;
+    const SPLITS = true;
+}
+
+// It breaks the one rule that `as_before` names, and only that one.
+model driven_as_before {
+    ..driven;
+    const ON_ACTIVE = FailsTheBatch;
+    invariants = [
+        State::every_change_is_read,
+        State::answers_are_true,
+    ];
+}
+
 // The real crawler takes the steps, in the order that a seed gives.
 test real_crawler {
-    model = crawler_save;
+    model = driven;
     mode = drive;
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-crawler-save.sh";
-    args = ["saves=3", "requests=1", "faults=1", "failures=1"];
+    args = ["saves=4", "requests=1", "faults=6", "failures=1"];
     seeds = 60;
     steps = 40;
     strategy = random;
     disabled_every = 8;
 }
 
-test real_crawler_that_keeps_failing {
-    ..real_crawler;
-    model = a_batch_that_keeps_failing;
-    args = ["saves=2", "requests=1", "faults=3", "failures=0"];
-}
-
 // The same with 100 torrents for each of the model's, so a batch has several jobs.
 test real_crawler_with_several_jobs {
     ..real_crawler;
-    model = a_job_for_each_torrent;
-    args = ["saves=2", "requests=1", "faults=1", "failures=1", "splits"];
+    model = driven_with_several_jobs;
+    args = ["saves=4", "requests=1", "faults=6", "failures=1", "splits"];
     seeds = 20;
 }
 
 // What the real crawler did before, with a trigger in its place that fails the insert:
-model as_before_driven {
-    ..as_before;
-    invariants = [
-        State::every_change_is_read,
-        State::answers_are_true,
-    ];
-    expect = ok;
-}
-
 test the_crawler_as_before {
     ..real_crawler;
-    model = as_before_driven;
-    args = ["saves=3", "requests=1", "faults=1", "failures=1", "fails-the-batch"];
+    model = driven_as_before;
+    args = ["saves=4", "requests=1", "faults=6", "failures=1", "fails-the-batch"];
 }
 
 test bug_real_crawler_fails_the_batch {
     ..real_crawler;
-    args = ["saves=3", "requests=1", "faults=1", "failures=1", "fails-the-batch"];
+    args = ["saves=4", "requests=1", "faults=6", "failures=1", "fails-the-batch"];
     expect = diverges;
 }
 
 // Broken on purpose, so the tests must fail. A crawler that saves nothing, and says so:
 test bug_real_crawler_saves_nothing {
     ..real_crawler;
-    args = ["saves=3", "requests=1", "faults=1", "failures=1", "saves-nothing"];
+    args = ["saves=4", "requests=1", "faults=6", "failures=1", "saves-nothing"];
     expect = diverges;
 }
 
 // One that takes a commit whose reply is missing for done:
 test bug_real_crawler_takes_silence_for_success {
     ..real_crawler;
-    args = ["saves=3", "requests=1", "faults=1", "failures=1", "takes-silence-for-success"];
+    args = ["saves=4", "requests=1", "faults=6", "failures=1", "takes-silence-for-success"];
     expect = diverges;
 }
 
 // One that takes no reply for an answer:
 test bug_real_crawler_takes_success_for_silence {
     ..real_crawler;
-    args = ["saves=3", "requests=1", "faults=1", "failures=1", "takes-success-for-silence"];
+    args = ["saves=4", "requests=1", "faults=6", "failures=1", "takes-success-for-silence"];
     expect = diverges;
 }
