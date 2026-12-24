@@ -7,9 +7,9 @@ use sqlx::postgres::types::Oid;
 use sqlx::{PgPool, Row};
 use thiserror::Error;
 
+use super::versions::{delete, hold_unchanged, still_there, Hold};
 use super::{
-    delete_unchanged, still_there, AtomicBlockingStore, BlockingClock, BlockingStoreOp, BoxError,
-    CommittedFilter, DeleteTarget,
+    AtomicBlockingStore, BlockingClock, BlockingStoreOp, BoxError, CommittedFilter, DeleteTarget,
 };
 
 // SQLx 0.9 has no PostgreSQL large-object descriptor wrapper. Runtime queries
@@ -169,7 +169,14 @@ impl AtomicBlockingStore for PostgresAtomicBlockingStore {
                 .map_err(PostgresBlockingStoreError::DeleteTorrents)?;
         }
         if !classified.is_empty() {
-            delete_unchanged(&mut transaction, classified)
+            let read = (classified.iter())
+                .map(|target| (target.info_hash, target.version.clone()))
+                .collect();
+            // The job that named the others has looked at them, and puts them back.
+            let held = hold_unchanged(&mut transaction, &read, Hold::DeleteOnceFree)
+                .await
+                .map_err(PostgresBlockingStoreError::DeleteTorrents)?;
+            delete(&mut transaction, &held.unchanged)
                 .await
                 .map_err(PostgresBlockingStoreError::DeleteTorrents)?;
         }
