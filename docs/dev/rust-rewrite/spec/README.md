@@ -25,6 +25,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
+| `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Not checked against the program yet |
 
 ## What CI has to run
 

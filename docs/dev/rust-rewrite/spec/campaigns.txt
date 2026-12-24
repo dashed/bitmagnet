@@ -161,6 +161,23 @@ model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
+model parquet_publish::one_at_a_time                              ok
+model parquet_publish::segments                                   ok
+model parquet_publish::two_at_a_time                              ok
+model parquet_publish::two_with_segments                          ok
+model parquet_publish::every_run_ends                             ok
+model parquet_publish::before_nobody_syncs_the_contents           invariant State::what_is_named_is_whole
+model parquet_publish::before_a_failed_sync_is_ignored            invariant State::the_watermark_is_true
+model parquet_publish::before_the_manifest_is_trusted             invariant State::the_watermark_is_true
+model parquet_publish::before_old_files_go_first                  invariant State::what_is_named_is_whole
+model parquet_publish::before_a_compaction_leaves_the_manifest    invariant State::the_watermark_is_true
+model parquet_publish::before_nobody_takes_turns                  invariant State::the_watermark_is_true
+model parquet_publish::bug_names_first                            invariant State::what_is_named_is_whole
+model parquet_publish::bug_skips_the_directory                    invariant State::the_watermark_is_true
+model parquet_publish::bug_moves_the_watermark_first              invariant State::the_watermark_is_true
+model parquet_publish::bug_never_names                            invariant State::a_run_does_its_work
+model parquet_publish::known_limit_an_old_delta_hides_newer_rows  invariant State::a_reader_sees_them_too
+
 # everystate, for each configuration of a chart
 chart worker_loop/WorkerLoop                              ok
 chart worker_loop/blocked_then_full_list                  ok
