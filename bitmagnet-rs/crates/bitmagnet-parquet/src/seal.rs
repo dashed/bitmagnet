@@ -166,7 +166,7 @@ pub fn run_fold(layout: &Layout, tier: u8) -> Result<Vec<Merged<SegmentEntry>>> 
         let inputs = names.segments()[run.clone()].to_vec();
         let layers: Vec<Layer> = inputs.iter().map(|entry| layout.segment(entry)).collect();
         let draft = layout.draft(Kind::Segment)?;
-        write_merged(&layers, draft.dir(), true)?;
+        write_merged(&layers, draft.dir())?;
         let (first, input_count) = (inputs[0].from, inputs.len());
         names = layout.publish(Change::Fold {
             inputs,
@@ -217,7 +217,7 @@ pub fn run_merge_base(layout: &Layout) -> Result<Option<Merged<BaseEntry>>> {
         ..names.clone()
     });
     let draft = layout.draft(Kind::Base)?;
-    write_merged(&layers, draft.dir(), false)?;
+    write_merged(&layers, draft.dir())?;
     let names = layout.publish(Change::Merge {
         base: draft.finish()?,
         found: names,
@@ -360,8 +360,9 @@ fn copy_tombstones_sql(layers: &[Layer], out: &Path) -> Result<String> {
     ))
 }
 
+/// Without a base among the layers, the result has all tombstones.
 #[cfg(feature = "duckdb-sort")]
-fn write_merged(layers: &[Layer], dir: &Path, with_tombstones: bool) -> Result<()> {
+fn write_merged(layers: &[Layer], dir: &Path) -> Result<()> {
     crate::duck::with_duckdb(dir, |duckdb| {
         let run = |sql: String, what| duckdb.execute_batch(&sql).context(what);
         run(
@@ -372,7 +373,7 @@ fn write_merged(layers: &[Layer], dir: &Path, with_tombstones: bool) -> Result<(
             copy_agg_torrent_ext_sql(layers, &dir.join(artifact::AGG_TORRENT_EXT))?,
             "merging the totals of extensions",
         )?;
-        if with_tombstones {
+        if layers.iter().all(|layer| layer.tombstones.is_some()) {
             run(
                 copy_tombstones_sql(layers, &dir.join(artifact::TOMBSTONES))?,
                 "merging what has changed",
@@ -616,18 +617,18 @@ mod tests {
 
     /// With both ways to merge: DuckDB's, and the small one in memory.
     #[test]
-    fn merge_base_keeps_only_each_torrents_newest_layer() {
+    fn a_merge_keeps_only_each_torrents_newest_layer() {
         let root = tmp("fold-e2e");
-        let layers = vec![
-            write_fold_layer(
-                &root.join("base"),
-                &[
-                    ("aa", "a/base.mkv", 10),
-                    ("bb", "b/base.mkv", 20),
-                    ("cc", "c/base.mkv", 30),
-                ],
-                None,
-            ),
+        let base = write_fold_layer(
+            &root.join("base"),
+            &[
+                ("aa", "a/base.mkv", 10),
+                ("bb", "b/base.mkv", 20),
+                ("cc", "c/base.mkv", 30),
+            ],
+            None,
+        );
+        let segments = [
             // aa re-crawled, dd new
             write_fold_layer(
                 &root.join("s1"),
@@ -643,26 +644,35 @@ mod tests {
                 Some(&["aa", "cc"]),
             ),
         ];
-        let out = root.join("out");
-        fs::create_dir_all(&out).unwrap();
-        write_merged(&layers, &out, true).unwrap();
 
+        let folded = root.join("folded");
+        fs::create_dir_all(&folded).unwrap();
+        write_merged(&segments, &folded).unwrap();
         assert_eq!(
-            read_sorted(&out.join(artifact::FACT), &["info_hash", "path"]),
+            read_sorted(&folded.join(artifact::FACT), &["info_hash", "path"]),
+            [["cc", "c/s3.mkv"], ["dd", "d/s1.mkv"]]
+        );
+        // The tombstones of all of them, the oldest too: they are for the base.
+        assert_eq!(
+            read_sorted(&folded.join(artifact::TOMBSTONES), &["info_hash"]),
+            [["aa"], ["cc"], ["dd"]]
+        );
+
+        let merged = root.join("merged");
+        fs::create_dir_all(&merged).unwrap();
+        write_merged(&[&[base], &segments[..]].concat(), &merged).unwrap();
+        assert_eq!(
+            read_sorted(&merged.join(artifact::FACT), &["info_hash", "path"]),
             [["bb", "b/base.mkv"], ["cc", "c/s3.mkv"], ["dd", "d/s1.mkv"]]
         );
         assert_eq!(
             read_sorted(
-                &out.join(artifact::AGG_TORRENT_EXT),
+                &merged.join(artifact::AGG_TORRENT_EXT),
                 &["info_hash", "max_size"]
             ),
             [["bb", "20"], ["cc", "31"], ["dd", "40"]]
         );
-        // A folded segment carries every input's tombstones, the oldest's too.
-        assert_eq!(
-            read_sorted(&out.join(artifact::TOMBSTONES), &["info_hash"]),
-            [["aa"], ["cc"], ["dd"]]
-        );
-        assert!(!out.join(".spill").exists());
+        assert!(!merged.join(artifact::TOMBSTONES).exists());
+        assert!(!merged.join(".spill").exists());
     }
 }

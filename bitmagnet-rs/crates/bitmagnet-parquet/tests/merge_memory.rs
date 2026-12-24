@@ -93,7 +93,13 @@ fn write_tree(root: &Path) -> Layout {
         // Ten seconds apart. A fold needs a free number between its neighbours.
         let to = 100 + 10 * at.cast_signed();
         let segment = files(&layout, Kind::Segment, torrents);
-        layout.publish(Change::Seal { segment, from: to - 10, to }).unwrap();
+        layout
+            .publish(Change::Seal {
+                segment,
+                from: to - 10,
+                to,
+            })
+            .unwrap();
     }
     layout
 }

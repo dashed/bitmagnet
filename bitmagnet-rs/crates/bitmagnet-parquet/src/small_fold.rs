@@ -25,8 +25,8 @@ pub(crate) fn most_bytes() -> Result<u64> {
 }
 
 /// The oldest layer comes first. A layer hides what older ones say of each torrent in its
-/// tombstones.
-pub(crate) fn merge(layers: &[Layer], out_dir: &Path, write_tombstones: bool) -> Result<()> {
+/// tombstones. Without a base among them, the result has all tombstones.
+pub(crate) fn merge(layers: &[Layer], out_dir: &Path) -> Result<()> {
     let mut bytes = 0;
     for layer in layers {
         bytes += layer.size()?;
@@ -53,11 +53,12 @@ pub(crate) fn merge(layers: &[Layer], out_dir: &Path, write_tombstones: bool) ->
         }
     }
 
-    let mut sinks = Sinks::create(out_dir, SortMode::InMemory, write_tombstones)?;
+    let is_segment = layers.iter().all(|layer| layer.tombstones.is_some());
+    let mut sinks = Sinks::create(out_dir, SortMode::InMemory, is_segment)?;
     for (hash, files) in torrents {
         sinks.push_torrent(&hash, Ok(files))?;
     }
-    if write_tombstones {
+    if is_segment {
         for hash in &changed {
             sinks.push_deleted(hash)?;
         }

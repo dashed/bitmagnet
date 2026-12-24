@@ -401,7 +401,10 @@ fn a_follower_shows_the_changes() {
         world.check().await?;
         world.check_what_a_reader_sees().await?;
         let mark = std::fs::read_to_string(world.root().join("delta_mark"))?;
-        ensure!(mark.trim() == time_of(3).to_string(), "it shows up to {mark}");
+        ensure!(
+            mark.trim() == time_of(3).to_string(),
+            "it shows up to {mark}"
+        );
         Ok(())
     }));
 }
