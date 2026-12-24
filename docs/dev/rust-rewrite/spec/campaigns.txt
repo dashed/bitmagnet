@@ -92,7 +92,7 @@ model stage_ledger::bug_is_too_sure                               step_property 
 model stage_ledger::driven                                        ok in only 1 states
 model stage_ledger::driven_one_at_a_time                          ok in only 1 states
 # spock prove, for every size. `~FLAW` puts that flaw into the model, and its proof has to fail.
-inductive stage_ledger::any_size                                  proved 145 obligations
+inductive stage_ledger::any_size                                  proved 144 obligations
 inductive stage_ledger::any_size~DropsUncounted                   refused State::end preserves State::no_hash_is_lost
 inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::the_limit_holds
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed

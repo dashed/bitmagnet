@@ -76,7 +76,8 @@ pub struct Counts {
     pub dropped: u64,
     /// A side effect about them was dropped. It may have taken place or not.
     pub unsure: u64,
-    /// Their batch panicked.
+    /// Their batch panicked. If a side effect about them was running then, it may have
+    /// taken place all the same.
     pub failed: u64,
     /// Never taken: they were still in the queue at the end.
     pub queue_dropped: u64,
@@ -187,10 +188,12 @@ impl Ledger {
         self.counts.found += 1;
     }
 
-    /// A result has left the batch. Without one that waits, this does nothing.
-    pub fn hand_on(&mut self, entry: &mut Entry, how: HandedOn) {
+    /// A result has left the batch. `false`: none was waiting, so the caller has made a
+    /// mistake. Nothing has changed then.
+    #[must_use]
+    pub fn hand_on(&mut self, entry: &mut Entry, how: HandedOn) -> bool {
         if entry.waiting == 0 {
-            return;
+            return false;
         }
         entry.waiting -= 1;
         self.counts.waiting -= 1;
@@ -198,19 +201,20 @@ impl Ledger {
             HandedOn::Taken => self.counts.handed_on += 1,
             HandedOn::Refused => self.counts.refused += 1,
         }
+        true
     }
 
-    /// The batch is through with so many of its items, and the others stay at work. It
-    /// is never through with more than it has.
-    pub fn done(&mut self, entry: &mut Entry, items: u64) {
-        let items = if items < entry.items {
-            items
-        } else {
-            entry.items
-        };
+    /// The batch is through with so many of its items, and the others stay at work.
+    /// `false`: it has fewer, so the caller has made a mistake. Nothing has changed then.
+    #[must_use]
+    pub fn done(&mut self, entry: &mut Entry, items: u64) -> bool {
+        if items > entry.items {
+            return false;
+        }
         entry.items -= items;
         self.counts.at_work -= items;
         self.counts.worked += items;
+        true
     }
 
     /// The work on a batch has ended, and its place is free. The results that still
@@ -227,8 +231,7 @@ impl Ledger {
             Ending::Panicked => self.counts.failed += entry.items,
             _ if entry.acts => {
                 self.counts.unsure += entry.items;
-                // One without items was about nothing.
-                self.counts.acts_dropped += if entry.items > 0 { 1 } else { 0 };
+                self.counts.acts_dropped += 1;
             }
             Ending::Worked => self.counts.worked += entry.items,
             Ending::GaveUp => self.counts.gave_up += entry.items,

@@ -75,13 +75,11 @@ impl Stage {
                 } else {
                     HandedOn::Refused
                 };
-                let before = entry.waiting;
-                self.ledger.hand_on(entry, how);
-                return before > 0;
+                return self.ledger.hand_on(entry, how);
             }
             "done" => {
                 let items = args[1].as_u64().expect("a number of hashes");
-                self.ledger.done(entry, items);
+                return self.ledger.done(entry, items);
             }
             "act" => entry.act(),
             "has_acted" => entry.has_acted(),

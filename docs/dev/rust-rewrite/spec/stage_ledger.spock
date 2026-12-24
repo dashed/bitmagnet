@@ -160,15 +160,14 @@ impl State {
         }
     }
 
-    // The batch is through with some hashes, but never with more than it has.
+    // The batch is through with some of its hashes.
     action done(self, b: Batch, hashes: Int) -> State {
-        require b in self.batches && hashes >= 0;
-        let items = if hashes < self.items[b] { hashes } else { self.items[b] };
+        require b in self.batches && 0 <= hashes && hashes <= self.items[b];
         Self {
             ..self,
-            items: self.items.update(b, self.items[b] - items),
-            at_work: self.at_work - items,
-            worked: self.worked + items,
+            items: self.items.update(b, self.items[b] - hashes),
+            at_work: self.at_work - hashes,
+            worked: self.worked + hashes,
         }
     }
 
@@ -209,7 +208,7 @@ impl State {
             results_dropped:
                 self.results_dropped + if ForgetsResults in FLAWS { 0 } else { self.waits[b] },
             unsure: self.unsure + if is_unsure { items } else { 0 },
-            acts_dropped: self.acts_dropped + if is_unsure && items > 0 { 1 } else { 0 },
+            acts_dropped: self.acts_dropped + if is_unsure { 1 } else { 0 },
             worked: self.worked + if !is_unsure && how == Worked { items } else { 0 },
             gave_up: self.gave_up + if !is_unsure && how == GaveUp { items } else { 0 },
             dropped:

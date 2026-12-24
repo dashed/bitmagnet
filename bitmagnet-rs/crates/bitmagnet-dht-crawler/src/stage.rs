@@ -277,10 +277,10 @@ impl<F> Held<F> {
         })
     }
 
-    fn step(&mut self, step: impl FnOnce(&mut Ledger, &mut Entry)) {
-        if let Some(entry) = &mut self.entry {
-            step(&mut self.books.ledger(), entry);
-        }
+    /// Takes a step in the books, unless it is back in them.
+    fn step<T>(&mut self, step: impl FnOnce(&mut Ledger, &mut Entry) -> T) -> Option<T> {
+        let entry = self.entry.as_mut()?;
+        Some(step(&mut self.books.ledger(), entry))
     }
 
     pub(crate) fn found(&mut self, result: F) {
@@ -290,7 +290,13 @@ impl<F> Held<F> {
 
     /// There is nothing more to do for so many of the items.
     pub(crate) fn done(&mut self, items: usize) {
-        self.step(|ledger, entry| ledger.done(entry, items as u64));
+        let was_there = self.step(|ledger, entry| ledger.done(entry, items as u64));
+        debug_assert_eq!(was_there, Some(true), "it has fewer than {items} items");
+    }
+
+    fn handed_on(&mut self, how: HandedOn) {
+        let was_there = self.step(|ledger, entry| ledger.hand_on(entry, how));
+        debug_assert_eq!(was_there, Some(true), "no result was waiting");
     }
 
     /// Runs a side effect that is about all items that are not [`Self::done`]. If it is
@@ -367,7 +373,7 @@ async fn see_through<S: Stage>(stage: Arc<S>, input: S::Input, mut held: Held<S:
     let worked = stage.work(input, &mut held).await;
     while let Some(result) = held.waiting.pop_front() {
         let how = stage.hand_on(result).await;
-        held.step(|ledger, entry| ledger.hand_on(entry, how));
+        held.handed_on(how);
     }
     held.end(match worked {
         Some(()) => Ending::Worked,
@@ -776,6 +782,15 @@ mod tests {
         assert_eq!((&mut stage.run).await.unwrap(), Ended::Done);
         assert_eq!(stage.items(), [2, 2, 0, 0, 0, 0]);
         assert_eq!(stage.results(), [3, 0, 3, 0]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "it has fewer than 2 items")]
+    fn a_debug_build_stops_a_stage_that_is_done_with_more_than_it_has() {
+        let books = Books::default();
+        assert!(books.ledger().take());
+        Held::<()>::start(&books).unwrap().done(2);
     }
 
     #[tokio::test]

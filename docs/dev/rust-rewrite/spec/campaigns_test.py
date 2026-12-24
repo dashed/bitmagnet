@@ -68,6 +68,16 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 """
 
 
+@contextlib.contextmanager
+def spock_that_says(report, code):
+    with tempfile.TemporaryDirectory() as scratch:
+        spock = Path(scratch) / "spock"
+        spock.write_text(f"#!/bin/sh\necho '{report.strip()}'\nexit {code}\n")
+        spock.chmod(0o755)
+        with mock.patch.object(campaigns, "SPOCK", spock):
+            yield
+
+
 def reports():
     return {
         "check": SPOCK_CHECK,
@@ -246,14 +256,24 @@ class Verdict(unittest.TestCase):
     def test_a_flawed_proof_is_a_verdict_whichever_rule_it_breaks(self):
         # Spock has an exit code for an invariant, and another for a rule about steps.
         for code in 12, 13:
-            with self.subTest(code), tempfile.TemporaryDirectory() as scratch:
-                spock = Path(scratch) / "spock"
-                spock.write_text(f"#!/bin/sh\necho '{SPOCK_PROVE_FLAWED.strip()}'\nexit {code}\n")
-                spock.chmod(0o755)
-                with mock.patch.object(campaigns, "SPOCK", spock):
-                    name, ended, _ = campaigns.flawed_proof("stage_ledger::any_size~DropsUncounted")
+            with self.subTest(code), spock_that_says(SPOCK_PROVE_FLAWED, code):
+                name, ended, _ = campaigns.flawed_proof("stage_ledger::any_size~DropsUncounted")
                 self.assertEqual(name, "inductive stage_ledger::any_size~DropsUncounted")
                 self.assertEqual(ended, "refused State::end preserves State::no_hash_is_lost")
+
+    def test_the_solver_gets_more_time_only_if_it_was_too_slow(self):
+        proved = SPOCK_PROVE.strip()
+        slow = (proved.replace('"proved":154', '"proved":153').replace('"unknown":0', '"unknown":1')
+                .replace('{"kind":"proved"}', '{"kind":"failed"}'))
+        for first, then, want in [
+            (slow, proved, proved),
+            (slow, slow, slow),
+            (proved, slow, proved),
+            (SPOCK_PROVE_FLAWED.strip(), proved, SPOCK_PROVE_FLAWED.strip()),
+            (SPOCK_CHECK.splitlines()[0], proved, SPOCK_CHECK.splitlines()[0]),
+        ]:
+            with self.subTest(first=first, then=then), spock_that_says(then, 0):
+                self.assertEqual(campaigns.answered(first).strip(), want)
 
     def test_every_proof_is_tried_with_a_flaw(self):
         lines = {line for line in campaigns.expected("inductive")}

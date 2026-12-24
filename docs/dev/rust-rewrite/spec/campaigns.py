@@ -181,7 +181,7 @@ def version(tool):
 def models():
     yield from version(SPOCK)
     report = run(SPOCK, "check", "--json", "--no-cache", str(SPEC), verdicts=(1, 15, 150))
-    yield from from_spock_check(report)
+    yield from from_spock_check("\n".join(map(answered, report.splitlines())))
     # `spock check` accepts no model whose proof has to fail, so these are not in the specs.
     proven = {line for line in expected("inductive") if "~" not in line}
     tried = {line for line in expected("inductive") if "~" in line}
@@ -192,14 +192,27 @@ def models():
                         + ", ".join(sorted(without)))
 
 
+def answered(line):
+    """The report on a model. If the solver was too slow for a step of its proof, once more."""
+    report = json.loads(line)
+    if "obligations" in report and report["unknown"]:
+        return prove(SPEC / Path(report["spec"]).name, report["model"])
+    return line
+
+
+def prove(file, model, *options):
+    # For each step, the solver has a minute here, and 10 seconds in `spock check`.
+    command = (SPOCK, "prove", "--json", "--no-cache", "--timeout", "60", *options)
+    return run(*command, file, "--model", model, verdicts=(1, 12, 13, 15, 150))
+
+
 def flawed_proof(name):
     """`SPEC::MODEL~FLAW` is the proof of a model again, but with that flaw in its FLAWS."""
     spec, model, flaw = re.fullmatch(r"(\w+)::(\w+)~(\w+)", name).groups()
     with tempfile.TemporaryDirectory() as scratch:
         file = Path(scratch) / f"{spec}.spock"
         file.write_text(flawed((SPEC / file.name).read_text(), model, flaw))
-        command = (SPOCK, "prove", "--json", "--no-cache", "--ignore-expect", "--triage-depth", "0")
-        report = run(*command, file, "--model", model, verdicts=(12, 13, 15, 150))
+        report = prove(file, model, "--ignore-expect", "--triage-depth", "0")
     return from_spock_prove(json.loads(report), flaw)
 
 
