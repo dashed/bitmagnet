@@ -139,7 +139,7 @@ fn scrape_blooms_and_krpc_fields_match_go() {
             .unwrap_or_else(|error| panic!("[{}] encode: {error}", fixture.id));
         assert_eq!(hex::encode(&wire), expected.wire_hex, "[{}]", fixture.id);
         assert_eq!(
-            KrpcMessage::decode(&wire).expect("decode exact-width scrape wire"),
+            KrpcMessage::decode_inbound(&wire).expect("decode exact-width scrape wire"),
             message,
             "[{}] exact KRPC round trip",
             fixture.id
@@ -163,7 +163,7 @@ fn wrong_width_compatibility_delta_is_explicit() {
             .unwrap_or_else(|error| panic!("[{}] decode expected: {error}", fixture.id));
         let wire = hex::decode(input.wire_hex).expect("fixture wire is hexadecimal");
         assert_eq!(
-            KrpcMessage::decode(&wire).is_ok(),
+            KrpcMessage::decode_inbound(&wire).is_ok(),
             expected.rust_accepted,
             "[{}] {}",
             fixture.id,
