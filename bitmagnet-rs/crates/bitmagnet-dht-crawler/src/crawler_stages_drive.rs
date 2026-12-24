@@ -604,6 +604,7 @@ impl Crawler {
             scrape: Box::new({
                 let over = Arc::clone(&over);
                 let desk: Desk<usize, Result<GetPeersScrapeResult, ()>> = Desk::clone(&scrape_desk);
+                let panics = setup.has_bug("scrape-panics");
                 move |stop| {
                     noting(&over, STAGES[4], async move {
                         scrape
@@ -611,7 +612,11 @@ impl Crawler {
                                 wait_for_stop(stop),
                                 move |_, info_hash| {
                                     let (desk, item) = (desk.clone(), items[&info_hash]);
-                                    async move { desk.ask(item).await }
+                                    async move {
+                                        let answer = desk.ask(item).await;
+                                        assert!(!panics, "on purpose");
+                                        answer
+                                    }
                                 },
                                 || tokio::time::Instant::now() + Duration::from_secs(1),
                                 |_, _| std::future::ready(()),
@@ -1365,6 +1370,41 @@ fn a_stage_that_panics_ends_the_crawler() {
     };
     assert!(matches!(&exit.downstream.get_peers, Err(error) if error.is_panic()));
     assert_eq!(by_name(&crawler.state()["dropped"], "GetPeers"), 2);
+}
+
+/// Triage goes on if a route refuses its hashes. A route closes early only if its stage
+/// has ended by itself, and then the crawler ends at once: nobody lets time pass here.
+#[test]
+fn triage_ends_with_either_stage_behind_it() {
+    use DhtCrawlerPipelineDownstreamChild::{GetPeers, Scrape};
+    for (stage, child, setup) in [
+        ("GetPeers", GetPeers, "bug=get-peers-panics"),
+        ("Scrape", Scrape, "rescrape=0,1,2,3 bug=scrape-panics"),
+    ] {
+        let mut crawler = Crawler::start(Setup::parse(&format!(
+            "items=4 queue=1 back=1 inflight=1 batch=1 peers=1 {setup}"
+        )));
+        for item in 0..3 {
+            crawler.takes("offer", json!([item]));
+            crawler.takes("looked_up", json!([true]));
+        }
+        crawler.takes("offer", json!([3]));
+        // One is asked about, one is in the queue behind triage, one waits for room there,
+        // and one is in triage's own queue.
+        assert_eq!(crawler.asks(stage), json!([0]));
+        assert_eq!(by_name(&crawler.state()["sent"], stage), 2);
+
+        crawler.trigger = Some(DhtCrawlerPipelineTrigger::Downstream(child));
+        crawler.takes("no_answer", json!([stage, 0]));
+        assert!(
+            matches!(crawler.exit, Some(Ok(DhtCrawlerPipelineExit::Completed(_)))),
+            "{:?}",
+            crawler.exit
+        );
+        let state = crawler.state();
+        assert_eq!(by_name(&state["dropped"], stage), 1);
+        assert_eq!(by_name(&state["dropped"], "Triage"), 2);
+    }
 }
 
 #[test]
