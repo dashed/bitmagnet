@@ -74,10 +74,10 @@ guarantees = ["index-follows", "parquet-publish"]
 name = "The wait after a failure"
 owner = "bitmagnet-rs/crates/bitmagnet-common/src/backoff.rs"
 rules_out = "A loop without a pause, an overflow after many failures"
-state = "One function for the followers of the search index and of Parquet, for the check of the TMDB key and for a receive that fails in the DHT. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves."
+state = "One function for every wait that doubles: the followers of the search index and of Parquet, the check of the TMDB key, a request to TMDB, which adds Go's random part, and a receive that fails in the DHT. A job waits by Go's other formula, in a file of its own. Three pauses never grow and don't use it: a listener that fails (1 s), a batch that the crawler can't save (1 s, at most three tries), and a poll that fails (the worker's interval). CI looks for other waits that grow by the text of the code, so one that is written in a new way can get past it."
 next = "Nothing: what it says is proven for every interval and every number of failures, see [follower-wait](#follower-wait)."
-instead_of = 'checked_shl\(|fn \w*backoff\w*\('
-left = ["bitmagnet-queue/src/backoff.rs", "bitmagnet-tmdb/src/transport.rs"]
+instead_of = 'checked_shl\(|\.powi?\(|exp2\(|fn \w*backoff\w*\(|(?i:wait|delay|pause|backoff|sleep|retry)\w*(?:\.(?:saturating_|checked_|wrapping_)?(?:mul|shl)\(| *(?:\*=?|<<=?|\+=) )|<< \(?(?:self\.)?\w*(?i:attempt|fail|retr|tries)'
+left = ["bitmagnet-queue/src/backoff.rs"]
 guarantees = ["backoff", "follower-wait", "dht-loop"]
 
 [[abstraction]]

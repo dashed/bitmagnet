@@ -44,6 +44,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use bitmagnet_common::backoff::doubled;
 use reqwest::{Url, Version};
 
 use crate::error::TmdbError;
@@ -206,33 +207,30 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// resty's `jitterBackoff` (`retry.go:207`), for the wait *after* `attempt`.
-    fn backoff(&self, attempt: u32) -> Duration {
-        jitter_backoff(self.wait, self.max_wait, attempt, next_random())
+    /// resty's `jitterBackoff` (`retry.go:207`) for the wait *after* `attempt`, which counts from 0.
+    /// The random draw comes from outside, so the schedule is assertable.
+    ///
+    /// `ri = min(max, wait * 2^attempt) / 2`, then a uniform draw in `[ri, 2*ri)`,
+    /// then clamped up to `wait`. With bitmagnet's 2s/20s that means the first wait
+    /// is *always* 2s (the draw lands below the clamp), and only later attempts
+    /// spread out — a detail that is easy to get wrong by implementing the
+    /// "obvious" exponential backoff instead.
+    fn after(&self, attempt: u32, random: u64) -> Duration {
+        let capped = doubled(
+            nanos(self.wait),
+            attempt.saturating_add(1),
+            nanos(self.max_wait),
+        );
+        // resty floors the half-interval at a nanosecond so the modulo below is
+        // always defined.
+        let half = (capped / 2).max(1);
+        Duration::from_nanos(half + random % half).max(self.wait)
     }
 }
 
-/// resty `jitterBackoff` + `randDuration`, with the random draw injected so the
-/// schedule is assertable.
-///
-/// `ri = min(max, wait * 2^attempt) / 2`, then a uniform draw in `[ri, 2*ri)`,
-/// then clamped up to `wait`. With bitmagnet's 2s/20s that means the first wait
-/// is *always* 2s (the draw lands below the clamp), and only later attempts
-/// spread out — a detail that is easy to get wrong by implementing the
-/// "obvious" exponential backoff instead.
-fn jitter_backoff(wait: Duration, max_wait: Duration, attempt: u32, random: u64) -> Duration {
-    let capped = wait
-        .checked_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
-        .unwrap_or(max_wait)
-        .min(max_wait);
-
-    // resty floors the half-interval at a nanosecond so the modulo below is
-    // always defined.
-    let half = (capped.as_nanos() / 2).max(1);
-    let nanos = half + u128::from(random) % half;
-    let jittered = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
-
-    jittered.max(wait)
+/// A wait of more than 584 years counts as 584 years.
+pub(crate) fn nanos(wait: Duration) -> u64 {
+    u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// resty keeps one package-level `math/rand` source behind a mutex (`retry.go:227`).
@@ -275,7 +273,7 @@ pub(crate) async fn execute_with_retry<T: Transport + ?Sized>(
             Ok(response) => return Ok(response),
             Err(err) if attempt >= policy.count => return Err(err),
             Err(_) => {
-                tokio::time::sleep(policy.backoff(attempt)).await;
+                tokio::time::sleep(policy.after(attempt, next_random())).await;
                 attempt += 1;
             }
         }
@@ -293,11 +291,10 @@ mod tests {
     /// attempt 1 onwards, which is why the whole schedule is pinned.
     #[test]
     fn the_first_backoff_is_always_the_configured_wait() {
-        let wait = Duration::from_secs(2);
-        let max = Duration::from_secs(20);
+        let policy = RetryPolicy::default();
 
         for random in [0, 1, u64::MAX / 2, u64::MAX] {
-            assert_eq!(jitter_backoff(wait, max, 0, random), wait);
+            assert_eq!(policy.after(0, random), policy.wait);
         }
     }
 
@@ -306,17 +303,16 @@ mod tests {
     /// synchronising.
     #[test]
     fn later_backoffs_spread_within_gos_bounds() {
-        let wait = Duration::from_secs(2);
-        let max = Duration::from_secs(20);
+        let policy = RetryPolicy::default();
 
         for random in [0, 7, u64::MAX / 3, u64::MAX] {
-            let second = jitter_backoff(wait, max, 1, random);
+            let second = policy.after(1, random);
             assert!(
                 second >= Duration::from_secs(2) && second < Duration::from_secs(4),
                 "attempt 1 drew {second:?}"
             );
 
-            let third = jitter_backoff(wait, max, 2, random);
+            let third = policy.after(2, random);
             assert!(
                 third >= Duration::from_secs(4) && third < Duration::from_secs(8),
                 "attempt 2 drew {third:?}"
@@ -409,16 +405,19 @@ mod tests {
     /// `SetRetryCount` must not let the wait run away.
     #[test]
     fn the_max_wait_caps_the_growth() {
-        let backoff = jitter_backoff(
-            Duration::from_secs(2),
-            Duration::from_secs(20),
-            30,
-            u64::MAX,
-        );
+        for attempt in [30, 31, 32, 64, u32::MAX] {
+            for wait in [Duration::from_nanos(20), Duration::from_secs(2)] {
+                let policy = RetryPolicy {
+                    wait,
+                    ..RetryPolicy::default()
+                };
+                let after = policy.after(attempt, u64::MAX);
 
-        assert!(
-            backoff >= Duration::from_secs(10) && backoff < Duration::from_secs(20),
-            "capped backoff drew {backoff:?}"
-        );
+                assert!(
+                    after >= Duration::from_secs(10) && after < Duration::from_secs(20),
+                    "after attempt {attempt}, {wait:?} grew to {after:?}"
+                );
+            }
+        }
     }
 }
