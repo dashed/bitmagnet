@@ -183,6 +183,7 @@ model torznab_feed::driven_in_any_order_repeats                      invariant S
 model torznab_feed::driven_slowly                                    ok
 model torznab_feed::driven_with_a_client_that_leaves                 ok
 model torznab_feed::driven_with_a_client_that_waits                  ok
+model torznab_feed::driven_with_failures                             ok
 
 # everystate, for each configuration of a chart
 chart worker_loop/WorkerLoop                              ok
@@ -309,6 +310,7 @@ driver index_follow::known_limit_a_late_commit_for_real           invariant(Stat
 
 driver torznab_feed::the_feed                                         diverges
 driver torznab_feed::the_feed_with_a_short_limit                      diverges
+driver torznab_feed::a_failure_is_an_error                            ok
 driver torznab_feed::known_bug_a_torrent_is_on_no_page                invariant(State::an_unchanged_torrent_is_seen)
 driver torznab_feed::known_bug_a_torrent_is_on_two_pages              invariant(State::an_unchanged_torrent_is_not_repeated)
 driver torznab_feed::known_bug_a_deleted_torrent_is_on_the_page       diverges

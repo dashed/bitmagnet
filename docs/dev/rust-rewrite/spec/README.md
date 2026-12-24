@@ -816,6 +816,9 @@ BITMAGNET_SEARCH_TEST_DATABASE_URL=postgres://.. spock test docs/dev/rust-rewrit
 
 The URL names a migrated database, which the driver copies.
 
+`a_failure_is_an_error` passes today: with any one table that it may not read, or with a connection
+that ends during a query, the server answers with an error and never with an empty or shorter page.
+
 The server fails five of these tests today. The shortest runs:
 
 | Test | Steps | What happens |

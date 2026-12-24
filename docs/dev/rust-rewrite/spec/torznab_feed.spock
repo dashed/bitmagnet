@@ -509,6 +509,20 @@ impl State {
         }
     }
 
+    // PostgreSQL refuses to read a table, or ends the connection while a query runs.
+    action read_and_fail(self) -> State {
+        any {
+            self.read(),
+            any table: Table {
+                self.break_down(table)
+            },
+            self.mend(),
+            self.slow_down(false),
+            self.speed_up(),
+            self.cut_off(),
+        }
+    }
+
     action ask_and_leave(self) -> State {
         any {
             self.ask(),
@@ -793,6 +807,25 @@ test the_feed_with_a_short_limit {
     args = ["torrents=4", "page=2", "changes=1", "limit_ms=700"];
     seeds = 10;
     steps = 30;
+}
+
+// Whatever fails, a client never reads an empty or a shorter page in place of an error. The order of
+// the torrents is free here, so that this shows whatever the order does.
+model driven_with_failures {
+    ..bug_any_order;
+    const CHANGES = 0;
+    next = State::read_and_fail;
+    invariants = [State::only_a_request_runs_a_query];
+    step_properties = [State::an_error_has_a_reason];
+    expect = ok;
+}
+
+test a_failure_is_an_error {
+    ..the_feed;
+    model = driven_with_failures;
+    args = ["torrents=4", "page=2", "changes=0"];
+    seeds = 20;
+    expect = ok;
 }
 
 // --- What the server does wrong today. Each of these has the order of the torrents free, so that
