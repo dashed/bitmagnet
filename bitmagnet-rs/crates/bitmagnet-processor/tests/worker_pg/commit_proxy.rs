@@ -48,7 +48,7 @@ impl Commit {
             Some(Self::Settle)
         } else if any("lo_put") {
             Some(Self::Flush)
-        } else if any("INTO torrent_contents") || any("DELETE FROM torrents") {
+        } else if any("INTO torrent_contents") || any("DELETE FROM public.torrents") {
             Some(Self::Persist)
         } else if any("INTO queue_jobs") {
             Some(Self::Publish)

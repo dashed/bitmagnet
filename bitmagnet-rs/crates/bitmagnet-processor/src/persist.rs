@@ -12,16 +12,17 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
-use bitmagnet_blocking::{BlockingError, BlockingStoreOp};
+use bitmagnet_blocking::{
+    delete_unchanged, input_versions, still_there, BlockingError, BlockingStoreOp, DeleteTarget,
+};
 use bitmagnet_fts::Tsvector;
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use sqlx::{PgPool, Postgres, QueryBuilder};
 
-use bitmagnet_model::Content;
+use bitmagnet_model::{Content, InfoHash};
 
 use super::{infer_id, validate_info_hash, InputVersion, TorrentContentWrite, WriteSet};
-use crate::writer_load::input_versions;
 
 const BATCH_SIZE: usize = 100;
 
@@ -33,8 +34,11 @@ pub type BoxError = Box<dyn Error + Send + Sync + 'static>;
 /// Go calls `blockingManager.Block(..., false)` before beginning the persistence
 /// transaction. Implementations may buffer the hashes or flush their backing
 /// bloom filter, but must return only after the block operation has succeeded.
+///
+/// A deletion always names the version that was classified, because a buffered
+/// one can come long after.
 pub trait BlockingManager: Send + Sync {
-    fn block<'a>(&'a self, info_hashes: &'a [String]) -> BoxFuture<'a, Result<(), BoxError>>;
+    fn block<'a>(&'a self, targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>>;
 }
 
 /// Source-derived values intentionally excluded from [`TorrentContentWrite`].
@@ -119,7 +123,9 @@ impl ContentPersistence {
 ///
 /// `delete_targets` holds, for exactly the torrents in
 /// `write_set.delete_info_hashes`, the version that was classified. If one has
-/// been written since, nothing is blocked or written.
+/// been written since, nothing is blocked or written. If that happens only
+/// after they were handed to the blocking manager, this transaction is rolled
+/// back, and a changed torrent is neither blocked nor deleted.
 pub async fn persist_write_set<B>(
     pool: &PgPool,
     write_set: &WriteSet,
@@ -170,11 +176,11 @@ where
     }
 
     if !write_set.delete_info_hashes.is_empty() {
-        // Nothing can be taken back from here on: the manager deletes every
-        // torrent it has blocked, now or when it next flushes.
-        refuse_changed_targets(pool, &prepared.delete_info_hashes, delete_targets).await?;
+        // The manager deletes them too, now or when it next flushes, whatever
+        // becomes of this job. So look before anything is handed over.
+        refuse_changed_targets(pool, &prepared.delete_targets).await?;
         blocking_manager
-            .block(&write_set.delete_info_hashes)
+            .block(&prepared.delete_targets)
             .await
             .map_err(PersistError::Blocking)?;
     }
@@ -204,11 +210,9 @@ where
         insert_tags(&mut tx, chunk).await?;
     }
 
-    if !prepared.delete_info_hashes.is_empty() {
-        sqlx::query("DELETE FROM torrents WHERE info_hash = ANY($1::bytea[])")
-            .bind(&prepared.delete_info_hashes)
-            .execute(&mut *tx)
-            .await?;
+    if !prepared.delete_targets.is_empty() {
+        delete_unchanged(&mut tx, &prepared.delete_targets).await?;
+        changed_targets(still_there(&mut tx, &prepared.delete_targets).await?)?;
     }
 
     tx.commit().await?;
@@ -219,18 +223,22 @@ where
 /// One that is gone already is as wanted.
 async fn refuse_changed_targets(
     pool: &PgPool,
-    info_hashes: &[Vec<u8>],
-    delete_targets: &BTreeMap<String, InputVersion>,
+    targets: &[DeleteTarget],
 ) -> Result<(), PersistError> {
-    let current = input_versions(&mut *pool.acquire().await?, info_hashes).await?;
-    let changed = current
-        .into_iter()
-        .filter(|(info_hash, version)| delete_targets.get(info_hash) != Some(version))
-        .map(|(info_hash, _)| info_hash)
-        .collect::<Vec<_>>();
+    let info_hashes: Vec<_> = targets.iter().map(|target| target.info_hash).collect();
+    let current = input_versions(&mut *pool.acquire().await?, &info_hashes).await?;
+    let is_changed = |target: &&DeleteTarget| {
+        (current.get(&target.info_hash)).is_some_and(|version| *version != target.version)
+    };
+    let changed = targets.iter().filter(is_changed);
+    changed_targets(changed.map(|target| target.info_hash).collect())
+}
+
+fn changed_targets(changed: Vec<InfoHash>) -> Result<(), PersistError> {
     if changed.is_empty() {
         Ok(())
     } else {
+        let changed = changed.iter().map(InfoHash::to_string).collect();
         Err(PersistError::DeleteTargetsChanged(changed))
     }
 }
@@ -379,7 +387,7 @@ struct PreparedWriteSet {
     contents: Vec<PreparedContent>,
     torrent_contents: Vec<PreparedTorrentContent>,
     tags: Vec<PreparedTag>,
-    delete_info_hashes: Vec<Vec<u8>>,
+    delete_targets: Vec<DeleteTarget>,
 }
 
 #[derive(Clone)]
@@ -609,17 +617,22 @@ impl PreparedWriteSet {
             }
         }
 
-        let delete_info_hashes = write_set
-            .delete_info_hashes
+        let delete_targets = delete_targets
             .iter()
-            .map(|info_hash| decode_info_hash(info_hash))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|(info_hash, version)| {
+                validate_info_hash(info_hash)?;
+                Ok(DeleteTarget {
+                    info_hash: info_hash.parse().expect("validated info hash"),
+                    version: version.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, PersistError>>()?;
 
         Ok(Self {
             contents,
             torrent_contents,
             tags,
-            delete_info_hashes,
+            delete_targets,
         })
     }
 
@@ -627,7 +640,7 @@ impl PreparedWriteSet {
         self.contents.is_empty()
             && self.torrent_contents.is_empty()
             && self.tags.is_empty()
-            && self.delete_info_hashes.is_empty()
+            && self.delete_targets.is_empty()
     }
 }
 

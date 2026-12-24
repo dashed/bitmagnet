@@ -41,6 +41,7 @@ use bitmagnet_search::indexer::upsert;
 use bitmagnet_search::pathsearch::watermark::current_epoch;
 use bitmagnet_search::schema::Fields;
 use bitmagnet_search::transform::build_document;
+use bitmagnet_search::writer::commit;
 use clap::Parser;
 use tracing::{info, warn};
 
@@ -163,7 +164,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             since_commit += 1;
 
             if since_commit >= args.commit_interval {
-                index_writer.commit().context("committing index")?;
+                commit(&mut index_writer).context("committing index")?;
                 since_commit = 0;
                 info!(indexed, last_id = %row.id, "committed");
             }
@@ -175,10 +176,15 @@ async fn run(args: Args) -> anyhow::Result<()> {
         cursor = page.last_seen_id;
     }
 
-    index_writer.commit().context("final index commit")?;
+    let last_commit = commit(&mut index_writer).context("final index commit")?;
     let watermark_file = resolve_watermark_file(&args.index_path, args.watermark_file.as_deref());
-    let watermark_seeded =
-        seed_watermark(&watermark_file, started_at, from_nothing, read_every_row)?;
+    let watermark_seeded = seed_watermark(
+        &watermark_file,
+        started_at,
+        from_nothing,
+        read_every_row,
+        &last_commit,
+    )?;
     info!(
         indexed,
         blob_errors,

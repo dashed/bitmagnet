@@ -15,6 +15,7 @@
 //! - [`follow`] — the in-server 00024 PostgreSQL-tail maintenance loop.
 //! - [`tokenizer`] — the `TokenizeFlat` tokenizer (Task #1).
 //! - [`transform`] — PG row → proto `TorrentDocument` for the backfill bin.
+//! - [`writer`] — the one commit, and the writer that a server shares.
 
 // `SearchServer` (in `server`) and `build_schema` (in `schema`) intentionally
 // echo their module name; the clearer call sites are worth one allow.
@@ -30,7 +31,7 @@ pub mod schema;
 pub mod server;
 pub mod tokenizer;
 pub mod transform;
-mod writer;
+pub mod writer;
 
 /// The generated `bitmagnet.v1` protobuf + gRPC bindings this sidecar serves.
 pub use bitmagnet_proto::v1 as proto;

@@ -212,6 +212,7 @@ def traces():
 
 
 def drivers():
+    yield from version(SPOCK)
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
     started = {Path(test["entry"]).name for test in tests}
     broken = [f"no `test` block starts {script.name}"
@@ -298,10 +299,11 @@ def no_longer_expected():
     if base.returncode != 0:
         print(f"The base revision has no {LIST.name}, or is not here to compare with.")
         return
-    now = sections(LIST.read_text())
+    # A line that moved to another job is still expected.
+    now = [line for lines in sections(LIST.read_text()).values() for line in lines.items()]
     for job, lines in sections(base.stdout).items():
         for campaign, ended in lines.items():
-            if now.get(job, {}).get(campaign) != ended:
+            if (campaign, ended) not in now:
                 print(f"::warning::{job} no longer expects: {campaign}  {ended}")
 
 
