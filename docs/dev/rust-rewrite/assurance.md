@@ -45,7 +45,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | L3 | L3 | P2 |
 | Search and storage | [A search index has every change up to its watermark, also after a power cut, and catches up with a backlog of any size](#index-follows) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | none | L5 | P2 |
-| Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | none | L4 | P1 |
+| Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 
@@ -518,16 +518,19 @@ A follower whose rounds fail always pauses, and never longer than five minutes, 
 
 What the manifest names is complete and on disk, whenever the power fails.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-parquet/src/manifest.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-parquet/src/publish.rs`, `bitmagnet-rs/crates/bitmagnet-common/src/on_disk.rs`
 - **Programs:** `bitmagnet-parquet`
+- **Choke points:** `fs::rename\(` only in `bitmagnet-common/src/on_disk.rs`, `bitmagnet-parquet/src/export.rs`, `bitmagnet-search/src/pathsearch/prefix.rs`; `Synced::sync\(` only in `bitmagnet-parquet/src/publish.rs`; `on_disk::replace_link\(` only in `bitmagnet-parquet/src/publish.rs`; `on_disk::replace\(` only in `bitmagnet-parquet/src/publish.rs`, `bitmagnet-search/src/pathsearch/watermark.rs`
 - **Ways around it:** none known
-- **Now:** none.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Missing:** The fix, a model and a driver.
-- **Architecture:** One type for a file that is on disk. Only that type can be published.
-- **Way to L4:** Spock drives the real tool through simulated power cuts.
-- **Done when:** A file that was not synced can't be named in a manifest, because that does not compile.
+- **Now:** L1, L2, L3, L4.
+- **Specification:** `docs/dev/rust-rewrite/spec/parquet_publish.spock`
+- **Evidence:** `model parquet_publish::*`, `driver parquet_publish::*`, `generated parquet_publish_histories`, `generated parquet_versions`, `test publish_pg::*`
+- **Controls:** in the same campaigns
+- **Bounds:** The disk keeps what it says it has synced, and renames reach it one directory after another. A small merge takes the place of DuckDB's. CI runs clippy without the feature `duckdb-sort`, so in the code of that feature only the searches in the text apply, and `export.rs` may rename a file in a draft.
+- **Missing:** Damage between the first and the last bytes of a file is not noticed.
+- **Architecture:** None.
+- **Way to L4:** None beyond this.
+- **Done when:** It holds now: a file that was not synced can't be named, because that does not compile.
 - **Depends on:** [#82](https://github.com/dashed/bitmagnet/issues/82), [#91](https://github.com/dashed/bitmagnet/pull/91)
 
 ### parquet-layers
@@ -537,7 +540,7 @@ Folding layers of the file search never changes an answer, and a deleted torrent
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-parquet/src/lib.rs`
 - **Programs:** `bitmagnet-parquet`
 - **Ways around it:** none known
-- **Now:** none. Fixed cases.
+- **Now:** none. Fixed cases. The histories of `parquet-publish` compare folded files with PostgreSQL too, but a small merge does the work of DuckDB there.
 - **Evidence:** none that gives a level
 - **Controls:** none yet
 - **Missing:** The algebra of layers, and generated histories against it.
@@ -571,7 +574,7 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 | **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the shadow use it. The cleanup is a step of it. | The `process_torrent` worker moves to it, see [#53](https://github.com/dashed/bitmagnet/issues/53). |
 | **One stage of the crawler**<br>`bitmagnet-dht-crawler/src/pipeline_supervisor.rs` | A hash lost without a trace, a stage that misses the stop, a limit that one stage counts differently | Six copies, of about 100 lines each. | A trait with two functions, work and hand on. All else is the module's. |
 | **A write for the version that was read**<br>`bitmagnet-blocking/src/versions.rs` | An old result over a new one, a deletion of what came back | The classifier's deletions use it. | The save of classifications, see [#85](https://github.com/dashed/bitmagnet/pull/85). |
-| **Proof that a file is on disk**<br>`bitmagnet-search/src/writer.rs` | A watermark or a manifest that names what a power cut can take back | `OnDisk` in the search index. The Parquet tool ignores a sync that failed (`sync_all().ok()`). Found in:<br>`bitmagnet-parquet/src/generation.rs`<br>`bitmagnet-parquet/src/manifest.rs` | The same idea in the Parquet tool, see [#91](https://github.com/dashed/bitmagnet/pull/91). |
+| **Proof that a file is on disk**<br>`bitmagnet-common/src/on_disk.rs` | A watermark or a manifest that names what a power cut can take back | The Parquet tool uses it for all files, and the search index for its watermark. The writer of the search index has an `OnDisk` of its own, for what Tantivy has written. | None. |
 | **The wait after a failure**<br>`bitmagnet-common/src/backoff.rs` | A loop without a pause, an overflow after many failures | One function for the followers of the search index and of Parquet, and for the check of the TMDB key. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves. Found in:<br>`bitmagnet-queue/src/backoff.rs`<br>`bitmagnet-tmdb/src/transport.rs` | A proof for every interval and every number of failures. |
 | **The frame of a program**<br>`bitmagnet-program/src/frame.rs` | A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit | The DHT observer runs in it. The DHT crawler still has its own, of about 680 lines. All others wait for a signal by themselves, without a limit for their stop. Found in:<br>`bitmagnet-common/src/serve.rs`<br>`bitmagnet-filesearch/src/main.rs`<br>`bitmagnet-graphql/src/main.rs`<br>`bitmagnet-parquet/src/bin/bitmagnet-parquet.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs`<br>`bitmagnet-search/src/bin/bitmagnet-pathsearch.rs`<br>`bitmagnet-search/src/main.rs`<br>`bitmagnet-torznab/src/main.rs` | The crawler. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame. |
 | **A decision without I/O**<br>`bitmagnet-queue/src/batch.rs` | A rule that only a test with a database can check | The batch planner, the routing tree, the decoder and the filter are like this already. | The same for the stages' bookkeeping, for what the worker does with each torrent, and for the follower's next window. Only such code can be proven. |

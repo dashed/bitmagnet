@@ -212,7 +212,7 @@ jobs:
           retention-days: 1
 
   test-search-pg:
-    name: live-PG search (queries, index backfills and Parquet)
+    name: live-PG search (queries and index backfills)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -274,11 +274,10 @@ jobs:
           cargo test -p bitmagnet-search-query --test time_frames_pg -- --ignored
       - name: Search for a text without a word
         run: cargo test -p bitmagnet-search-query --test without_words_pg -- --ignored
-      - name: Fill the indexes and a Parquet delta from that database
+      - name: Fill the indexes from that database
         run: |
           cargo test -p bitmagnet-search --bin backfill --bin bitmagnet-pathsearch-backfill -- \
             --ignored --test-threads=1
-          cargo test -p bitmagnet-parquet --bin bitmagnet-parquet -- --ignored
       - name: Refine search results from PostgreSQL
         run: cargo test -p bitmagnet-search-serve --test pg_adapter_pg -- --ignored --test-threads=1
       - name: Keep the record for every-test-ran
@@ -379,9 +378,35 @@ jobs:
           context: bitmagnet-rs
           file: bitmagnet-rs/docker/Dockerfile.filesearch
           push: false
+          load: true
           tags: bitmagnet-filesearch:ci
           cache-from: type=gha,scope=filesearch
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=filesearch' || '' }}
+      # Only this image has a bitmagnet-parquet that merges with DuckDB.
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Start the record of what runs
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      - name: Fold and merge segments in small containers
+        env:
+          RUSTUP_TOOLCHAIN: "1.99.1"
+          BITMAGNET_FILESEARCH_IMAGE: bitmagnet-filesearch:ci
+        run: |
+          cargo test -p bitmagnet-parquet --test merge_memory -- --ignored --nocapture
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-docker-filesearch
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   docker-graphql:
     name: docker build and smoke (GraphQL API, read default)
@@ -953,6 +978,7 @@ jobs:
       BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
+      BITMAGNET_PARQUET_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1010,6 +1036,24 @@ jobs:
         run: |
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
+      # Both can run on one tree while the tool is being replaced, or after going back.
+      - name: Build the version of the Parquet tool before this one
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          git fetch --depth 1 origin f2e5cb7bdd608137965cc99914e07b3eb10aad4a
+          git worktree add "$RUNNER_TEMP/before" FETCH_HEAD
+          cargo build --manifest-path "$RUNNER_TEMP/before/bitmagnet-rs/Cargo.toml" \
+            --target-dir bitmagnet-rs/target -p bitmagnet-parquet
+          cp bitmagnet-rs/target/debug/bitmagnet-parquet "$RUNNER_TEMP/bitmagnet-parquet-before"
+          echo "BITMAGNET_PARQUET_BEFORE=$RUNNER_TEMP/bitmagnet-parquet-before" >> "$GITHUB_ENV"
+      # The real program, on a disk that loses what was not synced.
+      - name: Run the Parquet store's failures and histories on PostgreSQL
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-parquet --test publish_pg -- --ignored --test-threads=1 --show-output
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -1525,6 +1569,9 @@ jobs:
       - lean
       - drive-pg
       - test-pg
+      - docker-filesearch
+    # A pull request that can't change the image skips that job, and the test in it.
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1532,4 +1579,6 @@ jobs:
         with:
           pattern: ran-*
           path: ${{ runner.temp }}/ran
-      - run: ../docs/dev/rust-rewrite/spec/campaigns.py everywhere "$RUNNER_TEMP/ran"
+      - run: >-
+          ../docs/dev/rust-rewrite/spec/campaigns.py everywhere "$RUNNER_TEMP/ran"
+          ${{ needs.docker-filesearch.result == 'skipped' && 'merge_memory' || '' }}

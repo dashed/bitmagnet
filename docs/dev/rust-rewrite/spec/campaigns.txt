@@ -242,6 +242,28 @@ model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
+model parquet_publish::one_at_a_time                            ok
+model parquet_publish::segments                                 ok
+model parquet_publish::two_at_a_time                            ok
+model parquet_publish::two_with_segments                        ok
+model parquet_publish::every_run_ends                           ok
+model parquet_publish::before_nobody_syncs_the_contents         invariant State::what_is_named_is_whole
+model parquet_publish::before_a_failed_sync_is_ignored          invariant State::what_is_named_is_whole
+model parquet_publish::before_the_manifest_is_trusted           invariant State::the_watermark_is_true
+model parquet_publish::before_old_files_go_first                invariant State::what_is_named_is_whole
+model parquet_publish::before_a_compaction_leaves_the_manifest  invariant State::the_watermark_is_true
+model parquet_publish::before_nobody_takes_turns                invariant State::the_watermark_is_true
+model parquet_publish::before_a_seal_leaves_the_delta           invariant State::a_run_does_its_work
+model parquet_publish::before_a_prune_deletes_drafts            invariant State::a_command_keeps_its_files
+model parquet_publish::bug_names_first                          invariant State::what_is_named_is_whole
+model parquet_publish::bug_skips_the_directory                  invariant State::the_watermark_is_true
+model parquet_publish::bug_moves_the_watermark_first            invariant State::the_watermark_is_true
+model parquet_publish::bug_never_names                          invariant State::a_run_does_its_work
+
+model parquet_fold::backlog                   ok
+model parquet_fold::before_all_at_once        property State::the_backlog_shrinks
+model parquet_fold::bug_stops_at_a_large_one  property State::the_backlog_shrinks
+model parquet_fold::bug_skips_a_large_one     invariant State::tiers_never_grow
 model torznab_feed::feed                                             ok
 model torznab_feed::feed_with_more_changes                           ok
 model torznab_feed::known_limit_one_goes_and_another_is_not_seen     invariant State::is_seen_whatever_goes_away
@@ -423,6 +445,13 @@ driver index_follow::bug_keeps_dead_documents                     diverges
 driver index_follow::bug_short_lag                                diverges
 driver index_follow::known_limit_a_late_commit_for_real           invariant(State::the_watermark_is_true)
 
+driver parquet_publish::one_after_another           ok in 60 runs
+driver parquet_publish::sealed_folded_and_merged    ok in 60 runs
+driver parquet_publish::two_at_the_same_time        ok in 60 runs
+driver parquet_publish::bug_syncs_no_files          diverges
+driver parquet_publish::bug_syncs_no_directories    diverges
+driver parquet_publish::bug_ignores_failures        diverges
+driver parquet_publish::bug_names_nothing           diverges
 driver torznab_feed::the_feed                           ok in 40 runs
 driver torznab_feed::the_feed_with_a_short_limit        ok in 10 runs
 driver torznab_feed::a_failure_is_an_error              ok in 20 runs
@@ -569,6 +598,8 @@ test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it    
 
 generated index_follow_histories  passed 80 tests
 generated index_follow_loop       passed 60 tests
+generated parquet_publish_histories  passed 100 tests
+generated parquet_versions           passed 30 tests
 
 test importer.test::TestGroupsAreSaved                                                ok
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok
@@ -607,6 +638,23 @@ test follow_pg::loop_pg::a_window_without_changes                               
 test follow_pg::loop_pg::deleted_added_again_and_deleted                              ok
 test follow_pg::loop_pg::classified_long_after_the_torrent_was_added                  ok
 test follow_pg::loop_pg::a_deleted_v2_torrent                                         ok
+
+test publish_pg::cases::what_a_command_named_survives_a_power_cut                ok
+test publish_pg::cases::a_command_fails_if_a_sync_or_a_rename_fails              ok
+test publish_pg::cases::a_seal_goes_on_from_a_manifest_that_is_on_disk           ok
+test publish_pg::cases::a_compaction_replaces_the_segments_too                   ok
+test publish_pg::cases::a_compaction_never_writes_to_files_that_have_a_name      ok
+test publish_pg::cases::a_prune_deletes_nothing_that_a_power_cut_can_name_again  ok
+test publish_pg::cases::a_prune_leaves_the_files_of_a_running_command_alone      ok
+test publish_pg::cases::an_older_compaction_does_not_replace_a_newer_one         ok
+test publish_pg::cases::a_damaged_watermark_is_not_zero                          ok
+test publish_pg::cases::a_damaged_file_stops_a_command_until_a_compaction        ok
+test publish_pg::cases::a_prune_leaves_folded_segments_to_a_reader               ok
+test publish_pg::cases::a_seal_is_seen_at_once                                   ok
+test publish_pg::cases::a_follower_shows_the_changes                             ok
+test publish_pg::cases::a_first_compaction_can_be_cut_at_any_point               ok
+test publish_pg::histories::every_history_ends_with_what_postgresql_has          ok
+test publish_pg::versions::two_versions_can_take_turns                           ok
 
 [live-go-parity]
 
