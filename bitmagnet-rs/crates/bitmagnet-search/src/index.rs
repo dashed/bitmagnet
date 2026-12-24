@@ -5,10 +5,11 @@ use std::path::Path;
 
 use anyhow::{Context, Error};
 use tantivy::directory::MmapDirectory;
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyError};
+use tantivy::{Directory, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyError};
 
 use crate::schema::build_schema;
 use crate::tokenizer::{analyzer, TOKENIZER_NAME};
+use crate::writer::clean_up;
 
 /// Writer heap, split across the writer's worker threads. 256 MiB is Tantivy's
 /// usual sweet spot for sustained ingest without over-frequent segment flushes.
@@ -25,10 +26,7 @@ const WRITER_HEAP_BYTES: usize = 256 * 1024 * 1024;
 /// Returns an error if `path` cannot be created/opened, or if an existing index
 /// has a schema that does not match [`build_schema`].
 pub fn open_or_create(path: &Path) -> anyhow::Result<Index> {
-    std::fs::create_dir_all(path)
-        .with_context(|| format!("creating index directory {}", path.display()))?;
-    let dir = MmapDirectory::open(path)
-        .with_context(|| format!("opening index directory {}", path.display()))?;
+    let dir = open_directory(path)?;
     let index = match Index::open_or_create(dir, build_schema()) {
         Ok(index) => index,
         Err(error) if is_schema_mismatch(&error) => {
@@ -41,6 +39,21 @@ pub fn open_or_create(path: &Path) -> anyhow::Result<Index> {
     };
     register_tokenizer(&index);
     Ok(index)
+}
+
+/// Opens the directory of an index, and creates it if there is none. It has its name on
+/// disk then: without that, a power cut could take away the whole index.
+pub(crate) fn open_directory(path: &Path) -> anyhow::Result<MmapDirectory> {
+    let is_new = |dir: &&Path| !dir.as_os_str().is_empty() && !dir.exists();
+    let new: Vec<&Path> = path.ancestors().take_while(is_new).collect();
+    std::fs::create_dir_all(path)
+        .with_context(|| format!("creating index directory {}", path.display()))?;
+    for dir in new {
+        MmapDirectory::open(dir.join(".."))?
+            .sync_directory()
+            .with_context(|| format!("syncing the parent of {}", dir.display()))?;
+    }
+    MmapDirectory::open(path).with_context(|| format!("opening index directory {}", path.display()))
 }
 
 fn is_schema_mismatch(error: &TantivyError) -> bool {
@@ -102,7 +115,9 @@ pub fn reader(index: &Index) -> tantivy::Result<IndexReader> {
 /// Returns a [`tantivy::TantivyError`] if the writer cannot be allocated (e.g.
 /// the index lock is already held).
 pub fn writer(index: &Index) -> tantivy::Result<IndexWriter> {
-    index.writer(WRITER_HEAP_BYTES)
+    let writer = index.writer(WRITER_HEAP_BYTES)?;
+    clean_up(&writer);
+    Ok(writer)
 }
 
 #[cfg(test)]
