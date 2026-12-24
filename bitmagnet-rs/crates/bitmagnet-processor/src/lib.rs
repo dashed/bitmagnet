@@ -74,8 +74,7 @@ pub use worker::{
 pub use writer_load::{load_writer_torrents, WriterLoadError, WriterLoadedTorrent};
 pub use writer_plan::{
     compose_writer_plan, load_writer_plan, persist_writer_plan, validate_supported_params,
-    PersistWriterPlanError, PersistWriterPlanReceipt, RetryPublisher, WriterFailures, WriterPlan,
-    WriterPlanError,
+    PersistWriterPlanError, PersistWriterPlanReceipt, WriterFailures, WriterPlan, WriterPlanError,
 };
 pub use writer_projection::{
     project_unattached_persistence, TorrentSnapshot, TorrentSourceSnapshot, WriterProjectionError,

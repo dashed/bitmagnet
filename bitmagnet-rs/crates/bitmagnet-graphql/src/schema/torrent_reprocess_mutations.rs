@@ -21,12 +21,10 @@ use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_processor::{
     load_writer_plan, persist_writer_plan, BlockingManager as ProcessorBlockingManager, BoxError,
-    DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError, RetryPublisher,
-    WriterPlanError,
+    DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError, WriterPlanError,
 };
 use bitmagnet_queue::{
-    process_torrent_job, JobError, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
-    QueueStore, CLASSIFY_MODE_DEFAULT, CLASSIFY_MODE_REMATCH,
+    ProcessTorrentParams, ProtocolId, CLASSIFY_MODE_DEFAULT, CLASSIFY_MODE_REMATCH,
 };
 use futures::future::BoxFuture;
 use serde_json::Value;
@@ -105,12 +103,6 @@ pub enum TorrentReprocessMutationsError {
     /// Retry publication or persistence failed.
     #[error("torrent reprocess write failed: {0}")]
     Persist(PersistWriterPlanError),
-    /// The Go-compatible retry job could not be built.
-    #[error("torrent reprocess retry job construction failed: {0}")]
-    Job(#[from] JobError),
-    /// The kernel's retry ledger held a hash that is not 40 hex characters.
-    #[error("torrent reprocess retry ledger has an invalid info hash {0}")]
-    InvalidRetryHash(String),
     /// A direct PostgreSQL read failed.
     #[error("torrent reprocess PostgreSQL read failed: {0}")]
     Database(#[from] sqlx::Error),
@@ -149,7 +141,6 @@ impl TorrentReprocessMutationsRuntime for DisabledTorrentReprocessMutationsRunti
 /// PostgreSQL implementation backed by a caller-owned, separately authorized pool.
 pub struct PgTorrentReprocessMutationsRuntime {
     pool: PgPool,
-    queue: QueueStore,
     materializer: Materializer,
 }
 
@@ -160,7 +151,6 @@ impl PgTorrentReprocessMutationsRuntime {
     /// Returns an error if the embedded core classifier fails to compile.
     pub fn new(pool: PgPool) -> Result<Self, MaterializeError> {
         Ok(Self {
-            queue: QueueStore::new(pool.clone()),
             pool,
             materializer: Materializer::from_core()?,
         })
@@ -214,23 +204,15 @@ impl TorrentReprocessMutationsRuntime for PgTorrentReprocessMutationsRuntime {
                 write_set.delete_info_hashes.len()
             )));
         }
-        let retry_job = if plan.retry_job().is_some() {
-            Some(go_retry_job(&params, plan.retry_info_hashes())?)
-        } else {
-            None
-        };
-        let publisher = GoRetryPublisher {
-            store: &self.queue,
-            job: retry_job,
-        };
-        // A torrent that has changed meanwhile goes into a job, and the caller gets
-        // success: the queue does the rest of what they asked.
+        // Torrents that failed and those that have changed meanwhile go into jobs of
+        // their own, with the caller's flags. The caller gets success: the queue does
+        // the rest of what they asked.
         let request = ProcessTorrentParams {
             classifier_workflow: DEFAULT_WORKFLOW.to_owned(),
             ..params
         };
         let blocking_manager = &RefusingBlockingManager;
-        persist_writer_plan(&self.pool, &request, &plan, &publisher, blocking_manager).await?;
+        persist_writer_plan(&self.pool, &request, &plan, blocking_manager).await?;
         Ok(())
     }
 }
@@ -307,56 +289,6 @@ fn classification_params(
         classifier_flags: Some(flags),
         info_hashes: params.info_hashes.clone(),
     })
-}
-
-/// Go's `NewQueueJob(MessageParams{failedHashes, mode, workflowName, flags})`.
-///
-/// `workflowName` is the resolved default, never empty, and the flags are the
-/// caller's map, so the payload and fingerprint match Go's republish exactly.
-fn go_retry_job(
-    params: &ProcessTorrentParams,
-    retry_info_hashes: &[String],
-) -> Result<QueueJob, TorrentReprocessMutationsError> {
-    let info_hashes = retry_info_hashes
-        .iter()
-        .map(|info_hash| {
-            ProtocolId::from_hex(info_hash)
-                .map_err(|_| TorrentReprocessMutationsError::InvalidRetryHash(info_hash.clone()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(process_torrent_job(
-        &ProcessTorrentParams {
-            classify_mode: params.classify_mode,
-            classifier_workflow: DEFAULT_WORKFLOW.to_owned(),
-            classifier_flags: params.classifier_flags.clone(),
-            info_hashes,
-        },
-        QueueJobOptions::default(),
-    )?)
-}
-
-/// Publishes the Go-exact retry job in place of the kernel's flag-pinned one.
-struct GoRetryPublisher<'a> {
-    store: &'a QueueStore,
-    job: Option<QueueJob>,
-}
-
-impl RetryPublisher for GoRetryPublisher<'_> {
-    fn publish_retry<'a>(
-        &'a self,
-        _kernel_job: &'a QueueJob,
-    ) -> BoxFuture<'a, Result<(), BoxError>> {
-        Box::pin(async move {
-            let job = self
-                .job
-                .as_ref()
-                .ok_or("torrent reprocess retry job was not prepared")?;
-            self.store
-                .ensure_jobs(std::slice::from_ref(job))
-                .await
-                .map_err(|error| Box::new(error) as BoxError)
-        })
-    }
 }
 
 /// Torrent deletion is never persisted by this runtime.

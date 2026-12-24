@@ -333,7 +333,6 @@ async fn success_persists_exactly_what_the_direct_writer_path_persists() {
         &pool,
         &params,
         &plan,
-        &store,
         &PersistentBlockingManager::new(pool.clone()),
     )
     .await
