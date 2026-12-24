@@ -25,7 +25,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
-| `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes in the design, as far as an offset can promise it. **Not in the code today.** See [below](#the-torznab-feed) |
+| `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 
 ## What CI has to run
 
@@ -825,13 +825,16 @@ that ends during a query, the server answers with an error and never with an emp
 those by their id. Without that last key, after an update of one row, the next page had the updated
 torrent again, and one that did not change was on no page.
 
-The server fails three of these tests today. The shortest runs:
+Three more have little else to do than what the server once did wrong:
 
-| Test | Steps | What happens |
-| --- | --- | --- |
-| `known_bug_a_deleted_torrent_is_on_the_page` | a slow query for the rows, a torrent is reclassified or deleted, the query goes on | The torrent is on the page with an empty title |
-| `known_bug_the_query_goes_on_without_its_client` | a slow query, the client leaves | The query is still there after 8 seconds, and keeps its connection |
-| `known_bug_a_request_has_no_end` | a slow query | There is no answer |
+- `a_page_is_of_one_moment`: a torrent that was reclassified or deleted between the query for a page
+  and the one for its rows was on the page with an empty title. All queries of a page now read one
+  snapshot of the database. A row that is missing within it means that the database is damaged. The
+  answer is then an error, and the log has the torrent's id.
+- `a_query_ends_with_its_client`: when the client left, the query went on, and kept its connection.
+- `a_request_ends_at_its_limit`: a slow search had no end. `SEARCH_TIME_LIMIT` is 20 seconds unless it
+  is set, and at most an hour. Waiting for a connection counts too. The client then gets an error, and
+  never a shorter feed.
 
 ## Comparing whole jobs with Go
 

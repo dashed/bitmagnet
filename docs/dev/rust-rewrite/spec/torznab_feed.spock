@@ -703,7 +703,7 @@ model bug_any_order_repeats {
     expect = invariant(State::an_unchanged_torrent_is_not_repeated);
 }
 
-// As the code is now: a torrent that is deleted while its page is read is shown without a name.
+// As the code was: a torrent that is deleted while its page is read is shown without a name.
 model bug_two_moments {
     ..feed;
     const DESIGN = TwoMoments;
@@ -742,7 +742,7 @@ model bug_always_fails {
     expect = step_property(State::an_error_has_a_reason);
 }
 
-// As the code is now.
+// As the code was.
 model bug_no_time_limit {
     ..feed;
     const DESIGN = NoTimeLimit;
@@ -751,7 +751,7 @@ model bug_no_time_limit {
     expect = property(State::every_request_ends);
 }
 
-// As the code is now.
+// As the code was.
 model bug_leaves_the_query {
     ..feed;
     const DESIGN = LeavesTheQuery;
@@ -798,8 +798,7 @@ test the_feed {
     steps = 40;
     strategy = random;
     disabled_every = 10;
-    // Because of the bugs below.
-    expect = diverges;
+    expect = ok;
 }
 
 test the_feed_with_a_short_limit {
@@ -819,7 +818,6 @@ model driven_by_changes {
 test the_feed_changes {
     ..the_feed;
     model = driven_by_changes;
-    expect = ok;
 }
 
 // Whatever fails, a client never reads an empty or a shorter page in place of an error. The order of
@@ -838,25 +836,19 @@ test a_failure_is_an_error {
     model = driven_with_failures;
     args = ["torrents=4", "page=2", "changes=0"];
     seeds = 20;
-    expect = ok;
 }
 
-// --- What the server does wrong today. Each of these has the order of the torrents free, so that
-// only one thing is wrong at a time.
+// --- What the server did wrong. Each has little else to do, so that it reaches that soon.
 
 model driven_slowly {
-    ..bug_any_order;
-    const CHANGES = 3;
+    ..driven;
     next = State::read_slowly_and_change;
-    invariants = [];
-    expect = ok;
 }
 
 model driven_with_a_client_that_leaves {
     ..driven_slowly;
     const CHANGES = 0;
     next = State::ask_and_leave;
-    invariants = [State::only_a_request_runs_a_query];
 }
 
 model driven_with_a_client_that_waits {
@@ -866,22 +858,19 @@ model driven_with_a_client_that_waits {
     next = State::ask_and_wait;
 }
 
-test known_bug_a_deleted_torrent_is_on_the_page {
+test a_page_is_of_one_moment {
     ..the_feed;
     model = driven_slowly;
-    expect = diverges;
 }
 
-test known_bug_the_query_goes_on_without_its_client {
+test a_query_ends_with_its_client {
     ..the_feed;
     model = driven_with_a_client_that_leaves;
     args = ["torrents=4", "page=2", "changes=0"];
-    expect = diverges;
 }
 
-test known_bug_a_request_has_no_end {
+test a_request_ends_at_its_limit {
     ..the_feed;
     model = driven_with_a_client_that_waits;
     args = ["torrents=4", "page=2", "changes=0", "limit_ms=700"];
-    expect = diverges;
 }
