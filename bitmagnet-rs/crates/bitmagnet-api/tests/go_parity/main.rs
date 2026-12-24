@@ -4,9 +4,12 @@
 //! what the web app shows has to be equal: the number of torrents, the torrents, the facets and
 //! whether there is another page. The path index is not set up in either.
 //!
-//! Neither promises an order for torrents that are level, for example two with the same name. So
-//! only what decides the order has to be equal on a page. But the pages of the JSON API together
-//! have to have each torrent once, which Go does not promise either.
+//! Torrents that are level, for example two with the same name, are in the order of their `id` in
+//! both. So a page has to have the same torrents in the same order, and all pages of the JSON API
+//! together have to be what Go has on one large page.
+//!
+//! A difference doesn't end the test. It goes on with the other parts of the answers, and gives for
+//! each part that differs the shortest search that shows it.
 //!
 //! Needs Go's server and a migrated database, which is only copied:
 //!
@@ -20,13 +23,14 @@ mod database;
 mod request;
 mod servers;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use anyhow::{Context as _, Result};
 use ephyra::prelude::*;
-use ephyra::TestResult;
+use ephyra::{Report, TestResult};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions as _, PgPool, Row as _};
@@ -140,8 +144,28 @@ fn id(item: &Value) -> &str {
     item["id"].as_str().expect("an id")
 }
 
-/// Looks for differences between the two. An empty text is good.
-async fn compare(sides: &Sides, search: &Search) -> Result<String> {
+/// What isn't equal: the name of each part of the answer, and what Go and Rust say there.
+type Differences = BTreeMap<String, String>;
+
+/// Compares objects field by field, so that each difference has the name of its field.
+fn differences(part: &str, go: &Value, rust: &Value, found: &mut Differences) {
+    if let (Value::Object(go), Value::Object(rust)) = (go, rust) {
+        let fields: BTreeSet<_> = go.keys().chain(rust.keys()).collect();
+        for field in fields {
+            let value = |of: &serde_json::Map<String, Value>| of.get(field).cloned();
+            let missing = || json!("(no such field)");
+            let (go, rust) = (value(go), value(rust));
+            let (go, rust) = (go.unwrap_or_else(missing), rust.unwrap_or_else(missing));
+            differences(&format!("{part}.{field}"), &go, &rust, found);
+        }
+    } else if go != rust {
+        found
+            .entry(part.to_owned())
+            .or_insert_with(|| format!("  go:   {go}\n  rust: {rust}\n"));
+    }
+}
+
+async fn compare(sides: &Sides, search: &Search) -> Result<Differences> {
     let servers = sides.servers();
     let input = search.graphql(search.page, search.limit);
     let (status, mut rust) = servers
@@ -150,28 +174,56 @@ async fn compare(sides: &Sides, search: &Search) -> Result<String> {
     let mut go = match servers.go(&input).await? {
         Ok(go) => as_json(&go),
         Err(errors) => {
-            return Ok(format!(
-                "only Go refuses it: {errors}\n  rust: {status} {rust}"
-            ));
+            let both = format!("  go:   {errors}\n  rust: {status} {rust}\n");
+            return Ok([("refused by Go".to_owned(), both)].into());
         }
     };
     if !status.is_success() {
-        return Ok(format!("only Rust refuses it: {rust}\n  go: {go}"));
+        let both = format!("  go:   {go}\n  rust: {rust}\n");
+        return Ok([("refused by Rust".to_owned(), both)].into());
     }
     settle_facets(&mut go);
     settle_facets(&mut rust);
-    let mut wrong = String::new();
+    let mut found = Differences::new();
     for part in ["total", "hasNextPage", "facets"] {
-        if go[part] != rust[part] {
-            let (go, rust) = (&go[part], &rust[part]);
-            wrong.push_str(&format!("{part}\n  go:   {go}\n  rust: {rust}\n"));
-        }
+        differences(part, &go[part], &rust[part], &mut found);
     }
     if rust["backend"] != "postgresql" || rust.get("fallback").is_some() {
-        wrong.push_str(&format!("who answered: {rust}\n"));
+        found.insert("backend".to_owned(), format!("  rust: {rust}\n"));
     }
 
-    // What is level is the same for the same key.
+    let ids = |answer: &Value| -> Value {
+        let items = items(answer).iter();
+        items.map(|item| json!(id(item))).collect()
+    };
+    differences("page", &ids(&go), &ids(&rust), &mut found);
+
+    // The pages together have each torrent once, whatever their size.
+    let all = match servers.go(&search.graphql(1, ALL)).await? {
+        Ok(all) => as_json(&all),
+        Err(errors) => {
+            let both = format!("  go:   {errors}\n");
+            return Ok([("first page refused by Go".to_owned(), both)].into());
+        }
+    };
+    let expected: BTreeMap<_, _> = items(&all).iter().map(|item| (id(item), item)).collect();
+    let mut seen = Vec::new();
+    for page in 1.. {
+        let (_, answer) = servers.rust(&search.json(page, search.limit)).await?;
+        for item in items(&answer) {
+            // One that Go doesn't have shows in the list of all pages.
+            if let Some(go) = expected.get(id(item)) {
+                differences("item", go, item, &mut found);
+            }
+            seen.push(json!(id(item)));
+        }
+        if answer["hasNextPage"] != true {
+            break;
+        }
+    }
+    differences("all pages", &ids(&all), &Value::Array(seen), &mut found);
+
+    // What decides the order before the `id` does.
     let (level, words) = search.level();
     let sql = format!(
         "SELECT c.id, ({level})::text FROM torrent_contents c JOIN torrents t USING (info_hash)"
@@ -188,55 +240,9 @@ async fn compare(sides: &Sides, search: &Search) -> Result<String> {
         .iter()
         .map(|row| (row.get(0), row.get(1)))
         .collect();
-    let order = |answer: &Value| -> Vec<String> {
-        items(answer)
-            .iter()
-            .map(|item| keys[id(item)].clone())
-            .collect()
-    };
-    if order(&go) != order(&rust) {
-        let ids = |answer: &Value| -> Vec<String> {
-            items(answer)
-                .iter()
-                .map(|item| id(item).to_owned())
-                .collect()
-        };
-        let (go, rust) = (ids(&go), ids(&rust));
-        wrong.push_str(&format!("the order\n  go:   {go:?}\n  rust: {rust:?}\n"));
-    }
-
-    // Each torrent is there once, whatever the size of the pages.
-    let all = match servers.go(&search.graphql(1, ALL)).await? {
-        Ok(all) => as_json(&all),
-        Err(errors) => return Ok(format!("Go refuses the first page: {errors}")),
-    };
-    let expected: BTreeMap<_, _> = items(&all).iter().map(|item| (id(item), item)).collect();
-    let mut seen = Vec::new();
-    for page in 1.. {
-        let (_, answer) = servers.rust(&search.json(page, search.limit)).await?;
-        for item in items(&answer) {
-            let go = expected.get(id(item));
-            if go != Some(&item) {
-                wrong.push_str(&format!("an item\n  go:   {go:?}\n  rust: {item}\n"));
-            }
-            seen.push(id(item).to_owned());
-        }
-        if answer["hasNextPage"] != true {
-            break;
-        }
-    }
-    let mut once = seen.clone();
-    once.sort();
-    if !once.iter().eq(expected.keys()) {
-        let expected = expected.keys();
-        wrong.push_str(&format!(
-            "the pages\n  go:   {expected:?}\n  rust: {seen:?}\n"
-        ));
-    }
-
     describe(search, &rust, &keys);
     sides.compared.fetch_add(1, Ordering::Relaxed);
-    Ok(wrong)
+    Ok(found)
 }
 
 /// Notes what the answers reach.
@@ -315,32 +321,57 @@ fn shrink(it: &Scenario, visit: &mut dyn FnMut(Scenario) -> ControlFlow<()>) -> 
     ControlFlow::Continue(())
 }
 
-#[test]
-#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
-fn both_find_the_same_torrents() {
-    let sides = Sides::start().expect("start both servers");
+/// Looks for a difference in a part of the answers that is not `known` to differ.
+fn search_for_differences(sides: &Sides, known: &Differences) -> (Report, Differences) {
     let config = Config::default()
         .name("search_parity")
         .seed(20_261_224)
         .tests(DATABASES)
         .no_regressions();
+    sides.compared.store(0, Ordering::Relaxed);
+    // Each smaller failure takes the place of the one before.
+    let shortest = Mutex::new(Differences::new());
     let report = check(&config, scenario.with_shrink(shrink), |it: Scenario| {
-        let wrong = sides.runtime.block_on(async {
+        let found = sides.runtime.block_on(async {
             it.database.write(&sides.pool).await?;
-            let mut wrong = String::new();
+            let mut found = Differences::new();
             for search in &it.searches {
-                let different = compare(&sides, search).await?;
-                if !different.is_empty() {
-                    let body = search.json(search.page, search.limit);
-                    wrong.push_str(&format!("{body}\n{different}"));
+                let body = search.json(search.page, search.limit);
+                for (part, both) in compare(sides, search).await? {
+                    if !known.contains_key(&part) {
+                        found.insert(part, format!("{body}\n{both}"));
+                    }
                 }
             }
-            anyhow::Ok(wrong)
+            anyhow::Ok(found)
         });
-        let wrong = wrong.expect("both servers answer");
-        TestResult::check(wrong.is_empty(), wrong)
+        let found = found.expect("both servers answer");
+        if found.is_empty() {
+            return TestResult::Pass;
+        }
+        let text = found.iter().map(|(part, both)| format!("{part}: {both}"));
+        let text = text.collect::<String>();
+        *shortest.lock().unwrap() = found;
+        TestResult::fail(text)
     });
-    println!("{report}");
+    (report, shortest.into_inner().unwrap())
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
+fn both_find_the_same_torrents() {
+    let sides = Sides::start().expect("start both servers");
+    let mut known = Differences::new();
+    let report = loop {
+        let (report, found) = search_for_differences(&sides, &known);
+        println!("{report}");
+        if report.passed() || found.is_empty() {
+            break report;
+        }
+        known.extend(found);
+    };
+    let parts: Vec<_> = known.keys().collect();
+    assert!(known.is_empty(), "Go and Rust differ in {parts:?}");
     report.assert_passed();
     let compared = sides.compared.load(Ordering::Relaxed);
     println!("{compared} searches compared");
