@@ -29,7 +29,10 @@ func TestPersistRows(t *testing.T) {
 	in.Buffer(nil, 1<<24)
 
 	for in.Scan() {
-		var infos []struct{ Hash, Info string }
+		var infos []struct {
+			Hash string `json:"hash"`
+			Info string `json:"info"`
+		}
 
 		require.NoError(t, json.Unmarshal(in.Bytes(), &infos))
 
@@ -57,6 +60,8 @@ func TestPersistRows(t *testing.T) {
 		persistBatch(t, c, batch)
 		requireCounted(t, c, len(batch))
 		require.Zero(t, logged.Len())
-		fmt.Println("saved")
+
+		_, err := fmt.Fprintln(os.Stdout, "saved")
+		require.NoError(t, err)
 	}
 }
