@@ -1,23 +1,26 @@
--- What the batch worker (bitmagnet-process-torrent-batch) may do, for tests that run it with these
--- rights and no others. Its own role calls functions and reaches no table. The functions belong to
--- another role, which has what they need and which nobody can log in as.
+-- The roles of the process_torrent_batch worker, with the rights that a deployment gives them.
 --
--- Whoever runs this puts the names of two new roles in the place of {owner} and {runtime}, and runs it
--- as a superuser in a migrated database. Roles are the whole server's: drop the database first, and then
--- both of them.
+-- Tests usually connect as a superuser, who may do everything. Then a right that the deployed
+-- program lacks shows only in production. A test that runs the program with these roles finds it.
+--
+-- Run this as a superuser in a migrated database that is yours alone: it changes who owns the
+-- functions. Roles belong to the whole server, so replace the names in braces with your own. To
+-- clean up, drop the database first and then the roles.
 
+-- Migration 30: the functions belong to a role that nobody connects with.
 CREATE ROLE {owner} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
-CREATE ROLE {runtime} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
-GRANT USAGE ON SCHEMA public TO {owner}, {runtime};
 
-GRANT SELECT, INSERT, UPDATE ON public.queue_jobs TO {owner};
+GRANT USAGE ON SCHEMA public TO {owner};
+GRANT USAGE ON TYPE public.queue_job_status TO {owner};
 GRANT SELECT ON public.torrents, public.torrent_contents TO {owner};
--- Only queue_delete_overdue_jobs() deletes jobs.
+GRANT SELECT, INSERT, UPDATE ON public.queue_jobs TO {owner};
+-- Migration 40, the cleanup. Only queue_delete_overdue_jobs() deletes jobs.
 GRANT DELETE ON public.queue_jobs TO {owner};
 
 ALTER FUNCTION public.process_torrent_batch_claim_job() OWNER TO {owner};
 ALTER FUNCTION public.process_torrent_batch_settle_processed(text, bigint) OWNER TO {owner};
-ALTER FUNCTION public.process_torrent_batch_settle_retry(text, bigint, text, bigint) OWNER TO {owner};
+ALTER FUNCTION public.process_torrent_batch_settle_retry(text, bigint, text, bigint)
+  OWNER TO {owner};
 ALTER FUNCTION public.process_torrent_batch_settle_failed(text, bigint, text) OWNER TO {owner};
 ALTER FUNCTION public.process_torrent_batch_select_page(
   bytea, timestamptz, text[], boolean, boolean, bigint
@@ -28,6 +31,10 @@ ALTER FUNCTION public.process_torrent_batch_enqueue_plan(
 ALTER FUNCTION public.process_torrent_batch_status_counts() OWNER TO {owner};
 ALTER FUNCTION public.queue_delete_overdue_jobs() OWNER TO {owner};
 
+-- The program itself reads and writes no table.
+CREATE ROLE {runtime} LOGIN PASSWORD 'test' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+
+GRANT USAGE ON SCHEMA public TO {runtime};
 GRANT EXECUTE ON FUNCTION
   public.process_torrent_batch_claim_job(),
   public.process_torrent_batch_settle_processed(text, bigint),

@@ -312,9 +312,9 @@ func TestGenerateDHTKRPCWireFixtures(t *testing.T) {
 		{"zero_optional_ids", "d1:ad2:id20:111111111111111111119:info_hash20:" + string(make([]byte, 20)) + "6:target20:" + string(make([]byte, 20)) + "e1:t0:1:y1:qe", "Go collapses explicit all-zero optional fixed arrays; Rust matches and omits them canonically", true, "d1:ad2:id20:11111111111111111111e1:t0:1:y1:qe"},
 		{"short_id", "d1:ad2:id1:xe1:t0:1:y1:qe", "Go's custom ID decoder and Rust both require exactly 20 bytes", false, ""},
 		{"short_peer_addr", "d1:rd2:id20:000000000000000000006:valuesl3:abcee1:t0:1:y1:re", "Go accepts an arbitrary IP width; Rust deliberately requires BEP compact IPv4 or IPv6 width", false, ""},
-		{"unsorted_keys", "d1:y0:1:t0:e", "Go accepts unsorted dictionaries; bendy deliberately rejects noncanonical syntax", false, ""},
-		{"duplicate_keys", "d1:t0:1:t0:1:y0:e", "Go acceptance is probed; bendy deliberately rejects duplicate keys", false, ""},
-		{"noncanonical_integer", "d2:roi00e1:t0:1:y0:e", "Go acceptance is probed; bendy deliberately rejects noncanonical integers", false, ""},
+		{"unsorted_keys", "d1:y0:1:t0:e", "Go accepts unsorted dictionaries; Rust matches and emits sorted keys", true, "d1:t0:1:y0:e"},
+		{"duplicate_keys", "d1:t0:1:t0:1:y0:e", "Go accepts duplicate keys and the last one wins; Rust matches", true, "d1:t0:1:y0:e"},
+		{"noncanonical_integer", "d2:roi00e1:t0:1:y0:e", "Go and Rust reject noncanonical integers", false, ""},
 		{"trailing_value", "d1:t0:1:y0:e0:", "Both decoders must reject a trailing bencode value", false, ""},
 	}
 	for _, scenario := range compatibility {

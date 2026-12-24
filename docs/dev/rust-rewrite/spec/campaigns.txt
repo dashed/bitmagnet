@@ -11,18 +11,17 @@ tool spock       0.18.0
 tool everystate  0.4.6
 
 # spock check. A good model that ends after fewer than 100 states says so here.
-model batch_queue::skips_active                                           ok
-model batch_queue::known_limit_a_running_job_is_enough                    invariant State::every_page_is_read_again
-model batch_queue::known_limit_a_leftover_drops_the_rest                  invariant State::nothing_is_dropped
-model batch_queue::one_batch_drops_nothing                                ok
-model batch_queue::known_limit_a_redo_fails                               invariant State::no_batch_job_fails
-model batch_queue::bug_no_next_chunk                                      invariant State::nothing_is_dropped
-model batch_queue::bug_settles_before_the_insert                          invariant State::nothing_is_dropped
-model batch_queue::skips_active_and_inserts_fail                          ok
-model batch_queue::known_limit_failing_every_time_drops_the_rest          invariant State::nothing_is_dropped
+model batch_queue::batch_queue                                            ok
+model batch_queue::inserts_fail                                           ok
+model batch_queue::bug_a_running_job_is_enough                            invariant State::every_page_is_read_again
+model batch_queue::bug_a_leftover_drops_the_rest                          invariant State::every_page_is_read_again
+model batch_queue::bug_a_redo_fails                                       invariant State::no_batch_job_fails
+model batch_queue::known_limit_failing_every_time_drops_the_rest          invariant State::every_page_is_read_again
+model batch_queue::bug_no_next_chunk                                      invariant State::every_page_is_read_again
+model batch_queue::bug_settles_before_the_insert                          invariant State::every_page_is_read_again
 model batch_queue::driven                                                 ok
 model batch_queue::driven_alone                                           ok
-model batch_queue::driven_slow_pages                                      invariant State::every_page_is_read_again
+model batch_queue::driven_slow_pages                                      ok
 
 model both_workers::both                                                  ok
 model both_workers::bug_go_takes_a_locked_job                             invariant State::one_worker_per_job
@@ -307,6 +306,14 @@ driver queue_standby::bug_worker_without_a_lock                   diverges
 driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
 driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
 
+driver batch_queue::batch_worker                  ok in 12 runs
+driver batch_queue::batch_worker_alone            ok in 12 runs
+driver batch_queue::batch_worker_with_slow_pages  ok in 12 runs
+driver batch_queue::bug_strict_insert             diverges
+driver batch_queue::bug_skips_running             diverges
+driver batch_queue::bug_resets_active             refused_enabled
+driver batch_queue::bug_queues_nothing            diverges
+
 driver crawler_stages::real_crawler                                     ok in 60 runs
 driver crawler_stages::real_crawler_with_room_for_two                   ok in 60 runs
 driver crawler_stages::busy_crawler                                     ok in 60 runs
@@ -318,12 +325,6 @@ driver crawler_stages::before_the_real_crawler_asked_on_after_a_stop    diverges
 driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  diverges
 driver crawler_stages::before_the_real_crawler_was_dropped              diverges
 driver crawler_stages::before_the_real_crawler_waited_for_a_signal      diverges
-
-driver batch_queue::batch_worker                                  ok in 12 runs
-driver batch_queue::batch_worker_alone                            ok in 12 runs
-driver batch_queue::bug_strict_insert                             diverges
-driver batch_queue::bug_resets_active                             refused_enabled
-driver batch_queue::known_limit_a_running_job_is_enough_for_real  invariant(State::every_page_is_read_again)
 
 driver ensure_job::real_ensure_job                             ok in 60 runs
 driver ensure_job::real_ensure_job_for_each_torrent            ok in 60 runs

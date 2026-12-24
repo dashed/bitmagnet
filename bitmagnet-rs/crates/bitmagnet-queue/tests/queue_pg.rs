@@ -200,9 +200,8 @@ async fn every_kind_of_claim_gives_up_on_a_held_lock() {
 
 /// One `process_torrent` job left over from an earlier batch, such as one that
 /// waits for its retry, must not keep the other pages of the next batch out of
-/// the queue. In Go it does:
-/// `TestKnownLimitALeftoverJobDropsTheRestOfABatch` is the same history, and
-/// `docs/dev/rust-rewrite/spec/batch_queue.spock` models both.
+/// the queue. `TestABatchThatMeetsActiveJobs` has the same history in Go, and
+/// `docs/dev/rust-rewrite/spec/batch_queue.spock` is the model.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
 async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
@@ -1828,6 +1827,14 @@ async fn queue_runtime_matches_go_contract() {
         ConsumeOutcome::Failed { ref job, ref error }
             if job.retries == 2 && error == "third"
     ));
+    let stored: (String, i32, bool, String) = sqlx::query_as(
+        "SELECT status::text, retries, ran_at > clock_timestamp() - interval '1 minute', error \
+         FROM queue_jobs WHERE id = 'retry'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the terminal failure");
+    assert_eq!(stored, ("failed".to_owned(), 2, true, "third".to_owned()));
 
     // Pin the Go deadline quirk: expiry is checked before a retry increment and
     // the handler is not called.

@@ -19,7 +19,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
-| `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
+| `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
@@ -102,7 +102,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
-| Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
+| Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
 | A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
@@ -297,37 +297,33 @@ also says what a fix needs:
 - **To keep the newer answer too,** a worker has to lock the torrent before it reads, until it has
   written.
 
-## A batch that meets a waiting job
+## A batch that meets an active job
 
 A batch job queues one `process_torrent` job for each page of torrents, and one job for the next
-chunk. One statement inserts them all, before the batch job settles. `queue_jobs` allows one active
-row per fingerprint, and a page's fingerprint does not say which batch asked for it. So one job left
-over from an earlier batch, such as one that waits for its retry, fails the whole statement:
+chunk, all in one transaction, before the batch job settles. `queue_jobs` allows one active row per
+fingerprint, and a page's fingerprint does not say which batch asked for it. So a batch can meet a
+job of an earlier one. What it does then has changed twice:
 
-1. A batch queues its pages. All of them run, but one fails and waits for its retry.
-2. Someone asks for the same torrents again.
-3. The new batch job meets the waiting job, and none of its pages are queued.
-4. It runs three times in all. If the job still waits, the batch job fails, and the pages of this
-   chunk and of every later one are never queued.
+1. **It failed.** One job left over, such as one that waits for its retry, failed the whole insert,
+   and none of the pages were queued. After three tries the batch job failed, and the pages of its
+   chunk and of every later one were never queued. `bug_a_leftover_drops_the_rest` is that design. Rust
+   did this until migration 37, and Go until migration 39.
+2. **It skipped the page.** An active job was enough, even one that was already running. Such a job
+   may have read its torrents before the request, so a change made in between waited for the next
+   request. `bug_a_running_job_is_enough` is that design.
+3. **It makes sure that a job reads the page after the request.** A job that waits is enough, and its
+   row stays locked until the batch has committed. If all jobs of the page run, it gets one more.
+   `ensure_process_torrent_jobs` does this, [for the crawlers too](#a-job-for-a-change).
 
-Go does this, and `TestKnownLimitALeftoverJobDropsTheRestOfABatch` runs it with Go's handler. One
-batch alone loses nothing there, even if its process is killed. But if that happens between the
-insert and the settle, its job runs again, meets its own jobs, and can end as `failed` with all its
-work queued.
+Go and Rust both do the last one now. The next chunk's job is still skipped if it is active, running
+or not: it belongs to the same batch and asks for the same.
 
-Rust differs on purpose. Since migration 37 its insert skips a job that is already active, as the
-insert of a retry job for failed torrents does in both. `skips_active` is that design: nothing is
-dropped and no batch job fails, with two batches of four pages and up to two crashes.
-`a_leftover_job_does_not_stop_the_rest_of_a_batch` in `queue_pg.rs` is the same history with the real
-handler and consumer.
-
-What skipping gives up is in `known_limit_a_running_job_is_enough`. A page whose job is running when
-the request comes is not run again, so a change made after that job read its torrents waits for the
-next request.
+One limit stays, `known_limit_failing_every_time_drops_the_rest`: a batch job whose insert fails on
+every try ends as `failed`, and its chunk and the later ones are not queued. The job then says so
+itself, and can be queued again. To try without end would hide the error.
 
 The model leaves out changed flags and pages that overlap only in part. Those give different
-fingerprints, so they don't conflict. A torrent that arrives between the two batches shifts the pages
-after it, so Go's limit matters most when a request is repeated soon.
+fingerprints, so they don't meet.
 
 ### Driving the real batch worker
 
@@ -341,16 +337,21 @@ code take it, on a copy of the migrated database:
   torrents, so the driver can see whether a job started after a request.
 - **A failed insert:** a trigger raises an error, and the worker's own retry follows.
 
-The driver decides which job is due, by moving `run_after`. After every step it reads the state back:
-each batch job with its failures, each page's payload, flags and priority, which rows are locked, and
-whether an insert changed a job that was waiting. Every state must also satisfy `nothing_is_dropped`.
+The program connects as a role that may only execute the batch functions, and those belong to a role
+without a login. Both come from `testdata/roles/process_torrent_batch.sql`, so a right that is
+missing there fails the run.
 
-A test passes the model's bounds to the driver (`kills=1 failures=1`), because the real worker has
+The driver decides which job is due, by moving `run_after`. After every step it reads the state back:
+each batch job with its failures, each page's jobs with their payload, flags and priority, which rows
+are locked, and whether an insert changed a job that was waiting. Every state must also satisfy
+`every_page_is_read_again`.
+
+A test passes the model's bounds to the driver (`kills=1 failures=1 runners=2`), because the real worker has
 none. Spock also asks for steps that the model forbids, one in ten, and the worker must refuse them.
 
-`bug_strict_insert` is the insert as it was before migration 37, and `bug_resets_active` starts a
-waiting job over. Both must fail. `known_limit_a_running_job_is_enough_for_real` shows in the real
-worker what skipping gives up.
+Four broken inserts must fail. `bug_strict_insert` is the function as it was before migration 37, and
+`bug_skips_running` as it was before migration 39, both taken from the migrations. `bug_resets_active`
+starts a waiting job over, and `bug_queues_nothing` settles its batch jobs without a page.
 
 ```sh
 export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
@@ -1187,8 +1188,9 @@ longer needed. The model has two limits to keep in mind:
   jobs all succeed. Their driven runs interleave whole steps: a claim, the work and a settle. TMDB knows no title there, and "down"
   is an error that the driver returns. In the model, a worker that hangs keeps its job locked. Its
   10-minute job timeout, which the model leaves out, ends that.
-- `batch_queue.spock` has two batches over the same four pages, and one batch worker. Its driven runs
-  kill the worker between its insert and its settle, not in the middle of a statement.
+- `batch_queue.spock` has two batches over the same four pages, one batch worker, and at most two page
+  jobs that run at once. Its driven runs kill the worker between its insert and its settle, not in the
+  middle of a statement.
 - `ensure_job.spock` has two torrents and no time. A job that waits for its next try counts as one that
   waits, however long that takes. When a job puts torrents back, that and its end are one step, with
   the look in it. The limits of 100 copies and 1,000 rounds are not in the model, but in the cases of
