@@ -12,12 +12,11 @@ or on a clean tree: it changes the files, and puts them back.
 """
 
 import json
-import subprocess
 import sys
-import tempfile
-from pathlib import Path
 
-RUST = Path(__file__).resolve().parents[4] / "bitmagnet-rs"
+import campaigns
+
+RUST = campaigns.RUST
 BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
@@ -136,27 +135,13 @@ CONTROLS = {
 
 def kani(crate, harnesses):
     """How each harness ended: the failed checks of one that is refuted, and None if it is proven."""
-    with tempfile.TemporaryDirectory() as scratch:
-        file = Path(scratch) / "kani.json"
-        done = subprocess.run(
-            ["cargo", "kani", "--package", crate, "--output-format", "terse", "--exact",
-             *(option for name in harnesses for option in ("--harness", name)),
-             "-Z", "unstable-options", "--harness-timeout", "15m",
-             "-Z", "export-json", "--export-json", file],
-            cwd=RUST, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        report = json.loads(file.read_text()) if file.exists() else {"harnesses": []}
-    ended = {}
-    for harness in report["harnesses"]:
-        if harness["outcome"]["kind"] != "COMPLETED":
-            ended[harness["name"]] = [f"no verdict: {harness['outcome']['kind']}"]
-        elif harness["outcome"]["verdict"] != "SUCCESS":
-            ended[harness["name"]] = sorted({check["description"] for check in harness["failed_properties"]})
-        else:
+    options = [option for name in harnesses for option in ("--harness", name)]
+    ended = dict.fromkeys(harnesses, ["no verdict"])
+    for harness in json.loads(campaigns.kani([crate], "--exact", *options))["harnesses"]:
+        if harness["outcome"] == {"kind": "COMPLETED", "verdict": "SUCCESS"}:
             ended[harness["name"]] = None
-    for name in harnesses:
-        if name not in ended:
-            print(done.stdout[-6000:])
-            ended[name] = ["no verdict: it did not run"]
+        elif harness["failed_properties"]:
+            ended[harness["name"]] = sorted({check["description"] for check in harness["failed_properties"]})
     return ended
 
 

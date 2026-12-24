@@ -542,8 +542,12 @@ fn a_new_filter_finds_nothing() {
     kani::cover!(geometry.cell_count() == 100_000_000, "the production size");
 }
 
-/// Stands for `SliceCursor::new`, with which the reading of a stream begins.
-fn nothing_is_read(_: &[u8]) -> SliceCursor<'_> {
+/// Stands for `SliceCursor::new`, with which the reading of a stream begins. The bound says nothing. It
+/// makes the lifetime a parameter of the function, as it is one of `SliceCursor`.
+fn nothing_is_read<'a>(_: &'a [u8]) -> SliceCursor<'a>
+where
+    'a: 'a,
+{
     panic!("a stream of a wrong length is read");
 }
 

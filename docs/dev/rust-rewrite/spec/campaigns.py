@@ -433,22 +433,26 @@ def proofs():
     yield from sorted(from_proofs(built(PROOFS, files)))
 
 
-def harnesses():
-    crates = sorted({file.relative_to(RUST / "crates").parts[0]
-                     for file in RUST.glob("crates/*/src/**/*.rs") if "kani::proof" in file.read_text()})
+def kani(crates, *options):
+    """Kani's report on the harnesses of these crates."""
     with tempfile.TemporaryDirectory() as scratch:
         report = Path(scratch) / "kani.json"
-        packages = [option for crate in crates for option in ("--package", crate)]
         # It exits with 1 if a proof fails, and then the report says which one. The limits are for each
         # harness: without them, one that needs all memory ends the machine, and nothing says which.
-        subprocess.run([CARGO, "kani", *packages, "--output-format", "terse",
-                        "--jobs", os.environ.get("KANI_JOBS", "2"),
+        subprocess.run([CARGO, "kani", *(option for crate in crates for option in ("--package", crate)),
+                        "--output-format", "terse", "--jobs", os.environ.get("KANI_JOBS", "2"),
                         "-Z", "unstable-options", "--harness-timeout", "4m",
-                        "-Z", "export-json", "--export-json", report], cwd=RUST,
+                        "-Z", "export-json", "--export-json", report, *options], cwd=RUST,
                        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30)))
         if not report.exists():
             raise NoVerdict("`cargo kani` gave no report")
-        yield from from_kani(report.read_text())
+        return report.read_text()
+
+
+def harnesses():
+    crates = sorted({file.relative_to(RUST / "crates").parts[0]
+                     for file in RUST.glob("crates/*/src/**/*.rs") if "kani::proof" in file.read_text()})
+    yield from from_kani(kani(crates))
 
 
 # The list, and the comparison.
