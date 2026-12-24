@@ -16,6 +16,7 @@ import (
 	"github.com/anacrolix/torrent/peer_protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 )
 
 type Requester interface {
@@ -83,7 +84,13 @@ type Response struct {
 	metainfo.ParsedInfo
 }
 
-func (r requester) Request(ctx context.Context, infoHash protocol.ID, addr netip.AddrPort) (Response, error) {
+func (r requester) Request(
+	ctx context.Context,
+	infoHash protocol.ID,
+	addr netip.AddrPort,
+) (res Response, err error) {
+	defer untrusted.Recover(&err)
+
 	timeoutCtx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 
@@ -244,6 +251,11 @@ func exHandshake(rw io.ReadWriter) (metadataSize uint, utMetadata uint8, err err
 		return
 	}
 
+	if checkErr := untrusted.Check(rExMessage[2:]); checkErr != nil {
+		err = checkErr
+		return
+	}
+
 	rRootDict := new(rootDict)
 	if unmarshalErr := bencode.Unmarshal(rExMessage[2:], rRootDict); unmarshalErr != nil {
 		err = unmarshalErr
@@ -302,6 +314,11 @@ func readAllPieces(r io.Reader, metadataSize uint) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+
+		if checkErr := untrusted.Check(rUmMessage[2:]); checkErr != nil {
+			return nil, checkErr
+		}
+
 		// run TestDecoder() function in leech_test.go in case you have any doubts.
 		rMessageBuf := bytes.NewBuffer(rUmMessage[2:])
 		rExtDict := new(extDict)
@@ -338,11 +355,14 @@ func readAllPieces(r io.Reader, metadataSize uint) ([]byte, error) {
 				return nil, errors.New("receivedSize > metadataSize")
 			}
 
+			// The number is compared before it is multiplied: a large one would overflow.
 			piece := rExtDict.Piece
-			copy(
-				metadataBytes[piece*int(math.Pow(2, 14)):piece*int(math.Pow(2, 14))+len(metadataPiece)],
-				metadataPiece,
-			)
+			if piece < 0 || piece > len(metadataBytes)/(16*1024) ||
+				piece*16*1024+len(metadataPiece) > len(metadataBytes) {
+				return nil, errors.New("metadataPiece is outside of the metadata")
+			}
+
+			copy(metadataBytes[piece*16*1024:], metadataPiece)
 		}
 	}
 

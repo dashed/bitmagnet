@@ -28,8 +28,8 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/metainfo_requester.jsonl"
 ));
-const FIXTURE_SHA256: &str = "990f4d503065ed08689df37881817386874f12cda2fdaeaeb56c05e12bbcc80e";
-const FIXTURE_BYTE_LENGTH: usize = 35_547;
+const FIXTURE_SHA256: &str = "e3b966631fcd035b721a6e505b2c368eb8c5c52f2e206c4465872f3d09ea0507";
+const FIXTURE_BYTE_LENGTH: usize = 35_519;
 
 const IDS: [&str; 7] = [
     "source_contract",
@@ -357,6 +357,8 @@ struct Hazard {
     panic_class: String,
     panic_type: String,
     panic_text: String,
+    #[serde(default)]
+    error: String,
     harness_contract_violation: bool,
     attempted_wire_hex: String,
     reported_written_bytes: u64,
@@ -810,7 +812,6 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
         [
             "extension_handshake_write_error_is_ignored_due_to_named_error_check",
             "short_bt_handshake_write_panics",
-            "unchecked_metadata_piece_index_panics",
             "duplicate_piece_bytes_can_complete_aggregate_with_a_hole",
         ]
     );
@@ -844,7 +845,7 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
     for (key, digest) in [
         (
             "metainfo.ParseMetaInfoBytes",
-            "4de434e83335941b1db217f8cade3a09c7c01df133555f085baf70ad616f9b8b",
+            "307f086f31502eeeaeca4329a0001972a488b929178ef3a2e9393810ead90240",
         ),
         (
             "requester.NewPeerExtensionBits",
@@ -864,11 +865,11 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
         ),
         (
             "requester.exHandshake",
-            "27f8b3d3f605c0e15c8792ebe65efe8c8ca0594ac0b86910e776251b36e97d21",
+            "047297379ba59ed1193d4962df84bef07ba5e7330af816ac4da4e744b1ff1626",
         ),
         (
             "requester.readAllPieces",
-            "bf830b0788b0978cfb0ed1608ce5df59adce95615b0a4f7d4c20d3828d362363",
+            "c820397c223a620360071ed0c730ac703aa78020b6a2421cc34a376db0eabd9a",
         ),
         (
             "requester.readExMessage",
@@ -1505,7 +1506,15 @@ async fn controlled_go_hazards_are_pinned_and_rust_hardenings_reject_corruption(
     let row = &rows[6];
     assert_eq!(row.expected.hazards.len(), 3);
     for hazard in &row.expected.hazards {
-        assert_eq!(hazard.replay_disposition, "GO_HAZARD_RUST_HARDENING");
+        let refused_by_both = hazard.label == "piece_index_after_the_end_is_refused";
+        assert_eq!(
+            hazard.replay_disposition,
+            if refused_by_both {
+                "MUST_MATCH"
+            } else {
+                "GO_HAZARD_RUST_HARDENING"
+            }
+        );
         assert!(hazard.rust_may_reject);
         match hazard.label.as_str() {
             "short_handshake_write_panics" => {
@@ -1545,10 +1554,9 @@ async fn controlled_go_hazards_are_pinned_and_rust_hardenings_reject_corruption(
                     handshake_request(info_hash, client_id)
                 );
             }
-            "unchecked_positive_piece_index_panics" => {
-                assert!(hazard.panic_observed);
-                assert_eq!(hazard.panic_class, "slice_bounds_out_of_range");
-                assert!(hazard.panic_type.is_empty() && hazard.panic_text.is_empty());
+            "piece_index_after_the_end_is_refused" => {
+                assert!(!hazard.panic_observed && hazard.panic_class.is_empty());
+                assert_eq!(hazard.error, "metadataPiece is outside of the metadata");
                 let wire = hazard
                     .input_patterns
                     .iter()
