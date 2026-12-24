@@ -63,7 +63,8 @@ impl LaneSSearchBackend for SqlxLaneSSearchBackend {
         config: lane_s::SearchBuildConfig,
         hydrate: lane_s::HydrateOptions,
     ) -> Result<lane_s::SearchResult> {
-        Ok(lane_s::search(&self.pool, &options, &config, hydrate).await?)
+        let reader = lane_s::Reader::without_limit(&self.pool);
+        Ok(lane_s::search(reader, &options, &config, hydrate).await?)
     }
 }
 
