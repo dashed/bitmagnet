@@ -28,7 +28,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
-| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs. See [below](#how-a-program-starts-runs-and-ends) |
+| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the observer. The crawler still has a copy of its own. See [below](#how-a-program-starts-runs-and-ends) |
 
 ## What is established, and what isn't
 
@@ -1037,7 +1037,8 @@ spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no databa
 
 The two DHT programs had a copy each of the same 680 lines: signals, an HTTP server, a metrics server and
 the order in which all of that ends. The copies had drifted apart. Now `bitmagnet-program` has it once,
-and a program brings only its start, its work and what has to be closed.
+and a program brings only its start, its work and what has to be closed. The observer uses it. The crawler
+follows.
 
 `program_frame.spock` is the model of that crate. A step is something that happens to the program: time
 passes, a signal comes, the start or the work ends, a client begins a request. After each step the frame
