@@ -1132,6 +1132,7 @@ dependencies = [
  "bitmagnet-tmdb",
  "ephyra",
  "futures",
+ "prometheus",
  "serde",
  "serde_json",
  "sqlx",

@@ -1068,6 +1068,12 @@ jobs:
           (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest)
           BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
             cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
+      # Go's cleaner and the Rust worker's sweep the same generated jobs.
+      - name: Compare the cleanup of finished jobs with Go
+        run: |
+          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/cleanuporacle" ./internal/queue/server)
+          BITMAGNET_CLEANUP_ORACLE="$RUNNER_TEMP/cleanuporacle" \
+            cargo test -p bitmagnet-live-parity --test cleanup_parity -- --ignored --nocapture
       - name: Check the Spock models, and the worker's recorded runs against them
         working-directory: ${{ github.workspace }}
         run: |

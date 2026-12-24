@@ -1,0 +1,695 @@
+//! The cleanup of finished jobs: Go's cleaner and the Rust worker's delete the
+//! same ones.
+//!
+//! Ephyra generates jobs: in every status, with every kind of time or none, kept
+//! for any duration, and most of them close to the moment at which their time is
+//! up. Some are locked by somebody else. Go's real cleaner sweeps them, and then
+//! the real worker loop sweeps the same rows again. The clock stands still for
+//! both. [`Job::goes`] says what has to go, without asking PostgreSQL.
+//!
+//! Needs the Go oracle and a PostgreSQL server, where Go creates the database:
+//!
+//! ```sh
+//! go test -tags integration -c -o /tmp/cleanuporacle ./internal/queue/server
+//! BITMAGNET_CLEANUP_ORACLE=/tmp/cleanuporacle POSTGRES_DSN=postgres://... \
+//!   cargo test -p bitmagnet-live-parity --test cleanup_parity -- --ignored
+//! ```
+
+use std::cmp::max;
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::ops::ControlFlow;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use bitmagnet_live_parity::oracle::GoProcess;
+use bitmagnet_queue::worker::{work, Pace, QueueWork, WorkerCounts};
+use bitmagnet_queue::{Claim, Cleanup, DequeuedJob, JobVerdict, PROCESS_TORRENT_BATCH};
+use ephyra::prelude::*;
+use ephyra::TestResult;
+use prometheus::Registry;
+use sqlx::postgres::types::PgInterval;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgConnection, PgPool, Row as _};
+use tokio::runtime::Runtime;
+
+const SECOND: i64 = 1_000_000;
+const DAY: i64 = 24 * 60 * 60 * SECOND;
+const YEAR: i64 = 365 * DAY;
+
+/// When a job ran, or could have, in microseconds from now. In this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Time {
+    /// PostgreSQL's `-infinity`.
+    Never,
+    At(i64),
+    /// PostgreSQL's `infinity`.
+    AtLast,
+}
+
+/// PostgreSQL's `interval`. It has 30 days in a month and 24 hours in a day
+/// where it compares two of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Kept {
+    months: i32,
+    days: i32,
+    microseconds: i64,
+}
+
+const fn kept(months: i32, days: i32, microseconds: i64) -> Kept {
+    Kept {
+        months,
+        days,
+        microseconds,
+    }
+}
+
+impl Kept {
+    fn microseconds(self) -> i128 {
+        let days = i128::from(self.months) * 30 + i128::from(self.days);
+        days * i128::from(DAY) + i128::from(self.microseconds)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Job {
+    status: &'static str,
+    created_at: Time,
+    run_after: Time,
+    ran_at: Option<Time>,
+    kept: Kept,
+    /// Somebody has it locked during the first sweep.
+    locked: bool,
+    /// There are so many jobs like this.
+    times: i32,
+}
+
+impl Job {
+    /// From when it is kept.
+    fn finished_at(&self) -> Time {
+        self.ran_at.unwrap_or(max(self.run_after, self.created_at))
+    }
+
+    /// For how long its time has been up, in microseconds. Below 0 it is not.
+    fn overdue(&self) -> Option<i128> {
+        let is_finished = matches!(self.status, "processed" | "failed");
+        match self.finished_at() {
+            Time::At(at) if is_finished => Some(-i128::from(at) - self.kept.microseconds()),
+            _ => None,
+        }
+    }
+
+    fn goes(&self) -> bool {
+        self.overdue().is_some_and(|overdue| overdue > 0)
+    }
+}
+
+const DURATIONS: &[(u32, Kept)] = &[
+    // What the producers use.
+    (4, kept(0, 0, 7 * DAY)),
+    (4, kept(0, 7, 0)),
+    (2, kept(0, 0, 0)),
+    (2, kept(0, 0, 1)),
+    (2, kept(0, 0, 3600 * SECOND)),
+    (2, kept(1, 0, 0)),
+    (1, kept(1, -1, 5)),
+    (1, kept(0, 0, -SECOND)),
+    (1, kept(-2, 0, 0)),
+    // Up to after PostgreSQL's last date, and before its first one.
+    (1, kept(12 * 300_000, 0, 0)),
+    (1, kept(i32::MAX - 1, i32::MAX, i64::MAX)),
+    (1, kept(i32::MIN + 1, i32::MIN, i64::MIN)),
+];
+
+fn time(g: &mut Source) -> Time {
+    match g.int(0..12) {
+        0 => Time::Never,
+        1 => Time::AtLast,
+        2 => Time::At(-6_700 * YEAR),
+        3 => Time::At(290_000 * YEAR),
+        4..8 => Time::At(-g.int(0..=30 * DAY)),
+        _ => Time::At(g.int(-DAY..=DAY)),
+    }
+}
+
+fn job(g: &mut Source) -> Job {
+    let kept = *g.weighted(DURATIONS);
+    let mut job = Job {
+        status: g.pick(&[
+            "pending",
+            "retry",
+            "processed",
+            "processed",
+            "failed",
+            "failed",
+        ]),
+        created_at: time(g),
+        run_after: time(g),
+        ran_at: g.bool_with(0.7).then(|| time(g)),
+        kept,
+        locked: g.bool_with(0.15),
+        times: *g.weighted(&[(120, 1), (1, 999), (1, 1_000), (1, 1_001), (1, 2_000)]),
+    };
+    if g.bool_with(0.6) {
+        // Close to when its time is up, if PostgreSQL has a date for that.
+        let off = *g.pick(&[-SECOND, -1, 0, 0, 1, SECOND]);
+        let at = i128::from(off) - kept.microseconds();
+        if let Some(at) = i64::try_from(at)
+            .ok()
+            .filter(|at| (-6_700 * YEAR..290_000 * YEAR).contains(at))
+        {
+            if job.ran_at.is_some() {
+                job.ran_at = Some(Time::At(at));
+            } else if g.bool() {
+                job.run_after = Time::At(at);
+                job.created_at = Time::At(at - g.int(0..=DAY));
+            } else {
+                job.created_at = Time::At(at);
+                job.run_after = Time::At(at - g.int(0..=DAY));
+            }
+        }
+    }
+    job
+}
+
+fn jobs(g: &mut Source) -> Vec<Job> {
+    (0..g.int(1..=8)).map(|_| job(g)).collect()
+}
+
+/// Fewer jobs first, and then plainer ones.
+fn shrink_jobs(
+    jobs: &[Job],
+    visit: &mut dyn FnMut(Vec<Job>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    for at in 0..jobs.len() {
+        let mut fewer = jobs.to_vec();
+        fewer.remove(at);
+        visit(fewer)?;
+    }
+    for at in 0..jobs.len() {
+        let plain = |change: &dyn Fn(&mut Job)| {
+            let mut plainer = jobs.to_vec();
+            change(&mut plainer[at]);
+            plainer
+        };
+        for plainer in [
+            plain(&|job| job.times = 1),
+            plain(&|job| job.times = job.times.min(1_001)),
+            plain(&|job| job.locked = false),
+            plain(&|job| job.status = "processed"),
+            plain(&|job| job.kept = kept(0, 0, SECOND)),
+            plain(&|job| job.created_at = Time::At(-2 * SECOND)),
+            plain(&|job| job.run_after = Time::At(-2 * SECOND)),
+            plain(&|job| job.ran_at = Some(Time::At(-2 * SECOND))),
+        ] {
+            if plainer != *jobs {
+                visit(plainer)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// How many of each job are left.
+type Left = BTreeMap<i32, i64>;
+
+/// What a sweep of the Rust worker says about itself.
+#[derive(Debug)]
+struct Said {
+    deleted: f64,
+    oldest_overdue: f64,
+    failures: f64,
+}
+
+struct Sides {
+    runtime: Runtime,
+    go: Mutex<GoProcess>,
+    db: PgPool,
+    /// The definition of Rust's function, with the clock that stands still.
+    sweep: String,
+}
+
+/// An idle worker: the generated jobs are in no queue that it knows.
+struct Idle;
+
+impl QueueWork for Idle {
+    type FlushError = Infallible;
+
+    fn claim(&self) -> Claim<'_> {
+        Claim::Next(PROCESS_TORRENT_BATCH)
+    }
+
+    async fn handle(&self, job: DequeuedJob) -> JobVerdict {
+        unreachable!("{job:?} is in the batch queue")
+    }
+}
+
+const PACE: Pace = Pace {
+    check_interval: Duration::from_secs(3600),
+    check_jitter: Duration::ZERO,
+    job_timeout: Duration::from_secs(1),
+    // A batch may take half of it.
+    stop_grace: Duration::from_secs(4),
+    flush_every: None,
+    flush_timeout: Duration::ZERO,
+};
+
+fn value(registry: &Registry, name: &str) -> f64 {
+    let family = registry.gather().into_iter().find(|f| f.name() == name);
+    let metrics = family.unwrap_or_else(|| panic!("no metric {name}"));
+    (metrics.get_metric().iter())
+        .map(|metric| metric.get_gauge().value() + metric.get_counter().value())
+        .sum()
+}
+
+fn changed(sweep: &str, from: &str, to: &str) -> String {
+    assert!(sweep.contains(from), "{from:?} in {sweep}");
+    sweep.replace(from, to)
+}
+
+impl Sides {
+    fn start() -> Self {
+        let runtime = Runtime::new().expect("a runtime");
+        let mut go = GoProcess::start(
+            "BITMAGNET_CLEANUP_ORACLE",
+            "-tags integration ./internal/queue/server",
+            "TestCleanupOracle",
+            ("BITMAGNET_CLEANUP_ORACLE_SERVE", "1"),
+        )
+        .expect("start the Go oracle");
+        let url: String = go.read().expect("the database");
+        let connecting = PgPoolOptions::new().max_connections(3).connect(&url);
+        let db = runtime.block_on(connecting).expect("connect");
+        let sweep: String = runtime.block_on(async {
+            // The statement has its snapshot when it first looks at the clock. A test can
+            // hold it there.
+            sqlx::raw_sql(
+                "CREATE SCHEMA clock; \
+                 CREATE FUNCTION clock.now() RETURNS timestamptz LANGUAGE plpgsql STABLE AS $$ \
+                 BEGIN \
+                   PERFORM pg_catalog.pg_advisory_xact_lock_shared(33); \
+                   RETURN timestamptz '2028-02-29 01:30:00.000005+00'; \
+                 END $$",
+            )
+            .execute(&db)
+            .await
+            .expect("stop the clock");
+            sqlx::query_scalar(
+                "SELECT pg_get_functiondef('public.queue_delete_overdue_jobs()'::regprocedure)",
+            )
+            .fetch_one(&db)
+            .await
+            .expect("read Rust's function")
+        });
+        let sides = Self {
+            runtime,
+            go: Mutex::new(go),
+            db,
+            sweep: changed(&sweep, "pg_catalog.now()", "clock.now()"),
+        };
+        sides.define(&sides.sweep);
+        sides
+    }
+
+    /// Rust's function is this from now on.
+    fn define(&self, sweep: &str) {
+        let sweep = sqlx::raw_sql(sqlx::AssertSqlSafe(sweep.to_owned()));
+        self.runtime
+            .block_on(sweep.execute(&self.db))
+            .expect("change Rust's function");
+    }
+
+    async fn fill(&self, jobs: &[Job]) {
+        sqlx::query("TRUNCATE queue_jobs")
+            .execute(&self.db)
+            .await
+            .expect("empty the queue");
+        let interval = |microseconds| PgInterval {
+            months: 0,
+            days: 0,
+            microseconds,
+        };
+        for (number, job) in (0_i32..).zip(jobs) {
+            // An infinite time and an offset from now. One of the two is null.
+            let time = |time| match time {
+                Time::Never => (Some("-infinity"), None),
+                Time::AtLast => (Some("infinity"), None),
+                Time::At(at) => (None, Some(interval(at))),
+            };
+            let (created, run) = (time(job.created_at), time(job.run_after));
+            let ran = job.ran_at.map_or((None, None), time);
+            sqlx::query(
+                "INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, \
+                   created_at, run_after, ran_at, archival_duration) \
+                 SELECT $1 || '/' || copy, $1 || '/' || copy, 'cleanup_parity', \
+                   $2::queue_job_status, '{}', \
+                   coalesce($3::timestamptz, clock.now() + $4), \
+                   coalesce($5::timestamptz, clock.now() + $6), \
+                   coalesce($7::timestamptz, clock.now() + $8), $9 \
+                 FROM generate_series(1, $10) AS copy",
+            )
+            .bind(number.to_string())
+            .bind(job.status)
+            .bind(created.0)
+            .bind(created.1)
+            .bind(run.0)
+            .bind(run.1)
+            .bind(ran.0)
+            .bind(ran.1)
+            .bind(PgInterval {
+                months: job.kept.months,
+                days: job.kept.days,
+                microseconds: job.kept.microseconds,
+            })
+            .bind(job.times)
+            .execute(&self.db)
+            .await
+            .unwrap_or_else(|error| panic!("add {job:?}: {error}"));
+        }
+    }
+
+    async fn left(&self) -> Left {
+        sqlx::query(
+            "SELECT split_part(id, '/', 1)::integer AS number, count(*) AS count \
+             FROM queue_jobs GROUP BY 1",
+        )
+        .fetch_all(&self.db)
+        .await
+        .expect("read the queue")
+        .into_iter()
+        .map(|row| (row.get("number"), row.get("count")))
+        .collect()
+    }
+
+    /// Two sweeps of one side: the first while somebody has locked some of the
+    /// jobs, and the second once these are free. Returns what each left.
+    fn sweep_twice(&self, jobs: &[Job], sweep: &dyn Fn()) -> [Left; 2] {
+        self.runtime.block_on(self.fill(jobs));
+        let locked: Vec<String> = (0..)
+            .zip(jobs)
+            .filter(|(_, job)| job.locked)
+            .map(|(number, _): (i32, _)| number.to_string())
+            .collect();
+        let lock = self.runtime.block_on(async {
+            let mut lock = self.db.begin().await.expect("begin");
+            sqlx::query(
+                "SELECT FROM queue_jobs WHERE split_part(id, '/', 1) = ANY ($1) FOR UPDATE",
+            )
+            .bind(&locked)
+            .execute(&mut *lock)
+            .await
+            .expect("lock some jobs");
+            lock
+        });
+        sweep();
+        let first = self.runtime.block_on(async {
+            let left = self.left().await;
+            lock.rollback().await.expect("let go of the locks");
+            left
+        });
+        sweep();
+        [first, self.runtime.block_on(self.left())]
+    }
+
+    fn go_sweeps(&self) -> Option<String> {
+        let mut go = self.go.lock().expect("the Go oracle failed earlier");
+        go.ask("sweep").expect("a sweep of Go's cleaner")
+    }
+
+    /// The worker loop with the cleanup, until its first sweep is over.
+    fn rust_sweeps(&self) -> Said {
+        let registry = Registry::new();
+        let cleanup = Cleanup::register(&registry).expect("the cleanup's metrics");
+        let counts = WorkerCounts::register(&registry, "idle").expect("the loop's metrics");
+        let value = |name: &str| value(&registry, &format!("bitmagnet_queue_cleanup_{name}"));
+        let ended = async {
+            while value("last_success_timestamp_seconds") + value("failures_total") == 0.0 {
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+        };
+        self.runtime.block_on(async {
+            let stopped = work(&self.db, &Idle, &PACE, &counts, Some(&cleanup), ended).await;
+            assert_eq!(stopped.dropped, None);
+        });
+        Said {
+            deleted: value("deleted_jobs_total"),
+            oldest_overdue: value("oldest_overdue_seconds"),
+            failures: value("failures_total"),
+        }
+    }
+}
+
+/// What must be left if these jobs go.
+fn without(jobs: &[Job], goes: impl Fn(&Job) -> bool) -> Left {
+    (0..)
+        .zip(jobs)
+        .filter(|(_, job)| !goes(job))
+        .map(|(number, job)| (number, i64::from(job.times)))
+        .collect()
+}
+
+/// What the worker has to say about a sweep in which these jobs go: how many, and
+/// by how many seconds the first was overdue. `None` if one was kept for years.
+/// PostgreSQL has 365.25 days in a year if it is asked for seconds.
+fn has_to_say(gone: &[&Job]) -> (f64, Option<f64>) {
+    let deleted = gone.iter().map(|job| f64::from(job.times)).sum();
+    let overdue = gone
+        .iter()
+        .map(|job| job.overdue().expect("it is") as f64 / 1e6);
+    let in_years = gone.iter().any(|job| job.kept.months.abs() >= 12);
+    (deleted, (!in_years).then(|| overdue.fold(0.0, f64::max)))
+}
+
+/// What is wrong with the sweeps of the two sides, or nothing.
+fn judge(sides: &Sides, jobs: &[Job]) -> String {
+    let expected = [
+        without(jobs, |job| job.goes() && !job.locked),
+        without(jobs, Job::goes),
+    ];
+    let mut wrong = Vec::new();
+    let go = sides.sweep_twice(jobs, &|| {
+        if let Some(error) = sides.go_sweeps() {
+            println!("Go: {error}");
+        }
+    });
+    if go != expected {
+        wrong.push(format!("Go left {go:?}, not {expected:?}"));
+    }
+    let said = Mutex::new(Vec::new());
+    let rust = sides.sweep_twice(jobs, &|| said.lock().unwrap().push(sides.rust_sweeps()));
+    if rust != expected {
+        wrong.push(format!("Rust left {rust:?}, not {expected:?}"));
+    }
+    for (said, locked) in said.into_inner().unwrap().iter().zip([false, true]) {
+        let gone: Vec<&Job> = (jobs.iter())
+            .filter(|job| job.goes() && job.locked == locked)
+            .collect();
+        let (deleted, oldest) = has_to_say(&gone);
+        let is_oldest = |oldest: f64| (said.oldest_overdue - oldest).abs() <= oldest * 1e-9;
+        let is_right = said.failures == 0.0 && said.deleted == deleted;
+        if !is_right || !oldest.is_none_or(is_oldest) {
+            wrong.push(format!("Rust said {said:?}, not {deleted}, {oldest:?}"));
+        }
+    }
+    wrong.join("\n")
+}
+
+/// What the jobs of a run have to include often enough.
+fn describe(jobs: &[Job]) {
+    let any = |is: &dyn Fn(&Job) -> bool| jobs.iter().any(is);
+    let all: i32 = jobs.iter().filter(|j| j.goes()).map(|j| j.times).sum();
+    classify(any(&Job::goes), "a job goes");
+    classify(any(&|j| j.overdue() == Some(0)), "due right now");
+    classify(any(&|j| j.overdue() == Some(1)), "a microsecond overdue");
+    classify(any(&|j| j.overdue() == Some(-1)), "a microsecond early");
+    let is_undated = |j: &Job| j.ran_at.is_none();
+    classify(any(&|j| is_undated(j) && j.goes()), "undated, and goes");
+    let stays = |j: &Job| j.overdue().is_some_and(|overdue| overdue <= 0);
+    classify(any(&|j| is_undated(j) && stays(j)), "undated, and stays");
+    classify(
+        any(&|j| {
+            let waits = Job {
+                status: "processed",
+                ..j.clone()
+            };
+            matches!(j.status, "pending" | "retry") && waits.goes()
+        }),
+        "waits, as old as one that goes",
+    );
+    let is_finished = |j: &Job| matches!(j.status, "processed" | "failed");
+    let is_endless = |j: &Job| !matches!(j.finished_at(), Time::At(_));
+    classify(any(&|j| is_finished(j) && is_endless(j)), "no real time");
+    classify(any(&|j| j.goes() && j.locked), "goes only once it is free");
+    classify(any(&|j| j.goes() && j.kept.months > 0), "kept for months");
+    classify(
+        any(&|j| is_finished(j) && j.kept.months > 3_000_000),
+        "kept for longer than time",
+    );
+    classify(all == 1_000, "exactly a batch");
+    classify(all > 1_000, "more than a batch");
+}
+
+/// Each with the share of runs in 1,000 that must have it.
+const REACHED: &[(&str, u64)] = &[
+    ("a job goes", 100),
+    ("due right now", 50),
+    ("a microsecond overdue", 50),
+    ("a microsecond early", 50),
+    ("undated, and goes", 50),
+    ("undated, and stays", 50),
+    ("waits, as old as one that goes", 50),
+    ("no real time", 50),
+    ("goes only once it is free", 50),
+    ("kept for months", 50),
+    ("kept for longer than time", 50),
+    ("exactly a batch", 1),
+    ("more than a batch", 10),
+];
+
+#[test]
+#[ignore = "needs BITMAGNET_CLEANUP_ORACLE and POSTGRES_DSN"]
+fn go_and_the_worker_delete_the_same_jobs() {
+    let sides = Sides::start();
+    let config = Config::default()
+        .name("cleanup_parity")
+        .seed(20_261_224)
+        .tests(600)
+        .no_regressions();
+    let report = check(
+        &config,
+        jobs.with_shrink(|jobs: &Vec<Job>, visit| shrink_jobs(jobs, visit)),
+        |jobs: Vec<Job>| {
+            describe(&jobs);
+            let wrong = judge(&sides, &jobs);
+            TestResult::check(wrong.is_empty(), wrong)
+        },
+    );
+    println!("{report}");
+    report.assert_passed();
+    for (label, share) in REACHED {
+        let seen = report.labels.get(*label).copied().unwrap_or_default();
+        assert!(seen * 1_000 >= report.tests * share, "{label}: {seen} runs");
+    }
+}
+
+/// What was true when a sweep began does not count, but what is true when it
+/// deletes a job.
+#[test]
+#[ignore = "needs BITMAGNET_CLEANUP_ORACLE and POSTGRES_DSN"]
+fn a_job_that_changes_during_a_sweep_is_looked_at_again() {
+    let sides = Sides::start();
+    let overdue = Job {
+        status: "processed",
+        created_at: Time::At(-DAY),
+        run_after: Time::At(-DAY),
+        ran_at: Some(Time::At(-DAY)),
+        kept: kept(0, 0, SECOND),
+        locked: false,
+        times: 1,
+    };
+    let waiting = Job {
+        status: "pending",
+        ..overdue.clone()
+    };
+    let jobs = [overdue.clone(), overdue.clone(), overdue, waiting];
+    let go = || assert_eq!(sides.go_sweeps(), None);
+    let rust = || assert_eq!(sides.rust_sweeps().failures, 0.0);
+    let block_on = |sql: &'static str, by: &mut PgConnection| {
+        let ran = sides.runtime.block_on(sqlx::raw_sql(sql).execute(by));
+        ran.unwrap_or_else(|error| panic!("{sql}: {error}"));
+    };
+    for (side, sweep) in [("Go", &go as &(dyn Fn() + Sync)), ("Rust", &rust)] {
+        sides.runtime.block_on(sides.fill(&jobs));
+        let connecting = sides.runtime.block_on(sides.db.acquire());
+        let mut other = connecting.expect("a connection").detach();
+        block_on("SELECT pg_advisory_lock(33)", &mut other);
+        std::thread::scope(|scope| {
+            let sweep = scope.spawn(sweep);
+            block_on(
+                "DO $$ BEGIN \
+                   WHILE NOT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted) LOOP \
+                     PERFORM pg_sleep(0.001); \
+                   END LOOP; \
+                 END $$; \
+                 UPDATE queue_jobs SET status = 'retry' WHERE id = '1/1'; \
+                 UPDATE queue_jobs SET archival_duration = '7 days' WHERE id = '2/1'; \
+                 UPDATE queue_jobs SET status = 'failed' WHERE id = '3/1'; \
+                 INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, created_at, run_after) \
+                   SELECT '4/1', fingerprint, queue, 'pending', '{}', now(), now() \
+                   FROM queue_jobs WHERE id = '0/1'",
+                &mut other,
+            );
+            // By now that is committed.
+            block_on("SELECT pg_advisory_unlock(33)", &mut other);
+            sweep.join().expect("the sweep ends");
+        });
+        // Job 3 was no finished one when the sweep began, so the next one gets it.
+        let left = sides.runtime.block_on(sides.left());
+        assert_eq!(left, Left::from([(1, 1), (2, 1), (3, 1), (4, 1)]), "{side}");
+        sweep();
+        let left = sides.runtime.block_on(sides.left());
+        assert_eq!(left, Left::from([(1, 1), (2, 1), (4, 1)]), "{side}");
+    }
+}
+
+/// Rust's function with one thing wrong each. The same jobs have to show it.
+#[test]
+#[ignore = "needs BITMAGNET_CLEANUP_ORACLE and POSTGRES_DSN"]
+fn a_wrong_cleanup_is_noticed() {
+    const UNDATED: &str = "COALESCE(job.ran_at, GREATEST(job.run_after, job.created_at))";
+    let sides = Sides::start();
+    for (mistake, from, to) in [
+        (
+            "deletes at the cutoff",
+            "> job.archival_duration",
+            ">= job.archival_duration",
+        ),
+        (
+            "leaves failed jobs",
+            "IN ('processed', 'failed')",
+            "IN ('processed')",
+        ),
+        (
+            "takes jobs that wait",
+            "IN ('processed', 'failed')",
+            "IN ('processed', 'failed', 'retry')",
+        ),
+        ("leaves undated jobs", UNDATED, "job.ran_at"),
+        (
+            "does not look at run_after",
+            UNDATED,
+            "COALESCE(job.ran_at, job.created_at)",
+        ),
+        (
+            "does not look at created_at",
+            UNDATED,
+            "COALESCE(job.ran_at, job.run_after)",
+        ),
+        (
+            "trips over an endless time",
+            "AND pg_catalog.isfinite(finished.at)",
+            "",
+        ),
+        (
+            "adds to the date, as Go did",
+            "clock.now() - finished.at > job.archival_duration",
+            "finished.at + job.archival_duration < clock.now()",
+        ),
+        (
+            "waits for a lock",
+            "FOR UPDATE OF job SKIP LOCKED",
+            "FOR UPDATE OF job",
+        ),
+        ("stops after a batch", "pg_catalog.count(*) = 1000", "false"),
+        ("deletes nothing", "LIMIT 1000", "LIMIT 0"),
+    ] {
+        sides.define(&changed(&sides.sweep, from, to));
+        let noticed = (0..600).find(|seed| {
+            let wrong = judge(&sides, &jobs(&mut Source::new(*seed, 100)));
+            assert!(!wrong.contains("Go left"), "{wrong}");
+            !wrong.is_empty()
+        });
+        let run = noticed.unwrap_or_else(|| panic!("nothing shows that Rust {mistake}"));
+        println!("Rust {mistake}: seen in run {run}");
+    }
+}
