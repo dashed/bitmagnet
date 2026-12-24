@@ -244,6 +244,11 @@ jobs:
           cargo test -p bitmagnet-search-query --test phase2_parity_pg -- --ignored
       - name: Check that the committed fixtures are what Go finds
         run: git diff --exit-code -- ../testdata/parity/searchquery
+      - name: Search where a day, a week, a month and a year begin
+        run: |
+          (cd .. && go test -tags integration -count=1 ./internal/database/search \
+            -run '^TestPeriodsMeetInPostgreSQL$')
+          cargo test -p bitmagnet-search-query --test time_frames_pg -- --ignored
       - name: Fill the indexes and a Parquet delta from that database
         run: |
           cargo test -p bitmagnet-search --bin backfill --bin bitmagnet-pathsearch-backfill -- \

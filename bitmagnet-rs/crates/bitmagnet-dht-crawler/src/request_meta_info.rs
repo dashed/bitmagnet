@@ -14,6 +14,7 @@ use bitmagnet_dht::Id20;
 use bitmagnet_metainfo::{check_default_banning, Info, ParsedInfo};
 use tokio::task::{JoinError, JoinSet};
 
+use crate::search::Search;
 use crate::{
     DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtRequestMetaInfoReceiver,
@@ -147,6 +148,9 @@ struct DhtRequestMetaInfoWorkerStatsInner {
     peer_occurrences_skipped: AtomicU64,
     empty_peers_dropped: AtomicU64,
     all_peers_failed: AtomicU64,
+    stopped: AtomicU64,
+    stopped_peer_occurrences: AtomicU64,
+    stopped_request_attempts: AtomicU64,
     allowed: AtomicU64,
     banned: AtomicU64,
     block_calls_started: AtomicU64,
@@ -180,6 +184,10 @@ pub struct DhtRequestMetaInfoWorkerStatsHandle {
 /// `banned = block_calls_started = block_succeeded + block_failed_ignored`, and
 /// `allowed = persist_queued + persist_closed_dropped`.
 ///
+/// Once the crawler has stopped, `stopped` adds to `tasks_completed` in the
+/// first equation, `stopped_peer_occurrences` to `peer_occurrences`, and
+/// `stopped_request_attempts` to `request_attempts_started`.
+///
 /// After shutdown, `dequeued = tasks_completed + shutdown_tasks_cancelled`,
 /// `tasks_completed` retains its normal classification equation,
 /// `peer_occurrences = request_attempts_failed +
@@ -205,6 +213,12 @@ pub struct DhtRequestMetaInfoWorkerStats {
     pub peer_occurrences_skipped: u64,
     pub empty_peers_dropped: u64,
     pub all_peers_failed: u64,
+    /// Requests that were given up because the crawler stopped.
+    pub stopped: u64,
+    /// The peers of those that had not failed yet.
+    pub stopped_peer_occurrences: u64,
+    /// The attempts that were running then.
+    pub stopped_request_attempts: u64,
     pub allowed: u64,
     pub banned: u64,
     pub block_calls_started: u64,
@@ -236,6 +250,9 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
             peer_occurrences_skipped: inner.peer_occurrences_skipped.load(Ordering::Relaxed),
             empty_peers_dropped: inner.empty_peers_dropped.load(Ordering::Relaxed),
             all_peers_failed: inner.all_peers_failed.load(Ordering::Relaxed),
+            stopped: inner.stopped.load(Ordering::Relaxed),
+            stopped_peer_occurrences: inner.stopped_peer_occurrences.load(Ordering::Relaxed),
+            stopped_request_attempts: inner.stopped_request_attempts.load(Ordering::Relaxed),
             allowed: inner.allowed.load(Ordering::Relaxed),
             banned: inner.banned.load(Ordering::Relaxed),
             block_calls_started: inner.block_calls_started.load(Ordering::Relaxed),
@@ -277,6 +294,7 @@ pub struct DhtRequestMetaInfoWorker {
     checker: Arc<dyn DhtMetaInfoBanningChecker>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
     config: DhtRequestMetaInfoWorkerConfig,
+    search: Search,
     tasks: JoinSet<()>,
     stats: DhtRequestMetaInfoWorkerStatsHandle,
     shutdown_in_progress: Arc<AtomicBool>,
@@ -338,6 +356,7 @@ impl DhtRequestMetaInfoWorker {
                 checker,
                 blocker,
                 config,
+                search: Search::without_end(),
                 tasks: JoinSet::new(),
                 stats: stats.clone(),
                 shutdown_in_progress: Arc::new(AtomicBool::new(false)),
@@ -348,6 +367,12 @@ impl DhtRequestMetaInfoWorker {
             },
             stats,
         )
+    }
+
+    /// Asks peers only as long as `search` lasts.
+    pub(crate) fn searching(mut self, search: Search) -> Self {
+        self.search = search;
+        self
     }
 
     /// Run until route EOF or caller shutdown.
@@ -417,6 +442,7 @@ impl DhtRequestMetaInfoWorker {
         let blocker = Arc::clone(&self.blocker);
         let persist_torrent = self.persist_torrent.clone();
         self.tasks.spawn(finish_request_meta_info_work(
+            self.search.clone(),
             request,
             persist_torrent,
             requester,
@@ -535,6 +561,17 @@ impl RequestMetaInfoAttemptObserver for TaskGuard {
 }
 
 impl TaskGuard {
+    fn stopped(&mut self) {
+        let inner = &self.stats.inner;
+        increment_saturating(&inner.stopped);
+        add_saturating(&inner.stopped_peer_occurrences, self.remaining_peers);
+        add_saturating(
+            &inner.stopped_request_attempts,
+            usize::from(self.request_inflight),
+        );
+        self.completed = true;
+    }
+
     fn block_started(&mut self) {
         self.block_inflight = true;
         increment_saturating(&self.stats.inner.block_calls_started);
@@ -594,6 +631,7 @@ impl Drop for TaskGuard {
 }
 
 async fn finish_request_meta_info_work(
+    search: Search,
     request: DhtMetaInfoRequest,
     persist_torrent: DhtPersistTorrentInput,
     requester: Arc<dyn DhtMetaInfoRequester>,
@@ -607,14 +645,17 @@ async fn finish_request_meta_info_work(
         return;
     }
 
-    let meta_info = match request_first_meta_info(
+    let question = request_first_meta_info(
         requester.as_ref(),
         request.info_hash,
         &request.peers,
         &mut guard,
-    )
-    .await
-    {
+    );
+    let Some(answer) = search.ask(question).await else {
+        guard.stopped();
+        return;
+    };
+    let meta_info = match answer {
         Ok(meta_info) => meta_info,
         Err(failures) => {
             debug_assert!(!failures.errors().is_empty());
