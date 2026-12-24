@@ -116,6 +116,34 @@ fn what_a_command_named_survives_a_power_cut() {
     }));
 }
 
+/// A power cut right after each rename, which the disk may have kept. It catches a program that
+/// syncs the contents of a new file only after its rename: the name then leads to an empty file.
+/// Once the command has ended, that sync is done too, and nothing is wrong any more.
+#[test]
+#[ignore = "requires BITMAGNET_PARQUET_TEST_DATABASE_URL, a migrated database"]
+fn a_rename_that_the_disk_kept_leads_to_whole_files() {
+    block_on(World::with_database(async |database| {
+        for arguments in [COMPACT, DELTA, SEAL, FOLD, MERGE_BASE] {
+            let mut world = World::new(&database).await?;
+            with_two_segments(&mut world).await?;
+            world.put(3, 4).await?;
+            let (program, mut stop) = world.start(arguments, 4)?;
+            let mut renames = 0;
+            while let Some(at) = go_to(&program, stop, |op| matches!(op, Op::Rename(..)))? {
+                // The rename is done, and nothing after it.
+                stop = program.run()?;
+                world
+                    .check()
+                    .await
+                    .with_context(|| format!("{arguments:?}, {at:?}"))?;
+                renames += 1;
+            }
+            ensure!(renames > 1, "{arguments:?} made {renames} renames");
+        }
+        Ok(())
+    }));
+}
+
 /// Every sync and every rename fails once. A run went on after most of the syncs.
 #[test]
 #[ignore = "requires BITMAGNET_PARQUET_TEST_DATABASE_URL, a migrated database"]
