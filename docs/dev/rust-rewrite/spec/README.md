@@ -936,13 +936,14 @@ Go is right here by definition, with two exceptions (`Answer::allows`):
 - For an `imdbid` that is no UTF-8, Rust answers that there is nothing. Go hands the bytes to
   PostgreSQL, which refuses them, and answers with status 500. No torrent has such an id.
 
-A request to Go with a broken escape in its path never reaches the feed: Go's HTTP server answers with
-status 400, and Rust with 404. No such path is generated.
+A broken escape in the path is not compared. Go's HTTP server answers it with status 400, before the
+feed sees it. Rust reads it as text: it answers 404 if it stands in the name of the profile, and ignores
+it after that. No client writes such a path.
 
 The characters are compared once more without Go. A strict XML parser reads back every character that
 Rust has, and 5000 generated feeds with a text in each place that can have one (`bitmagnet-torznab`,
-`xml.rs` and `xml/writer.rs`). No other module can reach the output of the writer, so that a text gets
-into a feed only through its `escape`.
+`xml.rs` and `xml/writer.rs`). What is sent as XML is a `Document`, which only the writer makes, and
+no other module can reach its output. So a text gets into an answer only through `escape`.
 
 ```sh
 go test -tags integration -c -o /tmp/feedoracle ./internal/torznab

@@ -407,6 +407,17 @@ mod tests {
         assert_eq!(body, b"profile not found: missing\n");
     }
 
+    /// Go's HTTP server answers such a path with 400, before the feed sees it.
+    #[tokio::test]
+    async fn a_broken_escape_in_a_path_is_text() {
+        let (status, _, body) = get("/torznab/%zz/api?t=caps", Arc::new(FailingClient)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, b"profile not found: %zz\n");
+
+        let (status, _, _) = get("/torznab/api/%zz?t=caps", Arc::new(FailingClient)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn backend_errors_are_plain_text_500() {
         let (status, headers, body) = get("/torznab/?t=search", Arc::new(FailingClient)).await;
