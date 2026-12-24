@@ -5,6 +5,7 @@
     campaigns.py charts          everystate, on every configuration of every chart
     campaigns.py traces [DIR]    spock trace, on the runs that worker_pg recorded in SPOCK_TRACE_DIR
     campaigns.py drivers         spock test, which drives the real workers (needs POSTGRES_DSN)
+    campaigns.py theorems        lake build, and the axioms of each theorem in bitmagnet-lean
 
 Each compares the lines of its own kind. In CI, `start DIR` comes first and prints the variables
 that make a job keep in DIR what it ran. `verdict` comes last and compares the job's whole section.
@@ -15,7 +16,7 @@ There, `drivers` leaves out what the list gives to another job.
                                  records are in DIR/JOB
 
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
-has no line, ran twice or gave no verdict. SPOCK and EVERYSTATE name the binaries.
+has no line, ran twice or gave no verdict. SPOCK, EVERYSTATE and LAKE name the binaries.
 """
 
 import json
@@ -31,6 +32,8 @@ SPEC = Path(__file__).resolve().parent
 LIST = SPEC / "campaigns.txt"
 SPOCK = os.environ.get("SPOCK", "spock")
 EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
+LEAN = SPEC.parents[3] / "bitmagnet-lean"
+LAKE = os.environ.get("LAKE", "lake")
 
 
 class NoVerdict(Exception):
@@ -114,6 +117,18 @@ def from_ephyra(text):
         if report["status"] not in ("Passed", "Failed"):
             ended = f"error {report['status']} after {report['tests']} tests"
         yield f"generated {report['name']}", ended, details
+
+
+def from_lean(text):
+    """A theorem ends with the axioms that its proof rests on."""
+    for report in map(json.loads, text.splitlines()):
+        ended = ", ".join(report["axioms"]) or "no axioms"
+        # These are never a good end, whatever the list says: `sorry` and `native_decide` are axioms.
+        if other := set(report["axioms"]) - {"propext", "Classical.choice", "Quot.sound"}:
+            ended = f"error: rests on {', '.join(sorted(other))}"
+        elif report["replaced"]:
+            ended = "error: the program runs other code than the proofs are about"
+        yield f"{'theorem' if report['theorem'] else 'definition'} {report['name']}", ended, ""
 
 
 def from_test_binary(name, text):
@@ -241,6 +256,17 @@ def drivers():
         raise NoVerdict("; ".join(broken))
 
 
+def theorems():
+    yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=LEAN).strip(), ""
+    # `--wfail`, because a proof with `sorry` in it is only a warning.
+    if subprocess.run([LAKE, "build", "--wfail"], cwd=LEAN).returncode != 0:
+        raise NoVerdict("`lake build` failed")
+    modules = [".".join(file.relative_to(LEAN).with_suffix("").parts)
+               for file in LEAN.glob("Bitmagnet/**/*.lean")]
+    report = run(LAKE, "env", "lean", "--run", "Theorems.lean", *modules, cwd=LEAN)
+    yield from sorted(from_lean(report))
+
+
 # The list, and the comparison.
 
 
@@ -289,7 +315,7 @@ def compare(job, wanted, results, broken=()):
         elif ended != wanted[campaign]:
             other.append(f"WRONG END   {campaign}: `{ended}`, not `{wanted[campaign]}`")
         else:
-            good = re.match(r"ok|matches|passed|\d", ended)
+            good = campaign.startswith("theorem ") or re.match(r"ok|matches|passed|\d", ended)
             group = "Known limits" if "known_limit_" in campaign else (
                 "Holds" if good else "Refused, as it must be")
             table[group].append(f"  {campaign}  {ended}" + (f"  ({details})" if details else ""))
@@ -418,6 +444,7 @@ KINDS = {
     "charts": (charts, "chart"),
     "traces": (traces, "trace"),
     "drivers": (drivers, "driver"),
+    "theorems": (theorems, "theorem"),
 }
 
 
