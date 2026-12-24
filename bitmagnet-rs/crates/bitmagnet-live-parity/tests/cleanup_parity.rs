@@ -573,7 +573,8 @@ fn go_and_the_worker_delete_the_same_jobs() {
 }
 
 /// What was true when a sweep began does not count, but what is true when it
-/// deletes a job.
+/// deletes a job. The sweep has its snapshot, and has locked nothing yet, when
+/// somebody puts a job back in the queue and commits.
 #[test]
 #[ignore = "needs BITMAGNET_CLEANUP_ORACLE and POSTGRES_DSN"]
 fn a_job_that_changes_during_a_sweep_is_looked_at_again() {
@@ -598,7 +599,7 @@ fn a_job_that_changes_during_a_sweep_is_looked_at_again() {
         let ran = sides.runtime.block_on(sqlx::raw_sql(sql).execute(by));
         ran.unwrap_or_else(|error| panic!("{sql}: {error}"));
     };
-    for (side, sweep) in [("Go", &go as &(dyn Fn() + Sync)), ("Rust", &rust)] {
+    let held = |sweep: &(dyn Fn() + Sync)| {
         sides.runtime.block_on(sides.fill(&jobs));
         let connecting = sides.runtime.block_on(sides.db.acquire());
         let mut other = connecting.expect("a connection").detach();
@@ -624,13 +625,19 @@ fn a_job_that_changes_during_a_sweep_is_looked_at_again() {
             block_on("SELECT pg_advisory_unlock(33)", &mut other);
             sweep.join().expect("the sweep ends");
         });
+        sides.runtime.block_on(sides.left())
+    };
+    for (side, sweep) in [("Go", &go as &(dyn Fn() + Sync)), ("Rust", &rust)] {
         // Job 3 was no finished one when the sweep began, so the next one gets it.
-        let left = sides.runtime.block_on(sides.left());
+        let left = held(sweep);
         assert_eq!(left, Left::from([(1, 1), (2, 1), (3, 1), (4, 1)]), "{side}");
         sweep();
         let left = sides.runtime.block_on(sides.left());
         assert_eq!(left, Left::from([(1, 1), (2, 1), (4, 1)]), "{side}");
     }
+    // Without the lock it does not look again, and takes a job that waits.
+    sides.define(&changed(&sides.sweep, "FOR UPDATE OF job SKIP LOCKED", ""));
+    assert_eq!(held(&rust), Left::from([(3, 1), (4, 1)]));
 }
 
 /// Rust's function with one thing wrong each. The same jobs have to show it.
