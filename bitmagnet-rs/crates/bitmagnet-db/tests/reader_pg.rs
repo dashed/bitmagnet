@@ -175,3 +175,82 @@ async fn a_read_leaves_no_settings_and_no_transaction() {
         .expect("pg_stat_activity");
     assert_eq!(state, "idle");
 }
+
+/// How many rows `query` has twice in one snapshot, with a change by somebody else between.
+async fn twice(
+    server: &mut Server,
+    limit: Duration,
+    query: &str,
+    between: &str,
+) -> Result<(usize, usize), BoundedError> {
+    let query = || sqlx::query(sqlx::AssertSqlSafe(query.to_owned()));
+    let snapshot = Reader::until(&server.pool, Instant::now() + limit)
+        .snapshot()
+        .await?;
+    let (first, snapshot) = snapshot.fetch_all(query()).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(between.to_owned()))
+        .execute(&mut server.admin)
+        .await
+        .expect("a change by somebody else");
+    let (second, snapshot) = snapshot.fetch_all(query()).await?;
+    snapshot.end().await?;
+    Ok((first.len(), second.len()))
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_snapshot_sees_one_moment() {
+    let mut server = Server::start().await;
+    let before = server.connection().await;
+    let admin = |sql: &'static str| sqlx::raw_sql(sql);
+    admin(
+        "DROP TABLE IF EXISTS reader_snapshot;
+         CREATE TABLE reader_snapshot AS SELECT generate_series(1, 3) AS number",
+    )
+    .execute(&mut server.admin)
+    .await
+    .expect("a table");
+
+    let query = "SELECT number FROM reader_snapshot";
+    let change = "DELETE FROM reader_snapshot WHERE number = 2";
+    let seen = twice(&mut server, SOON, query, change).await;
+    assert_eq!(seen.expect("a snapshot"), (3, 3));
+    assert_eq!(
+        read(server.pool.clone(), SOON, query.into()).await.unwrap(),
+        2
+    );
+    assert_eq!(server.connection().await, before);
+
+    let write = twice(&mut server, SOON, change, "SELECT 1").await;
+    assert!(matches!(write, Err(BoundedError::Database(_))), "{write:?}");
+    assert_eq!(
+        read(server.pool.clone(), SOON, query.into()).await.unwrap(),
+        2
+    );
+
+    admin("DROP TABLE reader_snapshot")
+        .execute(&mut server.admin)
+        .await
+        .expect("drop the table");
+}
+
+/// Each query ends in time, but not both, and neither does the wait for the only connection.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn the_limit_is_for_the_whole_snapshot() {
+    let mut server = Server::start().await;
+    let limit = Duration::from_millis(1_000);
+    let slow = "SELECT pg_sleep(0.7) /* snapshot */";
+    let since = Real::now();
+    let both = twice(&mut server, limit, slow, "SELECT 1").await;
+    assert!(matches!(both, Err(BoundedError::TimedOut)), "{both:?}");
+    assert!(since.elapsed() >= limit);
+    server.wait_until_running(slow, false).await;
+
+    let held = server.pool.acquire().await.expect("the only connection");
+    let since = Real::now();
+    let waited = twice(&mut server, limit, "SELECT 1", "SELECT 1").await;
+    assert!(matches!(waited, Err(BoundedError::TimedOut)), "{waited:?}");
+    assert!(since.elapsed() >= limit);
+    drop(held);
+}
