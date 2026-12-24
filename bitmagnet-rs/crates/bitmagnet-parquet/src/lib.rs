@@ -31,6 +31,8 @@ pub mod manifest;
 pub mod rollup;
 pub mod schema;
 pub mod seal;
+#[cfg(not(feature = "duckdb-sort"))]
+mod small_fold;
 pub mod verify;
 
 pub use decode::{DecodeStats, FileRow};

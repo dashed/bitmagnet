@@ -816,15 +816,7 @@ fn materialize_layers(layers: &[FoldLayer], out_dir: &Path, write_tombstones: bo
 }
 
 #[cfg(not(feature = "duckdb-sort"))]
-fn materialize_layers(
-    _layers: &[FoldLayer],
-    _out_dir: &Path,
-    _write_tombstones: bool,
-) -> Result<()> {
-    anyhow::bail!(
-        "fold and merge-base require the `duckdb-sort` feature (the default workspace build stays DuckDB-free)"
-    )
-}
+use crate::small_fold::merge as materialize_layers;
 
 fn sql_path(path: &Path) -> String {
     path.to_string_lossy().replace('\'', "''")
@@ -1379,69 +1371,55 @@ mod tests {
     }
 
     /// Write one fold input with DuckDB: (info_hash, path, size) mkv rows.
-    #[cfg(feature = "duckdb-sort")]
     fn write_fold_layer(
         dir: &Path,
         files: &[(&str, &str, u64)],
         tombstones: Option<&[&str]>,
     ) -> FoldLayer {
         fs::create_dir_all(dir).unwrap();
-        let conn = duckdb::Connection::open_in_memory().unwrap();
-        let rows: Vec<String> = files
-            .iter()
-            .enumerate()
-            .map(|(i, (ih, path, size))| format!("('{ih}', {i}, '{path}', 'mkv', {size})"))
-            .collect();
-        let values = if rows.is_empty() {
-            "SELECT NULL, NULL, NULL, NULL, NULL WHERE false".to_owned()
-        } else {
-            format!("VALUES {}", rows.join(", "))
-        };
-        let d = dir.display();
-        conn.execute_batch(&format!(
-            "CREATE TABLE f AS SELECT c0::VARCHAR AS info_hash, c1::UINTEGER AS file_index, \
-               c2::VARCHAR AS path, c3::VARCHAR AS extension, c4::UBIGINT AS size, \
-               false AS is_padding FROM ({values}) v(c0, c1, c2, c3, c4); \
-             COPY f TO '{d}/fact.parquet' (FORMAT parquet); \
-             COPY (SELECT info_hash, extension, count(*)::UBIGINT AS file_count, \
-                     sum(size)::UBIGINT AS total_size, max(size) AS max_size \
-                   FROM f GROUP BY ALL) TO '{d}/agg_torrent_ext.parquet' (FORMAT parquet);"
-        ))
-        .unwrap();
-        let tombstones = tombstones.map(|hashes| {
-            let select = if hashes.is_empty() {
-                "SELECT NULL::VARCHAR AS info_hash WHERE false".to_owned()
-            } else {
-                let t: Vec<String> = hashes.iter().map(|h| format!("('{h}')")).collect();
-                format!(
-                    "SELECT c0::VARCHAR AS info_hash FROM (VALUES {}) v(c0)",
-                    t.join(", ")
-                )
+        let mut sinks = Sinks::create(dir, SortMode::InMemory, tombstones.is_some()).unwrap();
+        for (hash, path, size) in files {
+            let file = bitmagnet_model::BlobFile {
+                index: 0,
+                path: (*path).to_owned(),
+                extension: "mkv".to_owned(),
+                size: *size,
             };
-            conn.execute_batch(&format!(
-                "COPY ({select}) TO '{d}/tombstones.parquet' (FORMAT parquet);"
-            ))
-            .unwrap();
-            dir.join("tombstones.parquet")
-        });
+            sinks.push_torrent(hash, Ok(vec![file])).unwrap();
+        }
+        for hash in tombstones.unwrap_or_default() {
+            sinks.push_deleted(hash).unwrap();
+        }
+        sinks.finish_segment(dir).unwrap();
         FoldLayer {
-            fact: dir.join("fact.parquet"),
-            agg_torrent_ext: dir.join("agg_torrent_ext.parquet"),
-            tombstones,
+            fact: dir.join(artifact::FACT),
+            agg_torrent_ext: dir.join(artifact::AGG_TORRENT_EXT),
+            tombstones: tombstones.map(|_| dir.join(artifact::TOMBSTONES)),
         }
     }
 
-    #[cfg(feature = "duckdb-sort")]
-    fn read_sorted(sql: &str) -> Vec<(String, String)> {
-        let conn = duckdb::Connection::open_in_memory().unwrap();
-        let mut stmt = conn.prepare(sql).unwrap();
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .unwrap();
-        rows.map(Result::unwrap).collect()
+    /// The columns of a file as text, sorted.
+    fn read_sorted(file: &Path, columns: &[&str]) -> Vec<Vec<String>> {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let file = fs::File::open(file).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        let mut rows = Vec::new();
+        for batch in reader.build().unwrap() {
+            let batch = batch.unwrap();
+            for row in 0..batch.num_rows() {
+                let text = |name: &&str| {
+                    let column = batch.column_by_name(name).unwrap();
+                    arrow::util::display::array_value_to_string(column, row).unwrap()
+                };
+                rows.push(columns.iter().map(text).collect());
+            }
+        }
+        rows.sort();
+        rows
     }
 
-    #[cfg(feature = "duckdb-sort")]
+    /// With both ways to merge: DuckDB's, and the small one in memory.
     #[test]
     fn merge_base_keeps_only_each_torrents_newest_layer() {
         let root = tmp("fold-e2e");
@@ -1474,31 +1452,19 @@ mod tests {
         fs::create_dir_all(&out).unwrap();
         materialize_layers(&layers, &out, true).unwrap();
 
-        let fact = read_sorted(&format!(
-            "SELECT info_hash, path FROM read_parquet('{}/fact.parquet') ORDER BY ALL",
-            out.display()
-        ));
-        let want = [("bb", "b/base.mkv"), ("cc", "c/s3.mkv"), ("dd", "d/s1.mkv")];
         assert_eq!(
-            fact,
-            want.map(|(h, p)| (h.to_owned(), p.to_owned())).to_vec()
+            read_sorted(&out.join(artifact::FACT), &["info_hash", "path"]),
+            [["bb", "b/base.mkv"], ["cc", "c/s3.mkv"], ["dd", "d/s1.mkv"]]
         );
-        let att = read_sorted(&format!(
-            "SELECT info_hash, max_size::VARCHAR FROM read_parquet('{}/agg_torrent_ext.parquet') ORDER BY ALL",
-            out.display()
-        ));
-        let want = [("bb", "20"), ("cc", "31"), ("dd", "40")];
         assert_eq!(
-            att,
-            want.map(|(h, p)| (h.to_owned(), p.to_owned())).to_vec()
+            read_sorted(&out.join(artifact::AGG_TORRENT_EXT), &["info_hash", "max_size"]),
+            [["bb", "20"], ["cc", "31"], ["dd", "40"]]
         );
         // A folded segment carries every input's tombstones, the oldest's too.
-        let tombs = read_sorted(&format!(
-            "SELECT info_hash, '' FROM read_parquet('{}/tombstones.parquet') ORDER BY ALL",
-            out.display()
-        ));
-        let hashes: Vec<&str> = tombs.iter().map(|(h, _)| h.as_str()).collect();
-        assert_eq!(hashes, ["aa", "cc", "dd"]);
+        assert_eq!(
+            read_sorted(&out.join(artifact::TOMBSTONES), &["info_hash"]),
+            [["aa"], ["cc"], ["dd"]]
+        );
         assert!(!out.join(".fold-tmp").exists());
     }
 }
