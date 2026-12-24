@@ -148,6 +148,9 @@ jobs:
         if: steps.changed.outputs.kani
         with:
           workspaces: bitmagnet-rs
+          # All caches share 10 GB, so a pull request only reads. All parts have the same key, and only
+          # this one builds all crates.
+          save-if: ${{ github.event_name == 'push' && matrix.run == 'campaigns.py harnesses' }}
       - name: Keep the download of Kani
         if: steps.changed.outputs.kani
         uses: actions/cache@v4
