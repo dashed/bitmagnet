@@ -956,6 +956,7 @@ version = "0.1.0"
 dependencies = [
  "bendy",
  "bitmagnet-bloom",
+ "bitmagnet-routing-tree",
  "getrandom 0.3.4",
  "hex",
  "md-5",
@@ -1270,6 +1271,10 @@ dependencies = [
  "bitmagnet-model",
  "bitmagnet-tmdb",
 ]
+
+[[package]]
+name = "bitmagnet-routing-tree"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-search"

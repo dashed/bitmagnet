@@ -35,6 +35,7 @@ members = [
     "crates/bitmagnet-bloom",
     "crates/bitmagnet-blocking",
     "crates/bitmagnet-metainfo",
+    "crates/bitmagnet-routing-tree",
     "crates/bitmagnet-dht",
     "crates/bitmagnet-dht-crawler",
     "crates/bitmagnet-dht-crawler-app",
