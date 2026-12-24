@@ -8,10 +8,10 @@ A proof is about a definition in Lean, not about the code. So the definitions al
 test compares them with the real code. The proof says what the definition does, and the test says that the
 code does the same on the inputs that it tried. Where nothing compares the two, it says so below.
 
-| Rule                    | Definitions and theorems                                                 | Code                                                                                                   | Comparison                                                                                            |
-| ----------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
-| The batch planner       | [`Bitmagnet/Queue/BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-queue`: `batch.rs`, and parts of `batch_handler.rs`, `message.rs`                           | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs` |
-| A job reads each change | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)       | `ensure_process_torrent_jobs` of migration 38, and what `claim.rs` and Go's queue server do with a job | none yet                                                                                              |
+| Rule                    | Definitions and theorems                                                 | Code                                                                                                   | Comparison                                                                                                                    |
+| ----------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| The batch planner       | [`Bitmagnet/Queue/BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-queue`: `batch.rs`, and parts of `batch_handler.rs`, `message.rs`                           | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs`                         |
+| A job reads each change | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)       | `ensure_process_torrent_jobs` of migration 38, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
 
 ## Running it
 
@@ -23,6 +23,9 @@ docs/dev/rust-rewrite/spec/campaigns.py theorems   # lake build, then each theor
 cd bitmagnet-rs
 BITMAGNET_LEAN_BATCH_PLANNER=$PWD/../bitmagnet-lean/.lake/build/bin/batch-planner \
   cargo test -p bitmagnet-queue --test lean_batch_planner -- --ignored
+BITMAGNET_LEAN_ENSURE_JOB=$PWD/../bitmagnet-lean/.lake/build/bin/ensure-job \
+BITMAGNET_QUEUE_TEST_DATABASE_URL=postgres://... \
+  cargo test -p bitmagnet-queue --test lean_ensure_job -- --ignored   # copies that database, which must be migrated
 ```
 
 Every theorem that is not `private` is a promise and has a line in
@@ -103,7 +106,8 @@ definition has two parts:
 
 - `Step` is one statement of any transaction, or a part of one: a call, a worker, or the cleanup. A `Run` is any
   number of steps, by any number of transactions, in any order that the rules of PostgreSQL allow.
-- `alone` is a small function: what a call does if nobody else does anything meanwhile.
+- `alone` is a small function: what a call does if nobody else does anything meanwhile. This one runs beside the
+  real function.
 
 **Proven**, for any number of transactions, payloads and jobs, and for any limits:
 
@@ -134,17 +138,23 @@ definition has two parts:
   gives it back.
 - Number 1 is added without a look, also if a copy waits. Then two jobs read the same torrents.
 
+**A read isn't yet a result.** The theorem ends where a worker has read the change. If another worker has read the
+torrent before it and writes after it, the older answer can win, or both rows stay. A copy makes such a pair:
+it runs beside the job that was there. `known_limit_the_older_answer_can_win` in
+[`same_torrent.spock`](../docs/dev/rust-rewrite/spec/same_torrent.spock) shows it, and #48 is about the fix.
+One worker that runs one job at a time doesn't have the problem.
+
 **What it says about time: nothing.** No theorem says that a worker ever claims the job. One that has failed may
 wait for hours, and one that has used up its tries ends as `failed`.
 
 ### What it assumes
 
-| Of PostgreSQL                                                                                                                    | From                                                                                                  |
-| -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| A statement sees what had committed when it began                                                                                | [13.2.1, Read Committed](https://www.postgresql.org/docs/16/transaction-iso.html#XACT-READ-COMMITTED) |
-| A row lock holds until the transaction ends. `FOR UPDATE` keeps out `FOR SHARE`, and two `FOR SHARE` can stand beside each other | [13.3.2, Row-Level Locks](https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-ROWS)      |
-| A statement that locks a row goes by the newest version of it, not by its snapshot                                               | 13.2.1, and tried, see below                                                                          |
-| A transaction commits all that it did at one moment, or nothing                                                                  | [3.4, Transactions](https://www.postgresql.org/docs/16/tutorial-transactions.html)                    |
+| Of PostgreSQL                                                                                                                                                                | From                                                                                                  |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| A statement sees what had committed when it began                                                                                                                            | [13.2.1, Read Committed](https://www.postgresql.org/docs/16/transaction-iso.html#XACT-READ-COMMITTED) |
+| A row lock holds until the transaction ends, or goes back to a savepoint from before it. `FOR UPDATE` keeps out `FOR SHARE`, and two `FOR SHARE` can stand beside each other | [13.3.2, Row-Level Locks](https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-ROWS)      |
+| A statement that locks a row goes by the newest version of it, not by its snapshot                                                                                           | 13.2.1, and tried, see below                                                                          |
+| A transaction commits all that it did at one moment, or nothing                                                                                                              | [3.4, Transactions](https://www.postgresql.org/docs/16/tutorial-transactions.html)                    |
 
 The third one decides whether a look can hold a job that has ended. So it was tried with the function of migration
 38 on PostgreSQL 16.16, with a stop between the snapshot of the look and its locks. A worker runs the job when the
@@ -161,18 +171,23 @@ look begins, and then:
 In the first case PostgreSQL keeps the lock on the ended row until the call commits. The model has no such lock.
 Only the cleanup could meet it, and it skips rows that are locked.
 
-Of our code, read and not proven:
+Of our code. No theorem covers any of it:
 
-- Only the worker that has claimed a job ends it, and it reads the torrents in statements after its claim.
-- The cleanup deletes only jobs that have ended. A purge, and a reprocess that empties the queue first, delete
-  jobs that wait as well. That is what they are for, and then the change is not read.
-- A caller has settled its own job before it asks for the same one, claims none after a call, and rolls back after
-  an error of the function. It may call as often as it likes.
-- A fingerprint belongs to one payload and one number.
+| Of our code                                                                                               | Checked by                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A worker claims a job before it reads the torrents                                                        | Two tests with each real worker: `claims_first.rs` in `bitmagnet-processor`, and `claims_first_integration_test.go` in `internal/queue/server`. One stops the worker at its first read of a torrent, and by then the job must be locked. In the other a torrent changes while the worker waits to claim the job, and what it writes must follow from the change |
+| Only the worker that has claimed a job ends it                                                            | The driver of [`both_workers.spock`](../docs/dev/rust-rewrite/spec/both_workers.spock), with Go's queue server and the Rust worker on one queue. After each step, the state of each job must be as in the model, in which only the worker that holds a job ends it                                                                                              |
+| The cleanup deletes only jobs that have ended, and skips locked rows                                      | `TestCleanupDeletesOverdueJobs` and `TestCleanupLeavesALockedJob`, for Go's cleanup                                                                                                                                                                                                                                                                             |
+| A caller claims no job after a call, and has settled its own job before it asks for the same one          | Read. Only the Rust worker calls it in a transaction that has claimed a job, to split it. There the type `Held` gives out the transaction only once the job is marked as ended                                                                                                                                                                                  |
+| A caller rolls back after an error of the function, and doesn't go back to a savepoint from before a call | Read                                                                                                                                                                                                                                                                                                                                                            |
+| A fingerprint belongs to one payload and one number                                                       | Taken for granted. It is a SHA-256 of the payload, and of `#` and the number for a copy. A payload is JSON, so it never ends like that                                                                                                                                                                                                                          |
+
+A purge, and a reprocess that empties the queue first, delete jobs that wait as well. That is what they are for,
+and then the change is not read. A caller may call as often as it likes.
 
 ### Which step is which
 
-Nothing compares `Step` or `alone` with the code yet. [`ensure_job.spock`](../docs/dev/rust-rewrite/spec/ensure_job.spock) has
+Nothing compares `Step` with the code. [`ensure_job.spock`](../docs/dev/rust-rewrite/spec/ensure_job.spock) has
 the same steps, and its driver takes them with the real function on PostgreSQL:
 
 | Step in `ensure_job.spock`                | Steps in Lean                                                                                                     |
@@ -205,3 +220,9 @@ The gaps:
 - **Rights, the delay, the priority and the number of tries** of a job, and the count that the function returns.
 - **An insert that is dropped without an error**, such as by a trigger. The limit of 1,000 rounds is for that.
 - **Stricter isolation levels.** There, a job that has changed since the snapshot is an error.
+
+**The comparison** makes 3,000 queues with Ephyra: up to five copies of four payloads, some of them waiting, some
+claimed by another session, some in `retry`, some ended, and now and then the full hundred. In most of them the
+two limits in the function are lower, which is the only change to it. After each call these must be as in Lean:
+the jobs that it added or the error, and the queue after the end. Each payload must also have a job that no other
+session can claim before the commit.

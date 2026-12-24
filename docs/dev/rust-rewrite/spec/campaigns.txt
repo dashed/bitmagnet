@@ -592,6 +592,7 @@ theorem Bitmagnet.Queue.EnsureJob.without_a_lock_a_change_is_lost               
 theorem Bitmagnet.Queue.EnsureJob.without_a_look_a_change_is_lost                 Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_the_lock_until_the_end_a_change_is_lost  Quot.sound, propext
 
-# The definitions that the theorems are about, beside the real Rust code.
+# The definitions that the theorems are about, beside the real code.
 generated batch_planner  passed 10000 tests
 generated batch_runs     passed 10000 tests
+generated ensure_job     passed 3000 tests
