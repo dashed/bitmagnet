@@ -43,6 +43,7 @@ type Result struct {
 
 	PersistedTotal  prometheus.Collector `group:"prometheus_collectors"`
 	TorrentsDropped prometheus.Collector `group:"prometheus_collectors"`
+	PeersAsked      prometheus.Collector `group:"prometheus_collectors"`
 }
 
 func New(params Params) Result {
@@ -63,6 +64,8 @@ func New(params Params) Result {
 		Name:      "torrents_dropped_total",
 		Help:      "A counter of torrents dropped before persistence, by reason.",
 	}, []string{"reason"})
+
+	peersAsked := newPeersAsked()
 
 	return Result{
 		Worker: worker.NewWorker(
@@ -133,6 +136,8 @@ func New(params Params) Result {
 						stopped:         make(chan struct{}),
 						persistedTotal:  persistedTotal,
 						torrentsDropped: torrentsDropped,
+						peersAsked:      peersAsked,
+						maxTimePerHash:  maxTimePerHash,
 						logger:          params.Logger.Named("dht_crawler"),
 					}
 					c.soughtNodeID.Set(protocol.RandomNodeID())
@@ -153,6 +158,7 @@ func New(params Params) Result {
 		),
 		PersistedTotal:   persistedTotal,
 		TorrentsDropped:  torrentsDropped,
+		PeersAsked:       peersAsked,
 		DhtCrawlerActive: active,
 	}
 }
