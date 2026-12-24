@@ -32,6 +32,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
+| `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
 
 ## What is established, and what isn't
 
@@ -1201,6 +1202,33 @@ real crawler.
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
 ```
 
+### The books of one stage
+
+What a stage takes, holds, hands on and drops is counted in one place, the crate
+`bitmagnet-stage-ledger`. It is arithmetic, without I/O, tasks or a clock. In `stage_ledger.spock` each
+of its functions is a step.
+
+`spock check` explores all states of a few hashes. The model `any_size` has no size: the number of
+batches and the limit are left open. `spock prove` shows by induction that no step breaks a rule, so
+these hold for any number of hashes, results and batches and for every limit:
+
+- Every hash that was taken fills a batch, is at work, or is in one counter. The same goes for results.
+- No more batches are at work than the limit allows.
+- Once the stage is closed, no hash is taken and no batch goes to work.
+- No counter goes down.
+- What a dropped side effect was about, such as a write, is never counted as done or as undone.
+
+**What the proof leaves out**, and `spock check` shows only for two batches with two or three hashes:
+
+- that the numbers for what is at work are the sums over the batches that are
+- that a closed stage ends
+
+In `campaigns.txt` a proof is a line of the kind `inductive`. It says something about the model, for
+every size. It says nothing about the Rust code: that is what the `test` blocks are for. They take the
+same steps with the real ledger and compare every number. `any_size~DropsUncounted` is the same proof of a
+model with that flaw. `campaigns.py` puts the flaw in, and the proof has to fail at the step that the line
+names.
+
 ## Comparing whole jobs with Go
 
 The models say who runs a job and when. What a job writes has no model, because there Go's own code
@@ -1349,5 +1377,8 @@ longer needed. The model has two limits to keep in mind:
   the driven runs. A hash comes only once, a batch fails or succeeds as a whole, and no stage panics. The
   nine tasks of the maintenance are one object there, and so are the routing table and the blocking
   filter, which never fail.
+- `stage_ledger.spock` has integers without a largest value, and the code has 64 bits. It assumes fewer
+  than 2^64 hashes and results, and that a batch goes back to the ledger that it came from. The driven
+  runs have two batches and 60 steps.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
   made up. It generates no job of more than three torrents, and only short file lists.

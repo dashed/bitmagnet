@@ -129,8 +129,9 @@ jobs:
             BUILDTIME=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
             VERSION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.version'] }}
             REVISION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # No cache here. Each platform would save its Go build cache (about 0.9 GB) on every push. No
+          # later build can use it, because all sources are copied before `go build`, and it would push
+          # the caches of the test jobs out of the 10 GB that they all share.
           provenance: false
 
       - name: Export image digest
