@@ -17,7 +17,8 @@ called out in §7.
 
 - Single route: `GET /torznab/*any` (`internal/torznab/httpserver/httpserver.go:36`).
 - **Profile resolution** (`handler.go:167` `getProfile`): take `c.Param("any")`,
-  `strings.Trim(.., "/")`, `strings.Split(.., "/")[0]`, `strings.ToLower`.
+  `strings.Trim(.., "/")`, `strings.Split(.., "/")[0]`, `strings.ToLower`. The path is
+  percent-decoded before that.
   - `""`, `"api"`, `"default"` → `ProfileDefault`.
   - else look up by ID via `Config.GetProfile` (case-insensitive `EqualFold`,
     `config.go:25`). Miss → `profileNotFoundError` → **HTTP 404**, plain-text
@@ -46,7 +47,11 @@ Exact keys — **no aliases**. Unknown params are ignored.
 | `season` | `ParamSeason` | int via `Atoi`; **only parsed when non-empty AND `Atoi` succeeds**; episode is only read *inside* a valid season block (`handler.go:70`) |
 | `ep` | `ParamEpisode` | int via `Atoi`; note the key is **`ep`**, not `episode` |
 | `limit` | `ParamLimit` | int via `Atoi`; set only when `err==nil && v>0` (`handler.go:85`) |
-| `offset` | `ParamOffset` | int via `Atoi`; set whenever `Atoi` succeeds (incl. 0/negative→uint wrap — mirror Go's `uint(intOffset)` cast) (`handler.go:91`) |
+| `offset` | `ParamOffset` | int via `Atoi`; set whenever `Atoi` succeeds (`handler.go:91`). A negative one finds the first page, and the feed repeats it as Go's `uint(intOffset)`: `-1` is `18446744073709551615` |
+
+A pair of the query string with a `;`, or with a `%` that begins no byte, is left out, as
+by Go's `url.ParseQuery`. A season or an episode that is too large for a database
+integer is still a condition, which no torrent meets.
 
 Season/episode coupling: `episode` is captured only if `season` parsed OK first.
 A bare `ep=` with no `season=` is dropped.
@@ -286,7 +291,8 @@ injectable `SearchClient` boundary.
    self-close `<foo/>`. Force expanded form or normalize both sides.
 2. **Attribute/text escaping**: Go escapes `"`→`&#34;`, `'`→`&#39;`, `\t`→`&#x9;`,
    `\n`→`&#xA;`, `\r`→`&#xD;`; quick-xml defaults to `&quot;`/`&apos;`. Torrent
-   names (item `title`, `dn=` in the magnet) are the live blast radius.
+   names (item `title`, `dn=` in the magnet) are the live blast radius. A character that
+   XML can't hold, such as `U+0001`, becomes `U+FFFD`. With it, no client could read the page.
 3. **Namespaced `response`**: Go renders the newznab-namespaced element with an
    `xmlns="http://www.newznab.com/DTD/2010/feeds/attributes/"` attribute; the
    Rust writer must place the same xmlns (and NOT re-declare the torznab prefix

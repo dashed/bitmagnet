@@ -1,4 +1,4 @@
-//! Differential proof for pure ping/find-node dispatch and envelope composition.
+//! Go's recorded ping and find_node envelopes, replayed on the DHT dispatcher.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -6,9 +6,8 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
 
 use bitmagnet_dht::{
-    ByteString, Id20, KrpcError, KrpcMessage, MessageArgs, MessageReturn, NodeTable,
-    PingFindNodeDispatchOutcome, PingFindNodeDispatcher, PingFindNodeError, RoutingNode,
-    RoutingPutResult,
+    ByteString, DhtDispatchOutcome, DhtDispatcher, DhtResponder, DhtResponderError, Id20, KTable,
+    KrpcError, KrpcMessage, MessageArgs, MessageReturn, RoutingNode, RoutingPutResult,
 };
 use serde::Deserialize;
 
@@ -217,6 +216,22 @@ fn responder_request(input: &ResponderRequest) -> KrpcMessage {
     }
 }
 
+fn dispatcher(table: &KTable) -> DhtDispatcher {
+    DhtDispatcher::from_responder(DhtResponder::with_token_secret(
+        table.clone(),
+        [0x5a; 20],
+        300,
+    ))
+}
+
+fn closest(table: &KTable, id: Id20) -> Vec<RoutingNode> {
+    table
+        .closest_nodes(id)
+        .iter()
+        .map(|node| node.routing_node())
+        .collect()
+}
+
 fn assert_clean_reply(message: &KrpcMessage, request: &KrpcMessage) {
     assert_eq!(message.transaction_id, request.transaction_id);
     assert_eq!(message.message_type.as_bytes(), b"r");
@@ -229,7 +244,7 @@ fn assert_clean_reply(message: &KrpcMessage, request: &KrpcMessage) {
 }
 
 #[test]
-fn real_go_handle_query_envelopes_match_the_partial_dispatcher() {
+fn real_go_handle_query_envelopes_match_the_dispatcher() {
     let fixtures = json_lines::<DispatchFixture>("ping_find_node_dispatch.jsonl");
     assert_eq!(fixtures.len(), 10);
     let generic_reference = fixtures
@@ -257,7 +272,7 @@ fn real_go_handle_query_envelopes_match_the_partial_dispatcher() {
             .as_ref()
             .or(fixture.expected.generic202_wire_hex.as_ref())
             .unwrap();
-        let decoded = KrpcMessage::decode(&hex::decode(oracle_wire).unwrap()).unwrap();
+        let decoded = KrpcMessage::decode_inbound(&hex::decode(oracle_wire).unwrap()).unwrap();
         assert_eq!(decoded.message_type.as_bytes(), b"r");
         assert!(decoded.query.is_empty());
         assert!(decoded.args.is_none());
@@ -304,26 +319,31 @@ fn real_go_handle_query_envelopes_match_the_partial_dispatcher() {
         }
 
         let origin = fixture.input.script.response_id.unwrap_or(Id20::ZERO);
-        let mut table = NodeTable::new(origin);
+        let table = KTable::new(origin);
         if let Some(node) = fixture.input.script.node {
-            assert_eq!(table.put(routing_node(node)), RoutingPutResult::Accepted);
+            assert_eq!(
+                table.put_node(routing_node(node)),
+                RoutingPutResult::Accepted
+            );
         }
-        let before = fixture.input.script.node.map(|node| table.closest(node.id));
+        let before = fixture
+            .input
+            .script
+            .node
+            .map(|node| closest(&table, node.id));
         let source = socket_addr(fixture.input.source);
         let request = dispatch_request(&fixture.input);
-        let outcome = PingFindNodeDispatcher::new(&table)
-            .dispatch(source, &request)
-            .unwrap();
+        let outcome = dispatcher(&table).dispatch(source, &request);
         let reply = match outcome {
-            PingFindNodeDispatchOutcome::Reply(reply) => {
+            DhtDispatchOutcome::Reply(reply) => {
                 assert!(!fixture.expected.go_panicked);
                 reply
             }
-            PingFindNodeDispatchOutcome::LocalFailure { reply, cause } => {
+            DhtDispatchOutcome::LocalFailure { reply, cause } => {
                 assert!(fixture.expected.go_panicked);
                 assert_eq!(
                     cause,
-                    PingFindNodeError::NativeIpv6Node(routing_node(
+                    DhtResponderError::NativeIpv6Node(routing_node(
                         fixture.input.script.node.unwrap()
                     ))
                 );
@@ -346,7 +366,11 @@ fn real_go_handle_query_envelopes_match_the_partial_dispatcher() {
             fixture.id
         );
         assert_eq!(
-            fixture.input.script.node.map(|node| table.closest(node.id)),
+            fixture
+                .input
+                .script
+                .node
+                .map(|node| closest(&table, node.id)),
             before,
             "{} mutated table",
             fixture.id,
@@ -373,9 +397,12 @@ fn prior_real_responder_matrix_composes_and_retains_all_native_causes() {
     let mut native_failures = 0;
 
     for fixture in fixtures {
-        let mut table = NodeTable::new(fixture.input.origin);
+        let table = KTable::new(fixture.input.origin);
         for node in fixture.input.nodes.as_deref().unwrap_or_default() {
-            assert_eq!(table.put(routing_node(*node)), RoutingPutResult::Accepted);
+            assert_eq!(
+                table.put_node(routing_node(*node)),
+                RoutingPutResult::Accepted
+            );
         }
         let before = fixture
             .input
@@ -383,15 +410,13 @@ fn prior_real_responder_matrix_composes_and_retains_all_native_causes() {
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .map(|node| (node.id, table.closest(node.id)))
+            .map(|node| (node.id, closest(&table, node.id)))
             .collect::<Vec<_>>();
         let request = responder_request(&fixture.input.request);
-        let outcome = PingFindNodeDispatcher::new(&table)
-            .dispatch(source, &request)
-            .unwrap();
+        let outcome = dispatcher(&table).dispatch(source, &request);
         match fixture.expected.rust_outcome.as_str() {
             "ok" | "protocol" => {
-                let PingFindNodeDispatchOutcome::Reply(reply) = outcome else {
+                let DhtDispatchOutcome::Reply(reply) = outcome else {
                     panic!("{}: expected normal reply", fixture.id)
                 };
                 assert_eq!(reply.destination, source);
@@ -403,12 +428,12 @@ fn prior_real_responder_matrix_composes_and_retains_all_native_causes() {
                 );
             }
             "nativeIpv6Node" => {
-                let PingFindNodeDispatchOutcome::LocalFailure { reply, cause } = outcome else {
+                let DhtDispatchOutcome::LocalFailure { reply, cause } = outcome else {
                     panic!("{}: expected local failure", fixture.id)
                 };
                 assert_eq!(
                     cause,
-                    PingFindNodeError::NativeIpv6Node(routing_node(
+                    DhtResponderError::NativeIpv6Node(routing_node(
                         fixture.expected.native_ipv6_node.unwrap()
                     ))
                 );
@@ -421,7 +446,7 @@ fn prior_real_responder_matrix_composes_and_retains_all_native_causes() {
         }
         for (id, expected) in before {
             assert_eq!(
-                table.closest(id),
+                closest(&table, id),
                 expected,
                 "{} mutated node {id}",
                 fixture.id
@@ -432,24 +457,27 @@ fn prior_real_responder_matrix_composes_and_retains_all_native_causes() {
 }
 
 #[test]
-fn unowned_methods_return_none_before_arguments_or_envelope_type() {
-    let table = NodeTable::new(Id20::ZERO);
-    let dispatcher = PingFindNodeDispatcher::new(&table);
-    for method in [b"".as_slice(), b"PING", b"get_peers", &[0, 255]] {
-        let request = KrpcMessage {
-            transaction_id: ByteString::new(b"raw".to_vec()),
-            message_type: ByteString::new(b"e".to_vec()),
-            query: ByteString::new(method.to_vec()),
-            args: None,
-            response: None,
-            error: None,
-            observed_addr: None,
-            read_only: false,
-            client_id: ByteString::default(),
-        };
-        assert_eq!(
-            dispatcher.dispatch("127.0.0.1:1".parse().unwrap(), &request),
-            None
-        );
+fn every_other_method_gets_an_error_and_missing_arguments_come_first() {
+    let table = KTable::new(Id20::ZERO);
+    for method in [b"".as_slice(), b"PING", b"find-node", &[0, 255]] {
+        for (args, code) in [(None, 203), (Some(empty_args(None)), 204)] {
+            let request = KrpcMessage {
+                transaction_id: ByteString::new(b"raw".to_vec()),
+                message_type: ByteString::new(b"e".to_vec()),
+                query: ByteString::new(method.to_vec()),
+                args,
+                response: None,
+                error: None,
+                observed_addr: None,
+                read_only: false,
+                client_id: ByteString::default(),
+            };
+            let outcome = dispatcher(&table).dispatch("127.0.0.1:1".parse().unwrap(), &request);
+            let DhtDispatchOutcome::Reply(reply) = outcome else {
+                panic!("a method without an answer is no local failure")
+            };
+            assert_clean_reply(&reply.message, &request);
+            assert_eq!(reply.message.error.unwrap().code, code, "{method:?}");
+        }
     }
 }

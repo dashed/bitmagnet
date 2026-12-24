@@ -14,6 +14,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type feedAttr struct {
+	Name  string `xml:"name,attr"`
+	Value string `xml:"value,attr"`
+}
+
+type feedItem struct {
+	GUID  string     `xml:"guid"`
+	Attrs []feedAttr `xml:"attr"`
+}
+
 // feedOf reads a feed, and returns the category of each of its torrents.
 func feedOf(t *testing.T, engine http.Handler, query string) map[string]int {
 	t.Helper()
@@ -23,13 +33,7 @@ func feedOf(t *testing.T, engine http.Handler, query string) map[string]int {
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 
 	var feed struct {
-		Items []struct {
-			GUID  string `xml:"guid"`
-			Attrs []struct {
-				Name  string `xml:"name,attr"`
-				Value string `xml:"value,attr"`
-			} `xml:"attr"`
-		} `xml:"channel>item"`
+		Items []feedItem `xml:"channel>item"`
 	}
 	require.NoError(t, xml.Unmarshal(response.Body.Bytes(), &feed))
 

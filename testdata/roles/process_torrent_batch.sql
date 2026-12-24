@@ -1,0 +1,47 @@
+-- The roles of the process_torrent_batch worker, with the rights that a deployment gives them.
+--
+-- Tests usually connect as a superuser, who may do everything. Then a right that the deployed
+-- program lacks shows only in production. A test that runs the program with these roles finds it.
+--
+-- Run this as a superuser in a migrated database that is yours alone: it changes who owns the
+-- functions. Roles belong to the whole server, so replace the names in braces with your own. To
+-- clean up, drop the database first and then the roles.
+
+-- Migration 30: the functions belong to a role that nobody connects with.
+CREATE ROLE {owner} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+
+GRANT USAGE ON SCHEMA public TO {owner};
+GRANT USAGE ON TYPE public.queue_job_status TO {owner};
+GRANT SELECT ON public.torrents, public.torrent_contents TO {owner};
+GRANT SELECT, INSERT, UPDATE ON public.queue_jobs TO {owner};
+
+ALTER FUNCTION public.process_torrent_batch_claim_job() OWNER TO {owner};
+ALTER FUNCTION public.process_torrent_batch_settle_processed(text, bigint) OWNER TO {owner};
+ALTER FUNCTION public.process_torrent_batch_settle_retry(text, bigint, text, bigint)
+  OWNER TO {owner};
+ALTER FUNCTION public.process_torrent_batch_settle_failed(text, bigint, text) OWNER TO {owner};
+ALTER FUNCTION public.process_torrent_batch_select_page(
+  bytea, timestamptz, text[], boolean, boolean, bigint
+) OWNER TO {owner};
+ALTER FUNCTION public.process_torrent_batch_enqueue_plan(
+  text[], timestamptz[], integer[], text, timestamptz, timestamptz
+) OWNER TO {owner};
+ALTER FUNCTION public.process_torrent_batch_status_counts() OWNER TO {owner};
+
+-- The program itself reads and writes no table.
+CREATE ROLE {runtime} LOGIN PASSWORD 'test' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+
+GRANT USAGE ON SCHEMA public TO {runtime};
+GRANT EXECUTE ON FUNCTION
+  public.process_torrent_batch_claim_job(),
+  public.process_torrent_batch_settle_processed(text, bigint),
+  public.process_torrent_batch_settle_retry(text, bigint, text, bigint),
+  public.process_torrent_batch_settle_failed(text, bigint, text),
+  public.process_torrent_batch_select_page(
+    bytea, timestamptz, text[], boolean, boolean, bigint
+  ),
+  public.process_torrent_batch_enqueue_plan(
+    text[], timestamptz[], integer[], text, timestamptz, timestamptz
+  ),
+  public.process_torrent_batch_status_counts()
+TO {runtime};

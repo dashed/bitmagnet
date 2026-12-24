@@ -19,7 +19,8 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
-| `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
+| `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
+| `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
@@ -27,6 +28,25 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
+
+## What is established, and what isn't
+
+[assurance.md](../assurance.md) lists each guarantee with its owner, the ways around it, its level of
+assurance now and its target. It is written from `assurance.toml`, which CI compares with the code and
+with `campaigns.txt`. It fails if
+
+- a level has no check that establishes it, or no control that such a check refuses
+- another file does what only the owner may do, for example `INSERT INTO queue_jobs`
+- a module is used by no program and isn't on the list of those
+
+**To move a guarantee up, or to close a way around its owner, change its block in `assurance.toml` and
+run `assurance.py write`.** These are searches in the text of the code: they find a new way around that
+looks like the old ones, not every one that can be written.
+
+```sh
+docs/dev/rust-rewrite/spec/assurance.py check
+docs/dev/rust-rewrite/spec/assurance.py controls   # plants one wrong thing of each kind
+```
 
 ## What CI has to run
 
@@ -74,10 +94,13 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | A sole worker, after each poll and commit by commit | `bitmagnet-processor` | `sole_settlement.spock` | `SpecTrace` in `worker_pg.rs`, `worker_pg/committed_effects.rs`, `bitmagnet-commit-trace` | `cargo test --test worker_pg`, then `campaigns.py traces` and `cargo test -p bitmagnet-commit-trace` |
 | The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
+| The Torznab feed, read page by page | `bitmagnet-torznab`, `bitmagnet-search-query`, `Snapshot` in `bitmagnet-db` | `torznab_feed.spock` | `drive-torznab-feed.sh`, `feed_drive.rs` | `campaigns.py drivers` |
+| Torznab requests | `internal/torznab`, `bitmagnet-torznab` | `feed_parity/request.rs`, `feed_parity/store.rs` | `feed_parity/main.rs`, `feed_oracle_test.go` | `cargo test --test feed_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
-| Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
+| Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
+| A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
@@ -271,37 +294,33 @@ also says what a fix needs:
 - **To keep the newer answer too,** a worker has to lock the torrent before it reads, until it has
   written.
 
-## A batch that meets a waiting job
+## A batch that meets an active job
 
 A batch job queues one `process_torrent` job for each page of torrents, and one job for the next
-chunk. One statement inserts them all, before the batch job settles. `queue_jobs` allows one active
-row per fingerprint, and a page's fingerprint does not say which batch asked for it. So one job left
-over from an earlier batch, such as one that waits for its retry, fails the whole statement:
+chunk, all in one transaction, before the batch job settles. `queue_jobs` allows one active row per
+fingerprint, and a page's fingerprint does not say which batch asked for it. So a batch can meet a
+job of an earlier one. What it does then has changed twice:
 
-1. A batch queues its pages. All of them run, but one fails and waits for its retry.
-2. Someone asks for the same torrents again.
-3. The new batch job meets the waiting job, and none of its pages are queued.
-4. It runs three times in all. If the job still waits, the batch job fails, and the pages of this
-   chunk and of every later one are never queued.
+1. **It failed.** One job left over, such as one that waits for its retry, failed the whole insert,
+   and none of the pages were queued. After three tries the batch job failed, and the pages of its
+   chunk and of every later one were never queued. `bug_a_leftover_drops_the_rest` is that design. Rust
+   did this until migration 37, and Go until migration 39.
+2. **It skipped the page.** An active job was enough, even one that was already running. Such a job
+   may have read its torrents before the request, so a change made in between waited for the next
+   request. `bug_a_running_job_is_enough` is that design.
+3. **It makes sure that a job reads the page after the request.** A job that waits is enough, and its
+   row stays locked until the batch has committed. If all jobs of the page run, it gets one more.
+   `ensure_process_torrent_jobs` does this, [for the crawlers too](#a-job-for-a-change).
 
-Go does this, and `TestKnownLimitALeftoverJobDropsTheRestOfABatch` runs it with Go's handler. One
-batch alone loses nothing there, even if its process is killed. But if that happens between the
-insert and the settle, its job runs again, meets its own jobs, and can end as `failed` with all its
-work queued.
+Go and Rust both do the last one now. The next chunk's job is still skipped if it is active, running
+or not: it belongs to the same batch and asks for the same.
 
-Rust differs on purpose. Since migration 37 its insert skips a job that is already active, as the
-insert of a retry job for failed torrents does in both. `skips_active` is that design: nothing is
-dropped and no batch job fails, with two batches of four pages and up to two crashes.
-`a_leftover_job_does_not_stop_the_rest_of_a_batch` in `queue_pg.rs` is the same history with the real
-handler and consumer.
-
-What skipping gives up is in `known_limit_a_running_job_is_enough`. A page whose job is running when
-the request comes is not run again, so a change made after that job read its torrents waits for the
-next request.
+One limit stays, `known_limit_failing_every_time_drops_the_rest`: a batch job whose insert fails on
+every try ends as `failed`, and its chunk and the later ones are not queued. The job then says so
+itself, and can be queued again. To try without end would hide the error.
 
 The model leaves out changed flags and pages that overlap only in part. Those give different
-fingerprints, so they don't conflict. A torrent that arrives between the two batches shifts the pages
-after it, so Go's limit matters most when a request is repeated soon.
+fingerprints, so they don't meet.
 
 ### Driving the real batch worker
 
@@ -315,16 +334,21 @@ code take it, on a copy of the migrated database:
   torrents, so the driver can see whether a job started after a request.
 - **A failed insert:** a trigger raises an error, and the worker's own retry follows.
 
-The driver decides which job is due, by moving `run_after`. After every step it reads the state back:
-each batch job with its failures, each page's payload, flags and priority, which rows are locked, and
-whether an insert changed a job that was waiting. Every state must also satisfy `nothing_is_dropped`.
+The program connects as a role that may only execute the batch functions, and those belong to a role
+without a login. Both come from `testdata/roles/process_torrent_batch.sql`, so a right that is
+missing there fails the run.
 
-A test passes the model's bounds to the driver (`kills=1 failures=1`), because the real worker has
+The driver decides which job is due, by moving `run_after`. After every step it reads the state back:
+each batch job with its failures, each page's jobs with their payload, flags and priority, which rows
+are locked, and whether an insert changed a job that was waiting. Every state must also satisfy
+`every_page_is_read_again`.
+
+A test passes the model's bounds to the driver (`kills=1 failures=1 runners=2`), because the real worker has
 none. Spock also asks for steps that the model forbids, one in ten, and the worker must refuse them.
 
-`bug_strict_insert` is the insert as it was before migration 37, and `bug_resets_active` starts a
-waiting job over. Both must fail. `known_limit_a_running_job_is_enough_for_real` shows in the real
-worker what skipping gives up.
+Four broken inserts must fail. `bug_strict_insert` is the function as it was before migration 37, and
+`bug_skips_running` as it was before migration 39, both taken from the migrations. `bug_resets_active`
+starts a waiting job over, and `bug_queues_nothing` settles its batch jobs without a page.
 
 ```sh
 export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
@@ -333,6 +357,57 @@ spock test docs/dev/rust-rewrite/spec/batch_queue.spock
 
 The worker polls once a second, so a run takes about 7 seconds. Groups of seeds can run at the same
 time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
+
+## A job for a change
+
+Whoever changes a torrent needs a job that reads it afterwards. The queue takes no second active job
+with the same fingerprint, and an insert that skips the conflict is not enough: the job that is there
+may be running, and have read the torrent before the change. `ensure_process_torrent_jobs` of
+migration 38 is for all of them. In Rust `ensure_jobs_after_commit` in `bitmagnet-queue` calls it, and
+in Go `EnsureJobsAfterCommit` in `internal/queue`, which the crawler and the importer use. It runs in
+the transaction that makes the change:
+
+1. Insert the job. If the queue takes it, that is all.
+2. Otherwise look at the job and its copies. If one waits, lock its row until the commit. No worker
+   can claim it before, so it reads the change.
+3. Otherwise each of them runs, or did so during the look. Insert the next copy, which has the same
+   payload and a fingerprint of its own, and start at 2 again if someone else was faster. After 1,000
+   rounds that is an error, so a call always ends.
+
+`ensure_job.spock` takes these steps one after the other, with two transactions that also fail, and
+with jobs that are claimed, end, fail, and put back what they did not do. The look is one statement,
+but PostgreSQL reads the queue first and locks the rows afterwards, one by one. So it is several steps
+too, and workers go on in between. Each `bug_` model leaves out one thing: the look, the lock, the
+fixed order of the jobs, or settling a job before its own transaction asks for the same one again.
+`bug_all_before_a_copy_run_at_once` is a rule that asks too much instead. One worker that ends number 1
+and claims number 2 during a look gets the caller to add number 3.
+
+### Driving the real operation
+
+For each step that `spock test` picks, `drive-ensure-job.sh` has the real code take it, on a copy of
+the migrated database:
+
+- **The transactions** call `ensure_jobs_after_commit`, or Go's `EnsureJobsAfterCommit` in a process of
+  its own (`real_ensure_job_called_by_go`, `real_ensure_job_for_each_torrent_called_by_go`). A trigger
+  in the copy holds each after every insert, whether the queue took the job or not, so a job can end
+  or be claimed between two statements. One transaction hands in its jobs in the opposite order.
+- **The jobs** are claimed and settled by the Rust queue, or by Go's real queue server in a process
+  of its own (`real_ensure_job_beside_go`). The handler does nothing until a step ends it.
+
+The code is not held inside a look, so the tests use models in which the look is one step. Two cases in
+`tests/ensure_job` hold it there, in a copy of the function that waits after it has read the queue.
+
+After every step the driver reads from PostgreSQL which jobs are active, who has locked their rows,
+which jobs an open transaction has added, and which changes are committed. It knows itself what a job
+has read, since it reads the changes when the job is claimed.
+
+`bug_real_ensure_job_only_inserts` is the insert that skips active jobs, beside each of the two
+workers. It must fail.
+
+```sh
+export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
+spock test docs/dev/rust-rewrite/spec/ensure_job.spock
+```
 
 ## One loop for the queue workers
 
@@ -631,8 +706,8 @@ Four `bug_` tests must fail:
 The importer's code from before both fixes was driven once in the same way, and the model rejects it
 for each of the two.
 
-Neither model sees that the timer fires, that a job's torrents are in random order, or that the
-database leaves the caller's context alone once the import is closed. The Go tests check these.
+Neither model sees that the timer fires, that a group may meet an active job, or that the database
+leaves the caller's context alone once the import is closed. The Go tests check these.
 
 `TestGeneratedImports` runs seeded streams with up to three senders, faults, a cancel and a `Close`
 at any moment. Ephyra has no Go side, so this uses a small generator of its own, which does not
@@ -643,13 +718,11 @@ POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disab
   go test -race -tags integration ./internal/importer/...
 ```
 
-Two things are left as they were:
+A stream may be sent again while its first jobs are active. Such a group failed on the job that was
+there. Now it makes sure of its job like everyone else ([see above](#a-job-for-a-change)).
 
-- **A disconnect doesn't cancel an import.** The server doesn't pass the end of a request on to its
-  handlers, so what has arrived is saved.
-- **A group still fails if a waiting job names the same torrents in the same order.** The job's order
-  is random, so in practice that takes a group of one or a few torrents. A stream whose last group is
-  one torrent fails there if it is sent again too soon.
+One thing is left as it was: **a disconnect doesn't cancel an import.** The server doesn't pass the
+end of a request on to its handlers, so what has arrived is saved.
 
 ## The followers of the search indexes
 
@@ -842,6 +915,44 @@ Three more have little else to do than what the server once did wrong:
   is set, and at most an hour. Waiting for a connection counts too. The client then gets an error, and
   never a shorter feed.
 
+### Comparing the feed with Go
+
+The model says what a client can rely on. What a request means, Go decides: which parameters count,
+what an odd number is, which category a torrent has, and each byte of the XML.
+`bitmagnet-live-parity/tests/feed_parity` starts the real Go server and the real Rust router on one
+database, sends both the same 5000 requests over HTTP, and compares status, content type and body.
+
+- `store.rs` fills the database with 700 torrents from a fixed seed. Among them are names with all
+  that XML escapes or refuses, dates that differ in a microsecond or not at all, torrents with two
+  rows or no file list, and IMDb ids of a wrong form.
+- `request.rs` generates the requests: each search function, profiles that exist or don't, several
+  categories, seasons and episodes in odd forms, limits and offsets out of range, parameters that
+  come twice, broken escapes, and bytes that are no UTF-8. Ephyra shrinks a request that fails.
+- The smallest requests on which the two once differed are always sent (`DIFFERED` in `main.rs`).
+
+Go is right here by definition, with two exceptions (`Answer::allows`):
+
+- If both fail because of the database, the words after `failed to search:` may differ. They come from
+  each language's driver.
+- For an `imdbid` that is no UTF-8, Rust answers that there is nothing. Go hands the bytes to
+  PostgreSQL, which refuses them, and answers with status 500. No torrent has such an id.
+
+A request to Go with a broken escape in its path never reaches the feed: Go's HTTP server answers with
+status 400, and Rust with 404. No such path is generated.
+
+The characters are compared once more without Go. A strict XML parser reads back every character that
+Rust has, and 5000 generated feeds with a text in each place that can have one (`bitmagnet-torznab`,
+`xml.rs` and `xml/writer.rs`). No other module can reach the output of the writer, so that a text gets
+into a feed only through its `escape`.
+
+```sh
+go test -tags integration -c -o /tmp/feedoracle ./internal/torznab
+cd bitmagnet-rs
+BITMAGNET_FEED_ORACLE=/tmp/feedoracle \
+  POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' \
+  cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored --nocapture
+```
+
 ## The stages of the crawler
 
 Issue [#38](https://github.com/dashed/bitmagnet/issues/38). The DHT crawler in Rust is a chain of six
@@ -1016,8 +1127,13 @@ longer needed. The model has two limits to keep in mind:
   jobs all succeed. Their driven runs interleave whole steps: a claim, the work and a settle. TMDB knows no title there, and "down"
   is an error that the driver returns. In the model, a worker that hangs keeps its job locked. Its
   10-minute job timeout, which the model leaves out, ends that.
-- `batch_queue.spock` has two batches over the same four pages, and one batch worker. Its driven runs
-  kill the worker between its insert and its settle, not in the middle of a statement.
+- `batch_queue.spock` has two batches over the same four pages, one batch worker, and at most two page
+  jobs that run at once. Its driven runs kill the worker between its insert and its settle, not in the
+  middle of a statement.
+- `ensure_job.spock` has two torrents and no time. A job that waits for its next try counts as one that
+  waits, however long that takes. When a job puts torrents back, that and its end are one step, with
+  the look in it. The limits of 100 copies and 1,000 rounds are not in the model, but in the cases of
+  `tests/ensure_job`.
 - `queue_worker.spock` has two jobs, two stops, one kill, two errors and one claim that hangs. A pause
   is a step without a length, and the driver measures the real one. The driven programs run one at a
   time. The timed flush, the last flush and the health check are not in it, and the programs are not
