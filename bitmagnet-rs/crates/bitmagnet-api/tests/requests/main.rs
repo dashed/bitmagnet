@@ -196,6 +196,10 @@ async fn a_request_that_makes_no_sense_is_refused_and_says_where() {
             Some("filters.publishedAt"),
         ),
         (
+            json!({ "filters": { "publishedAt": "2100y" } }),
+            Some("filters.publishedAt"),
+        ),
+        (
             json!({ "filters": { "language": ["en", "xx"] } }),
             Some("filters.language[1]"),
         ),

@@ -1379,10 +1379,21 @@ pub fn check_time_frame(time_frame: &str) -> Result<()> {
     }
 }
 
-fn parse_time_frame(
-    time_frame: &str,
-    now: DateTime<Utc>,
-) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
+type TimeFrame = (DateTime<Utc>, DateTime<Utc>);
+
+fn parse_time_frame(time_frame: &str, now: DateTime<Utc>) -> Result<Option<TimeFrame>> {
+    let frame = read_time_frame(time_frame, now)?;
+    // PostgreSQL cannot read the text of any other year.
+    let readable = |time: DateTime<Utc>| (1..=9999).contains(&time.year());
+    match frame {
+        Some((start, end)) if !readable(start) || !readable(end) => {
+            Err(invalid_published_at("its years are not from 1 to 9999"))
+        }
+        frame => Ok(frame),
+    }
+}
+
+fn read_time_frame(time_frame: &str, now: DateTime<Utc>) -> Result<Option<TimeFrame>> {
     let time_frame = time_frame.trim();
     if time_frame.is_empty() {
         return Ok(None);
@@ -2585,6 +2596,20 @@ mod tests {
             ),
             Err(SearchQueryError::InvalidParams(_))
         ));
+    }
+
+    #[test]
+    fn a_time_frame_that_postgresql_cannot_read_is_refused() {
+        for time_frame in ["2100y", "0000-12-31", "0000-12-31 to 2024-01-01"] {
+            let refused = parse_time_frame(time_frame, fixed_now());
+            assert!(
+                matches!(refused, Err(SearchQueryError::InvalidParams(_))),
+                "{time_frame}: {refused:?}"
+            );
+        }
+        for time_frame in ["300y", "0001-01-01 to 9999-12-31"] {
+            assert!(parse_time_frame(time_frame, fixed_now()).unwrap().is_some());
+        }
     }
 
     #[test]
