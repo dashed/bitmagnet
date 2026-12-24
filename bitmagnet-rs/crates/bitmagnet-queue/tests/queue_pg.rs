@@ -1,7 +1,7 @@
 //! Migration-backed PostgreSQL gate for the Lane Q runtime.
 //!
 //! This test truncates queue, torrent, and content tables. It requires the exact
-//! disposable, fully migrated database name `bitmagnet_processor_writer_load_test`
+//! disposable, fully migrated database name `bitmagnet_queue_test`
 //! and explicit invocation with `--ignored --test-threads=1`.
 
 use std::collections::VecDeque;
