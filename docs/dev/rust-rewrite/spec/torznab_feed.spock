@@ -65,12 +65,13 @@ type Phase =
     // A request is open.
     | Waiting
 
-// Which of the tables that the server reads cannot be read.
+// What the server cannot read: one of its tables, or a value in every row of one.
 type Table =
     | Contents
     | Torrents
     | Sources
     | Tags
+    | Values
 
 // Page sizes that ask for more than the server gives, or for nothing that it knows.
 type Size =
@@ -509,7 +510,8 @@ impl State {
         }
     }
 
-    // PostgreSQL refuses to read a table, or ends the connection while a query runs.
+    // PostgreSQL refuses to read a table, or has a value that makes no sense, or ends the connection
+    // while a query runs.
     action read_and_fail(self) -> State {
         any {
             self.read(),

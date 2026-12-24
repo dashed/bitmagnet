@@ -809,8 +809,8 @@ names a page only by its offset, and the server can't tell which requests belong
 The `test` blocks in `torznab_feed.spock` have Spock pick the steps, and the real server take them, in
 a process of its own and with a database role that may only read. `feed_drive` in `bitmagnet-torznab`
 is the client, and it makes the trouble for real: a lock that a query waits for, a table that the role
-may not read, a connection that PostgreSQL ends, a client that closes its own. It reads every state
-back from PostgreSQL, from the XML and from `pg_stat_activity`.
+may not read, rows with a value that makes no sense, a connection that PostgreSQL ends, a client that
+closes its own. It reads every state back from PostgreSQL, from the XML and from `pg_stat_activity`.
 
 ```sh
 BITMAGNET_SEARCH_TEST_DATABASE_URL=postgres://.. spock test docs/dev/rust-rewrite/spec/torznab_feed.spock
@@ -818,8 +818,10 @@ BITMAGNET_SEARCH_TEST_DATABASE_URL=postgres://.. spock test docs/dev/rust-rewrit
 
 The URL names a migrated database, which the driver copies.
 
-`a_failure_is_an_error` passes today: with any one table that it may not read, or with a connection
-that ends during a query, the server answers with an error and never with an empty or shorter page.
+`a_failure_is_an_error` passes today: with any one table that it may not read, with rows that it can't
+make sense of, or with a connection that ends during a query, the server answers with an error and
+never with an empty or shorter page. An answer has its length in front of it, so a client can tell one
+that is cut off.
 
 `the_feed_changes` passes too. The crawler gives up to 1,000 torrents one date, and the feed sorts
 those by their id. Without that last key, after an update of one row, the next page had the updated

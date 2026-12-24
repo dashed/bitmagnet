@@ -3,8 +3,8 @@
 //!
 //! What is real: the server, in a process of its own, with a database role that may only read;
 //! PostgreSQL; and the client's connection, which the driver closes when the client leaves. The
-//! trouble is real too: a lock that a query waits for, a table that the role may not read, and a
-//! connection that PostgreSQL ends.
+//! trouble is real too: a lock that a query waits for, a table that the role may not read, a value
+//! that makes no sense, and a connection that PostgreSQL ends.
 //!
 //! Every reply is read back: the torrents from PostgreSQL, the pages from the XML, and the queries
 //! of the server from `pg_stat_activity`. The driver counts only the changes that it made.
@@ -325,6 +325,11 @@ async fn get(port: u16, path: String) -> Result<Reply> {
     let mut reply = String::new();
     stream.read_to_string(&mut reply).await?;
     let (head, body) = reply.split_once("\r\n\r\n").context("no whole reply")?;
+    // Without its length, a client could not tell an answer that is cut off.
+    let length = (head.lines().filter_map(|line| line.split_once(": ")))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, length)| length.parse::<usize>());
+    ensure!(length == Some(Ok(body.len())), "a length of {length:?}");
     let status = head.split(' ').nth(1).context("no status")?.parse()?;
     Ok(Reply {
         status,
@@ -344,7 +349,8 @@ struct Drive {
     port: u16,
     database: &'static str,
     /// The table that the role may not read at the moment.
-    broken: Option<&'static str>,
+    /// What repairs the database.
+    broken: Option<String>,
     request: Option<JoinHandle<Result<Reply>>>,
     since: BTreeSet<Moment>,
     pages: Vec<Vec<(i64, bool)>>,
@@ -661,26 +667,36 @@ impl Drive {
         if self.request.is_some() || self.database != "Up" {
             return Ok(false);
         }
-        let table = match table {
-            "Contents" => "torrent_contents",
-            "Torrents" => "torrents",
-            "Sources" => "torrents_torrent_sources",
-            "Tags" => "torrent_tags",
+        let forbidden = |table: &str| {
+            let role = &self.role;
+            (
+                format!("REVOKE SELECT ON {table} FROM {role}"),
+                format!("GRANT SELECT ON {table} TO {role}"),
+            )
+        };
+        let (harm, repair) = match table {
+            "Contents" => forbidden("torrent_contents"),
+            "Torrents" => forbidden("torrents"),
+            "Sources" => forbidden("torrents_torrent_sources"),
+            "Tags" => forbidden("torrent_tags"),
+            // The seasons of a torrent are an object.
+            "Values" => (
+                "UPDATE torrent_contents SET episodes = '[1]'".to_owned(),
+                "UPDATE torrent_contents SET episodes = NULL".to_owned(),
+            ),
             _ => bail!("unknown table {table}"),
         };
-        let revoke = format!("REVOKE SELECT ON {table} FROM {}", self.role);
-        sqlx::raw_sql(sqlx::AssertSqlSafe(revoke))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(harm))
             .execute(&self.pool)
             .await?;
-        self.broken = Some(table);
+        self.broken = Some(repair);
         self.database = "Broken";
         Ok(true)
     }
 
     async fn mend(&mut self) -> Result<()> {
-        if let Some(table) = self.broken.take() {
-            let grant = format!("GRANT SELECT ON {table} TO {}", self.role);
-            sqlx::raw_sql(sqlx::AssertSqlSafe(grant))
+        if let Some(repair) = self.broken.take() {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(repair))
                 .execute(&self.pool)
                 .await?;
         }
@@ -829,9 +845,11 @@ fn items(body: &str) -> Result<Vec<BTreeMap<String, String>>> {
     let mut items = Vec::new();
     let mut item: Option<BTreeMap<String, String>> = None;
     let mut element = String::new();
+    let mut open = 0;
     loop {
         match reader.read_event()? {
             Event::Start(start) => {
+                open += 1;
                 element = String::from_utf8(start.name().as_ref().to_vec())?;
                 if element == "item" {
                     item = Some(BTreeMap::new());
@@ -853,13 +871,14 @@ fn items(body: &str) -> Result<Vec<BTreeMap<String, String>>> {
                 }
             }
             Event::End(end) => {
+                open -= 1;
                 element.clear();
                 if end.name().as_ref() == b"item" {
                     items.extend(item.take());
                 }
             }
             Event::Eof => {
-                ensure!(body.contains("<channel>"), "not a feed: {body}");
+                ensure!(open == 0 && body.contains("<channel>"), "no feed: {body}");
                 return Ok(items);
             }
             _ => {}
