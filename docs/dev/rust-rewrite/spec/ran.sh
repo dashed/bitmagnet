@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Runs one test binary, and fails if it ran no test: Cargo and Go both pass when a filter matches
 # nothing, and Go when every test was skipped. `campaigns.py start` makes Cargo and Go start each
-# test binary of a job through this. What it prints is kept for `campaigns.py verdict`.
+# test binary of a job through this. What it prints is kept for `campaigns.py verdict`, and so is
+# what Ephyra reports, in a file for each binary, because binaries may run at the same time.
 set -euo pipefail
 
 name="$(basename "$1" | sed -E 's/-[0-9a-f]{16}$//')"
 printed="$(mktemp)"
 trap 'rm -f "$printed"' EXIT
+mkdir -p "$CAMPAIGNS/tests" "$CAMPAIGNS/ephyra"
+export EPHYRA_REPORT_JSON="$CAMPAIGNS/ephyra/$name.jsonl"
 
 code=0
 if [[ "$name" == *.test ]]; then # Go
@@ -15,7 +18,6 @@ if [[ "$name" == *.test ]]; then # Go
 else
   "$@" | tee "$printed" || code=$?
 fi
-mkdir -p "$CAMPAIGNS/tests"
 cat "$printed" >>"$CAMPAIGNS/tests/$name.txt"
 
 if [[ "$name" != *.test ]]; then

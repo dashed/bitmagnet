@@ -27,9 +27,10 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use super::*;
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(40);
-/// A run whose worker has had no job for this long is over.
+/// A run whose worker idles this long after its last job is over.
 const QUIET: Duration = Duration::from_millis(130);
-/// Steps after which a run is stopped anyway: a full exclusion list claims for ever.
+/// Steps after which a run is stopped anyway: with a full exclusion list the
+/// worker claims the same job again and again.
 const MAX_STEPS: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +142,8 @@ struct Seen {
     stop: Option<(&'static str, usize)>,
     /// The step after which the run is stopped anyway.
     last_step: usize,
+    /// Whether that is its only end, the exclusion list being too short.
+    endless: bool,
     stopped: bool,
     /// Whether a claimed job has not ended yet, and when one last did.
     busy: bool,
@@ -259,9 +262,15 @@ impl Recorder {
     async fn until_stopped(&self) {
         loop {
             let _ = tokio::time::timeout(Duration::from_millis(10), self.stop.notified()).await;
+            // It idles only after a claim that found nothing, which may take longer
+            // than `QUIET`. A flush that failed is tried again.
+            let idle = self.phase() == bitmagnet_processor::WorkerPhase::Idle.label();
             let mut seen = self.seen.lock().expect("seen lock");
+            let last = seen.lines.last();
+            let failed = last.is_some_and(|line| line["action"] == "SawFlushFail");
             let quiet = seen.ended_at.is_some_and(|at| at.elapsed() >= QUIET);
-            if !seen.stopped && !seen.busy && quiet {
+            let over = quiet && idle && !failed && !seen.busy && !seen.endless;
+            if over && !seen.stopped {
                 Self::stop_now(&mut seen);
             }
             if seen.stopped {
@@ -439,7 +448,17 @@ async fn seed(pool: &PgPool, jobs: &[Job]) -> (Vec<String>, Vec<Option<String>>)
 /// The rows and the filter that the worker left, as the model sees them.
 async fn left_behind(recorder: &Recorder) -> serde_json::Map<String, Value> {
     // The server may still be finishing what an abandoned job sent it.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    while sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM pg_stat_activity \
+         WHERE datname = current_database() AND backend_type = 'client backend' \
+           AND state <> 'idle' AND pid <> pg_backend_pid())",
+    )
+    .fetch_one(&recorder.pool)
+    .await
+    .expect("read what the server does")
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let ids = recorder.seen.lock().expect("seen lock").ids.clone();
     let mut status = Vec::new();
     for id in &ids {
@@ -475,6 +494,7 @@ async fn left_behind(recorder: &Recorder) -> serde_json::Map<String, Value> {
 async fn record(schedule: &Schedule) -> Vec<Value> {
     let pool = connect().await;
     let (ids, banned) = seed(&pool, &schedule.jobs).await;
+    let refused = schedule.jobs.iter().filter(|job| **job == Job::Refused);
     let recorder = Arc::new(Recorder {
         pool: pool.clone(),
         banned,
@@ -483,6 +503,7 @@ async fn record(schedule: &Schedule) -> Vec<Value> {
             ids,
             stop: schedule.stop,
             last_step: MAX_STEPS,
+            endless: refused.count() > schedule.max_excluded,
             ..Seen::default()
         }),
         stop: Notify::new(),
@@ -546,7 +567,7 @@ async fn record(schedule: &Schedule) -> Vec<Value> {
         *recorder.liveness.lock().expect("liveness lock") = Some(worker.liveness());
         let last_flush = LastFlush(&watched, schedule.last_flush_fails && !again);
         let exit = tokio::time::timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(60),
             worker.run_then_flush(recorder.until_stopped(), &last_flush),
         )
         .await
