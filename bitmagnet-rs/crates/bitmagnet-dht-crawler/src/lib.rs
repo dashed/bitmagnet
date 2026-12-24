@@ -126,9 +126,6 @@ pub(crate) use peer_wire_meta_info_requester::{
 };
 pub(crate) use persist_source::{DhtPersistSourceWorkerStatsHandle, DhtSourceWrite};
 pub(crate) use persist_source_route::{DhtPersistSourceInput, DhtPersistSourceReceiver};
-pub(crate) use persist_torrent::{
-    DhtTorrentPersistPlan, DhtTorrentPlanDiagnostic, DhtTorrentPlanner,
-};
 pub(crate) use persist_torrent_route::DhtPersistTorrentReceiver;
 pub(crate) use persist_torrent_worker::{
     DhtExistingV2Row, DhtTorrentV2Lookup, PersistTorrentCollaboratorError,
