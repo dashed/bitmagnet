@@ -122,18 +122,18 @@ needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 id = "dht-routing-tree"
 part = "DHT messages"
 promise = "The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true"
-owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/routing_tree.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-routing-tree/src/lib.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Fixed cases, and recorded answers of Go."
-missing = "A statement of the rules apart from Go, and anything that holds for every history."
-change = "A crate of its own without dependencies, with the few functions that the node table needs."
+state = "Theorems about the translated code, for every history, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They don't count until bugs that are planted in the Rust code have each broken one."
+missing = "The planted bugs."
+change = "Done: a crate of its own without dependencies. `bitmagnet-dht` only converts its type for an ID."
 technique = "Aeneas translates the real code into Lean, and the theorems are about that translation: membership, counts, no panic, at most 160 levels, `closest`, and the rule of admission."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and eight planted bugs in the Rust code each break a proof."
 priority = "P0"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
 [guarantee.only_in]
-'RoutingTree::new\(' = ["bitmagnet-dht/src/ktable_core.rs", "bitmagnet-dht/src/node_table.rs"]
+'RoutingTree::new\(' = ["bitmagnet-dht/src/routing_tree.rs", "bitmagnet-dht/src/ktable_core.rs", "bitmagnet-dht/src/node_table.rs"]
 
 [[guarantee]]
 id = "dht-table"
