@@ -39,6 +39,31 @@ model both_workers::bug_unguarded_handoff                                 invari
 model both_workers::driven_alone                                          ok
 model both_workers::driven_handoff                                        ok
 
+model queue_cleanup::cleanup                                              ok
+model queue_cleanup::cleanup_of_two_asks                                  ok
+model queue_cleanup::every_overdue_job_goes                               ok
+model queue_cleanup::every_stop_ends                                      ok
+model queue_cleanup::before_one_statement_deletes_everything              property State::every_overdue_job_goes
+model queue_cleanup::before_a_cleaner_waits_for_the_other                 invariant State::no_cleaner_waits
+model queue_cleanup::before_a_job_without_a_time_stays                    step_property State::a_sweep_leaves_nothing_overdue
+model queue_cleanup::before_a_stop_waits_for_the_sweep                    property State::a_stop_ends
+model queue_cleanup::before_a_cleaner_says_nothing                        step_property State::it_says_what_it_did
+model queue_cleanup::before_no_program_cleans_up                          invariant State::someone_is_in_charge
+model queue_cleanup::an_image_that_ignores_the_setting                    ok
+model queue_cleanup::bug_ignores_the_status                               step_property State::only_overdue_jobs_go
+model queue_cleanup::bug_deletes_nothing                                  step_property State::a_sweep_leaves_nothing_overdue
+model queue_cleanup::bug_deletes_at_the_cutoff                            step_property State::only_overdue_jobs_go
+model queue_cleanup::bug_says_so_before_it_commits                        step_property State::it_says_what_it_did
+model queue_cleanup::bug_a_switch_leaves_nobody                           invariant State::someone_is_in_charge
+model queue_cleanup::driven                                               ok
+model queue_cleanup::driven_interrupted                                   ok in only 1 states
+
+model cleanup_owner::owner                                                ok in only 63 states
+model cleanup_owner::bug_sweeps_only_after_a_job                          property Owner::every_due_batch_goes
+model cleanup_owner::bug_sweeps_only_in_a_pause                           property Owner::every_due_batch_goes
+model cleanup_owner::bug_deletes_everything_first                         property Owner::every_job_is_taken
+model cleanup_owner::bug_tries_again_at_once                              invariant Owner::waits_after_an_error
+
 model ensure_job::ensure_job                                              ok
 model ensure_job::a_job_for_each_torrent                                  ok
 model ensure_job::everything_is_read_once_the_calls_stop                  ok
@@ -217,6 +242,28 @@ model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
+model parquet_publish::one_at_a_time                            ok
+model parquet_publish::segments                                 ok
+model parquet_publish::two_at_a_time                            ok
+model parquet_publish::two_with_segments                        ok
+model parquet_publish::every_run_ends                           ok
+model parquet_publish::before_nobody_syncs_the_contents         invariant State::what_is_named_is_whole
+model parquet_publish::before_a_failed_sync_is_ignored          invariant State::what_is_named_is_whole
+model parquet_publish::before_the_manifest_is_trusted           invariant State::the_watermark_is_true
+model parquet_publish::before_old_files_go_first                invariant State::what_is_named_is_whole
+model parquet_publish::before_a_compaction_leaves_the_manifest  invariant State::the_watermark_is_true
+model parquet_publish::before_nobody_takes_turns                invariant State::the_watermark_is_true
+model parquet_publish::before_a_seal_leaves_the_delta           invariant State::a_run_does_its_work
+model parquet_publish::before_a_prune_deletes_drafts            invariant State::a_command_keeps_its_files
+model parquet_publish::bug_names_first                          invariant State::what_is_named_is_whole
+model parquet_publish::bug_skips_the_directory                  invariant State::the_watermark_is_true
+model parquet_publish::bug_moves_the_watermark_first            invariant State::the_watermark_is_true
+model parquet_publish::bug_never_names                          invariant State::a_run_does_its_work
+
+model parquet_fold::backlog                   ok
+model parquet_fold::before_all_at_once        property State::the_backlog_shrinks
+model parquet_fold::bug_stops_at_a_large_one  property State::the_backlog_shrinks
+model parquet_fold::bug_skips_a_large_one     invariant State::tiers_never_grow
 model torznab_feed::feed                                             ok
 model torznab_feed::feed_with_more_changes                           ok
 model torznab_feed::known_limit_one_goes_and_another_is_not_seen     invariant State::is_seen_whatever_goes_away
@@ -351,6 +398,14 @@ driver queue_worker::process_torrent_worker_with_stops              ok in 4 runs
 driver queue_worker::known_bug_process_torrent_claims_after_a_stop  invariant(State::takes_nothing_after_a_stop)
 driver queue_worker::bug_process_torrent_refuses_everything         refused_enabled
 
+driver queue_cleanup::cleaners                                    ok in 40 runs
+driver queue_cleanup::cleaners_beside_jobs                        ok in 40 runs
+driver queue_cleanup::cleaners_interrupted                        ok in 40 runs
+driver queue_cleanup::bug_real_cleaners_ignore_the_status         diverges
+driver queue_cleanup::bug_real_cleaners_delete_nothing            diverges
+driver queue_cleanup::bug_real_cleaners_delete_at_the_cutoff      diverges
+driver queue_cleanup::bug_nobody_runs_the_rust_cleaner            diverges
+
 driver import_stream::go_importer                                 ok in 200 runs
 driver import_stream::go_importer_while_open                      ok in 60 runs
 driver import_stream::bug_notes_before_the_commit                 diverges
@@ -392,6 +447,13 @@ driver index_follow::bug_keeps_dead_documents                     diverges
 driver index_follow::bug_short_lag                                diverges
 driver index_follow::known_limit_a_late_commit_for_real           invariant(State::the_watermark_is_true)
 
+driver parquet_publish::one_after_another           ok in 60 runs
+driver parquet_publish::sealed_folded_and_merged    ok in 60 runs
+driver parquet_publish::two_at_the_same_time        ok in 60 runs
+driver parquet_publish::bug_syncs_no_files          diverges
+driver parquet_publish::bug_syncs_no_directories    diverges
+driver parquet_publish::bug_ignores_failures        diverges
+driver parquet_publish::bug_names_nothing           diverges
 driver torznab_feed::the_feed                           ok in 40 runs
 driver torznab_feed::the_feed_with_a_short_limit        ok in 10 runs
 driver torznab_feed::a_failure_is_an_error              ok in 20 runs
@@ -470,6 +532,7 @@ generated deletes                 passed 80 tests
 generated crawler_saves           passed 60 tests
 generated crawler_rows            passed 200 tests
 generated job_parity              passed 1500 tests
+generated cleanup_parity          passed 600 tests
 generated feed_parity             passed 5000 tests
 generated feed_text               passed 5000 tests
 
@@ -539,6 +602,8 @@ test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it    
 
 generated index_follow_histories  passed 80 tests
 generated index_follow_loop       passed 60 tests
+generated parquet_publish_histories  passed 100 tests
+generated parquet_versions           passed 30 tests
 
 test importer.test::TestGroupsAreSaved                                                ok
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok
@@ -577,6 +642,23 @@ test follow_pg::loop_pg::a_window_without_changes                               
 test follow_pg::loop_pg::deleted_added_again_and_deleted                              ok
 test follow_pg::loop_pg::classified_long_after_the_torrent_was_added                  ok
 test follow_pg::loop_pg::a_deleted_v2_torrent                                         ok
+
+test publish_pg::cases::what_a_command_named_survives_a_power_cut                ok
+test publish_pg::cases::a_command_fails_if_a_sync_or_a_rename_fails              ok
+test publish_pg::cases::a_seal_goes_on_from_a_manifest_that_is_on_disk           ok
+test publish_pg::cases::a_compaction_replaces_the_segments_too                   ok
+test publish_pg::cases::a_compaction_never_writes_to_files_that_have_a_name      ok
+test publish_pg::cases::a_prune_deletes_nothing_that_a_power_cut_can_name_again  ok
+test publish_pg::cases::a_prune_leaves_the_files_of_a_running_command_alone      ok
+test publish_pg::cases::an_older_compaction_does_not_replace_a_newer_one         ok
+test publish_pg::cases::a_damaged_watermark_is_not_zero                          ok
+test publish_pg::cases::a_damaged_file_stops_a_command_until_a_compaction        ok
+test publish_pg::cases::a_prune_leaves_folded_segments_to_a_reader               ok
+test publish_pg::cases::a_seal_is_seen_at_once                                   ok
+test publish_pg::cases::a_follower_shows_the_changes                             ok
+test publish_pg::cases::a_first_compaction_can_be_cut_at_any_point               ok
+test publish_pg::histories::every_history_ends_with_what_postgresql_has          ok
+test publish_pg::versions::two_versions_can_take_turns                           ok
 
 [live-go-parity]
 
