@@ -35,6 +35,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
+| `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
 | `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the observer. The crawler still has a copy of its own. See [below](#how-a-program-starts-runs-and-ends) |
@@ -1405,6 +1406,37 @@ counters and from its free places. The real socket is not in here; the tests in
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
+```
+
+## The end of the crawler's maintenance
+
+Nine tasks keep the DHT crawler's routing table fresh and find hashes. They share queues, and one that ends
+closes its end of them. At a stop, one of them hears it first and ends. A sibling may see the closed queue
+before it hears the stop, and then says that its input was closed. Until now that counted as a task that had
+ended by itself. So a good stop of the DHT observer ended with exit code 1 in 93 of 1,600 tries. Now it is
+none of 800.
+
+What a task says can't tell the two apart. The order can: the supervisor first takes every task that has
+already ended, and only then tells the others. `maintenance_stop.spock` is the model of that. A step is
+something that happens to the supervisor or to one of its children. These hold in all of the 1,993 states of
+`maintenance`, with 4 children:
+
+- A stop from outside is a good end, in whatever order the children hear it and whatever they see of each
+  other.
+- A child that ended before the stop is named, and makes the end a bad one. So does a target that failed. A
+  panic is passed on. This is also so if the stop comes in the same moment.
+- If one child ends, the others are told. The supervisor ends after all of them.
+- After a stop, no child begins.
+
+`bug_takes_a_closed_queue_for_an_own_end` is what it did. The others break one of these rules each, among them
+one that takes every end after a signal for a good one.
+
+The `test` blocks run the real supervisor (`bitmagnet-dht/src/dht_crawler_maintenance_drive.rs`) with nine
+children that end when a step says so. Which of the real children sees a closed queue first is a race. A test
+in `bitmagnet-dht-crawler/src/observe_only_supervisor.rs` tries that 400 times on several threads.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/maintenance_stop.spock     # needs no database
 ```
 
 ## How a program starts, runs and ends

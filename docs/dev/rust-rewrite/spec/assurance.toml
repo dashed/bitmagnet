@@ -283,6 +283,25 @@ target = 4
 'OwnedPermit|mpsc::Permit' = ["bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/dht_discovery.rs"]
 
 [[guarantee]]
+id = "maintenance-end"
+part = "DHT crawler"
+promise = "A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs"]
+spec = ["docs/dev/rust-rewrite/spec/maintenance_stop.spock"]
+programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
+levels = [1, 2, 3]
+evidence = ["model maintenance_stop::*", "driver maintenance_stop::*"]
+bounds = "The model has 4 tasks, the driver all 9, on one thread and with tasks that only end. The race of the real tasks is tried 400 times on several threads."
+bypasses = "A task that ends by itself in the moment between the supervisor's look and its word to the others counts as stopped. Its cause is still reported if it is a panic, a failed target or the end of the network."
+state = "One function says whether an end was good, and both programs use it."
+missing = "Nothing for this level."
+change = "None."
+technique = "None."
+accept = "No higher target."
+priority = "P2"
+target = 3
+
+[[guarantee]]
 id = "program-end"
 part = "DHT crawler"
 promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true"

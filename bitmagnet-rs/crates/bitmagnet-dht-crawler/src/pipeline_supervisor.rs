@@ -190,9 +190,7 @@ impl DhtCrawlerPipelineExit {
             }
             Self::Completed(exit) => {
                 exit.first_trigger == DhtCrawlerPipelineTrigger::ExternalShutdown
-                    && crate::observe_only_supervisor::maintenance_shutdown_is_clean(
-                        &exit.maintenance,
-                    )
+                    && matches!(&exit.maintenance, Ok(exit) if exit.is_clean_shutdown())
                     && matches!(
                         &exit.downstream.triage,
                         Ok(DhtInfoHashTriageWorkerExit::InputClosed)

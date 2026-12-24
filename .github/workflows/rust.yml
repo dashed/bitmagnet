@@ -910,7 +910,12 @@ jobs:
             -e BITMAGNET_DHT_OBSERVE_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS=3 \
             -e RUST_LOG=info \
             "$image")"
-          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          trap 'failed=$?
+            if [ "$failed" != 0 ]; then
+              docker inspect --format "{{.State.Status}}, exit code {{.State.ExitCode}}" "$container" || true
+              docker logs "$container" 2>&1 || true
+            fi
+            docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
           for attempt in $(seq 1 100); do
             if docker logs "$container" 2>&1 | grep -Fq 'bitmagnet-dht-observe started'; then
               break
