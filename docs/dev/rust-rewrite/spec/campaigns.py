@@ -199,7 +199,7 @@ def flawed_proof(name):
         file = Path(scratch) / f"{spec}.spock"
         file.write_text(flawed((SPEC / file.name).read_text(), model, flaw))
         command = (SPOCK, "prove", "--json", "--no-cache", "--ignore-expect", "--triage-depth", "0")
-        report = run(*command, file, "--model", model, verdicts=(12, 15, 150))
+        report = run(*command, file, "--model", model, verdicts=(12, 13, 15, 150))
     return from_spock_prove(json.loads(report), flaw)
 
 

@@ -243,6 +243,18 @@ class Verdict(unittest.TestCase):
         with self.assertRaises(campaigns.NoVerdict):
             campaigns.flawed("model a {\n    ..b;\n}\n\n" + spec.partition("\n\n")[2], "a", "Bad")
 
+    def test_a_flawed_proof_is_a_verdict_whichever_rule_it_breaks(self):
+        # Spock has an exit code for an invariant, and another for a rule about steps.
+        for code in 12, 13:
+            with self.subTest(code), tempfile.TemporaryDirectory() as scratch:
+                spock = Path(scratch) / "spock"
+                spock.write_text(f"#!/bin/sh\necho '{SPOCK_PROVE_FLAWED.strip()}'\nexit {code}\n")
+                spock.chmod(0o755)
+                with mock.patch.object(campaigns, "SPOCK", spock):
+                    name, ended, _ = campaigns.flawed_proof("stage_ledger::any_size~DropsUncounted")
+                self.assertEqual(name, "inductive stage_ledger::any_size~DropsUncounted")
+                self.assertEqual(ended, "refused State::end preserves State::no_hash_is_lost")
+
     def test_every_proof_is_tried_with_a_flaw(self):
         lines = {line for line in campaigns.expected("inductive")}
         for line in lines:
