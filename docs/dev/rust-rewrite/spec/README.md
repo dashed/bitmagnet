@@ -362,8 +362,9 @@ time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
 Whoever changes a torrent needs a job that reads it afterwards. The queue takes no second active job
 with the same fingerprint, and an insert that skips the conflict is not enough: the job that is there
 may be running, and have read the torrent before the change. `ensure_process_torrent_jobs` of
-migration 38 is for all of them, and `ensure_jobs_after_commit` in `bitmagnet-queue` calls it. It runs
-in the transaction that makes the change:
+migration 38 is for all of them. In Rust `ensure_jobs_after_commit` in `bitmagnet-queue` calls it, and
+in Go `EnsureJobsAfterCommit` in `internal/queue`, which the crawler and the importer use. It runs in
+the transaction that makes the change:
 
 1. Insert the job. If the queue takes it, that is all.
 2. Otherwise look at the job and its copies. If one waits, lock its row until the commit. No worker
@@ -385,9 +386,10 @@ and claims number 2 during a look gets the caller to add number 3.
 For each step that `spock test` picks, `drive-ensure-job.sh` has the real code take it, on a copy of
 the migrated database:
 
-- **The transactions** call `ensure_jobs_after_commit`. A trigger in the copy holds each after every
-  insert, whether the queue took the job or not, so a job can end or be claimed between two
-  statements. One transaction hands in its jobs in the opposite order.
+- **The transactions** call `ensure_jobs_after_commit`, or Go's `EnsureJobsAfterCommit` in a process of
+  its own (`real_ensure_job_called_by_go`, `real_ensure_job_for_each_torrent_called_by_go`). A trigger
+  in the copy holds each after every insert, whether the queue took the job or not, so a job can end
+  or be claimed between two statements. One transaction hands in its jobs in the opposite order.
 - **The jobs** are claimed and settled by the Rust queue, or by Go's real queue server in a process
   of its own (`real_ensure_job_beside_go`). The handler does nothing until a step ends it.
 
@@ -703,8 +705,8 @@ Four `bug_` tests must fail:
 The importer's code from before both fixes was driven once in the same way, and the model rejects it
 for each of the two.
 
-Neither model sees that the timer fires, that a job's torrents are in random order, or that the
-database leaves the caller's context alone once the import is closed. The Go tests check these.
+Neither model sees that the timer fires, that a group may meet an active job, or that the database
+leaves the caller's context alone once the import is closed. The Go tests check these.
 
 `TestGeneratedImports` runs seeded streams with up to three senders, faults, a cancel and a `Close`
 at any moment. Ephyra has no Go side, so this uses a small generator of its own, which does not
@@ -715,13 +717,11 @@ POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disab
   go test -race -tags integration ./internal/importer/...
 ```
 
-Two things are left as they were:
+A stream may be sent again while its first jobs are active. Such a group failed on the job that was
+there. Now it makes sure of its job like everyone else ([see above](#a-job-for-a-change)).
 
-- **A disconnect doesn't cancel an import.** The server doesn't pass the end of a request on to its
-  handlers, so what has arrived is saved.
-- **A group still fails if a waiting job names the same torrents in the same order.** The job's order
-  is random, so in practice that takes a group of one or a few torrents. A stream whose last group is
-  one torrent fails there if it is sent again too soon.
+One thing is left as it was: **a disconnect doesn't cancel an import.** The server doesn't pass the
+end of a request on to its handlers, so what has arrived is saved.
 
 ## The followers of the search indexes
 

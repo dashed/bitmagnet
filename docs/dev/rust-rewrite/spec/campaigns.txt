@@ -303,6 +303,8 @@ driver batch_queue::known_limit_a_running_job_is_enough_for_real  invariant(Stat
 driver ensure_job::real_ensure_job                             ok in 60 runs
 driver ensure_job::real_ensure_job_for_each_torrent            ok in 60 runs
 driver ensure_job::real_ensure_job_beside_go                   ok in 60 runs
+driver ensure_job::real_ensure_job_called_by_go                ok in 60 runs
+driver ensure_job::real_ensure_job_for_each_torrent_called_by_go  ok in 60 runs
 driver ensure_job::bug_real_ensure_job_only_inserts            diverges
 driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  diverges
 driver ensure_job::bug_real_ensure_job_does_nothing            diverges before its first step
@@ -512,6 +514,8 @@ test importer.test::TestCloseSavesWhatImportTook                                
 test importer.test::TestCancelWhileASenderWaits                                       ok
 test importer.test::TestCancelWhileAQueryIsSent                                       ok
 test importer.test::TestARolledBackSourceIsCreatedAgain                               ok
+test importer.test::TestADeadlockIsNoLostGroup                                        ok
+test importer.test::TestAGroupThatMeetsAnActiveJob                                    ok
 test importer.test::TestGeneratedImports                                              ok
 test importer.test::TestSpockDrive                                                    skipped
 
@@ -519,7 +523,7 @@ test httpserver.test::TestImport                                                
 test httpserver.test::TestARepeatedImport                                             ok
 test httpserver.test::TestABadLineClosesTheImport                                     ok
 test httpserver.test::TestALineWithoutAHashIsRefused                                  ok
-test httpserver.test::TestAClashDoesNotFailTheNextGroup                               ok
+test httpserver.test::TestAGroupThatFailsDoesNotFailTheNext                           ok
 test httpserver.test::TestADisconnectEndsTheImport                                    ok
 test httpserver.test::TestNoLineOfALongImportIsLost                                   ok
 test httpserver.test::TestAnImportThatIsCutOffIsNotComplete                           ok
