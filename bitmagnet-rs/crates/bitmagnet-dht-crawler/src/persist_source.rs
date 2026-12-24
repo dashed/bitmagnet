@@ -16,13 +16,13 @@ use crate::persist_source_route::{DhtPersistSourceReceiver, DhtPersistSourceRequ
 use crate::stage::{self, as_usize, Batch, Batches, Books, Counter, Ended, Held, Stage};
 
 /// Go production's maximum number of raw scrape observations in one batch.
-pub const DHT_PERSIST_SOURCE_BATCH_LIMIT: usize = 1_000;
+pub(crate) const DHT_PERSIST_SOURCE_BATCH_LIMIT: usize = 1_000;
 /// Rust's owned first-item-relative flush interval, equal to Go's configured
 /// persist-source batching interval.
-pub const DHT_PERSIST_SOURCE_BATCH_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const DHT_PERSIST_SOURCE_BATCH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Error type returned by an injected source-batch writer.
-pub type PersistSourceCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
+pub(crate) type PersistSourceCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
 
 /// Typed completion error for one atomic source-batch write.
 ///

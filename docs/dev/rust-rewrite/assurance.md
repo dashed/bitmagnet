@@ -21,10 +21,11 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | --- | --- | --- | --- | --- |
 | DHT messages | [Every packet from the network becomes a message that keeps the rules, or an error](#dht-decoder) | none | L5 | P0 |
 | DHT messages | [No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop](#dht-loop) | L1, L2, L3 | L5 | P1 |
-| DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true](#dht-routing-tree) | none | L5 | P0 |
+| DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true](#dht-routing-tree) | L1, L5 | L5 | P0 |
 | DHT messages | [The node table, the hash table and the map by address agree with each other after every change](#dht-table) | none | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | none | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
+| DHT crawler | [The books of a stage count each hash and each result once, and let no more batches work than its limit](#stage-books) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true](#program-end) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
@@ -99,10 +100,12 @@ The routing tree is exactly the set of IDs that were admitted and not dropped, a
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `RoutingTree::new\(` only in `bitmagnet-dht/src/routing_tree.rs`, `bitmagnet-dht/src/ktable_core.rs`, `bitmagnet-dht/src/node_table.rs`
 - **Ways around it:** none known
-- **Now:** none. Theorems about the translated code, for every history, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They don't count until bugs that are planted in the Rust code have each broken one.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Missing:** The planted bugs.
+- **Now:** L1, L5. Theorems about the translated code, for every history, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves.
+- **Specification:** `bitmagnet-proofs/RoutingTree/Spec.lean`
+- **Evidence:** `proof bitmagnet_routing_tree.*`
+- **Controls:** 13 bugs planted in the Rust code, one at a time. Each stops a proof, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs)
+- **Bounds:** At most `usize::MAX` calls after `new`.
+- **Missing:** Nothing for level 5. Outside of the proof: `bitmagnet-dht` converts its own type for an ID, which only tests cover, and the lock and the network around the table.
 - **Architecture:** Done: a crate of its own without dependencies. `bitmagnet-dht` only converts its type for an ID.
 - **Way to L5:** Aeneas translates the real code into Lean, and the theorems are about that translation: membership, counts, no panic, at most 160 levels, `closest`, and the rule of admission.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and eight planted bugs in the Rust code each break a proof.
@@ -150,17 +153,36 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `\bLedger::new\(` only in `bitmagnet-dht-crawler/src/stage.rs`; `\bEntry \{` only in `bitmagnet-stage-ledger/src/lib.rs`; `\bOption<Entry>` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`; `JoinSet::new\(` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-dht-crawler/src/pipeline_supervisor.rs`, `bitmagnet-dht-crawler/src/observe_only_supervisor.rs`, `bitmagnet-dht-crawler-app/src/process.rs`, `bitmagnet-program/src/http.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs`, `bitmagnet-dht/src/dht_discovered_node_find_worker.rs`, `bitmagnet-dht/src/dht_discovered_node_ping_worker.rs`, `bitmagnet-dht/src/dht_sample_infohashes_worker.rs`
+- **Choke points:** `\bOption<Entry>` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`; `JoinSet::new\(` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-dht-crawler/src/pipeline_supervisor.rs`, `bitmagnet-dht-crawler/src/observe_only_supervisor.rs`, `bitmagnet-dht-crawler-app/src/process.rs`, `bitmagnet-program/src/http.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs`, `bitmagnet-dht/src/dht_discovered_node_find_worker.rs`, `bitmagnet-dht/src/dht_discovered_node_ping_worker.rs`, `bitmagnet-dht/src/dht_sample_infohashes_worker.rs`
 - **Ways around it:** Save-torrent still has a loop and counters of its own. Triage has a loop of its own: when it ends within a batch, it says itself what is left of it, and it hands each hash on itself.
 - **Now:** L1, L2, L3. For one stage, the model is proven for every number of hashes, results and batches and every limit. In the code, what a stage works on is a value that counts itself when it is dropped, and a batch that ends twice does not compile.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Controls:** in the same campaigns
-- **Bounds:** The six stages together: a few hashes and small queues in the model, and 60 histories for each setup of the driver. One stage alone: every size, but that the books have at work what the batches have is only checked for two batches and three hashes. Fewer than 2^64 hashes.
-- **Missing:** For level 4, save-torrent on the module, and triage's two exceptions. For level 5, a proof about the code of the books, above all that they have at work what the batches have, for any number of batches.
+- **Bounds:** The six stages together: a few hashes and small queues in the model, and 60 histories for each setup of the driver. One stage alone: its books at every size, see `stage-books`, and its loop only in the driven histories.
+- **Missing:** For level 4, save-torrent on the module, and triage's two exceptions. For level 5, anything about the code of the loop: only that of the books is proven.
 - **Architecture:** Save-torrent moves to the module. Triage's loop too, if the module can end a stage because a next queue has closed.
-- **Way to L5:** Kani or Lean on the crate of the books, which has no dependency.
+- **Way to L5:** The books are proven, see `stage-books`. For the loop, a kernel that decides what comes next, without tokio.
 - **Done when:** Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted.
+- **Depends on:** stage-books, [#38](https://github.com/dashed/bitmagnet/issues/38)
+
+### stage-books
+
+The books of a stage count each hash and each result once, and let no more batches work than its limit.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\bLedger::new\(` only in `bitmagnet-dht-crawler/src/stage.rs`; `\bEntry \{` only in `bitmagnet-stage-ledger/src/lib.rs`
+- **Ways around it:** A batch could go back to the books of another stage. `Held` in `stage.rs` is the only one that has both.
+- **Now:** L1, L2, L3, L5. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes or results have that fate.
+- **Specification:** `docs/dev/rust-rewrite/spec/stage_ledger.spock`, `bitmagnet-proofs/StageLedger/Spec.lean`
+- **Evidence:** `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`, `proof bitmagnet_stage_ledger.*`
+- **Controls:** Planted bugs in the Rust code, each translated and refused by a proof, see the pull request.
+- **Bounds:** Fewer than 2^64 calls. `Ledger::new` is not translated: it is one line that gives its `NonZeroU64` to `with_limit`. The translation by Charon and Aeneas is trusted.
+- **Missing:** For level 4, a type that ties a batch to its books.
+- **Architecture:** None.
+- **Way to L5:** Aeneas translates the real code into Lean. The specification has each hash by itself, and the theorems say that the numbers of the code are the counts.
+- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
 - **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### crawler-stop

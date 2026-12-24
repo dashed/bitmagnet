@@ -158,8 +158,13 @@ part = "DHT messages"
 promise = "The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true"
 owner = ["bitmagnet-rs/crates/bitmagnet-routing-tree/src/lib.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Theorems about the translated code, for every history, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They don't count until bugs that are planted in the Rust code have each broken one."
-missing = "The planted bugs."
+spec = ["bitmagnet-proofs/RoutingTree/Spec.lean"]
+levels = [1, 5]
+evidence = ["proof bitmagnet_routing_tree.*"]
+controls = "13 bugs planted in the Rust code, one at a time. Each stops a proof, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs)"
+state = "Theorems about the translated code, for every history, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves."
+bounds = "At most `usize::MAX` calls after `new`."
+missing = "Nothing for level 5. Outside of the proof: `bitmagnet-dht` converts its own type for an ID, which only tests cover, and the lock and the network around the table."
 change = "Done: a crate of its own without dependencies. `bitmagnet-dht` only converts its type for an ID."
 technique = "Aeneas translates the real code into Lean, and the theorems are about that translation: membership, counts, no panic, at most 160 levels, `closest`, and the rule of admission."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and eight planted bugs in the Rust code each break a proof."
@@ -216,20 +221,42 @@ levels = [1, 2, 3]
 state = "For one stage, the model is proven for every number of hashes, results and batches and every limit. In the code, what a stage works on is a value that counts itself when it is dropped, and a batch that ends twice does not compile."
 evidence = ["model crawler_stages::*", "driver crawler_stages::*", "model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*"]
 bypasses = "Save-torrent still has a loop and counters of its own. Triage has a loop of its own: when it ends within a batch, it says itself what is left of it, and it hands each hash on itself."
-bounds = "The six stages together: a few hashes and small queues in the model, and 60 histories for each setup of the driver. One stage alone: every size, but that the books have at work what the batches have is only checked for two batches and three hashes. Fewer than 2^64 hashes."
-missing = "For level 4, save-torrent on the module, and triage's two exceptions. For level 5, a proof about the code of the books, above all that they have at work what the batches have, for any number of batches."
+bounds = "The six stages together: a few hashes and small queues in the model, and 60 histories for each setup of the driver. One stage alone: its books at every size, see `stage-books`, and its loop only in the driven histories."
+missing = "For level 4, save-torrent on the module, and triage's two exceptions. For level 5, anything about the code of the loop: only that of the books is proven."
 change = "Save-torrent moves to the module. Triage's loop too, if the module can end a stage because a next queue has closed."
-technique = "Kani or Lean on the crate of the books, which has no dependency."
+technique = "The books are proven, see `stage-books`. For the loop, a kernel that decides what comes next, without tokio."
 accept = "Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted."
+priority = "P0"
+target = 5
+needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+[guarantee.only_in]
+'\bOption<Entry>' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-stage-ledger/src/lib.rs"]
+# No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
+'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-dht-crawler-app/src/process.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
+
+[[guarantee]]
+id = "stage-books"
+part = "DHT crawler"
+promise = "The books of a stage count each hash and each result once, and let no more batches work than its limit"
+owner = ["bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
+spec = ["docs/dev/rust-rewrite/spec/stage_ledger.spock", "bitmagnet-proofs/StageLedger/Spec.lean"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3, 5]
+state = "For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes or results have that fate."
+evidence = ["model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*", "proof bitmagnet_stage_ledger.*"]
+controls = "Planted bugs in the Rust code, each translated and refused by a proof, see the pull request."
+bypasses = "A batch could go back to the books of another stage. `Held` in `stage.rs` is the only one that has both."
+bounds = "Fewer than 2^64 calls. `Ledger::new` is not translated: it is one line that gives its `NonZeroU64` to `with_limit`. The translation by Charon and Aeneas is trusted."
+missing = "For level 4, a type that ties a batch to its books."
+change = "None."
+technique = "Aeneas translates the real code into Lean. The specification has each hash by itself, and the theorems say that the numbers of the code are the counts."
+accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof."
 priority = "P0"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
 '\bLedger::new\(' = ["bitmagnet-dht-crawler/src/stage.rs"]
 '\bEntry \{' = ["bitmagnet-stage-ledger/src/lib.rs"]
-'\bOption<Entry>' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-stage-ledger/src/lib.rs"]
-# No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
-'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-dht-crawler-app/src/process.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
 [[guarantee]]
 id = "crawler-stop"

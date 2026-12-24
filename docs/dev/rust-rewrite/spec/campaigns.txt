@@ -925,3 +925,12 @@ proof bitmagnet_routing_tree.every_history                Classical.choice, Quot
 proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
+
+proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.has_room_is_true              Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.no_item_is_lost               Quot.sound, propext
+proof bitmagnet_stage_ledger.no_result_is_lost             Quot.sound, propext
+proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.the_limit_holds               propext

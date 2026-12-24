@@ -22,7 +22,7 @@ use crate::{
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(400).unwrap();
 
 /// Error returned by an injected metainfo-request collaborator.
-pub type RequestMetaInfoCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
+pub(crate) type RequestMetaInfoCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
 
 /// Peer-wire metainfo requester used by the owned worker.
 #[async_trait]
@@ -63,7 +63,7 @@ pub trait DhtInfoHashBlocker: Send + Sync {
 
 /// Adapter for Bitmagnet's default, side-effect-free metainfo policy.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct DefaultDhtMetaInfoBanningChecker;
+pub(crate) struct DefaultDhtMetaInfoBanningChecker;
 
 impl DhtMetaInfoBanningChecker for DefaultDhtMetaInfoBanningChecker {
     fn check(&self, info: &Info) -> Result<(), RequestMetaInfoCollaboratorError> {

@@ -103,7 +103,7 @@ pub struct DhtCrawlerPipelineDownstreamExits {
 ///
 /// The outer result is task panic/cancellation. The inner result is the exact
 /// blocking-manager transaction outcome.
-pub type DhtCrawlerPipelineBlockingResult =
+pub(crate) type DhtCrawlerPipelineBlockingResult =
     Result<Result<BlockingFinalizeOutcome, BlockingError>, JoinError>;
 
 #[derive(Debug, thiserror::Error)]

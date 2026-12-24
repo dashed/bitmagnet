@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Which images can a pull request change? CI builds only those.
+"""What does a pull request have to run? CI leaves out what its changes cannot reach.
 
-  changed.py images NAME...    of these, a JSON list of the ones to build
+  changed.py images NAME...    of these images, a JSON list of the ones to build
+  changed.py jobs WORKFLOW     the same for the jobs of checks.yml, or the languages of codeql.yml
   changed.py controls          whether this script itself gives the right answers
 
 A pull request is checked out as a merge, so its changes are those against the merge's first
-parent. Everywhere else, and whenever something is unclear, every image is built.
+parent. Everywhere else, and whenever something is unclear, everything runs.
+
+JOBS has the paths that a job does not read. Any other path makes it run, a new one too.
 
 What an image is made of stands in its Dockerfile: the packages behind `cargo build -p`, and what
 `COPY` takes from outside of `bitmagnet-rs`. Of the files that all images share, only the part
@@ -19,9 +22,10 @@ import re
 import subprocess
 import sys
 import tomllib
+from fnmatch import fnmatchcase
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 RUST = ROOT / "bitmagnet-rs"
 WORKFLOW = ".github/workflows/rust.yml"
 MANIFEST = "bitmagnet-rs/Cargo.toml"
@@ -138,13 +142,74 @@ def git(*args):
                           text=True).stdout
 
 
-def images_to_build(images):
+def changes():
+    """What a pull request starts from, and the files that it changes. None if this is none."""
     parents = git("rev-list", "--parents", "-n1", "HEAD").split()[1:]
     if os.environ.get("GITHUB_EVENT_NAME") != "pull_request" or len(parents) != 2:
-        return images
+        return None
     files = git("diff", "--name-only", "--no-renames", "-z", parents[0], "HEAD").split("\0")[:-1]
-    return to_build(images, files, lambda file: git("show", f"{parents[0]}:{file}"),
+    return parents[0], files
+
+
+def images_to_build(images):
+    if not (changed := changes()):
+        return images
+    base, files = changed
+    return to_build(images, files, lambda file: git("show", f"{base}:{file}"),
                     lambda file: (ROOT / file).read_text())
+
+
+# What the jobs for Go do not read. A `*` stands for slashes, too.
+NO_GO = ["bitmagnet-rs/*", "bitmagnet-lean/*", "bitmagnet-proofs/*", "docs/*",
+         ".github/workflows/*", "AGENTS.md", "CLAUDE.md", "FORK_WORKFLOW.md", "README.md"]
+# What they do read there.
+GO_ALL_THE_SAME = [
+    "bitmagnet-rs/proto/*",  # `generated` makes Go code from it.
+    "bitmagnet-rs/crates/bitmagnet-tmdb/src/go_status_text.tsv",  # internal/tmdb tests it.
+    "bitmagnet-rs/fixtures/dht_runtime_lifecycle.json",  # tools/parity tests it.
+]
+# JavaScript and Ruby stand in none of these. CodeQL looks for JavaScript in workflows, too.
+NO_SCRIPTS = ["bitmagnet-rs/*", "bitmagnet-lean/*", "bitmagnet-proofs/*", "docs/*", "internal/*",
+              "cmd/*", "tools/*", "migrations/*", "testdata/*", "go.mod", "go.sum", "*.go", "*.md"]
+GO = NO_GO, GO_ALL_THE_SAME
+# For each workflow its jobs, with the paths that a job does not read, and exceptions from these.
+# `lint` is not here, because Prettier reads everything.
+JOBS = {
+    "checks.yml": {"test": GO, "generated": GO, "golden-files": GO, "corpus": GO},
+    "codeql.yml": {
+        "go": GO,
+        "javascript-typescript": (NO_SCRIPTS, []),
+        "ruby": ([*NO_SCRIPTS, ".github/*", "graphql/*", "webui/*", "webui-react/*"], []),
+    },
+}
+
+
+def is_read_by(workflow, job, file):
+    if file in (f".github/workflows/{workflow}", ".github/changed.py"):
+        return True
+    unread, exceptions = JOBS[workflow][job]
+
+    def is_one_of(patterns):
+        return any(fnmatchcase(file, pattern) for pattern in patterns)
+
+    return not is_one_of(unread) or is_one_of(exceptions)
+
+
+def to_run(workflow, files):
+    run = []
+    for job in JOBS[workflow]:
+        why = [file for file in files if is_read_by(workflow, job, file)]
+        print(f"{job}: " + (f"runs, because of {len(why)} files such as {why[0]}" if why
+                            else "reads nothing that has changed"), file=sys.stderr)
+        if why:
+            run.append(job)
+    return run
+
+
+def jobs_to_run(workflow):
+    if not (changed := changes()):
+        return list(JOBS[workflow])
+    return to_run(workflow, changed[1])
 
 
 ALL = ["search", "filesearch", "graphql", "process-torrent-batch", "process-torrent-worker",
@@ -181,9 +246,85 @@ CONTROLS = [
      ["dht-observe"]),
 ]
 
+GO_JOBS = ["test", "generated", "golden-files", "corpus"]
+SCRIPTS = ["javascript-typescript", "ruby"]
+# Changed files, and what runs then of checks.yml and of codeql.yml.
+PATHS = [
+    (["bitmagnet-rs/crates/bitmagnet-queue/src/lib.rs", "bitmagnet-rs/Cargo.lock"], [], []),
+    (["docs/dev/rust-rewrite/spec/batch_queue.spock", "bitmagnet-lean/lakefile.toml",
+      "bitmagnet-proofs/tools.sh"], [], []),
+    (["README.md"], [], []),
+    (["internal/importer/importer.go"], GO_JOBS, ["go"]),
+    (["bitmagnet-rs/README.md", "go.sum"], GO_JOBS, ["go"]),
+    (["migrations/00001_init.sql"], GO_JOBS, ["go"]),
+    (["testdata/parity/dht/health.jsonl"], GO_JOBS, ["go"]),
+    # Go reads these three, although they are the Rust port's.
+    (["bitmagnet-rs/proto/bitmagnet/search.proto"], GO_JOBS, ["go"]),
+    (["bitmagnet-rs/crates/bitmagnet-tmdb/src/go_status_text.tsv"], GO_JOBS, ["go"]),
+    (["bitmagnet-rs/fixtures/dht_runtime_lifecycle.json"], GO_JOBS, ["go"]),
+    (["bitmagnet-rs/fixtures/another.json"], [], []),
+    (["webui/src/app/app.component.ts"], GO_JOBS, ["go", "javascript-typescript"]),
+    (["bitmagnet.io/_plugins/schemas.rb"], GO_JOBS, ["go", *SCRIPTS]),
+    # `generated` writes this one, so an edit by hand has to start it.
+    (["bitmagnet.io/schemas/classifier-0.1.json"], GO_JOBS, ["go", *SCRIPTS]),
+    (["a-new-folder/file"], GO_JOBS, ["go", *SCRIPTS]),
+    ([".github/actions/postgres-without-disk/action.yml"], GO_JOBS,
+     ["go", "javascript-typescript"]),
+    # A workflow runs all of itself if it has changed, and this script decides for both.
+    ([".github/workflows/rust.yml"], [], ["javascript-typescript"]),
+    ([".github/workflows/checks.yml"], GO_JOBS, ["javascript-typescript"]),
+    ([".github/workflows/codeql.yml"], [], ["go", *SCRIPTS]),
+    ([".github/changed.py"], GO_JOBS, ["go", *SCRIPTS]),
+    ([], [], []),
+]
+# What each language of CodeQL is written in, and every such file has to make it run.
+WRITTEN_IN = {
+    "go": ("*.go",),
+    "javascript-typescript": ("*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.html"),
+    "ruby": ("*.rb", "*Gemfile"),
+}
+
+
+def control_paths():
+    """What is wrong with JOBS."""
+    for files, *expected in PATHS:
+        found = [to_run(workflow, files) for workflow in JOBS]
+        if found != expected:
+            yield f"{files}: expected {expected}, found {found}"
+
+    tracked = git("ls-files", "-z").split("\0")[:-1]
+    for language, patterns in WRITTEN_IN.items():
+        missed = [file for file in tracked if any(fnmatchcase(file, p) for p in patterns)
+                  and not is_read_by("codeql.yml", language, file)]
+        if missed:
+            yield f"{len(missed)} files such as {missed[0]} do not make CodeQL run for {language}"
+    for pattern in GO_ALL_THE_SAME:
+        if not any(fnmatchcase(file, pattern) for file in tracked):
+            yield f"{pattern} names no file"
+
+    # A test with a build tag runs in rust.yml. Any other may only name a file that makes it run.
+    for file in tracked:
+        text = (ROOT / file).read_text() if file.endswith(".go") else ""
+        if not re.search(r"(?m)^//go:build ", text):
+            for named in set(re.findall(r'"((?:[\w.-]+/)+[\w.-]+)"', text)) & set(tracked):
+                if not is_read_by("checks.yml", "test", named):
+                    yield f"{file} names {named}, which does not make its test run"
+
+    for workflow, jobs in JOBS.items():
+        text = (ROOT / ".github/workflows" / workflow).read_text()
+        for job in jobs:
+            asks = f"if: contains(fromJSON(needs.changes.outputs.run), '{job}')\n"
+            if workflow == "codeql.yml":
+                asks = "if: needs.changes.outputs.run != '[]'\n"
+            if asks not in text:
+                yield f"{workflow} does not ask whether {job} has to run"
+
 
 def controls():
     wrong = 0
+    for why in control_paths():
+        wrong += 1
+        print(why)
     for file, change, expected in CONTROLS:
         def before(path):
             return (ROOT / path).read_text()
@@ -198,7 +339,7 @@ def controls():
         if found != expected:
             wrong += 1
             print(f"{file} {change or ''}: expected {expected}, found {found}")
-    print(f"{len(CONTROLS)} controls, {wrong} wrong")
+    print(f"{len(CONTROLS) + len(PATHS)} controls, {wrong} wrong")
     return wrong
 
 
@@ -208,5 +349,7 @@ if __name__ == "__main__":
             sys.exit(1 if controls() else 0)
         case ["images", *images] if images:
             print(json.dumps(images_to_build(images)))
+        case ["jobs", workflow] if workflow in JOBS:
+            print(json.dumps(jobs_to_run(workflow)))
         case _:
             sys.exit(__doc__)
