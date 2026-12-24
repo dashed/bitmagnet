@@ -2473,7 +2473,7 @@ mod tests {
         assert_eq!(metrics.retained_capped_count(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn route_deadline_serves_accumulated_prefix_not_pg_fallback() {
         let candidate_source = Arc::new(FakeCandidates::returning(&[id(1), id(2)], 2));
         let mut fake_pg = FakePg::new(
@@ -2505,7 +2505,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_time_limit_without_any_row_is_an_error() {
         let candidates = Arc::new(FakeCandidates::returning(&[id(1)], 1));
         let mut fake_pg = FakePg::new(vec![item(1, 1, true)], HashMap::from([(id(1), 1)]));
@@ -2538,7 +2538,7 @@ mod tests {
         assert_eq!(metrics.deadline_capped_count(), 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_index_that_is_too_slow_declines() {
         let mut candidates = FakeCandidates::returning(&[id(1)], 1);
         candidates.delay = Duration::from_millis(100);
@@ -3233,7 +3233,7 @@ mod tests {
         assert_eq!(metrics.route_count(RouteResult::Fallback), 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn c4_deadline_serves_accumulated_prefix_and_dependency_failure_falls_back() {
         let candidates = Arc::new(FakeCandidates::returning(&[id(1), id(2)], 2));
         let mut fake_pg = FakePg::new(
