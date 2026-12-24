@@ -24,6 +24,64 @@ theorem count_le_atWork (l : List Item) (b : Nat) : l.count (.atWork b) ≤ l.co
 theorem count_le_waiting (l : List Found) (b : Nat) : l.count (.waiting b) ≤ l.countP Found.isWaiting :=
   List.countP_mono_left fun x _ h => by simp only [beq_iff_eq] at h; subst h; rfl
 
+/-- Each number is a part of `size`, which grows by at most one with each step. So none overflows before
+`size` does. -/
+def size (s : Stage) : Nat := s.items.length + s.results.length + s.queueDropped + s.actsDropped
+
+theorem numbers_sum (s : Stage) :
+    s.numbers.taken = s.numbers.filling + s.numbers.atWork + s.numbers.worked + s.numbers.gaveUp
+      + s.numbers.dropped + s.numbers.unsure + s.numbers.failed ∧
+    s.numbers.found = s.numbers.waiting + s.numbers.handedOn + s.numbers.refused
+      + s.numbers.resultsDropped ∧
+    s.size = s.numbers.taken + s.numbers.found + s.numbers.queueDropped + s.numbers.actsDropped :=
+  ⟨items_sum _, results_sum _, rfl⟩
+
+/-! What moving the items or the results of the batch `b` does to those of a batch. -/
+
+theorem items_of_same {b n : Nat} {x : Item} {l : List Item} (hx : x.isAtWork = false)
+    (hn : n ≤ l.count (.atWork b)) :
+    (move (.atWork b) x n l).count (.atWork b) = l.count (.atWork b) - n := by
+  have := count_move (b := x) (.atWork b) l n hn
+  have h : ¬ x = .atWork b := by rintro rfl; cases hx
+  simp [h] at this; omega
+
+theorem items_of_other {b c n : Nat} {x : Item} {l : List Item} (hx : x.isAtWork = false)
+    (hn : n ≤ l.count (.atWork b)) (hc : c ≠ b) :
+    (move (.atWork b) x n l).count (.atWork c) = l.count (.atWork c) := by
+  have := count_move (b := x) (.atWork c) l n hn
+  have h : ¬ x = .atWork c := by rintro rfl; cases hx
+  have h' : ¬ b = c := fun e => hc e.symm
+  simpa [h, h'] using this
+
+theorem results_of_same {b n : Nat} {x : Found} {l : List Found} (hx : x.isWaiting = false)
+    (hn : n ≤ l.count (.waiting b)) :
+    (move (.waiting b) x n l).count (.waiting b) = l.count (.waiting b) - n := by
+  have := count_move (b := x) (.waiting b) l n hn
+  have h : ¬ x = .waiting b := by rintro rfl; cases hx
+  simp [h] at this; omega
+
+theorem results_of_other {b c n : Nat} {x : Found} {l : List Found} (hx : x.isWaiting = false)
+    (hn : n ≤ l.count (.waiting b)) (hc : c ≠ b) :
+    (move (.waiting b) x n l).count (.waiting c) = l.count (.waiting c) := by
+  have := count_move (b := x) (.waiting c) l n hn
+  have h : ¬ x = .waiting c := by rintro rfl; cases hx
+  have h' : ¬ b = c := fun e => hc e.symm
+  simpa [h, h'] using this
+
+/-- A batch that goes to work has what was filling up. The others keep what they have. -/
+theorem items_of_new {b c : Nat} {l : List Item} : (moveAll .filling (.atWork b) l).count (.atWork c)
+    = l.count (.atWork c) + if c = b then l.count .filling else 0 := by
+  have := count_moveAll (a := Item.filling) (b := .atWork b) (.atWork c) l
+  by_cases h : c = b
+  · subst h; simpa using this
+  · have h' : ¬ b = c := fun e => h e.symm
+    simpa [h, h'] using this
+
+/-- The end of the stage changes nothing about the batches at work. -/
+theorem items_of_closed {c : Nat} {l : List Item} :
+    (moveAll .filling .dropped l).count (.atWork c) = l.count (.atWork c) := by
+  simpa using count_moveAll (a := Item.filling) (b := .dropped) (.atWork c) l
+
 variable {limit : Nat} {s : Stage}
 
 theorem numbers_start (h : ¬(s.isClosed = true ∨ limit ≤ s.batches.length)) :

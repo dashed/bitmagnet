@@ -8,9 +8,6 @@ namespace Bitmagnet.Stage.Stage
 
 variable {limit : Nat}
 
-/-- How much was counted so far. It bounds each of the numbers. -/
-def size (s : Stage) : Nat := s.items.length + s.results.length + s.queueDropped + s.actsDropped
-
 theorem size_step (s : Stage) (x : Step) : (s.step limit x).2.size ≤ s.size + 1 := by
   cases x with
   | take => simp only [step]; split <;> simp [size] <;> omega

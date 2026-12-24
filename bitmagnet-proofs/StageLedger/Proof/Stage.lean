@@ -6,7 +6,11 @@ public import StageLedger.Proof.Move
 
 namespace Bitmagnet.Stage
 
-theorem lookup_none_iff {l : List (Nat × Bool)} {b : Nat} :
+/-! What a list says about a batch, by its number. -/
+
+variable {β : Type}
+
+theorem lookup_none_iff {l : List (Nat × β)} {b : Nat} :
     l.lookup b = none ↔ ∀ x ∈ l, x.1 ≠ b := by
   induction l with
   | nil => simp
@@ -17,7 +21,7 @@ theorem lookup_none_iff {l : List (Nat × Bool)} {b : Nat} :
     · have h' : ¬ n = b := fun e => h e.symm
       simp [List.lookup, beq_eq_false_iff_ne.2 h, ih, h']
 
-theorem lookup_filter {l : List (Nat × Bool)} {b c : Nat} :
+theorem lookup_filter {l : List (Nat × β)} {b c : Nat} :
     (l.filter fun x => x.1 ≠ b).lookup c = if c = b then none else l.lookup c := by
   induction l with
   | nil => simp
@@ -37,7 +41,7 @@ theorem lookup_filter {l : List (Nat × Bool)} {b c : Nat} :
           beq_eq_false_iff_ne.2 hc]
         exact ih
 
-theorem lookup_set {l : List (Nat × Bool)} {b c : Nat} {v : Bool} :
+theorem lookup_set {l : List (Nat × β)} {b c : Nat} {v : β} :
     (l.map fun x => if x.1 = b then (b, v) else x).lookup c
       = if c = b then (l.lookup b).map fun _ => v else l.lookup c := by
   induction l with
@@ -56,7 +60,7 @@ theorem lookup_set {l : List (Nat × Bool)} {b c : Nat} {v : Bool} :
         simp only [List.map_cons, h, ite_false, List.lookup, beq_eq_false_iff_ne.2 hc, beq_eq_false_iff_ne.2 h']
         exact ih
 
-theorem names_set (l : List (Nat × Bool)) (b : Nat) (v : Bool) :
+theorem names_set (l : List (Nat × β)) (b : Nat) (v : β) :
     (l.map fun x => if x.1 = b then (b, v) else x).map Prod.fst = l.map Prod.fst := by
   rw [List.map_map]
   apply List.map_congr_left
