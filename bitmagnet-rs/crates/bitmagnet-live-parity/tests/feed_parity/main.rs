@@ -1,0 +1,281 @@
+//! The Torznab feed: Go and Rust answer the same request with the same bytes.
+//!
+//! Both servers read one database, with torrents that [`store`] makes. Ephyra generates the
+//! requests, and each goes to the real Go server and to the Rust router over HTTP. The status, the
+//! content type and the body must be the same. [`Answer::allows`] has the two exceptions.
+//!
+//! Needs the Go oracle and a PostgreSQL server, where Go creates the database:
+//!
+//! ```sh
+//! go test -tags integration -c -o /tmp/feedoracle ./internal/torznab
+//! BITMAGNET_FEED_ORACLE=/tmp/feedoracle POSTGRES_DSN=postgres://... \
+//!   cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored
+//! ```
+
+mod request;
+mod store;
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
+use std::time::Duration;
+
+use bitmagnet_live_parity::oracle::GoProcess;
+use bitmagnet_torznab::{pg_router, Config as FeedConfig, Profile};
+use ephyra::prelude::*;
+use ephyra::TestResult;
+use serde_json::json;
+use sqlx::postgres::PgPoolOptions;
+use tokio::runtime::Runtime;
+
+use request::{has_an_id_that_is_no_text, request, target, Request};
+
+/// What an answer must be equal in.
+#[derive(Debug, PartialEq, Eq)]
+struct Answer {
+    status: String,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn failed(&self) -> bool {
+        self.status == "500" && self.body.starts_with(b"failed to search: ")
+    }
+
+    /// Whether this is what Go may answer where Rust answers `rust`.
+    fn allows(&self, rust: &Self, target: &str) -> bool {
+        if self.failed() && rust.failed() {
+            // Each language's driver has its own words for an error of the database.
+            return self.content_type == rust.content_type;
+        }
+        if self.failed() && has_an_id_that_is_no_text(target) {
+            // Go asks PostgreSQL for the bytes, which refuses them. No torrent has such an id.
+            let text = String::from_utf8_lossy(&rust.body);
+            return rust.status == "200" && text.contains("<channel>") && !text.contains("<item>");
+        }
+        self == rust
+    }
+}
+
+struct Servers {
+    /// Serves until it is dropped.
+    _runtime: Runtime,
+    _go: GoProcess,
+    go: String,
+    rust: String,
+}
+
+fn profiles() -> Vec<Profile> {
+    let profile = |id: &str| Profile {
+        id: id.to_owned(),
+        ..Profile::default()
+    };
+    vec![
+        Profile {
+            title: "Small <&\"'>".to_owned(),
+            default_limit: 3,
+            max_limit: 7,
+            ..profile("Small")
+        },
+        Profile {
+            disable_order_by_relevance: true,
+            default_limit: 5,
+            ..profile("dated")
+        },
+        Profile {
+            tags: vec!["kept".to_owned(), "other".to_owned()],
+            ..profile("tagged")
+        },
+    ]
+}
+
+impl Servers {
+    fn start() -> Self {
+        assert!(
+            std::env::var_os("POSTGRES_DSN").is_some(),
+            "POSTGRES_DSN must name a PostgreSQL server, or Go skips its test"
+        );
+        let config = FeedConfig {
+            profiles: profiles(),
+        };
+        let for_go: Vec<_> = (config.profiles.iter())
+            .map(|profile| {
+                json!({
+                    "ID": profile.id,
+                    "Title": profile.title,
+                    "DisableOrderByRelevance": profile.disable_order_by_relevance,
+                    "DefaultLimit": profile.default_limit,
+                    "MaxLimit": profile.max_limit,
+                    "Tags": profile.tags,
+                })
+            })
+            .collect();
+        let mut go = GoProcess::start(
+            "BITMAGNET_FEED_ORACLE",
+            "-tags integration ./internal/torznab",
+            "TestFeedOracle",
+            ("BITMAGNET_FEED_ORACLE_PROFILES", &json!(for_go).to_string()),
+        )
+        .expect("start the Go oracle");
+        let started: BTreeMap<String, String> = go.read().expect("a database and an address");
+        let runtime = Runtime::new().expect("a runtime");
+        let rust = runtime.block_on(async {
+            let pool = PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&started["database"])
+                .await
+                .expect("connect to the database");
+            store::seed(&pool).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+            let listener = listener.expect("a free port");
+            let address = listener.local_addr().expect("an address").to_string();
+            let router = pg_router(config.merge_defaults(), pool, Duration::from_secs(60));
+            tokio::spawn(async { axum::serve(listener, router).await });
+            address
+        });
+        Self {
+            _runtime: runtime,
+            _go: go,
+            go: started["server"].replace("http://", ""),
+            rust,
+        }
+    }
+
+    fn ask(&self, target: &str) -> (Answer, Answer) {
+        (get(&self.go, target), get(&self.rust, target))
+    }
+}
+
+/// Sends `target` as it is, also if no client library would.
+fn get(address: &str, target: &str) -> Answer {
+    let mut stream = TcpStream::connect(address).expect("connect to a server");
+    write!(
+        stream,
+        "GET {target} HTTP/1.0\r\nHost: feed\r\nConnection: close\r\n\r\n"
+    )
+    .expect("send a request");
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).expect("read an answer");
+    let end = reply.windows(4).position(|window| window == b"\r\n\r\n");
+    let end = end.unwrap_or_else(|| panic!("{target}: no whole answer"));
+    let head = String::from_utf8_lossy(&reply[..end]).into_owned();
+    let mut lines = head.lines();
+    let status = lines.next().and_then(|line| line.split(' ').nth(1));
+    Answer {
+        status: status.expect("a status").to_owned(),
+        content_type: lines
+            .filter_map(|line| line.split_once(": "))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.to_owned()),
+        body: reply[end + 4..].to_vec(),
+    }
+}
+
+/// Both answers from where they part.
+fn difference(go: &Answer, rust: &Answer) -> String {
+    let same = (go.body.iter().zip(&rust.body))
+        .take_while(|(go, rust)| go == rust)
+        .count();
+    let around = |body: &[u8]| {
+        let from = same.saturating_sub(60);
+        let to = (same + 200).min(body.len());
+        String::from_utf8_lossy(&body[from..to]).into_owned()
+    };
+    let side = |answer: &Answer| {
+        format!(
+            "{} {:?}, {} bytes: {:?}",
+            answer.status,
+            answer.content_type,
+            answer.body.len(),
+            around(&answer.body)
+        )
+    };
+    format!("\n  go:   {}\n  rust: {}", side(go), side(rust))
+}
+
+fn describe(go: &Answer) {
+    let text = String::from_utf8_lossy(&go.body);
+    let items = text.matches("<item>").count();
+    classify(items > 1, "several torrents");
+    classify(items == 1, "one torrent");
+    classify(
+        go.status == "200" && text.contains("<channel>") && items == 0,
+        "no torrent",
+    );
+    classify(items > 0 && !text.contains("offset=\"0\""), "a later page");
+    classify(text.contains("<error"), "an error of the protocol");
+    classify(text.contains("<caps"), "capabilities");
+    classify(go.status == "404", "no such profile");
+    classify(go.status == "500", "a failure");
+}
+
+const REACHED: &[&str] = &[
+    "several torrents",
+    "one torrent",
+    "no torrent",
+    "a later page",
+    "an error of the protocol",
+    "capabilities",
+    "no such profile",
+];
+
+/// The smallest requests that Go and Rust once answered differently.
+const DIFFERED: &[&str] = &[
+    // Rust kept 32 bits of an offset, and an empty feed was the answer to a negative one.
+    "/torznab/api?t=search&offset=-1",
+    "/torznab/api?t=search&offset=-9223372036854775808",
+    "/torznab/api?t=search&offset=4294967297",
+    // Rust left the condition out, and answered with every torrent.
+    "/torznab/api?t=tvsearch&season=2147483648",
+    "/torznab/api?t=tvsearch&season=-2147483649",
+    "/torznab/api?t=tvsearch&season=1&ep=2147483648",
+    // Go reads no pair with a broken escape or a semicolon.
+    "/torznab/api?t=search&q=%zz",
+    "/torznab/api?t=search&q=nebula%",
+    "/torznab/api?t=search&q=nebula;x",
+    // A profile whose name needs escaping was not found. This one is ſmall.
+    "/torznab/sm%61ll/api?t=caps",
+    "/torznab/%C5%BFmall?t=caps",
+    // Names with a control character were in the XML as they are, so that no client could read it.
+    "/torznab/api?t=search&limit=100",
+    "/torznab/api?t=search&limit=100&offset=100",
+    // Rust found nothing for a text without a word. Go leaves it out, and still orders by relevance.
+    "/torznab/api?t=search&q=*",
+    "/torznab/api?t=search&q=%22%22&limit=3&offset=2",
+    "/torznab/dated?t=search&q=!",
+];
+
+#[test]
+#[ignore = "needs BITMAGNET_FEED_ORACLE and POSTGRES_DSN"]
+fn go_and_rust_answer_the_same() {
+    let servers = Servers::start();
+    for target in DIFFERED {
+        let (go, rust) = servers.ask(target);
+        assert!(
+            go.allows(&rust, target),
+            "{target}{}",
+            difference(&go, &rust)
+        );
+    }
+    let config = Config::default()
+        .name("feed_parity")
+        .seed(20_261_224)
+        .tests(5_000)
+        .no_regressions();
+    let report = check(&config, request(), |request: Request| {
+        let target = target(&request);
+        let (go, rust) = servers.ask(&target);
+        describe(&go);
+        TestResult::check(
+            go.allows(&rust, &target),
+            format!("{target}{}", difference(&go, &rust)),
+        )
+    });
+    println!("{report}");
+    report.assert_passed();
+    for label in REACHED {
+        let seen = report.labels.get(*label).copied().unwrap_or_default();
+        assert!(seen * 100 >= report.tests, "{label}: {seen} requests");
+    }
+}

@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use bitmagnet_common::backoff::next_round_secs;
 use bitmagnet_common::serve::wait_for_shutdown_signal;
 use bitmagnet_parquet::export::{self, Sinks};
 use bitmagnet_parquet::fact::SortMode;
@@ -702,28 +703,6 @@ async fn read_deleted_for_window(
     }
 }
 
-/// Backoff cap for a failing `follow` loop: a tick that keeps erroring settles
-/// at one retry per 5 minutes rather than hammering PG.
-const FOLLOW_MAX_BACKOFF_SECS: u64 = 300;
-
-/// Seconds to sleep before the next `follow` tick. On success
-/// (`consecutive_failures == 0`) this is the base `interval_secs`; after the
-/// nth consecutive failure it is `min(interval * 2^(n-1), 300)` — exponential
-/// backoff that resets to the base interval as soon as a tick succeeds.
-/// Saturating throughout: no overflow/panic on extreme inputs.
-fn follow_backoff_secs(interval_secs: u64, consecutive_failures: u32) -> u64 {
-    if consecutive_failures == 0 {
-        return interval_secs;
-    }
-    // 2^(n-1); an over-large shift means "way past the cap" → factor = u64::MAX.
-    let factor = 1u64
-        .checked_shl(consecutive_failures - 1)
-        .unwrap_or(u64::MAX);
-    interval_secs
-        .saturating_mul(factor)
-        .min(FOLLOW_MAX_BACKOFF_SECS)
-}
-
 /// Keep this select local: the shared signal helper owns OS signal detection,
 /// while this loop must finish an in-flight delta tick and only consume the
 /// completed signal at its between-tick sleep boundary.
@@ -742,7 +721,7 @@ async fn wait_for_follow_sleep(
 
 /// The in-process `follow` loop: run a delta tick, log it, sleep, repeat. A
 /// failed tick is logged at error level and retried with exponential backoff
-/// ([`follow_backoff_secs`]); the loop never exits on a tick failure. Returns
+/// ([`next_round_secs`]); the loop never exits on a tick failure. Returns
 /// only when `max_ticks` (> 0, testing) is reached.
 async fn run_follow(
     pool: &bitmagnet_db::PgPool,
@@ -755,7 +734,6 @@ async fn run_follow(
 ) -> Result<()> {
     use std::time::{Duration, Instant};
 
-    let interval = interval_secs.max(1);
     let mut consecutive_failures: u32 = 0;
     let mut ticks: u64 = 0;
     let mut shutdown_task = tokio::spawn(wait_for_shutdown_signal());
@@ -764,7 +742,7 @@ async fn run_follow(
     // listener, but is only acted on in the sleep phase below.
     tokio::task::yield_now().await;
     info!(
-        interval_secs = interval,
+        interval_secs = next_round_secs(interval_secs, 0),
         max_ticks,
         carve_lag_secs = export::CARVE_LAG_SECS,
         "bitmagnet-parquet follow starting (in-process cumulative delta loop)"
@@ -798,7 +776,7 @@ async fn run_follow(
             }
             Err(err) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                let backoff = follow_backoff_secs(interval, consecutive_failures);
+                let backoff = next_round_secs(interval_secs, consecutive_failures);
                 error!(
                     error = format!("{err:#}"),
                     consecutive_failures,
@@ -813,7 +791,7 @@ async fn run_follow(
             info!(ticks, "follow reached --max-ticks; exiting");
             break;
         }
-        let sleep = Duration::from_secs(follow_backoff_secs(interval, consecutive_failures));
+        let sleep = Duration::from_secs(next_round_secs(interval_secs, consecutive_failures));
         if wait_for_follow_sleep(sleep, &mut shutdown_task).await? {
             info!(
                 ticks,
@@ -873,7 +851,6 @@ fn run_from_hex(
 
 #[cfg(test)]
 mod tests {
-    use super::follow_backoff_secs;
     use super::resolve_seal_window_end;
     use super::swallow_prune_result;
     use super::wait_for_follow_sleep;
@@ -902,40 +879,6 @@ mod tests {
         assert!(resolve_seal_window_end(now, Some(lagged + 1)).is_err());
         assert!(resolve_seal_window_end(now, Some(0)).is_err());
         assert!(resolve_seal_window_end(now, Some(-5)).is_err());
-    }
-
-    #[test]
-    fn backoff_is_base_interval_when_no_failures() {
-        // The steady-state cadence: a clean tick sleeps exactly interval_secs.
-        assert_eq!(follow_backoff_secs(15, 0), 15);
-        assert_eq!(follow_backoff_secs(60, 0), 60);
-    }
-
-    #[test]
-    fn backoff_doubles_each_consecutive_failure() {
-        // n-th failure → interval * 2^(n-1): first retry keeps the base cadence,
-        // then doubles.
-        assert_eq!(follow_backoff_secs(15, 1), 15); // 15 * 2^0
-        assert_eq!(follow_backoff_secs(15, 2), 30); // 15 * 2^1
-        assert_eq!(follow_backoff_secs(15, 3), 60);
-        assert_eq!(follow_backoff_secs(15, 4), 120);
-        assert_eq!(follow_backoff_secs(15, 5), 240);
-    }
-
-    #[test]
-    fn backoff_caps_at_300_seconds() {
-        assert_eq!(follow_backoff_secs(15, 6), 300); // 480 → capped
-        assert_eq!(follow_backoff_secs(60, 3), 240); // 240 < cap
-        assert_eq!(follow_backoff_secs(60, 4), 300); // 480 → capped
-    }
-
-    #[test]
-    fn backoff_saturates_without_panicking() {
-        // A huge shift or product must clamp to the cap, never overflow/panic.
-        assert_eq!(follow_backoff_secs(15, 100), 300);
-        assert_eq!(follow_backoff_secs(1, u32::MAX), 300);
-        assert_eq!(follow_backoff_secs(u64::MAX, 1), 300);
-        assert_eq!(follow_backoff_secs(u64::MAX, u32::MAX), 300);
     }
 
     #[tokio::test]
