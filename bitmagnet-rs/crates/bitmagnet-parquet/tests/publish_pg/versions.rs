@@ -187,8 +187,10 @@ impl Run<'_> {
             let has_tiers = found.is_some_and(|it| it.segments.iter().any(|one| one.tier > 0));
             self.seen.count(WAY_BACK, is_way_back);
             self.seen.count(BACK_TO_TIERS, is_way_back && has_tiers);
-            self.seen.count(BACK_TO_A_COMPACTION, is_way_back && compacted);
-            self.seen.count(UPGRADE, (last, version) == (Version::Before, Version::This));
+            self.seen
+                .count(BACK_TO_A_COMPACTION, is_way_back && compacted);
+            self.seen
+                .count(UPGRADE, (last, version) == (Version::Before, Version::This));
         }
         // This one does not know the manifest, and leaves an old one as it is.
         let manifest = self.world.root().join(tree::MANIFEST);

@@ -124,9 +124,9 @@ impl GenerationManager {
 pub(crate) mod tests {
     use super::*;
     use bitmagnet_parquet::export::Sinks;
-    use bitmagnet_parquet::SortMode;
     use bitmagnet_parquet::generation::{Damaged, Kind};
     use bitmagnet_parquet::publish::{Change, Finished};
+    use bitmagnet_parquet::SortMode;
 
     /// A tree with a base and an empty delta, both without torrents.
     pub(crate) fn tree(name: &str) -> Layout {

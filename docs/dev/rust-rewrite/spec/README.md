@@ -835,10 +835,11 @@ that reach the disk in another order than one directory after another, and damag
 ```sh
 export BITMAGNET_PARQUET_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/a_migrated_database?sslmode=disable'
 spock test docs/dev/rust-rewrite/spec/parquet_publish.spock
-cargo test -p bitmagnet-parquet --test publish_pg -- --ignored --test-threads=1
+cargo test -p bitmagnet-parquet --test publish_pg -- --ignored --test-threads=1 --show-output
 ```
 
-`BITMAGNET_PARQUET_HISTORIES` sets how many histories.
+`histories` and `versions` print how often each kind of trouble and each change of version happened,
+and fail if one of them never did. `BITMAGNET_PARQUET_HISTORIES` sets how many `histories` there are.
 
 `fold` and `merge-base` use DuckDB, which was told to take 8 GB whatever the process may use, and a
 fold took every segment there was. Where that is too much the kernel kills it, and the next fold has
