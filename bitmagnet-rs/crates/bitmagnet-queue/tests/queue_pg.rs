@@ -9,6 +9,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod consume;
+
 use bitmagnet_queue::worker::{work, Event, Flush, Pace, QueueWork, Stopped, WorkerCounts};
 use bitmagnet_queue::{
     fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim, Cleanup,
@@ -17,6 +19,7 @@ use bitmagnet_queue::{
     PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
 };
 use chrono::Utc;
+use consume::{consume_one, consume_process_torrent};
 use prometheus::Encoder as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
@@ -147,19 +150,14 @@ async fn every_kind_of_claim_gives_up_on_a_held_lock() {
         async move {
             if queue == PROCESS_TORRENT {
                 let admission = ProcessTorrentAdmission::Sole;
-                store
-                    .consume_admitted_process_torrent_with(admission, &[], |_| async {
-                        JobVerdict::Complete
-                    })
+                consume_process_torrent(&store, admission, &[], |_| async { JobVerdict::Complete })
                     .await
                     .map(|outcome| match outcome {
                         AdmittedConsumeOutcome::Settled(outcome) => outcome,
                         other => panic!("not settled: {other:?}"),
                     })
             } else {
-                store
-                    .consume_one(queue, |_| async { Ok::<(), String>(()) })
-                    .await
+                consume_one(&store, queue, |_| async { Ok::<(), String>(()) }).await
             }
         }
     };
@@ -235,7 +233,7 @@ async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
         .await;
     }
     let run_batch = || {
-        store.consume_one(PROCESS_TORRENT_BATCH, |job| {
+        consume_one(&store, PROCESS_TORRENT_BATCH, |job| {
             let store = store.clone();
             async move {
                 store
@@ -1572,31 +1570,31 @@ async fn queue_runtime_matches_go_contract() {
     let batch_claimed_tx = Arc::new(Mutex::new(Some(batch_claimed_tx)));
     let first_batch_store = batch_store.clone();
     let first_batch = tokio::spawn(async move {
-        first_batch_store
-            .consume_one(PROCESS_TORRENT_BATCH, move |job| {
-                let batch_claimed_tx = Arc::clone(&batch_claimed_tx);
-                async move {
-                    batch_claimed_tx
-                        .lock()
-                        .await
-                        .take()
-                        .expect("batch claim notifier")
-                        .send(job.id)
-                        .expect("send claimed batch id");
-                    batch_release_rx.await.expect("release first batch handler");
-                    Ok::<(), String>(())
-                }
-            })
-            .await
+        consume_one(&first_batch_store, PROCESS_TORRENT_BATCH, move |job| {
+            let batch_claimed_tx = Arc::clone(&batch_claimed_tx);
+            async move {
+                batch_claimed_tx
+                    .lock()
+                    .await
+                    .take()
+                    .expect("batch claim notifier")
+                    .send(job.id)
+                    .expect("send claimed batch id");
+                batch_release_rx.await.expect("release first batch handler");
+                Ok::<(), String>(())
+            }
+        })
+        .await
     });
     assert_eq!(
         batch_claimed_rx.await.expect("first batch claim"),
         "batch-boundary-a"
     );
-    let second_batch = batch_store
-        .consume_one(PROCESS_TORRENT_BATCH, |_| async { Ok::<(), String>(()) })
-        .await
-        .expect("second capability-mediated batch consume");
+    let second_batch = consume_one(&batch_store, PROCESS_TORRENT_BATCH, |_| async {
+        Ok::<(), String>(())
+    })
+    .await
+    .expect("second capability-mediated batch consume");
     assert!(matches!(
         second_batch,
         ConsumeOutcome::Processed { ref job } if job.id == "batch-boundary-b"
@@ -1646,8 +1644,7 @@ async fn queue_runtime_matches_go_contract() {
     )
     .await;
     assert!(matches!(
-        batch_store
-            .consume_one(PROCESS_TORRENT_BATCH, |_| async {
+        consume_one(&batch_store, PROCESS_TORRENT_BATCH, |_| async {
                 Err::<(), _>("capability retry")
             })
             .await
@@ -1669,8 +1666,7 @@ async fn queue_runtime_matches_go_contract() {
     )
     .await;
     assert!(matches!(
-        batch_store
-            .consume_one(PROCESS_TORRENT_BATCH, |_| async {
+        consume_one(&batch_store, PROCESS_TORRENT_BATCH, |_| async {
                 Err::<(), _>("capability failed")
             })
             .await
@@ -1707,8 +1703,7 @@ async fn queue_runtime_matches_go_contract() {
     }
     let mut order = Vec::new();
     loop {
-        match store
-            .consume_one(PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
+        match consume_one(&store, PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
             .await
             .expect("consume ordered job")
         {
@@ -1751,26 +1746,24 @@ async fn queue_runtime_matches_go_contract() {
     let claimed_tx = Arc::new(Mutex::new(Some(claimed_tx)));
     let first_store = store.clone();
     let first = tokio::spawn(async move {
-        first_store
-            .consume_one(PROCESS_TORRENT, move |job| {
-                let claimed_tx = Arc::clone(&claimed_tx);
-                async move {
-                    claimed_tx
-                        .lock()
-                        .await
-                        .take()
-                        .expect("claim notifier")
-                        .send(job.id)
-                        .expect("send claimed id");
-                    release_rx.await.expect("release first handler");
-                    Ok::<(), String>(())
-                }
-            })
-            .await
+        consume_one(&first_store, PROCESS_TORRENT, move |job| {
+            let claimed_tx = Arc::clone(&claimed_tx);
+            async move {
+                claimed_tx
+                    .lock()
+                    .await
+                    .take()
+                    .expect("claim notifier")
+                    .send(job.id)
+                    .expect("send claimed id");
+                release_rx.await.expect("release first handler");
+                Ok::<(), String>(())
+            }
+        })
+        .await
     });
     assert_eq!(claimed_rx.await.expect("first claim"), "lock-a");
-    let second = store
-        .consume_one(PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
+    let second = consume_one(&store, PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
         .await
         .expect("second concurrent consume");
     assert!(matches!(
@@ -1798,8 +1791,7 @@ async fn queue_runtime_matches_go_contract() {
         "{}",
     )
     .await;
-    let first_failure = store
-        .consume_one(PROCESS_TORRENT, |_| async { Err::<(), _>("first") })
+    let first_failure = consume_one(&store, PROCESS_TORRENT, |_| async { Err::<(), _>("first") })
         .await
         .expect("settle first failure");
     assert!(matches!(
@@ -1808,10 +1800,11 @@ async fn queue_runtime_matches_go_contract() {
             if job.retries == 0 && delay == Duration::from_secs(16)
     ));
     make_ready(&pool, "retry").await;
-    let second_failure = store
-        .consume_one(PROCESS_TORRENT, |_| async { Err::<(), _>("second") })
-        .await
-        .expect("settle second failure");
+    let second_failure = consume_one(&store, PROCESS_TORRENT, |_| async {
+        Err::<(), _>("second")
+    })
+    .await
+    .expect("settle second failure");
     assert!(matches!(
         second_failure,
         ConsumeOutcome::RetryScheduled { ref job, delay }
@@ -1820,8 +1813,7 @@ async fn queue_runtime_matches_go_contract() {
     ));
     make_ready(&pool, "retry").await;
     assert!(matches!(
-        store
-            .consume_one(PROCESS_TORRENT, |_| async { Err::<(), _>("third") })
+        consume_one(&store, PROCESS_TORRENT, |_| async { Err::<(), _>("third") })
             .await
             .expect("settle terminal failure"),
         ConsumeOutcome::Failed { ref job, ref error }
@@ -1855,8 +1847,7 @@ async fn queue_runtime_matches_go_contract() {
         .await
         .expect("expire deadline");
     assert!(matches!(
-        store
-            .consume_one(PROCESS_TORRENT, |_| async {
+        consume_one(&store, PROCESS_TORRENT, |_| async {
                 panic!("expired handler must not run");
                 #[allow(unreachable_code)]
                 Ok::<(), String>(())
@@ -1881,8 +1872,7 @@ async fn queue_runtime_matches_go_contract() {
     )
     .await;
     assert!(matches!(
-        store
-            .consume_one(PROCESS_TORRENT, |_| async {
+        consume_one(&store, PROCESS_TORRENT, |_| async {
                 panic!("poison payload");
                 #[allow(unreachable_code)]
                 Ok::<(), String>(())
@@ -2068,12 +2058,10 @@ async fn a_sole_worker_takes_a_job_at_every_priority() {
             }
         }
         loop {
-            let outcome = store
-                .consume_admitted_process_torrent_with(admission, &[], |_| async {
-                    JobVerdict::Complete
-                })
-                .await
-                .expect("claim");
+            let outcome =
+                consume_process_torrent(&store, admission, &[], |_| async { JobVerdict::Complete })
+                    .await
+                    .expect("claim");
             match outcome {
                 AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }) => {}
                 AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => break,

@@ -47,12 +47,16 @@ mod claims_first;
 mod commit_proxy;
 #[path = "worker_pg/committed_effects.rs"]
 mod committed_effects;
+#[path = "../../bitmagnet-queue/tests/consume/mod.rs"]
+mod consume;
 #[path = "worker_pg/deletes.rs"]
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
 mod lost_replies;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
+
+use consume::{consume_one, consume_process_torrent};
 
 const TEST_DATABASE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
 const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
@@ -408,8 +412,7 @@ async fn non_admitted_payloads_are_never_claimed_and_stay_available_to_go() {
     let go = QueueStore::new(pool.clone());
     let mut claimed = Vec::new();
     for _ in 0..payloads.len() {
-        match go
-            .consume_one(PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
+        match consume_one(&go, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
             .await
             .unwrap()
         {
@@ -457,13 +460,17 @@ async fn admitted_claim_order_matches_go() {
     }
     let mut order = Vec::new();
     loop {
-        match store
-            .consume_admitted_process_torrent(&[], |job| async move {
+        match consume_process_torrent(
+            &store,
+            ProcessTorrentAdmission::FlagsOff,
+            &[],
+            |job| async move {
                 assert_eq!(job.queue, PROCESS_TORRENT);
                 JobVerdict::Complete
-            })
-            .await
-            .unwrap()
+            },
+        )
+        .await
+        .unwrap()
         {
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
                 order.push(job.id);
@@ -570,8 +577,10 @@ async fn admitted_claim_reads_only_admitted_rows_behind_an_organic_backlog() {
     // The claim still takes the admitted rows, in Go's order, and leaves the
     // organic backlog to Go.
     let mut claimed = Vec::new();
-    while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) = store
-        .consume_admitted_process_torrent(&[], |_| async { JobVerdict::Complete })
+    while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) =
+        consume_process_torrent(&store, ProcessTorrentAdmission::FlagsOff, &[], |_| async {
+            JobVerdict::Complete
+        })
         .await
         .unwrap()
     {
@@ -739,7 +748,7 @@ async fn abstained_jobs_are_left_untouched_for_go() {
     // ...but its lock was released, so Go can claim it.
     let go = QueueStore::new(pool.clone());
     assert!(matches!(
-        go.consume_one(PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
+        consume_one(&go, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
             .await
             .unwrap(),
         ConsumeOutcome::Processed { job } if job.id == id
@@ -883,13 +892,12 @@ async fn concurrent_rust_workers_and_gos_claim_never_double_claim() {
     let drain_go = async {
         let mut claimed = Vec::new();
         loop {
-            match go
-                .consume_one(PROCESS_TORRENT, |_| async {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    Ok::<_, String>(())
-                })
-                .await
-                .expect("go stand-in")
+            match consume_one(&go, PROCESS_TORRENT, |_| async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok::<_, String>(())
+            })
+            .await
+            .expect("go stand-in")
             {
                 ConsumeOutcome::Processed { job } => claimed.push(job.id),
                 ConsumeOutcome::Empty => return claimed,
@@ -3285,12 +3293,10 @@ async fn flags_on_admission_claims_both_explicit_subsets_and_nothing_else() {
         let store = &store;
         async move {
             let mut claimed = Vec::new();
-            while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) = store
-                .consume_admitted_process_torrent_with(admission, &[], |_| async {
-                    JobVerdict::Complete
-                })
-                .await
-                .unwrap()
+            while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) =
+                consume_process_torrent(&store, admission, &[], |_| async { JobVerdict::Complete })
+                    .await
+                    .unwrap()
             {
                 claimed.push(job.id);
             }
@@ -3368,8 +3374,9 @@ async fn flags_on_claim_reads_only_admitted_rows_behind_an_organic_backlog() {
         assert!(plan.contains(ADMITTED_CLAIM_INDEX), "{plan}");
     }
     let mut claimed = Vec::new();
-    while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) = store
-        .consume_admitted_process_torrent_with(
+    while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) =
+        consume_process_torrent(
+            &store,
             ProcessTorrentAdmission::FlagsOffOrOn,
             &[],
             |_| async { JobVerdict::Complete },
@@ -3515,7 +3522,7 @@ async fn a_flags_on_resolver_failure_abstains_with_zero_writes() {
     ));
     let go = QueueStore::new(pool.clone());
     assert!(matches!(
-        go.consume_one(PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
+        consume_one(&go, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
             .await
             .unwrap(),
         ConsumeOutcome::Processed { job } if job.id == id
@@ -4898,12 +4905,11 @@ async fn probe_claims(pool: &PgPool, admission: ProcessTorrentAdmission) -> Vec<
     let store = QueueStore::new(pool.clone());
     let mut claimed: Vec<String> = Vec::new();
     loop {
-        match store
-            .consume_admitted_process_torrent_with(admission, &claimed, |_| async {
-                JobVerdict::Abstain("probe".to_owned())
-            })
-            .await
-            .expect("probe claim")
+        match consume_process_torrent(&store, admission, &claimed, |_| async {
+            JobVerdict::Abstain("probe".to_owned())
+        })
+        .await
+        .expect("probe claim")
         {
             AdmittedConsumeOutcome::Abstained { job, .. } => {
                 assert!(
@@ -5277,14 +5283,14 @@ async fn organic_claim_steps_over_higher_bands_on_gos_claim_index() {
         report("20k DHT rows within the bound", generic, &plan);
     }
     let store = QueueStore::new(pool.clone());
-    let outcome = store
-        .consume_admitted_process_torrent_with(
-            ProcessTorrentAdmission::Organic { max_priority: 0 },
-            &excluded,
-            |_| async { JobVerdict::Abstain("probe".to_owned()) },
-        )
-        .await
-        .unwrap();
+    let outcome = consume_process_torrent(
+        &store,
+        ProcessTorrentAdmission::Organic { max_priority: 0 },
+        &excluded,
+        |_| async { JobVerdict::Abstain("probe".to_owned()) },
+    )
+    .await
+    .unwrap();
     let AdmittedConsumeOutcome::Abstained { job, .. } = outcome else {
         panic!("expected a claim, got {outcome:?}");
     };
@@ -5923,7 +5929,7 @@ async fn an_abstained_organic_job_is_excluded_and_counted_by_its_reason() {
     assert_eq!(job_row(&pool, &hinted).await, before);
     let go = QueueStore::new(pool.clone());
     assert!(matches!(
-        go.consume_one(PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
+        consume_one(&go, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
             .await
             .unwrap(),
         ConsumeOutcome::Processed { job } if job.id == hinted
@@ -6072,7 +6078,7 @@ async fn an_extra_flag_under_an_explicit_admission_is_left_to_go() {
         assert_eq!(job_row(&pool, &refused).await, before, "live={live}");
         let go = QueueStore::new(pool.clone());
         assert!(matches!(
-            go.consume_one(PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
+            consume_one(&go, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
                 .await
                 .unwrap(),
             ConsumeOutcome::Processed { job } if job.id == refused
@@ -6302,12 +6308,11 @@ async fn sole_claim_runs_on_gos_claim_index_whatever_the_payload() {
         (ProcessTorrentAdmission::Sole, true),
         (ProcessTorrentAdmission::Organic { max_priority: 20 }, false),
     ] {
-        let outcome = store
-            .consume_admitted_process_torrent_with(admission, &excluded, |_| async {
-                JobVerdict::Abstain("probe".to_owned())
-            })
-            .await
-            .unwrap();
+        let outcome = consume_process_torrent(&store, admission, &excluded, |_| async {
+            JobVerdict::Abstain("probe".to_owned())
+        })
+        .await
+        .unwrap();
         let AdmittedConsumeOutcome::Abstained { job, .. } = outcome else {
             panic!("{admission:?}: expected a claim, got {outcome:?}");
         };

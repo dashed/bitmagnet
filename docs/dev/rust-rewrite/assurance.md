@@ -32,7 +32,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Queue | [After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
 | Queue | [Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction](#every-change-asks) | none | L4 | P0 |
 | Queue | [Splitting, a retry, a crash or a lost reply never loses a torrent of a job](#worker-keeps-torrents) | L1, L2, L3 | L5 | P1 |
-| Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3 | L4 | P1 |
+| Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3, L4 | L4 | P1 |
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L2, L3 | L5 | P1 |
 | Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
 | Queue | [A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
@@ -291,15 +291,17 @@ A worker outlives errors of the database, waits before it polls again, takes not
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs`
 - **Programs:** `bitmagnet-processor`
-- **Ways around it:** The `process_torrent` worker still has a loop of its own, which can take a job after a stop.
-- **Now:** L1, L2, L3.
+- **Choke points:** `Claimed::next\(` only in `bitmagnet-queue/src/worker.rs`; `(poll|run)_once\(` only in `bitmagnet-processor/src/worker.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3, L4.
 - **Specification:** `docs/dev/rust-rewrite/spec/queue_worker.spock`, `docs/dev/rust-rewrite/spec/worker_loop/WorkerLoop.tla`
 - **Evidence:** `model queue_worker::*`, `chart worker_loop/*`, `driver queue_worker::*`, `generated worker_loop`, `test worker_pg::worker_loop::*`
 - **Controls:** in the same campaigns
-- **Missing:** The second loop goes away.
-- **Architecture:** One loop for all queues, which a queue can't change.
-- **Way to L4:** The loop is the only one that can claim. The models and drivers stay.
-- **Done when:** `known_bug_process_torrent_claims_after_a_stop` is gone from campaigns.txt, because it no longer happens.
+- **Bounds:** What the loop itself does is modelled, driven and tested, not proven: two jobs, up to six stops and four errors in the model, 14 runs with each of the two real programs.
+- **Missing:** A proof about the loop's own code. A claim that the database never answers holds the batch worker until a stop, and nothing notices, as it has no health check.
+- **Architecture:** None.
+- **Way to L4:** None beyond this.
+- **Done when:** It holds now: a worker with a loop of its own does not compile, as it can't claim.
 - **Depends on:** [#53](https://github.com/dashed/bitmagnet/issues/53)
 
 ### batch-plan
@@ -609,7 +611,7 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 | --- | --- | --- | --- |
 | **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a statement that hangs, a limit that somebody forgot | In use for reads and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move. | The crawler's writers after [#89](https://github.com/dashed/bitmagnet/pull/89), then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | Every writer moves to it, and roles lose the right to insert jobs in any other way. |
-| **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the shadow use it. The cleanup is a step of it. | The `process_torrent` worker moves to it, see [#53](https://github.com/dashed/bitmagnet/issues/53). |
+| **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the `process_torrent` worker use it. The cleanup is a step of it. | Every new queue worker starts on it. |
 | **One stage of the crawler**<br>`bitmagnet-dht-crawler/src/stage.rs` | A hash lost without a trace, a stage that misses the stop, a limit that one stage counts differently | Get-peers, scrape, request-meta-info and save-source say only what they do with a hash and where the result goes. Triage shares the queue's end and the books, and has a loop of its own. Save-torrent is a copy. Found in:<br>`bitmagnet-dht-crawler/src/persist_torrent_worker.rs` | Save-torrent, after [#89](https://github.com/dashed/bitmagnet/pull/89). |
 | **A write for the version that was read**<br>`bitmagnet-blocking/src/versions.rs` | An old result over a new one, a deletion of what came back | The classifier's deletions use it. | The save of classifications, see [#85](https://github.com/dashed/bitmagnet/pull/85). |
 | **Proof that a file is on disk**<br>`bitmagnet-common/src/on_disk.rs` | A watermark or a manifest that names what a power cut can take back | The Parquet tool uses it for all files, and the search index for its watermark. The writer of the search index has an `OnDisk` of its own, for what Tantivy has written. | None. |

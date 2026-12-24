@@ -174,7 +174,7 @@ impl<'a> Claim<'a> {
 
 /// How a job ends when it is settled.
 #[derive(Debug)]
-pub(crate) enum End {
+enum End {
     Processed,
     /// Failed with this error: tried again later while it has retries left.
     Failed(String),
@@ -191,7 +191,7 @@ pub(crate) struct Claimed {
 
 /// A claimed job whose handler has run, or that was past its deadline.
 #[must_use = "dropping a job without settling it gives it back to the queue"]
-pub(crate) struct Ran {
+struct Ran {
     held: Held,
     job: DequeuedJob,
     /// The retry count in the row, before this attempt.
@@ -250,7 +250,7 @@ impl Claimed {
         H: FnOnce(DequeuedJob) -> Fut,
         Fut: Future<Output = JobVerdict>,
     {
-        let (ran, verdict) = self.run(handler, JobVerdict::Fail).await;
+        let (ran, verdict) = self.run(handler).await;
         let end = match verdict {
             JobVerdict::Complete => End::Processed,
             JobVerdict::Fail(error) => End::Failed(error),
@@ -274,20 +274,15 @@ impl Claimed {
     ///
     /// A job past its deadline fails without running it, and without counting
     /// an attempt. A panic fails the job as well: the handler may already have
-    /// caused side effects. `failed` makes the handler's kind of answer from
-    /// the error.
-    pub(crate) async fn run<H, Fut, V>(
-        self,
-        handler: H,
-        failed: impl FnOnce(String) -> V,
-    ) -> (Ran, V)
+    /// caused side effects.
+    async fn run<H, Fut>(self, handler: H) -> (Ran, JobVerdict)
     where
         H: FnOnce(DequeuedJob) -> Fut,
-        Fut: Future<Output = V>,
+        Fut: Future<Output = JobVerdict>,
     {
         let mut ran = self.ran;
         if self.deadline_exceeded {
-            return (ran, failed(DEADLINE_ERROR.to_owned()));
+            return (ran, JobVerdict::Fail(DEADLINE_ERROR.to_owned()));
         }
         if ran.job.original_status == QueueJobStatus::Retry {
             ran.job.retries = ran.job.retries.saturating_add(1);
@@ -298,7 +293,7 @@ impl Claimed {
             Err(payload) => Err(payload),
         };
         let answer = answer.unwrap_or_else(|payload| {
-            failed(format!("job handler panicked: {}", panic_message(&payload)))
+            JobVerdict::Fail(format!("job handler panicked: {}", panic_message(&payload)))
         });
         (ran, answer)
     }
@@ -306,7 +301,7 @@ impl Claimed {
 
 impl Ran {
     /// Settle the job and commit.
-    pub(crate) async fn settle(self, end: End) -> Result<ConsumeOutcome, QueuePgError> {
+    async fn settle(self, end: End) -> Result<ConsumeOutcome, QueuePgError> {
         let (tx, outcome) = self.mark(end).await?;
         tx.commit().await?;
         Ok(outcome)
@@ -314,7 +309,7 @@ impl Ran {
 
     /// Settle the job `processed`, make sure that `children` run in its place,
     /// and commit all of it at once.
-    pub(crate) async fn split(self, children: &[QueueJob]) -> Result<DequeuedJob, QueuePgError> {
+    async fn split(self, children: &[QueueJob]) -> Result<DequeuedJob, QueuePgError> {
         let job = self.job.clone();
         let (mut tx, _) = self.mark(End::Processed).await?;
         ensure_jobs_after_commit(&mut tx, children).await?;
@@ -323,7 +318,7 @@ impl Ran {
     }
 
     /// Give the job back, unchanged. Returns it as it is in the table.
-    pub(crate) async fn release(self) -> Result<DequeuedJob, QueuePgError> {
+    async fn release(self) -> Result<DequeuedJob, QueuePgError> {
         self.held.release().await?;
         Ok(DequeuedJob {
             retries: self.stored_retries,
