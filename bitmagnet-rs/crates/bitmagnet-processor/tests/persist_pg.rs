@@ -245,10 +245,8 @@ fn assert_insufficient_privilege(error: sqlx::Error) {
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at the exact disposable, fully migrated database"]
 async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
-    let Ok(database_url) = std::env::var("BITMAGNET_PROCESSOR_TEST_DATABASE_URL") else {
-        eprintln!("skipping: BITMAGNET_PROCESSOR_TEST_DATABASE_URL is not set");
-        return;
-    };
+    let database_url = std::env::var("BITMAGNET_PROCESSOR_TEST_DATABASE_URL")
+        .expect("BITMAGNET_PROCESSOR_TEST_DATABASE_URL");
     let pool = PgPool::connect(&database_url)
         .await
         .expect("connect disposable PostgreSQL");
@@ -714,10 +712,8 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at the exact disposable, fully migrated database"]
 async fn attached_content_upserts_additive_associations_and_rolls_back_atomically() {
-    let Ok(database_url) = std::env::var("BITMAGNET_PROCESSOR_TEST_DATABASE_URL") else {
-        eprintln!("skipping: BITMAGNET_PROCESSOR_TEST_DATABASE_URL is not set");
-        return;
-    };
+    let database_url = std::env::var("BITMAGNET_PROCESSOR_TEST_DATABASE_URL")
+        .expect("BITMAGNET_PROCESSOR_TEST_DATABASE_URL");
     let pool = PgPool::connect(&database_url)
         .await
         .expect("connect disposable PostgreSQL");

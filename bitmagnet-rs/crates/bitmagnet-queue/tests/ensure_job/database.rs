@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr as _;
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection, PgPool};
 
 const TEMPLATE_URL: &str = "BITMAGNET_QUEUE_TEST_DATABASE_URL";
 
@@ -116,12 +116,15 @@ impl Database {
             .execute(&pool)
             .await
             .expect("install the fixture");
-        Self {
+        let database = Self {
             server,
             name,
             options,
             pool,
-        }
+        };
+        // Other tests may have left jobs in the template.
+        database.empty().await;
+        database
     }
 
     pub(super) async fn drop(self) {
@@ -138,8 +141,13 @@ impl Database {
         .expect("drop the copy");
     }
 
+    /// The URL of the template with the name of the copy. sqlx can write one, but
+    /// adds options of its own, which Go's client hands on to the server.
     pub(super) fn url(&self) -> String {
-        self.options.to_url_lossy().to_string()
+        let template = std::env::var(TEMPLATE_URL).expect("read before");
+        let (address, options) = template.split_once('?').unwrap_or((&template, ""));
+        let (server, _) = address.rsplit_once('/').expect("a database");
+        format!("{server}/{}?{options}", self.name)
     }
 
     pub(super) async fn empty(&self) {

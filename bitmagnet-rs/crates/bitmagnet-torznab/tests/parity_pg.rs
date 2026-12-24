@@ -70,10 +70,7 @@ const FINGERPRINT_QUERIES: [(&str, &str); 10] = [
 #[tokio::test]
 #[ignore = "requires Go-seeded disposable PostgreSQL (set BITMAGNET_TORZNAB_TEST_DATABASE_URL)"]
 async fn real_pg_router_matches_go_goldens_without_mutation() {
-    let Some(reader_dsn) = test_dsn() else {
-        eprintln!("BITMAGNET_TORZNAB_TEST_DATABASE_URL not set; skipping Torznab PG parity");
-        return;
-    };
+    let reader_dsn = test_dsn().expect("BITMAGNET_TORZNAB_TEST_DATABASE_URL");
 
     assert_select_only_reader(&reader_dsn).await;
 

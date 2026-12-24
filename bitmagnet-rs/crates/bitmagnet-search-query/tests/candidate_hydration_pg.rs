@@ -18,13 +18,7 @@ use sqlx::PgPool;
 #[test]
 #[ignore = "requires disposable PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
 fn candidate_hydration_matches_established_path() {
-    let dsn = match std::env::var("BITMAGNET_POSTGRES_DSN") {
-        Ok(dsn) if !dsn.is_empty() => dsn,
-        _ => {
-            eprintln!("BITMAGNET_POSTGRES_DSN not set; skipping candidate hydration live test");
-            return;
-        }
-    };
+    let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("BITMAGNET_POSTGRES_DSN");
     let runtime = tokio::runtime::Runtime::new().expect("create Tokio runtime");
     runtime.block_on(async {
         let pool = PgPool::connect(&dsn)

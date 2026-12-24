@@ -107,9 +107,10 @@ enum Step {
 const STEPS: [Step; 4] = [Step::Asking, Step::Writing, Step::Written, Step::AllFailed];
 
 /// `drive_stop_at` waits for the lock of a step, and keeps nothing. Only the
-/// two workers' connections stop.
+/// two workers' connections stop. The queue's own function inserts jobs without
+/// `public` in its search path.
 const TRIGGERS: &str = "\
-CREATE FUNCTION drive_stop_at(step int) RETURNS void LANGUAGE plpgsql AS $$ \
+CREATE FUNCTION public.drive_stop_at(step int) RETURNS void LANGUAGE plpgsql AS $$ \
 DECLARE worker int := array_position(ARRAY['drive-First', 'drive-Second'], \
                                      current_setting('application_name')); \
 BEGIN \
@@ -119,7 +120,7 @@ BEGIN \
   END IF; \
 END $$; \
 CREATE FUNCTION drive_stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-  PERFORM drive_stop_at(TG_ARGV[0]::int); \
+  PERFORM public.drive_stop_at(TG_ARGV[0]::int); \
   RETURN NEW; END $$; \
 CREATE TRIGGER drive_retry_job BEFORE INSERT ON queue_jobs \
   FOR EACH ROW EXECUTE FUNCTION drive_stop(1); \

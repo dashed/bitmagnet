@@ -1,5 +1,6 @@
 //! One case for each thing that [`ensure_jobs_after_commit`] promises.
 
+use std::slice;
 use std::time::Duration;
 
 use bitmagnet_queue::{
@@ -148,6 +149,44 @@ async fn a_job_that_runs_gets_a_copy_and_the_next_caller_finds_it() {
     assert!(worker.claim(&database, &third).await.unwrap());
     let stops = ask(&database, "two", &[A, B]).await;
     assert_eq!(stops, copied);
+    worker.abandon().await.unwrap();
+    database.drop().await;
+}
+
+/// Someone else adds the copy that the caller wants to add, and commits it. That
+/// is a job that waits, so it is held like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
+async fn a_copy_that_another_adds_first_is_held_until_the_commit() {
+    let database = Database::copy("others").await;
+    let (job, mut worker) = (job(&list(&[A])), Worker::rust());
+    ask(&database, "one", &[A]).await;
+    let first = id_of(&database, &job, 1).await;
+    assert!(worker.claim(&database, &first).await.unwrap());
+
+    let mut one = call(&database, "one", &[&[A]]).await;
+    one.finish_asking(&database).await.unwrap();
+    let mut two = call(&database, "two", &[&[A]]).await;
+    let refused = |number| inserted(&job, number, Insert::Refused);
+    assert_eq!(two.stop(&database).await.unwrap(), refused(1));
+    let blocked = inserted(&job, 2, Insert::Blocked);
+    assert_eq!(two.go_on(&database).await.unwrap(), blocked);
+    one.commit().await.unwrap();
+    assert_eq!(two.stop(&database).await.unwrap(), refused(2));
+    assert_eq!(two.go_on(&database).await.unwrap(), Stop::Commits);
+
+    let copy = id_of(&database, &job, 2).await;
+    assert!(
+        !worker.claim(&database, &copy).await.unwrap(),
+        "it was claimed"
+    );
+    two.commit().await.unwrap();
+    assert!(
+        worker.claim(&database, &copy).await.unwrap(),
+        "it still waits"
+    );
+    assert_eq!(database.changes().await[A], 3);
+    assert_eq!(active_numbers(&database, &job).await, [1, 2]);
     worker.abandon().await.unwrap();
     database.drop().await;
 }
@@ -310,7 +349,7 @@ async fn there_is_a_limit_to_the_copies() {
     let mut runs = database.pool.begin().await.unwrap();
     sqlx::query(lock).execute(&mut *runs).await.unwrap();
     let store = QueueStore::new(database.pool.clone());
-    store.ensure_jobs(std::slice::from_ref(&job)).await.unwrap();
+    store.ensure_jobs(slice::from_ref(&job)).await.unwrap();
     assert_eq!(active_numbers(&database, &job).await.len(), 100);
 
     let mut last_runs = database.pool.begin().await.unwrap();
@@ -319,7 +358,7 @@ async fn there_is_a_limit_to_the_copies() {
         .execute(&mut *last_runs)
         .await
         .unwrap();
-    let refused = store.ensure_jobs(&[job.clone()]).await;
+    let refused = store.ensure_jobs(slice::from_ref(&job)).await;
     assert_eq!(sqlstate(refused), "53400");
     assert_eq!(active_numbers(&database, &job).await.len(), 100);
     drop((runs, last_runs));
@@ -417,8 +456,8 @@ async fn a_transaction_with_an_old_snapshot_fails() {
 
     // It does not see the job that is in the way.
     let mut transaction = old().await;
-    store.ensure_jobs(&[job.clone()]).await.unwrap();
-    assert_fails(ensure_jobs_after_commit(&mut transaction, &[job.clone()]).await);
+    store.ensure_jobs(slice::from_ref(&job)).await.unwrap();
+    assert_fails(ensure_jobs_after_commit(&mut transaction, slice::from_ref(&job)).await);
     drop(transaction);
 
     // It sees the job as it was before it failed.
@@ -427,7 +466,7 @@ async fn a_transaction_with_an_old_snapshot_fails() {
     let id = id_of(&database, &job, 1).await;
     assert!(worker.claim(&database, &id).await.unwrap());
     worker.end(&database, &id, End::Failed).await.unwrap();
-    assert_fails(ensure_jobs_after_commit(&mut transaction, &[job.clone()]).await);
+    assert_fails(ensure_jobs_after_commit(&mut transaction, slice::from_ref(&job)).await);
     drop(transaction);
     database.drop().await;
 }
@@ -464,7 +503,7 @@ async fn a_role_needs_three_rights_on_the_queue() {
         sqlx::raw_sql(AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
             .execute(&mut *transaction)
             .await?;
-        ensure_jobs_after_commit(&mut transaction, std::slice::from_ref(&job)).await?;
+        ensure_jobs_after_commit(&mut transaction, slice::from_ref(&job)).await?;
         transaction.commit().await?;
         Ok::<_, QueuePgError>(())
     };
@@ -494,12 +533,14 @@ async fn a_role_needs_three_rights_on_the_queue() {
         .execute(&mut *transaction)
         .await
         .unwrap();
-    let added: i64 = sqlx::query_scalar("SELECT for_nobody($1)")
-        .bind(&job.payload)
-        .fetch_one(&mut *transaction)
-        .await
-        .unwrap();
-    assert_eq!(added, 0, "one waits");
+    for (payload, expected) in [(job.payload.as_str(), 0), ("{}", 1)] {
+        let added: i64 = sqlx::query_scalar("SELECT for_nobody($1)")
+            .bind(payload)
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+        assert_eq!(added, expected, "{payload}");
+    }
     drop(transaction);
 
     run(format!(
@@ -522,7 +563,7 @@ async fn the_fingerprint_is_that_of_the_text() {
         ..job(&list(&[A]))
     };
     let store = QueueStore::new(database.pool.clone());
-    store.ensure_jobs(std::slice::from_ref(&job)).await.unwrap();
+    store.ensure_jobs(slice::from_ref(&job)).await.unwrap();
     let (stored, is_the_text): (String, bool) =
         sqlx::query_as("SELECT fingerprint, payload::text = $1 FROM queue_jobs")
             .bind(payload)
