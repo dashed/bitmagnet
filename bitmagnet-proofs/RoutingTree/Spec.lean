@@ -1,0 +1,127 @@
+module
+public import Mathlib.Data.Finset.Card
+/-!
+# What the routing table of the DHT promises
+
+Written without the code: a finite set of IDs, and the rule that says which ID may join it. Nothing here
+mentions a tree, and nothing here is executed. `Refinement.lean` proves that the Rust code does this.
+-/
+
+@[expose] public section
+
+namespace Bitmagnet.Dht
+
+/-- The ID of a node, or the hash of a torrent: 20 bytes, read as one number, first byte first. -/
+abbrev Id := BitVec 160
+
+/-- How many first bits two IDs share. -/
+def shared (a b : Id) : Nat := (a ^^^ b).clz.toNat
+
+/-- The three values that a table is made with. -/
+structure Rules where
+  /-- The ID of this node. -/
+  origin : Id
+  /-- How many IDs a bucket takes without further questions. -/
+  capacity : Nat
+  /-- Whether a full bucket still takes an ID that is close enough to the origin. -/
+  splitting : Bool
+
+inductive Answer where
+  | rejected | accepted | alreadyExists
+deriving DecidableEq, Repr
+
+/-- To drop needs no rule. -/
+def drop (S : Finset Id) (a : Id) : Bool × Finset Id := (decide (a ∈ S), S.erase a)
+
+namespace Rules
+
+variable (r : Rules)
+
+/-- Kademlia's distance to the origin. -/
+def distance (a : Id) : Id := a ^^^ r.origin
+
+/-- IDs that share equally many first bits with the origin are in one bucket. -/
+def bucket (a : Id) : Nat := shared a r.origin
+
+def inBucket (S : Finset Id) (b : Nat) : Nat := (S.filter fun x => r.bucket x = b).card
+
+/-- `x` shares more first bits with `a` than every other member does. -/
+def Nearest (S : Finset Id) (a x : Id) : Prop := ∀ y ∈ S, y ≠ x → shared y a < shared x a
+
+instance (S : Finset Id) (a x : Id) : Decidable (Nearest S a x) := by unfold Nearest; infer_instance
+
+/-- How many members count as closer to the origin than `a`.
+
+A member does if its distance is smaller, with one exception, which is Go's: the one member that is
+nearest to `a`, if there is one, counts if its distance has a 1 wherever that of `a` has one. -/
+def closer (S : Finset Id) (a : Id) : Nat :=
+  (S.filter fun x =>
+    if Nearest S a x then r.distance a &&& r.distance x = r.distance a
+    else r.distance x < r.distance a).card
+
+/-- The rule of admission for an ID that is neither the origin nor a member. -/
+def HasRoom (S : Finset Id) (a : Id) : Prop :=
+  r.inBucket S (r.bucket a) < r.capacity ∨ (r.splitting = true ∧ r.closer S a < r.capacity)
+
+instance (S : Finset Id) (a : Id) : Decidable (r.HasRoom S a) := by unfold HasRoom; infer_instance
+
+def put (S : Finset Id) (a : Id) : Answer × Finset Id :=
+  if a = r.origin then (.rejected, S)
+  else if a ∈ S then (.alreadyExists, S)
+  else if r.HasRoom S a then (.accepted, insert a S)
+  else (.rejected, S)
+
+/-- The order of `closest`, which is Go's. First comes what shares more first bits with the target.
+Among those that share equally many, it is what is closer to the origin, not to the target. -/
+def Before (target x y : Id) : Prop :=
+  shared y target < shared x target ∨
+    (shared y target = shared x target ∧ r.distance x < r.distance y)
+
+/-- `l` has the first `limit` members in that order, or all if there are fewer. -/
+structure IsClosest (S : Finset Id) (target : Id) (limit : Nat) (l : List Id) : Prop where
+  members : ∀ x ∈ l, x ∈ S
+  distinct : l.Nodup
+  length : l.length = min limit S.card
+  ordered : l.Pairwise (r.Before target)
+  first : ∀ x ∈ l, ∀ y ∈ S, y ∉ l → r.Before target x y
+
+end Rules
+
+/-- What may be asked of a table that changes it. -/
+inductive Step where
+  | put (a : Id)
+  | drop (a : Id)
+
+inductive Reply where
+  | put (answer : Answer)
+  | drop (wasThere : Bool)
+deriving DecidableEq, Repr
+
+namespace Rules
+
+variable (r : Rules)
+
+def step (S : Finset Id) : Step → Reply × Finset Id
+  | .put a => (.put (r.put S a).1, (r.put S a).2)
+  | .drop a => (.drop (Dht.drop S a).1, (Dht.drop S a).2)
+
+/-- One step after the other, with what each is answered. -/
+def run (S : Finset Id) : List Step → List Reply × Finset Id
+  | [] => ([], S)
+  | s :: rest => ((r.step S s).1 :: (run (r.step S s).2 rest).1, (run (r.step S s).2 rest).2)
+
+theorem card_step (S : Finset Id) (s : Step) : (r.step S s).2.card ≤ S.card + 1 := by
+  cases s with
+  | drop a => exact (Finset.card_erase_le).trans (Nat.le_succ _)
+  | put a =>
+    simp only [step, put]
+    split
+    · exact Nat.le_succ _
+    split
+    · exact Nat.le_succ _
+    split
+    · exact Finset.card_insert_le _ _
+    · exact Nat.le_succ _
+
+end Rules
+end Bitmagnet.Dht
