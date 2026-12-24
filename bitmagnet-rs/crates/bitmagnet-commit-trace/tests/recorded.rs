@@ -64,7 +64,13 @@ fn the_reader_agrees_with_the_binary_on_the_recorded_runs() {
         );
     }
     for (broken, run, line, fields) in [
-        ("traces_split_a_single_torrent", "split", 5, &["failed"][..]),
+        // Split into itself, the job is done and an identical one waits. The real one fails.
+        (
+            "traces_split_a_single_torrent",
+            "split",
+            5,
+            &["active", "failed", "rows"][..],
+        ),
         ("traces_publish_after_the_settle", "redo", 3, &["active"]),
         (
             "traces_delete_needs_a_neighbour",
