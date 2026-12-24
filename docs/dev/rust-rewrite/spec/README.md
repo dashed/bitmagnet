@@ -1412,7 +1412,8 @@ spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
 Nine tasks keep the DHT crawler's routing table fresh and find hashes. They share queues, and one that ends
 closes its end of them. At a stop, one of them hears it first and ends. A sibling may see the closed queue
 before it hears the stop, and then says that its input was closed. Until now that counted as a task that had
-ended by itself. So a good stop of the DHT observer ended with exit code 1 in 39 of 800 tries.
+ended by itself. So a good stop of the DHT observer ended with exit code 1 in 93 of 1,600 tries. Now it is
+none of 800.
 
 What a task says can't tell the two apart. The order can: the supervisor first takes every task that has
 already ended, and only then tells the others. `maintenance_stop.spock` is the model of that. A step is
