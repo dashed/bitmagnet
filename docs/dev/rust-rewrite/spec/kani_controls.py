@@ -157,7 +157,7 @@ CONTROLS = {
         ("without a failure the number of doublings is below zero", "the_first_failure_waits_the_first_wait",
          "attempt to subtract with overflow", ("failures.saturating_sub(1)", "failures - 1")),
         ("the wait is doubled past the longest", "each_further_failure_doubles_the_wait_up_to_the_longest",
-         "u128::from(wait) == ", ("if first <= room =>", "if first <= room.max(longest) =>")),
+         "u128::from(wait) == ", ("Some(room) if first <= room =>", "Some(_) if first <= longest =>")),
         ("the number of doublings starts again after 64", "each_further_failure_doubles_the_wait_up_to_the_longest",
          "attempt to shift left with overflow",
          ("match longest.checked_shr(doublings) {", "match Some(longest.wrapping_shr(doublings)) {")),
