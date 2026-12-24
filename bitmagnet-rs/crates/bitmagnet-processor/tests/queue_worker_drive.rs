@@ -3,13 +3,13 @@
 //! on PostgreSQL. `docs/dev/rust-rewrite/spec/drive-queue-worker.sh` starts it.
 //!
 //! What is real: the program, in a process of its own, with a real `SIGTERM` or
-//! `SIGKILL`; its claims, handler and settles; and its exit status. It is one of
-//! `bitmagnet-process-torrent-batch`, `bitmagnet-ingest-shadow consume` and
-//! `bitmagnet-process-torrent-worker`, and the driver treats them alike.
+//! `SIGKILL`; its claims, handler and settles; and its exit status. It is
+//! `bitmagnet-process-torrent-batch` or `bitmagnet-process-torrent-worker`, and
+//! the driver treats them alike.
 //!
 //! The driver stops the worker only from outside:
 //!
-//! - All three handlers read `torrents`, which the driver has locked.
+//! - Both handlers read `torrents`, which the driver has locked.
 //! - The worker reaches PostgreSQL through a proxy (`drive/proxy.rs`), which can
 //!   break a connection, leave a claim without an answer, and hold a `COMMIT`.
 //! - Only the job that spock named is due.
@@ -32,7 +32,6 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_queue::{
     new_queue_job, QueueJobOptions, QueueStore, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
-    PROCESS_TORRENT_SHADOW,
 };
 use drive::{Database, Drive};
 use proxy::{Claims, Link, Proxy};
@@ -85,7 +84,6 @@ async fn serve(settings: Settings) -> Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Program {
     Batch,
-    IngestShadow,
     ProcessTorrent,
 }
 
@@ -110,7 +108,6 @@ impl Settings {
         let mut read = Self {
             program: match words.next() {
                 Some("batch") => Program::Batch,
-                Some("ingest-shadow") => Program::IngestShadow,
                 Some("process-torrent") => Program::ProcessTorrent,
                 other => bail!("no such program: {other:?}"),
             },
@@ -253,7 +250,6 @@ impl Workers {
     fn queue(&self) -> &'static str {
         match self.settings.program {
             Program::Batch => PROCESS_TORRENT_BATCH,
-            Program::IngestShadow => PROCESS_TORRENT_SHADOW,
             Program::ProcessTorrent => PROCESS_TORRENT,
         }
     }
@@ -289,7 +285,6 @@ impl Workers {
             .append_pair("application_name", &name);
         let program = match self.settings.program {
             Program::Batch => env!("CARGO_BIN_EXE_bitmagnet-process-torrent-batch"),
-            Program::IngestShadow => env!("CARGO_BIN_EXE_bitmagnet-ingest-shadow"),
             Program::ProcessTorrent => env!("CARGO_BIN_EXE_bitmagnet-process-torrent-worker"),
         };
         let mut command = Command::new(program);
@@ -297,22 +292,17 @@ impl Workers {
             command.env("BITMAGNET_METRICS_ADDR", self.metrics().to_string());
         }
         command.args(["--postgres-dsn", dsn.as_str()]);
-        if self.settings.program == Program::IngestShadow {
-            command.arg("consume");
-        }
         command.args(["--check-interval-seconds", &INTERVAL.as_secs().to_string()]);
         if self.settings.program != Program::Batch {
             let digest = bitmagnet_classifier::core_config_digest()?;
             command.args(["--expected-classifier-config-digest", &digest]);
         }
-        if self.settings.program != Program::IngestShadow {
-            let grace = if self.settings.patient {
-                Duration::from_secs(3600)
-            } else {
-                GRACE
-            };
-            command.args(["--shutdown-grace-seconds", &grace.as_secs().to_string()]);
-        }
+        let grace = if self.settings.patient {
+            Duration::from_secs(3600)
+        } else {
+            GRACE
+        };
+        command.args(["--shutdown-grace-seconds", &grace.as_secs().to_string()]);
         let child = command
             .stdin(Stdio::null())
             // Spock talks to the driver on stdout.
@@ -621,27 +611,6 @@ impl Workers {
                 "ChunkSize": 10,
                 "BatchSize": 10,
             }),
-            Program::IngestShadow => {
-                // Go's job, which the shadow compares with.
-                let source = format!("source-{job}");
-                let ran_at: String = sqlx::query_scalar(
-                    "INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, archival_duration, \
-                     created_at, run_after, ran_at) \
-                     VALUES ($1, $1, $2, 'processed', $3, interval '1 day', now(), now(), now()) \
-                     ON CONFLICT (id) DO UPDATE SET ran_at = now() RETURNING ran_at::text",
-                )
-                .bind(&source)
-                .bind(PROCESS_TORRENT)
-                .bind(&torrent)
-                .fetch_one(&self.pool)
-                .await?;
-                json!({
-                    "schemaVersion": 1,
-                    "sourceJobId": source,
-                    "sourceRanAt": ran_at,
-                    "sourcePayload": torrent,
-                })
-            }
         })
     }
 

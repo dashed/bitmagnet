@@ -73,10 +73,6 @@ name = "queue_worker_drive"
 path = "tests/queue_worker_drive.rs"
 harness = false
 
-[[bin]]
-name = "bitmagnet-ingest-shadow"
-path = "src/bin/bitmagnet-ingest-shadow.rs"
-
 [lints]
 workspace = true
 

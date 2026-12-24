@@ -14,9 +14,10 @@ use crate::query::{
     criteria_sql, Bind, BuildState, CriteriaCtx, RequiredJoins, Result, SearchQueryError,
 };
 use crate::{ContentType, FileType};
+use bitmagnet_db::Reader;
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -176,7 +177,7 @@ const VIDEO_MODIFIER_VALUES: &[(&str, &str)] = &[
 /// base predicate plus that bucket's criterion. This ports
 /// `internal/database/query/facets.go` `calculateAggregations`.
 pub async fn fetch_aggregations(
-    pool: &PgPool,
+    reader: Reader<'_>,
     options: &SearchOptions,
     config: &SearchBuildConfig,
     now: DateTime<Utc>,
@@ -189,7 +190,7 @@ pub async fn fetch_aggregations(
         .enumerate()
         .map(|(order, facet)| [(order, Arc::new(facet.clone()))]);
     let mut prepared = try_collect_facet_work(facet_preparations, |(order, facet)| {
-        prepare_facet_group(pool, order, facet)
+        prepare_facet_group(reader, order, facet)
     })
     .await?;
     prepared.sort_by_key(|facet| facet.order);
@@ -228,7 +229,7 @@ pub async fn fetch_aggregations(
     let ctx = &ctx;
     let entries = try_collect_facet_work(item_work, |work| async move {
         let item = fetch_facet_item(
-            pool,
+            reader,
             options,
             ctx,
             &work.facet,
@@ -287,7 +288,7 @@ pub async fn fetch_aggregations(
 /// per-value [`fetch_facet_item`] path, and both kinds of work share the one
 /// request-wide [`FACET_DB_CONCURRENCY`] cap.
 pub async fn fetch_aggregations_grouped_for_candidates(
-    pool: &PgPool,
+    reader: Reader<'_>,
     options: &SearchOptions,
     config: &SearchBuildConfig,
     now: DateTime<Utc>,
@@ -300,7 +301,7 @@ pub async fn fetch_aggregations_grouped_for_candidates(
         .enumerate()
         .map(|(order, facet)| [(order, Arc::new(facet.clone()))]);
     let mut prepared = try_collect_facet_work(facet_preparations, |(order, facet)| {
-        prepare_facet_group(pool, order, facet)
+        prepare_facet_group(reader, order, facet)
     })
     .await?;
     prepared.sort_by_key(|facet| facet.order);
@@ -362,7 +363,7 @@ pub async fn fetch_aggregations_grouped_for_candidates(
                 values,
             } => {
                 let items = fetch_facet_group_grouped(
-                    pool,
+                    reader,
                     options,
                     ctx,
                     &facet,
@@ -375,7 +376,7 @@ pub async fn fetch_aggregations_grouped_for_candidates(
             }
             GroupedFacetWork::PerValue(work) => {
                 let item = fetch_facet_item(
-                    pool,
+                    reader,
                     options,
                     ctx,
                     &work.facet,
@@ -480,7 +481,7 @@ fn grouped_bucket_key(value: Option<String>) -> Option<String> {
 }
 
 async fn fetch_facet_group_grouped(
-    pool: &PgPool,
+    reader: Reader<'_>,
     options: &SearchOptions,
     ctx: &CriteriaCtx<'_>,
     facet: &FacetRequest,
@@ -493,8 +494,8 @@ async fn fetch_facet_group_grouped(
     let base_sql = inline_binds(&base_sql, state.binds());
     let grouped_sql = grouped_facet_sql(column, &base_sql);
 
-    let rows = sqlx::query(sqlx::AssertSqlSafe(grouped_sql))
-        .fetch_all(pool)
+    let rows = reader
+        .fetch_all(sqlx::query(sqlx::AssertSqlSafe(grouped_sql)))
         .await?;
     let mut counts = BTreeMap::new();
     for row in rows {
@@ -542,11 +543,11 @@ struct FacetItemWork {
 }
 
 async fn prepare_facet_group(
-    pool: &PgPool,
+    reader: Reader<'_>,
     order: usize,
     facet: Arc<FacetRequest>,
 ) -> Result<PreparedFacet> {
-    let values = facet_values(pool, facet.facet).await?;
+    let values = facet_values(reader, facet.facet).await?;
     let logic = effective_logic(&facet);
     let current_facet = (logic == FacetLogic::Or).then(|| facet.facet.key());
 
@@ -590,7 +591,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn fetch_facet_item(
-    pool: &PgPool,
+    reader: Reader<'_>,
     options: &SearchOptions,
     ctx: &CriteriaCtx<'_>,
     facet: &FacetRequest,
@@ -610,7 +611,7 @@ async fn fetch_facet_item(
     let inner_sql = build_base_query(options, ctx, current_facet, Some(&extra), false, &mut state)?;
     let inner_sql = inline_binds(&inner_sql, state.binds());
     let (count, budget_exceeded) =
-        budgeted_count(pool, &inner_sql, options.aggregation_budget).await?;
+        budgeted_count(reader, &inner_sql, options.aggregation_budget).await?;
 
     Ok(
         (count > 0 || budget_exceeded || facet.filter.contains(&value)).then_some((
@@ -713,7 +714,7 @@ pub(crate) fn build_base_query(
 /// Ordering-only joins are deliberately absent: Go calls `newSubQuery` with
 /// `withOrder=false` for counts, so a `name` sort must not widen the count SQL.
 pub(crate) async fn fetch_total_count(
-    pool: &PgPool,
+    reader: Reader<'_>,
     options: &SearchOptions,
     config: &SearchBuildConfig,
     now: DateTime<Utc>,
@@ -722,7 +723,7 @@ pub(crate) async fn fetch_total_count(
     let mut state = BuildState::default();
     let inner_sql = build_base_query(options, &ctx, None, None, false, &mut state)?;
     let inner_sql = inline_binds(&inner_sql, state.binds());
-    budgeted_count(pool, &inner_sql, options.aggregation_budget).await
+    budgeted_count(reader, &inner_sql, options.aggregation_budget).await
 }
 
 fn facet_criteria(facet: &FacetRequest) -> Result<Criteria> {
@@ -1080,7 +1081,7 @@ const fn facet_label(facet: TorrentContentFacet) -> &'static str {
 }
 
 async fn facet_values(
-    pool: &PgPool,
+    reader: Reader<'_>,
     facet: TorrentContentFacet,
 ) -> Result<BTreeMap<String, String>> {
     match facet {
@@ -1093,8 +1094,8 @@ async fn facet_values(
         TorrentContentFacet::VideoCodec => Ok(static_values(VIDEO_CODEC_VALUES)),
         TorrentContentFacet::VideoModifier => Ok(static_values(VIDEO_MODIFIER_VALUES)),
         TorrentContentFacet::TorrentSource => {
-            let rows = sqlx::query(TORRENT_SOURCE_VALUES_SQL)
-                .fetch_all(pool)
+            let rows = reader
+                .fetch_all(sqlx::query(TORRENT_SOURCE_VALUES_SQL))
                 .await?;
             let mut values = BTreeMap::new();
             for row in rows {
@@ -1103,7 +1104,9 @@ async fn facet_values(
             Ok(values)
         }
         TorrentContentFacet::TorrentTag => {
-            let rows = sqlx::query(TORRENT_TAG_VALUES_SQL).fetch_all(pool).await?;
+            let rows = reader
+                .fetch_all(sqlx::query(TORRENT_TAG_VALUES_SQL))
+                .await?;
             let mut values = BTreeMap::new();
             for row in rows {
                 let name: String = row.try_get("name")?;
@@ -1112,8 +1115,8 @@ async fn facet_values(
             Ok(values)
         }
         TorrentContentFacet::ContentGenre => {
-            let rows = sqlx::query(CONTENT_GENRE_VALUES_SQL)
-                .fetch_all(pool)
+            let rows = reader
+                .fetch_all(sqlx::query(CONTENT_GENRE_VALUES_SQL))
                 .await?;
             let mut values = BTreeMap::new();
             for row in rows {
@@ -1125,7 +1128,9 @@ async fn facet_values(
             Ok(values)
         }
         TorrentContentFacet::ReleaseYear => {
-            let rows = sqlx::query(RELEASE_YEAR_VALUES_SQL).fetch_all(pool).await?;
+            let rows = reader
+                .fetch_all(sqlx::query(RELEASE_YEAR_VALUES_SQL))
+                .await?;
             let mut values = BTreeMap::from([("null".to_owned(), "Unknown".to_owned())]);
             for row in rows {
                 let year: i32 = row.try_get("release_year")?;
@@ -1144,12 +1149,10 @@ fn static_values(values: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-async fn budgeted_count(pool: &PgPool, inner_sql: &str, budget: f64) -> Result<(u64, bool)> {
+async fn budgeted_count(reader: Reader<'_>, inner_sql: &str, budget: f64) -> Result<(u64, bool)> {
     if budget > 0.0 {
-        let row = sqlx::query(BUDGETED_COUNT_SQL)
-            .bind(inner_sql)
-            .bind(budget)
-            .fetch_one(pool)
+        let row = reader
+            .fetch_one(sqlx::query(BUDGETED_COUNT_SQL).bind(inner_sql).bind(budget))
             .await?;
         let count: i32 = row.try_get("count")?;
         let budget_exceeded: bool = row.try_get("budget_exceeded")?;
@@ -1157,8 +1160,8 @@ async fn budgeted_count(pool: &PgPool, inner_sql: &str, budget: f64) -> Result<(
     }
 
     let sql = format!("SELECT count(*) AS count FROM ({inner_sql}) t");
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .fetch_one(pool)
+    let row = reader
+        .fetch_one(sqlx::query(sqlx::AssertSqlSafe(sql)))
         .await?;
     let count: i64 = row.try_get("count")?;
     Ok((nonnegative_count(count)?, false))

@@ -1235,7 +1235,6 @@ name = "bitmagnet-queue"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bitmagnet-db",
  "chrono",
  "fastrand",
  "futures",
