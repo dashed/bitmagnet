@@ -23,6 +23,14 @@ pub const DEFAULT_MIN_NAME_BYTES: usize = 8;
 /// Minimum unpadded total length accepted by Bitmagnet's default size checker.
 pub const DEFAULT_MIN_TOTAL_LENGTH: i64 = 1_024;
 
+/// The text of all paths of a file tree may have this many times the size of its info, and
+/// [`FREE_PATHS`] besides. The files of a directory share its name in the tree, and each gets a copy
+/// later. These are the limits of the Go app.
+const MAX_PATHS_PER_BYTE: usize = 8;
+const FREE_PATHS: usize = 4 * 1024 * 1024;
+/// What each part of a path counts besides its text.
+const PATH_PART_SIZE: usize = 1 + 16;
+
 type OwnedValue = Value<'static>;
 type OwnedDict = BTreeMap<Cow<'static, [u8]>, OwnedValue>;
 
@@ -395,6 +403,21 @@ pub enum ParseInfoError {
         field: String,
         expected: &'static str,
     },
+    #[error("the paths of the files are much longer than the info")]
+    PathsTooLong,
+}
+
+impl ParseInfoError {
+    /// The same error for a field that is inside of another.
+    fn inside(self, outer: &str) -> Self {
+        match self {
+            Self::InvalidField { field, expected } => Self::InvalidField {
+                field: format!("{outer}{field}"),
+                expected,
+            },
+            other => other,
+        }
+    }
 }
 
 /// Invalid file data or arithmetic encountered while normalizing an info dict.
@@ -552,6 +575,23 @@ impl SelectedFile {
 }
 
 impl FileTree {
+    /// Takes the text of all paths from what is left, and ends as soon as that is not enough.
+    fn paths_fit(&self, path: usize, left: &mut usize) -> bool {
+        if self.is_dir() {
+            return self
+                .children
+                .iter()
+                .all(|(name, child)| child.paths_fit(path + name.len() + PATH_PART_SIZE, left));
+        }
+        match left.checked_sub(path) {
+            Some(rest) => {
+                *left = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
     fn collect_selected_files(
         &self,
         path: &mut Vec<Vec<u8>>,
@@ -633,6 +673,10 @@ pub fn parse_info_bytes(
     }
 
     let info = decode_info(value)?;
+    let mut paths_left = FREE_PATHS + MAX_PATHS_PER_BYTE * raw_info.len();
+    if info.has_v2() && !info.file_tree.paths_fit(0, &mut paths_left) {
+        return Err(ParseInfoError::PathsTooLong);
+    }
     let info_hash_v1 = info.has_v1().then_some(v1);
     let info_hash_v2 = info.has_v2().then_some(v2);
     let meta_version = if info.has_v2() {
@@ -670,7 +714,7 @@ fn decode_info(value: OwnedValue) -> Result<Info, ParseInfoError> {
         raw_meta_version: take_integer(&mut dict, b"meta version", "info.meta version")?
             .unwrap_or_default(),
         file_tree: take_value(&mut dict, b"file tree")
-            .map(|value| decode_file_tree(value, "info.file tree"))
+            .map(|value| decode_file_tree(value).map_err(|error| error.inside("info.file tree")))
             .transpose()?
             .unwrap_or_default(),
     })
@@ -699,20 +743,21 @@ fn decode_files(value: OwnedValue, field: &str) -> Result<Vec<InfoFile>, ParseIn
         .collect()
 }
 
-fn decode_file_tree(value: OwnedValue, field: &str) -> Result<FileTree, ParseInfoError> {
-    let mut dict = into_dict(value, field)?;
+/// The names of the directories get into the field of an error on the way back, so that no file costs
+/// the length of its path here.
+fn decode_file_tree(value: OwnedValue) -> Result<FileTree, ParseInfoError> {
+    let mut dict = into_dict(value, "")?;
     let properties = take_value(&mut dict, b"");
     let properties_present = properties.is_some();
     let file = properties
-        .map(|value| decode_file_tree_file(value, &format!("{field}.<properties>")))
+        .map(|value| decode_file_tree_file(value, ".<properties>"))
         .transpose()?
         .unwrap_or_default();
     let children = dict
         .into_iter()
-        .map(|(name, value)| {
-            let name = name.into_owned();
-            let child_field = format!("{field}.{}", String::from_utf8_lossy(&name));
-            decode_file_tree(value, &child_field).map(|tree| (name, tree))
+        .map(|(name, value)| match decode_file_tree(value) {
+            Ok(tree) => Ok((name.into_owned(), tree)),
+            Err(error) => Err(error.inside(&format!(".{}", String::from_utf8_lossy(&name)))),
         })
         .collect::<Result<_, _>>()?;
     Ok(FileTree {
