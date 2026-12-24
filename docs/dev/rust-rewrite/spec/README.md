@@ -1595,8 +1595,9 @@ whatever the list says: a harness without a cover, a cover that is not reached, 
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
 its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 85 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
-anything. CI runs them again if a proof or the code that it is about changes. It gives the crates to two machines, and
-a crate with a harness that is in none of the jobs fails them.
+anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
+several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
+`campaigns_test.py` checks that the jobs plant each one once.
 
 ### The filter of the blocked torrents
 
@@ -1666,7 +1667,8 @@ Of the messages themselves, this much is proven, with any content in strings of 
 - From a list of up to three `values`, each address comes out, in order. An entry that is no address costs no other one.
 - An `ip` without a port costs nothing: the message comes out as if it had none.
 - `ping`, `find_node`, `get_peers`, `sample_infohashes` and `announce_peer` bring exactly what was in them: `t`, who asks,
-  the target or the hash, and the token. An announcement has the port 6881 there.
+  the target or the hash, and the token. An announcement is proven only for the port 6881. With any digits in the port,
+  Kani doesn't know where the number ends, nor where anything behind it is, and needs more than 4 GB.
 
 Answers are not proven yet, and neither are messages with other keys or in another order.
 
