@@ -20,7 +20,7 @@ use crate::facets::natural_cmp;
 use crate::order::{OrderDirection, TorrentContentOrderField};
 use crate::params::TorznabSearchParams;
 use crate::result::{derive_title, dht_seen_stats, SearchResultItem, TorrentSourceInfo};
-use bitmagnet_db::{ReadError, Reader};
+use bitmagnet_db::{BoundedError, Reader};
 use bitmagnet_model::{
     Content, ContentType, FileType, FilesStatus, InfoHash, Torrent, TorrentContent,
 };
@@ -56,11 +56,11 @@ pub enum SearchQueryError {
     TimedOut,
 }
 
-impl From<ReadError> for SearchQueryError {
-    fn from(error: ReadError) -> Self {
+impl From<BoundedError> for SearchQueryError {
+    fn from(error: BoundedError) -> Self {
         match error {
-            ReadError::TimedOut => Self::TimedOut,
-            ReadError::Database(error) => Self::Db(error),
+            BoundedError::TimedOut => Self::TimedOut,
+            BoundedError::Database(error) => Self::Db(error),
         }
     }
 }

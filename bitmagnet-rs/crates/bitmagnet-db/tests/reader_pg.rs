@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant as Real};
 
-use bitmagnet_db::{ReadError, Reader};
+use bitmagnet_db::{BoundedError, Reader};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use tokio::time::Instant;
@@ -79,7 +79,7 @@ fn named(query: &str, name: &str) -> String {
     query.replace("NAME", name)
 }
 
-async fn read(pool: PgPool, limit: Duration, query: String) -> Result<usize, ReadError> {
+async fn read(pool: PgPool, limit: Duration, query: String) -> Result<usize, BoundedError> {
     Reader::until(&pool, Instant::now() + limit)
         .fetch_all(sqlx::query(sqlx::AssertSqlSafe(query)))
         .await
@@ -95,7 +95,7 @@ async fn after_the_limit_the_query_is_gone() {
         let limit = Duration::from_millis(400);
         let answer = tokio::spawn(read(server.pool.clone(), limit, query.clone()));
         server.wait_until_running(&query, true).await;
-        assert!(matches!(answer.await.unwrap(), Err(ReadError::TimedOut)));
+        assert!(matches!(answer.await.unwrap(), Err(BoundedError::TimedOut)));
         assert!(since.elapsed() >= limit);
         server.wait_until_running(&query, false).await;
     }
@@ -121,7 +121,7 @@ async fn postgresql_keeps_the_limit_by_itself() {
             tokio::task::yield_now().await;
         }
         let answer = answer.await.unwrap();
-        assert!(matches!(answer, Err(ReadError::TimedOut)), "{answer:?}");
+        assert!(matches!(answer, Err(BoundedError::TimedOut)), "{answer:?}");
         assert_eq!(server.running(&query).await, 0);
         assert_eq!(server.connection().await, before, "the same connection");
     }
@@ -162,7 +162,10 @@ async fn a_read_leaves_no_settings_and_no_transaction() {
 
     // An error of the query is not an error of the connection.
     let failed = read("SELECT 1 / 0").await;
-    assert!(matches!(failed, Err(ReadError::Database(_))), "{failed:?}");
+    assert!(
+        matches!(failed, Err(BoundedError::Database(_))),
+        "{failed:?}"
+    );
     assert_eq!(server.connection().await, before);
 
     let state: String = sqlx::query_scalar("SELECT state FROM pg_stat_activity WHERE pid = $1")
