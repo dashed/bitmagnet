@@ -1342,13 +1342,18 @@ dependencies = [
 name = "bitmagnet-service"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
+ "bitmagnet-classifier",
  "bitmagnet-db",
  "bitmagnet-model",
+ "bitmagnet-processor",
  "bitmagnet-proto",
  "bitmagnet-search-query",
  "bitmagnet-search-serve",
  "chrono",
+ "serde_json",
+ "sqlx",
  "thiserror 2.0.18",
  "tokio",
  "tonic",

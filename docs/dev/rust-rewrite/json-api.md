@@ -49,7 +49,9 @@ does not know is possible.
 
 ## How a torrent search picks its backend
 
-This is the design, not yet the code. `spec/search_route.spock` has it as a model.
+`spec/search_route.spock` has this as a model, and its
+[driver](spec/README.md#driving-the-real-torrent-search) compares the code with it. The JSON API
+itself is not there yet: the GraphQL server uses the search, and leaves out where an answer came from.
 
 The path index finds torrents by the files in them. It names candidates, and the search reads their
 rows from PostgreSQL and checks them. A health check asks the index at intervals, and a search trusts
@@ -98,8 +100,7 @@ The Rust GraphQL server uses the same code. It differs from Go in this:
 ## Torrents with an equal value have no fixed order yet
 
 Many torrents share a value: no seeders, the same date, the same name. PostgreSQL may give equal rows
-in another order each time, so a torrent can be on two pages or on none. A last key `id` would fix
-that. Orders by date, size, files, seeders and leechers already end with `info_hash`, which is not
+in another order each time, so a torrent can be on two pages or on none. A last key `id` fixes that. Orders by date, size, files, seeders and leechers already end with `info_hash`, which is not
 enough: a torrent can have several rows, one for each content.
 
 What the key costs, in milliseconds on PostgreSQL 16, with 1.5 million rows of which 1.1 million are
@@ -122,4 +123,7 @@ something. Each order is shown in its slower direction:
 
 So the key costs nothing that shows where the order already sorts equal rows: date, update, size,
 files, seeders and leechers. Where the order comes straight from an index, PostgreSQL first has to
-read and sort the whole group of equal rows. Which orders get the key is not decided.
+read and sort the whole group of equal rows.
+
+Every order gets the key, in its own direction. The expensive cases need a very large group of equal
+rows before the page, and such groups are small in practice.

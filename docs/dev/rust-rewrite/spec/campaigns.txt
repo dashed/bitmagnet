@@ -132,6 +132,9 @@ model search_route::a_search_that_does_not_wait                           ok
 model search_route::a_search_always_ends                                  ok
 model search_route::a_recovered_index_is_used                             ok
 model search_route::an_index_that_keeps_up_never_misses                   ok
+model search_route::driven_one                                            ok
+model search_route::driven_two                                            ok
+model search_route::driven_two_that_do_not_wait                           ok
 model search_route::known_limit_behind_until_the_next_check               invariant State::an_empty_answer_is_true
 model search_route::bug_overload_is_empty_as_before                       invariant State::an_error_is_never_empty
 model search_route::bug_late_rows_are_empty_as_before                     invariant State::an_error_is_never_empty

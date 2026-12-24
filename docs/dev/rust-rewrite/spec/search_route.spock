@@ -269,6 +269,14 @@ impl State {
 
     action init() -> State {
         let trust = one_of({Trusted, NotTrusted(IndexUnavailable)});
+        State::begin(trust)
+    }
+
+    action init_trusted() -> State {
+        State::begin(Trusted)
+    }
+
+    fn begin(trust: Trust) -> State {
         State {
             index: Up,
             database: Up,
@@ -645,6 +653,73 @@ impl State {
         }
     }
 
+    // The same world, but more searches get as far as their facets when each step is picked at
+    // random: a fault strikes only a backend that has a question, and nobody leaves and no time
+    // passes while a search reads its candidates.
+    action next_that_goes_far(self) -> State {
+        any {
+            self.index_becomes(Up),
+            self.database_becomes(Up),
+            any condition in {Behind, Broken} {
+                self.index_is_struck(condition)
+            },
+            self.database_is_struck(),
+            self.check_starts(),
+            self.check_ends(),
+            any r: Request {
+                any query in QUERIES,
+                suits in SUITS {
+                    self.start(r, query, suits)
+                },
+                self.answer(r),
+                self.leave_early(r),
+                self.read(r),
+            },
+            self.pass_time_early(),
+        }
+    }
+
+    // Two searches that get in each other's way, and nothing else.
+    action next_that_takes_turns(self) -> State {
+        any {
+            any r: Request {
+                self.serve(r)
+            },
+            self.pass_time(),
+        }
+    }
+
+    fn reads_candidates(self, r: Request) -> Bool {
+        self.is_reading(r) || self.phase(r) == Counting
+    }
+
+    action index_is_struck(self, condition: Condition) -> State {
+        require self.check != None
+        || exists r: Request {
+            self.phase(r) == AskingIndex
+        };
+        self.index_becomes(condition)
+    }
+
+    action database_is_struck(self) -> State {
+        require exists r: Request {
+            self.reads_candidates(r) || self.phase(r) == Searching
+        };
+        self.database_becomes(Broken)
+    }
+
+    action leave_early(self, r: Request) -> State {
+        require !self.reads_candidates(r);
+        self.leave(r)
+    }
+
+    action pass_time_early(self) -> State {
+        require all r: Request {
+            !self.reads_candidates(r)
+        };
+        self.pass_time()
+    }
+
     // The same world, but a backend that doesn't stall answers before time passes, and people go
     // on searching for something that is there.
     action next_when_quick(self) -> State {
@@ -861,6 +936,24 @@ model an_index_that_keeps_up_never_misses {
     step_properties = [];
 }
 
+// What drive-search.sh compares with the real search.
+model driven_one {
+    ..one_search;
+    const FAULTS = 12;
+    next = State::next_that_goes_far;
+}
+
+model driven_two {
+    ..two_searches;
+    init = State::init_trusted;
+    next = State::next_that_takes_turns;
+}
+
+model driven_two_that_do_not_wait {
+    ..driven_two;
+    const TURN = 0;
+}
+
 // Until the next health check, a search trusts an index that has fallen behind.
 model known_limit_behind_until_the_next_check {
     ..an_index_that_keeps_up_never_misses;
@@ -945,4 +1038,221 @@ model bug_hides_lost_facets {
     const BUG = HidesLostFacets;
     invariants = [State::what_is_missing_is_said];
     expect = invariant(State::what_is_missing_is_said);
+}
+
+// The real search against the model, with PostgreSQL: drive-search.sh. Spock picks what happens,
+// and the driver reads from the network which backend has a question, and compares the answer.
+test one_search_at_a_time {
+    model = driven_one;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-search.sh";
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false"
+    ];
+    seeds = 40;
+    steps = 80;
+    strategy = random;
+    // This model leaves out steps that the driver can take.
+    disabled_every = 0;
+}
+
+// Only one of them may read rows at a time. Its model has no faults, so some actions are missing.
+test two_searches_at_once {
+    ..one_search_at_a_time;
+    model = driven_two;
+    coverage = partial;
+    args = [
+        "requests=a,b",
+        "budget=4",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=0",
+        "falls_behind=false",
+        "begins_trusted=true"
+    ];
+    steps = 60;
+    disabled_every = 10;
+}
+
+test two_searches_that_do_not_wait {
+    ..two_searches_at_once;
+    model = driven_two_that_do_not_wait;
+    args = [
+        "requests=a,b",
+        "budget=4",
+        "route=3",
+        "turn=0",
+        "check=2",
+        "slots=1",
+        "faults=0",
+        "falls_behind=false",
+        "begins_trusted=true"
+    ];
+    steps = 40;
+}
+
+// The Rust code before: with no turn to read rows, or no time, the page was empty and no error.
+test before_an_overload_is_empty {
+    ..two_searches_that_do_not_wait;
+    args = [
+        "requests=a,b",
+        "budget=4",
+        "route=3",
+        "turn=0",
+        "check=2",
+        "slots=1",
+        "faults=0",
+        "falls_behind=false",
+        "begins_trusted=true",
+        "bug=OverloadIsEmpty"
+    ];
+    expect = diverges;
+}
+
+test before_late_rows_are_empty {
+    ..two_searches_at_once;
+    args = [
+        "requests=a,b",
+        "budget=4",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=0",
+        "falls_behind=false",
+        "begins_trusted=true",
+        "bug=LateRowsAreEmpty"
+    ];
+    expect = diverges;
+}
+
+// The Rust code before, too.
+test before_postgresql_has_no_limit {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=DatabaseHasNoLimit"
+    ];
+    expect = diverges;
+}
+
+test bug_a_failure_is_empty {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=FailureIsEmpty"
+    ];
+    expect = diverges;
+}
+
+test bug_always_falls_back {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=AlwaysFallsBack"
+    ];
+    expect = diverges;
+}
+
+test bug_always_refuses {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=AlwaysRefuses"
+    ];
+    expect = diverges;
+}
+
+test bug_never_trusts_again {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=NeverTrustsAgain"
+    ];
+    expect = diverges;
+}
+
+test bug_hides_the_fallback {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=HidesTheFallback"
+    ];
+    expect = diverges;
+}
+
+test bug_hides_lost_facets {
+    ..two_searches_at_once;
+    args = [
+        "requests=a,b",
+        "budget=4",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=0",
+        "falls_behind=false",
+        "begins_trusted=true",
+        "bug=HidesLostFacets"
+    ];
+    expect = diverges;
 }

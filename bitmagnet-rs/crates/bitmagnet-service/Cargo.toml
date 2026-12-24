@@ -18,5 +18,20 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true, features = ["transport"] }
 
+[dev-dependencies]
+# The driver writes torrents with the real processor's text of them.
+bitmagnet-classifier = { path = "../bitmagnet-classifier" }
+bitmagnet-processor = { path = "../bitmagnet-processor" }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true
+
+# A program that `spock test` talks to on stdin and stdout.
+[[test]]
+name = "search_drive"
+path = "tests/search_drive/main.rs"
+harness = false
