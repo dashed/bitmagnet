@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -37,40 +38,46 @@ func New(p Params) (Result, error) {
 		name += " " + version.GitTag
 	}
 
+	var notFound error
+
 	app := &cli.App{
 		Name:     name,
 		Commands: commands,
 		CommandNotFound: func(_ *cli.Context, command string) {
-			p.Logger.Errorw("command not found", "command", command)
-		},
-		After: func(*cli.Context) error {
-			return p.Shutdowner.Shutdown()
+			notFound = fmt.Errorf("command not found: %s", command)
 		},
 		Version: version.GitTag,
-		// disabling the version flag as for some reason the After hook never gets called
-		HideVersion: true,
 	}
 
 	app.Setup()
 
+	run := func() error {
+		// Not the context of OnStart, which ends as soon as the app has started.
+		if err := app.RunContext(context.Background(), p.Args); err != nil {
+			return err
+		}
+
+		return notFound
+	}
+
 	p.Lifecycle.Append(fx.Hook{
 		OnStart: func(context.Context) error {
-			// todo: Fix!
-			//nolint:contextcheck
+			// The program ends with its command, here and nowhere else: fx keeps the exit code of
+			// whichever shutdown comes first. Some commands return at once, such as --help.
 			go (func() {
-				// the following hack fixes a weird bug where the CLI does not terminate when calling
-				// with just --help
-				args := p.Args
-				if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
-					args = []string{args[0]}
-				}
-				if err := app.RunContext(context.Background(), args); err != nil {
+				exitCode := 0
+
+				if err := run(); err != nil {
 					p.Logger.Errorw("cli command failed", "error", err)
-					if shutdownErr := p.Shutdowner.Shutdown(fx.ExitCode(1)); shutdownErr != nil {
-						p.Logger.Errorw("cli shutdown failed", "error", shutdownErr)
-					}
+
+					exitCode = 1
+				}
+
+				if err := p.Shutdowner.Shutdown(fx.ExitCode(exitCode)); err != nil {
+					p.Logger.Errorw("cli shutdown failed", "error", err)
 				}
 			})()
+
 			return nil
 		},
 	})

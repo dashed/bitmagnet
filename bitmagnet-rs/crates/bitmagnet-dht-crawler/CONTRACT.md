@@ -741,6 +741,9 @@ put_hash_commands = responses_with_peers
 responses_with_peers = meta_info_queued + meta_info_closed_dropped
 ```
 
+Once the crawler has stopped, `queries_stopped` adds to `tasks_completed` and to
+`queries_succeeded + queries_failed`.
+
 After typed shutdown, `dequeued = tasks_completed +
 shutdown_tasks_cancelled`; `shutdown_recursive_nodes_dropped` extends the
 recursive equation, and `shutdown_meta_info_dropped` extends the metainfo
@@ -825,7 +828,8 @@ queries_succeeded
 ```
 
 `peer_values_ignored` counts response occurrences, including duplicates, and
-has no equality to the number of successful queries. After typed shutdown,
+has no equality to the number of successful queries. Once the crawler has stopped,
+`queries_stopped` extends the equations as in get-peers. After typed shutdown,
 `dequeued = tasks_completed + shutdown_tasks_cancelled`;
 `shutdown_recursive_nodes_dropped` extends the recursive-node equation; and
 `shutdown_persist_source_dropped` extends the successful-query/persist-source
@@ -933,6 +937,10 @@ tasks_completed = empty_peers_dropped + all_peers_failed + allowed + banned
 banned = block_calls_started = block_succeeded + block_failed_ignored
 allowed = persist_queued + persist_closed_dropped
 ```
+
+Once the crawler has stopped, `stopped` adds to `tasks_completed` in the first
+equation, `stopped_peer_occurrences` to `peer_occurrences`, and
+`stopped_request_attempts` to `request_attempts_started`.
 
 After typed shutdown:
 
@@ -1252,6 +1260,32 @@ metainfo request. The guards account those owned deltas exactly. Rust stores no
 Go error cause in KTable and does not reproduce the swallowed Go lane error.
 
 ## Lifecycle, cancellation, and accounting
+
+### How the pipeline stops
+
+A stop of the supervisor means that no node and no peer is asked any more
+(`search.rs`). In get-peers, scrape and request-metainfo, each open question ends
+at once, and one that would come later is not asked. The request is given up: it
+counts under `queries_stopped` or `stopped`, and the routing table is not told
+that the node failed.
+
+Everything else goes on until its input route closes, one stage after the other:
+
+- What a node or a peer gave before the stop goes on to the next stage. A torrent
+  is saved, and a scrape too.
+- A batch that is not full goes to the database as soon as its route closes, not
+  when its timer ends.
+- A hash that is to be blocked is blocked.
+
+So after a stop the pipeline waits only for the database. This is not what Go
+does: it cancels everything at once. `crawler_stages.spock` has the rules, and
+drives the real stages.
+
+The `run(shutdown)` of a single stage, which the rest of this section is about, is
+something else. It drops all that the stage has, and counts it. The supervisor uses
+it when another stage has failed.
+
+### How a stage ends early
 
 For `DhtInfoHashTriageWorker`, shutdown is biased before first input,
 batch-delay completion, input receive,
