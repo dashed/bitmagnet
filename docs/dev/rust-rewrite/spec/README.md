@@ -26,7 +26,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
-| `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | **Not if the stop takes too long.** See [below](#the-stages-of-the-crawler) |
+| `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 
 ## What CI has to run
 
@@ -869,9 +869,11 @@ peer would have to be asked about is given up and counted, and what they gave be
 So the database is all that a stop waits for. With every queue full it answers for four batches in a row
 until the crawler ends. At a second for each that is 4 s, of the 15 that the process gives a stop.
 
-If one stage ends early or panics, all others are told to end at once: they drop their queues and what
-they work on, and count it. If the stop is not over 15 of the 20 seconds that the process has, the whole
-crawler is dropped.
+The crawler also stops by itself, if its network, its maintenance or a stage ends. If a stage does, all
+others are told to end at once: they drop their queues and what they work on, and count it. The same
+happens if a stop is not over after 15 of the 20 seconds that the process has. The crawler starts that
+clock itself, whoever has stopped it. A batch that the database is writing then is counted apart, as
+nobody knows whether it was saved.
 
 The way back makes the pipeline a loop: the maintenance gives the stages hashes, and they give it nodes.
 A stop opens the loop there, as the maintenance does not wait for the stages. All that comes after the
@@ -882,13 +884,14 @@ next queue, or it has left for a reason that a counter has. The steps are what h
 an answer, a timer, a stop. In between it does all it can. `one_move_at_a_time` checks that the order
 of its own moves makes no difference.
 
-**Three things were wrong with the stop,** and the third still is:
+**Four things were wrong with the stop:**
 
 | Model | What happened |
 | --- | --- |
 | `before_a_stop_waited_for_peers` | After a stop, nodes and peers were still asked about every hash that was in the crawler. The last peer of a hash can take minutes to fail |
 | `before_a_torrent_waited_for_a_timer` | Meanwhile, a torrent that a peer gave waited up to a minute for the timer of its batch. The process gives a stop 15 seconds, and then the torrent was lost |
-| `known_bug_a_cut_loses_hashes_silently` | A crawler that is dropped then says nothing about the hashes that it still had |
+| `before_a_cut_lost_hashes_silently` | The process dropped the crawler then, and nothing said how many hashes it still had |
+| `before_a_stop_from_inside_had_no_clock` | The process started that clock when it told the crawler to stop. If the network or the maintenance ended by itself and the database was silent, nobody did. The crawler stayed there, without a network, and `/livez` said that all was well |
 
 Go loses all of that at once: it cancels everything when it stops.
 
@@ -898,6 +901,8 @@ The `test` blocks run the real stages, queues and supervisor in memory
 (`bitmagnet-dht-crawler/src/crawler_stages_drive.rs`). The driver plays the nodes, the peers, the
 database and the maintenance, and only a step moves the clock. After each step it waits until no stage
 moves any more. Then it compares who is asked about what, what is saved, and the stages' own counters.
+A stop comes from a signal, or because the network or the maintenance has ended. A stage that ends by
+itself is only in the tests of `pipeline_supervisor.rs`.
 
 In half of the runs there are 7 hashes and a stop at any time. Few hashes get far there, as every answer
 is as often a failure. In the other half (`busy_crawler`) there are 24, and the stop comes only after
