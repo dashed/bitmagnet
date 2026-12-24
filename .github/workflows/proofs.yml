@@ -46,7 +46,8 @@ jobs:
           }
           crates="$(awk '!/^#/ && NF { print "bitmagnet-rs/crates/" $1 }' bitmagnet-proofs/crates.txt)"
           if git diff --quiet "$base" HEAD -- $crates bitmagnet-rs/Cargo.toml bitmagnet-proofs \
-            bitmagnet-lean/Theorems.lean docs/dev/rust-rewrite/spec/campaigns.py \
+            bitmagnet-lean/Theorems.lean bitmagnet-lean/Bitmagnet bitmagnet-lean/lakefile.toml \
+            docs/dev/rust-rewrite/spec/campaigns.py \
             .github/workflows/proofs.yml && [ "$(lines "$base")" = "$(lines HEAD)" ]; then
             echo "Nothing that the proofs are about has changed."
           else
@@ -83,3 +84,97 @@ jobs:
       - name: Build the proofs, and check which there are and what they rest on
         if: steps.changed.outputs.proofs
         run: docs/dev/rust-rewrite/spec/campaigns.py proofs
+
+  # Kani compiles the Rust code itself and decides whether an assertion about it can fail, see
+  # docs/dev/rust-rewrite/spec/README.md. Also only if something of it changed.
+  kani:
+    name: Kani, ${{ matrix.run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          # Each crate with a proof has to be in one of these.
+          - campaigns.py harnesses bitmagnet-bloom bitmagnet-queue
+          - campaigns.py harnesses bitmagnet-dht
+          # Bugs planted in the code, a part of them on each machine.
+          - kani_controls.py bitmagnet-bloom 1/3
+          - kani_controls.py bitmagnet-bloom 2/3
+          - kani_controls.py bitmagnet-bloom 3/3
+          - kani_controls.py bitmagnet-dht 1/2
+          - kani_controls.py bitmagnet-dht 2/2
+          - kani_controls.py bitmagnet-queue 1/1
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      KANI_VERSION: "0.69.0"
+      KANI_ARCHIVE: kani-0.69.0-x86_64-unknown-linux-gnu.tar.gz
+      KANI_SHA256: 1e1085ea784c153027bc0160b37fc530efbebad31751158f2a8063684de23e35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      # The crates with a harness, now or before: a harness that is gone has to be missed. The planted
+      # bugs say something about the proofs, so they run again if a file with a harness or with a bug
+      # changes. If there is nothing to compare with, all runs.
+      - name: See whether anything here changed
+        id: changed
+        env:
+          BEFORE: ${{ github.event.before }}
+          RUN: ${{ matrix.run }}
+        run: |
+          base=HEAD^1 # of the merge that GitHub makes for a pull request
+          if [ -n "$BEFORE" ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            git fetch --quiet --depth=1 origin "$BEFORE" || true
+            base=$BEFORE
+          fi
+          lines() {
+            git show "$1:docs/dev/rust-rewrite/spec/campaigns.txt" |
+              awk '/^\[/ { here = $0 == "[kani]" } here'
+          }
+          about="$(for commit in "$base" HEAD; do
+            git grep -lE '(kani::proof|cfg\(kani\))' "$commit" -- 'bitmagnet-rs/crates/*.rs' | cut -d: -f2
+          done | sort -u)"
+          case "$RUN" in
+            campaigns.py*) about="$(echo "$about" | cut -d/ -f1-3 | sort -u) bitmagnet-rs/Cargo.toml" ;;
+            *) about="$about docs/dev/rust-rewrite/spec/kani_controls.py" ;;
+          esac
+          if git diff --quiet "$base" HEAD -- $about \
+            docs/dev/rust-rewrite/spec/campaigns.py .github/workflows/proofs.yml &&
+            [ "$(lines "$base")" = "$(lines HEAD)" ]; then
+            echo "Nothing that the proofs are about has changed."
+          else
+            echo "kani=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@1.99.1
+        if: steps.changed.outputs.kani
+      - uses: Swatinem/rust-cache@v2
+        if: steps.changed.outputs.kani
+        with:
+          workspaces: bitmagnet-rs
+          # All caches share 10 GB, so a pull request only reads. All parts have the same key, so one
+          # of them saves: the one that builds the most.
+          save-if: ${{ github.event_name == 'push' && matrix.run == 'campaigns.py harnesses bitmagnet-dht' }}
+      - name: Keep the download of Kani
+        if: steps.changed.outputs.kani
+        uses: actions/cache@v4
+        with:
+          path: ~/kani-download
+          key: kani-${{ env.KANI_SHA256 }}
+      - name: Install Kani
+        if: steps.changed.outputs.kani
+        run: |
+          mkdir -p ~/kani-download
+          cd ~/kani-download
+          [ -f "$KANI_ARCHIVE" ] || curl --fail --silent --show-error --location --retry 3 \
+            --output "$KANI_ARCHIVE" \
+            "https://github.com/model-checking/kani/releases/download/kani-$KANI_VERSION/$KANI_ARCHIVE"
+          echo "$KANI_SHA256  $KANI_ARCHIVE" | sha256sum --check
+          cargo install --locked "kani-verifier@$KANI_VERSION"
+          cargo kani setup --use-local-bundle "$HOME/kani-download/$KANI_ARCHIVE"
+      # `campaigns.py harnesses` proves what the harnesses state, and compares them with campaigns.txt.
+      - name: Run ${{ matrix.run }}
+        if: steps.changed.outputs.kani
+        env:
+          KANI_JOBS: "4"
+        run: docs/dev/rust-rewrite/spec/${{ matrix.run }}

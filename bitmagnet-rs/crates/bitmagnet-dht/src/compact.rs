@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::slice::ChunksExact;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -24,20 +25,28 @@ impl Id20 {
     }
 
     pub fn from_hex(value: &str) -> Result<Self, CompactCodecError> {
-        if value.len() != 40
-            || value
-                .bytes()
-                .any(|byte| !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte))
-        {
+        Self::from_digits(value.as_bytes())
+    }
+
+    fn from_digits(digits: &[u8]) -> Result<Self, CompactCodecError> {
+        let mut bytes = [0; 20];
+        hex::decode_to_slice(digits, &mut bytes).map_err(|_| CompactCodecError::InvalidIdHex)?;
+        // An ID has one text only, the one that Go writes.
+        if digits.iter().any(u8::is_ascii_uppercase) {
             return Err(CompactCodecError::InvalidIdHex);
         }
-        let decoded = hex::decode(value).map_err(|_| CompactCodecError::InvalidIdHex)?;
-        Self::from_slice(&decoded)
+        Ok(Self(bytes))
     }
 
     #[must_use]
     pub fn to_hex(self) -> String {
-        hex::encode(self.0)
+        self.digits().map(char::from).iter().collect()
+    }
+
+    fn digits(self) -> [u8; 40] {
+        let mut digits = [0; 40];
+        hex::encode_to_slice(self.0, &mut digits).expect("a byte has two digits");
+        digits
     }
 }
 
@@ -101,12 +110,16 @@ impl CompactAddr {
             IpAddr::V4(_) => 6,
             IpAddr::V6(_) => 18,
         });
+        self.write_to(&mut output);
+        output
+    }
+
+    fn write_to(self, output: &mut Vec<u8>) {
         match self.ip {
             IpAddr::V4(ip) => output.extend_from_slice(&ip.octets()),
             IpAddr::V6(ip) => output.extend_from_slice(&ip.octets()),
         }
         output.extend_from_slice(&self.port.to_be_bytes());
-        output
     }
 
     pub fn decode(value: &[u8]) -> Result<Self, CompactCodecError> {
@@ -143,11 +156,14 @@ pub struct CompactNode {
 impl CompactNode {
     #[must_use]
     pub fn encode(self) -> Vec<u8> {
-        let address = self.addr.encode();
-        let mut output = Vec::with_capacity(20 + address.len());
-        output.extend_from_slice(self.id.as_bytes());
-        output.extend_from_slice(&address);
+        let mut output = Vec::with_capacity(if self.addr.ip.is_ipv6() { 38 } else { 26 });
+        self.write_to(&mut output);
         output
+    }
+
+    fn write_to(self, output: &mut Vec<u8>) {
+        output.extend_from_slice(self.id.as_bytes());
+        self.addr.write_to(output);
     }
 
     pub fn decode(value: &[u8]) -> Result<Self, CompactCodecError> {
@@ -172,9 +188,29 @@ pub(crate) fn encode_nodes(
                 expected: if ipv6 { "IPv6" } else { "IPv4" },
             });
         }
-        output.extend_from_slice(&node.encode());
+        node.write_to(&mut output);
     }
     Ok(output)
+}
+
+/// The entries of a list. Nothing stands between them, so their width says where each is.
+fn entries(value: &[u8], width: usize) -> Option<ChunksExact<'_, u8>> {
+    value
+        .len()
+        .is_multiple_of(width)
+        .then(|| value.chunks_exact(width))
+}
+
+/// Reads each entry. A list says how many it has, so the room for them is taken once.
+fn read_each<T>(
+    entries: ChunksExact<'_, u8>,
+    read: impl Fn(&[u8]) -> Result<T, CompactCodecError>,
+) -> Result<Vec<T>, CompactCodecError> {
+    let mut each = Vec::with_capacity(entries.len());
+    for entry in entries {
+        each.push(read(entry)?);
+    }
+    Ok(each)
 }
 
 pub(crate) fn decode_nodes(
@@ -182,13 +218,11 @@ pub(crate) fn decode_nodes(
     ipv6: bool,
 ) -> Result<Vec<CompactNode>, CompactCodecError> {
     let width = if ipv6 { 38 } else { 26 };
-    if !value.len().is_multiple_of(width) {
-        return Err(CompactCodecError::MisalignedNodeList {
-            length: value.len(),
-            width,
-        });
-    }
-    value.chunks_exact(width).map(CompactNode::decode).collect()
+    let entries = entries(value, width).ok_or(CompactCodecError::MisalignedNodeList {
+        length: value.len(),
+        width,
+    })?;
+    read_each(entries, CompactNode::decode)
 }
 
 pub(crate) fn encode_samples(samples: &[Id20]) -> Vec<u8> {
@@ -200,16 +234,8 @@ pub(crate) fn encode_samples(samples: &[Id20]) -> Vec<u8> {
 }
 
 pub(crate) fn decode_samples(value: &[u8]) -> Result<Vec<Id20>, CompactCodecError> {
-    if !value.len().is_multiple_of(20) {
-        return Err(CompactCodecError::MisalignedInfoHashes(value.len()));
-    }
-    Ok(value
-        .as_chunks::<20>()
-        .0
-        .iter()
-        .copied()
-        .map(Id20)
-        .collect())
+    let entries = entries(value, 20).ok_or(CompactCodecError::MisalignedInfoHashes(value.len()))?;
+    read_each(entries, Id20::from_slice)
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -229,6 +255,9 @@ pub enum CompactCodecError {
     #[error("compact entry has the wrong address family; expected {expected}")]
     WrongAddressFamily { expected: &'static str },
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
