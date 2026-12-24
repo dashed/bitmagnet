@@ -12,10 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bitmagnet-io/bitmagnet/internal/database"
+	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	migrationssql "github.com/bitmagnet-io/bitmagnet/migrations"
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the pgx driver
 	goose "github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 // New creates a database on the server that POSTGRES_DSN names, migrates it, drops it when the
@@ -58,4 +62,22 @@ func New(t *testing.T, prefix string) string {
 	require.NoError(t, goose.UpContext(context.Background(), db, "."))
 
 	return dsn.String()
+}
+
+// Open opens a database the way the app does. A plain gorm.Open leaves out the plugin that writes a
+// WITH clause, and then some searches fail in a test that work in the app.
+func Open(t *testing.T, url string) *gorm.DB {
+	t.Helper()
+
+	sqlDB, err := sql.Open("pgx", url)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	db, err := database.New(database.Params{
+		SQLDB:  lazy.New(func() (*sql.DB, error) { return sqlDB, nil }),
+		Logger: zap.NewNop().Sugar(),
+	}).GormDB.Get()
+	require.NoError(t, err)
+
+	return db
 }

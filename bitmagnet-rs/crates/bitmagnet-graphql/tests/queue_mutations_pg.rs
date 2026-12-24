@@ -86,11 +86,8 @@ fn baseline_rows() -> Vec<QueueMutationRow> {
 #[tokio::test]
 #[ignore = "requires a Go-verified disposable PostgreSQL queue mutation database"]
 async fn real_pg_queue_mutations_match_go_with_isolated_writer() {
-    let Some(admin_dsn) = test_dsn("BITMAGNET_GRAPHQL_QUEUE_MUTATION_TEST_ADMIN_DATABASE_URL")
-    else {
-        eprintln!("queue mutation parity admin DSN is not set; skipping");
-        return;
-    };
+    let admin_dsn = test_dsn("BITMAGNET_GRAPHQL_QUEUE_MUTATION_TEST_ADMIN_DATABASE_URL")
+        .expect("BITMAGNET_GRAPHQL_QUEUE_MUTATION_TEST_ADMIN_DATABASE_URL");
     let writer_dsn = test_dsn("BITMAGNET_GRAPHQL_QUEUE_MUTATION_TEST_DATABASE_URL")
         .expect("queue mutation parity writer DSN is required with the admin DSN");
 
