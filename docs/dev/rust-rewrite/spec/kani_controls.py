@@ -21,6 +21,7 @@ ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
 SCRAPE = "bitmagnet-dht", "src/scrape.rs", "scrape::proofs"
 INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
 MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
+ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 
@@ -247,6 +248,27 @@ CONTROLS = {
         ("a token is left out", "an_announce_peer_comes_out", "read == Ok(expected)",
          ("args.token = ByteString::new(self.parse_scalar_bytes(\"a.token\", depth + 1)?.1)",
           "self.parse_scalar_bytes(\"a.token\", depth + 1)?;")),
+    ],
+    ANSWER: [
+        ("who answers is left out", "an_answer_with_only_an_id_comes_out", "read == Ok(expected)",
+         ("b\"id\" => response.id = self.parse_id(\"r.id\", depth + 1)?,",
+          "b\"id\" => { self.parse_id(\"r.id\", depth + 1)?; }")),
+        ("more than one node is taken for none", "an_answer_with_nodes_comes_out", "read == Ok(expected)",
+         ("response.nodes = if value.is_empty() {", "response.nodes = if value.len() > 26 {")),
+        ("nodes with IPv6 are taken for the others", "an_answer_with_ipv6_nodes_comes_out", "read == Ok(expected)",
+         ("response.nodes6 = if value.is_empty() {", "response.nodes = if value.is_empty() {")),
+        ("the token of an answer is left out", "an_answer_with_peers_comes_out", "read == Ok(expected)",
+         ("response.token = Some(ByteString::new(", "response.token = None; drop(ByteString::new(")),
+        ("the interval is taken for the number of hashes", "an_answer_with_samples_comes_out", "read == Ok(expected)",
+         ("response.interval = Some(", "response.num = Some(")),
+        ("the code of an error is left out", "an_error_comes_out", "read == Ok(expected)",
+         ("Ok(KrpcError { code, message })", "Ok(KrpcError { code: 0 * code, message })")),
+        ("the text of an error is left out", "an_error_comes_out", "read == Ok(expected)",
+         ("Ok(KrpcError { code, message })", "drop(message); Ok(KrpcError { code, message: ByteString::default() })")),
+        ("the two scrape filters are taken for each other", "an_answer_with_both_scrape_filters_comes_out",
+         "byte(response.", ("response.seeders_bloom = Some(", "response.peers_bloom = Some("),
+         ("b\"BFpe\" => {\n                    let (offset, value) = self.parse_bytes(\"r.BFpe\")?;\n                    response.peers_bloom",
+          "b\"BFpe\" => {\n                    let (offset, value) = self.parse_bytes(\"r.BFpe\")?;\n                    response.seeders_bloom")),
     ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",

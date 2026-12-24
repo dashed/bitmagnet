@@ -509,7 +509,7 @@ def kani(crates, *options):
                         "-Z", "export-json", "--export-json", report, *options,
                         # CBMC follows each byte of an array up to this size. Without that, a decoder that
                         # reads a fixed key out of a datagram has to consider every other key as well.
-                        "--cbmc-args", "--max-field-sensitivity-array-size", "192"], cwd=WORKSPACE,
+                        "--cbmc-args", "--max-field-sensitivity-array-size", "640"], cwd=WORKSPACE,
                        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30)))
         if not report.exists():
             raise NoVerdict("`cargo kani` gave no report")

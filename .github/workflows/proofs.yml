@@ -98,22 +98,25 @@ jobs:
           # Each module with a proof has to be in one of these.
           - campaigns.py harnesses bitmagnet-bloom bitmagnet-common bitmagnet-queue
           - campaigns.py harnesses bitmagnet-dht::compact bitmagnet-dht::scrape
+          - campaigns.py harnesses bitmagnet-dht::inbound::answer_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::message_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::proofs
           # Bugs planted in the code, a part of them on each machine.
           - kani_controls.py bitmagnet-bloom 1/3
           - kani_controls.py bitmagnet-bloom 2/3
           - kani_controls.py bitmagnet-bloom 3/3
-          - kani_controls.py bitmagnet-dht 1/10
-          - kani_controls.py bitmagnet-dht 2/10
-          - kani_controls.py bitmagnet-dht 3/10
-          - kani_controls.py bitmagnet-dht 4/10
-          - kani_controls.py bitmagnet-dht 5/10
-          - kani_controls.py bitmagnet-dht 6/10
-          - kani_controls.py bitmagnet-dht 7/10
-          - kani_controls.py bitmagnet-dht 8/10
-          - kani_controls.py bitmagnet-dht 9/10
-          - kani_controls.py bitmagnet-dht 10/10
+          - kani_controls.py bitmagnet-dht 1/12
+          - kani_controls.py bitmagnet-dht 2/12
+          - kani_controls.py bitmagnet-dht 3/12
+          - kani_controls.py bitmagnet-dht 4/12
+          - kani_controls.py bitmagnet-dht 5/12
+          - kani_controls.py bitmagnet-dht 6/12
+          - kani_controls.py bitmagnet-dht 7/12
+          - kani_controls.py bitmagnet-dht 8/12
+          - kani_controls.py bitmagnet-dht 9/12
+          - kani_controls.py bitmagnet-dht 10/12
+          - kani_controls.py bitmagnet-dht 11/12
+          - kani_controls.py bitmagnet-dht 12/12
           - kani_controls.py bitmagnet-common 1/1
           - kani_controls.py bitmagnet-queue 1/1
     env:
