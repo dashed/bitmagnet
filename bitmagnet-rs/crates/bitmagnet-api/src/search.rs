@@ -37,7 +37,7 @@ impl Endpoint for SearchTorrents {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub(crate) struct TorrentSearchRequest {
     /// Words of the name or of a file in the torrent. `"` keeps words together, `|` means "or" and
-    /// `!` means "not".
+    /// `!` means "not". Without a word, for example `*`, it is as if there were no `query`.
     query: Option<Text<500>>,
     /// The first page is 1.
     page: Option<Whole<1, 10_000>>,

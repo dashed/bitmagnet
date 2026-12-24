@@ -1,1 +1,956 @@
-{}
+{
+  "components": {
+    "schemas": {
+      "Backend": {
+        "oneOf": [
+          {
+            "enum": [
+              "postgresql"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "path_index",
+            "description": "The index of all file paths.",
+            "type": "string"
+          }
+        ]
+      },
+      "ContentType": {
+        "enum": [
+          "movie",
+          "tv_show",
+          "music",
+          "ebook",
+          "comic",
+          "audiobook",
+          "game",
+          "software",
+          "xxx"
+        ],
+        "type": "string"
+      },
+      "Error": {
+        "description": "What went wrong.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode",
+            "description": "For programs."
+          },
+          "field": {
+            "description": "The part of the request that is wrong, for example `filters.size.min`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "For people, in English.",
+            "type": "string"
+          },
+          "temporary": {
+            "description": "The same request can work later. If this is false, it takes another request.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "temporary"
+        ],
+        "type": "object"
+      },
+      "ErrorAnswer": {
+        "description": "The body of every answer with a status of 400 or more.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/Error"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "ErrorCode": {
+        "description": "The kinds of failure.",
+        "oneOf": [
+          {
+            "const": "invalid_request",
+            "description": "The request makes no sense, and `field` says where.",
+            "type": "string"
+          },
+          {
+            "const": "not_found",
+            "description": "Nothing is at this path.",
+            "type": "string"
+          },
+          {
+            "const": "method_not_allowed",
+            "description": "The path takes another method.",
+            "type": "string"
+          },
+          {
+            "const": "too_large",
+            "description": "The request is larger than any that makes sense.",
+            "type": "string"
+          },
+          {
+            "const": "not_json",
+            "description": "The body is not JSON, by its `Content-Type`.",
+            "type": "string"
+          },
+          {
+            "const": "busy",
+            "description": "Too many requests at once.",
+            "type": "string"
+          },
+          {
+            "const": "unavailable",
+            "description": "Something that the answer needs does not work at the moment.",
+            "type": "string"
+          },
+          {
+            "const": "timed_out",
+            "description": "The answer took too long.",
+            "type": "string"
+          },
+          {
+            "const": "internal",
+            "description": "A mistake in the server.",
+            "type": "string"
+          }
+        ]
+      },
+      "FacetCount": {
+        "description": "How many of the matching torrents have one value.",
+        "properties": {
+          "count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "isEstimate": {
+            "type": "boolean"
+          },
+          "label": {
+            "description": "What to show.",
+            "type": "string"
+          },
+          "value": {
+            "description": "What to put into the filter. `null` is \"unknown\".",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "label",
+          "count",
+          "isEstimate"
+        ],
+        "type": "object"
+      },
+      "FacetCounts": {
+        "description": "The facets that the request asked for. One that is missing could not be counted, and then\n`incomplete` has `facets`.",
+        "properties": {
+          "contentType": {
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "genre": {
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "language": {
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "torrentFileType": {
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "torrentSource": {
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "torrentTag": {
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "videoResolution": {
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "videoSource": {
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Fallback": {
+        "description": "Why the path index did not answer.",
+        "oneOf": [
+          {
+            "const": "index_unavailable",
+            "description": "It could not be reached when it was last checked.",
+            "type": "string"
+          },
+          {
+            "const": "index_behind",
+            "description": "It was too far behind the database when it was last checked.",
+            "type": "string"
+          },
+          {
+            "const": "index_failed",
+            "description": "It answered with an error.",
+            "type": "string"
+          },
+          {
+            "const": "index_timed_out",
+            "description": "It took too long.",
+            "type": "string"
+          },
+          {
+            "const": "candidates_unreadable",
+            "description": "PostgreSQL could not read the torrents that the index named.",
+            "type": "string"
+          }
+        ]
+      },
+      "FileType": {
+        "enum": [
+          "archive",
+          "audio",
+          "data",
+          "document",
+          "image",
+          "software",
+          "subtitles",
+          "video"
+        ],
+        "type": "string"
+      },
+      "Language": {
+        "enum": [
+          "af",
+          "ar",
+          "az",
+          "be",
+          "bg",
+          "bs",
+          "ca",
+          "ce",
+          "co",
+          "cs",
+          "cy",
+          "da",
+          "de",
+          "el",
+          "en",
+          "es",
+          "et",
+          "eu",
+          "fa",
+          "fi",
+          "fr",
+          "he",
+          "hi",
+          "hr",
+          "hu",
+          "hy",
+          "id",
+          "is",
+          "it",
+          "ja",
+          "ka",
+          "ko",
+          "ku",
+          "lt",
+          "lv",
+          "mi",
+          "mk",
+          "ml",
+          "mn",
+          "ms",
+          "mt",
+          "nl",
+          "no",
+          "pl",
+          "pt",
+          "ro",
+          "ru",
+          "sa",
+          "sk",
+          "sl",
+          "sm",
+          "so",
+          "sr",
+          "sv",
+          "ta",
+          "th",
+          "tr",
+          "uk",
+          "vi",
+          "yi",
+          "zh",
+          "zu"
+        ],
+        "type": "string"
+      },
+      "MissingPart": {
+        "description": "A part of the answer that something is missing from.",
+        "oneOf": [
+          {
+            "const": "time",
+            "description": "Torrents that the time was too short to check.",
+            "type": "string"
+          },
+          {
+            "const": "memory",
+            "description": "Torrents that there was no memory left to check.",
+            "type": "string"
+          },
+          {
+            "const": "large_torrents",
+            "description": "Torrents with too many files to check.",
+            "type": "string"
+          },
+          {
+            "const": "facets",
+            "description": "The numbers in `facets`.",
+            "type": "string"
+          }
+        ]
+      },
+      "Order": {
+        "additionalProperties": false,
+        "description": "What comes first.",
+        "properties": {
+          "by": {
+            "$ref": "#/components/schemas/OrderBy"
+          },
+          "descending": {
+            "default": false,
+            "description": "The largest, the newest or the last in the alphabet first. The best match is always first.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "by"
+        ],
+        "type": "object"
+      },
+      "OrderBy": {
+        "oneOf": [
+          {
+            "enum": [
+              "publishedAt",
+              "updatedAt",
+              "size",
+              "filesCount",
+              "seeders",
+              "leechers",
+              "name"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "relevance",
+            "description": "The best match first. This needs a `query`.",
+            "type": "string"
+          }
+        ]
+      },
+      "SizeRange": {
+        "additionalProperties": false,
+        "description": "Bytes. At least one end is needed, and both belong to the range.",
+        "properties": {
+          "max": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TimeFrame": {
+        "description": "A number and one of `s`, `m`, `h`, `d`, `w`, `M` and `y`; `today`, `yesterday`, or `this` and `last` with `week`, `month` and `year`; a date; or two dates with ` to ` between them.",
+        "examples": [
+          "7d",
+          "last month",
+          "2024-01-01 to 2024-01-31"
+        ],
+        "maxLength": 100,
+        "minLength": 1,
+        "pattern": "\\S",
+        "type": "string"
+      },
+      "Torrent": {
+        "properties": {
+          "fileExtensions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "filesCount": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "magnetUri": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "singleFile": {
+            "type": "boolean"
+          },
+          "size": {
+            "description": "Bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "size",
+          "singleFile",
+          "fileExtensions",
+          "magnetUri"
+        ],
+        "type": "object"
+      },
+      "TorrentFacet": {
+        "description": "By what the matching torrents can be counted.",
+        "enum": [
+          "contentType",
+          "torrentSource",
+          "torrentTag",
+          "torrentFileType",
+          "language",
+          "genre",
+          "videoResolution",
+          "videoSource"
+        ],
+        "type": "string"
+      },
+      "TorrentFilters": {
+        "additionalProperties": false,
+        "description": "Several values of one filter mean \"one of them\", but a torrent has to have each tag and each\ngenre. `null` is \"unknown\".",
+        "properties": {
+          "contentType": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ContentType"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "genre": {
+            "description": "Each with its source in front, for example `tmdb:28`.",
+            "items": {
+              "maxLength": 100,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "language": {
+            "items": {
+              "$ref": "#/components/schemas/Language"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "publishedAt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TimeFrame"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "size": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SizeRange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "torrentFileType": {
+            "items": {
+              "$ref": "#/components/schemas/FileType"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "torrentSource": {
+            "items": {
+              "maxLength": 100,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "torrentTag": {
+            "items": {
+              "maxLength": 100,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "videoResolution": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/VideoResolution"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "videoSource": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/VideoSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TorrentItem": {
+        "description": "A torrent, and what the classifier took it for.",
+        "properties": {
+          "contentType": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dhtFirstSeenAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dhtLastSeenAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dhtSeenCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "id": {
+            "description": "A torrent can be there several times, with another `id` for each content.",
+            "type": "string"
+          },
+          "infoHash": {
+            "type": "string"
+          },
+          "leechers": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "publishedAt": {
+            "description": "`null` for a time that has no year of four digits.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seeders": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "torrent": {
+            "$ref": "#/components/schemas/Torrent"
+          }
+        },
+        "required": [
+          "id",
+          "infoHash",
+          "title",
+          "dhtSeenCount",
+          "torrent"
+        ],
+        "type": "object"
+      },
+      "TorrentSearchAnswer": {
+        "description": "One page, and what is known about the others.",
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/Backend",
+            "description": "Who found the torrents. The two find other torrents, and in another order. If this changes from\none page to the next, start again from the first page: a torrent can be on both, or on neither."
+          },
+          "facets": {
+            "$ref": "#/components/schemas/FacetCounts"
+          },
+          "fallback": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Fallback"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why PostgreSQL found them, although this search could have used the path index. It knows\nthe names of a torrent's files only up to a size limit, and matches whole words. So an\nempty page here does not mean that there is nothing."
+          },
+          "hasNextPage": {
+            "type": "boolean"
+          },
+          "incomplete": {
+            "description": "What there was no time or no memory for. The rest of the answer is right.",
+            "items": {
+              "$ref": "#/components/schemas/MissingPart"
+            },
+            "type": "array"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TorrentItem"
+            },
+            "type": "array"
+          },
+          "total": {
+            "$ref": "#/components/schemas/Total"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "hasNextPage",
+          "facets",
+          "incomplete",
+          "backend"
+        ],
+        "type": "object"
+      },
+      "TorrentSearchRequest": {
+        "additionalProperties": false,
+        "description": "What to look for. Without anything it is the newest torrents.",
+        "properties": {
+          "facets": {
+            "description": "By what to count the torrents that match, on all pages together.",
+            "items": {
+              "$ref": "#/components/schemas/TorrentFacet"
+            },
+            "maxItems": 8,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "filters": {
+            "$ref": "#/components/schemas/TorrentFilters",
+            "description": "A torrent has to match all of them."
+          },
+          "limit": {
+            "description": "How many torrents a page has: 20 if this is left out.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "order": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Order"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "If this is left out, the best match comes first for a `query`, and otherwise the newest."
+          },
+          "page": {
+            "description": "The first page is 1.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "query": {
+            "description": "Words of the name or of a file in the torrent. `\"` keeps words together, `|` means \"or\" and\n`!` means \"not\". Without a word, for example `*`, it is as if there were no `query`.",
+            "maxLength": 500,
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Total": {
+        "description": "How many torrents match on all pages together.",
+        "properties": {
+          "count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "isEstimate": {
+            "description": "Counting them all would have taken too long.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "count",
+          "isEstimate"
+        ],
+        "type": "object"
+      },
+      "Version": {
+        "description": "The version of this server.",
+        "properties": {
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "type": "object"
+      },
+      "VideoResolution": {
+        "enum": [
+          "V360p",
+          "V480p",
+          "V540p",
+          "V576p",
+          "V720p",
+          "V1080p",
+          "V1440p",
+          "V2160p",
+          "V4320p"
+        ],
+        "type": "string"
+      },
+      "VideoSource": {
+        "enum": [
+          "CAM",
+          "TELESYNC",
+          "TELECINE",
+          "WORKPRINT",
+          "DVD",
+          "TV",
+          "WEBDL",
+          "WEBRip",
+          "BluRay"
+        ],
+        "type": "string"
+      }
+    }
+  },
+  "info": {
+    "title": "bitmagnet",
+    "version": "1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/torrents/search": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TorrentSearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TorrentSearchAnswer"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            },
+            "description": "Why there is none."
+          }
+        },
+        "summary": "One page of the torrents that match, with their number."
+      }
+    },
+    "/api/version": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Version"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            },
+            "description": "Why there is none."
+          }
+        },
+        "summary": "The version of this server."
+      }
+    }
+  }
+}
