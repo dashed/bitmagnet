@@ -237,6 +237,15 @@ func TestParseMetaInfoBytesRefuses(t *testing.T) {
 		"a large file tree that is copied often": []byte(v2Head + strings.Repeat("d1:a", 60) +
 			"d0:d6:lengthi5000e1:x8000000:" + strings.Repeat("x", 8_000_000) + "ee" +
 			strings.Repeat("e", 60) + v2Tail),
+		"a v1 file of negative size": []byte("d5:filesld6:lengthi5000e4:pathl1:aeed6:lengthi-1e4:pathl1:beee" +
+			"4:name9:some name12:piece lengthi16384e6:pieces0:e"),
+		"a v1 info of negative size": []byte("d6:lengthi-1e4:name9:some name12:piece lengthi16384e6:pieces0:e"),
+		"v1 files that are too large together": []byte("d5:filesl" +
+			strings.Repeat("d6:lengthi4611686018427387904e4:pathl1:aee", 4) +
+			"e4:name9:some name12:piece lengthi16384e6:pieces0:e"),
+		"a v2 file of negative size": []byte(v2Head + "d1:ad0:d6:lengthi-1eeee" + v2Tail),
+		"v2 files that are too large together": []byte(v2Head + "d" +
+			"1:ad0:d6:lengthi9223372036854775807eee1:bd0:d6:lengthi1eeee" + v2Tail),
 		"a long integer": []byte("d1:zi" + strings.Repeat("1", 100_000) + "e" +
 			"6:lengthi5000e4:name9:some name12:piece lengthi16384e6:pieces0:e"),
 		"deep lists": []byte("d1:z" + strings.Repeat("l", 10*1024*1024)),
