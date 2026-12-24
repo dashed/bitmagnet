@@ -15,6 +15,7 @@ use sqlx::postgres::PgConnectOptions;
 
 use super::cases::{COMPACT, DELTA, FOLD, MERGE_BASE, PRUNE, SEAL};
 use super::histories::{FOLD_NONE, FOLD_TWO};
+use super::seen::Seen;
 use super::traced::{Stop, Traced};
 use super::tree;
 use super::world::{time_of, World};
@@ -28,6 +29,12 @@ const JOBS: [&[&str]; 8] = [
     SEAL, FOLD, MERGE_BASE, DELTA, PRUNE, COMPACT, FOLD_TWO, FOLD_NONE,
 ];
 const TORRENTS: u8 = 4;
+
+const UPGRADE: &str = "a command of this version after one of the version before";
+const WAY_BACK: &str = "a command of the version before after one of this version";
+const BACK_TO_TIERS: &str = "a way back to segments of a higher tier";
+const BACK_TO_A_COMPACTION: &str = "a way back to a compaction";
+const AT_ONCE: &str = "a command of each version at the same time";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Version {
@@ -96,15 +103,18 @@ fn shrink(
     ControlFlow::Continue(())
 }
 
-struct Run {
+struct Run<'a> {
     world: World,
     before: PathBuf,
     /// The time, in changes. It passes between two commands, too.
     now: i64,
     there: [bool; TORRENTS as usize + 1],
+    /// What ran last, if it ran alone.
+    last: Option<(Version, bool)>,
+    seen: &'a mut Seen,
 }
 
-impl Run {
+impl Run<'_> {
     async fn step(&mut self, op: &Op) -> Result<()> {
         self.now += 1;
         match op {
@@ -135,6 +145,8 @@ impl Run {
                     return Ok(());
                 }
                 self.run_both(jobs, turns)?;
+                self.last = None;
+                self.seen.count(AT_ONCE, true);
                 // A delta of the version before can come too late, and be older than a segment.
                 self.now += 1;
                 self.run(Version::This, DELTA, None).await
@@ -168,6 +180,15 @@ impl Run {
     async fn run(&mut self, version: Version, job: &[&str], killed: Option<usize>) -> Result<()> {
         if job == PRUNE {
             self.world.age_the_segments()?;
+        }
+        if let Some((last, compacted)) = self.last.replace((version, job == COMPACT)) {
+            let is_way_back = (last, version) == (Version::This, Version::Before);
+            let found = tree::manifest(self.world.root())?;
+            let has_tiers = found.is_some_and(|it| it.segments.iter().any(|one| one.tier > 0));
+            self.seen.count(WAY_BACK, is_way_back);
+            self.seen.count(BACK_TO_TIERS, is_way_back && has_tiers);
+            self.seen.count(BACK_TO_A_COMPACTION, is_way_back && compacted);
+            self.seen.count(UPGRADE, (last, version) == (Version::Before, Version::This));
         }
         // This one does not know the manifest, and leaves an old one as it is.
         let manifest = self.world.root().join(tree::MANIFEST);
@@ -207,13 +228,20 @@ impl Run {
     }
 }
 
-async fn run(database: &PgConnectOptions, first: Version, ops: &[Op]) -> Result<()> {
+async fn run(
+    database: &PgConnectOptions,
+    first: Version,
+    ops: &[Op],
+    seen: &mut Seen,
+) -> Result<()> {
     let before = std::env::var_os(BEFORE).with_context(|| format!("{BEFORE} names no program"))?;
     let mut run = Run {
         world: World::new(database).await?,
         before: before.into(),
         now: 0,
         there: [false; TORRENTS as usize + 1],
+        last: None,
+        seen,
     };
     run.run(first, COMPACT, None).await?;
     for (at, op) in ops.iter().enumerate() {
@@ -259,22 +287,33 @@ fn two_versions_can_take_turns() {
                 .enable_all()
                 .build()
                 .expect("a runtime");
-            check(
+            let mut all = Seen::default();
+            let report = check(
                 &config,
                 history.with_shrink(shrink),
                 |(first, ops): (Version, Vec<Op>)| {
-                    let ran = runtime.block_on(run(&database, first, &ops));
+                    let mut seen = Seen::default();
+                    let ran = runtime.block_on(run(&database, first, &ops, &mut seen));
+                    all.add(&seen);
                     match ran {
                         Ok(()) => TestResult::Pass,
                         Err(error) => TestResult::fail(format!("{error:#}")),
                     }
                 },
-            )
+            );
+            (report, all)
         })
         .await
         .context("the histories")
     }));
-    let report = checked.expect("a database");
+    let (report, seen) = checked.expect("a database");
     println!("{report}");
     report.assert_passed();
+    seen.assert_all(&[
+        UPGRADE,
+        WAY_BACK,
+        BACK_TO_TIERS,
+        BACK_TO_A_COMPACTION,
+        AT_ONCE,
+    ]);
 }

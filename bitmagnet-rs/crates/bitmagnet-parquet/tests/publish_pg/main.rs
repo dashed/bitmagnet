@@ -13,6 +13,7 @@ mod cases;
 #[path = "../support/disk.rs"]
 mod disk;
 mod histories;
+mod seen;
 #[path = "../support/traced.rs"]
 mod traced;
 #[path = "../support/tree.rs"]

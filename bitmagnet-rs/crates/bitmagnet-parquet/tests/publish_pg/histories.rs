@@ -17,6 +17,7 @@ use sqlx::postgres::PgConnectOptions;
 
 use super::cases::{COMPACT, DELTA, FOLD, MERGE_BASE, PRUNE, SEAL};
 use super::disk::Contents;
+use super::seen::Seen;
 use super::traced::{Stop, Traced};
 use super::tree::{self, Segment};
 use super::world::{time_of, World};
@@ -123,16 +124,13 @@ fn shrink(ops: &Vec<Op>, visit: &mut dyn FnMut(Vec<Op>) -> ControlFlow<()>) -> C
     ControlFlow::Continue(())
 }
 
-/// What happened in a history, for the report.
-#[derive(Debug, Default)]
-struct Seen {
-    folded: bool,
-    raised: bool,
-    failed: bool,
-    killed: bool,
-    lost_a_rename: bool,
-    waited: bool,
-}
+const FOLDED: &str = "a fold";
+const RAISED: &str = "a segment that is too large to fold";
+const FAILED: &str = "a failed call";
+const KILLED: &str = "a killed command";
+const POWER_CUT: &str = "a power cut";
+const LOST_A_RENAME: &str = "a power cut that takes back a rename";
+const WAITED: &str = "a command that waits for another";
 
 struct Run<'a> {
     world: World,
@@ -208,11 +206,11 @@ impl Run<'_> {
                     matches!(stop, Stop::Ended(status) if !status.success()),
                     "{job:?} went on after an error"
                 );
-                self.seen.failed = true;
+                self.seen.count(FAILED, true);
             }
             Trouble::Killed => {
                 program.kill()?;
-                self.seen.killed = true;
+                self.seen.count(KILLED, true);
             }
             Trouble::PowerCut(kept, contents) | Trouble::PowerCutAfterARename(kept, contents) => {
                 if matches!(trouble, Trouble::PowerCutAfterARename(..)) {
@@ -232,7 +230,8 @@ impl Run<'_> {
                     .filter(|(at, _)| kept & 1 << at != 0)
                     .map(|(_, name)| *name)
                     .collect();
-                self.seen.lost_a_rename |= kept.len() < pending.len();
+                self.seen.count(POWER_CUT, true);
+                self.seen.count(LOST_A_RENAME, kept.len() < pending.len());
                 self.world.cut_power(&kept, contents)?;
             }
         }
@@ -256,8 +255,8 @@ impl Run<'_> {
         );
         for segment in after.iter().filter(|segment| !before.contains(segment)) {
             let is_raised = before.iter().any(|old| old.version == segment.version);
-            self.seen.raised |= is_raised;
-            self.seen.folded |= !is_raised;
+            self.seen.count(RAISED, is_raised);
+            self.seen.count(FOLDED, !is_raised);
         }
         Ok(())
     }
@@ -279,7 +278,7 @@ impl Run<'_> {
             if !matches!(stop, Stop::Ended(_)) {
                 *stop = program.run()?;
             }
-            self.seen.waited |= matches!(stop, Stop::Locked);
+            self.seen.count(WAITED, matches!(stop, Stop::Locked));
             let is_stuck = |(_, stop): &(Traced, Stop)| matches!(stop, Stop::Locked);
             ensure!(!programs.iter().all(is_stuck), "both wait for a lock");
         }
@@ -347,38 +346,31 @@ fn every_history_ends_with_what_postgresql_has() {
                 .enable_all()
                 .build()
                 .expect("a runtime");
-            check(&config, history.with_shrink(shrink), |ops: Vec<Op>| {
+            let mut all = Seen::default();
+            let report = check(&config, history.with_shrink(shrink), |ops: Vec<Op>| {
                 let mut seen = Seen::default();
                 let ran = runtime.block_on(run(&database, &ops, &mut seen));
-                classify(seen.folded, "a fold");
-                classify(seen.raised, "a segment that is too large to fold");
-                classify(seen.failed, "a failed call");
-                classify(seen.killed, "a killed command");
-                classify(seen.lost_a_rename, "a power cut that takes back a rename");
-                classify(seen.waited, "a command that waits for another");
+                all.add(&seen);
                 match ran {
                     Ok(()) => TestResult::Pass,
                     Err(error) => TestResult::fail(format!("{error:#}")),
                 }
-            })
+            });
+            (report, all)
         })
         .await
         .context("the histories")
     }));
-    let report = checked.expect("a database");
+    let (report, seen) = checked.expect("a database");
     println!("{report}");
     report.assert_passed();
-    for common in [
-        "a fold",
-        "a segment that is too large to fold",
-        "a failed call",
-        "a killed command",
-        "a power cut that takes back a rename",
-        "a command that waits for another",
-    ] {
-        assert!(
-            report.labels.contains_key(common),
-            "no history had {common}"
-        );
-    }
+    seen.assert_all(&[
+        FOLDED,
+        RAISED,
+        FAILED,
+        KILLED,
+        POWER_CUT,
+        LOST_A_RENAME,
+        WAITED,
+    ]);
 }
