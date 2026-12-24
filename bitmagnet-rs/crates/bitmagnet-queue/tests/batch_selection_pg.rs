@@ -5,7 +5,9 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::str::FromStr;
 
-use bitmagnet_queue::{BatchSelection, ProtocolId, QueuePgError, QueueStore};
+use bitmagnet_queue::{
+    BatchPlanner, BatchSelection, ProcessTorrentBatchParams, ProtocolId, QueuePgError, QueueStore,
+};
 use serde::Deserialize;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
@@ -74,6 +76,53 @@ fn assert_database_code(error: sqlx::Error, expected: &str) {
         panic!("expected a PostgreSQL database error, got {error}");
     };
     assert_eq!(error.code().as_deref(), Some(expected));
+}
+
+/// The planner refuses a page that doesn't ascend, and Lean proves in which order it compares the bytes. Here it
+/// gets what the real function orders: hashes that differ in each place, by bytes on both sides of a sign.
+async fn the_planner_takes_the_order_of_postgres(
+    pool: &PgPool,
+    store: &QueueStore,
+    selection: &BatchSelection,
+) {
+    for place in 0..20 {
+        for byte in [0x01, 0x7f, 0x80, 0xff] {
+            let mut hash = [0_u8; 20];
+            hash[place] = byte;
+            sqlx::query(
+                "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
+                 VALUES ($1, 'order', 42, false, 'epoch', 'epoch') ON CONFLICT DO NOTHING",
+            )
+            .bind(hash.as_slice())
+            .execute(pool)
+            .await
+            .expect("insert a hash");
+        }
+    }
+    let mut planner = BatchPlanner::new(ProcessTorrentBatchParams {
+        updated_before: selection.updated_before.clone(),
+        chunk_size: 1000,
+        batch_size: 7,
+        ..ProcessTorrentBatchParams::default()
+    });
+    let mut planned = 0;
+    while planner.should_query() {
+        let page = store
+            .select_process_torrent_batch_page(&planner.selection())
+            .await
+            .expect("select a page");
+        planned += page.len();
+        planner
+            .add_page(&page)
+            .expect("the planner takes the page as PostgreSQL ordered it");
+    }
+    let added: i64 = sqlx::query_scalar("SELECT count(*) FROM torrents WHERE name = 'order'")
+        .fetch_one(pool)
+        .await
+        .expect("count the hashes");
+    let added = usize::try_from(added).expect("a count");
+    assert!(added > 70, "only {added} hashes were new");
+    assert!(planned >= added, "{planned} of {added} planned");
 }
 
 #[tokio::test]
@@ -224,6 +273,8 @@ async fn batch_selection_matches_go_postgres_oracle() {
             .unwrap_or_else(|error| panic!("{}: {error}", scenario.id));
         assert_eq!(actual, expected.info_hashes, "{}", scenario.id);
     }
+
+    the_planner_takes_the_order_of_postgres(&pool, &store, &fixture.input.cases[0].selection).await;
 
     let mut invalid_order = fixture.input.cases[0].selection.clone();
     invalid_order.order_by = "info_hash_desc".to_string();

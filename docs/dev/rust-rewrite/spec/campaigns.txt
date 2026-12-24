@@ -901,6 +901,19 @@ generated ensure_job     passed 3000 tests
 tool lean  4.36.0
 
 # Each promise of bitmagnet-proofs, whose theorems are about Rust code that Aeneas translated.
+proof bitmagnet_batch_plan.a_database_can_answer_so                  Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.batch_goes_through                        Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.chunk_ascends                             Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.chunk_counts_its_torrents                 Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.chunk_ends                                Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.chunk_is_bounded                          Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.each_hash_has_its_bytes                   Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.every_history                             Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.next_chunk_starts_after_the_last_torrent  Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
+
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.branch_counts_are_true       Classical.choice, Quot.sound, propext

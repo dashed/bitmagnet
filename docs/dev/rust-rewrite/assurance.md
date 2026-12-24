@@ -374,14 +374,14 @@ A batch plans each torrent that it selects exactly once, and ends.
 - **Programs:** `bitmagnet-processor`
 - **Choke points:** `BatchPlanner::new\(` only in `bitmagnet-queue/src/batch_handler.rs`; `Chunk::new\(` only in `bitmagnet-queue/src/batch.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3.
+- **Now:** L1, L2, L3. There are theorems about the translated code of `bitmagnet-batch-plan`, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#the-batch-planner). They don't count here until bugs that are planted in the Rust code have each broken one.
 - **Specification:** `bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean`, `bitmagnet-lean/Bitmagnet/Queue/BatchPlanner.lean`
 - **Evidence:** `theorem Bitmagnet.Queue.batch_*`, `theorem Bitmagnet.Queue.chunk_*`, `generated batch_planner`, `generated batch_runs`
 - **Controls:** Bugs planted by hand in the Rust planner, listed in [#102](https://github.com/dashed/bitmagnet/pull/102)
 - **Bounds:** The theorems have none. The comparison runs 20,000 generated cases.
-- **Missing:** The theorems are about a definition in Lean, not about the Rust code.
+- **Missing:** The planted bugs in the crate.
 - **Architecture:** Done: the decisions are a crate of their own without dependencies, `bitmagnet-batch-plan`. The planner only turns its answers into jobs.
-- **Way to L5:** Aeneas on that crate. Then a theorem that it does what the definition does. The planner around it stays with the comparison.
+- **Way to L5:** Aeneas on that crate, and a theorem that it does what the definition does, page after page. The planner around it stays with the comparison.
 - **Done when:** The present theorems hold for the translated code, and CI makes the translation again.
 - **Depends on:** dht-routing-tree
 
