@@ -37,6 +37,10 @@ fn name(child: DhtCrawlerMaintenanceChild) -> String {
     format!("{child:?}")
 }
 
+fn names(children: &[DhtCrawlerMaintenanceChild]) -> Vec<String> {
+    children.iter().copied().map(name).collect()
+}
+
 fn parse(value: &Value) -> usize {
     MAINTENANCE_CHILDREN
         .into_iter()
@@ -218,6 +222,11 @@ struct Maintenance {
     says_it_stops: Arc<AtomicBool>,
     children: Arc<Mutex<Children>>,
     ended: [Option<End>; 9],
+    /// Who ended before anybody was told, and whom of them the supervisor saw first. It says that only
+    /// at its end. Until then this is what the steps did, and then it is what it says.
+    by_itself: Vec<DhtCrawlerMaintenanceChild>,
+    early: Vec<DhtCrawlerMaintenanceChild>,
+    first: Option<DhtCrawlerMaintenanceChild>,
     task: Option<JoinHandle<DhtCrawlerMaintenanceSupervisorExit>>,
     over: Option<Value>,
 }
@@ -234,6 +243,9 @@ impl Maintenance {
             says_it_stops: Arc::default(),
             children: Arc::default(),
             ended: [None; 9],
+            by_itself: Vec::new(),
+            early: Vec::new(),
+            first: None,
             task: None,
             over: None,
         }
@@ -295,7 +307,7 @@ impl Maintenance {
         }
     }
 
-    fn result(&self, exit: Result<DhtCrawlerMaintenanceSupervisorExit, JoinError>) -> Value {
+    fn result(&mut self, exit: Result<DhtCrawlerMaintenanceSupervisorExit, JoinError>) -> Value {
         type Exit = DhtCrawlerMaintenanceSupervisorExit;
         let exit = match exit {
             Ok(exit) => exit,
@@ -321,10 +333,11 @@ impl Maintenance {
             Some("is-clean-after-every-signal") => first.is_none(),
             _ => exit.is_clean_shutdown(),
         };
-        let early = children.map_or(&[][..], |children| children.ended_early.as_slice());
+        self.first = first;
+        self.early = children.map_or(Vec::new(), |children| children.ended_early.clone());
         json!({ "Says": {
-            "first": first.map(name),
-            "early": early.iter().copied().map(name).collect::<Vec<_>>(),
+            "first": self.first.map(name),
+            "early": names(&self.early),
             "clean": clean,
         }})
     }
@@ -344,6 +357,10 @@ impl Maintenance {
     }
 
     fn end(&mut self, child: usize, end: End) {
+        if !self.is_told() {
+            self.by_itself.push(MAINTENANCE_CHILDREN[child]);
+            self.early.push(MAINTENANCE_CHILDREN[child]);
+        }
         self.ended[child] = Some(end);
         let way = self.children.lock().unwrap().ends[child].take();
         assert!(way.is_some_and(|way| way.send(end).is_ok()), "it runs");
@@ -365,6 +382,9 @@ impl Maintenance {
             "ended": ended
                 .map(|(child, end)| json!([name(child), end.map(|end| format!("{end:?}"))]))
                 .collect::<Vec<_>>(),
+            "by_itself": names(&self.by_itself),
+            "early": names(&self.early),
+            "first": self.first.map(name),
             "over": self.over,
         })
     }
@@ -415,7 +435,10 @@ impl Maintenance {
             "stop_is_asked" => self.outside.lock().unwrap().ask(),
             "child_hears_the_stop" => self.end(child.unwrap(), End::HeardTheStop),
             "child_finds_a_queue_closed" => self.end(child.unwrap(), End::QueueClosed),
-            "child_ends_by_itself" => self.end(child.unwrap(), own_end(child.unwrap())),
+            "child_ends_by_itself" => {
+                self.first = Some(MAINTENANCE_CHILDREN[child.unwrap()]);
+                self.end(child.unwrap(), own_end(child.unwrap()));
+            }
             // The children are woken first, and the supervisor sees all of it at once.
             "children_end_as_the_stop_comes" => {
                 let (child, other) = (child.unwrap(), parse(&args[1]));
@@ -425,7 +448,12 @@ impl Maintenance {
                 }
                 self.outside.lock().unwrap().ask();
             }
-            "child_panics" => self.end(child.unwrap(), End::Panicked),
+            "child_panics" => {
+                if !self.is_told() {
+                    self.first = Some(MAINTENANCE_CHILDREN[child.unwrap()]);
+                }
+                self.end(child.unwrap(), End::Panicked);
+            }
             "child_panics_as_the_stop_comes" => {
                 self.end(child.unwrap(), End::Panicked);
                 self.outside.lock().unwrap().ask();
