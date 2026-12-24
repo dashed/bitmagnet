@@ -19,7 +19,7 @@ use std::future::poll_fn;
 use std::io::{BufRead as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -121,7 +121,13 @@ impl Setup {
 /// Where a stage's requests wait until a step answers them. One that is dropped
 /// before that is gone from here too.
 struct Desk<K, R> {
-    waiting: Arc<Mutex<Vec<(u64, K, oneshot::Sender<R>)>>>,
+    waiting: Arc<Mutex<Vec<Request<K, R>>>>,
+}
+
+struct Request<K, R> {
+    number: u64,
+    about: K,
+    reply: oneshot::Sender<R>,
 }
 
 impl<K, R> Clone for Desk<K, R> {
@@ -135,7 +141,7 @@ impl<K, R> Clone for Desk<K, R> {
 impl<K, R> Default for Desk<K, R> {
     fn default() -> Self {
         Self {
-            waiting: Arc::new(Mutex::new(Vec::new())),
+            waiting: Arc::default(),
         }
     }
 }
@@ -147,18 +153,25 @@ struct Leaves<K, R> {
 
 impl<K, R> Drop for Leaves<K, R> {
     fn drop(&mut self) {
-        self.desk
-            .lock()
-            .retain(|(number, ..)| *number != self.number);
+        let number = self.number;
+        self.desk.lock().retain(|request| request.number != number);
     }
 }
 
-impl<K: Clone, R> Desk<K, R> {
+impl<K, R> Desk<K, R> {
+    fn lock(&self) -> MutexGuard<'_, Vec<Request<K, R>>> {
+        self.waiting.lock().unwrap()
+    }
+
     async fn ask(&self, about: K) -> R {
-        static NUMBERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static NUMBERS: AtomicU64 = AtomicU64::new(0);
         let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
-        self.lock().push((number, about, reply));
+        self.lock().push(Request {
+            number,
+            about,
+            reply,
+        });
         let _leaves = Leaves {
             desk: self.clone(),
             number,
@@ -166,27 +179,25 @@ impl<K: Clone, R> Desk<K, R> {
         answer.await.expect("a desk answers")
     }
 
-    fn asked(&self) -> Vec<K> {
-        self.lock()
+    fn asked(&self) -> Vec<K>
+    where
+        K: Clone,
+    {
+        let waiting = self.lock();
+        waiting
             .iter()
-            .map(|(_, about, _)| about.clone())
+            .map(|request| request.about.clone())
             .collect()
     }
 
     /// Answers the first request that fits, if there is one.
     fn answer(&self, fits: impl Fn(&K) -> bool, answer: impl FnOnce(&K) -> R) -> bool {
         let mut waiting = self.lock();
-        let Some(index) = waiting.iter().position(|(_, about, _)| fits(about)) else {
+        let Some(index) = waiting.iter().position(|request| fits(&request.about)) else {
             return false;
         };
-        let (_, about, reply) = waiting.remove(index);
+        let Request { about, reply, .. } = waiting.remove(index);
         reply.send(answer(&about)).is_ok()
-    }
-}
-
-impl<K, R> Desk<K, R> {
-    fn lock(&self) -> MutexGuard<'_, Vec<(u64, K, oneshot::Sender<R>)>> {
-        self.waiting.lock().unwrap()
     }
 }
 
@@ -904,6 +915,95 @@ impl Crawler {
     }
 }
 
+/// The steps by hand, for a history that a random run seldom takes.
+impl Crawler {
+    fn takes(&mut self, action: &str, args: Value) {
+        assert!(
+            self.step(action, args.as_array().unwrap()),
+            "{action} {args}: {}",
+            self.state()
+        );
+        self.settle();
+    }
+
+    fn asks(&self, stage: &str) -> Value {
+        by_name(&self.state()["asks"], stage)
+    }
+}
+
+/// The value of `stage` in one of the reply's lists of pairs.
+fn by_name(pairs: &Value, stage: &str) -> Value {
+    let pairs = pairs.as_array().unwrap();
+    pairs.iter().find(|pair| pair[0] == stage).unwrap()[1].clone()
+}
+
+/// Two hashes, with room for two. A peer has given the torrent of the first.
+fn crawler_with_one_torrent_in_a_batch_of_two() -> Crawler {
+    let mut crawler = Crawler::start(Setup::parse(
+        "items=2 queue=2 back=2 inflight=2 batch=2 peers=1",
+    ));
+    crawler.takes("offer", json!([0]));
+    crawler.takes("offer", json!([1]));
+    crawler.takes("looked_up", json!([true]));
+    for item in [0, 1] {
+        crawler.takes("answered", json!(["GetPeers", item, true, false]));
+    }
+    assert_eq!(crawler.asks("MetaInfo"), json!([0, 1]));
+    crawler.takes("got_torrent", json!([0, false]));
+    assert_eq!(by_name(&crawler.state()["taken"], "SaveTorrent"), 1);
+    assert_eq!(
+        crawler.asks("SaveTorrent"),
+        json!([]),
+        "the batch is not full"
+    );
+    crawler
+}
+
+#[test]
+fn a_batch_that_is_not_full_is_saved_when_its_timer_ends() {
+    let mut crawler = crawler_with_one_torrent_in_a_batch_of_two();
+    crawler.takes("time_passes", json!([]));
+    assert_eq!(crawler.asks("SaveTorrent"), json!([0]));
+    crawler.takes("wrote", json!(["SaveTorrent", "Saved"]));
+    assert_eq!(crawler.state()["torrents"], json!([0]));
+}
+
+/// The stop doesn't end what the peer is asked, and so the torrent waits for
+/// its timer. When the process drops the crawler, it is lost, and not counted.
+#[test]
+fn known_bug_a_stop_leaves_a_torrent_waiting_for_its_timer() {
+    let mut crawler = crawler_with_one_torrent_in_a_batch_of_two();
+    crawler.takes("stop", json!([]));
+    assert_eq!(
+        crawler.asks("MetaInfo"),
+        json!([1]),
+        "a peer is still asked"
+    );
+    assert_eq!(crawler.asks("SaveTorrent"), json!([]), "nobody saves it");
+    crawler.takes("cut", json!([]));
+    let state = crawler.state();
+    assert_eq!(state["torrents"], json!([]));
+    for stage in STAGES {
+        assert_eq!(by_name(&state["dropped"], stage), 0, "{stage}");
+    }
+}
+
+#[test]
+fn each_stage_works_on_no_more_than_its_limit() {
+    for limit in [1, 2] {
+        let mut crawler = Crawler::start(Setup::parse(&format!(
+            "items=6 queue=1 back=1 inflight={limit} batch=1 peers=1"
+        )));
+        for item in 0..=limit {
+            crawler.takes("offer", json!([item]));
+            crawler.takes("looked_up", json!([true]));
+        }
+        assert_eq!(crawler.asks("GetPeers").as_array().unwrap().len(), limit);
+        assert_eq!(by_name(&crawler.state()["sent"], "GetPeers"), limit + 1);
+        assert_eq!(by_name(&crawler.state()["taken"], "GetPeers"), limit);
+    }
+}
+
 const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
 const SETUP: &str = "SPOCK_DRIVE_CRAWLER_STAGES";
 
@@ -930,12 +1030,16 @@ fn drive() {
             }
             "step" => {
                 let crawler = crawler.as_mut().expect("a reset");
+                let before = crawler.state();
                 let action = request["action"].as_str().unwrap();
                 let action = action.rsplit("::").next().unwrap();
                 let took = crawler.step(action, request["args"].as_array().unwrap());
                 crawler.settle();
+                let state = crawler.state();
+                // Where no timer runs, more time changes nothing.
+                let took = took && (action != "time_passes" || state != before);
                 let outcome = if took { "took" } else { "refused" };
-                json!({ "outcome": outcome, "state": crawler.state() })
+                json!({ "outcome": outcome, "state": state })
             }
             "quit" => break,
             op => panic!("{op} is no request"),

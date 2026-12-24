@@ -46,9 +46,9 @@ type Flaw =
     | TakesHashesAfterTheStop
     // A stage sends a result twice.
     | SendsTwice
-    // A stage that gives up a hash at the stop does not count it.
+    // A stage that asks nobody about a hash any more, as the crawler stops, does not count it.
     | GivesUpSilently
-    // At the stop, MetaInfo gives up a torrent that it has and cannot send yet.
+    // At the stop, MetaInfo drops a torrent that it has and cannot send yet.
     | GivesUpWhatItHas
     // GetPeers and Scrape wait for room on the way back, however long it takes.
     | WaitsForTheWayBack
@@ -132,6 +132,8 @@ struct State {
     taken: Map<Stage, Nat>,
     dropped: Map<Stage, Nat>,
     ended: Map<End, Nat>,
+    // What the database was writing when the crawler was cut off. It may be saved or not.
+    unsure: Map<Stage, Nat>,
     // How many torrents the peers have given, without the banned ones.
     #fetched: Nat,
     // What is in the database.
@@ -193,6 +195,7 @@ impl State {
             taken: {s -> 0 for s in stages()},
             dropped: {s -> 0 for s in stages()},
             ended: {e -> 0 for e: End},
+            unsure: {s -> 0 for s in stages()},
             #fetched: 0,
             torrents: {},
             sources: {},
@@ -204,10 +207,10 @@ impl State {
 
     // ---- What the crawler does by itself.
 
-    // After a stop, the stages that only find out what to save give up what they work on, and what
-    // still comes. They end when nobody can send to them any more, like the others.
+    // After a stop, no node and no peer is asked any more. These stages go on as always, but give up
+    // each hash that they would have to ask about.
     fn gives_up(self, s: Stage) -> Bool {
-        self.stopped && s in {Triage, GetPeers, MetaInfo, Scrape} && !(FinishesEverything in FLAWS)
+        self.stopped && s in {GetPeers, MetaInfo, Scrape} && !(FinishesEverything in FLAWS)
     }
 
     // Nobody can send to this stage any more.
@@ -246,9 +249,7 @@ impl State {
         && match m {
             Admit(s) => self.line[s].len() > 0 && self.queue[s].len() < QUEUE,
             Take(s) => self.queue[s].len() > 0
-            && if self.gives_up(s) {
-                true
-            } else if works_in_batches(s) {
+            && if works_in_batches(s) {
                 self.is_filling(s) && self.batch[s].len() < BATCH
             } else {
                 self.running(s) < INFLIGHT || FreesItsPlaceEarly in FLAWS
@@ -295,13 +296,13 @@ impl State {
             queue: self.queue.update(s, self.queue[s].tail()),
             taken: self.taken.update(s, self.taken[s] + 1),
         };
-        if self.gives_up(s) {
-            t.give_up(s, 1)
-        } else if works_in_batches(s) {
+        if works_in_batches(s) {
             Self {
                 ..t,
                 batch: t.batch.update(s, t.batch[s].push(i)),
             }
+        } else if self.gives_up(s) {
+            t.give_up(s, 1)
         } else {
             let failed = if s == MetaInfo { t.failed_peers.update(i, 0) } else { t.failed_peers };
             Self {
@@ -539,7 +540,10 @@ impl State {
 
     // Every timer that runs now ends: those of the batches, and those of the way back.
     action time_passes(self) -> State {
-        require !self.cut_off;
+        require self.returning.len() > 0
+        || exists s in stages() {
+            self.is_filling(s) && self.batch[s].len() > 0
+        };
         let asks = {
             s -> if self.is_filling(s) {
                 hashes(self.batch[s])
@@ -584,35 +588,28 @@ impl State {
             stopped: true,
             back: 0,
         };
+        let waiters = one_of(orders(self.returning));
         if FinishesEverything in FLAWS {
-            let waiters = one_of(orders(self.returning));
             s.release(waiters).settle()
         } else {
-            s.end_the_search().settle()
+            s.ask_nobody_any_more().release(waiters).settle()
         }
     }
 
-    // The stages that only find out what to save drop what they work on, and count it. What one has
-    // found out already still goes on: a torrent that a peer has given is saved.
-    fn end_the_search(self) -> State {
-        let batch = if self.is_sending(Triage) { [] } else { self.batch[Triage] };
-        let with_result = fn(s: Stage) { self.returning.count(fn(w) { w.0 == s && w.2 }) };
+    // What a stage is asking a node or a peer about is given up. What it has found out already goes
+    // on: a torrent that a peer has given is saved.
+    fn ask_nobody_any_more(self) -> State {
+        let asks = self.asks;
         let has = if GivesUpWhatItHas in FLAWS { self.line[SaveTorrent].len() } else { 0 };
         Self {
             ..self,
-            asks: {s -> if self.gives_up(s) { ({}) } else { self.asks[s] } for s in stages()},
-            batch: if self.is_sending(Triage) { self.batch } else { self.batch.update(Triage, []) },
+            asks: {s -> if self.gives_up(s) { ({}) } else { asks[s] } for s in stages()},
             line: if has > 0 { self.line.update(SaveTorrent, []) } else { self.line },
-            returning: [],
-            not_returned: self.not_returned + self.returning.len(),
             failed_peers: {},
-        }.give_up(Triage, batch.len()).give_up(
-            GetPeers,
-            self.asks[GetPeers].len() + with_result(GetPeers),
-        ).give_up(MetaInfo, self.asks[MetaInfo].len() + has).give_up(
-            Scrape,
-            self.asks[Scrape].len() + with_result(Scrape),
-        )
+        }.give_up(GetPeers, asks[GetPeers].len()).give_up(
+            MetaInfo,
+            asks[MetaInfo].len() + has
+        ).give_up(Scrape, asks[Scrape].len())
     }
 
     fn held(self, s: Stage) -> Int {
@@ -623,7 +620,12 @@ impl State {
         }
     }
 
-    // The stop takes too long, and the process drops the crawler as it is.
+    // A batch that the database is writing. If the crawler is dropped now, nobody knows how that ends.
+    fn is_writing(self, s: Stage) -> Bool {
+        s in {SaveTorrent, SaveSource} && self.asks[s] != {}
+    }
+
+    // The stop takes too long. The process drops the crawler as it is, or tells it to end at once.
     action cut(self) -> State {
         require self.stopped && self.over != stages() && !self.cut_off;
         let is_silent = IsCutOffSilently in FLAWS;
@@ -641,9 +643,19 @@ impl State {
                     s -> if is_silent {
                         self.dropped[s]
                     } else {
-                        (self.dropped[s] + self.queue[s].len() + self.held(s)).to_nat()
+                        let held = if self.is_writing(s) { 0 } else { self.held(s) };
+                        (self.dropped[s] + self.queue[s].len() + held).to_nat()
                     } for s in stages()
                 },
+            unsure:
+                {
+                    s -> if !is_silent && self.is_writing(s) {
+                        self.batch[s].len().to_nat()
+                    } else {
+                        0
+                    } for s in stages()
+                },
+            over: if is_silent { self.over } else { stages() },
             cut_off: true,
         }
     }
@@ -704,10 +716,43 @@ impl State {
         any { self.stops(), self.cut() }
     }
 
+    // For the driven runs: most of what is asked succeeds, so that the queues fill, and a stop comes
+    // late.
+    action is_busy(self) -> State {
+        any {
+            any i: Item {
+                self.offer(i)
+            },
+            self.looked_up(true),
+            any s in {GetPeers, Scrape},
+            i: Item,
+            nodes in {true, false} { self.answered(s, i, true, nodes), },
+            any i: Item {
+                self.got_torrent(i, false)
+            },
+            any s in {SaveTorrent, SaveSource} {
+                self.wrote(s, Saved)
+            },
+            self.took_a_node(),
+            self.time_passes(),
+            self.stops_late(),
+        }
+    }
+
+    action stops_late(self) -> State {
+        require self.offered.len() * 2 >= ITEMS;
+        any { self.stop(), self.cut() }
+    }
+
     action the_database_answers(self) -> State {
-        any s in {SaveTorrent, SaveSource},
-        answer: Answer {
-            self.wrote(s, answer)
+        any {
+            any well in {true, false} {
+                self.looked_up(well)
+            },
+            any s in {SaveTorrent, SaveSource},
+            answer: Answer {
+                self.wrote(s, answer)
+            },
         }
     }
 
@@ -757,9 +802,10 @@ impl State {
 
     // Each hash is still in the crawler, or counted under one reason for which it left.
     fn no_hash_is_lost(self) -> Bool {
-        self.offered.len() == self.inside().len() + self.count_ends(
-            {e for e: End}
-        ) + self.count_dropped(stages())
+        self.offered.len() == self.inside().len() + self.count_ends({e for e: End}) + self.count(
+            self.dropped,
+            stages()
+        ) + self.count(self.unsure, stages())
     }
 
     fn count_ends(self, of: Set<End>) -> Int {
@@ -773,14 +819,14 @@ impl State {
         }
     }
 
-    fn count_dropped(self, of: Set<Stage>) -> Int {
+    fn count(self, what: Map<Stage, Nat>, of: Set<Stage>) -> Int {
         if of == {} {
             0
         } else {
             let s = choose s in of {
                 true
             };
-            self.dropped[s] + self.count_dropped(of - {s})
+            what[s] + self.count(what, of - {s})
         }
     }
 
@@ -808,14 +854,16 @@ impl State {
         self.stopped
         && !self.cut_off
         && self.over != stages()
-        ==> exists s in {SaveTorrent, SaveSource} {
+        ==> exists s in {Triage, SaveTorrent, SaveSource} {
             self.asks[s] != {}
         }
     }
 
     // A torrent that a peer gave is saved, unless the database refuses it or the crawler is cut off.
     fn a_stop_loses_no_torrent(self) -> Bool {
-        self.over == stages() ==> self.#fetched == self.torrents.len() + self.ended[TorrentRefused]
+        self.over == stages()
+        && !self.cut_off
+        ==> self.#fetched == self.torrents.len() + self.ended[TorrentRefused]
     }
 
     // After a stop, a torrent that a peer gave waits for no timer.
@@ -1001,7 +1049,7 @@ model bug_waits_for_the_way_back {
 }
 
 // What the real crawler is checked against below, with more hashes. `spock check` stops at the first
-// one.
+// state.
 model driven {
     ..before;
     const ITEMS = 7;
@@ -1017,32 +1065,38 @@ model driven_with_room_for_two {
     const PEERS = 2;
 }
 
-model driven_without_a_stop {
+model busy {
     ..driven;
-    next = State::runs;
+    const ITEMS = 24;
+    const RESCRAPE = {4, 9, 14, 19};
+    const KNOWN = {7, 17};
+    next = State::is_busy;
 }
 
-model driven_with_room_for_two_without_a_stop {
-    ..driven_with_room_for_two;
-    next = State::runs;
+model busy_with_room_for_two {
+    ..busy;
+    const INFLIGHT = 2;
+    const BATCH = 2;
+    const PEERS = 2;
 }
 
 model driven_until_a_stop_waits_for_peers {
-    ..driven;
+    ..busy;
     invariants = [State::a_stop_waits_only_for_the_database];
 }
 
 model driven_until_a_torrent_waits_for_a_timer {
-    ..driven_with_room_for_two;
+    ..busy_with_room_for_two;
     invariants = [State::a_torrent_waits_only_for_the_database];
 }
 
 model driven_until_a_cut {
-    ..driven;
+    ..busy;
     invariants = [State::a_cut_loses_no_hash_silently];
 }
 
-// The real stages under the real supervisor, in memory.
+// The real stages under the real supervisor, in memory. Whatever is asked fails as often as not, and a
+// stop comes at any time, so few hashes get far.
 test real_crawler {
     model = driven;
     mode = drive;
@@ -1080,39 +1134,57 @@ test real_crawler_with_room_for_two {
     ];
 }
 
-// A stop comes early in most runs, so these have none.
-test real_crawler_without_a_stop {
+// In these the queues fill. The model has a step that the crawler takes too, an early stop, so none is
+// sent that the model refuses.
+test busy_crawler {
     ..real_crawler;
-    model = driven_without_a_stop;
-    steps = 80;
+    model = busy;
+    args = [
+        "items=24",
+        "rescrape=4,9,14,19",
+        "known=7,17",
+        "queue=1",
+        "back=1",
+        "inflight=1",
+        "batch=1",
+        "peers=1"
+    ];
+    steps = 120;
+    disabled_every = 0;
 }
 
-test real_crawler_with_room_for_two_without_a_stop {
-    ..real_crawler_with_room_for_two;
-    model = driven_with_room_for_two_without_a_stop;
-    steps = 80;
+test busy_crawler_with_room_for_two {
+    ..busy_crawler;
+    model = busy_with_room_for_two;
+    args = [
+        "items=24",
+        "rescrape=4,9,14,19",
+        "known=7,17",
+        "queue=1",
+        "back=1",
+        "inflight=2",
+        "batch=2",
+        "peers=2"
+    ];
 }
 
 // The three faults above, in the real crawler.
 test known_bug_the_real_stop_waits_for_peers {
-    ..real_crawler;
+    ..busy_crawler;
     model = driven_until_a_stop_waits_for_peers;
     expect = invariant(State::a_stop_waits_only_for_the_database);
-    disabled_every = 0;
 }
 
 test known_bug_a_real_torrent_waits_for_a_timer {
-    ..real_crawler_with_room_for_two;
+    ..busy_crawler_with_room_for_two;
     model = driven_until_a_torrent_waits_for_a_timer;
     expect = invariant(State::a_torrent_waits_only_for_the_database);
-    disabled_every = 0;
 }
 
 test known_bug_a_real_cut_loses_hashes_silently {
-    ..real_crawler;
+    ..busy_crawler;
     model = driven_until_a_cut;
     expect = invariant(State::a_cut_loses_no_hash_silently);
-    disabled_every = 0;
 }
 
 // Broken on purpose.
@@ -1149,11 +1221,11 @@ test bug_knows_everything {
 }
 
 test bug_works_on_one_too_many {
-    ..real_crawler;
+    ..busy_crawler;
     args = [
-        "items=7",
-        "rescrape=5",
-        "known=6",
+        "items=24",
+        "rescrape=4,9,14,19",
+        "known=7,17",
         "queue=1",
         "back=1",
         "inflight=1",

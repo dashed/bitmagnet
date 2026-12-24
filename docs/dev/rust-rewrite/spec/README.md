@@ -45,7 +45,8 @@ states) that no `trace` line names. A pull request that takes a line out, or cha
 warning that shows it.
 
 `campaigns.py drivers` runs as many `test` blocks at once as there are processors. So a driver needs a
-database of its own, and must wait for what it has to see, not for a time.
+database of its own, and must wait for what it has to see, not for a time. It refuses a step that would
+change nothing: otherwise a run can be long and still go nowhere.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
@@ -834,6 +835,12 @@ The `test` blocks run the real stages, queues and supervisor in memory
 database and the maintenance, and only a step moves the clock. After each step it waits until no stage
 moves any more. Then it compares who is asked about what, what is saved, and the stages' own counters.
 
+In half of the runs there are 7 hashes and a stop at any time. Few hashes get far there, as every answer
+is as often a failure. In the other half (`busy_crawler`) there are 24, and the stop comes only after
+half of them, so that the queues fill. What needs a certain order, chance finds rarely. So the second
+fault above and the limits also have tests of their own beside the driver, step by step and without the
+model.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
 ```
@@ -974,8 +981,8 @@ longer needed. The model has two limits to keep in mind:
   has three windows of up to two pages, or one window of four. A power cut there leaves up to two
   files that are not listed, and takes back nothing: that is for the Spock model. It assumes that a
   merge ends.
-- `crawler_stages.spock` has three hashes and room for one or two of everything, or seven hashes in the
-  driven runs. A hash comes only once, a batch fails or succeeds as a whole, and no stage panics. The
+- `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
+  the driven runs. A hash comes only once, a batch fails or succeeds as a whole, and no stage panics. The
   nine tasks of the maintenance are one object there, and so are the routing table and the blocking
   filter, which never fail.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
