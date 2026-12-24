@@ -13,9 +13,6 @@
 [unused]
 "bitmagnet-common/src/config.rs" = "Settings in layers, from the first days of the port. Each program reads its environment by itself. To be used by the one program of [#41](https://github.com/dashed/bitmagnet/issues/41) and [#59](https://github.com/dashed/bitmagnet/issues/59), or deleted there."
 "bitmagnet-common/src/strcase.rs" = "Goes with `config.rs`."
-"bitmagnet-dht/src/dht_supervisor.rs" = "An early way to run the DHT. `dht_concurrent_supervisor.rs` took its place. To be deleted with its tests."
-"bitmagnet-dht/src/ping_find_node_driver.rs" = "Goes with `dht_supervisor.rs`."
-"bitmagnet-dht/src/ping_find_node_supervisor.rs" = "Goes with `dht_supervisor.rs`."
 "bitmagnet-graphql/src/normalize.rs" = "For one test. Goes with GraphQL, see [#44](https://github.com/dashed/bitmagnet/issues/44)."
 "bitmagnet-queue/src/gc_pg.rs" = "Not wired up yet, see `queue-cleanup`."
 
@@ -74,13 +71,13 @@ guarantees = ["index-follows", "parquet-publish"]
 
 [[abstraction]]
 name = "The wait after a failure"
-owner = "bitmagnet-rs/crates/bitmagnet-search/src/follow.rs"
+owner = "bitmagnet-rs/crates/bitmagnet-common/src/backoff.rs"
 rules_out = "A loop without a pause, an overflow after many failures"
-state = "Two copies for followers, and they differ: one takes an interval of 0 as 1 second, the other polls without a pause."
-next = "One function in `bitmagnet-common`, with a proof for every interval and every number of failures."
-instead_of = 'fn follow_backoff_secs'
-left = ["bitmagnet-parquet/src/bin/bitmagnet-parquet.rs", "bitmagnet-search/src/follow.rs"]
-guarantees = ["backoff"]
+state = "One function for the followers of the search index and of Parquet, and for the check of the TMDB key. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves."
+next = "A proof for every interval and every number of failures."
+instead_of = 'checked_shl\(|fn \w*backoff\w*\('
+left = ["bitmagnet-queue/src/backoff.rs", "bitmagnet-tmdb/src/transport.rs"]
+guarantees = ["backoff", "follower-wait"]
 
 [[abstraction]]
 name = "The frame of a program"
@@ -108,10 +105,9 @@ part = "DHT messages"
 promise = "Every packet from the network becomes a message that keeps the rules, or an error"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/inbound.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-bypasses = "`KrpcMessage::decode` in `krpc.rs` is a second decoder with other rules. Only tests call it."
 state = "Fixed cases, and recorded answers of Go."
 missing = "Anything that holds for every input."
-change = "Move `KrpcMessage::decode` into the tests, so that there is one way in."
+change = "None before the proof: `decode_inbound` is the only way in."
 technique = "Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length."
 accept = "The harnesses run in CI, each kind of message is shown to be reachable, and two planted bugs for each rule are refused."
 priority = "P0"
@@ -360,17 +356,17 @@ needs = ["dht-routing-tree"]
 [[guarantee]]
 id = "batch-jobs"
 part = "Queue"
-promise = "Every torrent that a batch selected gets a job, also if equal jobs are waiting"
+promise = "After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run"
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/batch_pg.rs"]
 spec = ["docs/dev/rust-rewrite/spec/batch_queue.spock"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model batch_queue::*", "driver batch_queue::*"]
 bounds = "Two batches of a few pages. 12 histories for each setup."
-missing = "A torrent whose job runs already is not read again until the next request."
-change = "The batch uses the queue's shared function."
-technique = "The same driver, with the known limits turned into rules."
-accept = "`known_limit_a_running_job_is_enough` is gone from campaigns.txt."
+missing = "A batch job that fails on each of its tries drops its chunk and the later ones. It ends as failed, where the metrics show it."
+change = "None. The batch uses the queue's shared function, in Go too."
+technique = "It is there. The driver runs the real worker with the rights of its own role."
+accept = "`known_limit_a_running_job_is_enough` is gone from campaigns.txt, which it is."
 priority = "P1"
 target = 3
 needs = ["queue-covers-change", "[#32](https://github.com/dashed/bitmagnet/issues/32)"]
@@ -557,6 +553,20 @@ accept = "Theorems about the real function, and the known limit gone or decided.
 priority = "P2"
 target = 5
 needs = ["[#56](https://github.com/dashed/bitmagnet/issues/56)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
+
+[[guarantee]]
+id = "follower-wait"
+part = "Search and storage"
+promise = "A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails"
+owner = ["bitmagnet-rs/crates/bitmagnet-common/src/backoff.rs"]
+programs = ["bitmagnet-search", "bitmagnet-parquet"]
+state = "Fixed cases, on the one function that both use."
+missing = "All other numbers."
+change = "None. It has no I/O already."
+technique = "Kani, for every value."
+accept = "The harness runs in CI, and a pause of zero and an overflow planted in the code are each refused."
+priority = "P2"
+target = 5
 
 [[guarantee]]
 id = "parquet-publish"
