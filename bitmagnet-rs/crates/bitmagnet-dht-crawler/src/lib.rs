@@ -89,8 +89,14 @@ pub use persist_torrent_worker::{
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
     DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentBatchWriter,
 };
-pub use pg_source_batch_writer::PgDhtSourceBatchWriter;
-pub use pg_torrent_batch_writer::PgDhtTorrentBatchWriter;
+pub use pg_save::PgSaveError;
+pub use pg_source_batch_writer::{
+    PgDhtSourceBatchWriter, PgDhtSourceBatchWriterError, PG_DHT_SOURCE_WRITE_CHUNK_LIMIT,
+};
+pub use pg_torrent_batch_writer::{
+    PgDhtTorrentBatchWriter, PgDhtTorrentBatchWriterError, PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT,
+    PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
+};
 pub use pg_torrent_triage_lookup::PgDhtTorrentTriageLookup;
 pub use pg_torrent_v2_lookup::PgDhtTorrentV2Lookup;
 pub use pipeline_supervisor::{
