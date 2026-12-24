@@ -1281,9 +1281,30 @@ So after a stop the pipeline waits only for the database. This is not what Go
 does: it cancels everything at once. `crawler_stages.spock` has the rules, and
 drives the real stages.
 
-The `run(shutdown)` of a single stage, which the rest of this section is about, is
-something else. It drops all that the stage has, and counts it. The supervisor uses
-it when another stage has failed.
+**A stop has a limit**, an argument of `run`. The supervisor starts the clock itself
+when the stop begins, whether it was told to stop, or the network, the maintenance
+or a stage has ended. So a crawler without a network does not stay there for good
+if the database is silent too.
+
+**When the time is up**, the supervisor tells every stage to drop what it has, and
+to count it. A batch that the database is writing counts as abandoned: it may be
+saved or not. The maintenance and the blocking finalizer are dropped, if they are
+still there. The runtime is told to stop after the stages, and has no limit of its
+own: it aborts its tasks then, and does not wait for the network. The writer
+process gives a stop 15 of its 20 seconds, and logs how many torrents and scrapes
+were not saved (`unsaved`). It drops the whole supervisor only if that has not
+ended 17.5 seconds after the process told it to stop.
+
+**How long a stop takes** is how long the database takes for the answers that it
+gives one after the other. With every queue full that is 4 batches, and at most 7
+answers if it is as slow with the v2 lookups before the batches and the last flush
+of the blocking manager (4 is measured, 7 is counted). So with a database that
+takes longer than about 2 seconds for an answer the time can be up first. Then the
+torrents and scrapes that were still queued are lost. The crawler asks for them
+again when it comes across their hashes again.
+
+For a single stage, that is the `run(shutdown)` which the rest of this section is
+about. The supervisor also uses it when another stage has failed.
 
 ### How a stage ends early
 

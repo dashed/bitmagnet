@@ -3,7 +3,7 @@
 # crawler, in memory. The arguments are the model's constants.
 #
 #   drive-crawler-stages.sh items=7 rescrape=5 known=6 queue=1 back=1 inflight=1 batch=1 peers=1 \
-#     [bug=refuses-everything | bug=knows-everything | bug=one-too-many]    # break it on purpose
+#     [bug=NAME]    # breaks it on purpose. The tests at the end of the spec have the names.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../../bitmagnet-rs"
