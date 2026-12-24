@@ -155,19 +155,29 @@ fn a_length_is_the_number_that_its_digits_write_or_nothing() {
     );
 }
 
-/// For every text of a number with up to 19 digits, so for every one of 64 bits.
-#[kani::proof]
-#[kani::unwind(23)]
-fn an_integer_is_the_number_that_is_written() {
-    let input: [u8; 23] = kani::any();
-    let negative: bool = kani::any();
+/// Stands for `std::str::from_utf8`. What it takes on trust is that ASCII is UTF-8. It fails if the
+/// decoder hands over anything else.
+fn ascii_is_text(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    for byte in bytes {
+        assert!(byte.is_ascii(), "only ASCII is taken for a text");
+    }
+    // SAFETY: each byte is ASCII.
+    Ok(unsafe { std::str::from_utf8_unchecked(bytes) })
+}
+
+/// For every text of a number with up to 19 digits, so for every number of 64 bits.
+fn an_integer_is_the_number_that_is_written(sign: &[u8]) -> Option<i64> {
+    let mut input: [u8; 23] = kani::any();
     let count = kani::any_where(|&count: &usize| 1 <= count && count <= 19);
-    let first = 1 + usize::from(negative);
+    let first = 1 + sign.len();
+    input[0] = b'i';
+    if let [sign] = sign {
+        input[1] = *sign;
+    }
     let end = first + count;
-    kani::assume(input[0] == b'i' && input[end] == b'e');
-    kani::assume((input[1] == b'-') == negative);
+    kani::assume(input[end] == b'e');
     let number = i128::try_from(written_by(&input[first..end])).unwrap();
-    let number = if negative { -number } else { number };
+    let number = if sign.is_empty() { number } else { -number };
     let as_bep_3_writes_it = is_a_number(&input[1..end]);
     let mut cursor = Cursor {
         input: &input,
@@ -180,9 +190,25 @@ fn an_integer_is_the_number_that_is_written() {
     let expected = i64::try_from(number).ok().filter(|_| as_bep_3_writes_it);
     assert_eq!(read.ok().map(|(_, value)| value), expected);
     assert_eq!(cursor.offset, end + 1);
-    kani::cover!(expected == Some(0), "0");
-    kani::cover!(expected == Some(-1), "-1");
-    kani::cover!(expected == Some(6881), "a port");
+    expected
+}
+
+#[kani::proof]
+#[kani::unwind(23)]
+#[kani::stub(std::str::from_utf8, ascii_is_text)]
+fn an_integer_without_a_sign_is_the_number_that_is_written() {
+    let read = an_integer_is_the_number_that_is_written(b"");
+    kani::cover!(read == Some(0), "0");
+    kani::cover!(read == Some(6881), "a port");
+}
+
+#[kani::proof]
+#[kani::unwind(23)]
+#[kani::stub(std::str::from_utf8, ascii_is_text)]
+fn an_integer_with_a_minus_is_the_number_that_is_written() {
+    let read = an_integer_is_the_number_that_is_written(b"-");
+    kani::cover!(read == Some(-1), "-1");
+    kani::cover!(read == Some(-6881), "-6881");
 }
 
 fn read_a_string(cursor: &mut Cursor<'static>, raw: bool) -> Option<&'static [u8]> {

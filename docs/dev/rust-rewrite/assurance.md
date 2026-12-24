@@ -67,10 +67,10 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `KrpcMessage::decode_inbound\(` only in `bitmagnet-dht/src/receive.rs`; `KrpcMessage::decode\(` only in tests
 - **Ways around it:** none known
-- **Now:** none. Fixed cases, and recorded answers of Go.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Missing:** Anything that holds for every input.
+- **Now:** none. Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends.
+- **Evidence:** `harness bitmagnet_dht::inbound::proofs::*`
+- **Controls:** 19 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
+- **Missing:** A proof about whole messages, so this has no level 5 yet.
 - **Architecture:** None before the proof: `decode_inbound` is the only way in.
 - **Way to L5:** Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length.
 - **Done when:** The harnesses run in CI, each kind of message is shown to be reachable, and two planted bugs for each rule are refused.
@@ -87,7 +87,7 @@ Addresses, nodes and IDs are read from and written to exactly the bytes that BEP
 - **Evidence:** `harness bitmagnet_dht::compact::proofs::*`
 - **Controls:** 15 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
 - **Bounds:** Level 5 is not for every list as a whole. That the loops which read and write 8 entries treat more in the same way is not proven. The text of an ID is proven as an array of digits, and not as a `String`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
-- **Missing:** For level 5 of all lists: reading and writing one of any length, with a loop contract. A responder writes up to 40 nodes and 20 IDs.
+- **Missing:** For level 5 of all lists: reading and writing one of any length. A responder writes up to 40 nodes and 20 IDs. One attempt with a loop contract failed: Kani 0.69's contracts don't know `ChunksExact`, their slice iterator hands out values where Rust hands out references, and over a range of numbers there was no verdict after ten minutes.
 - **Architecture:** Done: both kinds of lists are read through one function.
 - **Way to L5:** Kani, for every value.
 - **Done when:** The harnesses run in CI, and a wrong width, a wrong order and a lost entry are each refused.
