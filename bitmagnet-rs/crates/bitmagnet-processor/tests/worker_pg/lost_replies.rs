@@ -690,11 +690,12 @@ impl Drive {
         .collect()
     }
 
-    /// The torrents of the job whose row the worker has locked.
+    /// The torrents of the job that the worker has claimed. It can also have locked one
+    /// that waits, `FOR SHARE`, because that job already does what a new one would.
     async fn claimed(&self, jobs: &[DrivenJob]) -> BTreeSet<String> {
         let mut tx = self.pool.begin().await.expect("begin");
         let free: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM queue_jobs FOR UPDATE SKIP LOCKED")
+            sqlx::query_scalar("SELECT id FROM queue_jobs FOR SHARE SKIP LOCKED")
                 .fetch_all(&mut *tx)
                 .await
                 .expect("read the jobs that are free");

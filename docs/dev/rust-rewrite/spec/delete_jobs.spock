@@ -342,12 +342,22 @@ impl State {
     }
 
     action settle(self) -> State {
-        require self.worker == Settling;
-        let left = self.jobs.remove(self.claimed);
-        let is_new = self.again != {} && !(self.again in left.keys());
+        require self.worker == Settling && self.again == {};
         let settled = Self {
             ..self,
-            jobs: if is_new { left.update(self.again, 0) } else { left },
+            jobs: self.jobs.remove(self.claimed),
+        };
+        settled.release()
+    }
+
+    // The job is done, and in the same transaction a new one for the torrents that it left alone
+    // takes its place. They have used up no retry. If such a job is active already, that one will do.
+    action settle_and_requeue(self) -> State {
+        require self.worker == Settling && self.again != {};
+        let left = self.jobs.remove(self.claimed);
+        let settled = Self {
+            ..self,
+            jobs: if self.again in left.keys() { left } else { left.update(self.again, 0) },
         };
         settled.release()
     }
@@ -369,6 +379,7 @@ impl State {
             },
             self.write(),
             self.settle(),
+            self.settle_and_requeue(),
         }
     }
 

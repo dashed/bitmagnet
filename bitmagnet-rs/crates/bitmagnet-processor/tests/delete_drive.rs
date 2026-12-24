@@ -218,6 +218,9 @@ struct Drive {
     reader: PgConnection,
     /// The persisted filter after the last step that can write it.
     filter: Option<StableBloomFilter>,
+    /// Whether a torrent of the job was there, but no longer as the worker had read
+    /// it, when it went on to write.
+    puts_back: bool,
     /// Sets the info hashes of a run apart.
     run: u32,
     changes: u64,
@@ -314,6 +317,7 @@ impl Drive {
             barrier,
             reader: PgConnection::connect_with(&options).await?,
             filter: None,
+            puts_back: false,
             run: 0,
             changes: 0,
             failed_commits: 0,
@@ -387,14 +391,22 @@ impl Drive {
                 true
             }
             ("fail_to_write", Some(Stopped::Reading)) => self.fail_to_write().await?,
-            ("settle", Some(Stopped::Settling)) => match self.pass_barrier().await? {
-                Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })) => true,
-                other => bail!("the job did not settle: {other:?}"),
-            },
+            ("settle", Some(Stopped::Settling)) if !self.puts_back => {
+                match self.pass_barrier().await? {
+                    Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })) => true,
+                    other => bail!("the job did not settle: {other:?}"),
+                }
+            }
+            ("settle_and_requeue", Some(Stopped::Settling)) if self.puts_back => {
+                match self.pass_barrier().await? {
+                    Ok(AdmittedConsumeOutcome::Split { children: 1, .. }) => true,
+                    other => bail!("the job put nothing back: {other:?}"),
+                }
+            }
             ("fail_to_settle", Some(Stopped::Settling)) => self.fail_to_settle().await?,
             (
                 "enqueue" | "read_job" | "change" | "flush" | "fail_to_flush" | "write"
-                | "fail_to_write" | "settle" | "fail_to_settle",
+                | "fail_to_write" | "settle" | "settle_and_requeue" | "fail_to_settle",
                 _,
             ) => false,
             _ => return Ok("unsupported"),
@@ -536,6 +548,10 @@ impl Drive {
 
     /// Lets the worker go on, until it wants to settle or has given the job back.
     async fn write(&mut self) -> Result<()> {
+        self.puts_back =
+            self.read().await?.values().any(|row| {
+                ["Banned", "Plain"].contains(&row.was) && row.is != "Gone" && row.touched
+            });
         execute(&mut self.reader, "COMMIT").await?;
         self.run_to_a_stop().await?;
         self.filter = self.persisted_filter().await?;

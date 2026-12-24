@@ -264,7 +264,7 @@ worker cannot tell which one Go would reuse, and can refuse that job.
 
 `drive-both-workers.sh same-torrent` takes the steps of `same_torrent.spock` with the real workers,
 which stop at their first request to TMDB, between the read and the write. They match the model, two
-rows included, and `known_limit_the_real_workers_leave_two_rows` keeps that on record. It happens
+rows included, and `known_limit_go_leaves_two_rows` keeps that on record. It happens
 when Go is the one that writes an old answer, and ends when Go is turned off.
 
 #### Two Rust workers

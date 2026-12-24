@@ -26,8 +26,9 @@ type WhenChanged =
     | FailsTheRun
     // It ends the job, and counts on another one.
     | EndsTheJob
-    // The job is run again from the start, as if this run had not been. That is what a new job in
-    // its place comes to.
+    // The job is run again from the start, as if this run had not been. The worker settles it and
+    // queues a new one for the torrent, in one transaction, which comes to the same. So here the
+    // new job goes by the old one's name.
     | RunsAgain
 
 // Who runs.
@@ -409,11 +410,11 @@ test both_workers_on_one_torrent {
     coverage = partial;
 }
 
-// The real workers do leave two rows, so a model that forbids it must not match them. This ends
-// with Go.
-test known_limit_the_real_workers_leave_two_rows {
+// Go still writes its row beside the one that Rust wrote meanwhile, so a model in which only Go is
+// better must not match. This ends with Go. drive-two-rust-workers.sh has two workers that compare.
+test known_limit_go_leaves_two_rows {
     ..both_workers_on_one_torrent;
-    model = both_delete_all_others;
+    model = only_go_deletes_all_others;
     expect = diverges;
 }
 
