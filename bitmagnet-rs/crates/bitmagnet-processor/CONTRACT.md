@@ -1852,27 +1852,64 @@ exactly the torrents that it deletes, or the kernel refuses it
 - **No torrent:** it is gone as wanted. The hash is blocked, and the job settles.
 - **New seeders or sources** do not count. The classifier does not read them.
 
-The check stands before the block because nothing can be taken back after it: the
-manager deletes every torrent whose hash it holds, at once or at a later flush.
+A version does not repeat. `xmin` is the id of the transaction that wrote the row, so a
+torrent that was deleted and imported again has another version, even if every column and
+timestamp is as it was. Vacuuming keeps it. It could only repeat after 2^32 transactions,
+or if the server lost commits, as after a failover or a restore, while a hash waits.
+
+The check stands before the block, so that a job whose torrent has changed leaves
+nothing behind.
+
+**A hash that waits** (#34). The blocking manager holds hashes until its next flush,
+for up to `max_flush_wait`. It holds them longer if a flush fails, or if a flush is
+committed and its reply is lost. Two rules hold for what a job hands over:
+
+1. A flush never deletes a torrent that was written after it was classified.
+2. A flush never blocks a torrent that is there. The crawler would pass it over from
+   then on.
+
+So the kernel hands over a `DeleteTarget`: the hash and the `InputVersion` that was
+classified. The manager has no way to delete a classified torrent without one.
+`bitmagnet-blocking`'s `delete_unchanged` compares the version, for the flush and for the
+job's own transaction:
+
+- **The same version:** deleted, and its hash is blocked.
+- **No torrent:** its hash is blocked.
+- **Another version:** a flush leaves the torrent alone, does not block it and forgets
+  the hash. Its next job decides. A job's own transaction is rolled back with
+  `DeleteTargetsChanged`, and the job is retried.
+
+It first locks the torrent's associations, its hint and the torrent itself, each in a
+statement of its own. A `DELETE` sees nothing that was committed after it started, and a
+writer of an association or a hint leaves the torrent's row as it was. So a comparison in
+one statement would miss a classification that it had just waited for. The torrent is
+locked last because the workers and the importer also come to it last, by a foreign key.
+
+To lock a row, PostgreSQL asks for `UPDATE` on at least one column of its table. So the
+worker's role needs that on `torrents` and on `torrent_hints`, which nothing in the worker
+asked for before. `GRANT UPDATE (updated_at)` is enough. Without it, every job that deletes
+fails with `permission denied`.
+
+Go's manager, and the worker before this, deleted and blocked whatever had the hash by
+then. `BlockingManager::block`, which takes a bare hash, still does. `torrent.delete`
+and the crawler's ban of a torrent's metadata use it, and mean the hash itself.
 
 **A failed deletion** fails the attempt, whatever step fails. The job is retried,
 and after its last retry it is `failed` with the error.
 
 **Limits.**
 
-- A torrent that changes after the check and before the deletion commits is still
-  deleted. Closing that needs the check, the block and the deletion in one
-  transaction.
+- Whoever writes a torrent after it is locked comes too late. Its transaction fails on the
+  foreign key, and its job is retried without the torrent.
+- Two transactions that write several of the same torrents in different orders can still
+  deadlock, as before. PostgreSQL ends one of them, and that job or flush is tried again.
 - If the deletion commits and the settle does not, the next run misses the torrent
   and fails with `missing 1 info hashes`, though the deletion is done. A torrent
   deleted beside a classified one always had this.
 - As in Go, a blocked hash can stay in memory until the next flush (Milestone 6),
-  after its torrent is gone and its job has settled.
-- A hash whose flush failed also stays in memory, and the next flush deletes its
-  torrent without another look. If the torrent was renamed and classified in
-  between, it is deleted all the same. This is older than this milestone, and
-  `known_limit_the_real_worker_deletes_later` in `delete_jobs.spock` reproduces it
-  with the real worker.
+  after its torrent is gone and its job has settled. A worker that is killed forgets it.
+- As in Go, a torrent that comes back once its hash is in the filter stays blocked. The
+  filter can't forget a hash.
 - The GraphQL mutation `torrent.reprocess` has no authority to block. It still
   ignores deletions when it classifies nothing, as Go does, and refuses them
   otherwise.

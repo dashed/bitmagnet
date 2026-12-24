@@ -21,7 +21,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
-| `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust, until a flush of the blocking filter fails. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
+| `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
@@ -390,13 +390,16 @@ also check the limit of a job, and the count of dropped jobs.
 ## Driving the real worker through deletions
 
 In `delete_jobs.spock`, jobs name torrents that the classifier deletes, classifies or fails on, in
-any mix. While a job runs, a torrent can be renamed, deleted or brought back, a commit of a deletion
-can fail, and so can the settle.
+any mix. A torrent can be renamed, deleted or brought back while a job runs, and also between jobs,
+while its hash waits in the worker's memory for a flush. A deletion, a flush and a settle can fail.
+[`lost_replies.spock`](#a-commit-whose-reply-is-lost) has the flush that is committed without the
+worker hearing of it.
 
 `drive-delete-worker.sh` has the real sole worker take the steps that `spock test` picks, on
 PostgreSQL. The driver stops the worker from outside, with a table lock and a trigger, once it has
-read a job's torrents and once it wants to settle. After every step it reads the torrents, the jobs,
-the audit rows and the blocking filter from the database. TMDB is a stand-in that always fails.
+read a job's torrents and once it wants to settle. It calls the timed flush itself, between jobs.
+After every step it reads the torrents, the jobs, the audit rows and the blocking filter from the
+database. TMDB is a stand-in that always fails.
 
 ```sh
 BITMAGNET_PROCESSOR_TEST_DATABASE_URL=postgres://... \
@@ -405,17 +408,19 @@ BITMAGNET_PROCESSOR_TEST_DATABASE_URL=postgres://... \
 
 The URL names a migrated database that nothing else is connected to. The driver works in a copy.
 
-- `delete_worker` and `delete_worker_without_a_flush` must match the model: with every block written
-  to the filter at once, and with none written before the end. 27 seeds give the three torrents
-  every mix of kinds.
+- `delete_worker` and `delete_worker_without_a_flush` must match the model: with a flush in every job
+  that deletes, and with hashes that wait. 27 seeds give the three torrents every mix of kinds.
+- `late_flush` must match too. It aims at steps that random runs seldom take in
+  this order: hashes wait, a torrent is renamed or comes back, it may be classified, and then comes
+  the flush. In `late_flush_after_a_failure` the hashes wait because a flush failed.
 - `bug_deletes_nothing` and `bug_needs_a_neighbour` break the deletion in the database, and must
   fail. The second is Go's rule, and the worker's before
   [#47](https://github.com/dashed/bitmagnet/issues/47).
-- `is_not_as_before` and `looks_twice` hold the unbroken worker against models without the fix, and
-  must fail too.
-- `known_limit_the_real_worker_deletes_later` finds the limit that the model has: the worker keeps a
-  hash whose flush failed. If the torrent is renamed and classified after that, the next flush still
-  deletes it.
+- The other tests hold the unbroken worker against models that it must not fit. `is_not_as_before`
+  and `looks_twice` are for the job. `spares_what_came_back`, `blocks_only_what_is_gone` and
+  `does_flush` are for the flush: it deletes and blocks whatever has a waiting hash, as Go's does and
+  the worker's did before [#34](https://github.com/dashed/bitmagnet/issues/34), it blocks a torrent
+  that it leaves alone, or it does nothing.
 
 ## The worker's loop
 
@@ -534,11 +539,11 @@ What can be left over:
 - **A second retry job.** If the first one has ended when the job runs again, another is published.
 - **Used-up runs.** A fault before the settle costs the job one of its three runs. After three, a good
   job is `failed`. Its row names the torrents until the queue deletes it, after 7 days.
-- **A second deletion, which can take a torrent that should stay.** After the filter's lost reply the
-  worker still has the hashes, and its next flush deletes those torrents again. If an import has
-  brought one back by then, under a name that the classifier keeps, it is deleted all the same.
-  `known_limit_the_real_worker_deletes_again` shows this on the real worker. A flush that fails has
-  [the same limit](#driving-the-real-worker-through-deletions).
+- **A blocked hash for a torrent that is there.** After the filter's lost reply the worker still has
+  the hashes, and flushes them again. If an import has brought one of the torrents back by then, the
+  flush leaves it alone, since it is another version than the one that was classified. The real worker
+  shows that in `real_worker_after_a_lost_flush`. But the first flush has blocked the hash, and the
+  filter can't forget it, so the crawler goes on passing the torrent over.
 
 `drive-lost-replies.sh` has the real sole worker take the steps that `spock test` picks. A proxy
 between it and PostgreSQL holds each commit and lets it succeed, roll back or succeed unheard. A step
@@ -648,6 +653,22 @@ torrents, a batch at a time, from what PostgreSQL holds now. When no page is lef
 Before, a window with more deletions than the read limit was refused and tried again, forever. The
 path server had a loop of its own, which did so at exactly the limit.
 
+A watermark on disk also means that its commits are on disk, whatever the filesystem does. Tantivy
+commits with a rename and does not sync the directory after it, so a power cut or a kernel crash
+could take back the last commit and leave the watermark. `writer::commit` in `bitmagnet-search` syncs
+before it returns. The servers and both backfills use it, and a backfill cannot seed a watermark
+without what it returns. A sync that fails is a commit that failed: the watermark stays, and the next
+tick does the work again. A killed process loses nothing either way.
+
+To do the work again must also be possible. A commit that ends before its last step, by a kill, a
+power cut or a full disk, leaves files of deletions. The same work can need the same names again, and
+Tantivy refuses to write a file that exists. Before, every retry could fail that way, even after a
+restart. Now the writer deletes what is left after each rollback and at each start, and the next tick
+does the work. Some ticks can fail before that:
+
+- one for each such file that Tantivy no longer lists, which a power cut can cause
+- those while the disk deletes nothing, or while a merge from before the rollback runs, and one more
+
 `index_follow.spock` has the changes, the windows and the pages. Its `bug_` models show why the parts
 are needed:
 
@@ -660,10 +681,12 @@ are needed:
 | A deletion row removes documents without a look at PostgreSQL | A torrent that came back is not found |
 | The watermark moves before the pages are in the index | An error or a kill in between loses them |
 | A new row in `torrent_contents` is not a change | A late classification never reaches the index |
+| No sync after a commit | A power cut takes back a commit that the watermark covers |
 
 `index_follow/IndexFollow.tla` has the loop: errors, lost answers, a kill at any step, a restart, a
-watermark file that cannot be read, and an operator who sets it back. Its header lists who writes
-each variable in the code.
+watermark file that cannot be read, an operator who sets it back, and what an interrupted commit
+leaves. If that stays, as before, the backlog may never end. Its header lists who writes each
+variable in the code.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py charts
@@ -674,16 +697,21 @@ docs/dev/rust-rewrite/spec/campaigns.py charts
 The `test` blocks in `index_follow.spock` have Spock pick the steps, and the real follower take
 them: torrents are written, classified and deleted, all at once or one by one; time passes; a tick
 starts, and asks its index to refresh a batch; that fails, loses its answer, or the process is
-killed. It can also be killed between two ticks. After each step the driver
-(`bitmagnet-search/tests/follow_drive.rs`) reads back the rows from PostgreSQL, the watermark from
-its file, and the documents with the server's own search. Each must be what the model says.
+killed. It can also be killed between two ticks, and the power can go at any step. After each step
+the driver (`bitmagnet-search/tests/follow_drive.rs`) reads back the rows from PostgreSQL, the
+watermark from its file, and the documents with the server's own search, both the ones in the index
+now and the ones that a power cut would leave. Each must be what the model says.
 
 The follower runs in a process of its own, with pages of one or two rows. A kill is a `SIGKILL`, and
 the next process opens the same files. PostgreSQL fails because a table is missing, and a commit or
-the watermark because the file cannot be written. Two things are not real: the clock, which the
-driver sets, and the lost answer.
+the watermark because the file cannot be written. Not real are the clock, which the driver sets, a
+lost answer, a commit that fails in its last step or in its sync, and a power cut. For the last three
+the index lies on a directory (`tests/support/disk.rs`) that keeps the names of its last sync. After
+a power cut the next process gets only those, with the watermark as it was. This is the outcome that
+loses the most names. The contents of a file, which Tantivy syncs itself, are never lost here.
 
-The drive found one more bug. Tantivy's writer stops its indexing threads for a commit, and starts
+The drive found two more bugs. One is the retry that could never work, above: a sync that failed, a
+power cut, and the next tick failed too. The other was in the writer. Tantivy's writer stops its indexing threads for a commit, and starts
 none again when one of them failed. After one commit on a full disk, the main server answered every
 write with success, applied the deletions and dropped the documents, and its watermark moved on.
 Both servers now write through `bitmagnet-search/src/writer.rs`, which rolls back whatever is not
@@ -692,8 +720,10 @@ committed, as only the path server did.
 | Test | The follower | Must |
 | --- | --- | --- |
 | `main_follower`, `main_follower_longer`, `path_follower` | As it is | Agree at every step |
+| `main_follower_power_cuts`, `path_follower_power_cuts` | As it is, with two failures or power cuts in a run | Agree at every step |
 | `before_a_large_window_is_refused` | Fails a window with more deletions than a page, as before | Be caught |
 | `before_a_classification_is_ignored` | Does not read `torrent_contents`, as before | Be caught |
+| `before_the_sync_is_skipped` | Does not sync after a commit, as before | Be caught |
 | `bug_saves_first` | Moves the watermark before the pages | Be caught |
 | `bug_keeps_dead_documents` | Refreshes only the torrents that PostgreSQL still has | Be caught |
 | `bug_short_lag` | Reads up to a time that is closer to now | Be caught |
@@ -710,12 +740,14 @@ same time. A driver must not run as root, who can write to any file.
 `bitmagnet-search/tests/follow_pg` runs the real loop on PostgreSQL, with an index on disk:
 
 - `loop_pg` runs the loop as the servers do, with a limit of two, over two ticks and a restart.
-- `histories` has Ephyra pick changes with equal times, errors, lost answers, kills and restarts. After
-  each tick, a search must find what PostgreSQL has for every torrent that the watermark covers. At
-  the end, both indexes must equal the ones that the real backfills build from nothing.
+- `histories` has Ephyra pick changes with equal times, errors, lost answers, kills, restarts and
+  power cuts. After each of them, a search must find what PostgreSQL has for every torrent that the
+  watermark covers. At the end, both indexes must equal the ones that the real backfills build from
+  nothing.
 - `loop_model` records what the loop does with a generated backlog, and asks Everystate whether
   `IndexFollowTrace.tla` allows it. Four altered runs must be refused at the altered step.
-- `cases` has the limits below, and what an operator does about them.
+- `cases` has the power cut, a sync that fails, what an interrupted commit leaves, the limits below,
+  and what an operator does about them.
 
 ```sh
 cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
@@ -737,6 +769,7 @@ cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
 - **A main index written by an older image** may lack documents. If a commit ever failed there and the
   server kept running, rebuild the index with the backfill. The error is in the server's log if the
   follower made the commit, and in Go's if Go did.
+  After a power cut under an older image, set the watermark back to before it.
 
 `search_follow_watermark_age_seconds` shows the main index's lag, and both health checks have the
 watermark. A backlog drains by itself. To apply changes again, stop the server and write an older
@@ -853,9 +886,13 @@ longer needed. The model has two limits to keep in mind:
   model's: no run asks the real installs to refuse a move.
 - `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist
   fails only when a torrent to delete has changed. The check and the deletion are one step there; in
-  the code a torrent can still change between them. There is one worker and no Go beside it.
-- `delete_jobs.spock` has three torrents and one job at a time, and a torrent changes only between the
-  read and the write. A change between the last check and the deletion is not in it.
+  the code the deletion locks the torrent and compares once more. There is one worker and no Go
+  beside it.
+- `delete_jobs.spock` has three torrents and one job at a time. A write and a flush are one step each,
+  so it can't see what another writer commits while one of them runs. `worker_pg` has tests for that:
+  `a_flush_looks_at_what_was_committed_while_it_ran` and
+  `a_torrent_that_changed_after_the_last_look_is_not_deleted`. The model has no rule for a torrent that comes back after its hash
+  is in the filter: the crawler goes on passing it over, because the filter can't forget.
 - `WorkerLoop.tla` has at most four jobs, a list of one, one retry and one outage. A `COMMIT` that is
   dropped has its result at once, not later. No driven run has an outage. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
@@ -871,6 +908,10 @@ longer needed. The model has two limits to keep in mind:
   Both assume that a transaction ends.
 - `index_follow.spock` has three torrents with three changes and one failure, or one torrent with five
   changes and two failures, on a clock of six ticks. PostgreSQL can change between two pages
-  of a window, as in the code. `IndexFollow.tla` has three windows of up to two pages, or one window of four.
+  of a window, as in the code. The power cut has two torrents, three changes and two failures. It keeps
+  or loses the whole last commit, and may set the watermark back to any earlier one. `IndexFollow.tla`
+  has three windows of up to two pages, or one window of four. A power cut there leaves up to two
+  files that are not listed, and takes back nothing: that is for the Spock model. It assumes that a
+  merge ends.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
   made up. It generates no job of more than three torrents, and only short file lists.

@@ -12,8 +12,8 @@ use bitmagnet_model::{Content, ContentAttribute, ContentCollection, ContentType}
 use bitmagnet_processor::{
     compare_write_set, load_torrents, load_writer_plan, load_writer_torrents, persist_write_set,
     read_live_snapshot, BlockingManager, BoxError, ContentPersistence, ContentPersistenceKey,
-    ContentWrite, DriftField, LiveTorrentState, Materializer, TorrentContentPersistence,
-    TorrentContentWrite, WriteSet,
+    ContentWrite, DeleteTarget, DriftField, LiveTorrentState, Materializer,
+    TorrentContentPersistence, TorrentContentWrite, WriteSet,
 };
 use bitmagnet_queue::{ProcessTorrentParams, ProtocolId};
 use futures::future::BoxFuture;
@@ -27,17 +27,17 @@ const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
 
 struct RecordingBlocker {
     pool: PgPool,
-    calls: Arc<Mutex<Vec<Vec<String>>>>,
+    calls: Arc<Mutex<Vec<Vec<DeleteTarget>>>>,
     observed_before_delete: Arc<Mutex<bool>>,
 }
 
 impl BlockingManager for RecordingBlocker {
-    fn block<'a>(&'a self, info_hashes: &'a [String]) -> BoxFuture<'a, Result<(), BoxError>> {
+    fn block<'a>(&'a self, targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
         Box::pin(async move {
             self.calls
                 .lock()
                 .expect("blocker calls mutex")
-                .push(info_hashes.to_vec());
+                .push(targets.to_vec());
             let count: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM torrents WHERE info_hash = decode($1, 'hex')",
             )
@@ -274,12 +274,14 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         info_hashes: vec![ProtocolId::from_hex(HASH_C).unwrap()],
         ..ProcessTorrentParams::default()
     };
-    let delete_targets = load_writer_torrents(&pool, &to_delete)
+    let read = load_writer_torrents(&pool, &to_delete)
         .await
-        .expect("read the torrent to delete")
-        .into_iter()
-        .map(|torrent| (torrent.loaded.info_hash, torrent.input_version))
-        .collect();
+        .expect("read the torrent to delete");
+    let target = DeleteTarget {
+        info_hash: HASH_C.parse().expect("an info hash"),
+        version: read[0].input_version.clone(),
+    };
+    let delete_targets = BTreeMap::from([(HASH_C.to_owned(), target.version.clone())]);
 
     persist_write_set(
         &pool,
@@ -294,7 +296,7 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
 
     assert_eq!(
         calls.lock().expect("calls mutex").as_slice(),
-        &[vec![HASH_C.to_owned()]]
+        &[vec![target]]
     );
     assert!(*observed_before_delete.lock().expect("observation mutex"));
 

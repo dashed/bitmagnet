@@ -7,10 +7,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bitmagnet_blocking::{input_versions, InputVersion};
 use bitmagnet_content_search::{
     CONTENT_ATTRIBUTES_SQL, CONTENT_COLLECTIONS_SQL, CONTENT_COLLECTION_LINKS_SQL,
 };
-use bitmagnet_model::{Content, ContentAttribute, ContentCollection};
+use bitmagnet_model::{Content, ContentAttribute, ContentCollection, InfoHash};
 use bitmagnet_queue::{ProcessTorrentParams, ProtocolId};
 use futures::TryStreamExt;
 use sqlx::{PgConnection, PgPool, Row};
@@ -34,18 +35,6 @@ SELECT encode(info_hash, 'hex') AS info_hash, \
 FROM torrents \
 WHERE info_hash = ANY($1::bytea[]) \
 ORDER BY info_hash";
-
-// PostgreSQL gives a row another `xmin` each time it is written, whoever writes
-// it and whether or not a timestamp column changes.
-const INPUT_VERSIONS_SQL: &str = "\
-SELECT encode(t.info_hash, 'hex') AS info_hash, \
-       concat('torrent ', t.xmin, \
-              ' hint ', (SELECT h.xmin FROM torrent_hints h WHERE h.info_hash = t.info_hash), \
-              ' contents ', (SELECT string_agg(concat(c.id, '=', c.xmin), ' ' ORDER BY c.id) \
-                             FROM torrent_contents c WHERE c.info_hash = t.info_hash) \
-       ) AS version \
-FROM torrents t \
-WHERE t.info_hash = ANY($1::bytea[])";
 
 // Each requested key gets a bounded lateral source scan. The inner LIMIT emits
 // one sentinel row past the per-torrent ceiling; the outer LIMIT does the same
@@ -72,33 +61,6 @@ LIMIT $3";
 // hydrated content image was not silently truncated.
 
 type CollectionKey = (String, String, String);
-
-/// Which committed rows a torrent was classified from: its own, its hint's and
-/// its associations'. Two are equal only if none of these was written, removed,
-/// or removed and created again in between.
-///
-/// The default is the version of no torrent, so it equals none that is read.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct InputVersion(String);
-
-/// The current version of each of these torrents that exists.
-pub(crate) async fn input_versions(
-    connection: &mut PgConnection,
-    info_hashes: &[Vec<u8>],
-) -> Result<BTreeMap<String, InputVersion>, sqlx::Error> {
-    sqlx::query(INPUT_VERSIONS_SQL)
-        .bind(info_hashes)
-        .fetch_all(connection)
-        .await?
-        .iter()
-        .map(|row| {
-            Ok((
-                row.try_get("info_hash")?,
-                InputVersion(row.try_get("version")?),
-            ))
-        })
-        .collect()
-}
 
 /// One classifier input and the raw volatile snapshots used by its writer
 /// projection.
@@ -590,7 +552,14 @@ async fn load_writer_snapshots_in(
         .bind(&requested)
         .fetch_all(&mut *connection)
         .await?;
-    let mut versions = input_versions(&mut *connection, &requested).await?;
+    let hashes: Vec<_> = (info_hashes.iter())
+        .map(|id| InfoHash::new(*id.as_bytes()))
+        .collect();
+    let mut versions = input_versions(&mut *connection, &hashes)
+        .await?
+        .into_iter()
+        .map(|(info_hash, version)| (info_hash.to_string(), version))
+        .collect::<BTreeMap<_, _>>();
     let mut snapshots = BTreeMap::new();
     for row in torrent_rows {
         let info_hash = row.try_get::<String, _>("info_hash")?;
@@ -887,7 +856,7 @@ mod tests {
         BTreeMap::from([(
             info_hash.to_owned(),
             WriterPersistenceSnapshots {
-                input_version: InputVersion("read".to_owned()),
+                input_version: InputVersion::default(),
                 torrent_snapshot: TorrentSnapshot {
                     created_at_micros: 1_700_000_000_123_456,
                 },

@@ -45,6 +45,7 @@ mod writer_load;
 mod writer_plan;
 mod writer_projection;
 
+pub use bitmagnet_blocking::{DeleteTarget, InputVersion};
 pub use compare::{
     compare_write_set, CompareError, ComparisonVerdict, DriftField, ShadowComparison,
     TorrentComparison,
@@ -71,7 +72,7 @@ pub use worker::{
     DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT, DEFAULT_LIVENESS_SLACK,
     DEFAULT_MAX_EXCLUDED, DEFAULT_SHUTDOWN_GRACE, JOB_DURATION_BUCKETS,
 };
-pub use writer_load::{load_writer_torrents, InputVersion, WriterLoadError, WriterLoadedTorrent};
+pub use writer_load::{load_writer_torrents, WriterLoadError, WriterLoadedTorrent};
 pub use writer_plan::{
     compose_writer_plan, load_writer_plan, persist_writer_plan, validate_supported_params,
     CarveReason, PersistWriterPlanError, PersistWriterPlanReceipt, RetryPublishReceipt,

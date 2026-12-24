@@ -1137,8 +1137,8 @@ mod tests {
     use crate::load::{ContentAmbiguity, HintAdmission};
     use crate::{
         BlockingManager, BoxError, ClassifierFailure, ContentPersistence, ContentPersistenceKey,
-        InputVersion, LoadedTorrent, PersistError, TorrentContentPersistence, TorrentContentWrite,
-        TorrentSnapshot, WriteSet, WriterLoadedTorrent, WriterProjectionError,
+        DeleteTarget, InputVersion, LoadedTorrent, PersistError, TorrentContentPersistence,
+        TorrentContentWrite, TorrentSnapshot, WriteSet, WriterLoadedTorrent, WriterProjectionError,
     };
 
     const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1357,7 +1357,10 @@ mod tests {
     struct PanicBlocker;
 
     impl BlockingManager for PanicBlocker {
-        fn block<'a>(&'a self, _info_hashes: &'a [String]) -> BoxFuture<'a, Result<(), BoxError>> {
+        fn block<'a>(
+            &'a self,
+            _targets: &'a [DeleteTarget],
+        ) -> BoxFuture<'a, Result<(), BoxError>> {
             panic!("empty public coordinator fixture must not call the blocker")
         }
     }

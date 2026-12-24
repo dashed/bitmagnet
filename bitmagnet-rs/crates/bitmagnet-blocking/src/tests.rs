@@ -84,6 +84,9 @@ enum StoreOutcome {
 struct FakeStoreState {
     persisted: Option<Vec<u8>>,
     calls: Vec<Vec<InfoHash>>,
+    classified: Vec<Vec<DeleteTarget>>,
+    /// Torrents that are there after the store's deletions.
+    kept: HashSet<InfoHash>,
     outcomes: VecDeque<StoreOutcome>,
 }
 
@@ -95,6 +98,10 @@ struct FakeStoreHandle {
 impl FakeStoreHandle {
     fn calls(&self) -> Vec<Vec<InfoHash>> {
         self.state.lock().unwrap().calls.clone()
+    }
+
+    fn classified(&self) -> Vec<Vec<DeleteTarget>> {
+        self.state.lock().unwrap().classified.clone()
     }
 
     fn persisted(&self) -> Option<Vec<u8>> {
@@ -116,14 +123,17 @@ impl AtomicBlockingStore for FakeStore {
     async fn commit(
         &mut self,
         blocked: &[InfoHash],
+        classified: &[DeleteTarget],
         decrement_starts: &mut (dyn DecrementStartSource + Send),
     ) -> Result<CommittedFilter, BoxError> {
-        let (outcome, persisted) = {
+        let (outcome, persisted, kept) = {
             let mut state = self.state.lock().unwrap();
             state.calls.push(blocked.to_vec());
+            state.classified.push(classified.to_vec());
             (
                 state.outcomes.pop_front().unwrap_or(StoreOutcome::Success),
                 state.persisted.clone(),
+                state.kept.clone(),
             )
         };
 
@@ -138,7 +148,9 @@ impl AtomicBlockingStore for FakeStore {
             Some(bytes) => StableBloomFilter::from_bytes(&bytes, geometry)?,
             None => StableBloomFilter::new(geometry),
         };
-        for hash in blocked {
+        let gone = (classified.iter().map(|target| &target.info_hash))
+            .filter(|info_hash| !kept.contains(info_hash));
+        for hash in blocked.iter().chain(gone) {
             filter.add(hash.as_slice(), decrement_starts);
         }
 
@@ -213,6 +225,8 @@ fn manager_with_persisted(
     let state = Arc::new(StdMutex::new(FakeStoreState {
         persisted,
         calls: Vec::new(),
+        classified: Vec::new(),
+        kept: HashSet::new(),
         outcomes: VecDeque::new(),
     }));
     let handle = FakeStoreHandle {
@@ -354,7 +368,7 @@ async fn finalizer_count_excludes_a_suffix_blocked_behind_the_commit_mutex() {
     );
     suffix.await.unwrap().unwrap();
     let inner = manager.inner.lock().await;
-    assert_eq!(inner.buffer, HashSet::from([b]));
+    assert_eq!(inner.buffer, HashMap::from([(b, Waiting::Blocked)]));
 }
 
 #[tokio::test]
@@ -405,7 +419,7 @@ async fn cancelled_finalization_retains_buffer_without_an_internal_retry() {
     assert_eq!(store.calls().len(), calls_before + 1);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    assert!(manager.inner.lock().await.buffer.contains(&a));
+    assert!(manager.inner.lock().await.buffer.contains_key(&a));
 
     assert_eq!(
         manager.finalize().await.unwrap(),
@@ -548,7 +562,7 @@ async fn failures_retain_buffer_cache_and_time_and_retry_the_complete_set() {
     assert_eq!(starts.load(Ordering::SeqCst), 1);
     {
         let inner = manager.inner.lock().await;
-        assert!(inner.buffer.contains(&a));
+        assert!(inner.buffer.contains_key(&a));
         assert_eq!(inner.last_flushed_at, old_time);
         assert!(inner.filter.as_ref().unwrap().test(c.as_slice()));
     }
@@ -586,7 +600,7 @@ async fn first_failed_block_retains_new_hash_and_retry_does_not_lose_it() {
     store.push_outcome(StoreOutcome::FailBeforeAdd);
     assert!(manager.block(&[a], false).await.is_err());
     assert_eq!(starts.load(Ordering::SeqCst), 0);
-    assert!(manager.inner.lock().await.buffer.contains(&a));
+    assert!(manager.inner.lock().await.buffer.contains_key(&a));
 
     manager.flush().await.unwrap();
     assert!(manager.inner.lock().await.buffer.is_empty());
@@ -619,7 +633,7 @@ async fn one_mutex_serializes_an_awaited_checkpoint_across_clones() {
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
     assert_eq!(store.calls().len(), 1);
-    assert!(manager.inner.lock().await.buffer.contains(&a));
+    assert!(manager.inner.lock().await.buffer.contains_key(&a));
 }
 
 #[tokio::test]
@@ -668,7 +682,7 @@ async fn cancelling_checkpoint_releases_mutex_without_publishing_partial_state()
     assert_eq!(starts.load(Ordering::SeqCst), 1);
     {
         let inner = manager.inner.lock().await;
-        assert!(inner.buffer.contains(&a));
+        assert!(inner.buffer.contains_key(&a));
         assert!(inner.filter.is_none());
         assert!(inner.last_flushed_at.is_none());
     }
@@ -688,7 +702,7 @@ async fn collaborator_panic_does_not_poison_manager_state() {
         async move { manager.block(&[a], false).await }
     });
     assert!(task.await.unwrap_err().is_panic());
-    assert!(manager.inner.lock().await.buffer.contains(&a));
+    assert!(manager.inner.lock().await.buffer.contains_key(&a));
 
     manager.flush().await.unwrap();
     assert!(manager.inner.lock().await.buffer.is_empty());
@@ -704,4 +718,73 @@ async fn zero_wait_is_a_coherent_always_due_policy() {
 
 fn spawn_filter(manager: BlockingManager) -> JoinHandle<Result<Vec<InfoHash>, BlockingError>> {
     tokio::spawn(async move { manager.filter(&[]).await })
+}
+
+fn target(value: u32, version: &str) -> DeleteTarget {
+    DeleteTarget {
+        info_hash: test_hash(value),
+        version: InputVersion(version.to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn a_classified_deletion_waits_with_the_version_it_was_last_given() {
+    let (manager, store, _, _) = manager(Instant::now(), BlockingConfig::default());
+    manager.filter(&[]).await.unwrap();
+
+    manager.delete(&[target(1, "old")]).await.unwrap();
+    manager.delete(&[target(1, "new")]).await.unwrap();
+    assert_eq!(manager.filter(&[test_hash(1)]).await.unwrap(), []);
+    manager.flush().await.unwrap();
+
+    assert_eq!(store.calls(), [vec![], vec![]]);
+    assert_eq!(store.classified(), [vec![], vec![target(1, "new")]]);
+}
+
+#[tokio::test]
+async fn a_hash_blocked_for_itself_stays_so_whichever_comes_first() {
+    let (manager, store, _, _) = manager(Instant::now(), BlockingConfig::default());
+    manager.filter(&[]).await.unwrap();
+
+    manager.delete(&[target(1, "read")]).await.unwrap();
+    manager.block(&[test_hash(1)], false).await.unwrap();
+    manager.flush().await.unwrap();
+    manager.block(&[test_hash(2)], false).await.unwrap();
+    manager.delete(&[target(2, "read")]).await.unwrap();
+    manager.flush().await.unwrap();
+
+    assert_eq!(
+        store.calls(),
+        [vec![], vec![test_hash(1)], vec![test_hash(2)]]
+    );
+    assert_eq!(store.classified(), [vec![], vec![], vec![]]);
+}
+
+#[tokio::test]
+async fn a_torrent_that_the_flush_left_alone_is_eligible_again() {
+    let (manager, store, _, _) = manager(Instant::now(), BlockingConfig::default());
+    manager.filter(&[]).await.unwrap();
+    store.state.lock().unwrap().kept.insert(test_hash(1));
+    let both = [target(1, "read"), target(2, "read")];
+    let hashes = [test_hash(1), test_hash(2)];
+
+    store.push_outcome(StoreOutcome::FailAfterAdd);
+    manager.delete(&both).await.unwrap();
+    assert!(manager.flush().await.is_err());
+    assert_eq!(manager.filter(&hashes).await.unwrap(), []);
+    manager.flush().await.unwrap();
+
+    assert_eq!(manager.filter(&hashes).await.unwrap(), [test_hash(1)]);
+    assert!(manager.inner.lock().await.buffer.is_empty());
+}
+
+#[tokio::test]
+async fn classified_deletions_count_towards_the_buffer_bound() {
+    let (manager, store, _, _) = manager(Instant::now(), config(2, Duration::from_secs(300)));
+    manager.filter(&[]).await.unwrap();
+
+    manager.delete(&[target(1, "read")]).await.unwrap();
+    assert_eq!(store.calls().len(), 1);
+    manager.delete(&[target(2, "read")]).await.unwrap();
+    assert_eq!(store.calls().len(), 2);
 }

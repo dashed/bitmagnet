@@ -23,6 +23,8 @@ const FAULTS: Nat;
 // Whether a deleted torrent can come back, as one that is classified. The crawler asks the filter
 // first, but an import does not.
 const RETURNS: Bool;
+// Whether a flush leaves such a torrent alone. Go's does not.
+const SPARES_WHAT_CAME_BACK: Bool;
 // What the worker makes of a commit whose reply it did not get, and of one that it did.
 const TAKES_SILENCE_FOR_SUCCESS: Bool;
 const TAKES_SUCCESS_FOR_SILENCE: Bool;
@@ -220,15 +222,21 @@ impl State {
         }
     }
 
-    // The flush deletes the torrents that it blocks.
+    // The flush deletes the torrents that it blocks. A hash waits for the version of a torrent that
+    // was classified, and here only one that came back since can be another one. That is Plain.
     fn flushed(self, end: End) -> State {
         let s = self.ends(end);
+        let doomed = if SPARES_WHAT_CAME_BACK {
+            s.buffer - s.are(Plain, s.buffer)
+        } else {
+            s.buffer
+        };
         let left = if end == RolledBack {
             s
         } else {
             Self {
-                ..s.delete(s.buffer),
-                filter: s.filter | s.buffer,
+                ..s.delete(doomed),
+                filter: s.filter | doomed,
             }
         };
         if left.believes(end) {
@@ -326,9 +334,10 @@ impl State {
 
     action flush(self) -> State {
         require self.may_end({Flushing}, Acknowledged);
+        let left = self.flushed(Acknowledged);
         Self {
-            ..self.flushed(Acknowledged),
-            #wrongly_deleted: self.#wrongly_deleted | self.are(Plain, self.buffer),
+            ..left,
+            #wrongly_deleted: self.#wrongly_deleted | left.are(Gone, self.are(Plain, self.buffer)),
         }
     }
 
@@ -339,9 +348,10 @@ impl State {
 
     action flush_goes_unheard(self) -> State {
         require self.may_end({Flushing}, ReplyLost);
+        let left = self.flushed(ReplyLost);
         Self {
-            ..self.flushed(ReplyLost),
-            #wrongly_deleted: self.#wrongly_deleted | self.are(Plain, self.buffer),
+            ..left,
+            #wrongly_deleted: self.#wrongly_deleted | left.are(Gone, self.are(Plain, self.buffer)),
         }
     }
 
@@ -411,11 +421,17 @@ impl State {
         }
     }
 
-    // The way to the second limit below, which random steps of `next` seldom take.
+    // The way to a torrent that comes back while its hash still waits, which random steps of `next`
+    // seldom take. A job names one torrent, so there is no retry job to publish.
     action next_after_a_lost_flush(self) -> State {
         any {
-            self.work(),
+            any job in self.jobs.keys() {
+                self.poll(job)
+            },
+            self.flush(),
             self.flush_goes_unheard(),
+            self.persist(),
+            self.settle(),
             any t: Torrent {
                 {
                     require self.torrent[t] == Banned;
@@ -493,6 +509,7 @@ model lost_replies {
     const PRODUCED = 1;
     const FAULTS = 3;
     const RETURNS = false;
+    const SPARES_WHAT_CAME_BACK = true;
     const TAKES_SILENCE_FOR_SUCCESS = false;
     const TAKES_SUCCESS_FOR_SILENCE = false;
     init = State::init;
@@ -547,16 +564,20 @@ model without_a_fault_no_deleted_torrent_fails {
     expect = ok;
 }
 
-// A worker that hasn't heard that its flush succeeded keeps the hashes, and its next flush deletes
-// the torrents again. If one has come back and is classified by then, it goes too. In
-// delete_jobs.spock the same follows from a flush that failed.
-model known_limit_a_lost_flush_deletes_again {
+// A worker that hasn't heard that its flush succeeded keeps the hashes, and flushes them again. By
+// then a torrent can have come back.
+model after_a_lost_flush {
     ..lost_replies;
     const PRODUCED = 2;
     const FAULTS = 1;
     const RETURNS = true;
     next = State::next_after_a_lost_flush;
-    invariants = [State::only_banned_torrents_are_deleted];
+}
+
+// Go, and the worker before #34: the second flush deletes it, whatever it is now.
+model bug_a_lost_flush_deletes_again {
+    ..after_a_lost_flush;
+    const SPARES_WHAT_CAME_BACK = false;
     expect = invariant(State::only_banned_torrents_are_deleted);
 }
 
@@ -571,11 +592,9 @@ test real_worker {
     strategy = random;
 }
 
-// The second limit above, on the real worker.
-test known_limit_the_real_worker_deletes_again {
+test real_worker_after_a_lost_flush {
     ..real_worker;
-    model = known_limit_a_lost_flush_deletes_again;
-    expect = invariant(State::only_banned_torrents_are_deleted);
+    model = after_a_lost_flush;
 }
 
 // Broken on purpose, so the tests must fail. A worker that takes a commit whose reply is missing
@@ -605,6 +624,12 @@ model takes_silence_for_success {
     ..lost_replies;
     const TAKES_SILENCE_FOR_SUCCESS = true;
     invariants = [];
+}
+
+test spares_what_came_back {
+    ..real_worker;
+    model = bug_a_lost_flush_deletes_again;
+    expect = diverges;
 }
 
 test forgets_no_retry {

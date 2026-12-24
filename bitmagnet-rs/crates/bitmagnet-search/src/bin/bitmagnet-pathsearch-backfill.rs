@@ -13,6 +13,7 @@ use bitmagnet_search::pathsearch::indexer::{delete, upsert};
 use bitmagnet_search::pathsearch::schema::Fields;
 use bitmagnet_search::pathsearch::watermark::current_epoch;
 use bitmagnet_search::pathsearch::{PrefixIndexBuilder, PrefixIndexConfig, PREFIX_INDEX_FILENAME};
+use bitmagnet_search::writer::commit;
 use clap::Parser;
 use tracing::{info, warn};
 
@@ -157,7 +158,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             }
 
             if since_commit >= args.commit_interval {
-                index_writer.commit().context("committing index")?;
+                commit(&mut index_writer).context("committing index")?;
                 since_commit = 0;
                 info!(indexed, skipped, blob_errors, last_info_hash = ?cursor, "committed");
             }
@@ -169,7 +170,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         }
     }
 
-    index_writer.commit().context("final index commit")?;
+    let last_commit = commit(&mut index_writer).context("final index commit")?;
     // Clean shutdown: drain in-flight auto-merges so the on-disk index (meta.json,
     // .managed.json, segment files) is fully consistent and merged before this
     // backfill process exits. `IndexWriter::drop` only `kill()`s its merge threads;
@@ -200,6 +201,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         started_at,
         from_nothing,
         read_every_row,
+        &last_commit,
     )?;
     info!(
         indexed,
