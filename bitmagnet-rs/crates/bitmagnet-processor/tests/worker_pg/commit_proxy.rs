@@ -53,7 +53,7 @@ impl Commit {
             .any(|sql| sql.contains("FROM public.torrents") && sql.contains("SKIP LOCKED"))
         {
             Some(Self::Persist)
-        } else if any("INTO queue_jobs") {
+        } else if any("ensure_process_torrent_jobs") {
             Some(Self::Publish)
         } else {
             statements.iter().any(writes).then_some(Self::Other)
