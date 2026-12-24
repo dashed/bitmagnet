@@ -29,7 +29,8 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | none | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
-| Queue | [After each committed change of a torrent, a job reads it](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
+| Queue | [After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
+| Queue | [Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction](#every-change-asks) | none | L4 | P0 |
 | Queue | [Splitting, a retry, a crash or a lost reply never loses a torrent of a job](#worker-keeps-torrents) | L1, L2, L3 | L5 | P1 |
 | Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3 | L4 | P1 |
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L2, L3 | L5 | P1 |
@@ -228,22 +229,38 @@ Each job settles once, whoever fails, disconnects or dies, with Go beside it, th
 
 ### queue-covers-change
 
-After each committed change of a torrent, a job reads it.
+After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs`
-- **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
-- **Choke points:** `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-queue/src/producer_pg.rs`
-- **Ways around it:** The crawler's own `INSERT`, Go's importer and Go's crawler.
-- **Now:** L1, L2, L3. It holds for a change whose transaction calls the function. So far only the `process_torrent` worker calls it, when it splits a job.
+- **Owner:** `migrations/00038_ensure_process_torrent_jobs.sql`, `bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs`
+- **Programs:** `bitmagnet-processor`
+- **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3. The `process_torrent` worker calls it when it splits a job. That the others call it is `every-change-asks`.
 - **Specification:** `docs/dev/rust-rewrite/spec/ensure_job.spock`, `bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean`
 - **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `theorem Bitmagnet.Queue.EnsureJob.*`, `generated ensure_job`
 - **Controls:** in the same campaigns
 - **Bounds:** None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs.
-- **Missing:** The calls of all other writers.
-- **Architecture:** Each writer calls the function in the transaction that makes its change.
+- **Missing:** A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean.
+- **Architecture:** None. One function in the database adds a job, or holds one that waits.
 - **Way to L3:** Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function.
+- **Done when:** Each planted bug in the function is refused by the driver, the comparison or a test.
+
+### every-change-asks
+
+Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction.
+
+- **Owner:** `migrations/00038_ensure_process_torrent_jobs.sql`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-queue/src/producer_pg.rs`; `(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b` only in `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`
+- **Ways around it:** Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)), and Go's crawler and importer ([#117](https://github.com/dashed/bitmagnet/pull/117)), insert their jobs themselves. Both crawlers save the seeders and leechers of a torrent without any job. So do Go's blob migration and its `extfix` with `files_data`, which the classifier reads.
+- **Now:** none. No program does. Only the Rust programs are searched for new writers.
+- **Evidence:** none that gives a level
+- **Controls:** none yet
+- **Missing:** The change of each writer. A decision whether new counts of seeders and leechers are a change. Then roles that can't insert into `queue_jobs`: for that the function, or one around it, has to run with the rights of its owner. Today it runs with those of the caller.
+- **Architecture:** Each writer calls the function in the transaction that makes its change, and none inserts jobs by itself.
+- **Way to L4:** A test for each writer that fails if the call is left out. Then rights in the database, so that there is no other way.
 - **Done when:** `INSERT INTO queue_jobs` is left in one file of the workspace, and each writer is refused if it leaves the call out.
-- **Depends on:** [#85](https://github.com/dashed/bitmagnet/pull/85)
+- **Depends on:** queue-covers-change, [#89](https://github.com/dashed/bitmagnet/pull/89), [#117](https://github.com/dashed/bitmagnet/pull/117)
 
 ### worker-keeps-torrents
 

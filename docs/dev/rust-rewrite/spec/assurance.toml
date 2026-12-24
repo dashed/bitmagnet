@@ -36,7 +36,7 @@ owner = "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"
 rules_out = "A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is"
 state = "One function in the database, so that Go and Rust share it, and rights can enforce it."
 next = "Every writer moves to it, and roles lose the right to insert jobs in any other way."
-guarantees = ["queue-covers-change", "crawler-save", "batch-jobs"]
+guarantees = ["queue-covers-change", "every-change-asks", "crawler-save", "batch-jobs"]
 
 [[abstraction]]
 name = "One loop for all queues"
@@ -286,24 +286,42 @@ needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 [[guarantee]]
 id = "queue-covers-change"
 part = "Queue"
-promise = "After each committed change of a torrent, a job reads it"
-owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
+promise = "After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it"
+owner = ["migrations/00038_ensure_process_torrent_jobs.sql", "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
 spec = ["docs/dev/rust-rewrite/spec/ensure_job.spock", "bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean"]
-programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app"]
+programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model ensure_job::*", "driver ensure_job::*", "theorem Bitmagnet.Queue.EnsureJob.*", "generated ensure_job"]
 bounds = "None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs."
-state = "It holds for a change whose transaction calls the function. So far only the `process_torrent` worker calls it, when it splits a job."
-bypasses = "The crawler's own `INSERT`, Go's importer and Go's crawler."
-missing = "The calls of all other writers."
-change = "Each writer calls the function in the transaction that makes its change."
+state = "The `process_torrent` worker calls it when it splits a job. That the others call it is `every-change-asks`."
+missing = "A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean."
+change = "None. One function in the database adds a job, or holds one that waits."
 technique = "Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function."
-accept = "`INSERT INTO queue_jobs` is left in one file of the workspace, and each writer is refused if it leaves the call out."
+accept = "Each planted bug in the function is refused by the driver, the comparison or a test."
 priority = "P0"
 target = 3
-needs = ["[#85](https://github.com/dashed/bitmagnet/pull/85)"]
+[guarantee.only_in]
+'ensure_process_torrent_jobs\(' = ["bitmagnet-queue/src/producer_pg.rs"]
+
+[[guarantee]]
+id = "every-change-asks"
+part = "Queue"
+promise = "Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction"
+owner = ["migrations/00038_ensure_process_torrent_jobs.sql"]
+programs = ["bitmagnet-dht-crawler-app"]
+state = "No program does. Only the Rust programs are searched for new writers."
+bypasses = "Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)), and Go's crawler and importer ([#117](https://github.com/dashed/bitmagnet/pull/117)), insert their jobs themselves. Both crawlers save the seeders and leechers of a torrent without any job. So do Go's blob migration and its `extfix` with `files_data`, which the classifier reads."
+missing = "The change of each writer. A decision whether new counts of seeders and leechers are a change. Then roles that can't insert into `queue_jobs`: for that the function, or one around it, has to run with the rights of its owner. Today it runs with those of the caller."
+change = "Each writer calls the function in the transaction that makes its change, and none inserts jobs by itself."
+technique = "A test for each writer that fails if the call is left out. Then rights in the database, so that there is no other way."
+accept = "`INSERT INTO queue_jobs` is left in one file of the workspace, and each writer is refused if it leaves the call out."
+priority = "P0"
+target = 4
+needs = ["queue-covers-change", "[#89](https://github.com/dashed/bitmagnet/pull/89)", "[#117](https://github.com/dashed/bitmagnet/pull/117)"]
 [guarantee.only_in]
 'INSERT INTO (public\.)?queue_jobs' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-queue/src/producer_pg.rs"]
+'(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
+'(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b' = ["bitmagnet-dht-crawler/src/pg_source_batch_writer.rs", "bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
 
 [[guarantee]]
 id = "worker-keeps-torrents"
