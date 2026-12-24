@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -68,6 +69,12 @@ func TestEnsureJobsAfterCommit(t *testing.T) {
 	elsewhere, err := model.NewQueueJob("another_queue", struct{}{})
 	require.NoError(t, err)
 	require.ErrorContains(t, ensure(nil, elsewhere), "another_queue")
+
+	tooHigh := newJob(t, []protocol.ID{{4}}, model.QueueJobPriority(math.MaxInt32+1))
+	require.ErrorContains(t, ensure(nil, tooHigh), "greater than maximum value for int4")
+
+	tooMany := newJob(t, []protocol.ID{{4}}, model.QueueJobMaxRetries(math.MaxInt32+1))
+	require.ErrorContains(t, ensure(nil, tooMany), "greater than maximum value for int4")
 	require.Len(t, stored(t, db), len(made))
 }
 

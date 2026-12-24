@@ -141,6 +141,25 @@ What this does not show:
   many steps, which the job prints. It must have taken at least one step first.
 - That a recorded run is complete, beyond its number of lines.
 
+## The rights of each program
+
+A superuser may do everything, so a driver that connects as one can't notice a right that the
+deployed program lacks. These drivers give the program a role that has the rights it needs and no
+others, from a file in `testdata/roles`:
+
+| Program | Role | Drivers |
+| --- | --- | --- |
+| The batch worker | `process_torrent_batch.sql`: calls functions, and reaches no table | `drive-batch-worker.sh`, `drive-queue-worker.sh`, `drive-queue-cleanup.sh` |
+| The `process_torrent` worker | `process_torrent.sql`: tables, by column | `drive-queue-worker.sh`, `drive-both-workers.sh`, `drive-lost-replies.sh`, `drive-two-rust-workers.sh`, and `each_commit_can_fail_or_go_unheard` in `worker_pg/lost_replies.rs` |
+
+The last one is the test that needs all rights of its role: it finds content, deletes, and splits a
+job. No driver needs all rights of the batch worker: none of its jobs fails for good, and none asks for
+a type of content. So `the_batch_worker_needs_all_its_rights_and_no_more` in `queue_pg/rights.rs` calls
+each of its functions, and again without one right after the other.
+
+`CONTRACT.md` of `bitmagnet-processor` has the same list for whoever deploys the `process_torrent`
+worker. The drivers themselves, and the Go worker beside a Rust one, stay superusers.
+
 ## What the broken variants show
 
 - **Go off before sole, or sole off before Go is back:** the queue has no full consumer.
