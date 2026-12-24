@@ -245,7 +245,7 @@ driver ensure_job::real_ensure_job_for_each_torrent            ok in 60 runs
 driver ensure_job::real_ensure_job_beside_go                   ok in 60 runs
 driver ensure_job::bug_real_ensure_job_only_inserts            diverges
 driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  diverges
-driver ensure_job::bug_real_ensure_job_does_nothing            diverges
+driver ensure_job::bug_real_ensure_job_does_nothing            diverges before its first step
 
 driver queue_worker::batch_worker                                   ok in 4 runs
 driver queue_worker::batch_worker_with_errors                       ok in 2 runs
