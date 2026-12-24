@@ -65,7 +65,7 @@ const REPEATS: u32 = 2;
 const IMPORTS: u32 = 1;
 const KILLS: u32 = 1;
 
-const NAME: &str = "Unknown.Picture.2004.720p.WEB-DL.x264-GRP";
+const NAME: &str = "Unknown Picture 2004 720p WEB-DL x264-GRP.mkv";
 const TAG: &str = "favourite";
 const READS_THE_HINTS: &str = "FROM torrent_hints";
 const SETTLES: &str = "SET status = 'processed'";
