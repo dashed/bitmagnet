@@ -71,8 +71,9 @@ pub struct ComposerConfig {
     pub route_timeout: Duration,
     /// Maximum concurrent blob-decode refines; zero means one per CPU.
     pub max_concurrent_refines: usize,
-    /// Time a blob-decode refine waits for a slot; zero queues to the route deadline.
-    pub slot_wait: Duration,
+    /// How long a refine waits for one of these slots. With zero it does not wait, and with `None`
+    /// it waits until the time of the route is over.
+    pub slot_wait: Option<Duration>,
 }
 
 impl Default for ComposerConfig {
@@ -94,7 +95,7 @@ impl Default for ComposerConfig {
             retained_byte_budget: DEFAULT_RETAINED_BYTE_BUDGET,
             route_timeout: DEFAULT_ROUTE_TIMEOUT,
             max_concurrent_refines: 0,
-            slot_wait: Duration::ZERO,
+            slot_wait: None,
         }
     }
 }
@@ -271,7 +272,7 @@ mod tests {
         assert_eq!(config.retained_byte_budget, DEFAULT_RETAINED_BYTE_BUDGET);
         assert_eq!(config.route_timeout, DEFAULT_ROUTE_TIMEOUT);
         assert_eq!(config.max_concurrent_refines, 0);
-        assert_eq!(config.slot_wait, Duration::ZERO);
+        assert_eq!(config.slot_wait, None);
         assert!(config.resolved_max_concurrent_refines() >= 1);
     }
 

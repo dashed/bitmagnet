@@ -33,8 +33,11 @@ COPY . .
 # engine via the bundled libduckdb compile). Release mode.
 # duckdb-sort: the spilling external (extension, size) sort of the base fact
 # (--sort external) embeds DuckDB in the parquet CLI too.
-RUN cargo build --release -p bitmagnet-parquet --features duckdb-sort \
-    && cargo build --release -p bitmagnet-filesearch --features duckdb-engine
+# One command for both: with two, some dependencies get other features each time, and DuckDB, which
+# takes more than ten minutes, is compiled twice.
+RUN cargo build --release \
+      -p bitmagnet-parquet --features bitmagnet-parquet/duckdb-sort \
+      -p bitmagnet-filesearch --features bitmagnet-filesearch/duckdb-engine
 
 # ---- runtime ----------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
