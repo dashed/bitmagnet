@@ -357,7 +357,7 @@ write-set in requested order, so the plan, including which error wins and the
 classifier-failure (retry fingerprint) order, is identical for any
 parallelism. The default is explicit because `available_parallelism` sees the
 node's cores, not the pod's CPU request; size the pod's request to match it,
-since the worker shares HEL1 with PostgreSQL.
+since the worker can share its node with PostgreSQL.
 
 Only explicitly supported payloads are ever locked: `ClassifierWorkflow` must
 be `default`, the three attach flags must be JSON `false`, and the payload may
@@ -474,7 +474,7 @@ the already-deleted torrents is a no-op. Deliberate differences from Go:
   the shutdown flush) bounds its statements with `lock_timeout` 5 s and
   `statement_timeout` 10 s, set for that transaction only; the role's settings
   are untouched. Go sets neither and waits as long as the server does.
-  Rewriting the 25 MB filter takes about 0.15 s on HEL1's NVMe (`lo_get`
+  Rewriting the 25 MB filter takes about 0.15 s on an NVMe disk (`lo_get`
   11-15 ms, `lo_put` 106-112 ms, commit 2-30 ms), so the bounds cut only a
   flush stuck behind another process's advisory lock or a stalled server. Such
   a flush fails like any other and keeps its buffer: a lock timeout (`55P03`)

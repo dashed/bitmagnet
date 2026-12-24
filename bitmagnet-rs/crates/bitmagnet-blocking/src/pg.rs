@@ -39,7 +39,7 @@ const BEGIN_TRANSACTION_SQL: &str = "BEGIN READ WRITE";
 /// filter's advisory lock, which another process's flush holds for its own
 /// read-modify-write, or a row lock) or running any one statement over 10 s
 /// aborts the flush, which keeps its buffer for the next. Rewriting the 25 MB
-/// filter takes about 0.15 s on HEL1's NVMe (`lo_get` 11-15 ms, `lo_put`
+/// filter takes about 0.15 s on an NVMe disk (`lo_get` 11-15 ms, `lo_put`
 /// 106-112 ms, commit 2-30 ms), so 10 s leaves ample headroom for a contended
 /// disk. The bound restarts with every statement (PostgreSQL 16 has no
 /// `transaction_timeout`), so it does not bound the whole flush: a caller
