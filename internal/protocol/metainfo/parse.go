@@ -8,6 +8,7 @@ import (
 	mi "github.com/anacrolix/torrent/metainfo"
 	infohashv2 "github.com/anacrolix/torrent/types/infohash-v2"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 )
 
 // ParsedInfo is the result of parsing and verifying a raw info dictionary: the
@@ -45,6 +46,10 @@ func ParseMetaInfoBytes(infoHash protocol.ID, metaInfoBytes []byte) (ParsedInfo,
 		return ParsedInfo{}, errors.New("info bytes have wrong hash")
 	}
 
+	if checkErr := untrusted.Check(metaInfoBytes); checkErr != nil {
+		return ParsedInfo{}, fmt.Errorf("error checking info bytes: %w", checkErr)
+	}
+
 	var info Info
 	if unmarshalErr := bencode.Unmarshal(metaInfoBytes, &info); unmarshalErr != nil {
 		return ParsedInfo{}, fmt.Errorf("error unmarshaling info bytes: %w", unmarshalErr)
@@ -61,10 +66,59 @@ func ParseMetaInfoBytes(infoHash protocol.ID, metaInfoBytes []byte) (ParsedInfo,
 	}
 
 	if info.HasV2() {
+		if v2Err := checkV2(&info, len(metaInfoBytes)); v2Err != nil {
+			return ParsedInfo{}, v2Err
+		}
+
 		hashV2 := protocol.InfoHashV2(v2)
 		parsed.InfoHashV2 = &hashV2
 		parsed.MetaVersion = 2
 	}
 
 	return parsed, nil
+}
+
+const (
+	// maxPathsPerByte and freePaths limit the text of all paths of a file tree by the size of its info.
+	// The files of a directory share its name there, and each of them gets a copy later. An entry has
+	// over 30 bytes besides its name, and 44 more if the file is not empty, so the paths of a real tree
+	// are about as long as its info.
+	maxPathsPerByte = 8
+	freePaths       = 4 * 1024 * 1024
+	// pathPartSize is what each part of a path takes besides its text: a separator, and the header of
+	// a string.
+	pathPartSize = 1 + 16
+)
+
+// checkV2 finds the values for which the methods of Info that list the files panic, or need far more
+// room than the info has.
+func checkV2(info *Info, infoSize int) (err error) {
+	if info.PieceLength < 1 {
+		return errors.New("info has no piece length")
+	}
+
+	paths, maxPaths := 0, freePaths+maxPathsPerByte*infoSize
+
+	info.FileTree.Walk(nil, func(path []string, entry *mi.FileTree) {
+		if size := len(entry.File.PiecesRoot); size != 0 && size != 32 {
+			err = errors.New("info has a pieces root of the wrong size")
+		}
+
+		if entry.IsDir() {
+			return
+		}
+
+		for _, part := range path {
+			// It never gets further above the limit than one part, so it can't overflow.
+			if paths <= maxPaths {
+				paths += len(part) + pathPartSize
+			}
+		}
+	})
+
+	if paths > maxPaths {
+		return errors.New("the paths of the files are much longer than the info")
+	}
+
+	return err
 }

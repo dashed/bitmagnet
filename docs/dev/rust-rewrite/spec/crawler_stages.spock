@@ -40,6 +40,8 @@ type Flaw =
     | FinishesEverything
     // A crawler that is cut off does not say what it still had.
     | IsCutOffSilently
+    // The process starts the clock for the stop, and it does so when it tells the crawler to stop.
+    | OnlyASignalStartsTheClock
     // A stage makes room for the next hash when it asks about one, not when it is through with it.
     | FreesItsPlaceEarly
     // The maintenance can still queue a hash after the stop.
@@ -60,6 +62,12 @@ type Flaw =
 const FLAWS: Set<Flaw>;
 
 type Item = 0..ITEMS;
+
+// Why the crawler stops. It does so by itself if its network ends, or its maintenance.
+type Trigger =
+    | Signal
+    | Network
+    | Maintenance
 
 type Stage =
     | Triage
@@ -145,6 +153,8 @@ struct State {
     stopped: Bool,
     // The stages that have ended by themselves.
     over: Set<Stage>,
+    // The time that the crawler has for its stop runs.
+    clock_runs: Bool,
     // The stop took too long, and the crawler was cut off.
     cut_off: Bool,
 }
@@ -204,6 +214,7 @@ impl State {
             sources: {},
             stopped: false,
             over: {},
+            clock_runs: false,
             cut_off: false,
         }
     }
@@ -585,12 +596,13 @@ impl State {
         }
     }
 
-    // The process is told to stop. The maintenance ends first, and with it the way back.
-    action stop(self) -> State {
+    // The maintenance ends first, and with it the way back.
+    action stop(self, why: Trigger) -> State {
         require !self.stopped;
         let s = Self {
             ..self,
             stopped: true,
+            clock_runs: why == Signal || !(OnlyASignalStartsTheClock in FLAWS),
             back: 0,
         };
         let waiters = one_of(orders(self.returning));
@@ -632,7 +644,7 @@ impl State {
 
     // The stop takes too long. The process drops the crawler as it is, or tells it to end at once.
     action cut(self) -> State {
-        require self.stopped && self.over != stages() && !self.cut_off;
+        require self.clock_runs && self.over != stages() && !self.cut_off;
         let is_silent = IsCutOffSilently in FLAWS;
         Self {
             ..self,
@@ -712,9 +724,14 @@ impl State {
         }
     }
 
-    // It is told to, and has all the time it needs.
+    // It stops at some time, and has all the time it needs.
     action stops(self) -> State {
-        any { self.runs(), self.stop() }
+        any {
+            self.runs(),
+            any why: Trigger {
+                self.stop(why)
+            },
+        }
     }
 
     action next(self) -> State {
@@ -746,7 +763,12 @@ impl State {
 
     action stops_late(self) -> State {
         require self.offered.len() * 2 >= ITEMS;
-        any { self.stop(), self.cut() }
+        any {
+            any why: Trigger {
+                self.stop(why)
+            },
+            self.cut(),
+        }
     }
 
     action the_database_answers(self) -> State {
@@ -973,32 +995,18 @@ model a_stop_ends {
     fairness = [weakly_fair(fn(s: State) { s.the_database_answers() })];
 }
 
-// The crawler as it is: when the time for a stop is up, it is dropped, and no counter has what it
-// still had.
-model today {
-    ..room_for_one;
-    const FLAWS = {IsCutOffSilently};
-    invariants = [
-        State::limits_hold,
-        State::no_hash_is_twice,
-        State::counts_agree,
-        State::saved_or_not,
-        State::a_stop_waits_only_for_the_database,
-        State::a_stop_loses_no_torrent,
-    ];
-}
-
-model known_bug_a_cut_loses_hashes_silently {
-    ..today;
-    invariants = [State::a_cut_loses_no_hash_silently];
-    expect = invariant(State::a_cut_loses_no_hash_silently);
+// Even if the database is silent too. Then the time runs out, whoever has stopped the crawler.
+model a_stop_ends_in_time {
+    ..a_stop_ends;
+    next = State::next;
+    fairness = [weakly_fair(fn(s: State) { s.cut() })];
 }
 
 // The crawler before its stop was changed. A stop waited until nodes and peers had answered for
 // every hash, and a torrent that a peer had given waited for the timer of its batch. The process
-// gives a stop 20 seconds. If they were not enough, the torrent was lost.
+// gives a stop 20 seconds. If they were not enough, the torrent was lost, and no counter had it.
 model before {
-    ..today;
+    ..room_for_one;
     const FLAWS = {FinishesEverything, IsCutOffSilently};
     invariants = [
         State::limits_hold,
@@ -1020,6 +1028,20 @@ model before_a_torrent_waited_for_a_timer {
     const BATCH = 2;
     invariants = [State::a_torrent_waits_only_for_the_database];
     expect = invariant(State::a_torrent_waits_only_for_the_database);
+}
+
+model before_a_cut_lost_hashes_silently {
+    ..before;
+    invariants = [State::a_cut_loses_no_hash_silently];
+    expect = invariant(State::a_cut_loses_no_hash_silently);
+}
+
+// If the network or the maintenance ended by itself, the crawler stopped, and nobody told the process
+// before it was over. So a silent database kept such a crawler there for good.
+model before_a_stop_from_inside_had_no_clock {
+    ..a_stop_ends_in_time;
+    const FLAWS = {OnlyASignalStartsTheClock};
+    expect = property(State::a_stop_ends);
 }
 
 model before_a_silent_peer_held_up_the_stop {
@@ -1077,7 +1099,7 @@ model bug_maintenance_waits_for_the_way_back {
 // What the real crawler is checked against below, with more hashes. `spock check` stops at the first
 // state.
 model driven {
-    ..today;
+    ..room_for_one;
     const ITEMS = 7;
     const RESCRAPE = {5};
     const KNOWN = {6};
@@ -1104,11 +1126,6 @@ model busy_with_room_for_two {
     const INFLIGHT = 2;
     const BATCH = 2;
     const PEERS = 2;
-}
-
-model driven_until_a_cut {
-    ..busy;
-    invariants = [State::a_cut_loses_no_hash_silently];
 }
 
 // The real stages under the real supervisor, in memory. Whatever is asked fails as often as not, and a
@@ -1182,13 +1199,6 @@ test busy_crawler_with_room_for_two {
         "batch=2",
         "peers=2"
     ];
-}
-
-// The fault above, in the real crawler.
-test known_bug_a_real_cut_loses_hashes_silently {
-    ..busy_crawler;
-    model = driven_until_a_cut;
-    expect = invariant(State::a_cut_loses_no_hash_silently);
 }
 
 // Broken on purpose.
@@ -1269,6 +1279,40 @@ test bug_the_real_maintenance_waits_for_the_way_back {
         "batch=1",
         "peers=1",
         "bug=maintenance-waits"
+    ];
+    expect = diverges;
+}
+
+// As before: when the time is up, the process drops the crawler as it is.
+test before_the_real_crawler_was_dropped {
+    ..busy_crawler;
+    args = [
+        "items=24",
+        "rescrape=4,9,14,19",
+        "known=7,17",
+        "queue=1",
+        "back=1",
+        "inflight=1",
+        "batch=1",
+        "peers=1",
+        "bug=drops-the-crawler"
+    ];
+    expect = diverges;
+}
+
+// As before: the clock starts only when the process tells the crawler to stop.
+test before_the_real_crawler_waited_for_a_signal {
+    ..busy_crawler;
+    args = [
+        "items=24",
+        "rescrape=4,9,14,19",
+        "known=7,17",
+        "queue=1",
+        "back=1",
+        "inflight=1",
+        "batch=1",
+        "peers=1",
+        "bug=only-a-signal-starts-the-clock"
     ];
     expect = diverges;
 }
