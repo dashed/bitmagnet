@@ -813,8 +813,10 @@ test follow_pg::loop_pg::classified_long_after_the_torrent_was_added            
 test follow_pg::loop_pg::a_deleted_v2_torrent                                         ok
 
 test publish_pg::cases::what_a_command_named_survives_a_power_cut                ok
+test publish_pg::cases::a_rename_that_the_disk_kept_leads_to_whole_files         ok
 test publish_pg::cases::a_command_fails_if_a_sync_or_a_rename_fails              ok
 test publish_pg::cases::a_seal_goes_on_from_a_manifest_that_is_on_disk           ok
+test publish_pg::cases::a_late_delta_goes_on_from_a_seal_that_was_killed         ok
 test publish_pg::cases::a_compaction_replaces_the_segments_too                   ok
 test publish_pg::cases::a_compaction_never_writes_to_files_that_have_a_name      ok
 test publish_pg::cases::a_prune_deletes_nothing_that_a_power_cut_can_name_again  ok
