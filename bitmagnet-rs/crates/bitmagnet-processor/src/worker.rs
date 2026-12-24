@@ -26,7 +26,7 @@
 //!
 //! Only payloads that explicitly request the `default` workflow with all three
 //! attach flags false are ever claimed (see
-//! [`bitmagnet_queue::QueueStore::consume_admitted_process_torrent`]). A claimed
+//! [`ProcessTorrentAdmission::FlagsOff`]). A claimed
 //! job that the Rust kernel still cannot reproduce — for example a sourced
 //! explicit hint without a live resolver, a hint value Go would write back
 //! differently, or an input over the loader's bounds — is abstained

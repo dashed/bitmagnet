@@ -77,7 +77,7 @@ fixed capability.
 The insert runs as its own database statement/transaction. This preserves Go's
 surprising parent/child boundary: child jobs may commit before the parent batch
 job is settled. A parent that runs again then meets its own jobs, skips them, and
-settles as processed. The Rust batch handler must therefore use a pool with at least two connections while `consume_one` retains the parent
+settles as processed. The Rust batch handler must therefore use a pool with at least two connections while the claim retains the parent
 row transaction, and it must materialize children immediately after each page
 instead of assigning every child the same `run_after` at final insertion.
 
