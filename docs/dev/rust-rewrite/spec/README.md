@@ -948,8 +948,8 @@ until the crawler ends. At a second for each that is 4 s, of the 15 that the pro
 
 The crawler also stops by itself, if its network, its maintenance or a stage ends. If a stage does, all
 others are told to end at once: they drop their queues and what they work on, and count it. The same
-happens if a stop is not over after 15 of the 20 seconds that the process has. The crawler starts that
-clock itself, whoever has stopped it. A batch that the database is writing then is counted apart, as
+happens if a stop is not over after 15 of the 20 seconds that the process has, or at a second signal.
+The crawler starts that clock itself, whoever has stopped it. A batch that the database is writing then is counted apart, as
 nobody knows whether it was saved.
 
 The way back makes the pipeline a loop: the maintenance gives the stages hashes, and they give it nodes.
