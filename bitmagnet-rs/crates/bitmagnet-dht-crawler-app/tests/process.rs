@@ -16,7 +16,6 @@ fn start(database: &str, http: SocketAddr, metrics: SocketAddr) -> Running {
             .env("BITMAGNET_POSTGRES_DSN", database)
             .env("BITMAGNET_METRICS_ADDR", metrics.to_string())
             .args(["--expected-goose-version", &NEWEST_MIGRATION.to_string()])
-            .args(["--classifier-queue", "shadow"])
             .args(["--http-server-local-address", &http.to_string()])
             .args(["--dht-server-port", "0"])
             // Nobody answers there.
@@ -29,10 +28,15 @@ fn start(database: &str, http: SocketAddr, metrics: SocketAddr) -> Running {
 #[test]
 fn a_signal_ends_a_crawler_that_waits_for_its_database() {
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    silent.set_nonblocking(true).unwrap();
     let database = format!("postgres://crawler@{}/none", silent.local_addr().unwrap());
     let (http, metrics) = (a_free_address(), a_free_address());
-    let crawler = start(&database, http, metrics);
-    let _connection = silent.accept().unwrap();
+    let mut crawler = start(&database, http, metrics);
+    let mut connection = None;
+    crawler.runs_until("it asks its database", || {
+        connection = silent.accept().ok();
+        connection.is_some()
+    });
     assert_eq!(
         get(metrics, "/metrics").unwrap().0,
         200,

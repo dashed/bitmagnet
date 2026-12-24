@@ -39,8 +39,7 @@ pub async fn crawl(projection: DhtCrawlerAppProjection, start: &mut Start) -> an
         writer_http_router(observability.clone(), pool),
         |stop| {
             supervisor.run(stop.asked(), move || {
-                stop.begin("a part of the crawler has ended");
-                stop.time_is_up()
+                stop.begin("a part of the crawler has ended")
             })
         },
         move |exit| {

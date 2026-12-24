@@ -297,9 +297,10 @@ mod tests {
             .await
             .expect("offline observe-only graph starts");
         let (stop, stop_rx) = oneshot::channel();
-        let run = tokio::spawn(supervisor.run(async move {
+        let stop = async move {
             let _ = stop_rx.await;
-        }));
+        };
+        let run = tokio::spawn(supervisor.run(stop, || {}));
         let mut lifecycle = handle.lifecycle();
         timeout(Duration::from_secs(5), async {
             while lifecycle.changed().await.is_some() {
@@ -391,7 +392,7 @@ mod tests {
 
         timeout(
             Duration::from_secs(5),
-            supervisor.run(std::future::ready(())),
+            supervisor.run(std::future::ready(()), || {}),
         )
         .await
         .expect("observe-only graph stops");
@@ -417,7 +418,7 @@ mod tests {
 
         timeout(
             Duration::from_secs(5),
-            supervisor.run(std::future::ready(())),
+            supervisor.run(std::future::ready(()), || {}),
         )
         .await
         .expect("observe-only graph stops");
