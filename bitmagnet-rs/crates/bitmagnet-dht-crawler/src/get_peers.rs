@@ -1,25 +1,26 @@
 //! Owned execution of the crawler's DHT `get_peers` stage.
 
 use std::future::Future;
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::panic::resume_unwind;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
+#[cfg(test)]
+use bitmagnet_dht::RoutingNode;
 use bitmagnet_dht::{
-    DhtDiscoveryOffer, DhtDiscoverySender, DhtGetPeersReceiver, DhtInfoHashTriageRequest,
-    DhtRuntimeClient, GetPeersResult, Id20, KTable, KTableCommand, KTableHashPeer,
-    KTableNodeOption, RoutingNode,
+    DhtDiscoverySender, DhtGetPeersReceiver, DhtInfoHashTriageRequest, DhtRuntimeClient,
+    GetPeersResult, Id20, KTable, KTableCommand, KTableHashPeer,
 };
-use tokio::task::{JoinError, JoinSet};
 
+use crate::node_query::{
+    Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
+};
 use crate::search::Search;
+use crate::stage::{self, Counter, Ended, HandedOn, Held, Singles, Stage, StageCounts};
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
-const RECURSIVE_FANOUT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Concurrency bound for accepted `get_peers` work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,35 +55,19 @@ pub enum DhtGetPeersWorkerExit {
 }
 
 #[derive(Default)]
-struct DhtGetPeersWorkerStatsInner {
-    dequeued: AtomicU64,
-    queries_started: AtomicU64,
-    tasks_completed: AtomicU64,
-    queries_succeeded: AtomicU64,
-    queries_failed: AtomicU64,
-    queries_stopped: AtomicU64,
-    put_node_commands: AtomicU64,
-    drop_addr_commands: AtomicU64,
-    recursive_nodes: AtomicU64,
-    recursive_nodes_queued: AtomicU64,
-    recursive_nodes_closed_dropped: AtomicU64,
-    recursive_nodes_timed_out_dropped: AtomicU64,
-    responses_without_peers: AtomicU64,
-    responses_with_peers: AtomicU64,
-    peer_values: AtomicU64,
-    put_hash_commands: AtomicU64,
-    meta_info_queued: AtomicU64,
-    meta_info_closed_dropped: AtomicU64,
-    shutdown_queued_dropped: AtomicU64,
-    shutdown_tasks_cancelled: AtomicU64,
-    shutdown_recursive_nodes_dropped: AtomicU64,
-    shutdown_meta_info_dropped: AtomicU64,
+struct AnswerCounts {
+    without_peers: Counter,
+    with_peers: Counter,
+    peer_values: Counter,
+    put_hash_commands: Counter,
 }
 
 /// Cloneable, sender-free view of `get_peers` worker counters.
 #[derive(Clone, Default)]
 pub struct DhtGetPeersWorkerStatsHandle {
-    inner: Arc<DhtGetPeersWorkerStatsInner>,
+    items: Arc<StageCounts>,
+    nodes: Arc<NodeQueryCounts>,
+    answers: Arc<AnswerCounts>,
 }
 
 /// One non-transactional snapshot of monotonic `get_peers` counters.
@@ -152,36 +137,34 @@ impl DhtGetPeersWorkerStatsHandle {
     /// Cross-field conservation is guaranteed only after worker exit.
     #[must_use]
     pub fn snapshot(&self) -> DhtGetPeersWorkerStats {
-        let inner = &self.inner;
+        let Self {
+            items,
+            nodes,
+            answers,
+        } = self;
         DhtGetPeersWorkerStats {
-            dequeued: inner.dequeued.load(Ordering::Relaxed),
-            queries_started: inner.queries_started.load(Ordering::Relaxed),
-            tasks_completed: inner.tasks_completed.load(Ordering::Relaxed),
-            queries_succeeded: inner.queries_succeeded.load(Ordering::Relaxed),
-            queries_failed: inner.queries_failed.load(Ordering::Relaxed),
-            queries_stopped: inner.queries_stopped.load(Ordering::Relaxed),
-            put_node_commands: inner.put_node_commands.load(Ordering::Relaxed),
-            drop_addr_commands: inner.drop_addr_commands.load(Ordering::Relaxed),
-            recursive_nodes: inner.recursive_nodes.load(Ordering::Relaxed),
-            recursive_nodes_queued: inner.recursive_nodes_queued.load(Ordering::Relaxed),
-            recursive_nodes_closed_dropped: inner
-                .recursive_nodes_closed_dropped
-                .load(Ordering::Relaxed),
-            recursive_nodes_timed_out_dropped: inner
-                .recursive_nodes_timed_out_dropped
-                .load(Ordering::Relaxed),
-            responses_without_peers: inner.responses_without_peers.load(Ordering::Relaxed),
-            responses_with_peers: inner.responses_with_peers.load(Ordering::Relaxed),
-            peer_values: inner.peer_values.load(Ordering::Relaxed),
-            put_hash_commands: inner.put_hash_commands.load(Ordering::Relaxed),
-            meta_info_queued: inner.meta_info_queued.load(Ordering::Relaxed),
-            meta_info_closed_dropped: inner.meta_info_closed_dropped.load(Ordering::Relaxed),
-            shutdown_queued_dropped: inner.shutdown_queued_dropped.load(Ordering::Relaxed),
-            shutdown_tasks_cancelled: inner.shutdown_tasks_cancelled.load(Ordering::Relaxed),
-            shutdown_recursive_nodes_dropped: inner
-                .shutdown_recursive_nodes_dropped
-                .load(Ordering::Relaxed),
-            shutdown_meta_info_dropped: inner.shutdown_meta_info_dropped.load(Ordering::Relaxed),
+            dequeued: items.taken.get(),
+            queries_started: nodes.started.get(),
+            tasks_completed: items.worked.get(),
+            queries_succeeded: nodes.succeeded.get(),
+            queries_failed: nodes.failed.get(),
+            queries_stopped: nodes.stopped.get(),
+            put_node_commands: nodes.put_node_commands.get(),
+            drop_addr_commands: nodes.drop_addr_commands.get(),
+            recursive_nodes: nodes.nodes.get(),
+            recursive_nodes_queued: nodes.nodes_queued.get(),
+            recursive_nodes_closed_dropped: nodes.nodes_closed_dropped.get(),
+            recursive_nodes_timed_out_dropped: nodes.nodes_timed_out.get(),
+            responses_without_peers: answers.without_peers.get(),
+            responses_with_peers: answers.with_peers.get(),
+            peer_values: answers.peer_values.get(),
+            put_hash_commands: answers.put_hash_commands.get(),
+            meta_info_queued: items.handed_on.get(),
+            meta_info_closed_dropped: items.refused.get(),
+            shutdown_queued_dropped: items.queue_dropped.get(),
+            shutdown_tasks_cancelled: items.dropped.get(),
+            shutdown_recursive_nodes_dropped: nodes.nodes_task_dropped.get(),
+            shutdown_meta_info_dropped: items.results_dropped.get(),
         }
     }
 }
@@ -271,18 +254,12 @@ impl DhtGetPeersWorker {
         F: Future<Output = ()>,
     {
         let client = self.client.clone();
+        let question: Question<GetPeersResult> = Box::new(move |node, info_hash| {
+            let client = client.clone();
+            Box::pin(async move { client.get_peers(node, info_hash).await.ok() })
+        });
         self.core
-            .run_with(
-                shutdown,
-                move |remote, info_hash| {
-                    let client = client.clone();
-                    async move { client.get_peers(remote, info_hash).await }
-                },
-                || tokio::time::Instant::now() + RECURSIVE_FANOUT_TIMEOUT,
-                |_, _| std::future::ready(()),
-                |_| std::future::ready(()),
-                |_| {},
-            )
+            .run(shutdown, question, Probes::default(), None)
             .await
     }
 }
@@ -294,20 +271,13 @@ pub(super) struct DhtGetPeersWorkerCore {
     discovery: DhtDiscoverySender,
     max_inflight: NonZeroUsize,
     search: Search,
-    tasks: JoinSet<()>,
     stats: DhtGetPeersWorkerStatsHandle,
-    abandoned_recursive_nodes: Arc<AtomicUsize>,
-    abandoned_meta_info_requests: Arc<AtomicUsize>,
-    shutdown_in_progress: Arc<AtomicBool>,
 }
 
-impl DhtGetPeersWorkerCore {
-    #[cfg(test)]
-    pub(super) fn searching(mut self, search: Search) -> Self {
-        self.search = search;
-        self
-    }
+/// Where the tests hold up a result before it is handed on.
+type BeforeHandOn = Box<dyn Fn(DhtMetaInfoRequest) -> BoxFuture<()> + Send + Sync>;
 
+impl DhtGetPeersWorkerCore {
     pub(super) fn new(
         input: DhtGetPeersReceiver,
         table: KTable,
@@ -323,15 +293,18 @@ impl DhtGetPeersWorkerCore {
             discovery,
             max_inflight,
             search: Search::without_end(),
-            tasks: JoinSet::new(),
             stats,
-            abandoned_recursive_nodes: Arc::new(AtomicUsize::new(0)),
-            abandoned_meta_info_requests: Arc::new(AtomicUsize::new(0)),
-            shutdown_in_progress: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
+    pub(super) fn searching(mut self, search: Search) -> Self {
+        self.search = search;
+        self
+    }
+
+    /// The stage with a question of the test's own, and points to hold it up.
+    #[cfg(test)]
     pub(super) async fn run_with<F, Q, QF, E, FD, BR, BRF, BM, BMF, OC>(
         &mut self,
         shutdown: F,
@@ -353,393 +326,136 @@ impl DhtGetPeersWorkerCore {
         BMF: Future<Output = ()> + Send + 'static,
         OC: Fn(&KTableCommand) + Clone + Send + Sync + 'static,
     {
-        tokio::pin!(shutdown);
-        let mut input_closed = false;
-
-        loop {
-            if input_closed && self.tasks.is_empty() {
-                return DhtGetPeersWorkerExit::InputClosed;
-            }
-
-            enum Event {
-                Shutdown,
-                Joined(Result<(), JoinError>),
-                Input(Option<DhtInfoHashTriageRequest>),
-            }
-
-            let event = tokio::select! {
-                biased;
-                () = &mut shutdown => Event::Shutdown,
-                joined = self.tasks.join_next(), if !self.tasks.is_empty() => {
-                    Event::Joined(joined.expect("guarded get-peers task remains present"))
-                }
-                request = self.input.recv(),
-                    if !input_closed && self.tasks.len() < self.max_inflight.get() =>
-                {
-                    Event::Input(request)
-                }
-            };
-
-            match event {
-                Event::Shutdown => return self.finish_shutdown().await,
-                Event::Joined(Ok(())) => {}
-                Event::Joined(Err(error)) => self.finish_abnormal_join(error).await,
-                Event::Input(Some(request)) => {
-                    increment_saturating(&self.stats.inner.dequeued);
-                    let table = self.table.clone();
-                    let meta_info = self.meta_info.clone();
-                    let discovery = self.discovery.clone();
-                    let stats = self.stats.clone();
-                    let query = query.clone();
-                    let search = self.search.clone();
-                    let fanout_deadline = fanout_deadline.clone();
-                    let before_recursive_reserve = before_recursive_reserve.clone();
-                    let before_meta_info_send = before_meta_info_send.clone();
-                    let observe_command = observe_command.clone();
-                    let abandoned_recursive_nodes = Arc::clone(&self.abandoned_recursive_nodes);
-                    let abandoned_meta_info_requests =
-                        Arc::clone(&self.abandoned_meta_info_requests);
-                    let shutdown_in_progress = Arc::clone(&self.shutdown_in_progress);
-                    self.tasks.spawn(async move {
-                        finish_get_peers_work(
-                            request,
-                            &table,
-                            &meta_info,
-                            &discovery,
-                            &stats,
-                            abandoned_recursive_nodes,
-                            abandoned_meta_info_requests,
-                            shutdown_in_progress,
-                            &search,
-                            query,
-                            fanout_deadline,
-                            before_recursive_reserve,
-                            before_meta_info_send,
-                            observe_command,
-                        )
-                        .await;
-                    });
-                }
-                Event::Input(None) => input_closed = true,
-            }
-        }
+        let question: Question<GetPeersResult> = Box::new(move |node, info_hash| {
+            let answer = query(node, info_hash);
+            Box::pin(async move { answer.await.ok() })
+        });
+        let probes = Probes {
+            way_back_deadline: Some(Box::new(fanout_deadline)),
+            before_way_back: Some(Box::new(move |index, node| {
+                Box::pin(before_recursive_reserve(index, node))
+            })),
+            told_table: Some(Box::new(observe_command)),
+        };
+        let before_hand_on: BeforeHandOn =
+            Box::new(move |request| Box::pin(before_meta_info_send(request)));
+        self.run(shutdown, question, probes, Some(before_hand_on))
+            .await
     }
 
-    async fn finish_shutdown(&mut self) -> DhtGetPeersWorkerExit {
-        self.input.close();
-        let mut queued_dropped = 0usize;
-        while self.input.try_recv().is_ok() {
-            queued_dropped = queued_dropped.saturating_add(1);
+    async fn run(
+        &mut self,
+        time_is_up: impl Future<Output = ()>,
+        question: Question<GetPeersResult>,
+        probes: Probes,
+        before_hand_on: Option<BeforeHandOn>,
+    ) -> DhtGetPeersWorkerExit {
+        let stage = GetPeersStage {
+            node: NodeQuery {
+                question,
+                search: self.search.clone(),
+                table: self.table.clone(),
+                way_back: self.discovery.clone(),
+                counts: Arc::clone(&self.stats.nodes),
+                probes,
+            },
+            meta_info: self.meta_info.clone(),
+            before_hand_on,
+            answers: Arc::clone(&self.stats.answers),
+        };
+        let counts = &self.stats.items;
+        let nodes = &self.stats.nodes;
+        match stage::run(
+            stage,
+            &mut self.input,
+            Singles,
+            self.max_inflight,
+            counts,
+            time_is_up,
+        )
+        .await
+        {
+            Ended::Done => DhtGetPeersWorkerExit::InputClosed,
+            Ended::TimeIsUp => DhtGetPeersWorkerExit::Shutdown {
+                queued_dropped: counts.queue_dropped.as_usize(),
+                tasks_cancelled: counts.dropped.as_usize(),
+                recursive_nodes_dropped: nodes.nodes_task_dropped.as_usize(),
+                meta_info_requests_dropped: counts.results_dropped.as_usize(),
+            },
         }
-        add_saturating(&self.stats.inner.shutdown_queued_dropped, queued_dropped);
-
-        self.shutdown_in_progress.store(true, Ordering::SeqCst);
-        self.tasks.abort_all();
-        let mut tasks_cancelled = 0usize;
-        let mut first_panic = None;
-        while let Some(joined) = self.tasks.join_next().await {
-            match joined {
-                Ok(()) => {}
-                Err(error) if error.is_cancelled() => {
-                    tasks_cancelled = tasks_cancelled.saturating_add(1);
-                }
-                Err(error) if error.is_panic() => {
-                    if first_panic.is_none() {
-                        first_panic = Some(error.into_panic());
-                    }
-                }
-                Err(error) => panic!("unexpected get-peers task join error: {error}"),
-            }
-        }
-        add_saturating(&self.stats.inner.shutdown_tasks_cancelled, tasks_cancelled);
-        let recursive_nodes_dropped = self.abandoned_recursive_nodes.load(Ordering::Relaxed);
-        let meta_info_requests_dropped = self.abandoned_meta_info_requests.load(Ordering::Relaxed);
-        if let Some(payload) = first_panic {
-            resume_unwind(payload);
-        }
-        DhtGetPeersWorkerExit::Shutdown {
-            queued_dropped,
-            tasks_cancelled,
-            recursive_nodes_dropped,
-            meta_info_requests_dropped,
-        }
-    }
-
-    async fn finish_abnormal_join(&mut self, error: JoinError) -> ! {
-        let panic_payload = error.is_panic().then(|| error.into_panic());
-        self.tasks.abort_all();
-        while self.tasks.join_next().await.is_some() {}
-        if let Some(payload) = panic_payload {
-            resume_unwind(payload);
-        }
-        panic!("get-peers task was cancelled outside worker cleanup")
     }
 }
 
-impl Drop for DhtGetPeersWorkerCore {
-    fn drop(&mut self) {
-        self.input.close();
-        self.tasks.abort_all();
-    }
+struct GetPeersStage {
+    node: NodeQuery<GetPeersResult>,
+    meta_info: DhtRequestMetaInfoInput,
+    before_hand_on: Option<BeforeHandOn>,
+    answers: Arc<AnswerCounts>,
 }
 
-struct RecursiveFanoutGuard {
-    remaining: usize,
-    stats: DhtGetPeersWorkerStatsHandle,
-    abandoned: Arc<AtomicUsize>,
-    shutdown_in_progress: Arc<AtomicBool>,
-}
+impl Stage for GetPeersStage {
+    type Input = DhtInfoHashTriageRequest;
+    type Found = DhtMetaInfoRequest;
 
-impl RecursiveFanoutGuard {
-    fn queued_one(&mut self) {
-        self.remaining = self.remaining.saturating_sub(1);
-        increment_saturating(&self.stats.inner.recursive_nodes_queued);
-    }
-
-    fn receiver_closed(&mut self) {
-        add_saturating(
-            &self.stats.inner.recursive_nodes_closed_dropped,
-            self.remaining,
-        );
-        self.remaining = 0;
-    }
-
-    fn timed_out(&mut self) {
-        add_saturating(
-            &self.stats.inner.recursive_nodes_timed_out_dropped,
-            self.remaining,
-        );
-        self.remaining = 0;
-    }
-}
-
-impl Drop for RecursiveFanoutGuard {
-    fn drop(&mut self) {
-        if self.remaining == 0 || !self.shutdown_in_progress.load(Ordering::SeqCst) {
-            return;
+    async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+        let GetPeersResult { nodes, values, .. } = match self.node.ask(&request).await {
+            Asked::Answer(answer) => answer,
+            Asked::NoAnswer => return Some(()),
+            Asked::Stopped => return None,
+        };
+        if values.is_empty() {
+            self.answers.without_peers.one();
+            self.node.send_back(nodes).await;
+            return Some(());
         }
-        add_saturating(
-            &self.stats.inner.shutdown_recursive_nodes_dropped,
-            self.remaining,
-        );
-        add_saturating_usize(&self.abandoned, self.remaining);
-    }
-}
-
-struct MetaInfoGuard {
-    remaining: usize,
-    stats: DhtGetPeersWorkerStatsHandle,
-    abandoned: Arc<AtomicUsize>,
-    shutdown_in_progress: Arc<AtomicBool>,
-}
-
-impl MetaInfoGuard {
-    fn queued(&mut self) {
-        self.remaining = 0;
-        increment_saturating(&self.stats.inner.meta_info_queued);
+        self.answers.with_peers.one();
+        self.answers.peer_values.add(values.len());
+        let peers = values.iter().map(|&addr| KTableHashPeer { addr }).collect();
+        held.found(DhtMetaInfoRequest {
+            info_hash: request.info_hash,
+            source_node_addr: request.source_node_addr,
+            peers: values,
+        });
+        self.node.send_back(nodes).await;
+        self.node.tell_table(KTableCommand::PutHash {
+            id: request.info_hash,
+            peers,
+        });
+        self.answers.put_hash_commands.one();
+        Some(())
     }
 
-    fn receiver_closed(&mut self) {
-        self.remaining = 0;
-        increment_saturating(&self.stats.inner.meta_info_closed_dropped);
-    }
-}
-
-impl Drop for MetaInfoGuard {
-    fn drop(&mut self) {
-        if self.remaining == 0 || !self.shutdown_in_progress.load(Ordering::SeqCst) {
-            return;
+    async fn hand_on(&self, request: Self::Found) -> HandedOn {
+        if let Some(before) = &self.before_hand_on {
+            before(request.clone()).await;
         }
-        add_saturating(&self.stats.inner.shutdown_meta_info_dropped, self.remaining);
-        add_saturating_usize(&self.abandoned, self.remaining);
+        self.meta_info.send(request).await.into()
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn finish_get_peers_work<Q, QF, E, FD, BR, BRF, BM, BMF, OC>(
-    request: DhtInfoHashTriageRequest,
-    table: &KTable,
-    meta_info: &DhtRequestMetaInfoInput,
-    discovery: &DhtDiscoverySender,
-    stats: &DhtGetPeersWorkerStatsHandle,
-    abandoned_recursive_nodes: Arc<AtomicUsize>,
-    abandoned_meta_info_requests: Arc<AtomicUsize>,
-    shutdown_in_progress: Arc<AtomicBool>,
-    search: &Search,
-    query: Q,
-    fanout_deadline: FD,
-    before_recursive_reserve: BR,
-    before_meta_info_send: BM,
-    observe_command: OC,
-) where
-    Q: Fn(SocketAddr, Id20) -> QF,
-    QF: Future<Output = Result<GetPeersResult, E>>,
-    FD: Fn() -> tokio::time::Instant,
-    BR: Fn(usize, RoutingNode) -> BRF,
-    BRF: Future<Output = ()>,
-    BM: Fn(DhtMetaInfoRequest) -> BMF,
-    BMF: Future<Output = ()>,
-    OC: Fn(&KTableCommand),
-{
-    increment_saturating(&stats.inner.queries_started);
-    let question = query(request.source_node_addr, request.info_hash);
-    let Some(answer) = search.ask(question).await else {
-        increment_saturating(&stats.inner.queries_stopped);
-        return;
-    };
-    let GetPeersResult { id, values, nodes } = match answer {
-        Ok(result) => {
-            increment_saturating(&stats.inner.queries_succeeded);
-            result
-        }
-        Err(_) => {
-            increment_saturating(&stats.inner.queries_failed);
-            let command = KTableCommand::DropAddr {
-                addr: request.source_node_addr,
-            };
-            table.batch_command(std::slice::from_ref(&command));
-            increment_saturating(&stats.inner.drop_addr_commands);
-            observe_command(&command);
-            increment_saturating(&stats.inner.tasks_completed);
-            return;
-        }
-    };
-
-    if values.is_empty() {
-        increment_saturating(&stats.inner.responses_without_peers);
-    } else {
-        increment_saturating(&stats.inner.responses_with_peers);
-        add_saturating(&stats.inner.peer_values, values.len());
+impl NodeAnswer for GetPeersResult {
+    fn id(&self) -> Id20 {
+        self.id
     }
-
-    let put_node = KTableCommand::PutNode {
-        node: RoutingNode {
-            id,
-            addr: request.source_node_addr,
-        },
-        options: vec![KTableNodeOption::Responded],
-    };
-    table.batch_command(std::slice::from_ref(&put_node));
-    increment_saturating(&stats.inner.put_node_commands);
-    observe_command(&put_node);
-
-    add_saturating(&stats.inner.recursive_nodes, nodes.len());
-    let mut fanout = RecursiveFanoutGuard {
-        remaining: nodes.len(),
-        stats: stats.clone(),
-        abandoned: abandoned_recursive_nodes,
-        shutdown_in_progress: Arc::clone(&shutdown_in_progress),
-    };
-    let mut meta_guard = (!values.is_empty()).then(|| MetaInfoGuard {
-        remaining: 1,
-        stats: stats.clone(),
-        abandoned: abandoned_meta_info_requests,
-        shutdown_in_progress,
-    });
-
-    if !nodes.is_empty() {
-        let deadline = fanout_deadline();
-        for (index, node) in nodes.into_iter().enumerate() {
-            let reserve = async {
-                before_recursive_reserve(index, node).await;
-                discovery.reserve().await
-            };
-            let permit = tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(deadline) => {
-                    fanout.timed_out();
-                    break;
-                }
-                permit = reserve => match permit {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        fanout.receiver_closed();
-                        break;
-                    }
-                }
-            };
-            match permit.deliver(node) {
-                DhtDiscoveryOffer::Queued => fanout.queued_one(),
-                DhtDiscoveryOffer::ReceiverClosed => {
-                    fanout.receiver_closed();
-                    break;
-                }
-                DhtDiscoveryOffer::FullDropped => {
-                    unreachable!("a reserved discovery permit cannot be capacity-dropped")
-                }
-            }
-        }
-    }
-
-    if values.is_empty() {
-        increment_saturating(&stats.inner.tasks_completed);
-        return;
-    }
-
-    let put_hash = KTableCommand::PutHash {
-        id: request.info_hash,
-        peers: values
-            .iter()
-            .copied()
-            .map(|addr| KTableHashPeer { addr })
-            .collect(),
-    };
-    table.batch_command(std::slice::from_ref(&put_hash));
-    increment_saturating(&stats.inner.put_hash_commands);
-    observe_command(&put_hash);
-
-    let meta_request = DhtMetaInfoRequest {
-        info_hash: request.info_hash,
-        source_node_addr: request.source_node_addr,
-        peers: values,
-    };
-    before_meta_info_send(meta_request.clone()).await;
-    if meta_info.send(meta_request).await.is_ok() {
-        meta_guard
-            .as_mut()
-            .expect("nonempty values create a metainfo guard")
-            .queued();
-    } else {
-        meta_guard
-            .as_mut()
-            .expect("nonempty values create a metainfo guard")
-            .receiver_closed();
-    }
-    increment_saturating(&stats.inner.tasks_completed);
-}
-
-fn increment_saturating(counter: &AtomicU64) {
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(1))
-    });
-}
-
-fn add_saturating(counter: &AtomicU64, amount: usize) {
-    let amount = u64::try_from(amount).unwrap_or(u64::MAX);
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(amount))
-    });
-}
-
-fn add_saturating_usize(counter: &AtomicUsize, amount: usize) {
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(amount))
-    });
 }
 
 #[cfg(test)]
 mod tests {
     use std::future::{pending, ready};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6};
-    use std::sync::atomic::{AtomicUsize as TestAtomicUsize, Ordering as TestOrdering};
+    use std::sync::atomic::{
+        AtomicBool, AtomicUsize as TestAtomicUsize, Ordering, Ordering as TestOrdering,
+    };
     use std::sync::Mutex;
 
     use bitmagnet_dht::{
         dht_discovery_channel, dht_get_peers_channel, DhtDiscoveryReceiver, DhtGetPeersInput,
+        KTableNodeOption,
     };
     use tokio::sync::{oneshot, Semaphore};
 
     use super::*;
+    use crate::node_query::WAY_BACK_TIMEOUT as RECURSIVE_FANOUT_TIMEOUT;
     use crate::{
         dht_request_meta_info_channel, DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver,
     };
@@ -844,17 +560,6 @@ mod tests {
         assert_send_sync::<DhtGetPeersWorkerExit>();
         assert_send_sync::<DhtGetPeersWorkerStats>();
         assert_send_sync::<DhtGetPeersWorkerStatsHandle>();
-
-        let stats = DhtGetPeersWorkerStatsHandle::default();
-        stats.inner.dequeued.store(u64::MAX, Ordering::Relaxed);
-        stats
-            .inner
-            .shutdown_recursive_nodes_dropped
-            .store(u64::MAX - 1, Ordering::Relaxed);
-        increment_saturating(&stats.inner.dequeued);
-        add_saturating(&stats.inner.shutdown_recursive_nodes_dropped, usize::MAX);
-        assert_eq!(stats.snapshot().dequeued, u64::MAX);
-        assert_eq!(stats.snapshot().shutdown_recursive_nodes_dropped, u64::MAX);
     }
 
     #[tokio::test]
@@ -1438,6 +1143,8 @@ mod tests {
             DhtGetPeersWorkerStats {
                 dequeued: 2,
                 queries_started: 2,
+                // The sibling. The request that the panic was about is in no counter.
+                shutdown_tasks_cancelled: 1,
                 ..DhtGetPeersWorkerStats::default()
             }
         );
@@ -1536,7 +1243,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_active_run_aborts_child_and_closes_input_without_terminal_stats() {
+    async fn dropping_active_run_aborts_child_closes_input_and_counts() {
         struct DropSignal(Arc<AtomicBool>);
         impl Drop for DropSignal {
             fn drop(&mut self) {
@@ -1580,7 +1287,7 @@ mod tests {
         let later = request(134);
         assert_eq!(input.send(later).await.unwrap_err().into_request(), later);
         assert_eq!(stats.snapshot().queries_started, 1);
-        assert_eq!(stats.snapshot().shutdown_tasks_cancelled, 0);
+        assert_eq!(stats.snapshot().shutdown_tasks_cancelled, 1);
     }
 
     #[tokio::test]

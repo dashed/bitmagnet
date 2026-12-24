@@ -5,16 +5,14 @@ use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::panic::resume_unwind;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bitmagnet_dht::Id20;
 use bitmagnet_metainfo::{check_default_banning, Info, ParsedInfo};
-use tokio::task::{JoinError, JoinSet};
 
 use crate::search::Search;
+use crate::stage::{self, Counter, Ended, HandedOn, Held, Singles, Stage, StageCounts};
 use crate::{
     DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtRequestMetaInfoReceiver,
@@ -88,6 +86,7 @@ impl DhtMetaInfoRequestFailures {
         Self { errors }
     }
 
+    #[cfg(test)]
     pub(super) fn errors(&self) -> &[RequestMetaInfoCollaboratorError] {
         &self.errors
     }
@@ -137,39 +136,34 @@ pub enum DhtRequestMetaInfoWorkerExit {
     },
 }
 
+/// What became of the peers, and of the torrents that they gave.
 #[derive(Default)]
-struct DhtRequestMetaInfoWorkerStatsInner {
-    dequeued: AtomicU64,
-    tasks_completed: AtomicU64,
-    peer_occurrences: AtomicU64,
-    request_attempts_started: AtomicU64,
-    request_attempts_failed: AtomicU64,
-    request_attempts_succeeded: AtomicU64,
-    peer_occurrences_skipped: AtomicU64,
-    empty_peers_dropped: AtomicU64,
-    all_peers_failed: AtomicU64,
-    stopped: AtomicU64,
-    stopped_peer_occurrences: AtomicU64,
-    stopped_request_attempts: AtomicU64,
-    allowed: AtomicU64,
-    banned: AtomicU64,
-    block_calls_started: AtomicU64,
-    block_succeeded: AtomicU64,
-    block_failed_ignored: AtomicU64,
-    persist_queued: AtomicU64,
-    persist_closed_dropped: AtomicU64,
-    shutdown_queued_dropped: AtomicU64,
-    shutdown_tasks_cancelled: AtomicU64,
-    shutdown_peer_occurrences_dropped: AtomicU64,
-    shutdown_request_attempts_cancelled: AtomicU64,
-    shutdown_block_calls_cancelled: AtomicU64,
-    shutdown_persist_requests_dropped: AtomicU64,
+struct PeerCounts {
+    peers: Counter,
+    attempts: Counter,
+    failed: Counter,
+    succeeded: Counter,
+    /// The peers after the first that gave the torrent.
+    skipped: Counter,
+    /// The peers of what was given up, and the attempts that ran then.
+    stopped: Counter,
+    stopped_attempts: Counter,
+    dropped: Counter,
+    dropped_attempts: Counter,
+    /// Requests without a peer.
+    empty: Counter,
+    all_failed: Counter,
+    banned: Counter,
+    blocks: Counter,
+    blocked: Counter,
+    not_blocked: Counter,
 }
 
 /// Cloneable, sender-free view of metainfo-request worker counters.
 #[derive(Clone, Default)]
 pub struct DhtRequestMetaInfoWorkerStatsHandle {
-    inner: Arc<DhtRequestMetaInfoWorkerStatsInner>,
+    items: Arc<StageCounts>,
+    peers: Arc<PeerCounts>,
 }
 
 /// One independently read snapshot of saturating metainfo-request counters.
@@ -204,7 +198,9 @@ pub struct DhtRequestMetaInfoWorkerStatsHandle {
 pub struct DhtRequestMetaInfoWorkerStats {
     pub dequeued: u64,
     pub tasks_completed: u64,
-    /// Ordered input peer occurrences, including duplicates.
+    /// Ordered input peer occurrences, including duplicates. They count from when the
+    /// work on their request begins. If a stop drops a request between that and
+    /// `dequeued`, it is in `shutdown_tasks_cancelled`, and its peers are in no counter.
     pub peer_occurrences: u64,
     pub request_attempts_started: u64,
     pub request_attempts_failed: u64,
@@ -239,41 +235,33 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
     /// Read each counter independently. Conservation is terminal-only.
     #[must_use]
     pub fn snapshot(&self) -> DhtRequestMetaInfoWorkerStats {
-        let inner = &self.inner;
+        let Self { items, peers } = self;
         DhtRequestMetaInfoWorkerStats {
-            dequeued: inner.dequeued.load(Ordering::Relaxed),
-            tasks_completed: inner.tasks_completed.load(Ordering::Relaxed),
-            peer_occurrences: inner.peer_occurrences.load(Ordering::Relaxed),
-            request_attempts_started: inner.request_attempts_started.load(Ordering::Relaxed),
-            request_attempts_failed: inner.request_attempts_failed.load(Ordering::Relaxed),
-            request_attempts_succeeded: inner.request_attempts_succeeded.load(Ordering::Relaxed),
-            peer_occurrences_skipped: inner.peer_occurrences_skipped.load(Ordering::Relaxed),
-            empty_peers_dropped: inner.empty_peers_dropped.load(Ordering::Relaxed),
-            all_peers_failed: inner.all_peers_failed.load(Ordering::Relaxed),
-            stopped: inner.stopped.load(Ordering::Relaxed),
-            stopped_peer_occurrences: inner.stopped_peer_occurrences.load(Ordering::Relaxed),
-            stopped_request_attempts: inner.stopped_request_attempts.load(Ordering::Relaxed),
-            allowed: inner.allowed.load(Ordering::Relaxed),
-            banned: inner.banned.load(Ordering::Relaxed),
-            block_calls_started: inner.block_calls_started.load(Ordering::Relaxed),
-            block_succeeded: inner.block_succeeded.load(Ordering::Relaxed),
-            block_failed_ignored: inner.block_failed_ignored.load(Ordering::Relaxed),
-            persist_queued: inner.persist_queued.load(Ordering::Relaxed),
-            persist_closed_dropped: inner.persist_closed_dropped.load(Ordering::Relaxed),
-            shutdown_queued_dropped: inner.shutdown_queued_dropped.load(Ordering::Relaxed),
-            shutdown_tasks_cancelled: inner.shutdown_tasks_cancelled.load(Ordering::Relaxed),
-            shutdown_peer_occurrences_dropped: inner
-                .shutdown_peer_occurrences_dropped
-                .load(Ordering::Relaxed),
-            shutdown_request_attempts_cancelled: inner
-                .shutdown_request_attempts_cancelled
-                .load(Ordering::Relaxed),
-            shutdown_block_calls_cancelled: inner
-                .shutdown_block_calls_cancelled
-                .load(Ordering::Relaxed),
-            shutdown_persist_requests_dropped: inner
-                .shutdown_persist_requests_dropped
-                .load(Ordering::Relaxed),
+            dequeued: items.taken.get(),
+            tasks_completed: items.worked.get(),
+            peer_occurrences: peers.peers.get(),
+            request_attempts_started: peers.attempts.get(),
+            request_attempts_failed: peers.failed.get(),
+            request_attempts_succeeded: peers.succeeded.get(),
+            peer_occurrences_skipped: peers.skipped.get(),
+            empty_peers_dropped: peers.empty.get(),
+            all_peers_failed: peers.all_failed.get(),
+            stopped: items.gave_up.get(),
+            stopped_peer_occurrences: peers.stopped.get(),
+            stopped_request_attempts: peers.stopped_attempts.get(),
+            allowed: items.handed_on.get().saturating_add(items.refused.get()),
+            banned: peers.banned.get(),
+            block_calls_started: peers.blocks.get(),
+            block_succeeded: peers.blocked.get(),
+            block_failed_ignored: peers.not_blocked.get(),
+            persist_queued: items.handed_on.get(),
+            persist_closed_dropped: items.refused.get(),
+            shutdown_queued_dropped: items.queue_dropped.get(),
+            shutdown_tasks_cancelled: items.dropped.get().saturating_add(items.unsure.get()),
+            shutdown_peer_occurrences_dropped: peers.dropped.get(),
+            shutdown_request_attempts_cancelled: peers.dropped_attempts.get(),
+            shutdown_block_calls_cancelled: items.acts_dropped.get(),
+            shutdown_persist_requests_dropped: items.results_dropped.get(),
         }
     }
 }
@@ -295,13 +283,7 @@ pub struct DhtRequestMetaInfoWorker {
     blocker: Arc<dyn DhtInfoHashBlocker>,
     config: DhtRequestMetaInfoWorkerConfig,
     search: Search,
-    tasks: JoinSet<()>,
     stats: DhtRequestMetaInfoWorkerStatsHandle,
-    shutdown_in_progress: Arc<AtomicBool>,
-    abandoned_peers: Arc<AtomicUsize>,
-    abandoned_requests: Arc<AtomicUsize>,
-    abandoned_blocks: Arc<AtomicUsize>,
-    abandoned_persists: Arc<AtomicUsize>,
 }
 
 impl DhtRequestMetaInfoWorker {
@@ -357,13 +339,7 @@ impl DhtRequestMetaInfoWorker {
                 blocker,
                 config,
                 search: Search::without_end(),
-                tasks: JoinSet::new(),
                 stats: stats.clone(),
-                shutdown_in_progress: Arc::new(AtomicBool::new(false)),
-                abandoned_peers: Arc::new(AtomicUsize::new(0)),
-                abandoned_requests: Arc::new(AtomicUsize::new(0)),
-                abandoned_blocks: Arc::new(AtomicUsize::new(0)),
-                abandoned_persists: Arc::new(AtomicUsize::new(0)),
             },
             stats,
         )
@@ -384,148 +360,93 @@ impl DhtRequestMetaInfoWorker {
     where
         F: Future<Output = ()>,
     {
-        tokio::pin!(shutdown);
-        let mut input_closed = false;
-
-        loop {
-            if input_closed && self.tasks.is_empty() {
-                return DhtRequestMetaInfoWorkerExit::InputClosed;
-            }
-
-            enum Event {
-                Shutdown,
-                Joined(Result<(), JoinError>),
-                Input(Option<DhtMetaInfoRequest>),
-            }
-
-            let event = tokio::select! {
-                biased;
-                () = &mut shutdown => Event::Shutdown,
-                joined = self.tasks.join_next(), if !self.tasks.is_empty() => {
-                    Event::Joined(joined.expect("guarded metainfo-request task remains present"))
-                }
-                request = self.input.recv(),
-                    if !input_closed && self.tasks.len() < self.config.max_inflight.get() =>
-                {
-                    Event::Input(request)
-                }
-            };
-
-            match event {
-                Event::Shutdown => return self.finish_shutdown().await,
-                Event::Joined(Ok(())) => {}
-                Event::Joined(Err(error)) => self.finish_abnormal_join(error).await,
-                Event::Input(Some(request)) => self.spawn_request(request),
-                Event::Input(None) => input_closed = true,
-            }
-        }
-    }
-
-    fn spawn_request(&mut self, request: DhtMetaInfoRequest) {
-        increment_saturating(&self.stats.inner.dequeued);
-        add_saturating(&self.stats.inner.peer_occurrences, request.peers.len());
-        let guard = TaskGuard {
-            remaining_peers: request.peers.len(),
-            request_inflight: false,
-            block_inflight: false,
-            persist_inflight: false,
-            completed: false,
-            stats: self.stats.clone(),
-            shutdown_in_progress: Arc::clone(&self.shutdown_in_progress),
-            abandoned_peers: Arc::clone(&self.abandoned_peers),
-            abandoned_requests: Arc::clone(&self.abandoned_requests),
-            abandoned_blocks: Arc::clone(&self.abandoned_blocks),
-            abandoned_persists: Arc::clone(&self.abandoned_persists),
+        let stage = MetaInfoStage {
+            persist_torrent: self.persist_torrent.clone(),
+            requester: Arc::clone(&self.requester),
+            checker: Arc::clone(&self.checker),
+            blocker: Arc::clone(&self.blocker),
+            search: self.search.clone(),
+            peers: Arc::clone(&self.stats.peers),
         };
-        let requester = Arc::clone(&self.requester);
-        let checker = Arc::clone(&self.checker);
-        let blocker = Arc::clone(&self.blocker);
-        let persist_torrent = self.persist_torrent.clone();
-        self.tasks.spawn(finish_request_meta_info_work(
-            self.search.clone(),
-            request,
-            persist_torrent,
-            requester,
-            checker,
-            blocker,
-            guard,
-        ));
-    }
-
-    async fn finish_shutdown(&mut self) -> DhtRequestMetaInfoWorkerExit {
-        self.input.close();
-        let mut queued_dropped = 0usize;
-        while self.input.try_recv().is_ok() {
-            queued_dropped = queued_dropped.saturating_add(1);
+        let at_once = self.config.max_inflight;
+        let (items, peers) = (&self.stats.items, &self.stats.peers);
+        match stage::run(stage, &mut self.input, Singles, at_once, items, shutdown).await {
+            Ended::Done => DhtRequestMetaInfoWorkerExit::InputClosed,
+            Ended::TimeIsUp => DhtRequestMetaInfoWorkerExit::Shutdown {
+                queued_dropped: items.queue_dropped.as_usize(),
+                tasks_cancelled: items
+                    .dropped
+                    .as_usize()
+                    .saturating_add(items.unsure.as_usize()),
+                peer_occurrences_dropped: peers.dropped.as_usize(),
+                request_attempts_cancelled: peers.dropped_attempts.as_usize(),
+                block_calls_cancelled: items.acts_dropped.as_usize(),
+                persist_requests_dropped: items.results_dropped.as_usize(),
+            },
         }
-        add_saturating(&self.stats.inner.shutdown_queued_dropped, queued_dropped);
+    }
+}
 
-        self.shutdown_in_progress.store(true, Ordering::SeqCst);
-        self.tasks.abort_all();
-        let mut tasks_cancelled = 0usize;
-        let mut first_panic = None;
-        while let Some(joined) = self.tasks.join_next().await {
-            match joined {
-                Ok(()) => {}
-                Err(error) if error.is_cancelled() => {
-                    tasks_cancelled = tasks_cancelled.saturating_add(1);
-                }
-                Err(error) if error.is_panic() => {
-                    if first_panic.is_none() {
-                        first_panic = Some(error.into_panic());
-                    }
-                }
-                Err(error) => panic!("unexpected metainfo-request task join error: {error}"),
+struct MetaInfoStage {
+    persist_torrent: DhtPersistTorrentInput,
+    requester: Arc<dyn DhtMetaInfoRequester>,
+    checker: Arc<dyn DhtMetaInfoBanningChecker>,
+    blocker: Arc<dyn DhtInfoHashBlocker>,
+    search: Search,
+    peers: Arc<PeerCounts>,
+}
+
+impl Stage for MetaInfoStage {
+    type Input = DhtMetaInfoRequest;
+    type Found = DhtPersistTorrentRequest;
+
+    async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+        self.peers.peers.add(request.peers.len());
+        if request.peers.is_empty() {
+            self.peers.empty.one();
+            return Some(());
+        }
+        let mut attempts = Attempts {
+            left: request.peers.len(),
+            is_running: false,
+            counts: &self.peers,
+        };
+        let question = request_first_meta_info(
+            self.requester.as_ref(),
+            request.info_hash,
+            &request.peers,
+            &mut attempts,
+        );
+        let Some(answer) = self.search.ask(question).await else {
+            attempts.stopped();
+            return None;
+        };
+        let Ok(meta_info) = answer else {
+            self.peers.all_failed.one();
+            return Some(());
+        };
+        if self.checker.check(meta_info.info()).is_err() {
+            self.peers.blocks.one();
+            let hash = [request.info_hash];
+            let blocked = held.act(1, self.blocker.block(&hash, false)).await;
+            match blocked {
+                Ok(()) => self.peers.blocked.one(),
+                Err(_) => self.peers.not_blocked.one(),
             }
+            self.peers.banned.one();
+            return Some(());
         }
-        add_saturating(&self.stats.inner.shutdown_tasks_cancelled, tasks_cancelled);
-        let peer_occurrences_dropped = self.abandoned_peers.load(Ordering::Relaxed);
-        let request_attempts_cancelled = self.abandoned_requests.load(Ordering::Relaxed);
-        let block_calls_cancelled = self.abandoned_blocks.load(Ordering::Relaxed);
-        let persist_requests_dropped = self.abandoned_persists.load(Ordering::Relaxed);
-        if let Some(payload) = first_panic {
-            resume_unwind(payload);
-        }
-        DhtRequestMetaInfoWorkerExit::Shutdown {
-            queued_dropped,
-            tasks_cancelled,
-            peer_occurrences_dropped,
-            request_attempts_cancelled,
-            block_calls_cancelled,
-            persist_requests_dropped,
-        }
+        held.found(DhtPersistTorrentRequest {
+            info_hash: request.info_hash,
+            source_node_addr: request.source_node_addr,
+            meta_info: Arc::new(meta_info),
+        });
+        Some(())
     }
 
-    async fn finish_abnormal_join(&mut self, error: JoinError) -> ! {
-        let panic_payload = error.is_panic().then(|| error.into_panic());
-        self.tasks.abort_all();
-        while self.tasks.join_next().await.is_some() {}
-        if let Some(payload) = panic_payload {
-            resume_unwind(payload);
-        }
-        panic!("metainfo-request task was cancelled outside worker cleanup")
+    async fn hand_on(&self, torrent: Self::Found) -> HandedOn {
+        self.persist_torrent.send(torrent).await.into()
     }
-}
-
-impl Drop for DhtRequestMetaInfoWorker {
-    fn drop(&mut self) {
-        self.input.close();
-        self.tasks.abort_all();
-    }
-}
-
-struct TaskGuard {
-    remaining_peers: usize,
-    request_inflight: bool,
-    block_inflight: bool,
-    persist_inflight: bool,
-    completed: bool,
-    stats: DhtRequestMetaInfoWorkerStatsHandle,
-    shutdown_in_progress: Arc<AtomicBool>,
-    abandoned_peers: Arc<AtomicUsize>,
-    abandoned_requests: Arc<AtomicUsize>,
-    abandoned_blocks: Arc<AtomicUsize>,
-    abandoned_persists: Arc<AtomicUsize>,
 }
 
 pub(super) trait RequestMetaInfoAttemptObserver: Send {
@@ -536,156 +457,49 @@ pub(super) trait RequestMetaInfoAttemptObserver: Send {
     fn request_succeeded(&mut self);
 }
 
-impl RequestMetaInfoAttemptObserver for TaskGuard {
+/// The peers of a request that have not been asked yet, or not answered. They are
+/// counted when this is dropped.
+struct Attempts<'a> {
+    left: usize,
+    is_running: bool,
+    counts: &'a PeerCounts,
+}
+
+impl RequestMetaInfoAttemptObserver for Attempts<'_> {
     fn request_started(&mut self) {
-        self.request_inflight = true;
-        increment_saturating(&self.stats.inner.request_attempts_started);
+        self.is_running = true;
+        self.counts.attempts.one();
     }
 
     fn request_failed(&mut self) {
-        self.request_inflight = false;
-        self.remaining_peers = self.remaining_peers.saturating_sub(1);
-        increment_saturating(&self.stats.inner.request_attempts_failed);
+        self.is_running = false;
+        self.left -= 1;
+        self.counts.failed.one();
     }
 
     fn request_succeeded(&mut self) {
-        self.request_inflight = false;
-        self.remaining_peers = self.remaining_peers.saturating_sub(1);
-        increment_saturating(&self.stats.inner.request_attempts_succeeded);
-        add_saturating(
-            &self.stats.inner.peer_occurrences_skipped,
-            self.remaining_peers,
-        );
-        self.remaining_peers = 0;
+        self.is_running = false;
+        self.counts.succeeded.one();
+        self.counts.skipped.add(self.left - 1);
+        self.left = 0;
     }
 }
 
-impl TaskGuard {
-    fn stopped(&mut self) {
-        let inner = &self.stats.inner;
-        increment_saturating(&inner.stopped);
-        add_saturating(&inner.stopped_peer_occurrences, self.remaining_peers);
-        add_saturating(
-            &inner.stopped_request_attempts,
-            usize::from(self.request_inflight),
-        );
-        self.completed = true;
-    }
-
-    fn block_started(&mut self) {
-        self.block_inflight = true;
-        increment_saturating(&self.stats.inner.block_calls_started);
-    }
-
-    fn block_finished(&mut self, succeeded: bool) {
-        self.block_inflight = false;
-        if succeeded {
-            increment_saturating(&self.stats.inner.block_succeeded);
-        } else {
-            increment_saturating(&self.stats.inner.block_failed_ignored);
-        }
-    }
-
-    fn persist_started(&mut self) {
-        self.persist_inflight = true;
-    }
-
-    fn persist_finished(&mut self, queued: bool) {
-        self.persist_inflight = false;
-        if queued {
-            increment_saturating(&self.stats.inner.persist_queued);
-        } else {
-            increment_saturating(&self.stats.inner.persist_closed_dropped);
-        }
-    }
-
-    fn complete(&mut self) {
-        self.completed = true;
-        increment_saturating(&self.stats.inner.tasks_completed);
+impl Attempts<'_> {
+    fn stopped(mut self) {
+        let running = std::mem::take(&mut self.is_running);
+        self.counts.stopped_attempts.add(usize::from(running));
+        self.counts.stopped.add(std::mem::take(&mut self.left));
     }
 }
 
-impl Drop for TaskGuard {
+impl Drop for Attempts<'_> {
     fn drop(&mut self) {
-        if self.completed || !self.shutdown_in_progress.load(Ordering::SeqCst) {
-            return;
-        }
-        add_saturating(
-            &self.stats.inner.shutdown_peer_occurrences_dropped,
-            self.remaining_peers,
-        );
-        add_saturating_usize(&self.abandoned_peers, self.remaining_peers);
-        if self.request_inflight {
-            increment_saturating(&self.stats.inner.shutdown_request_attempts_cancelled);
-            add_saturating_usize(&self.abandoned_requests, 1);
-        }
-        if self.block_inflight {
-            increment_saturating(&self.stats.inner.shutdown_block_calls_cancelled);
-            add_saturating_usize(&self.abandoned_blocks, 1);
-        }
-        if self.persist_inflight {
-            increment_saturating(&self.stats.inner.shutdown_persist_requests_dropped);
-            add_saturating_usize(&self.abandoned_persists, 1);
-        }
+        self.counts.dropped.add(self.left);
+        self.counts
+            .dropped_attempts
+            .add(usize::from(self.is_running));
     }
-}
-
-async fn finish_request_meta_info_work(
-    search: Search,
-    request: DhtMetaInfoRequest,
-    persist_torrent: DhtPersistTorrentInput,
-    requester: Arc<dyn DhtMetaInfoRequester>,
-    checker: Arc<dyn DhtMetaInfoBanningChecker>,
-    blocker: Arc<dyn DhtInfoHashBlocker>,
-    mut guard: TaskGuard,
-) {
-    if request.peers.is_empty() {
-        increment_saturating(&guard.stats.inner.empty_peers_dropped);
-        guard.complete();
-        return;
-    }
-
-    let question = request_first_meta_info(
-        requester.as_ref(),
-        request.info_hash,
-        &request.peers,
-        &mut guard,
-    );
-    let Some(answer) = search.ask(question).await else {
-        guard.stopped();
-        return;
-    };
-    let meta_info = match answer {
-        Ok(meta_info) => meta_info,
-        Err(failures) => {
-            debug_assert!(!failures.errors().is_empty());
-            increment_saturating(&guard.stats.inner.all_peers_failed);
-            guard.complete();
-            return;
-        }
-    };
-
-    if checker.check(meta_info.info()).is_err() {
-        guard.block_started();
-        let result = blocker
-            .block(std::slice::from_ref(&request.info_hash), false)
-            .await;
-        guard.block_finished(result.is_ok());
-        increment_saturating(&guard.stats.inner.banned);
-        guard.complete();
-        return;
-    }
-
-    let persist_request = DhtPersistTorrentRequest {
-        info_hash: request.info_hash,
-        source_node_addr: request.source_node_addr,
-        meta_info: Arc::new(meta_info),
-    };
-    guard.persist_started();
-    let queued = persist_torrent.send(persist_request).await.is_ok();
-    guard.persist_finished(queued);
-    increment_saturating(&guard.stats.inner.allowed);
-    guard.complete();
 }
 
 pub(super) async fn request_first_meta_info(
@@ -711,31 +525,14 @@ pub(super) async fn request_first_meta_info(
     Err(DhtMetaInfoRequestFailures::new(failures))
 }
 
-fn increment_saturating(counter: &AtomicU64) {
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(1))
-    });
-}
-
-fn add_saturating(counter: &AtomicU64, amount: usize) {
-    let amount = u64::try_from(amount).unwrap_or(u64::MAX);
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(amount))
-    });
-}
-
-fn add_saturating_usize(counter: &AtomicUsize, amount: usize) {
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(amount))
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use std::future::{pending, ready};
     use std::net::{IpAddr, Ipv4Addr};
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize as TestAtomicUsize, Ordering as TestOrdering};
+    use std::sync::atomic::{
+        AtomicBool, AtomicUsize as TestAtomicUsize, Ordering, Ordering as TestOrdering,
+    };
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -1025,12 +822,6 @@ mod tests {
             default.check(banned_info().info()).unwrap_err().to_string(),
             "name too short\nsize too small"
         );
-
-        let stats = DhtRequestMetaInfoWorkerStatsHandle::default();
-        stats.inner.dequeued.store(u64::MAX, Ordering::Relaxed);
-        increment_saturating(&stats.inner.dequeued);
-        add_saturating(&stats.inner.dequeued, usize::MAX);
-        assert_eq!(stats.snapshot().dequeued, u64::MAX);
     }
 
     #[tokio::test]
@@ -1563,7 +1354,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_can_abort_accepted_never_polled_task_and_account_all_peers() {
+    async fn shutdown_can_abort_accepted_never_polled_task() {
         struct PendingThenReady(bool);
         impl Future for PendingThenReady {
             type Output = ();
@@ -1603,7 +1394,8 @@ mod tests {
             DhtRequestMetaInfoWorkerExit::Shutdown {
                 queued_dropped: 0,
                 tasks_cancelled: 1,
-                peer_occurrences_dropped: 3,
+                // Peers count from when the work on their request begins.
+                peer_occurrences_dropped: 0,
                 request_attempts_cancelled: 0,
                 block_calls_cancelled: 0,
                 persist_requests_dropped: 0,
@@ -1658,7 +1450,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_active_worker_run_aborts_child_and_closes_input() {
+    async fn dropping_active_worker_run_aborts_child_closes_input_and_counts() {
         struct DropSignal(Arc<AtomicBool>);
         impl Drop for DropSignal {
             fn drop(&mut self) {
@@ -1696,6 +1488,9 @@ mod tests {
                 dequeued: 1,
                 peer_occurrences: 1,
                 request_attempts_started: 1,
+                shutdown_tasks_cancelled: 1,
+                shutdown_peer_occurrences_dropped: 1,
+                shutdown_request_attempts_cancelled: 1,
                 ..DhtRequestMetaInfoWorkerStats::default()
             }
         );

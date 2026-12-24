@@ -94,6 +94,8 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | A sole worker, after each poll and commit by commit | `bitmagnet-processor` | `sole_settlement.spock` | `SpecTrace` in `worker_pg.rs`, `worker_pg/committed_effects.rs`, `bitmagnet-commit-trace` | `cargo test --test worker_pg`, then `campaigns.py traces` and `cargo test -p bitmagnet-commit-trace` |
 | The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
+| The Torznab feed, read page by page | `bitmagnet-torznab`, `bitmagnet-search-query`, `Snapshot` in `bitmagnet-db` | `torznab_feed.spock` | `drive-torznab-feed.sh`, `feed_drive.rs` | `campaigns.py drivers` |
+| Torznab requests | `internal/torznab`, `bitmagnet-torznab` | `feed_parity/request.rs`, `feed_parity/store.rs` | `feed_parity/main.rs`, `feed_oracle_test.go` | `cargo test --test feed_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
@@ -361,8 +363,9 @@ time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
 Whoever changes a torrent needs a job that reads it afterwards. The queue takes no second active job
 with the same fingerprint, and an insert that skips the conflict is not enough: the job that is there
 may be running, and have read the torrent before the change. `ensure_process_torrent_jobs` of
-migration 38 is for all of them, and `ensure_jobs_after_commit` in `bitmagnet-queue` calls it. It runs
-in the transaction that makes the change:
+migration 38 is for all of them. In Rust `ensure_jobs_after_commit` in `bitmagnet-queue` calls it, and
+in Go `EnsureJobsAfterCommit` in `internal/queue`, which the crawler and the importer use. It runs in
+the transaction that makes the change:
 
 1. Insert the job. If the queue takes it, that is all.
 2. Otherwise look at the job and its copies. If one waits, lock its row until the commit. No worker
@@ -384,9 +387,10 @@ and claims number 2 during a look gets the caller to add number 3.
 For each step that `spock test` picks, `drive-ensure-job.sh` has the real code take it, on a copy of
 the migrated database:
 
-- **The transactions** call `ensure_jobs_after_commit`. A trigger in the copy holds each after every
-  insert, whether the queue took the job or not, so a job can end or be claimed between two
-  statements. One transaction hands in its jobs in the opposite order.
+- **The transactions** call `ensure_jobs_after_commit`, or Go's `EnsureJobsAfterCommit` in a process of
+  its own (`real_ensure_job_called_by_go`, `real_ensure_job_for_each_torrent_called_by_go`). A trigger
+  in the copy holds each after every insert, whether the queue took the job or not, so a job can end
+  or be claimed between two statements. One transaction hands in its jobs in the opposite order.
 - **The jobs** are claimed and settled by the Rust queue, or by Go's real queue server in a process
   of its own (`real_ensure_job_beside_go`). The handler does nothing until a step ends it.
 
@@ -702,8 +706,8 @@ Four `bug_` tests must fail:
 The importer's code from before both fixes was driven once in the same way, and the model rejects it
 for each of the two.
 
-Neither model sees that the timer fires, that a job's torrents are in random order, or that the
-database leaves the caller's context alone once the import is closed. The Go tests check these.
+Neither model sees that the timer fires, that a group may meet an active job, or that the database
+leaves the caller's context alone once the import is closed. The Go tests check these.
 
 `TestGeneratedImports` runs seeded streams with up to three senders, faults, a cancel and a `Close`
 at any moment. Ephyra has no Go side, so this uses a small generator of its own, which does not
@@ -714,13 +718,11 @@ POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disab
   go test -race -tags integration ./internal/importer/...
 ```
 
-Two things are left as they were:
+A stream may be sent again while its first jobs are active. Such a group failed on the job that was
+there. Now it makes sure of its job like everyone else ([see above](#a-job-for-a-change)).
 
-- **A disconnect doesn't cancel an import.** The server doesn't pass the end of a request on to its
-  handlers, so what has arrived is saved.
-- **A group still fails if a waiting job names the same torrents in the same order.** The job's order
-  is random, so in practice that takes a group of one or a few torrents. A stream whose last group is
-  one torrent fails there if it is sent again too soon.
+One thing is left as it was: **a disconnect doesn't cancel an import.** The server doesn't pass the
+end of a request on to its handlers, so what has arrived is saved.
 
 ## The followers of the search indexes
 
@@ -912,6 +914,44 @@ Three more have little else to do than what the server once did wrong:
 - `a_request_ends_at_its_limit`: a slow search had no end. `SEARCH_TIME_LIMIT` is 20 seconds unless it
   is set, and at most an hour. Waiting for a connection counts too. The client then gets an error, and
   never a shorter feed.
+
+### Comparing the feed with Go
+
+The model says what a client can rely on. What a request means, Go decides: which parameters count,
+what an odd number is, which category a torrent has, and each byte of the XML.
+`bitmagnet-live-parity/tests/feed_parity` starts the real Go server and the real Rust router on one
+database, sends both the same 5000 requests over HTTP, and compares status, content type and body.
+
+- `store.rs` fills the database with 700 torrents from a fixed seed. Among them are names with all
+  that XML escapes or refuses, dates that differ in a microsecond or not at all, torrents with two
+  rows or no file list, and IMDb ids of a wrong form.
+- `request.rs` generates the requests: each search function, profiles that exist or don't, several
+  categories, seasons and episodes in odd forms, limits and offsets out of range, parameters that
+  come twice, broken escapes, and bytes that are no UTF-8. Ephyra shrinks a request that fails.
+- The smallest requests on which the two once differed are always sent (`DIFFERED` in `main.rs`).
+
+Go is right here by definition, with two exceptions (`Answer::allows`):
+
+- If both fail because of the database, the words after `failed to search:` may differ. They come from
+  each language's driver.
+- For an `imdbid` that is no UTF-8, Rust answers that there is nothing. Go hands the bytes to
+  PostgreSQL, which refuses them, and answers with status 500. No torrent has such an id.
+
+A request to Go with a broken escape in its path never reaches the feed: Go's HTTP server answers with
+status 400, and Rust with 404. No such path is generated.
+
+The characters are compared once more without Go. A strict XML parser reads back every character that
+Rust has, and 5000 generated feeds with a text in each place that can have one (`bitmagnet-torznab`,
+`xml.rs` and `xml/writer.rs`). No other module can reach the output of the writer, so that a text gets
+into a feed only through its `escape`.
+
+```sh
+go test -tags integration -c -o /tmp/feedoracle ./internal/torznab
+cd bitmagnet-rs
+BITMAGNET_FEED_ORACLE=/tmp/feedoracle \
+  POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' \
+  cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored --nocapture
+```
 
 ## The stages of the crawler
 
