@@ -182,6 +182,30 @@ model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
+model torznab_feed::feed                                             ok
+model torznab_feed::feed_with_more_changes                           ok
+model torznab_feed::known_limit_one_goes_and_another_is_not_seen     invariant State::is_seen_whatever_goes_away
+model torznab_feed::known_limit_one_arrives_and_another_is_repeated  invariant State::is_not_repeated_whatever_arrives
+model torznab_feed::bug_any_order                                    invariant State::an_unchanged_torrent_is_seen
+model torznab_feed::bug_any_order_repeats                            invariant State::an_unchanged_torrent_is_not_repeated
+model torznab_feed::bug_two_moments                                  step_property State::a_page_is_right
+model torznab_feed::bug_drops_what_is_gone                           step_property State::a_page_is_right
+model torznab_feed::bug_failure_is_empty                             step_property State::a_page_is_right
+model torznab_feed::bug_always_empty                                 step_property State::a_page_is_right
+model torznab_feed::bug_ignores_the_offset                           step_property State::a_page_is_right
+model torznab_feed::bug_always_fails                                 step_property State::an_error_has_a_reason
+model torznab_feed::bug_no_time_limit                                property State::every_request_ends
+model torznab_feed::bug_leaves_the_query                             invariant State::only_a_request_runs_a_query
+model torznab_feed::bug_no_maximum                                   invariant State::no_page_is_too_large
+model torznab_feed::driven                                           ok
+model torznab_feed::driven_with_a_short_limit                        ok
+model torznab_feed::driven_by_changes                                ok
+model torznab_feed::driven_slowly                                    ok
+model torznab_feed::driven_to_lose_a_torrent                         ok in only 98 states
+model torznab_feed::driven_with_a_client_that_leaves                 ok in only 13 states
+model torznab_feed::driven_with_a_client_that_waits                  ok in only 23 states
+model torznab_feed::driven_with_failures                             ok
+
 # everystate, for each configuration of a chart
 chart worker_loop/WorkerLoop                              ok
 chart worker_loop/blocked_then_full_list                  ok
@@ -314,6 +338,15 @@ driver index_follow::bug_keeps_dead_documents                     diverges
 driver index_follow::bug_short_lag                                diverges
 driver index_follow::known_limit_a_late_commit_for_real           invariant(State::the_watermark_is_true)
 
+driver torznab_feed::the_feed                           ok in 40 runs
+driver torznab_feed::the_feed_with_a_short_limit        ok in 10 runs
+driver torznab_feed::a_failure_is_an_error              ok in 20 runs
+driver torznab_feed::the_feed_changes                   ok in 40 runs
+driver torznab_feed::a_page_is_of_one_moment            ok in 40 runs
+driver torznab_feed::a_torrent_goes_away_under_way      ok in 10 runs
+driver torznab_feed::a_query_ends_with_its_client       ok in 40 runs
+driver torznab_feed::a_request_ends_at_its_limit        ok in 40 runs
+
 [test-pg]
 
 # spock trace: the runs of the real worker that worker_pg records, against models in the spec that
@@ -423,6 +456,8 @@ test reader_pg::after_the_limit_the_query_is_gone                               
 test reader_pg::postgresql_keeps_the_limit_by_itself                                  ok
 test reader_pg::after_the_caller_left_the_query_is_gone                               ok
 test reader_pg::a_read_leaves_no_settings_and_no_transaction                          ok
+test reader_pg::a_snapshot_sees_one_moment                                            ok
+test reader_pg::the_limit_is_for_the_whole_snapshot                                   ok
 
 test recorded::the_reader_agrees_with_the_binary_on_the_recorded_runs                 ok
 
