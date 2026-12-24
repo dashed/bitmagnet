@@ -808,7 +808,8 @@ impl DhtCrawlerPipelineSupervisor {
     ///
     /// The cleanup may take as long as `limit`, and that time starts with it, whatever
     /// it comes from. When the time is up, each stage drops what it still has and
-    /// counts it, and the maintenance and the finalizer are dropped. So the caller
+    /// counts it, and the maintenance and the finalizer are dropped. The runtime is
+    /// told to stop last, and then ends without waiting for the network. So the caller
     /// gets an exit that says what was lost, which it does not if it drops this future
     /// instead.
     ///
@@ -1259,6 +1260,11 @@ async fn join_next_task(
     }
 }
 
+/// The runtime has no limit here, and needs none. Once it is told to stop, it receives
+/// nothing more and aborts its tasks, and those wait for nothing but the socket. Two
+/// tests of `DhtConcurrentSupervisor` hold a reply back for ever and stop it then:
+/// `shutdown_aborts_and_fully_drains_blocked_handler` and
+/// `blocked_rejection_keeps_response_delivery_and_allowed_query_live`.
 async fn finish_runtime_and_finalizer(
     mut runtime: BoxFuture<Result<DhtRuntimeExit, JoinError>>,
     runtime_result: Option<Result<DhtRuntimeExit, JoinError>>,

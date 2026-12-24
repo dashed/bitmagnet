@@ -1286,12 +1286,14 @@ when the stop begins, whether it was told to stop, or the network, the maintenan
 or a stage has ended. So a crawler without a network does not stay there for good
 if the database is silent too.
 
-**When the time is up**, the supervisor tells every stage to drop what it has, and to
-count it. A batch that the database is writing counts as abandoned: it may be saved
-or not. The maintenance and the blocking finalizer are dropped, if they are still
-there. The writer process gives a stop 15 of its 20 seconds, and logs how many
-torrents and scrapes were not saved (`unsaved`). It drops the whole supervisor only
-if that has not ended 17.5 seconds after the process told it to stop.
+**When the time is up**, the supervisor tells every stage to drop what it has, and
+to count it. A batch that the database is writing counts as abandoned: it may be
+saved or not. The maintenance and the blocking finalizer are dropped, if they are
+still there. The runtime is told to stop after the stages, and has no limit of its
+own: it aborts its tasks then, and does not wait for the network. The writer
+process gives a stop 15 of its 20 seconds, and logs how many torrents and scrapes
+were not saved (`unsaved`). It drops the whole supervisor only if that has not
+ended 17.5 seconds after the process told it to stop.
 
 **How long a stop takes** is how long the database takes for the answers that it
 gives one after the other. With every queue full that is 4 batches, and at most 7
