@@ -74,10 +74,10 @@ guarantees = ["index-follows", "parquet-publish"]
 name = "The wait after a failure"
 owner = "bitmagnet-rs/crates/bitmagnet-common/src/backoff.rs"
 rules_out = "A loop without a pause, an overflow after many failures"
-state = "One function for the followers of the search index and of Parquet, for the check of the TMDB key and for a receive that fails in the DHT. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves."
-next = "A proof for every interval and every number of failures."
-instead_of = 'checked_shl\(|fn \w*backoff\w*\('
-left = ["bitmagnet-queue/src/backoff.rs", "bitmagnet-tmdb/src/transport.rs"]
+state = "One function for every wait that doubles: the followers of the search index and of Parquet, the check of the TMDB key, a request to TMDB, which adds Go's random part, and a receive that fails in the DHT. A job waits by Go's other formula, in a file of its own. Three pauses never grow and don't use it: a listener that fails (1 s), a batch that the crawler can't save (1 s, at most three tries), and a poll that fails (the worker's interval). CI looks for other waits that grow by the text of the code, so one that is written in a new way can get past it."
+next = "Nothing: what it says is proven for every interval and every number of failures, see [follower-wait](#follower-wait)."
+instead_of = 'checked_shl\(|\.powi?\(|exp2\(|fn \w*backoff\w*\(|(?i:wait|delay|pause|backoff|sleep|retry)\w*(?:\.(?:saturating_|checked_|wrapping_)?(?:mul|shl)\(| *(?:\*|<<)=? )|<< \(?(?:self\.)?\w*(?i:attempt|fail|retr|tries)'
+left = ["bitmagnet-queue/src/backoff.rs"]
 guarantees = ["backoff", "follower-wait", "dht-loop"]
 
 [[abstraction]]
@@ -755,8 +755,12 @@ part = "Search and storage"
 promise = "A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails"
 owner = ["bitmagnet-rs/crates/bitmagnet-common/src/backoff.rs"]
 programs = ["bitmagnet-search", "bitmagnet-parquet"]
-state = "Fixed cases, on the one function that both use."
-missing = "All other numbers."
+levels = [5]
+state = "Proven for every interval and every number of failures: the first failure waits the interval, each further one twice as long, up to five minutes, and nothing overflows."
+evidence = ["harness bitmagnet_common::backoff::proofs::*"]
+controls = "6 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-common`"
+bounds = "Level 5 is for the function that says how long. That a follower counts its failures and sleeps that long is only tested. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "Nothing for level 5 of the function."
 change = "None. It has no I/O already."
 technique = "Kani, for every value."
 accept = "The harness runs in CI, and a pause of zero and an overflow planted in the code are each refused."
