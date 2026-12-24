@@ -170,11 +170,11 @@ fn id(bytes: &[u8]) -> Id20 {
 }
 
 /// A query of BEP 5 with this name, whatever `t` and the ID of who asks are. `write_rest` writes the
-/// arguments behind that ID, and says what they are.
+/// arguments behind that ID, and says what they are. The answer is whether the query is accepted.
 fn a_query_comes_out<const SIZE: usize>(
     name: &[u8],
     write_rest: fn(&mut Datagram<SIZE>, &mut MessageArgs),
-) {
+) -> bool {
     let mut datagram = Datagram::<SIZE>::new();
     datagram.write(b"d1:ad2:id");
     let who = datagram.write_any(20);
@@ -198,7 +198,6 @@ fn a_query_comes_out<const SIZE: usize>(
 
     let read = KrpcMessage::decode_inbound(&datagram.bytes[..datagram.end]);
 
-    kani::cover!(read.is_ok(), "it is accepted");
     let expected = KrpcMessage {
         transaction_id: ByteString::new(&datagram.bytes[transaction]),
         message_type: ByteString::new(b"q"),
@@ -211,6 +210,7 @@ fn a_query_comes_out<const SIZE: usize>(
         client_id: ByteString::default(),
     };
     assert_eq!(read, Ok(expected));
+    read.is_ok()
 }
 
 /// A hash of only zeros counts as none, as in Go.
@@ -239,25 +239,29 @@ fn write_token<const SIZE: usize>(datagram: &mut Datagram<SIZE>, args: &mut Mess
 #[kani::proof]
 #[kani::unwind(24)]
 fn a_ping_comes_out() {
-    a_query_comes_out::<64>(b"ping", |_, _| {});
+    let accepted = a_query_comes_out::<64>(b"ping", |_, _| {});
+    kani::cover!(accepted, "it is accepted");
 }
 
 #[kani::proof]
 #[kani::unwind(24)]
 fn a_find_node_comes_out() {
-    a_query_comes_out::<96>(b"find_node", write_target);
+    let accepted = a_query_comes_out::<96>(b"find_node", write_target);
+    kani::cover!(accepted, "it is accepted");
 }
 
 #[kani::proof]
 #[kani::unwind(24)]
 fn a_get_peers_comes_out() {
-    a_query_comes_out::<112>(b"get_peers", write_info_hash);
+    let accepted = a_query_comes_out::<112>(b"get_peers", write_info_hash);
+    kani::cover!(accepted, "it is accepted");
 }
 
 #[kani::proof]
 #[kani::unwind(24)]
 fn a_sample_infohashes_comes_out() {
-    a_query_comes_out::<112>(b"sample_infohashes", write_target);
+    let accepted = a_query_comes_out::<112>(b"sample_infohashes", write_target);
+    kani::cover!(accepted, "it is accepted");
 }
 
 /// With these two ports, and a token of 8 bytes. How a number is read has proofs of its own.
@@ -265,7 +269,7 @@ fn a_sample_infohashes_comes_out() {
 #[kani::unwind(24)]
 #[kani::stub(std::str::from_utf8, super::ascii_is_text)]
 fn an_announce_peer_comes_out() {
-    a_query_comes_out::<160>(b"announce_peer", |datagram, args| {
+    let accepted = a_query_comes_out::<160>(b"announce_peer", |datagram, args| {
         datagram.write(b"12:implied_porti1e");
         args.implied_port = true;
         write_info_hash(datagram, args);
@@ -273,11 +277,13 @@ fn an_announce_peer_comes_out() {
         args.port = Some(6881);
         write_token(datagram, args);
     });
-    a_query_comes_out::<160>(b"announce_peer", |datagram, args| {
+    kani::cover!(accepted, "it is accepted");
+    let accepted = a_query_comes_out::<160>(b"announce_peer", |datagram, args| {
         datagram.write(b"12:implied_porti0e");
         write_info_hash(datagram, args);
         datagram.write(b"4:porti51413e");
         args.port = Some(51413);
         write_token(datagram, args);
     });
+    kani::cover!(accepted, "it is accepted");
 }
