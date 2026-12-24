@@ -217,7 +217,7 @@ CONTROLS = {
          ("values.extend(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1));",
           "match CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1) {"
           " Ok(value) => values.push(value), Err(_) => values.clear() }")),
-        ("a list of addresses comes out backwards", "the_addresses_of_a_list_come_out_in_order", "next.next() == Some(&address)",
+        ("a list of addresses comes out backwards", "three_addresses_of_a_list_come_out_in_order", "next.next() == Some(&address)",
          ("values.extend(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1));",
           "values.insert(0, CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1)"
           ".map_err(|_| self.unexpected_end())?);")),

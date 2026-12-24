@@ -95,12 +95,19 @@ fn each_address_of_a_list_comes_out_in_order(lengths: &[u8]) -> usize {
 
 #[kani::proof]
 #[kani::unwind(20)]
-fn the_addresses_of_a_list_come_out_in_order() {
-    for lengths in [&[6][..], &[18], &[6, 6, 6], &[18, 6, 18]] {
-        let count = each_address_of_a_list_comes_out_in_order(lengths);
-        kani::cover!(count == 1, "one address");
-        kani::cover!(count == 3, "three addresses");
+fn a_list_of_one_address_brings_it() {
+    for length in [6, 18] {
+        let count = each_address_of_a_list_comes_out_in_order(&[length]);
+        kani::cover!(count == 1 && length == 6, "IPv4");
+        kani::cover!(count == 1 && length == 18, "IPv6");
     }
+}
+
+#[kani::proof]
+#[kani::unwind(20)]
+fn three_addresses_of_a_list_come_out_in_order() {
+    let count = each_address_of_a_list_comes_out_in_order(&[6, 18, 6]);
+    kani::cover!(count == 3, "three addresses");
 }
 
 /// Some nodes put other things into their list, such as an address without a port.

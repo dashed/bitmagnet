@@ -103,11 +103,13 @@ jobs:
           - kani_controls.py bitmagnet-bloom 1/3
           - kani_controls.py bitmagnet-bloom 2/3
           - kani_controls.py bitmagnet-bloom 3/3
-          - kani_controls.py bitmagnet-dht 1/5
-          - kani_controls.py bitmagnet-dht 2/5
-          - kani_controls.py bitmagnet-dht 3/5
-          - kani_controls.py bitmagnet-dht 4/5
-          - kani_controls.py bitmagnet-dht 5/5
+          - kani_controls.py bitmagnet-dht 1/7
+          - kani_controls.py bitmagnet-dht 2/7
+          - kani_controls.py bitmagnet-dht 3/7
+          - kani_controls.py bitmagnet-dht 4/7
+          - kani_controls.py bitmagnet-dht 5/7
+          - kani_controls.py bitmagnet-dht 6/7
+          - kani_controls.py bitmagnet-dht 7/7
           - kani_controls.py bitmagnet-common 1/1
           - kani_controls.py bitmagnet-queue 1/1
     env:
