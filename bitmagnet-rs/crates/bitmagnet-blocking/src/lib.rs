@@ -34,7 +34,7 @@ mod pg;
 mod versions;
 
 pub use filter::{blocked, delete_and_block, BlockError};
-pub use versions::{delete_unchanged, input_versions, still_there, DeleteTarget, InputVersion};
+pub use versions::{input_versions, DeleteTarget, InputVersion, UnchangedTorrents};
 
 /// Validate one persisted Go-production `blocked_torrents` stable Bloom filter.
 ///

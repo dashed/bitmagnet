@@ -15,6 +15,7 @@ use crate::query::{
 };
 use crate::{ContentType, FileType};
 use bitmagnet_db::Reader;
+use bitmagnet_fts::Tsquery;
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use sqlx::Row;
@@ -666,9 +667,8 @@ pub(crate) fn build_base_query(
     }
     let mut where_conditions = Vec::new();
 
-    if let Some(query) = options.query.as_deref().filter(|query| !query.is_empty()) {
-        let placeholder =
-            state.push_bind(Bind::Tsquery(bitmagnet_fts::app_query_to_tsquery(query)));
+    if let Some(tsquery) = options.query.as_deref().and_then(Tsquery::parse) {
+        let placeholder = state.push_bind(Bind::Tsquery(tsquery));
         where_conditions.push(format!("torrent_contents.tsv @@ {placeholder}::tsquery"));
     }
 
@@ -1054,12 +1054,15 @@ fn effective_logic(facet: &FacetRequest) -> FacetLogic {
     facet.logic.unwrap_or_else(|| default_logic(facet.facet))
 }
 
+/// What several values of a filter mean if the request does not say. Go decides it for each facet,
+/// so a new one has to choose here.
 const fn default_logic(facet: TorrentContentFacet) -> FacetLogic {
+    use TorrentContentFacet::*;
+
     match facet {
-        TorrentContentFacet::TorrentTag
-        | TorrentContentFacet::ContentGenre
-        | TorrentContentFacet::FileType => FacetLogic::And,
-        _ => FacetLogic::Or,
+        TorrentTag | ContentGenre => FacetLogic::And,
+        ContentType | TorrentSource | FileType | Language | ReleaseYear | VideoResolution
+        | VideoSource | Video3D | VideoCodec | VideoModifier => FacetLogic::Or,
     }
 }
 
@@ -1080,19 +1083,33 @@ const fn facet_label(facet: TorrentContentFacet) -> &'static str {
     }
 }
 
+impl TorrentContentFacet {
+    /// The values of a facet that has the same ones in every database, each with its label.
+    /// `null` stands for "unknown".
+    #[must_use]
+    pub const fn fixed_values(self) -> Option<&'static [(&'static str, &'static str)]> {
+        match self {
+            Self::ContentType => Some(CONTENT_TYPE_VALUES),
+            Self::FileType => Some(FILE_TYPE_VALUES),
+            Self::Language => Some(LANGUAGE_VALUES),
+            Self::VideoResolution => Some(VIDEO_RESOLUTION_VALUES),
+            Self::VideoSource => Some(VIDEO_SOURCE_VALUES),
+            Self::Video3D => Some(VIDEO_3D_VALUES),
+            Self::VideoCodec => Some(VIDEO_CODEC_VALUES),
+            Self::VideoModifier => Some(VIDEO_MODIFIER_VALUES),
+            Self::TorrentSource | Self::TorrentTag | Self::ContentGenre | Self::ReleaseYear => None,
+        }
+    }
+}
+
 async fn facet_values(
     reader: Reader<'_>,
     facet: TorrentContentFacet,
 ) -> Result<BTreeMap<String, String>> {
+    if let Some(values) = facet.fixed_values() {
+        return Ok(static_values(values));
+    }
     match facet {
-        TorrentContentFacet::ContentType => Ok(static_values(CONTENT_TYPE_VALUES)),
-        TorrentContentFacet::FileType => Ok(static_values(FILE_TYPE_VALUES)),
-        TorrentContentFacet::Language => Ok(static_values(LANGUAGE_VALUES)),
-        TorrentContentFacet::VideoResolution => Ok(static_values(VIDEO_RESOLUTION_VALUES)),
-        TorrentContentFacet::VideoSource => Ok(static_values(VIDEO_SOURCE_VALUES)),
-        TorrentContentFacet::Video3D => Ok(static_values(VIDEO_3D_VALUES)),
-        TorrentContentFacet::VideoCodec => Ok(static_values(VIDEO_CODEC_VALUES)),
-        TorrentContentFacet::VideoModifier => Ok(static_values(VIDEO_MODIFIER_VALUES)),
         TorrentContentFacet::TorrentSource => {
             let rows = reader
                 .fetch_all(sqlx::query(TORRENT_SOURCE_VALUES_SQL))
@@ -1139,6 +1156,7 @@ async fn facet_values(
             }
             Ok(values)
         }
+        _ => unreachable!("{facet:?} has fixed values"),
     }
 }
 
@@ -1211,7 +1229,7 @@ fn inline_binds(sql: &str, binds: &[Bind]) -> String {
 fn bind_literal(bind: &Bind) -> String {
     match bind {
         Bind::Text(value) => quote_literal(value),
-        Bind::Tsquery(value) => format!("{}::tsquery", quote_literal(value)),
+        Bind::Tsquery(value) => format!("{}::tsquery", quote_literal(value.as_str())),
         Bind::Timestamp(value) => format!("{}::timestamptz", quote_literal(value)),
         Bind::TextArray(values) => format!(
             "array[{}]::text[]",
@@ -1430,7 +1448,7 @@ mod tests {
         let sql = "SELECT $1, $2, $3, $4, $5, $6, $7";
         let binds = vec![
             Bind::Text("O'Brien".to_owned()),
-            Bind::Tsquery("foo'bar".to_owned()),
+            Bind::Tsquery(Tsquery::parse("اصنع").unwrap()),
             Bind::Timestamp("2026-07-12T12:00:00Z".to_owned()),
             Bind::TextArray(vec!["alpha".to_owned(), "b'eta".to_owned()]),
             Bind::TextArray(Vec::new()),
@@ -1440,7 +1458,7 @@ mod tests {
 
         assert_eq!(
             inline_binds(sql, &binds),
-            "SELECT 'O''Brien', 'foo''bar'::tsquery, '2026-07-12T12:00:00Z'::timestamptz, array['alpha','b''eta']::text[], array[]::text[], '\\x00abff'::bytea, 'last'"
+            "SELECT 'O''Brien', '''Sn`'''::tsquery, '2026-07-12T12:00:00Z'::timestamptz, array['alpha','b''eta']::text[], array[]::text[], '\\x00abff'::bytea, 'last'"
         );
     }
 
@@ -1489,10 +1507,7 @@ mod tests {
         );
         assert_eq!(
             facet_criteria(&request(TorrentContentFacet::FileType, &["audio", "video"])).unwrap(),
-            Criteria::And(vec![
-                Criteria::TorrentFileTypeIn(vec![FileType::Audio]),
-                Criteria::TorrentFileTypeIn(vec![FileType::Video]),
-            ])
+            Criteria::TorrentFileTypeIn(vec![FileType::Audio, FileType::Video])
         );
         assert_eq!(
             facet_criteria(&request(TorrentContentFacet::Language, &["en", "fr"])).unwrap(),
@@ -1582,10 +1597,13 @@ mod tests {
         );
 
         let mut facet = request(TorrentContentFacet::FileType, &["audio", "video"]);
-        facet.logic = Some(FacetLogic::Or);
+        facet.logic = Some(FacetLogic::And);
         assert_eq!(
             facet_criteria(&facet).unwrap(),
-            Criteria::TorrentFileTypeIn(vec![FileType::Audio, FileType::Video])
+            Criteria::And(vec![
+                Criteria::TorrentFileTypeIn(vec![FileType::Audio]),
+                Criteria::TorrentFileTypeIn(vec![FileType::Video]),
+            ])
         );
     }
 

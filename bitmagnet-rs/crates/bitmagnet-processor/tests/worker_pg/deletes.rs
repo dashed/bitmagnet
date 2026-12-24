@@ -12,24 +12,25 @@ use ephyra::{gens, TestResult};
 use futures::future::BoxFuture;
 use sqlx::PgConnection;
 
+use super::stale::{queued_besides, run_and_change};
 use super::*;
 
 /// A second torrent to delete. Unlike [`HASH_A`], it has a row in
 /// `torrent_contents` from an earlier job.
-const HASH_DOOMED: &str = HASH_BANNED_LATER;
+pub(super) const HASH_DOOMED: &str = HASH_BANNED_LATER;
 
 /// What is left of a torrent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Left {
+pub(super) struct Left {
     torrent: bool,
-    associations: i64,
+    pub(super) associations: i64,
     /// Its row in `deleted_torrents`, which the search index follows.
     audited: bool,
     /// Its hash in the persisted filter, which the crawler reads.
     blocked: bool,
 }
 
-const DELETED: Left = Left {
+pub(super) const DELETED: Left = Left {
     torrent: false,
     associations: 0,
     audited: true,
@@ -84,7 +85,7 @@ async fn left_of(info_hashes: &[&str]) -> Vec<Left> {
     left
 }
 
-async fn left(info_hash: &str) -> Left {
+pub(super) async fn left(info_hash: &str) -> Left {
     left_of(&[info_hash]).await[0]
 }
 
@@ -102,14 +103,14 @@ async fn seed_with_doomed(pool: &PgPool) {
 }
 
 /// The same, and what the change needs to be there.
-async fn seed_before(pool: &PgPool, change: &Change) {
+pub(super) async fn seed_before(pool: &PgPool, change: &Change) {
     seed_with_doomed(pool).await;
     let mut connection = pool.acquire().await.expect("a connection");
     change.run(change.before, &mut connection).await;
 }
 
 /// TMDB finds [`HASH_FOUND`] and fails on [`HASH_UNKNOWN`].
-fn half_broken_tmdb() -> Arc<FakeTmdb> {
+pub(super) fn half_broken_tmdb() -> Arc<FakeTmdb> {
     let mut answers = found_answers();
     answers.push(("query=Unknown", answer(500, None, "{}")));
     FakeTmdb::new(answers)
@@ -122,7 +123,8 @@ fn payload(info_hashes: &[&str]) -> String {
 /// The torrents that the jobs other than `id` name, with each job's status.
 async fn others_named(pool: &PgPool, id: &str) -> Vec<(String, Vec<String>)> {
     sqlx::query(
-        "SELECT status::text AS status, payload::text AS payload FROM queue_jobs WHERE id <> $1",
+        "SELECT status::text AS status, payload::text AS payload FROM queue_jobs WHERE id <> $1 \
+         ORDER BY status::text",
     )
     .bind(id)
     .fetch_all(pool)
@@ -173,6 +175,7 @@ async fn a_deletion_does_not_depend_on_the_other_torrents_of_its_job() {
         (&[HASH_MISSING], FailsOnTmdb),
         (&[HASH_UNKNOWN, HASH_MISSING], FailsOnTmdb),
     ];
+    let fails = |hash: &&&str| [HASH_UNKNOWN, HASH_MISSING].contains(*hash);
     let pool = connect().await;
     let mut wrong = Vec::new();
     for (job, unknown) in cases {
@@ -194,6 +197,13 @@ async fn a_deletion_does_not_depend_on_the_other_torrents_of_its_job() {
             let id = enqueue_raw_at(&pool, &payload(&job), 10).await;
             let worker = sole_worker(&pool, &half_broken_tmdb());
             worker.run_once().await.expect("run the job");
+            let works = job.iter().any(|hash| !fails(&hash));
+            if works && *unknown == Refused {
+                // It is split before anything is done, and the two new jobs do the work.
+                for _ in 0..2 {
+                    worker.run_once().await.expect("run a new job");
+                }
+            }
 
             let seeded = [HASH_A, HASH_DOOMED, HASH_LOCAL, HASH_FOUND, HASH_UNKNOWN];
             let expected = seeded.map(|hash| match hash {
@@ -204,7 +214,6 @@ async fn a_deletion_does_not_depend_on_the_other_torrents_of_its_job() {
             let actual = left_of(&seeded).await;
             // With work done, the torrents that failed wait in a job of their
             // own. With none, the job itself says what failed.
-            let fails = |hash: &&&str| [HASH_UNKNOWN, HASH_MISSING].contains(*hash);
             let mut failing: Vec<String> = job
                 .iter()
                 .filter(fails)
@@ -212,9 +221,15 @@ async fn a_deletion_does_not_depend_on_the_other_torrents_of_its_job() {
                 .collect();
             // Missing torrents lead Go's retry job.
             failing.sort_by_key(|hash| hash != HASH_MISSING);
-            let works = job.iter().any(|hash| !fails(&hash));
             let (status, others) = match (works, failing.is_empty()) {
                 (true, true) => ("processed", vec![]),
+                (true, false) if *unknown == Refused => {
+                    let others = job.iter().filter(|hash| !fails(hash));
+                    let others = others.map(|hash| (*hash).to_owned()).collect();
+                    let new = [("failed", failing), ("processed", others)];
+                    let new = new.map(|(status, hashes)| (status.to_owned(), hashes));
+                    ("processed", new.to_vec())
+                }
                 (true, false) => ("processed", vec![("pending".to_owned(), failing)]),
                 (false, _) if *unknown == Refused => ("failed", vec![]),
                 (false, _) => ("retry", vec![]),
@@ -300,8 +315,8 @@ const RENAME: &str = "UPDATE torrents SET name = 'Synthetic Story.m4b', size = 6
                       WHERE info_hash = decode($1, 'hex')";
 
 /// Something that someone else does to [`HASH_DOOMED`].
-struct Change {
-    name: &'static str,
+pub(super) struct Change {
+    pub(super) name: &'static str,
     /// What is there before the torrent is read.
     before: &'static [&'static str],
     sql: &'static [&'static str],
@@ -311,7 +326,7 @@ struct Change {
 }
 
 impl Change {
-    async fn make(&self, connection: &mut PgConnection) {
+    pub(super) async fn make(&self, connection: &mut PgConnection) {
         self.run(self.sql, connection).await;
     }
 
@@ -336,7 +351,7 @@ const CLASSIFY_AGAIN: &str =
      tsv, published_at, size) VALUES (decode($1, 'hex'), 'ebook', '[]', now(), now(), '', now(), 1) \
      ON CONFLICT (id) DO UPDATE SET updated_at = EXCLUDED.updated_at";
 
-fn changes() -> [Change; 11] {
+pub(super) fn changes() -> [Change; 11] {
     let untouched = kept(1);
     let came_back = Left {
         audited: true,
@@ -449,44 +464,38 @@ async fn a_torrent_that_changed_since_it_was_read_is_not_deleted() {
             let id = enqueue_raw_at(&pool, &payload(&job), 10).await;
             let worker = sole_worker(&pool, &half_broken_tmdb());
 
-            // The worker's snapshot is older than its wait for this lock.
-            let mut hold = outside.begin().await.expect("begin the lock holder");
-            sqlx::query("LOCK TABLE torrent_hints IN ACCESS EXCLUSIVE MODE")
-                .execute(&mut *hold)
-                .await
-                .expect("lock torrent_hints");
-            let write = async {
-                wait_until_a_handler_is_stalled(&outside).await;
-                change.make(&mut hold).await;
-                hold.commit().await.expect("commit the change");
-            };
-            let (ran, ()) = tokio::join!(worker.run_once(), write);
-            ran.expect("run the job");
+            run_and_change(&worker, &outside, async |hold| change.make(hold).await).await;
 
-            let refused = change.left[0] != DELETED;
-            assert_eq!(left(HASH_DOOMED).await, change.left[0], "{name}");
-            let seen = status_and_error(&pool, &id).await;
-            if refused {
-                // Nothing is written for a neighbour either: the job runs again.
-                let error = format!(
-                    "job failed to process: torrents to delete changed since they were read: \
-                     {HASH_DOOMED}"
-                );
-                assert_eq!(seen, ("retry".to_owned(), 0, error), "{name}");
-                assert_eq!(left(HASH_LOCAL).await, kept(0), "{name}");
-                make_ready(&pool, &id).await;
-                worker.run_once().await.expect("run the job again");
-            }
+            // The job is done, and so is its neighbour.
             assert_eq!(job_status(&pool, &id).await, "processed", "{name}");
-            assert_eq!(
-                left(HASH_DOOMED).await,
-                change.left[1],
-                "{name}, second run"
-            );
             let classified = i64::try_from(neighbours.len()).expect("a count");
             assert_eq!(left(HASH_LOCAL).await, kept(classified), "{name}");
+            assert_eq!(left(HASH_DOOMED).await, change.left[0], "{name}");
+            run_again(&pool, &worker, &id, &change.left, &name).await;
         }
     }
+}
+
+/// Runs the job that takes the place of `id` for [`HASH_DOOMED`], if something
+/// of it was left.
+async fn run_again(
+    pool: &PgPool,
+    worker: &ProcessTorrentWorker,
+    id: &str,
+    expected: &[Left; 2],
+    name: &str,
+) {
+    let again = queued_besides(pool, &[id]).await;
+    if expected[0] == DELETED {
+        assert_eq!(again, [], "{name}");
+        return;
+    }
+    assert_eq!(again.len(), 1, "{name}: {again:?}");
+    assert_eq!(again[0].torrents(), [HASH_DOOMED], "{name}");
+    make_ready(pool, &again[0].id).await;
+    worker.run_once().await.expect("run the new job");
+    assert_eq!(job_status(pool, &again[0].id).await, "processed", "{name}");
+    assert_eq!(left(HASH_DOOMED).await, expected[1], "{name}, second run");
 }
 
 /// The torrent as it is now, to be deleted for that.
@@ -863,28 +872,28 @@ async fn a_torrent_that_changed_after_the_last_look_is_not_deleted() {
 
         worker.run_once().await.expect("run the job");
 
-        // The hash waits for a flush whether or not the job was given back.
-        let refused = expected[0] != DELETED;
+        // The hash waits for a flush whether or not the torrent was deleted.
         let gone = Left {
             blocked: false,
             ..DELETED
         };
-        let now = if refused { expected[0] } else { gone };
+        let spared = expected[0] != DELETED;
+        let now = if spared { expected[0] } else { gone };
         assert_eq!(left(HASH_DOOMED).await, now, "{name}");
-        assert_eq!(left(HASH_LOCAL).await, kept(i64::from(!refused)), "{name}");
-        let status = if refused { "retry" } else { "processed" };
-        assert_eq!(job_status(&pool, &id).await, status, "{name}");
+        assert_eq!(left(HASH_LOCAL).await, kept(1), "{name}");
+        assert_eq!(job_status(&pool, &id).await, "processed", "{name}");
 
         blocker.manager.finalize().await.expect("flush");
         assert_eq!(left(HASH_DOOMED).await, expected[0], "{name}, flushed");
-        if refused {
-            make_ready(&pool, &id).await;
-            worker.run_once().await.expect("run the job again");
+        let again = queued_besides(&pool, &[&id]).await;
+        assert_eq!(again.len(), usize::from(spared), "{name}: {again:?}");
+        if spared {
+            assert_eq!(again[0].torrents(), [HASH_DOOMED], "{name}");
+            make_ready(&pool, &again[0].id).await;
+            worker.run_once().await.expect("run the new job");
             blocker.manager.finalize().await.expect("flush again");
         }
-        assert_eq!(job_status(&pool, &id).await, "processed", "{name}");
         assert_eq!(left(HASH_DOOMED).await, expected[1], "{name}, second run");
-        assert_eq!(left(HASH_LOCAL).await, kept(1), "{name}, second run");
     }
 }
 
@@ -925,30 +934,20 @@ async fn deletions_follow_the_model_of_sole_mode() {
     trace.enqueued(&pool).await;
     let worker = sole_worker(&pool, &half_broken_tmdb());
     let outside = connect().await;
-    let mut hold = outside.begin().await.expect("begin the lock holder");
-    sqlx::query("LOCK TABLE torrent_hints IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *hold)
-        .await
-        .expect("lock torrent_hints");
-    let write = async {
-        wait_until_a_handler_is_stalled(&outside).await;
-        sqlx::query(
-            "UPDATE torrents SET name = 'Synthetic Story.m4b', size = 60000000 \
-                     WHERE info_hash = decode($1, 'hex')",
-        )
-        .bind(HASH_A)
-        .execute(&outside)
-        .await
-        .expect("rename the torrent");
+    run_and_change(&worker, &outside, async |_| {
+        sqlx::query(RENAME)
+            .bind(HASH_A)
+            .execute(&outside)
+            .await
+            .expect("rename the torrent");
         trace.changed(&outside, HASH_A).await;
-        hold.commit().await.expect("release the worker");
-    };
-    let (ran, ()) = tokio::join!(worker.run_once(), write);
-    ran.expect("run the job");
+    })
+    .await;
     trace.polled(&pool).await;
     assert_eq!(left(HASH_A).await, kept(0));
-    make_ready(&pool, &id).await;
-    worker.run_once().await.expect("run the job again");
+    let again = queued_besides(&pool, &[&id]).await;
+    make_ready(&pool, &again[0].id).await;
+    worker.run_once().await.expect("run the new job");
     trace.polled(&pool).await;
     assert_eq!(left(HASH_A).await, kept(1));
 

@@ -21,7 +21,8 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchOptions {
     /// Free-text app-query (Go `SearchParams.QueryString`). `None` or `""`
-    /// means no FTS predicate and no relevance order.
+    /// means no FTS predicate and no relevance order. A text without a word,
+    /// such as `*`, means no FTS predicate, and every row is as relevant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     /// Predicate tree lowered to SQL by Lane S S2.
@@ -66,7 +67,7 @@ impl SearchOptions {
     }
 
     /// Set Go `SearchParams.QueryString`; Lane S S2 emits FTS SQL only for a
-    /// non-empty value.
+    /// value with a word.
     pub fn with_query(mut self, query: impl Into<String>) -> Self {
         self.query = Some(query.into());
         self
@@ -189,6 +190,24 @@ pub enum TorrentContentFacet {
 }
 
 impl TorrentContentFacet {
+    /// Whether people name the values of this facet. One can then be called "null". In all other
+    /// facets that text stands for "unknown".
+    #[must_use]
+    pub const fn has_names(self) -> bool {
+        match self {
+            Self::TorrentSource | Self::TorrentTag | Self::ContentGenre => true,
+            Self::ContentType
+            | Self::FileType
+            | Self::Language
+            | Self::ReleaseYear
+            | Self::VideoResolution
+            | Self::VideoSource
+            | Self::Video3D
+            | Self::VideoCodec
+            | Self::VideoModifier => false,
+        }
+    }
+
     /// Return the GraphQL facet key and Go aggregation-map key used by Lane S
     /// S3's count-per-value SQL.
     pub const fn key(self) -> &'static str {

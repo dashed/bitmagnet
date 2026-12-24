@@ -218,6 +218,10 @@ struct Drive {
     reader: PgConnection,
     /// The persisted filter after the last step that can write it.
     filter: Option<StableBloomFilter>,
+    /// How many jobs have to take the place of the one that is about to be settled:
+    /// one for the torrents that were there, but no longer as the worker had read
+    /// them, and one for those that failed.
+    new_jobs: usize,
     /// Sets the info hashes of a run apart.
     run: u32,
     changes: u64,
@@ -314,6 +318,7 @@ impl Drive {
             barrier,
             reader: PgConnection::connect_with(&options).await?,
             filter: None,
+            new_jobs: 0,
             run: 0,
             changes: 0,
             failed_commits: 0,
@@ -387,14 +392,26 @@ impl Drive {
                 true
             }
             ("fail_to_write", Some(Stopped::Reading)) => self.fail_to_write().await?,
-            ("settle", Some(Stopped::Settling)) => match self.pass_barrier().await? {
-                Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })) => true,
-                other => bail!("the job did not settle: {other:?}"),
-            },
+            ("settle", Some(Stopped::Settling)) if self.new_jobs == 0 => {
+                match self.pass_barrier().await? {
+                    Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })) => true,
+                    other => bail!("the job did not settle: {other:?}"),
+                }
+            }
+            ("settle_and_requeue", Some(Stopped::Settling)) if self.new_jobs > 0 => {
+                match self.pass_barrier().await? {
+                    Ok(AdmittedConsumeOutcome::Split { children, .. })
+                        if children == self.new_jobs =>
+                    {
+                        true
+                    }
+                    other => bail!("not {} new jobs: {other:?}", self.new_jobs),
+                }
+            }
             ("fail_to_settle", Some(Stopped::Settling)) => self.fail_to_settle().await?,
             (
                 "enqueue" | "read_job" | "change" | "flush" | "fail_to_flush" | "write"
-                | "fail_to_write" | "settle" | "fail_to_settle",
+                | "fail_to_write" | "settle" | "settle_and_requeue" | "fail_to_settle",
                 _,
             ) => false,
             _ => return Ok("unsupported"),
@@ -475,8 +492,8 @@ impl Drive {
         Ok(read)
     }
 
-    /// Someone else writes a torrent: one that the worker has read to delete it,
-    /// or any between two jobs.
+    /// Someone else writes a torrent: one that the worker has read to delete or
+    /// to classify it, or any between two jobs.
     async fn change(
         &mut self,
         torrent: &str,
@@ -486,7 +503,7 @@ impl Drive {
         let hash = self.hash(torrent);
         let is = if stopped.is_some() {
             match self.read().await?.get(torrent) {
-                Some(row) if row.was == "Banned" => row.is,
+                Some(row) if ["Banned", "Plain"].contains(&row.was) => row.is,
                 _ => return Ok(false),
             }
         } else {
@@ -536,6 +553,11 @@ impl Drive {
 
     /// Lets the worker go on, until it wants to settle or has given the job back.
     async fn write(&mut self) -> Result<()> {
+        let read = self.read().await?;
+        let failed = |row: &Read| ["Gone", "Broken"].contains(&row.was);
+        let changed = |row: &Read| !failed(row) && row.is != "Gone" && row.touched;
+        self.new_jobs =
+            usize::from(read.values().any(failed)) + usize::from(read.values().any(changed));
         execute(&mut self.reader, "COMMIT").await?;
         self.run_to_a_stop().await?;
         self.filter = self.persisted_filter().await?;
@@ -554,8 +576,8 @@ impl Drive {
     /// one has written since.
     async fn fail_to_write(&mut self) -> Result<bool> {
         let read = self.read().await?;
-        let mut to_delete = (read.values()).filter(|row| row.was == "Banned" && row.is != "Gone");
-        let deletes = to_delete.clone().count() > 0 && to_delete.all(|row| !row.touched);
+        let deletes =
+            (read.values()).any(|row| row.was == "Banned" && row.is != "Gone" && !row.touched);
         if !deletes || self.failed_commits >= FAILED_COMMITS {
             return Ok(false);
         }

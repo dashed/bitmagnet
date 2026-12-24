@@ -2,6 +2,7 @@ package search
 
 import (
 	"errors"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -126,8 +127,8 @@ func parseTimeFrame(timeFrame string) (time.Time, time.Time, error) {
 		)
 		// Start of last week is 7 days before start of this week
 		startTime = thisWeekStart.AddDate(0, 0, -7)
-		// End of last week is 1 second before start of this week
-		endTime = thisWeekStart.Add(-time.Second)
+		// Last week ends where this week starts
+		endTime = thisWeekStart.Add(-time.Nanosecond)
 
 		return startTime, endTime, nil
 
@@ -140,8 +141,8 @@ func parseTimeFrame(timeFrame string) (time.Time, time.Time, error) {
 		thisMonthStart := time.Date(endTime.Year(), endTime.Month(), 1, 0, 0, 0, 0, time.UTC)
 		// Start of last month
 		startTime = thisMonthStart.AddDate(0, -1, 0)
-		// End of last month is 1 second before start of this month
-		endTime = thisMonthStart.Add(-time.Second)
+		// Last month ends where this month starts
+		endTime = thisMonthStart.Add(-time.Nanosecond)
 
 		return startTime, endTime, nil
 
@@ -154,8 +155,8 @@ func parseTimeFrame(timeFrame string) (time.Time, time.Time, error) {
 		thisYearStart := time.Date(endTime.Year(), 1, 1, 0, 0, 0, 0, time.UTC)
 		// Start of last year
 		startTime = thisYearStart.AddDate(-1, 0, 0)
-		// End of last year is 1 second before start of this year
-		endTime = thisYearStart.Add(-time.Second)
+		// Last year ends where this year starts
+		endTime = thisYearStart.Add(-time.Nanosecond)
 
 		return startTime, endTime, nil
 	}
@@ -234,27 +235,33 @@ func parseRelativeTime(relTime string) (time.Duration, error) {
 		return 0, err
 	}
 
-	unit := matches[2]
+	var unit time.Duration
 
-	// Convert to duration
-	switch unit {
+	switch matches[2] {
 	case "s": // seconds
-		return time.Duration(value) * time.Second, nil
+		unit = time.Second
 	case "m": // minutes
-		return time.Duration(value) * time.Minute, nil
+		unit = time.Minute
 	case "h": // hours
-		return time.Duration(value) * time.Hour, nil
+		unit = time.Hour
 	case "d": // days
-		return time.Duration(value) * 24 * time.Hour, nil
+		unit = 24 * time.Hour
 	case "w": // weeks
-		return time.Duration(value) * 7 * 24 * time.Hour, nil
+		unit = 7 * 24 * time.Hour
 	case "M": // months (approximate)
-		return time.Duration(value) * 30 * 24 * time.Hour, nil
+		unit = 30 * 24 * time.Hour
 	case "y": // years (approximate)
-		return time.Duration(value) * 365 * 24 * time.Hour, nil
+		unit = 365 * 24 * time.Hour
 	default:
 		return 0, errors.New("unknown time unit. Valid units: s, m, h, d, w, M, y")
 	}
+
+	// A duration has room for 292 years. More would overflow, and start in the future.
+	if time.Duration(value) > math.MaxInt64/unit {
+		return math.MaxInt64, nil
+	}
+
+	return time.Duration(value) * unit, nil
 }
 
 // parseDateString attempts to parse a date string in various formats

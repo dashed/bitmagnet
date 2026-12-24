@@ -12,7 +12,6 @@ mod dht_discovered_node_ping_worker;
 mod dht_discovered_node_scheduler;
 mod dht_discovery;
 mod dht_dispatch;
-mod dht_driver;
 mod dht_inbound_stats;
 mod dht_info_hash_deduper;
 mod dht_info_hash_triage;
@@ -25,17 +24,12 @@ mod dht_runtime_health;
 mod dht_sample_infohashes_producer;
 mod dht_sample_infohashes_worker;
 mod dht_send;
-mod dht_supervisor;
+mod failed_receive;
 mod inbound;
 mod krpc;
 mod ktable;
 mod ktable_core;
 mod node_table;
-mod ping_find_node;
-mod ping_find_node_dispatch;
-mod ping_find_node_driver;
-mod ping_find_node_send;
-mod ping_find_node_supervisor;
 mod query_send;
 mod rate_limit;
 mod receive;
@@ -68,8 +62,8 @@ pub use dht_bootstrap_ping_producer::{
     DhtBootstrapPingProducerStats, DhtBootstrapPingProducerStatsHandle,
 };
 pub use dht_client::{
-    DhtClient, DhtClientError, FindNodeResult, GetPeersResult, GetPeersScrapeResult,
-    PingFindNodeClient, PingFindNodeClientError, PingResult, SampleInfoHashesResult,
+    DhtClient, DhtClientError, FindNodeResult, GetPeersResult, GetPeersScrapeResult, PingResult,
+    SampleInfoHashesResult,
 };
 pub use dht_concurrent_supervisor::{
     DhtConcurrentSupervisor, DhtConcurrentSupervisorExit, DhtInboundAdmissionPolicy,
@@ -104,7 +98,6 @@ pub use dht_discovery::{
     DhtDiscoveryReserveError, DhtDiscoverySender, DhtDiscoveryStats, DhtDiscoveryStatsHandle,
 };
 pub use dht_dispatch::{DhtDispatchOutcome, DhtDispatcher};
-pub use dht_driver::{DhtDriver, DhtDriverError, DhtDriverOutcome};
 pub use dht_inbound_stats::{DhtInboundStats, DhtInboundStatsSnapshot};
 pub use dht_info_hash_deduper::DhtInfoHashDeduper;
 pub use dht_info_hash_triage::{
@@ -130,7 +123,7 @@ pub use dht_responder::{
 };
 pub use dht_runtime::{
     DhtRuntime, DhtRuntimeClient, DhtRuntimeClientError, DhtRuntimeConfig, DhtRuntimeConfigError,
-    DhtRuntimeControlledQueryError, DhtRuntimeDriverError, DhtRuntimeExit, DhtRuntimeStartError,
+    DhtRuntimeControlledQueryError, DhtRuntimeExit, DhtRuntimeStartError,
     DHT_DISCOVERY_QUEUE_CAPACITY,
 };
 pub use dht_runtime_health::{
@@ -145,8 +138,7 @@ pub use dht_sample_infohashes_worker::{
     DhtSampleInfoHashesWorker, DhtSampleInfoHashesWorkerConfig, DhtSampleInfoHashesWorkerExit,
     DhtSampleInfoHashesWorkerStats, DhtSampleInfoHashesWorkerStatsHandle,
 };
-pub use dht_send::{send_dht_reply, DhtSendError};
-pub use dht_supervisor::{DhtSupervisor, DhtSupervisorExit};
+pub use dht_send::{send_dht_reply, DatagramSender, DhtSendError};
 pub use inbound::{
     InboundError, InboundLimitKind, InboundShapeKind, InboundSyntaxKind,
     MAX_INBOUND_DATAGRAM_BYTES, MAX_INBOUND_NESTING_DEPTH, MAX_INBOUND_VALUES,
@@ -161,15 +153,6 @@ pub use ktable_core::{
     HASH_TABLE_CAPACITY,
 };
 pub use node_table::{NodeTable, RoutingNode, NODE_TABLE_CAPACITY, NODE_TABLE_CLOSEST_LIMIT};
-pub use ping_find_node::{PingFindNodeError, PingFindNodeResponder};
-pub use ping_find_node_dispatch::{
-    PingFindNodeDispatchOutcome, PingFindNodeDispatcher, PingFindNodeReply,
-};
-pub use ping_find_node_driver::{
-    PingFindNodeDriver, PingFindNodeDriverError, PingFindNodeDriverOutcome,
-};
-pub use ping_find_node_send::{send_ping_find_node_reply, DatagramSender, PingFindNodeSendError};
-pub use ping_find_node_supervisor::{PingFindNodeSupervisor, PingFindNodeSupervisorExit};
 pub use query_send::{register_and_send_query, QuerySendError};
 pub use rate_limit::{
     DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtOutboundRateLimiter,

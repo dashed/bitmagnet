@@ -35,9 +35,10 @@ impl Driver for SearchQueryDriver {
     fn run(&self, input: &Value) -> Result<Value> {
         let params: TorznabSearchParams = serde_json::from_value(input.clone())?;
         let query = bitmagnet_search_query::build_query(&params)?;
-        let items = self
-            .handle
-            .block_on(query.fetch(Reader::without_limit(&self.pool)))?;
+        let items = self.handle.block_on(async {
+            let snapshot = Reader::without_limit(&self.pool).snapshot().await?;
+            query.fetch(snapshot).await
+        })?;
 
         Ok(Value::Array(
             items
@@ -47,9 +48,9 @@ impl Driver for SearchQueryDriver {
                         "info_hash": item.info_hash.to_string(),
                         "info_hash_v1": item.info_hash_v1.map(|bytes| hex_lower(&bytes)),
                         "info_hash_v2": item.info_hash_v2.map(|bytes| hex_lower(&bytes)),
-                        "published_at": item.published_at,
-                        "seeders": item.seeders,
-                        "leechers": item.leechers,
+                        "published_at": item.published_at.seconds(),
+                        "seeders": item.max_source_seeders,
+                        "leechers": item.max_source_leechers,
                         "release_year": item.release_year,
                         "imdb_id": item.imdb_id,
                         "tmdb_id": item.tmdb_id,

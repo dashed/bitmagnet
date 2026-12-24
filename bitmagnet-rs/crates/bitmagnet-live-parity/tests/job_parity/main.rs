@@ -7,7 +7,7 @@
 //! what each side asked TMDB must be the same.
 //!
 //! Go cannot say what the worker must do with a job that it leaves alone,
-//! splits or carves up. [`settlement`] works that out from the request and the
+//! or splits. [`settlement`] works that out from the request and the
 //! worker's contract. It also records what the worker commits, and has Spock
 //! check that very run against `docs/dev/rust-rewrite/spec/sole_settlement.spock`.
 //! [`staging`] adds what chance rarely makes, and [`controls`] has one job for
@@ -383,11 +383,6 @@ const REACHED: &[&str] = &[
     "replayed by Spock",
 ];
 
-/// Whether a line of a job's error is about a torrent that the worker refuses.
-fn is_refusal(line: &str) -> bool {
-    line.starts_with("hint: ") || line.starts_with("ambiguous: ")
-}
-
 /// `run` without the queue, which [`settlement`] checks by the contract.
 fn without_jobs(run: &Run) -> Run {
     let mut run = run.clone();
@@ -431,18 +426,8 @@ fn judge(
     let rust = sides.settle(name, scenario, around, &expected, poll);
     describe(scenario, &go);
     let mut wrong: Vec<String> = rust.objections.iter().map(ToString::to_string).collect();
-    match (rust.fate, &expected.others) {
-        (Fate::Processed | Fate::PutOff, None) => wrong.push(differences(&go, &rust.run)),
-        // The rest of the job is as Go leaves it without the refused torrents. If
-        // it fails, its error has a line more for each of these.
-        (Fate::Processed | Fate::PutOff, Some(others)) => {
-            let mut rust = rust.run.clone();
-            if let Some(error) = &mut rust.error {
-                error.retain(|line| !is_refusal(line));
-            }
-            wrong.push(differences(&without_jobs(others), &without_jobs(&rust)));
-        }
-        _ => {}
+    if [Fate::Processed, Fate::PutOff].contains(&rust.fate) && expected.others.is_none() {
+        wrong.push(differences(&go, &rust.run));
     }
     wrong.retain(|wrong| !wrong.is_empty());
     let unblocked = sides.unblocked(scenario);
@@ -475,8 +460,7 @@ fn go_and_the_worker_commit_the_same() {
             if let Some(reason) = rust.left_out {
                 classify(true, reason);
             }
-            let in_part = rust.fate == Fate::Processed && expected.others.is_some();
-            classify(in_part, "refused in part");
+            classify(expected.refuses_a_part(), "refused in part");
             let report = format!("{}\n{}", scenario.payload(), wrong.join("\n"));
             TestResult::check(wrong.is_empty(), report)
         },

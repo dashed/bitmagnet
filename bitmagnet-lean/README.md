@@ -1,0 +1,229 @@
+# Proofs about the Rust code
+
+[Lean 4](https://lean-lang.org) proofs of the rules that the Rust port rests on
+([#101](https://github.com/dashed/bitmagnet/issues/101)). Spock and Everystate check every case of a small
+size, and these hold for every size.
+
+A proof is about a definition in Lean, not about the code. So the definitions also run as programs, and a
+test compares them with the real code. The proof says what the definition does, and the test says that the
+code does the same on the inputs that it tried. Where nothing compares the two, it says so below.
+
+| Rule                    | Definitions and theorems                                                                                     | Code                                                                                                   | Comparison                                                                                                                    |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| The batch planner       | [`BatchPlan.lean`](Bitmagnet/Queue/BatchPlan.lean), [`BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-batch-plan`. In `bitmagnet-queue`: `batch.rs`, parts of `batch_handler.rs`, `message.rs`    | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs`                         |
+| A job reads each change | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)                                           | `ensure_process_torrent_jobs` of migration 38, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
+
+## Running it
+
+Lean 4.36.0, and nothing else: there is no Mathlib. Official Lean decides, and CI builds with it from
+nothing. Another implementation is fine for quick work, but not in the same `.lake` folder.
+
+```sh
+docs/dev/rust-rewrite/spec/campaigns.py theorems   # lake build, then each theorem and its axioms against the list
+cd bitmagnet-rs
+BITMAGNET_LEAN_BATCH_PLANNER=$PWD/../bitmagnet-lean/.lake/build/bin/batch-planner \
+  cargo test -p bitmagnet-queue --test lean_batch_planner -- --ignored
+BITMAGNET_LEAN_ENSURE_JOB=$PWD/../bitmagnet-lean/.lake/build/bin/ensure-job \
+BITMAGNET_QUEUE_TEST_DATABASE_URL=postgres://... \
+  cargo test -p bitmagnet-queue --test lean_ensure_job -- --ignored   # copies that database, which must be migrated
+```
+
+Every theorem that is not `private` is a promise and has a line in
+[`campaigns.txt`](../docs/dev/rust-rewrite/spec/campaigns.txt) with the axioms that it rests on. CI fails if a
+theorem has no line or a line has no theorem. It also fails, whatever the list says, on any axiom besides
+`propext`, `Classical.choice` and `Quot.sound`, so on `sorry` and `native_decide`, and on a definition for which
+the compiler is told to run other code. The list has the names, not the statements: a theorem that got weaker
+under its old name shows only in the diff.
+
+## The batch planner
+
+| Lean                                                             | Rust                                                                                        |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `BatchPlan.Request`, `Plan`, `Chunk` and its functions           | the same names in the crate `bitmagnet-batch-plan`: every decision about a page             |
+| `Planner.new`, `selection`, `shouldQuery`, `addPage`, `finalize` | the methods of `BatchPlanner`, which holds a `Chunk`                                        |
+| `BatchMessage`, `apisDisabled`                                   | `ProcessTorrentBatchParams`                                                                 |
+| `jobFor`, `torrentsJob`, `batchJob`                              | `job_for`, `process_torrent_job`, `process_torrent_batch_job`, and the fields of `QueueJob` |
+| `Planner.fill`, `handle`                                         | the loop and the two checks in `handle_process_torrent_batch_payload_with_clock`            |
+| `Table.page`                                                     | `process_torrent_batch_select_page` of migration 31                                         |
+| `run`                                                            | the queue, which gives each batch job to the handler                                        |
+
+**Proven**, for every page size, chunk size and message, and for every answer of the database unless a line
+says otherwise. _B_ is the page size, _C_ the chunk size, both above 0:
+
+- A page is taken exactly if its hashes ascend from the cursor and it has at most _B_ of them. A refused one
+  changes nothing.
+- The torrents of a chunk stand in its jobs in ascending order, and so do those of a whole batch, across all
+  chunks. So none is planned twice.
+- The cursor never goes back, and the next chunk starts right after the last torrent of this one.
+- A chunk has at most _C + B − 1_ torrents, and at least _C_ unless it is the last.
+- Each job has the mode, workflow and flags of its batch, and the priority: 4 if the flag `apis_enabled` is the
+  boolean `false`, else 10. The job for the next chunk has the same message but for the cursor.
+- If each answer is a page of a table, a torrent that matches at every question, and is above the first cursor,
+  is in exactly one job. In a batch from the beginning, that is each one whose hash is not all zeros. The other
+  torrents may come, go or change between any two questions.
+- If all that ever matches is among _N_ torrents, the batch ends without an error, after at most
+  _N / C + 1_ chunks.
+- If the table doesn't change, the jobs name exactly what matches above the first cursor.
+
+**Not true**, each shown by a `known_limit_` theorem:
+
+- A batch from the beginning leaves out a torrent whose hash is all zeros, because the cursor is exclusive and
+  starts there.
+- With a page size of 0 the planner would find nothing and say that it is done. With a chunk size of 0 it still
+  reads one page. The handler refuses both sizes, and the constructor of the job never writes them.
+- `finalize` before any page leaves a batch job with the same message, and `add_page` still takes a page after
+  the last one. The handler does neither.
+
+**Assumed, or left out:**
+
+- **No torrent has a hash of zeros.** The importer refuses one, and the crawler checks the metadata of a torrent
+  against its hash. A batch from the beginning would leave it out, see above.
+- **The theorems are about planned jobs.** The handler skips a planned job if an equal one is waiting or
+  running, so "in exactly one job" holds for the plan and not for the queue. Whether the torrent is then read
+  again is a question for `batch_queue.spock`.
+- **What a changing table means.** A torrent that starts or stops matching in the middle of a batch may be in a
+  job or not, depending on where the cursor is. Only one that matches at every question is promised a job. One
+  that is updated after `UpdatedBefore` stops matching, on purpose.
+- **An error of the database.** Every question has an answer here. In the code an error ends the job before it
+  inserts anything, and the queue runs it again.
+- **The JSON of a job, and its fingerprint.** `fingerprint_backoff_parity.rs` and `batch_plan_parity.rs`
+  compare them with Go.
+- **`usize` has 64 bits.**
+
+**The comparison** makes 10,000 sequences of calls with Ephyra: pages that must be taken and pages that must be
+refused, calls after the last page and after the plan, sizes of 0 and near 2^64. After each call the result, the
+selection, `should_query`, the cursor and the plan that `finalize` would make must be equal. Each kind of step
+has to come up in one of a hundred sequences, or the test fails. 10,000 whole batches follow, over tables that
+change between the questions.
+
+It does not reach the saturation of `chunk_size`, which takes 2^64 torrents. And its loop around the planner is a
+copy of the handler's, because the real one asks PostgreSQL. `drive-batch-worker.sh` drives the real handler.
+
+## A job reads each change
+
+Whoever changes a torrent calls `ensure_process_torrent_jobs` in the same transaction. The promise is that once
+this transaction has committed, a job reads the change. Workers and other callers go on all the time, so the
+definition has two parts:
+
+- `Step` is one statement of any transaction, or a part of one: a call, a worker, or the cleanup. A `Run` is any
+  number of steps, by any number of transactions, in any order that the rules of PostgreSQL allow.
+- `alone` is a small function: what a call does if nobody else does anything meanwhile. This one runs beside the
+  real function.
+
+**Proven**, for any number of transactions, payloads and jobs, and for any limits:
+
+- **`a_job_reads_what_was_committed`.** When a call has committed, each payload that it asked for has a job that
+  waits. At any later moment, that job still waits, or a worker has claimed it since, or its worker has ended it:
+  as `processed`, after a read that saw this transaction, or as `failed`.
+- **It isn't empty.** `a_call_adds_the_job`, `a_call_locks_a_job_that_waits` and `a_call_adds_a_copy` each show a
+  call that commits.
+- **Each rule is needed.** Without it there is a run that loses a change: a call commits, in the end no job is
+  active and none has failed, and whoever has read the torrents did so before the commit.
+
+  | Theorem                                           | The rule that is off                                 |
+  | ------------------------------------------------- | ---------------------------------------------------- |
+  | `without_a_look_a_change_is_lost`                 | a job that runs is not enough                        |
+  | `without_a_lock_a_change_is_lost`                 | the look locks the job that waits                    |
+  | `without_the_lock_until_the_end_a_change_is_lost` | the lock stays until the commit                      |
+  | `without_a_claim_first_a_change_is_lost`          | a worker claims the job before it reads the torrents |
+
+- **`a_copy_is_added_beside_jobs_that_run`.** A call adds a second job only after a look that saw all lower
+  numbers active, and that passed over every job it saw. It passes over a job only while another transaction runs
+  it, or when it has ended.
+- **`a_call_alone`.** A call that nobody disturbs adds what `alone` says, or raises the error that it says.
+
+**Not true**, each shown by a `known_limit_` theorem:
+
+- The number of a copy doesn't say how many jobs run. A call can reach the limit of copies though no two jobs
+  have ever run at the same time: it is enough that a worker claims each job just when the look comes to it, and
+  gives it back.
+- Number 1 is added without a look, also if a copy waits. Then two jobs read the same torrents.
+
+**A read isn't yet a result.** The theorem ends where a worker has read the change. If another worker has read the
+torrent before it and writes after it, the older answer can win, or both rows stay. A copy makes such a pair:
+it runs beside the job that was there. `known_limit_the_older_answer_can_win` in
+[`same_torrent.spock`](../docs/dev/rust-rewrite/spec/same_torrent.spock) shows it, and #48 is about the fix.
+One worker that runs one job at a time doesn't have the problem.
+
+**What it says about time: nothing.** No theorem says that a worker ever claims the job. One that has failed may
+wait for hours, and one that has used up its tries ends as `failed`.
+
+### What it assumes
+
+| Of PostgreSQL                                                                                                                                                                | From                                                                                                  |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| A statement sees what had committed when it began                                                                                                                            | [13.2.1, Read Committed](https://www.postgresql.org/docs/16/transaction-iso.html#XACT-READ-COMMITTED) |
+| A row lock holds until the transaction ends, or goes back to a savepoint from before it. `FOR UPDATE` keeps out `FOR SHARE`, and two `FOR SHARE` can stand beside each other | [13.3.2, Row-Level Locks](https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-ROWS)      |
+| A statement that locks a row goes by the newest version of it, not by its snapshot                                                                                           | 13.2.1, and tried, see below                                                                          |
+| A transaction commits all that it did at one moment, or nothing                                                                                                              | [3.4, Transactions](https://www.postgresql.org/docs/16/tutorial-transactions.html)                    |
+
+The third one decides whether a look can hold a job that has ended. So it was tried with the function of migration
+38 on PostgreSQL 16.16, with a stop between the snapshot of the look and its locks. A worker runs the job when the
+look begins, and then:
+
+| The job meanwhile                    | The look       | The call     |
+| ------------------------------------ | -------------- | ------------ |
+| ends as `processed`, committed       | passes it over | adds a job   |
+| goes to `retry`, committed           | locks it       | adds nothing |
+| is given back by a rollback          | locks it       | adds nothing |
+| is marked `processed`, not committed | passes it over | adds a copy  |
+| still runs                           | passes it over | adds a copy  |
+
+In the first case PostgreSQL keeps the lock on the ended row until the call commits. The model has no such lock.
+Only the cleanup could meet it, and it skips rows that are locked.
+
+Of our code. No theorem covers any of it:
+
+| Of our code                                                                                               | Checked by                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A worker claims a job before it reads the torrents                                                        | Two tests with each real worker: `claims_first.rs` in `bitmagnet-processor`, and `claims_first_integration_test.go` in `internal/queue/server`. One stops the worker at its first read of a torrent, and by then the job must be locked. In the other a torrent changes while the worker waits to claim the job, and what it writes must follow from the change |
+| Only the worker that has claimed a job ends it                                                            | The driver of [`both_workers.spock`](../docs/dev/rust-rewrite/spec/both_workers.spock), with Go's queue server and the Rust worker on one queue. After each step, the state of each job must be as in the model, in which only the worker that holds a job ends it                                                                                              |
+| The cleanup deletes only jobs that have ended, and skips locked rows                                      | `TestCleanupDeletesOverdueJobs` and `TestCleanupLeavesALockedJob`, for Go's cleanup                                                                                                                                                                                                                                                                             |
+| A caller claims no job after a call, and has settled its own job before it asks for the same one          | Read. Go's crawler and importer claim no job at all. The batch job has claimed one of another queue, and calls it in a transaction of its own. The Rust worker calls it to split the job that it has claimed. There the type `Held` gives out the transaction only once the job is marked as ended                                                              |
+| A caller rolls back after an error of the function, and doesn't go back to a savepoint from before a call | Read, for all four                                                                                                                                                                                                                                                                                                                                              |
+| A fingerprint belongs to one payload and one number                                                       | Taken for granted. It is a SHA-256 of the payload, and of `#` and the number for a copy. A payload is JSON, so it never ends like that                                                                                                                                                                                                                          |
+
+A purge, and a reprocess that empties the queue first, delete jobs that wait as well. That is what they are for,
+and then the change is not read. A caller may call as often as it likes.
+
+### Which step is which
+
+Nothing compares `Step` with the code. [`ensure_job.spock`](../docs/dev/rust-rewrite/spec/ensure_job.spock) has
+the same steps, and its driver takes them with the real function on PostgreSQL:
+
+| Step in `ensure_job.spock`                | Steps in Lean                                                                                                     |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `calls`                                   | `asks`, and the first insert: `adds`, `isRefused`, or none as long as it is blocked                               |
+| `goes_on`, after an insert that was taken | the insert for the next payload                                                                                   |
+| `goes_on`, after one that was refused     | `looks`. With `LOOKS_AT_ONCE`, as in all tests with the driver, also the rest of the look and the insert after it |
+| `tries`                                   | `locks` or `passes`                                                                                               |
+| `adds_a_copy`                             | `seesNone`, and the insert                                                                                        |
+| `commit`, `roll_back`                     | `commits`, `rollsBack`                                                                                            |
+| `claim`                                   | `claims`, `reads`                                                                                                 |
+| `finish`                                  | `marks` as `processed`, `commits`. If it puts torrents back, the steps of a call come before the commit           |
+| `fail`                                    | `marks` as `retry` and `commits`, or `rollsBack`                                                                  |
+
+The gaps:
+
+- **The parts of one look** are steps in both models, but the driver takes a look as a whole. Two tests in
+  `tests/ensure_job/cases.rs` stop the real function in between.
+- **The end as `failed`, and the cleanup** are only in Lean.
+- That the two models have the same steps is from reading them.
+
+### Left out
+
+- **Deadlocks.** An insert also waits for a worker that has settled the same job and not committed yet. So a call
+  for jobs A and B, and a worker that has settled B and asks for A, can wait for each other. PostgreSQL then ends
+  one of the two with `40P01`. That was tried. No change is saved without a job, as that transaction is rolled
+  back as a whole. In Lean, a step that would wait can't be taken, and no theorem says that a call comes to its
+  end.
+- **Which of several jobs that wait is locked.** The function takes the one that is due first, and the model any.
+- **Rights, the delay, the priority and the number of tries** of a job, and the count that the function returns.
+- **An insert that is dropped without an error**, such as by a trigger. The limit of 1,000 rounds is for that.
+- **Stricter isolation levels.** There, a job that has changed since the snapshot is an error.
+
+**The comparison** makes 3,000 queues with Ephyra: up to five copies of four payloads, some of them waiting, some
+claimed by another session, some in `retry`, some ended, and now and then the full hundred. In most of them the
+two limits in the function are lower, which is the only change to it. After each call these must be as in Lean:
+the jobs that it added or the error, and the queue after the end. Each payload must also have a job that no other
+session can claim before the commit.

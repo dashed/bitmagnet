@@ -4,7 +4,8 @@
 //! inside the request (`internal/gql/resolvers/mutation.resolvers.go`), which
 //! is the same function the `process_torrent` queue worker calls. This adapter
 //! therefore builds Go's exact `MessageParams` from the GraphQL input and runs
-//! the existing load → classify → retry-publish → persist kernel.
+//! the existing load → classify → persist kernel, which also queues a job for the
+//! torrents that failed or changed.
 //!
 //! Only the content-attachment-free subset is served: Go's core workflow with
 //! `local_search_enabled` and `apis_enabled` both explicitly off, which is what
@@ -21,12 +22,10 @@ use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_processor::{
     load_writer_plan, persist_writer_plan, BlockingManager as ProcessorBlockingManager, BoxError,
-    DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError, RetryPublishReceipt,
-    RetryPublisher, WriterPlanError,
+    DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError, WriterPlanError,
 };
 use bitmagnet_queue::{
-    process_torrent_job, JobError, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
-    QueueStore, CLASSIFY_MODE_DEFAULT, CLASSIFY_MODE_REMATCH,
+    ProcessTorrentParams, ProtocolId, CLASSIFY_MODE_DEFAULT, CLASSIFY_MODE_REMATCH,
 };
 use futures::future::BoxFuture;
 use serde_json::Value;
@@ -65,12 +64,16 @@ const WRITER_TABLE_GRANTS: [(&str, &str); 14] = [
     ("torrents", "SELECT"),
     ("torrents_torrent_sources", "SELECT"),
 ];
-/// Column grants beyond the table grants: the idempotent retry insert's
-/// `RETURNING id` and its `ON CONFLICT (fingerprint) WHERE status ...` arbiter.
-const WRITER_COLUMN_GRANTS: [(&str, &str, &str); 3] = [
+/// Column grants beyond the table grants: what `ensure_process_torrent_jobs` reads
+/// to see whether a job waits. The writer locks such a job, and each torrent that
+/// it saves, and PostgreSQL asks for `UPDATE` on some column for that. No column is
+/// written.
+const WRITER_COLUMN_GRANTS: [(&str, &str, &str); 5] = [
     ("queue_jobs", "fingerprint", "SELECT"),
-    ("queue_jobs", "id", "SELECT"),
+    ("queue_jobs", "run_after", "SELECT"),
+    ("queue_jobs", "run_after", "UPDATE"),
     ("queue_jobs", "status", "SELECT"),
+    ("torrents", "updated_at", "UPDATE"),
 ];
 
 /// Normalized request for `torrent.reprocess`.
@@ -101,12 +104,6 @@ pub enum TorrentReprocessMutationsError {
     /// Retry publication or persistence failed.
     #[error("torrent reprocess write failed: {0}")]
     Persist(PersistWriterPlanError),
-    /// The Go-compatible retry job could not be built.
-    #[error("torrent reprocess retry job construction failed: {0}")]
-    Job(#[from] JobError),
-    /// The kernel's retry ledger held a hash that is not 40 hex characters.
-    #[error("torrent reprocess retry ledger has an invalid info hash {0}")]
-    InvalidRetryHash(String),
     /// A direct PostgreSQL read failed.
     #[error("torrent reprocess PostgreSQL read failed: {0}")]
     Database(#[from] sqlx::Error),
@@ -145,7 +142,6 @@ impl TorrentReprocessMutationsRuntime for DisabledTorrentReprocessMutationsRunti
 /// PostgreSQL implementation backed by a caller-owned, separately authorized pool.
 pub struct PgTorrentReprocessMutationsRuntime {
     pool: PgPool,
-    queue: QueueStore,
     materializer: Materializer,
 }
 
@@ -156,7 +152,6 @@ impl PgTorrentReprocessMutationsRuntime {
     /// Returns an error if the embedded core classifier fails to compile.
     pub fn new(pool: PgPool) -> Result<Self, MaterializeError> {
         Ok(Self {
-            queue: QueueStore::new(pool.clone()),
             pool,
             materializer: Materializer::from_core()?,
         })
@@ -210,16 +205,15 @@ impl TorrentReprocessMutationsRuntime for PgTorrentReprocessMutationsRuntime {
                 write_set.delete_info_hashes.len()
             )));
         }
-        let retry_job = if plan.retry_job().is_some() {
-            Some(go_retry_job(&params, plan.retry_info_hashes())?)
-        } else {
-            None
+        // Torrents that failed and those that have changed meanwhile go into jobs of
+        // their own, with the caller's flags. The caller gets success: the queue does
+        // the rest of what they asked.
+        let request = ProcessTorrentParams {
+            classifier_workflow: DEFAULT_WORKFLOW.to_owned(),
+            ..params
         };
-        let publisher = GoRetryPublisher {
-            store: &self.queue,
-            job: retry_job,
-        };
-        persist_writer_plan(&self.pool, &plan, &publisher, &RefusingBlockingManager).await?;
+        let blocking_manager = &RefusingBlockingManager;
+        persist_writer_plan(&self.pool, &request, &plan, blocking_manager).await?;
         Ok(())
     }
 }
@@ -298,56 +292,6 @@ fn classification_params(
     })
 }
 
-/// Go's `NewQueueJob(MessageParams{failedHashes, mode, workflowName, flags})`.
-///
-/// `workflowName` is the resolved default, never empty, and the flags are the
-/// caller's map, so the payload and fingerprint match Go's republish exactly.
-fn go_retry_job(
-    params: &ProcessTorrentParams,
-    retry_info_hashes: &[String],
-) -> Result<QueueJob, TorrentReprocessMutationsError> {
-    let info_hashes = retry_info_hashes
-        .iter()
-        .map(|info_hash| {
-            ProtocolId::from_hex(info_hash)
-                .map_err(|_| TorrentReprocessMutationsError::InvalidRetryHash(info_hash.clone()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(process_torrent_job(
-        &ProcessTorrentParams {
-            classify_mode: params.classify_mode,
-            classifier_workflow: DEFAULT_WORKFLOW.to_owned(),
-            classifier_flags: params.classifier_flags.clone(),
-            info_hashes,
-        },
-        QueueJobOptions::default(),
-    )?)
-}
-
-/// Publishes the Go-exact retry job in place of the kernel's flag-pinned one.
-struct GoRetryPublisher<'a> {
-    store: &'a QueueStore,
-    job: Option<QueueJob>,
-}
-
-impl RetryPublisher for GoRetryPublisher<'_> {
-    fn publish_retry<'a>(
-        &'a self,
-        _kernel_job: &'a QueueJob,
-    ) -> BoxFuture<'a, Result<RetryPublishReceipt, BoxError>> {
-        Box::pin(async move {
-            let job = self
-                .job
-                .as_ref()
-                .ok_or("torrent reprocess retry job was not prepared")?;
-            self.store
-                .insert_job_idempotent(job)
-                .await
-                .map_err(|error| Box::new(error) as BoxError)
-        })
-    }
-}
-
 /// Torrent deletion is never persisted by this runtime.
 ///
 /// `delete_xxx` and `delete_content_types` cannot be set through
@@ -397,7 +341,8 @@ impl TorrentReprocessMutationsRuntimeData {
 ///
 /// The writer must be a plain non-inheriting login role with no membership,
 /// no object-creation authority, and exactly [`WRITER_TABLE_GRANTS`] plus
-/// [`WRITER_COLUMN_GRANTS`] (directly or through `PUBLIC`).
+/// [`WRITER_COLUMN_GRANTS`] (directly or through `PUBLIC`). The crate's
+/// CONTRACT.md has the list for a deployment.
 ///
 /// # Errors
 /// Returns an error describing the first authority mismatch.
@@ -704,6 +649,27 @@ mod tests {
         )
     }
 
+    /// Deployments are written from the contract, and one right more or less keeps the
+    /// API from starting.
+    #[test]
+    fn the_contract_lists_the_rights_that_are_checked() {
+        let listed: BTreeSet<(String, String)> = include_str!("../../CONTRACT.md")
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
+            .flat_map(|(name, rights)| {
+                let rights = rights
+                    .split([',', '|', ' '])
+                    .filter(|right| !right.is_empty());
+                rights.map(move |right| (name.to_owned(), right.to_owned()))
+            })
+            .collect();
+        let tables = WRITER_TABLE_GRANTS.map(|(table, right)| (table.to_owned(), right.to_owned()));
+        let columns = WRITER_COLUMN_GRANTS
+            .map(|(table, column, right)| (format!("{table}.{column}"), right.to_owned()));
+        let checked: BTreeSet<_> = tables.into_iter().chain(columns).collect();
+        assert_eq!(listed, checked);
+    }
+
     #[tokio::test]
     async fn graphql_reprocess_builds_go_message_params_and_returns_void() {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -860,28 +826,6 @@ mod tests {
                 "{unsupported:?}"
             );
         }
-    }
-
-    #[test]
-    fn retry_job_uses_go_params_with_the_resolved_workflow() {
-        let params = ProcessTorrentParams {
-            classify_mode: CLASSIFY_MODE_REMATCH,
-            classifier_workflow: String::new(),
-            classifier_flags: flags(&[("apis_enabled", false), ("local_search_enabled", false)]),
-            info_hashes: vec![id(HASH_A), id(HASH_B)],
-        };
-        let job =
-            go_retry_job(&params, &[HASH_B.to_owned(), HASH_B.to_owned()]).expect("retry job");
-        assert_eq!(job.queue, "process_torrent");
-        assert_eq!(job.max_retries, 2);
-        assert_eq!(
-            job.payload,
-            format!(
-                "{{\"ClassifyMode\":1,\"ClassifierWorkflow\":\"default\",\
-                 \"ClassifierFlags\":{{\"apis_enabled\":false,\"local_search_enabled\":false}},\
-                 \"InfoHashes\":[\"{HASH_B}\",\"{HASH_B}\"]}}"
-            )
-        );
     }
 
     /// Pins the invariant that makes `classification_params` exact: in the core

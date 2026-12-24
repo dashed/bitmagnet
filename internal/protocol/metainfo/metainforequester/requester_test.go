@@ -1,0 +1,152 @@
+package metainforequester
+
+import (
+	"context"
+	"crypto/sha1"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// request asks a peer on this machine for the metadata of infoHash. The peer sends the extension
+// handshake and then the messages, whatever it is asked for.
+func request(t *testing.T, infoHash protocol.ID, handshake string, messages ...string) (Response, error) {
+	t.Helper()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+
+		defer func() {
+			_ = conn.Close()
+		}()
+
+		// Our own handshake has everything that the other side has to answer.
+		hello := make([]byte, 68)
+		if _, err := io.ReadFull(conn, hello); err != nil {
+			return
+		}
+
+		_, _ = conn.Write(hello)
+		_, _ = conn.Write(extensionMessage(0, handshake))
+
+		for _, message := range messages {
+			_, _ = conn.Write(extensionMessage(1, message))
+		}
+
+		// Until the other side is done.
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	res, err := requester{
+		timeout: 10 * time.Second,
+		dialer:  &net.Dialer{},
+	}.Request(context.Background(), infoHash, listener.Addr().(*net.TCPAddr).AddrPort())
+
+	_ = listener.Close()
+
+	<-done
+
+	return res, err
+}
+
+func extensionMessage(id byte, body string) []byte {
+	return append(uintToBigEndian4(uint(len(body)+2)), append([]byte{20, id}, body...)...)
+}
+
+func handshake(metadataSize int) string {
+	return fmt.Sprintf("d1:md11:ut_metadatai1ee13:metadata_sizei%dee", metadataSize)
+}
+
+func data(piece int, bytes string) string {
+	return fmt.Sprintf("d8:msg_typei1e5:piecei%dee%s", piece, bytes)
+}
+
+func TestRequest(t *testing.T) {
+	t.Parallel()
+
+	const pieceSize = 16 * 1024
+
+	hashes := strings.Repeat("a", 40_000)
+	info := "d6:lengthi65536000e4:name9:some name12:piece lengthi32768e6:pieces40000:" + hashes + "e"
+	infoHash := protocol.ID(sha1.Sum([]byte(info)))
+
+	for name, order := range map[string][]int{
+		"in order": {0, 1, 2},
+		"reversed": {1, 0, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			messages := make([]string, 0, len(order))
+
+			for _, piece := range order {
+				end := min(len(info), (piece+1)*pieceSize)
+				messages = append(messages, data(piece, info[piece*pieceSize:end]))
+			}
+
+			res, err := request(t, infoHash, handshake(len(info)), messages...)
+			require.NoError(t, err)
+			assert.Equal(t, "some name", res.Info.Name)
+			assert.Equal(t, hashes, string(res.Info.Pieces))
+		})
+	}
+}
+
+func TestRequestRefuses(t *testing.T) {
+	t.Parallel()
+
+	const deep = 10*1024*1024 - 100
+
+	hundred := strings.Repeat("x", 100)
+
+	for name, c := range map[string]struct {
+		handshake string
+		messages  []string
+	}{
+		"a piece after the end":          {handshake(100), []string{data(1, hundred)}},
+		"a piece far after the end":      {handshake(100), []string{data(999_999, hundred)}},
+		"a piece before the start":       {handshake(100), []string{data(-1, hundred)}},
+		"a piece whose offset overflows": {handshake(100), []string{data(1<<50, hundred)}},
+		"a piece that reaches past the end": {handshake(16*1024 + 100), []string{
+			data(1, strings.Repeat("x", 16*1024)),
+		}},
+		"a deep handshake": {"d1:z" + strings.Repeat("l", deep), nil},
+		"a deep header":    {handshake(100), []string{"d1:z" + strings.Repeat("l", deep)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := request(t, protocol.ID{1}, c.handshake, c.messages...)
+			require.Error(t, err)
+
+			// A panic that was caught shows up as an error too. But the checks should have come first.
+			var panicked interface{ Panicked() any }
+
+			require.NotErrorAs(t, err, &panicked, "only the recover has stopped this: %s", err)
+			// Nor should it be the connection that ends it.
+			require.NotErrorIs(t, err, io.EOF)
+
+			var netErr net.Error
+
+			require.NotErrorAs(t, err, &netErr, "the connection has ended this: %s", err)
+			require.NotContains(t, err.Error(), "wrong hash")
+		})
+	}
+}

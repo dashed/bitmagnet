@@ -2,10 +2,10 @@
 //!
 //! This is the live-queue lifecycle around the dormant writer seam: claim one
 //! admitted job with Go's `FOR UPDATE SKIP LOCKED` order, compose its
-//! [`crate::WriterPlan`] with [`load_writer_plan`], persist it through
-//! [`persist_writer_plan`] (retry publication before the blocker and the
-//! transaction kernel), then settle the row through Go's processed / retry /
-//! failed lifecycle while still holding the claim lock.
+//! [`crate::WriterPlan`] with [`crate::load_writer_plan`], persist it through
+//! `persist_for_job`, then settle the row through Go's processed / retry /
+//! failed lifecycle while still holding the claim lock. The torrents that failed
+//! and those that changed meanwhile go into new jobs, which that transaction queues.
 //!
 //! Go's handler (`internal/processor/queue/handler.go`) runs with concurrency
 //! one, a ten-minute job timeout, and the queue server's 30-second idle poll.
@@ -66,18 +66,17 @@
 //! what no retry would change, rather than wait for a consumer that is not
 //! there:
 //!
-//! - **Carved out.** A torrent whose hint or associations it cannot
-//!   reproduce is carved out of the job before classification, as Go fails a
-//!   single torrent. The rest are persisted, and the carved hashes go into
-//!   Go's retry job with any other failed torrent. A job whose failures are
-//!   all carved torrents fails at once: `unsupported process_torrent job:`,
-//!   then one `<reason>: <refusal>` line per torrent (reasons `hint`,
-//!   `ambiguous`).
+//! - **Refused torrents.** If a job has torrents whose hint or associations it
+//!   cannot reproduce, and others, two jobs replace it before anything is
+//!   classified, one for each kind. That of the refused torrents fails at once:
+//!   `unsupported process_torrent job:`, then one `<reason>: <refusal>` line per
+//!   torrent (reasons `hint`, `ambiguous`). So they fail once, and the others are
+//!   processed as if they had been alone.
 //! - **Split.** A job the loader or composer refuses whole, for a limit or
 //!   condition that a retry would meet again (conflicting content, a job
 //!   budget, another loader bound, a composer invariant), is replaced by one
-//!   job per distinct torrent, Go's retry-job shape, in the claim
-//!   transaction, and settles `processed`. A single-torrent job fails at
+//!   job per distinct torrent. So is a job with a value that PostgreSQL refuses to
+//!   save, as it doesn't say whose value it is. A single-torrent job fails at
 //!   once instead: `unsupported process_torrent job: <error>` (reasons
 //!   `conflict`, `unsupported`).
 //! - **Unsupported payload.** A payload outside the organic admission
@@ -86,13 +85,16 @@
 //!   fails at once: `unsupported process_torrent payload: <why>` (reason
 //!   `payload`).
 //!
+//! The jobs that replace one are Go's retry jobs, with the priority of the old one.
+//! They are queued in the transaction that settles it `processed`.
+//!
 //! Database errors, a cancelled composition, and resolver failures take Go's
 //! retry path instead: the resolver failures per torrent, as answered TMDB
 //! statuses do (see the `live` module). A failed TMDB key check is retried
 //! after a backoff rather than latched (`bitmagnet_tmdb::KeyCheckRetry`).
 //! Every error the worker stores in this mode has any `api_key` query value
-//! replaced by `REDACTED`, as Go's does. Carved torrents, split jobs, and
-//! jobs failed at once are counted by reason ([`register_sole_metrics`]).
+//! replaced by `REDACTED`, as Go's does. Split jobs and jobs failed at once
+//! are counted by reason ([`register_sole_metrics`]).
 //!
 //! A failed whole-torrent block fails the attempt with Go's text, `blocking
 //! whole-torrent deletes failed`, which names no cause. The worker logs the
@@ -117,7 +119,7 @@
 //! ([`ProcessTorrentWorker::liveness`]): each wait arms a deadline from its own
 //! bound, so the check goes stale only when the loop is stuck outside them.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -127,19 +129,18 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bitmagnet_blocking::{BlockingFinalizeOutcome, BlockingFinalizer, BlockingStoreOp};
 use bitmagnet_queue::{
-    ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict,
-    ProcessTorrentAdmission, ProcessTorrentParams, QueueJob, QueuePgError, QueueStore,
+    AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, ProcessTorrentAdmission,
+    ProcessTorrentParams, ProtocolId, QueueJob, QueuePgError, QueueStore,
 };
 use futures::FutureExt;
-use prometheus::{Gauge, HistogramVec, IntCounterVec};
+use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec};
 
 use crate::liveness::{WorkerLiveness, WorkerPhase};
-use crate::writer_plan::CarveReason;
-use crate::writer_plan::{load_live_writer_plan, split_jobs};
+use crate::writer_plan::{load_live_writer_plan, persist_for_job, split_jobs, Persisted};
 use crate::{
-    check_organic_payload, check_payload_key_set, load_writer_plan, persist_writer_plan,
-    BlockingFailure, BlockingManager, LoadError, MaterializeError, Materializer,
-    PersistWriterPlanError, WriterFailures, WriterLoadError, WriterPlanError,
+    check_organic_payload, check_payload_key_set, load_writer_plan, BlockingFailure,
+    BlockingManager, LoadError, MaterializeError, Materializer, PersistWriterPlanError,
+    WriterLoadError, WriterPlanError,
 };
 
 /// Why the worker left a claimed job to Go: the `reason` label of
@@ -193,6 +194,9 @@ impl AbstainReason {
             WriterPlanError::Load(WriterLoadError::ConflictingReusableContent { .. }) => {
                 Self::Conflict
             }
+            WriterPlanError::TorrentsRefused(refused) => refused
+                .first()
+                .map_or(Self::Unsupported, |(_, refusal)| Self::of(refusal)),
             _ => Self::Unsupported,
         }
     }
@@ -209,15 +213,6 @@ impl AbstainReason {
     }
 }
 
-impl From<CarveReason> for AbstainReason {
-    fn from(reason: CarveReason) -> Self {
-        match reason {
-            CarveReason::Hint => Self::Hint,
-            CarveReason::Ambiguous => Self::Ambiguous,
-        }
-    }
-}
-
 /// A claimed job the worker does not process whole.
 #[derive(Debug)]
 enum Refusal {
@@ -225,8 +220,8 @@ enum Refusal {
     Abstain(AbstainReason, String),
     /// As the queue's only consumer, settle it failed now with this text.
     Fail(AbstainReason, String),
-    /// As the queue's only consumer, replace it with these single-torrent
-    /// jobs and settle it processed.
+    /// As the queue's only consumer, replace it with these jobs and settle it
+    /// processed.
     Split(AbstainReason, Vec<QueueJob>),
 }
 
@@ -292,8 +287,8 @@ const SOLE_DETERMINISTIC: &str = "deterministic";
 struct JobNotes {
     /// Why the job was refused, if it was.
     refused: OnceLock<AbstainReason>,
-    /// The torrents carved out of the job, by reason, if it was persisted.
-    carved: OnceLock<Vec<CarveReason>>,
+    /// How many torrents had changed and go into a new job, if there are any.
+    put_back: OnceLock<usize>,
 }
 
 /// Runtime knobs for [`ProcessTorrentWorker`].
@@ -361,6 +356,7 @@ pub struct ProcessTorrentWorker {
     excluded_full: AtomicBool,
     metrics: Option<IntCounterVec>,
     sole: Option<SoleMetrics>,
+    put_back: Option<IntCounter>,
     blocking_failures: Option<IntCounterVec>,
     progress: Option<ProgressMetrics>,
     timed_flush: Option<TimedFlush>,
@@ -452,6 +448,7 @@ impl ProcessTorrentWorker {
             excluded_full: AtomicBool::new(false),
             metrics: None,
             sole: None,
+            put_back: None,
             blocking_failures: None,
             progress: None,
             timed_flush: None,
@@ -495,11 +492,19 @@ impl ProcessTorrentWorker {
         self
     }
 
-    /// Count what the worker carves out, splits, and fails at once as the
+    /// Count what the worker splits and fails at once as the
     /// queue's only consumer (see [`register_sole_metrics`]).
     #[must_use]
     pub fn with_sole_metrics(mut self, sole: SoleMetrics) -> Self {
         self.sole = Some(sole);
+        self
+    }
+
+    /// Count the torrents that a job puts back into the queue (see
+    /// [`register_put_back_metric`]).
+    #[must_use]
+    pub fn with_put_back_metric(mut self, put_back: IntCounter) -> Self {
+        self.put_back = Some(put_back);
         self
     }
 
@@ -803,8 +808,7 @@ impl ProcessTorrentWorker {
         redacted_for(admission, verdict)
     }
 
-    /// The job's verdict, or why and how it is refused. The torrents carved
-    /// out of a persisted job are recorded in `notes`.
+    /// The job's verdict, or why and how it is refused.
     async fn process(
         &self,
         job: &DequeuedJob,
@@ -876,30 +880,40 @@ impl ProcessTorrentWorker {
                 return Err(Refusal::Abstain(reason, error.to_string()));
             }
         };
-        match persist_writer_plan(pool, &plan, &self.store, self.blocking_manager.as_ref()).await {
-            Ok(receipt) => {
+        let blocking_manager = self.blocking_manager.as_ref();
+        let persisted = persist_for_job(pool, &params, job.priority, &plan, blocking_manager);
+        match persisted.await {
+            Ok(Persisted {
+                receipt,
+                put_back,
+                jobs,
+            }) => {
                 tracing::debug!(
                     job_id = %job.id,
                     persisted = receipt.persisted,
-                    retry = ?receipt.retry,
+                    retry = receipt.retry,
                     "process_torrent job persisted"
                 );
-                let carved = plan.failures().carved_reasons();
-                if !carved.is_empty() {
-                    tracing::info!(
-                        job_id = %job.id,
-                        carved = carved.len(),
-                        retry = ?receipt.retry,
-                        "carved unsupported torrents out of process_torrent job into its retry job"
-                    );
-                    let _ = notes.carved.set(carved);
+                if put_back > 0 {
+                    let _ = notes.put_back.set(put_back);
                 }
-                Ok(JobVerdict::Complete)
+                Ok(if jobs.is_empty() {
+                    JobVerdict::Complete
+                } else {
+                    JobVerdict::Split(jobs)
+                })
             }
-            Err(PersistWriterPlanError::AllFailed { failures })
-                if sole && failures.all_carved() =>
-            {
-                Err(sole_carved_failure(job, &failures))
+            Err(PersistWriterPlanError::Persist(error)) if sole && error.is_about_the_data() => {
+                let reason = AbstainReason::Unsupported;
+                let error = error.to_string();
+                Err(split_or_fail(
+                    job,
+                    &params,
+                    one_by_one(&params),
+                    reason,
+                    "",
+                    &error,
+                ))
             }
             Err(error) => Ok(self.persist_failure(&job.id, &error)),
         }
@@ -908,7 +922,7 @@ impl ProcessTorrentWorker {
     /// Go's handler failure for a persist error. A blocking failure's cause,
     /// which that text leaves out, is logged and counted first.
     fn persist_failure(&self, job_id: &str, error: &PersistWriterPlanError) -> JobVerdict {
-        if let PersistWriterPlanError::Persist { source, .. } = error {
+        if let PersistWriterPlanError::Persist(source) = error {
             if let Some(failure) = BlockingFailure::of(source) {
                 let op = self.count_blocking_failure(&failure);
                 tracing::error!(
@@ -1020,25 +1034,20 @@ impl ProcessTorrentWorker {
         let label = match outcome {
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return false,
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
-                tracing::info!(job_id = %job.id, retries = job.retries, "process_torrent job processed");
-                if let (Some(carved), Some(sole)) = (notes.carved.get(), &self.sole) {
-                    for reason in carved {
-                        sole.carved.with_label_values(&[reason.label()]).inc();
-                    }
-                }
+                self.observe_processed(job, notes);
+                "processed"
+            }
+            // What is left of a job that was processed goes into others.
+            AdmittedConsumeOutcome::Split { job, .. } if refused.is_none() => {
+                self.observe_processed(job, notes);
                 "processed"
             }
             AdmittedConsumeOutcome::Split { job, children } => {
-                let inserted = children
-                    .iter()
-                    .filter(|child| matches!(child, ActiveJobInsertReceipt::Inserted { .. }))
-                    .count();
                 tracing::info!(
                     job_id = %job.id,
                     retries = job.retries,
-                    jobs = children.len(),
-                    inserted,
-                    "process_torrent job split into single-torrent jobs"
+                    jobs = children,
+                    "process_torrent job split"
                 );
                 // Only a refusal as the queue's only consumer splits a job.
                 if let (Some(reason), Some(sole)) = (refused, &self.sole) {
@@ -1073,6 +1082,23 @@ impl ProcessTorrentWorker {
         false
     }
 
+    /// Count and log what a processed job has left for another one. A torrent that
+    /// is written all the time, and so never settles, shows here.
+    fn observe_processed(&self, job: &DequeuedJob, notes: &JobNotes) {
+        tracing::info!(job_id = %job.id, retries = job.retries, "process_torrent job processed");
+        let Some(torrents) = notes.put_back.get().copied() else {
+            return;
+        };
+        tracing::info!(
+            job_id = %job.id,
+            torrents,
+            "torrents changed while their process_torrent job was running; a new job classifies them again"
+        );
+        if let Some(put_back) = &self.put_back {
+            put_back.inc_by(u64::try_from(torrents).unwrap_or(u64::MAX));
+        }
+    }
+
     fn count(&self, outcome: &str) {
         self.count_reason(outcome, "");
     }
@@ -1099,28 +1125,39 @@ pub fn register_worker_metrics(
     Ok(counter)
 }
 
+/// Register the counter of torrents that changed while their job was running,
+/// and so were put back into the queue. A torrent counts each time.
+pub fn register_put_back_metric(
+    registry: &prometheus::Registry,
+) -> Result<IntCounter, prometheus::Error> {
+    let counter = IntCounter::new(
+        "bitmagnet_process_torrent_worker_put_back_torrents_total",
+        "torrents that were written while a process_torrent job of the Rust worker was classifying them, and that a new job classifies again",
+    )?;
+    registry.register(Box::new(counter.clone()))?;
+    Ok(counter)
+}
+
 /// The counters of what the worker, as the queue's only consumer, does with
 /// what it cannot process: see [`register_sole_metrics`].
 #[derive(Clone)]
 pub struct SoleMetrics {
     failed: IntCounterVec,
-    carved: IntCounterVec,
     split: IntCounterVec,
 }
 
 /// Register the counters of what the worker does as the queue's only
 /// consumer with what it cannot process, with every label set at zero:
 ///
-/// - `bitmagnet_process_torrent_worker_sole_carved_torrents_total{reason}`:
-///   torrents carved out of a job that was then persisted, their hashes
-///   published in Go's retry job; `hint` or `ambiguous`.
 /// - `bitmagnet_process_torrent_worker_sole_split_jobs_total{reason}`: jobs
-///   replaced by one job per torrent and settled processed; `conflict` or
-///   `unsupported`.
+///   replaced by others and settled processed. Reason `hint` or `ambiguous`:
+///   one job for the torrents that the worker cannot reproduce, which fails, and
+///   one for the others (the reason is that of the first such torrent).
+///   `conflict` or `unsupported`: one job for each torrent.
 /// - `bitmagnet_process_torrent_worker_sole_failed_jobs_total{class,reason}`:
 ///   jobs settled failed at once. Class `unsupported`, reason `payload`: the
 ///   payload is outside what the worker serves. Class `deterministic`,
-///   reason `hint` or `ambiguous` (every failed torrent was carved out; the
+///   reason `hint` or `ambiguous` (no torrent of the job can be reproduced; the
 ///   first one's reason), `conflict` or `unsupported` (a single-torrent job
 ///   refused whole): a retry would meet the same refusal.
 ///
@@ -1145,34 +1182,25 @@ pub fn register_sole_metrics(
     ] {
         failed.with_label_values(&[reason.sole_class(), reason.label()]);
     }
-    let carved = IntCounterVec::new(
-        prometheus::Opts::new(
-            "bitmagnet_process_torrent_worker_sole_carved_torrents_total",
-            "torrents the Rust worker, as the queue's only consumer, carved out of a process_torrent job it then persisted, publishing them in Go's retry job, by reason (hint, ambiguous)",
-        ),
-        &["reason"],
-    )?;
-    for reason in [CarveReason::Hint, CarveReason::Ambiguous] {
-        carved.with_label_values(&[reason.label()]);
-    }
     let split = IntCounterVec::new(
         prometheus::Opts::new(
             "bitmagnet_process_torrent_worker_sole_split_jobs_total",
-            "process_torrent jobs the Rust worker, as the queue's only consumer, could not process whole and replaced with one job per torrent, settling them processed, by reason (conflict, unsupported)",
+            "process_torrent jobs the Rust worker, as the queue's only consumer, replaced with others and settled processed: one for the torrents it cannot reproduce and one for the rest (hint, ambiguous), or one for each torrent (conflict, unsupported)",
         ),
         &["reason"],
     )?;
-    for reason in [AbstainReason::Conflict, AbstainReason::Unsupported] {
+    for reason in [
+        AbstainReason::Hint,
+        AbstainReason::Ambiguous,
+        AbstainReason::Conflict,
+        AbstainReason::Unsupported,
+    ] {
         split.with_label_values(&[reason.label()]);
     }
-    for counter in [&failed, &carved, &split] {
+    for counter in [&failed, &split] {
         registry.register(Box::new(counter.clone()))?;
     }
-    Ok(SoleMetrics {
-        failed,
-        carved,
-        split,
-    })
+    Ok(SoleMetrics { failed, split })
 }
 
 /// The job-duration `outcome` of an abstained job, whose claim rolls back.
@@ -1324,9 +1352,15 @@ fn go_handler_failure(error: &dyn std::fmt::Display) -> JobVerdict {
 /// nothing about the job: it takes Go's retry path. A payload the composition
 /// refuses is unsupported. Every other error is a limit or invariant the
 /// loader or composer would meet again on the same rows, so a retry cannot
-/// help. A job for more than one torrent is split into one job per torrent
-/// (`params`' distinct hashes), since the cause may be one torrent or the
-/// torrents together; a single-torrent job fails now.
+/// help. Then nothing is written, and the job is split:
+///
+/// - If the error names the torrents that cannot be reproduced, into one job for
+///   these and one for the others. So they fail once, and the others have nothing
+///   to do with it.
+/// - Otherwise into one job per torrent (`params`' distinct hashes), since the cause
+///   may be one torrent or the torrents together.
+///
+/// A job that this leaves whole fails now.
 fn sole_plan_failure(
     job: &DequeuedJob,
     params: &ProcessTorrentParams,
@@ -1344,17 +1378,45 @@ fn sole_plan_failure(
     if reason == AbstainReason::Payload {
         return Err(Refusal::unsupported_payload(job, error));
     }
-    match split_jobs(params) {
+    let detail = error.abstain_detail();
+    let (groups, error) = match error {
+        WriterPlanError::TorrentsRefused(refused) => {
+            let is_refused = |id: &ProtocolId| refused.iter().any(|(refused, _)| refused == id);
+            let (unsupported, others) = params.info_hashes.iter().copied().partition(is_refused);
+            (vec![unsupported, others], refusal_lines(refused))
+        }
+        _ => (one_by_one(params), error.to_string()),
+    };
+    Err(split_or_fail(job, params, groups, reason, detail, &error))
+}
+
+/// Each torrent of the job alone, for an error that doesn't say which one it is about.
+fn one_by_one(params: &ProcessTorrentParams) -> Vec<Vec<ProtocolId>> {
+    let mut seen = BTreeSet::new();
+    let distinct = params.info_hashes.iter().filter(|id| seen.insert(**id));
+    distinct.map(|id| vec![*id]).collect()
+}
+
+/// Replaces the job by one for each of these groups. If there is only one, it fails now.
+fn split_or_fail(
+    job: &DequeuedJob,
+    params: &ProcessTorrentParams,
+    groups: Vec<Vec<ProtocolId>>,
+    reason: AbstainReason,
+    detail: &str,
+    error: &str,
+) -> Refusal {
+    match split_jobs(params, job.priority, groups) {
         Ok(jobs) if jobs.len() > 1 => {
             tracing::warn!(
                 job_id = %job.id,
                 %error,
                 reason = reason.label(),
-                detail = error.abstain_detail(),
+                detail,
                 jobs = jobs.len(),
-                "splitting unsupported process_torrent job into single-torrent jobs"
+                "splitting unsupported process_torrent job"
             );
-            return Err(Refusal::Split(reason, jobs));
+            return Refusal::Split(reason, jobs);
         }
         Ok(_) => {}
         Err(split_error) => {
@@ -1365,34 +1427,26 @@ fn sole_plan_failure(
         job_id = %job.id,
         %error,
         reason = reason.label(),
-        detail = error.abstain_detail(),
+        detail,
         "failing unsupported process_torrent job"
-    );
-    Err(Refusal::Fail(
-        reason,
-        format!("{GO_HANDLER_ERROR_PREFIX}unsupported process_torrent job: {error}"),
-    ))
-}
-
-/// The queue's only consumer fails a job whose every failed torrent it
-/// carved out, which leaves nothing to persist: a retry would carve each
-/// again. The error names each torrent's reason and refusal, one per line.
-/// The counted reason is the first torrent's.
-fn sole_carved_failure(job: &DequeuedJob, failures: &WriterFailures) -> Refusal {
-    let reason = failures
-        .carved_reasons()
-        .first()
-        .map_or(AbstainReason::Unsupported, |reason| (*reason).into());
-    tracing::warn!(
-        job_id = %job.id,
-        error = %failures,
-        reason = reason.label(),
-        "failing process_torrent job whose every torrent is unsupported"
     );
     Refusal::Fail(
         reason,
-        format!("{GO_HANDLER_ERROR_PREFIX}unsupported process_torrent job: {failures}"),
+        format!("{GO_HANDLER_ERROR_PREFIX}unsupported process_torrent job: {error}"),
     )
+}
+
+/// One line for each of these torrents: the reason's name, then the refusal, with the
+/// hint's column if it is about one.
+fn refusal_lines(refused: &[(ProtocolId, WriterPlanError)]) -> String {
+    let lines = refused.iter().map(|(_, refusal)| {
+        let reason = AbstainReason::of(refusal).label();
+        match refusal.abstain_detail() {
+            "" => format!("{reason}: {refusal}"),
+            detail => format!("{reason}: {refusal} ({detail})"),
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// `text` with the value of each `api_key` query parameter replaced by
@@ -1975,7 +2029,9 @@ mod tests {
                 deterministic,
             ),
         ];
-        let split = split_jobs(&two).expect("split jobs");
+        let alone = params(&[&other, &hash]).info_hashes;
+        let alone = alone.into_iter().map(|id| vec![id]);
+        let split = split_jobs(&two, job.priority, alone).expect("split jobs");
         assert_eq!(
             split
                 .iter()
@@ -2010,10 +2066,20 @@ mod tests {
         }
     }
 
-    /// A job whose every failed torrent was carved out fails now, naming
-    /// each torrent's reason and refusal; the first one's reason is counted.
+    /// The torrents that cannot be reproduced fail in one job, which names each. If the
+    /// job has others, these go into a job of their own. The first refusal's reason counts.
     #[test]
-    fn a_sole_worker_fails_a_job_whose_every_failure_is_carved_now() {
+    fn a_sole_worker_splits_off_the_torrents_it_refuses() {
+        let [hash, other, third] = ["a", "b", "c"].map(|digit| digit.repeat(40));
+        let ids = |hashes: &[&String]| {
+            (hashes.iter())
+                .map(|hash| bitmagnet_queue::ProtocolId::from_hex(hash).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let params = |hashes: &[&String]| ProcessTorrentParams {
+            info_hashes: ids(hashes),
+            ..ProcessTorrentParams::default()
+        };
         let job = DequeuedJob {
             id: "job".to_owned(),
             fingerprint: String::new(),
@@ -2022,32 +2088,48 @@ mod tests {
             payload: String::new(),
             retries: 0,
             max_retries: 2,
-            priority: 0,
+            priority: 10,
         };
-        let failures = WriterFailures::from_causes(vec![
-            crate::writer_plan::WriterFailureCause::Carved {
-                info_hash: "a".to_owned(),
-                reason: CarveReason::Ambiguous,
-                error: "ambiguous a".to_owned(),
-            },
-            crate::writer_plan::WriterFailureCause::Carved {
-                info_hash: "b".to_owned(),
-                reason: CarveReason::Hint,
-                error: "hinted b (episodes)".to_owned(),
-            },
+        let reuse = || WriterPlanError::AmbiguousContentReuse {
+            info_hash: other.clone(),
+        };
+        let hint = || WriterPlanError::AttachHintUnsupported {
+            info_hash: hash.clone(),
+            detail: "episodes",
+        };
+        let error = WriterPlanError::TorrentsRefused(vec![
+            (ids(&[&other])[0], reuse()),
+            (ids(&[&hash])[0], hint()),
         ]);
-        match sole_carved_failure(&job, &failures) {
-            Refusal::Fail(reason, text) => assert_eq!(
-                (reason, text.as_str()),
-                (
-                    AbstainReason::Ambiguous,
-                    "job failed to process: unsupported process_torrent job: ambiguous: \
-                     ambiguous a\nhint: hinted b (episodes)"
-                )
-            ),
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(AbstainReason::from(CarveReason::Hint), AbstainReason::Hint);
+
+        let all = params(&[&other, &hash, &other]);
+        let Err(Refusal::Fail(reason, text)) = sole_plan_failure(&job, &all, &error) else {
+            panic!("no other torrent is left");
+        };
+        assert_eq!(reason, AbstainReason::Ambiguous);
+        assert_eq!(
+            text,
+            format!(
+                "job failed to process: unsupported process_torrent job: ambiguous: {}\n\
+                 hint: {} (episodes)",
+                reuse(),
+                hint()
+            )
+        );
+
+        let some = params(&[&other, &third, &hash]);
+        let Err(Refusal::Split(reason, jobs)) = sole_plan_failure(&job, &some, &error) else {
+            panic!("one torrent is not refused");
+        };
+        assert_eq!(reason, AbstainReason::Ambiguous);
+        let asked = jobs.iter().map(|job| {
+            let params: ProcessTorrentParams = serde_json::from_str(&job.payload).unwrap();
+            (params.info_hashes, job.priority)
+        });
+        assert_eq!(
+            asked.collect::<Vec<_>>(),
+            [(ids(&[&other, &hash]), 10), (ids(&[&third]), 10)]
+        );
     }
 
     /// The sole counters start every label set at zero, and a payload is the
@@ -2066,14 +2148,14 @@ mod tests {
         assert_eq!(
             series,
             [
-                r#"bitmagnet_process_torrent_worker_sole_carved_torrents_total{reason="ambiguous"} 0"#,
-                r#"bitmagnet_process_torrent_worker_sole_carved_torrents_total{reason="hint"} 0"#,
                 r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="ambiguous"} 0"#,
                 r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="conflict"} 0"#,
                 r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="hint"} 0"#,
                 r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="deterministic",reason="unsupported"} 0"#,
                 r#"bitmagnet_process_torrent_worker_sole_failed_jobs_total{class="unsupported",reason="payload"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_split_jobs_total{reason="ambiguous"} 0"#,
                 r#"bitmagnet_process_torrent_worker_sole_split_jobs_total{reason="conflict"} 0"#,
+                r#"bitmagnet_process_torrent_worker_sole_split_jobs_total{reason="hint"} 0"#,
                 r#"bitmagnet_process_torrent_worker_sole_split_jobs_total{reason="unsupported"} 0"#,
             ],
             "{exposition}"
@@ -2123,7 +2205,7 @@ mod tests {
             let _ = notes.refused.set(reason);
             let split = AdmittedConsumeOutcome::Split {
                 job: job.clone(),
-                children: Vec::new(),
+                children: 2,
             };
             assert!(!worker.observe(&split, &notes));
         }
@@ -2206,18 +2288,14 @@ mod tests {
             ProcessTorrentWorkerConfig::default(),
         )
         .with_blocking_failure_metrics(failures.clone());
-        let blocking = PersistWriterPlanError::Persist {
-            retry: None,
-            source: crate::PersistError::Blocking(Box::new(
-                bitmagnet_blocking::BlockingError::Store(Box::new(std::io::Error::other(
-                    "store unavailable",
-                ))),
-            )),
-        };
-        let database = PersistWriterPlanError::Persist {
-            retry: None,
-            source: crate::PersistError::Database(sqlx::Error::PoolTimedOut),
-        };
+        let blocking = PersistWriterPlanError::Persist(crate::PersistError::Blocking(Box::new(
+            bitmagnet_blocking::BlockingError::Store(Box::new(std::io::Error::other(
+                "store unavailable",
+            ))),
+        )));
+        let database = PersistWriterPlanError::Persist(crate::PersistError::Database(
+            sqlx::Error::PoolTimedOut,
+        ));
 
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&buffer);
@@ -2708,7 +2786,7 @@ mod tests {
 
     /// A failed poll is followed by the check interval's sleep, as an empty
     /// one is, not by another poll at once.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_poll_sleeps_the_check_interval() {
         let registry = prometheus::Registry::new();
         let jobs = register_worker_metrics(&registry).unwrap();
@@ -2723,9 +2801,9 @@ mod tests {
         worker
             .run_until(tokio::time::sleep(Duration::from_millis(500)))
             .await;
-        // Polls at about 0, 200 and 400 ms.
+        // Polls at 0, 201 and 402 ms.
         let errors = jobs.with_label_values(&["error", ""]).get();
-        assert!((1..=3).contains(&errors), "{errors}");
+        assert_eq!(errors, 3);
     }
 
     /// Shutdown does not cut a timed flush short or start another: the loop
@@ -2955,7 +3033,7 @@ mod tests {
     /// claim that waits out the pool's acquire timeout, an idle sleep much
     /// longer than the slack, and timed flushes during it, each further apart
     /// than its timeout plus the slack.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_loop_stays_live_through_slow_claims_long_sleeps_and_flushes() {
         let slack = Duration::from_millis(150);
         // Each failed poll waits out a 600 ms acquire timeout: four times the
@@ -3006,7 +3084,7 @@ mod tests {
 
     /// A timed flush still waiting within its flush timeout keeps the loop
     /// live, however long that is beside the slack and the idle sleep.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_flush_within_its_timeout_stays_live() {
         let finalizer = Arc::new(ScriptedFinalizer {
             hold: true,
@@ -3059,11 +3137,11 @@ mod tests {
         assert!(after.is_ok(), "{after:?}");
     }
 
-    /// A finalizer that blocks its thread on its first call, where no timeout
-    /// can cut it short.
+    /// A finalizer whose first call keeps its thread until `release`, where no
+    /// timeout can cut it short.
     struct ThreadBlockingFinalizer {
-        block: Duration,
-        calls: std::sync::atomic::AtomicUsize,
+        blocked: tokio::sync::Notify,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
     #[async_trait::async_trait]
@@ -3071,22 +3149,40 @@ mod tests {
         async fn finalize(
             &self,
         ) -> Result<BlockingFinalizeOutcome, bitmagnet_blocking::BlockingError> {
-            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                std::thread::sleep(self.block);
+            let first = self.release.lock().expect("release lock").take();
+            if let Some(release) = first {
+                self.blocked.notify_one();
+                let _ = release.recv();
             }
             Ok(BlockingFinalizeOutcome::NothingPending)
         }
     }
 
+    /// The first check that is `wanted`, however long a busy machine takes.
+    async fn first_check(
+        liveness: &WorkerLiveness,
+        wanted: impl Fn(&Result<String, String>) -> bool,
+    ) -> Result<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let check = liveness.check();
+            if wanted(&check) {
+                return check;
+            }
+            assert!(Instant::now() < deadline, "after 30 s still {check:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// A wait that outlives its own bound by the slack turns the check stale,
     /// naming the phase, and the check is live again once the loop moves on.
-    /// Here a flush blocks its thread for 600 ms, past its 50 ms timeout and
-    /// the 100 ms slack.
+    /// Here a flush blocks its thread until the check has turned stale.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wait_past_its_bound_is_stale_until_the_loop_moves_on() {
+        let (release, released) = std::sync::mpsc::channel();
         let finalizer = Arc::new(ThreadBlockingFinalizer {
-            block: Duration::from_millis(600),
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            blocked: tokio::sync::Notify::new(),
+            release: Mutex::new(Some(released)),
         });
         let worker = unreachable_worker(
             Duration::from_millis(1),
@@ -3099,51 +3195,35 @@ mod tests {
         )
         .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(50));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        // The loop runs on this thread; the sampler on the runtime's workers.
         let sampler = {
             let liveness = worker.liveness();
             tokio::spawn(async move {
-                let mut checks = Vec::new();
-                for _ in 0..200 {
-                    checks.push(liveness.check());
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                finalizer.blocked.notified().await;
+                let stale = first_check(&liveness, Result::is_err).await;
+                release.send(()).unwrap();
+                let idle = |check: &Result<String, String>| {
+                    check
+                        .as_ref()
+                        .is_ok_and(|text| text.starts_with("ok: idle"))
+                };
+                let _ = first_check(&liveness, idle).await;
                 stop.send(()).unwrap();
-                checks
+                stale
             })
         };
-        // The loop runs on this thread; the sampler on the runtime's workers.
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            worker.run_until(async {
+        worker
+            .run_until(async {
                 let _ = stopped.await;
-            }),
-        )
-        .await
-        .expect("the loop stops at shutdown");
-        let checks = sampler.await.unwrap();
+            })
+            .await;
 
-        let stale = stale_checks(&checks);
-        assert!(!stale.is_empty(), "{checks:?}");
+        let stale = sampler.await.unwrap();
         assert!(
             stale
-                .iter()
-                .all(|text| text.starts_with("stale: flushing, progress overdue by ")),
-            "{stale:?}"
-        );
-        // Live, then stale while blocked, then live: one stale stretch.
-        let flips = checks
-            .windows(2)
-            .filter(|pair| pair[0].is_ok() != pair[1].is_ok())
-            .count();
-        assert_eq!(flips, 2, "{checks:?}");
-        assert!(checks.first().unwrap().is_ok(), "{checks:?}");
-        assert!(
-            checks
-                .last()
-                .unwrap()
                 .as_ref()
-                .is_ok_and(|text| text.starts_with("ok: idle")),
-            "{checks:?}"
+                .is_err_and(|text| text.starts_with("stale: flushing, progress overdue by ")),
+            "{stale:?}"
         );
     }
 }

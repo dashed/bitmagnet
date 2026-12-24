@@ -1,181 +1,43 @@
 //! Deterministic XML rendering compatible with Go's `encoding/xml` output.
 
-use std::fmt::{self, Display, Write as _};
+mod writer;
+
+use std::fmt;
 
 use thiserror::Error;
 
+use self::writer::{AttributeValue, XmlWriter};
 use crate::response::{Caps, CapsSearch, Category, Channel, Item, SearchResult, TorznabError};
 
-const XML_HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 const ATOM_NAMESPACE: &str = "http://www.w3.org/2005/Atom";
 const TORZNAB_NAMESPACE: &str = "http://torznab.com/schemas/2015/feed";
 const NEWZNAB_NAMESPACE: &str = "http://www.newznab.com/DTD/2010/feeds/attributes/";
 
 /// Failure while formatting a Torznab XML document.
 #[derive(Debug, Error)]
-pub enum XmlError {
+pub(crate) enum XmlError {
     #[error("failed to format XML")]
     Format(#[from] fmt::Error),
 }
 
 impl Caps {
     /// Serializes this caps response with Go-compatible whitespace and escaping.
-    pub fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_caps(self)
-    }
-
-    /// Alias matching the Go response method's name.
-    pub fn xml(&self) -> Result<Vec<u8>, XmlError> {
-        self.to_xml()
     }
 }
 
 impl SearchResult {
     /// Serializes this RSS response with Go-compatible whitespace and escaping.
-    pub fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_search_result(self)
-    }
-
-    /// Alias matching the Go response method's name.
-    pub fn xml(&self) -> Result<Vec<u8>, XmlError> {
-        self.to_xml()
     }
 }
 
 impl TorznabError {
     /// Serializes this Torznab error with Go-compatible whitespace and escaping.
-    pub fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_error(self)
-    }
-
-    /// Alias matching the Go response method's name.
-    pub fn xml(&self) -> Result<Vec<u8>, XmlError> {
-        self.to_xml()
-    }
-}
-
-#[derive(Clone, Copy)]
-enum AttributeValue<'a> {
-    Text(&'a str),
-    I32(i32),
-    U32(u32),
-}
-
-type Attribute<'a> = (&'a str, AttributeValue<'a>);
-
-struct XmlWriter {
-    output: String,
-    depth: usize,
-}
-
-impl XmlWriter {
-    fn new() -> Self {
-        Self {
-            output: XML_HEADER.to_owned(),
-            depth: 0,
-        }
-    }
-
-    fn root_start(&mut self, name: &str, attributes: &[Attribute<'_>]) -> fmt::Result {
-        self.write_start_tag(name, attributes)?;
-        self.depth += 1;
-        Ok(())
-    }
-
-    fn root_expanded(&mut self, name: &str, attributes: &[Attribute<'_>]) -> fmt::Result {
-        self.write_start_tag(name, attributes)?;
-        self.write_end_tag(name);
-        Ok(())
-    }
-
-    fn start(&mut self, name: &str, attributes: &[Attribute<'_>]) -> fmt::Result {
-        self.start_line();
-        self.write_start_tag(name, attributes)?;
-        self.depth += 1;
-        Ok(())
-    }
-
-    fn expanded(&mut self, name: &str, attributes: &[Attribute<'_>]) -> fmt::Result {
-        self.start_line();
-        self.write_start_tag(name, attributes)?;
-        self.write_end_tag(name);
-        Ok(())
-    }
-
-    fn text(&mut self, name: &str, value: &str) -> fmt::Result {
-        self.start_line();
-        self.write_start_tag(name, &[])?;
-        push_escaped_xml(&mut self.output, value);
-        self.write_end_tag(name);
-        Ok(())
-    }
-
-    fn display(&mut self, name: &str, value: impl Display) -> fmt::Result {
-        self.start_line();
-        self.write_start_tag(name, &[])?;
-        write!(self.output, "{value}")?;
-        self.write_end_tag(name);
-        Ok(())
-    }
-
-    fn end(&mut self, name: &str) -> fmt::Result {
-        self.depth = self.depth.checked_sub(1).ok_or(fmt::Error)?;
-        self.start_line();
-        self.write_end_tag(name);
-        Ok(())
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.output.into_bytes()
-    }
-
-    fn start_line(&mut self) {
-        self.output.push('\n');
-        for _ in 0..self.depth {
-            self.output.push_str("  ");
-        }
-    }
-
-    fn write_start_tag(&mut self, name: &str, attributes: &[Attribute<'_>]) -> fmt::Result {
-        self.output.push('<');
-        self.output.push_str(name);
-
-        for (attribute_name, attribute_value) in attributes {
-            self.output.push(' ');
-            self.output.push_str(attribute_name);
-            self.output.push_str("=\"");
-            match attribute_value {
-                AttributeValue::Text(value) => push_escaped_xml(&mut self.output, value),
-                AttributeValue::I32(value) => write!(self.output, "{value}")?,
-                AttributeValue::U32(value) => write!(self.output, "{value}")?,
-            }
-            self.output.push('"');
-        }
-
-        self.output.push('>');
-        Ok(())
-    }
-
-    fn write_end_tag(&mut self, name: &str) {
-        self.output.push_str("</");
-        self.output.push_str(name);
-        self.output.push('>');
-    }
-}
-
-fn push_escaped_xml(output: &mut String, value: &str) {
-    for character in value.chars() {
-        match character {
-            '&' => output.push_str("&amp;"),
-            '<' => output.push_str("&lt;"),
-            '>' => output.push_str("&gt;"),
-            '"' => output.push_str("&#34;"),
-            '\'' => output.push_str("&#39;"),
-            '\t' => output.push_str("&#x9;"),
-            '\n' => output.push_str("&#xA;"),
-            '\r' => output.push_str("&#xD;"),
-            _ => output.push(character),
-        }
     }
 }
 
@@ -222,7 +84,7 @@ fn render_caps(caps: &Caps) -> Result<Vec<u8>, XmlError> {
 
 fn render_caps_search(
     writer: &mut XmlWriter,
-    element_name: &str,
+    element_name: &'static str,
     search: &CapsSearch,
 ) -> fmt::Result {
     let mut attributes = Vec::with_capacity(2);
@@ -291,7 +153,7 @@ fn render_channel(writer: &mut XmlWriter, channel: &Channel) -> fmt::Result {
     let mut response_attributes = Vec::with_capacity(3);
     response_attributes.push(("xmlns", AttributeValue::Text(NEWZNAB_NAMESPACE)));
     if channel.response.offset != 0 {
-        response_attributes.push(("offset", AttributeValue::U32(channel.response.offset)));
+        response_attributes.push(("offset", AttributeValue::U64(channel.response.offset)));
     }
     if channel.response.total != 0 {
         response_attributes.push(("total", AttributeValue::U32(channel.response.total)));
@@ -306,7 +168,7 @@ fn render_channel(writer: &mut XmlWriter, channel: &Channel) -> fmt::Result {
 
 fn render_optional_text(
     writer: &mut XmlWriter,
-    element_name: &str,
+    element_name: &'static str,
     value: Option<&str>,
 ) -> fmt::Result {
     if let Some(value) = value.filter(|value| !value.is_empty()) {
@@ -322,7 +184,7 @@ fn render_item(writer: &mut XmlWriter, item: &Item) -> fmt::Result {
     writer.text("pubDate", &item.pub_date.format())?;
     render_optional_text(writer, "category", item.category.as_deref())?;
     render_optional_text(writer, "link", item.link.as_deref())?;
-    writer.display("size", item.size)?;
+    writer.number("size", item.size)?;
     render_optional_text(writer, "description", item.description.as_deref())?;
     render_optional_text(writer, "comments", item.comments.as_deref())?;
     writer.expanded(
@@ -362,8 +224,10 @@ fn render_error(error: &TorznabError) -> Result<Vec<u8>, XmlError> {
 #[cfg(test)]
 mod tests {
     use chrono::DateTime;
+    use ephyra::prelude::*;
+    use ephyra::{gens, TestResult};
 
-    use super::push_escaped_xml;
+    use super::writer::tests::held;
     use crate::response::{
         caps, Channel, Enclosure, Item, Response, RssDate, SearchResult, TorznabAttr, TorznabError,
     };
@@ -481,6 +345,30 @@ mod tests {
         );
     }
 
+    /// A client that loses its connection must not take what it has for a shorter feed.
+    #[test]
+    fn a_part_of_a_feed_is_no_document() {
+        let items = ["one", "two"].map(|title| Item {
+            title: title.to_owned(),
+            ..Item::default()
+        });
+        let feed = SearchResult {
+            channel: Channel {
+                items: items.into(),
+                ..Channel::default()
+            },
+        };
+        let feed = feed.to_xml().expect("search XML renders");
+        assert!(is_a_document(&feed));
+        for end in 0..feed.len() {
+            assert!(!is_a_document(&feed[..end]), "the first {end} bytes");
+        }
+    }
+
+    fn is_a_document(xml: &[u8]) -> bool {
+        std::str::from_utf8(xml).is_ok_and(|xml| roxmltree::Document::parse(xml).is_ok())
+    }
+
     #[test]
     fn text_and_attributes_use_go_compatible_escaping() {
         let result = SearchResult {
@@ -505,12 +393,100 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn escaper_handles_all_go_character_replacements_in_one_pass() {
-        let mut escaped = String::new();
-        push_escaped_xml(&mut escaped, "&<>\"'\t\n\r");
+    /// A text for each place in a feed that has one.
+    fn texts() -> impl Gen<Value = Vec<String>> {
+        let special = "&<>\"'\t\n\r ]\0\u{1}\u{b}\u{1f}\u{85}\u{2028}\u{fffd}\u{fffe}\u{ffff}";
+        let character = gens::frequency(vec![
+            (1, gens::pick_from(special.chars().collect()).boxed()),
+            (1, gens::char().boxed()),
+        ]);
+        gens::vec(gens::string_len(character, 0..=12)).len(17..=17)
+    }
 
-        assert_eq!(escaped, "&amp;&lt;&gt;&#34;&#39;&#x9;&#xA;&#xD;");
+    fn feed_with(texts: &[String]) -> SearchResult {
+        let mut texts = texts.iter().cloned();
+        let mut text = || texts.next().expect("a text for each place");
+        // In the order of the document.
+        let mut channel = Channel {
+            title: Some(text()),
+            link: Some(text()),
+            description: Some(text()),
+            language: Some(text()),
+            docs: Some(text()),
+            generator: Some(text()),
+            ..Channel::default()
+        };
+        channel.items.push(Item {
+            title: text(),
+            guid: Some(text()),
+            category: Some(text()),
+            link: Some(text()),
+            description: Some(text()),
+            comments: Some(text()),
+            enclosure: Enclosure {
+                url: text(),
+                length: text(),
+                type_: text(),
+            },
+            torznab_attrs: vec![TorznabAttr {
+                name: text(),
+                value: text(),
+            }],
+            ..Item::default()
+        });
+        SearchResult { channel }
+    }
+
+    /// The texts that a client finds in a feed, without the dates and the size.
+    fn texts_in(xml: &str) -> Result<Vec<String>, roxmltree::Error> {
+        let document = roxmltree::Document::parse(xml)?;
+        let elements = document.descendants().filter(roxmltree::Node::is_element);
+        Ok(elements
+            .filter(|element| !element.children().any(|child| child.is_element()))
+            .filter(|element| {
+                !["pubDate", "lastBuildDate", "size"].contains(&element.tag_name().name())
+            })
+            .flat_map(|element| {
+                let attributes = element.attributes().map(|attribute| attribute.value());
+                attributes.chain(element.text()).collect::<Vec<_>>()
+            })
+            .map(str::to_owned)
+            .collect())
+    }
+
+    #[test]
+    fn a_strict_parser_reads_back_every_text_of_a_feed() {
+        let config = Config::default()
+            .name("feed_text")
+            .seed(20_261_224)
+            .tests(5_000)
+            .no_regressions();
+        let report = check(&config, texts(), |texts| {
+            let feed = feed_with(&texts).to_xml().expect("search XML renders");
+            let feed = String::from_utf8(feed).expect("rendered XML is UTF-8");
+            classify(
+                texts.concat().chars().any(|character| character < '\t'),
+                "a control character",
+            );
+            classify(texts.concat().contains('<'), "markup");
+            // A feed leaves an empty text out, or has it empty. A client can't tell them apart.
+            let mut expected: Vec<String> = texts.iter().map(|text| held(text)).collect();
+            expected.retain(|text| !text.is_empty());
+            let found = texts_in(&feed).map(|mut found| {
+                found.retain(|text| !text.is_empty());
+                found
+            });
+            TestResult::check(
+                found.as_ref() == Ok(&expected),
+                format!("{found:?}\nand not\n{expected:?}\nin {feed}"),
+            )
+        });
+        println!("{report}");
+        report.assert_passed();
+        for label in ["a control character", "markup"] {
+            let seen = report.labels.get(label).copied().unwrap_or_default();
+            assert!(seen * 10 >= report.tests, "{label}: {seen} feeds");
+        }
     }
 
     #[test]

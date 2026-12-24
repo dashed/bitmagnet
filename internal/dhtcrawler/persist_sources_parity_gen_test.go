@@ -33,7 +33,7 @@ var updateDHTCrawlerPersistSourcesParity = flag.Bool(
 	"rewrite the DHT crawler persist-sources parity fixture",
 )
 
-const crawlerPersistSourcesFixtureSHA256 = "95e404de9539d54f102eb71dbc6687c9c4c29fe6d3f973b5def43fbd60f1833c"
+const crawlerPersistSourcesFixtureSHA256 = "77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f"
 
 var crawlerPersistSourcesFixtureIDs = [...]string{
 	"production_source_factory_batcher_lifecycle_model_sql_and_schema_contract",
@@ -52,7 +52,7 @@ var crawlerPersistSourcesExpectedNormalizedASTSHA256 = map[string]string{
 	"crawler.infoHashWithScrape":           "c9f4fdef915a61322eeaab348afd5896744000a5382416f474de44f21a6f835c",
 	"crawler.nodeHasPeersForHash":          "1e2206b038dd5c1b70dff5a29cdf044ad7133b4876db75723081ab37c3d3da58",
 	"crawler.start":                        "d61a318ce626352ee4f5cd5dd48191d767bbfe45b6a9def673cd185eada4f67b",
-	"factory.New":                          "0204a00fd63b275339d63d622865858571c153bc81fc738784a78e1c150fec80",
+	"factory.New":                          "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
 	"model.NewNullUint":                    "bba8e9dedb19e3e33c3dfed0ad327aa9e11892eaa6a08f3495b31062dfcff33f",
 	"model.TorrentsTorrentSource":          "f71036cb64dfaa18994e0caa7fe63e394a93e3f29cf00312ce7f7d2e2cf358e5",
 	"persist.createTorrentSourceModel":     "288ba786fbb6da0578c1164de0bba17bc5376e387996e3b02c54bdb2774f79f7",
@@ -700,7 +700,7 @@ func crawlerPersistSourcesSourceDigests(t *testing.T) map[string]string {
 func crawlerPersistSourcesPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
-		"testdata/parity/dht/dht_crawler_scrape.jsonl": "3e4223123860ae420c3bd6ac0c8aaced27e9b4e0b68aad50053d63d12fa01845",
+		"testdata/parity/dht/dht_crawler_scrape.jsonl": "4b798adf530cca0ecb0741979065d79e0b5291b5f7699ac6c5f535e9606af2da",
 		"testdata/parity/dht/scrape_bloom.jsonl":       "760f868a2cb53d8342e02c84b99ec0335fa20df52d5d2695b00d3f7e2d7ac287",
 	}
 	for path, expected := range want {

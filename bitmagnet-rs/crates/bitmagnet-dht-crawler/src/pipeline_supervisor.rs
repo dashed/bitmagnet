@@ -26,6 +26,7 @@ use std::net::SocketAddrV4;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use bitmagnet_blocking::{BlockingError, BlockingFinalizeOutcome, BlockingFinalizer};
 use bitmagnet_db::{
@@ -42,7 +43,7 @@ use bitmagnet_dht::{
     DhtRuntimeStartError, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats, KTable,
 };
 use tokio::sync::{mpsc, watch};
-use tokio::task::{Id, JoinError, JoinSet};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
 use crate::search::{Search, SearchEnd};
 use crate::{
@@ -102,7 +103,7 @@ pub struct DhtCrawlerPipelineDownstreamExits {
 ///
 /// The outer result is task panic/cancellation. The inner result is the exact
 /// blocking-manager transaction outcome.
-pub type DhtCrawlerPipelineBlockingResult =
+pub(crate) type DhtCrawlerPipelineBlockingResult =
     Result<Result<BlockingFinalizeOutcome, BlockingError>, JoinError>;
 
 #[derive(Debug, thiserror::Error)]
@@ -369,6 +370,53 @@ pub struct DhtCrawlerPipelineDownstreamObservabilitySnapshot {
     pub persist_torrent: DhtPersistTorrentWorkerStats,
     pub scrape: DhtScrapeWorkerStats,
     pub persist_source: DhtPersistSourceWorkerStats,
+}
+
+impl DhtCrawlerPipelineDownstreamObservabilitySnapshot {
+    /// What peers and nodes had given, and the crawler dropped at its end.
+    #[must_use]
+    pub const fn unsaved(&self) -> DhtCrawlerUnsaved {
+        let Self {
+            request_meta_info: meta_info,
+            persist_torrent: torrent,
+            scrape,
+            persist_source: source,
+            ..
+        } = self;
+        DhtCrawlerUnsaved {
+            torrents: meta_info
+                .persist_closed_dropped
+                .saturating_add(meta_info.shutdown_persist_requests_dropped)
+                .saturating_add(torrent.shutdown_queued_dropped)
+                .saturating_add(torrent.shutdown_preplan_dropped),
+            torrents_unsure: torrent.shutdown_write_abandoned,
+            scrapes: scrape
+                .persist_source_closed_dropped
+                .saturating_add(scrape.shutdown_persist_source_dropped)
+                .saturating_add(source.shutdown_queued_dropped)
+                .saturating_add(source.shutdown_batch_dropped),
+            scrapes_unsure: source.shutdown_write_abandoned,
+        }
+    }
+}
+
+/// What a crawler had to drop at its end, because the database did not take it in
+/// time or because a stage failed. The crawler asks for it again when it comes
+/// across the hash again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DhtCrawlerUnsaved {
+    pub torrents: u64,
+    /// Those that the database was writing: each may be saved or not.
+    pub torrents_unsure: u64,
+    pub scrapes: u64,
+    pub scrapes_unsure: u64,
+}
+
+impl DhtCrawlerUnsaved {
+    #[must_use]
+    pub fn is_nothing(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// One non-transactional, fixed-shape crawler observability snapshot.
@@ -758,6 +806,13 @@ impl DhtCrawlerPipelineSupervisor {
     /// Run until external shutdown or the first observed component terminal
     /// event, then perform the complete staged cleanup without early return.
     ///
+    /// The cleanup may take as long as `limit`, and that time starts with it, whatever
+    /// it comes from. When the time is up, each stage drops what it still has and
+    /// counts it, and the maintenance and the finalizer are dropped. The runtime is
+    /// told to stop last, and then ends without waiting for the network. So the caller
+    /// gets an exit that says what was lost, which it does not if it drops this future
+    /// instead.
+    ///
     /// External shutdown has biased priority. A downstream-triggered cleanup
     /// cooperatively stops every remaining downstream worker and makes no
     /// no-loss claim. Maintenance/runtime/external triggers initially leave
@@ -773,11 +828,11 @@ impl DhtCrawlerPipelineSupervisor {
     /// finalizer handle remains retained, but must not be called without an
     /// independent proof that every blocking producer has quiesced; otherwise
     /// the caller must abandon it or apply a higher-level recovery policy.
-    pub async fn run<F>(self, shutdown: F) -> DhtCrawlerPipelineExit
+    pub async fn run<F>(self, shutdown: F, limit: Duration) -> DhtCrawlerPipelineExit
     where
         F: Future<Output = ()>,
     {
-        let (factories, lifecycle) = PipelineFactories::from_supervisor(self);
+        let (factories, lifecycle) = PipelineFactories::from_supervisor(self, limit);
         run_with_factories_and_lifecycle(shutdown, factories, lifecycle).await
     }
 }
@@ -804,6 +859,7 @@ type ScrapeFactory =
     Box<dyn FnOnce(watch::Receiver<bool>) -> BoxFuture<DhtScrapeWorkerExit> + Send>;
 type PersistSourceFactory =
     Box<dyn FnOnce(watch::Receiver<bool>) -> BoxFuture<DhtPersistSourceWorkerExit> + Send>;
+type StopClockFactory = Box<dyn FnOnce() -> BoxFuture<()> + Send>;
 type FinalizerFactory =
     Box<dyn FnOnce() -> BoxFuture<Result<BlockingFinalizeOutcome, BlockingError>> + Send>;
 
@@ -813,6 +869,9 @@ struct PipelineFactories {
     root_drop: Box<dyn FnOnce() + Send>,
     /// After it, no stage asks a node or a peer.
     search_end: SearchEnd,
+    /// Starts the clock of the stop. When that ends, every stage drops what it has, and
+    /// says how much.
+    stop_clock: StopClockFactory,
     triage: TriageFactory,
     get_peers: GetPeersFactory,
     request_meta_info: RequestMetaInfoFactory,
@@ -825,6 +884,7 @@ struct PipelineFactories {
 impl PipelineFactories {
     fn from_supervisor(
         supervisor: DhtCrawlerPipelineSupervisor,
+        limit: Duration,
     ) -> (Self, watch::Sender<DhtCrawlerPipelineLifecycle>) {
         let DhtCrawlerPipelineSupervisor {
             runtime,
@@ -864,6 +924,7 @@ impl PipelineFactories {
                 }),
                 root_drop: Box::new(move || drop(root_triage_input)),
                 search_end,
+                stop_clock: stop_clock(limit),
                 triage: Box::new(move |stop| Box::pin(triage.run(wait_for_stop(stop)))),
                 get_peers: Box::new(move |stop| Box::pin(get_peers.run(wait_for_stop(stop)))),
                 request_meta_info: Box::new(move |stop| {
@@ -880,6 +941,35 @@ impl PipelineFactories {
             },
             lifecycle,
         )
+    }
+}
+
+fn stop_clock(limit: Duration) -> StopClockFactory {
+    Box::new(move || Box::pin(tokio::time::sleep(limit)))
+}
+
+/// What ends a stop that takes too long. Its clock runs from the start.
+struct TimeIsUp {
+    /// `None` once it has come.
+    signal: Option<BoxFuture<()>>,
+}
+
+impl TimeIsUp {
+    fn after(clock: StopClockFactory) -> Self {
+        Self {
+            signal: Some(clock()),
+        }
+    }
+
+    const fn is_here(&self) -> bool {
+        self.signal.is_none()
+    }
+
+    async fn comes(&mut self) {
+        if let Some(signal) = &mut self.signal {
+            signal.await;
+            self.signal = None;
+        }
     }
 }
 
@@ -1133,7 +1223,8 @@ fn spawn_task<F>(
     task_kinds: &mut HashMap<Id, TaskKind>,
     kind: TaskKind,
     future: F,
-) where
+) -> AbortHandle
+where
     F: Future<Output = TaskOutput> + Send + 'static,
 {
     let task = tasks.spawn(future);
@@ -1142,6 +1233,7 @@ fn spawn_task<F>(
         previous.is_none(),
         "Tokio task IDs are unique within the set"
     );
+    task
 }
 
 async fn join_next_task(
@@ -1168,10 +1260,16 @@ async fn join_next_task(
     }
 }
 
+/// The runtime has no limit here, and needs none. Once it is told to stop, it receives
+/// nothing more and aborts its tasks, and those wait for nothing but the socket. Two
+/// tests of `DhtConcurrentSupervisor` hold a reply back for ever and stop it then:
+/// `shutdown_aborts_and_fully_drains_blocked_handler` and
+/// `blocked_rejection_keeps_response_delivery_and_allowed_query_live`.
 async fn finish_runtime_and_finalizer(
     mut runtime: BoxFuture<Result<DhtRuntimeExit, JoinError>>,
     runtime_result: Option<Result<DhtRuntimeExit, JoinError>>,
     finalizer: FinalizerFactory,
+    time_is_up: &mut TimeIsUp,
 ) -> (
     Result<DhtRuntimeExit, JoinError>,
     DhtCrawlerPipelineBlockingResult,
@@ -1180,6 +1278,9 @@ async fn finish_runtime_and_finalizer(
     let mut finalizer_tasks = JoinSet::new();
     finalizer_tasks.spawn(finalizer());
     let mut blocking = None;
+    if time_is_up.is_here() {
+        finalizer_tasks.abort_all();
+    }
 
     while runtime_result.is_none() || blocking.is_none() {
         tokio::select! {
@@ -1187,6 +1288,7 @@ async fn finish_runtime_and_finalizer(
             result = runtime.as_mut(), if runtime_result.is_none() => {
                 runtime_result = Some(result);
             }
+            () = time_is_up.comes(), if !time_is_up.is_here() => finalizer_tasks.abort_all(),
             result = finalizer_tasks.join_next(), if blocking.is_none() => {
                 blocking = Some(result.expect("one finalizer task remains"));
             }
@@ -1227,6 +1329,7 @@ where
         maintenance,
         root_drop,
         search_end,
+        stop_clock,
         triage,
         get_peers,
         request_meta_info,
@@ -1238,6 +1341,7 @@ where
 
     if pre_ready {
         lifecycle.publish(DhtCrawlerPipelineLifecycle::Stopping);
+        let mut time_is_up = TimeIsUp::after(stop_clock);
         drop((
             maintenance,
             triage,
@@ -1250,7 +1354,8 @@ where
         root_drop();
         let (_runtime_stop, runtime_stop) = watch::channel(true);
         let runtime = runtime(runtime_stop);
-        let (runtime, blocking) = finish_runtime_and_finalizer(runtime, None, finalizer).await;
+        let (runtime, blocking) =
+            finish_runtime_and_finalizer(runtime, None, finalizer, &mut time_is_up).await;
         let exit = DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime, blocking };
         lifecycle.finish();
         return exit;
@@ -1273,7 +1378,7 @@ where
     let mut downstream_start_open = true;
     let mut tasks = JoinSet::new();
     let mut task_kinds = HashMap::new();
-    spawn_task(
+    let maintenance_task = spawn_task(
         &mut tasks,
         &mut task_kinds,
         TaskKind::Maintenance,
@@ -1399,6 +1504,7 @@ where
         }
     };
     lifecycle.publish(DhtCrawlerPipelineLifecycle::Stopping);
+    let mut time_is_up = TimeIsUp::after(stop_clock);
 
     search_end.end();
     let _ = maintenance_stop.send(true);
@@ -1413,6 +1519,11 @@ where
             biased;
             result = runtime.as_mut(), if runtime_result.is_none() => {
                 runtime_result = Some(result);
+            }
+            () = time_is_up.comes(), if !time_is_up.is_here() => {
+                maintenance_task.abort();
+                let _ = downstream_stop.send(true);
+                downstream_stop_sent = true;
             }
             joined = join_next_task(&mut tasks, &mut task_kinds) => {
                 let (kind, result) = joined;
@@ -1434,6 +1545,10 @@ where
             result = runtime.as_mut(), if runtime_result.is_none() => {
                 runtime_result = Some(result);
             }
+            () = time_is_up.comes(), if !time_is_up.is_here() => {
+                let _ = downstream_stop.send(true);
+                downstream_stop_sent = true;
+            }
             joined = join_next_task(&mut tasks, &mut task_kinds) => {
                 let (kind, result) = joined;
                 let abnormal = collector.record(kind, result);
@@ -1454,7 +1569,7 @@ where
 
     let _ = runtime_stop.send(true);
     let (runtime, blocking) =
-        finish_runtime_and_finalizer(runtime, runtime_result, finalizer).await;
+        finish_runtime_and_finalizer(runtime, runtime_result, finalizer, &mut time_is_up).await;
 
     let exit = DhtCrawlerPipelineExit::Completed(Box::new(DhtCrawlerPipelineCompletedExit {
         first_trigger,
@@ -1480,7 +1595,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, MutexGuard};
     use std::task::{Context, Poll};
-    use std::time::Duration;
 
     use bitmagnet_dht::{
         dht_discovery_channel, DhtCrawlerMaintenanceSupervisor, DhtDiscoveryOffer,
@@ -1494,9 +1608,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtCrawlerClassifierQueue,
-        DhtGetPeersWorkerStats, DhtInfoHashTriageStats, DhtPersistSourceWorkerStats,
-        DhtPersistTorrentWorkerStats, DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerStats,
+        DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtGetPeersWorkerStats,
+        DhtInfoHashTriageStats, DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerStats,
+        DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerStats,
     };
 
     enum TestGooseAdmission {
@@ -1618,6 +1732,138 @@ mod tests {
             }
             receiver.changed().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_finalizer_that_never_ends_is_dropped_when_the_time_is_up() {
+        let log = EventLog::default();
+        let gate = Arc::new(StartGate::default());
+        let mut factories = normal_factories(log, gate, Arc::new(AtomicUsize::new(0)));
+        let (finalizing, is_finalizing) = tokio::sync::oneshot::channel();
+        factories.finalizer = Box::new(|| {
+            Box::pin(async {
+                let _ = finalizing.send(());
+                std::future::pending().await
+            })
+        });
+        factories.stop_clock = Box::new(|| {
+            Box::pin(async {
+                is_finalizing.await.unwrap();
+            })
+        });
+        let exit = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_with_factories(std::future::ready(()), factories),
+        )
+        .await
+        .expect("the stop ends");
+        let DhtCrawlerPipelineExit::ShutdownBeforeStart { blocking, .. } = &exit else {
+            panic!("{exit:?}");
+        };
+        assert!(matches!(blocking, Err(error) if error.is_cancelled()));
+        assert!(!exit.is_clean_external_shutdown());
+    }
+
+    /// The network can end, the maintenance can end, and a stage can fail. Nobody
+    /// outside tells the crawler to stop then, and nobody but the crawler can know
+    /// that the time for its stop runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_from_inside_ends_when_the_time_is_up() {
+        let triage =
+            DhtCrawlerPipelineTrigger::Downstream(DhtCrawlerPipelineDownstreamChild::Triage);
+        for trigger in [
+            DhtCrawlerPipelineTrigger::Runtime,
+            DhtCrawlerPipelineTrigger::Maintenance,
+            triage,
+        ] {
+            let mut factories = scripted_factories(
+                EventLog::default(),
+                Arc::new(StartGate::default()),
+                MaintenanceMode::Stop,
+                if trigger == triage {
+                    TriageMode::Trigger
+                } else {
+                    TriageMode::Natural
+                },
+                PersistSourceMode::Natural,
+                FinalizerMode::Ok,
+                Arc::new(AtomicUsize::new(0)),
+            );
+            if trigger == DhtCrawlerPipelineTrigger::Runtime {
+                factories.runtime =
+                    Box::new(|_stop| Box::pin(async { Ok(DhtRuntimeExit::Shutdown) }));
+            }
+            if trigger == DhtCrawlerPipelineTrigger::Maintenance {
+                factories.maintenance = Box::new(|_stop| {
+                    scripted_maintenance_run(|_started, stopping| async move {
+                        let _ = stopping.send(());
+                        DhtCrawlerMaintenanceSupervisorExit::ShutdownBeforeStart
+                    })
+                });
+            }
+            // The database never says a word.
+            factories.persist_torrent = Box::new(|stop| {
+                Box::pin(async move {
+                    wait_for_stop(stop).await;
+                    DhtPersistTorrentWorkerExit::Shutdown {
+                        queued_dropped: 0,
+                        preplan_dropped: 0,
+                        write_abandoned: 1,
+                        write_scrapes_suppressed: 1,
+                        scrape_abandoned: 0,
+                    }
+                })
+            });
+            factories.finalizer = Box::new(|| Box::pin(std::future::pending()));
+            factories.stop_clock = stop_clock(Duration::from_secs(15));
+
+            let (elapsed, exit) = run_for_a_day(std::future::pending(), factories).await;
+            assert_eq!(elapsed.as_secs(), 15, "{trigger:?}");
+            assert_eq!(exit.first_trigger, trigger);
+            assert!(matches!(
+                exit.downstream.persist_torrent,
+                Ok(DhtPersistTorrentWorkerExit::Shutdown {
+                    write_abandoned: 1,
+                    ..
+                })
+            ));
+            assert!(matches!(&exit.blocking, Err(error) if error.is_cancelled()));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_maintenance_that_never_ends_is_dropped_when_the_time_is_up() {
+        let mut factories = normal_factories(
+            EventLog::default(),
+            Arc::new(StartGate::default()),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        factories.maintenance = Box::new(|_stop| {
+            scripted_maintenance_run(|_started, _stopping| std::future::pending())
+        });
+        factories.stop_clock = stop_clock(Duration::from_secs(15));
+
+        let (elapsed, exit) = run_for_a_day(PendingThenReady(false), factories).await;
+        assert_eq!(elapsed.as_secs(), 15);
+        assert!(matches!(&exit.maintenance, Err(error) if error.is_cancelled()));
+    }
+
+    /// With a paused clock. Also says how long it took.
+    async fn run_for_a_day<F>(
+        shutdown: F,
+        factories: PipelineFactories,
+    ) -> (Duration, DhtCrawlerPipelineCompletedExit)
+    where
+        F: Future<Output = ()>,
+    {
+        let started = tokio::time::Instant::now();
+        let exit = timeout(
+            Duration::from_secs(24 * 60 * 60),
+            run_with_factories(shutdown, factories),
+        )
+        .await
+        .expect("the stop ends");
+        (started.elapsed(), completed(exit))
     }
 
     fn normal_factories(
@@ -1801,6 +2047,7 @@ mod tests {
                 })
             }),
             search_end: Search::new().1,
+            stop_clock: Box::new(|| Box::pin(std::future::pending())),
             root_drop: Box::new(move || {
                 log.push("root_dropped");
                 let _ = root_closed.send(true);
@@ -2606,6 +2853,7 @@ mod tests {
                 })
             },
             search_end: Search::new().1,
+            stop_clock: Box::new(|| Box::pin(std::future::pending())),
             root_drop: Box::new(move || drop(root_guard)),
             triage: pending_factory!(
                 DhtInfoHashTriageWorkerExit,
@@ -2698,6 +2946,7 @@ mod tests {
                 })
             },
             search_end: Search::new().1,
+            stop_clock: Box::new(|| Box::pin(std::future::pending())),
             root_drop: Box::new(move || {
                 root_drop_count.fetch_add(1, Ordering::SeqCst);
             }),
@@ -2752,8 +3001,6 @@ mod tests {
                 "bitmagnet-dht-crawler".to_owned(),
                 "--expected-goose-version".to_owned(),
                 "29".to_owned(),
-                "--classifier-queue".to_owned(),
-                "shadow".to_owned(),
                 "--dht-crawler-scaling-factor".to_owned(),
                 scaling_factor.to_string(),
             ])
@@ -2975,14 +3222,6 @@ mod tests {
             .await
             .expect("the admitted offline graph starts");
         let runtime_addr = supervisor.local_addr();
-        assert_eq!(
-            supervisor
-                .downstream
-                .persist_torrent
-                .config_for_test()
-                .classifier_queue,
-            DhtCrawlerClassifierQueue::Shadow
-        );
         assert_eq!(pool.size(), 0, "the injected admission and graph are lazy");
         assert_eq!(
             handles.downstream_stats.triage.snapshot(),
@@ -2991,7 +3230,7 @@ mod tests {
 
         let exit = timeout(
             Duration::from_secs(5),
-            supervisor.run(std::future::ready(())),
+            supervisor.run(std::future::ready(()), Duration::from_secs(5)),
         )
         .await
         .expect("pre-ready shutdown is bounded");
@@ -3198,7 +3437,7 @@ mod tests {
             assert_eq!(pool.size(), 0, "construction must not acquire PostgreSQL");
             let exit = timeout(
                 Duration::from_secs(5),
-                supervisor.run(std::future::ready(())),
+                supervisor.run(std::future::ready(()), Duration::from_secs(5)),
             )
             .await
             .expect("pre-ready shutdown must remain bounded");

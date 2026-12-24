@@ -5,15 +5,18 @@
 //! complete attached-content persistence image is carried separately from the
 //! stable comparison write-set, which deliberately excludes volatile source
 //! snapshots, associations, and FTS vectors. Exact keyset validation happens
-//! before blocking or opening a transaction, and so does the check that a
-//! torrent to delete is still the one that was classified.
+//! before blocking or opening a transaction.
+//!
+//! A torrent is written or deleted only if it is still the one that was
+//! classified ([`UnchangedTorrents`]). The others are left as they are, and the
+//! caller has to classify them again.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
 use bitmagnet_blocking::{
-    delete_unchanged, input_versions, still_there, BlockingError, BlockingStoreOp, DeleteTarget,
+    input_versions, BlockingError, BlockingStoreOp, DeleteTarget, UnchangedTorrents,
 };
 use bitmagnet_fts::Tsvector;
 use futures::future::BoxFuture;
@@ -121,19 +124,19 @@ impl ContentPersistence {
 /// stale `torrent_contents`, upsert the classified rows, insert tags with
 /// `ON CONFLICT DO NOTHING`, then delete whole torrents.
 ///
-/// `delete_targets` holds, for exactly the torrents in
-/// `write_set.delete_info_hashes`, the version that was classified. If one has
-/// been written since, nothing is blocked or written. If that happens only
-/// after they were handed to the blocking manager, this transaction is rolled
-/// back, and a changed torrent is neither blocked nor deleted.
+/// `versions` holds, for exactly the torrents in `write_set`, the version that
+/// was classified. A torrent that was written since, or that someone is writing,
+/// is not blocked, written or deleted, and the others do not wait for it. These
+/// torrents are returned. One that is gone needs nothing, and is not.
+#[must_use = "the returned torrents must be classified again"]
 pub async fn persist_write_set<B>(
     pool: &PgPool,
     write_set: &WriteSet,
     persistence: &BTreeMap<String, TorrentContentPersistence>,
     content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
-    delete_targets: &BTreeMap<String, InputVersion>,
+    versions: &BTreeMap<String, InputVersion>,
     blocking_manager: &B,
-) -> Result<(), PersistError>
+) -> Result<BTreeSet<InfoHash>, PersistError>
 where
     B: BlockingManager + ?Sized,
 {
@@ -142,7 +145,7 @@ where
         write_set,
         persistence,
         content_persistence,
-        delete_targets,
+        versions,
         &BTreeSet::new(),
         blocking_manager,
     )
@@ -151,20 +154,21 @@ where
 
 /// [`persist_write_set`] for a classifier result that also knows which empty
 /// episode maps Go had allocated: those rows store `{}` instead of `NULL`.
+#[must_use = "the returned torrents must be classified again"]
 pub(crate) async fn persist_write_set_with_episode_objects<B>(
     pool: &PgPool,
     write_set: &WriteSet,
     persistence: &BTreeMap<String, TorrentContentPersistence>,
     content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
-    delete_targets: &BTreeMap<String, InputVersion>,
+    versions: &BTreeMap<String, InputVersion>,
     empty_episode_objects: &BTreeSet<String>,
     blocking_manager: &B,
-) -> Result<(), PersistError>
+) -> Result<BTreeSet<InfoHash>, PersistError>
 where
     B: BlockingManager + ?Sized,
 {
     let mut prepared =
-        PreparedWriteSet::new(write_set, persistence, content_persistence, delete_targets)?;
+        PreparedWriteSet::new(write_set, persistence, content_persistence, versions)?;
     for (row, tc) in prepared
         .torrent_contents
         .iter_mut()
@@ -175,72 +179,75 @@ where
         }
     }
 
-    if !write_set.delete_info_hashes.is_empty() {
+    let mut changed = BTreeSet::new();
+    if !prepared.deletes.is_empty() {
         // The manager deletes them too, now or when it next flushes, whatever
         // becomes of this job. So look before anything is handed over.
-        refuse_changed_targets(pool, &prepared.delete_targets).await?;
-        blocking_manager
-            .block(&prepared.delete_targets)
-            .await
-            .map_err(PersistError::Blocking)?;
+        changed = changed_since_read(pool, &prepared.deletes).await?;
+        prepared.deletes.retain(|hash, _| !changed.contains(hash));
+        let targets: Vec<_> = (prepared.deletes.iter())
+            .map(|(info_hash, version)| DeleteTarget {
+                info_hash: *info_hash,
+                version: version.clone(),
+            })
+            .collect();
+        if !targets.is_empty() {
+            blocking_manager
+                .block(&targets)
+                .await
+                .map_err(PersistError::Blocking)?;
+        }
+    }
+    if prepared.saves.is_empty() && prepared.deletes.is_empty() {
+        return Ok(changed);
     }
 
-    if prepared.is_empty() && write_set.delete_ids.is_empty() {
-        return Ok(());
-    }
-
-    let mut tx = pool.begin().await?;
+    let mut unchanged = UnchangedTorrents::begin(pool, &prepared.saves, &prepared.deletes).await?;
+    prepared.keep_only(unchanged.to_save());
+    let saved: Vec<_> = (unchanged.to_save().iter())
+        .map(|info_hash| info_hash.as_slice().to_vec())
+        .collect();
+    let tx = unchanged.transaction();
 
     for chunk in prepared.contents.chunks(BATCH_SIZE) {
-        upsert_content_batch(&mut tx, chunk).await?;
+        upsert_content_batch(tx, chunk).await?;
     }
 
-    if !write_set.delete_ids.is_empty() {
-        sqlx::query("DELETE FROM torrent_contents WHERE id = ANY($1::text[])")
-            .bind(&write_set.delete_ids)
-            .execute(&mut *tx)
-            .await?;
+    if !write_set.delete_ids.is_empty() && !saved.is_empty() {
+        sqlx::query(
+            "DELETE FROM torrent_contents \
+             WHERE id = ANY($1::text[]) AND info_hash = ANY($2::bytea[])",
+        )
+        .bind(&write_set.delete_ids)
+        .bind(&saved)
+        .execute(&mut **tx)
+        .await?;
     }
 
     for chunk in prepared.torrent_contents.chunks(BATCH_SIZE) {
-        upsert_torrent_contents(&mut tx, chunk).await?;
+        upsert_torrent_contents(tx, chunk).await?;
     }
 
     for chunk in prepared.tags.chunks(BATCH_SIZE) {
-        insert_tags(&mut tx, chunk).await?;
+        insert_tags(tx, chunk).await?;
     }
 
-    if !prepared.delete_targets.is_empty() {
-        delete_unchanged(&mut tx, &prepared.delete_targets).await?;
-        changed_targets(still_there(&mut tx, &prepared.delete_targets).await?)?;
-    }
-
-    tx.commit().await?;
-    Ok(())
+    changed.extend(unchanged.commit().await?);
+    Ok(changed)
 }
 
-/// Fail if a torrent to delete is no longer the version that was classified.
-/// One that is gone already is as wanted.
-async fn refuse_changed_targets(
+/// Those of these torrents that are no longer the version that was classified.
+async fn changed_since_read(
     pool: &PgPool,
-    targets: &[DeleteTarget],
-) -> Result<(), PersistError> {
-    let info_hashes: Vec<_> = targets.iter().map(|target| target.info_hash).collect();
+    read: &BTreeMap<InfoHash, InputVersion>,
+) -> Result<BTreeSet<InfoHash>, PersistError> {
+    let info_hashes: Vec<_> = read.keys().copied().collect();
     let current = input_versions(&mut *pool.acquire().await?, &info_hashes).await?;
-    let is_changed = |target: &&DeleteTarget| {
-        (current.get(&target.info_hash)).is_some_and(|version| *version != target.version)
-    };
-    let changed = targets.iter().filter(is_changed);
-    changed_targets(changed.map(|target| target.info_hash).collect())
-}
-
-fn changed_targets(changed: Vec<InfoHash>) -> Result<(), PersistError> {
-    if changed.is_empty() {
-        Ok(())
-    } else {
-        let changed = changed.iter().map(InfoHash::to_string).collect();
-        Err(PersistError::DeleteTargetsChanged(changed))
-    }
+    Ok(current
+        .into_iter()
+        .filter(|(info_hash, version)| read[info_hash] != *version)
+        .map(|(info_hash, _)| info_hash)
+        .collect())
 }
 
 /// Run every pure persistence-input check without blocking or touching the DB.
@@ -248,9 +255,9 @@ pub(crate) fn validate_persistence_input(
     write_set: &WriteSet,
     persistence: &BTreeMap<String, TorrentContentPersistence>,
     content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
-    delete_targets: &BTreeMap<String, InputVersion>,
+    versions: &BTreeMap<String, InputVersion>,
 ) -> Result<(), PersistError> {
-    PreparedWriteSet::new(write_set, persistence, content_persistence, delete_targets).map(drop)
+    PreparedWriteSet::new(write_set, persistence, content_persistence, versions).map(drop)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -295,16 +302,35 @@ pub enum PersistError {
         value: u64,
         postgres_type: &'static str,
     },
-    #[error("the torrents to delete do not match the versions that were classified")]
-    DeleteTargetMismatch,
-    #[error("torrents to delete changed since they were read: {}", .0.join(", "))]
-    DeleteTargetsChanged(Vec<String>),
+    #[error("the torrents to write do not match the versions that were classified")]
+    VersionMismatch,
     #[error("blocking whole-torrent deletes failed")]
     Blocking(#[source] BoxError),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
     InvalidInfoHash(#[from] super::MaterializeError),
+}
+
+impl PersistError {
+    /// Whether this is about what was to be written, so that a retry meets it again.
+    /// PostgreSQL doesn't say which torrent it was.
+    pub(crate) fn is_about_the_data(&self) -> bool {
+        match self {
+            Self::Database(error) => (error.as_database_error())
+                .and_then(sqlx::error::DatabaseError::code)
+                .is_some_and(|code| {
+                    // A value that the type or an index can't hold, a missing one, and one
+                    // that a check refuses. Not all of class 23: a duplicate key or a missing
+                    // reference can come from someone who writes at the same time.
+                    code.starts_with("22")
+                        || code.starts_with("54")
+                        || matches!(&*code, "23502" | "23514")
+                }),
+            Self::Blocking(_) => false,
+            _ => true,
+        }
+    }
 }
 
 /// The cause of a [`PersistError::Blocking`], which Go's job text
@@ -387,7 +413,9 @@ struct PreparedWriteSet {
     contents: Vec<PreparedContent>,
     torrent_contents: Vec<PreparedTorrentContent>,
     tags: Vec<PreparedTag>,
-    delete_targets: Vec<DeleteTarget>,
+    /// The version of each torrent to save, and of each to delete.
+    saves: BTreeMap<InfoHash, InputVersion>,
+    deletes: BTreeMap<InfoHash, InputVersion>,
 }
 
 #[derive(Clone)]
@@ -511,14 +539,8 @@ impl PreparedWriteSet {
         write_set: &WriteSet,
         persistence: &BTreeMap<String, TorrentContentPersistence>,
         content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
-        delete_targets: &BTreeMap<String, InputVersion>,
+        versions: &BTreeMap<String, InputVersion>,
     ) -> Result<Self, PersistError> {
-        if !delete_targets
-            .keys()
-            .eq(write_set.delete_info_hashes.iter().collect::<BTreeSet<_>>())
-        {
-            return Err(PersistError::DeleteTargetMismatch);
-        }
         if let Some((map_key, image_key)) = content_persistence.iter().find_map(|(key, image)| {
             let image_key = image.key();
             (key != &image_key).then_some((key, image_key))
@@ -617,31 +639,71 @@ impl PreparedWriteSet {
             }
         }
 
-        let delete_targets = delete_targets
+        let mut saves = versions
             .iter()
-            .map(|(info_hash, version)| {
-                validate_info_hash(info_hash)?;
-                Ok(DeleteTarget {
-                    info_hash: info_hash.parse().expect("validated info hash"),
-                    version: version.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>, PersistError>>()?;
+            .map(|(info_hash, version)| Ok((parse_info_hash(info_hash)?, version.clone())))
+            .collect::<Result<BTreeMap<_, _>, PersistError>>()?;
+        let mut deletes = BTreeMap::new();
+        for info_hash in &write_set.delete_info_hashes {
+            let info_hash = parse_info_hash(info_hash)?;
+            let version = saves
+                .remove(&info_hash)
+                .ok_or(PersistError::VersionMismatch)?;
+            deletes.insert(info_hash, version);
+        }
+        let saved = write_set.saved_info_hashes()?;
+        if !saves.keys().eq(&saved) {
+            return Err(PersistError::VersionMismatch);
+        }
 
         Ok(Self {
             contents,
             torrent_contents,
             tags,
-            delete_targets,
+            saves,
+            deletes,
         })
     }
 
-    fn is_empty(&self) -> bool {
-        self.contents.is_empty()
-            && self.torrent_contents.is_empty()
-            && self.tags.is_empty()
-            && self.delete_targets.is_empty()
+    /// Leave out what belongs to any other torrent.
+    fn keep_only(&mut self, info_hashes: &[InfoHash]) {
+        if info_hashes.len() == self.saves.len() {
+            return;
+        }
+        let kept: BTreeSet<_> = info_hashes.iter().map(InfoHash::as_slice).collect();
+        self.torrent_contents
+            .retain(|row| kept.contains(row.info_hash.as_slice()));
+        self.tags
+            .retain(|tag| kept.contains(tag.info_hash.as_slice()));
+        let attached: BTreeSet<_> = (self.torrent_contents.iter())
+            .map(|row| (&row.content_type, &row.content_source, &row.content_id))
+            .collect();
+        self.contents.retain(|content| {
+            let key = |part: &String| Some(part.clone());
+            attached.contains(&(
+                &key(&content.content_type),
+                &key(&content.source),
+                &key(&content.id),
+            ))
+        });
     }
+}
+
+impl WriteSet {
+    /// The torrents that are kept, and something is written for. A row in
+    /// `delete_ids` only makes way for its torrent's new one, so it adds none.
+    fn saved_info_hashes(&self) -> Result<BTreeSet<InfoHash>, PersistError> {
+        (self.torrent_contents.iter())
+            .map(|row| row.info_hash.as_str())
+            .chain(self.add_tags.keys().map(String::as_str))
+            .map(parse_info_hash)
+            .collect()
+    }
+}
+
+fn parse_info_hash(info_hash: &str) -> Result<InfoHash, PersistError> {
+    validate_info_hash(info_hash)?;
+    Ok(info_hash.parse().expect("validated info hash"))
 }
 
 struct PreparedTorrentContent {
@@ -1169,25 +1231,25 @@ mod tests {
             ..WriteSet::default()
         };
 
-        let targets = targets(&write_set.delete_info_hashes);
+        let versions = versions(&write_set.delete_info_hashes);
         let prepared =
-            PreparedWriteSet::new(&write_set, &BTreeMap::new(), &BTreeMap::new(), &targets)
+            PreparedWriteSet::new(&write_set, &BTreeMap::new(), &BTreeMap::new(), &versions)
                 .unwrap();
 
-        assert!(!prepared.is_empty());
+        assert!(prepared.saves.is_empty() && prepared.deletes.len() == 1);
     }
 
-    fn targets(info_hashes: &[String]) -> BTreeMap<String, InputVersion> {
+    fn versions(info_hashes: &[String]) -> BTreeMap<String, InputVersion> {
         let version = |info_hash: &String| (info_hash.clone(), InputVersion::default());
         info_hashes.iter().map(version).collect()
     }
 
     #[test]
-    fn a_deletion_needs_the_version_that_was_classified() {
+    fn a_write_needs_the_version_that_was_classified() {
         let other = "2222222222222222222222222222222222222222";
         let [one, other] = [INFO_HASH, other].map(str::to_owned);
         let both = [one.clone(), other.clone()];
-        for (deleted, versions, ok) in [
+        for (named, read, ok) in [
             (&both[..], &both[..], true),
             (&[], &[], true),
             (&both, &both[..1], false),
@@ -1196,20 +1258,27 @@ mod tests {
             (&both, &[], false),
             (&[], &both, false),
         ] {
-            let write_set = WriteSet {
-                delete_info_hashes: deleted.to_vec(),
+            let deletes = WriteSet {
+                delete_info_hashes: named.to_vec(),
                 ..WriteSet::default()
             };
-            let prepared = PreparedWriteSet::new(
-                &write_set,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &targets(versions),
-            );
-            match prepared {
-                Ok(_) => assert!(ok, "{deleted:?} {versions:?}"),
-                Err(PersistError::DeleteTargetMismatch) => assert!(!ok, "{deleted:?} {versions:?}"),
-                Err(error) => panic!("{deleted:?} {versions:?}: {error}"),
+            let tags = (named.iter()).map(|info_hash| (info_hash.clone(), Vec::new()));
+            let tags = WriteSet {
+                add_tags: tags.collect(),
+                ..WriteSet::default()
+            };
+            for write_set in [deletes, tags] {
+                let prepared = PreparedWriteSet::new(
+                    &write_set,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &versions(read),
+                );
+                match prepared {
+                    Ok(_) => assert!(ok, "{write_set:?} {read:?}"),
+                    Err(PersistError::VersionMismatch) => assert!(!ok, "{write_set:?} {read:?}"),
+                    Err(error) => panic!("{write_set:?} {read:?}: {error}"),
+                }
             }
         }
     }
@@ -1239,7 +1308,7 @@ mod tests {
             &write_set,
             &torrent_persistence,
             &content_persistence,
-            &BTreeMap::new(),
+            &versions(&[INFO_HASH.to_owned()]),
         )
         .expect("prepare exact attached image");
         assert_eq!(prepared.contents.len(), 1);
@@ -1285,7 +1354,7 @@ mod tests {
             &write_set,
             &torrent_persistence,
             &content_persistence,
-            &BTreeMap::new(),
+            &versions(&[INFO_HASH.to_owned()]),
         )
         .expect("prepare reused attached image");
         assert!(prepared.contents.is_empty());
@@ -1333,11 +1402,24 @@ mod tests {
             &write_set,
             &torrent_persistence,
             &content_persistence,
-            &BTreeMap::new(),
+            &versions(&[INFO_HASH.to_owned(), second_hash.to_owned()]),
         )
         .expect("prepare two references to one attached content");
         assert_eq!(prepared.contents.len(), 1);
         assert_eq!(prepared.torrent_contents.len(), 2);
+
+        let mut prepared = prepared;
+        let [first, second] = [INFO_HASH, second_hash].map(|hash| hash.parse().unwrap());
+        prepared.keep_only(&[first, second]);
+        assert_eq!(prepared.torrent_contents.len(), 2);
+        prepared.keep_only(&[second]);
+        assert_eq!(prepared.contents.len(), 1, "the other torrent has it too");
+        let kept: Vec<_> = (prepared.torrent_contents.iter())
+            .map(|row| row.info_hash.as_slice())
+            .collect();
+        assert_eq!(kept, [second.as_slice()]);
+        prepared.keep_only(&[]);
+        assert!(prepared.contents.is_empty() && prepared.torrent_contents.is_empty());
     }
 
     #[test]

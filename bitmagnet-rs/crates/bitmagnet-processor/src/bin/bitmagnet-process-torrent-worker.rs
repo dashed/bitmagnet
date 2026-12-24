@@ -14,8 +14,8 @@
 //!
 //! With `--sole` as well it is the queue's only consumer: it claims every
 //! payload up to that priority. What it cannot process it no longer leaves to
-//! Go: it carves the torrent out of its job, splits the job into one job per
-//! torrent, or settles the job failed. Only a TMDB 401 still abstains. A
+//! Go: it splits the job into one for the torrents that it refuses and one for
+//! the others, or into one job per torrent, or settles the job failed. Only a TMDB 401 still abstains. A
 //! failed TMDB key check is retried after a backoff of 15 seconds, doubling
 //! to 5 minutes, instead of failing every later call.
 //!
@@ -37,8 +37,9 @@ use bitmagnet_classifier::core_config_digest;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
     install_redacting_panic_hook, register_blocking_failure_metrics, register_progress_metrics,
-    register_sole_metrics, register_tmdb_request_metrics, register_worker_metrics,
-    CountingTransport, Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig, SoleMetrics,
+    register_put_back_metric, register_sole_metrics, register_tmdb_request_metrics,
+    register_worker_metrics, CountingTransport, Materializer, ProcessTorrentWorker,
+    ProcessTorrentWorkerConfig, SoleMetrics,
 };
 use bitmagnet_queue::{QueueStore, PROCESS_TORRENT};
 use bitmagnet_resolver::LiveContentResolver;
@@ -47,15 +48,11 @@ use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
-/// Oldest Goose head the worker runs against: the partial index that serves the
-/// admitted claim (`00035_queue_admitted_process_torrent_claim_index.sql`).
-/// Without it every poll reads the whole organic `process_torrent` backlog. The
-/// loader, writer kernel, and generic queue SQL need head 26.
-const MIN_GOOSE_VERSION: i64 = 35;
-
-/// Oldest Goose head with `--admit-flags-on`: the partial index that serves
-/// that claim (`00036_queue_admitted_flags_on_process_torrent_claim_index.sql`).
-const MIN_FLAGS_ON_GOOSE_VERSION: i64 = 36;
+/// Oldest Goose head the worker runs against: the function that replaces a job by
+/// others (`00038_ensure_process_torrent_jobs.sql`). The claims need the partial
+/// indexes of migrations 35 and 36, without which every poll reads the whole
+/// `process_torrent` backlog.
+const MIN_GOOSE_VERSION: i64 = 38;
 
 const DEFAULT_CLASSIFY_PARALLELISM: usize = 4;
 
@@ -143,8 +140,8 @@ struct Args {
     )]
     classify_parallelism: usize,
     /// Also claim explicit flags-on payloads (all three attach flags true),
-    /// classifying them through local search and TMDB. Requires Goose head 36,
-    /// a TMDB API key, and three PostgreSQL connections.
+    /// classifying them through local search and TMDB. Requires a
+    /// TMDB API key and three PostgreSQL connections.
     #[arg(long, env = "BITMAGNET_PROCESS_TORRENT_WORKER_ADMIT_FLAGS_ON")]
     admit_flags_on: bool,
     /// TMDB API key; required with `--admit-flags-on` and refused without it.
@@ -170,8 +167,8 @@ struct Args {
     )]
     organic_max_priority: Option<i32>,
     /// Be the queue's only consumer: claim every payload at every priority,
-    /// and carve out, split or fail what the worker cannot process instead of
-    /// leaving it to Go. Requires `--admit-organic`. `--organic-max-priority`
+    /// and split or fail what the worker cannot process instead of leaving it
+    /// to Go. Requires `--admit-organic`. `--organic-max-priority`
     /// has no effect beside it.
     #[arg(long, env = "BITMAGNET_PROCESS_TORRENT_WORKER_SOLE")]
     sole: bool,
@@ -215,16 +212,10 @@ async fn run() -> Result<()> {
         .await
         .context("reading Goose migration head")?
         .context("database has no applied Goose migration")?;
-    let min_goose_version = if args.admit_flags_on {
-        MIN_FLAGS_ON_GOOSE_VERSION
-    } else {
-        MIN_GOOSE_VERSION
-    };
     anyhow::ensure!(
-        head.version >= min_goose_version,
-        "Goose migration head is {}; the process_torrent worker requires at least {min_goose_version}{}",
-        head.version,
-        if args.admit_flags_on { " with --admit-flags-on" } else { "" }
+        head.version >= MIN_GOOSE_VERSION,
+        "Goose migration head is {}; the process_torrent worker requires at least {MIN_GOOSE_VERSION}",
+        head.version
     );
 
     let metrics = register_worker_metrics(bitmagnet_common::metrics::registry())
@@ -232,6 +223,8 @@ async fn run() -> Result<()> {
     let blocking_failures =
         register_blocking_failure_metrics(bitmagnet_common::metrics::registry())
             .context("registering blocking-failure metrics")?;
+    let put_back = register_put_back_metric(bitmagnet_common::metrics::registry())
+        .context("registering the put-back metric")?;
     let progress = register_progress_metrics(bitmagnet_common::metrics::registry())
         .context("registering worker progress metrics")?;
 
@@ -248,6 +241,7 @@ async fn run() -> Result<()> {
     )
     .with_metrics(metrics)
     .with_blocking_failure_metrics(blocking_failures)
+    .with_put_back_metric(put_back)
     .with_progress_metrics(progress)
     .with_timed_blocking_flush(
         Arc::new(blocking_manager.clone()),
@@ -972,7 +966,6 @@ mod tests {
         assert_eq!(
             names(&registry),
             [
-                "bitmagnet_process_torrent_worker_sole_carved_torrents_total",
                 "bitmagnet_process_torrent_worker_sole_failed_jobs_total",
                 "bitmagnet_process_torrent_worker_sole_split_jobs_total",
             ]

@@ -29,7 +29,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"
 ));
-const FIXTURE_SHA256: &str = "bcc5c944df25d8c5e4c9986f85711d73785c5e04cc8e16535c5eeb414e33274b";
+const FIXTURE_SHA256: &str = "1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1";
 const FIXTURE_IDS: [&str; 7] = [
     "production_source_factory_and_lifecycle_contract",
     "dedup_filter_lookup_and_decision_matrix",
@@ -111,7 +111,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/blocking/manager.go",
         include_bytes!("../../../../internal/blocking/manager.go"),
-        "6621254ca1a3878237bd77d276a3c4102fa150e65aecc8933e1d8f25b81931ce",
+        "5c703293f368e05578bf87e64fce151a487eab0734285fb7ee803c4fcd16088a",
     ),
     (
         "internal/concurrency/batching_channel.go",
@@ -141,12 +141,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6",
+        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
     ),
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6",
+        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
     ),
     (
         "internal/dhtcrawler/infohash_triage.go",
@@ -156,7 +156,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/dhtcrawler/sample_infohashes.go",
         include_bytes!("../../../../internal/dhtcrawler/sample_infohashes.go"),
-        "483b9037673dce82f9026f2aec9448812f804c13484fd0bd2f55fcfc70a52983",
+        "3bf0715b5c4d377a9044a474b9d5ef80425abba4967ec2f33ae14713d846b86e",
     ),
     (
         "internal/model/files_status_enum.go",
@@ -957,7 +957,7 @@ fn assert_source_contract(source: &Source) {
             ),
             (
                 "factory.New".to_owned(),
-                "0204a00fd63b275339d63d622865858571c153bc81fc738784a78e1c150fec80".to_owned()
+                "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23".to_owned()
             ),
             (
                 "infohash.runInfoHashTriage".to_owned(),

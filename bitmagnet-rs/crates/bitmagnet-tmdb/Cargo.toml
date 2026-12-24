@@ -13,6 +13,7 @@ description = "B′ enrichment parity — live TMDB HTTP client (Go internal/tmd
 # depends on the classifier and nothing depends back — see
 # `bitmagnet-classifier/src/resolver/tmdb.rs`'s module docs.
 bitmagnet-classifier = { path = "../bitmagnet-classifier" }
+bitmagnet-common = { path = "../bitmagnet-common" }
 # `http2`: Go's resty transport sets `ForceAttemptHTTP2`, so Go offers ALPN
 # `h2` and talks HTTP/2 to api.themoviedb.org. Without the feature reqwest
 # offers only `http/1.1`, and the status text Go stores on HTTP/2 (see

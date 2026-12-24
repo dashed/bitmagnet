@@ -38,7 +38,7 @@ var updateMetaInfoRequesterParity = flag.Bool(
 const (
 	metaInfoRequesterSubsystem     = "metainfo_requester"
 	metaInfoRequesterPieceSize     = 16 * 1024
-	metaInfoRequesterFixtureSHA256 = "990f4d503065ed08689df37881817386874f12cda2fdaeaeb56c05e12bbcc80e"
+	metaInfoRequesterFixtureSHA256 = "6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2"
 )
 
 var metaInfoRequesterFixtureIDs = [...]string{
@@ -231,6 +231,7 @@ type metaInfoRequesterHazard struct {
 	PanicClass               string                          `json:"panicClass"`
 	PanicType                string                          `json:"panicType"`
 	PanicText                string                          `json:"panicText"`
+	Error                    string                          `json:"error,omitempty"`
 	HarnessContractViolation bool                            `json:"harnessContractViolation"`
 	AttemptedWireHex         string                          `json:"attemptedWireHex"`
 	ReportedWrittenBytes     uint64                          `json:"reportedWrittenBytes"`
@@ -431,7 +432,6 @@ func metaInfoRequesterSourceFixture(t *testing.T) metaInfoRequesterFixture {
 		ControlledGoHazards: []string{
 			"extension_handshake_write_error_is_ignored_due_to_named_error_check",
 			"short_bt_handshake_write_panics",
-			"unchecked_metadata_piece_index_panics",
 			"duplicate_piece_bytes_can_complete_aggregate_with_a_hole",
 		},
 		RustHardeningAllowed: []string{
@@ -911,12 +911,10 @@ func metaInfoRequesterHazardFixture(
 	})
 
 	badIndexWire := metaInfoRequesterUTMetadataWire(1, 1, []byte{0xc3})
-	badIndexPanic, badIndexPanicked := metaInfoRequesterCapturePanic(func() {
-		_, _ = readAllPieces(bytes.NewReader(badIndexWire), 1)
-	})
+	_, badIndexErr := readAllPieces(bytes.NewReader(badIndexWire), 1)
 	fixture.Expected.Hazards = append(fixture.Expected.Hazards, metaInfoRequesterHazard{
-		ReplayDisposition: "GO_HAZARD_RUST_HARDENING", Label: "unchecked_positive_piece_index_panics",
-		PanicObserved: badIndexPanicked, PanicClass: "slice_bounds_out_of_range",
+		ReplayDisposition: "MUST_MATCH", Label: "piece_index_after_the_end_is_refused",
+		Error: metaInfoRequesterErrorText(badIndexErr),
 		InputPatterns: []metaInfoRequesterFramePattern{
 			metaInfoRequesterLiteralPayloadPattern("piece_1", badIndexWire, []byte{0xc3}),
 		},
@@ -924,9 +922,6 @@ func metaInfoRequesterHazardFixture(
 		MetadataSize:  1,
 		RustMayReject: true,
 	})
-	if !strings.Contains(fmt.Sprint(badIndexPanic), "slice bounds out of range") {
-		t.Fatalf("unexpected piece-index panic: %T %v", badIndexPanic, badIndexPanic)
-	}
 
 	pieceA := bytes.Repeat([]byte{0xa1}, metaInfoRequesterPieceSize)
 	pieceB := bytes.Repeat([]byte{0xb2}, metaInfoRequesterPieceSize)
@@ -1345,7 +1340,11 @@ func metaInfoRequesterValidateFixture(t *testing.T, index int, fixture metaInfoR
 	}
 	for _, hazard := range fixture.Expected.Hazards {
 		metaInfoRequesterRequireDisposition(t, hazard.ReplayDisposition, hazard.Label)
-		if hazard.ReplayDisposition != "GO_HAZARD_RUST_HARDENING" || !hazard.RustMayReject {
+		disposition := "GO_HAZARD_RUST_HARDENING"
+		if hazard.Error != "" {
+			disposition = "MUST_MATCH"
+		}
+		if hazard.ReplayDisposition != disposition || !hazard.RustMayReject {
 			t.Fatalf("%s hazard classification drift", hazard.Label)
 		}
 		if len(hazard.InputPatterns) != 0 {
@@ -1468,9 +1467,9 @@ func metaInfoRequesterValidateExactOutcomes(t *testing.T, fixture metaInfoReques
 			t.Fatal("short-write controlled panic drift")
 		}
 		badIndex := fixture.Expected.Hazards[1]
-		if !badIndex.PanicObserved || badIndex.PanicClass != "slice_bounds_out_of_range" ||
-			badIndex.PanicType != "" || badIndex.PanicText != "" || badIndex.MetadataSize != 1 {
-			t.Fatal("unchecked piece-index controlled panic drift")
+		if badIndex.PanicObserved || badIndex.Error != "metadataPiece is outside of the metadata" ||
+			badIndex.PanicClass != "" || badIndex.MetadataSize != 1 {
+			t.Fatal("refused piece-index drift")
 		}
 		duplicate := fixture.Expected.Hazards[2]
 		if !duplicate.Returned || duplicate.ReturnedSHA256 != "37ea201d13607d087ccbed5457975c05a7414677cdd595112e788bb795eba240" ||
@@ -1514,7 +1513,7 @@ func metaInfoRequesterValidateSource(t *testing.T, source metaInfoRequesterSourc
 	for key, digest := range source.NormalizedASTSHA256 {
 		metaInfoRequesterRequireHex(t, digest, 32, key+" normalized AST SHA-256", false)
 	}
-	if len(source.DependencyLines) != 3 || len(source.ControlledGoHazards) != 4 || len(source.RustHardeningAllowed) != 4 {
+	if len(source.DependencyLines) != 3 || len(source.ControlledGoHazards) != 3 || len(source.RustHardeningAllowed) != 4 {
 		t.Fatal("source dependency or hazard inventory cardinality drift")
 	}
 	if source.LocallyAdvertisedUTMetadataID != 1 || source.IncomingResponseUTMetadataID != 1 ||

@@ -2,12 +2,12 @@
 // worker never gets the reply. `spock test` picks how each commit ends, and the real sole worker
 // makes them on PostgreSQL (drive-lost-replies.sh, tests/worker_pg/lost_replies.rs).
 //
-// A job has up to four commits, each on its own: it publishes a retry job for the torrents that
-// failed, writes the filter of blocked torrents, persists the rest, and settles. The worker can't
-// tell a commit that failed from one whose reply was lost: its connection is gone either way.
+// A job has up to three commits, each on its own: it writes the filter of blocked torrents, persists
+// the rest, and settles. A job for the torrents that failed is queued in the last one. The worker
+// can't tell a commit that failed from one whose reply was lost: its connection is gone either way.
 //
-// sole_settlement.spock has what this leaves out: splitting, refused hints, a retry job that is
-// published late. delete_jobs.spock has torrents that change while a job runs, or after a flush
+// sole_settlement.spock has what this leaves out: splitting, refused hints, and a retry job that is
+// queued earlier or later. delete_jobs.spock has torrents that change while a job runs, or after a flush
 // that failed.
 //
 // Code: bitmagnet-processor writer_plan.rs (persist_writer_plan), persist.rs, worker.rs,
@@ -45,7 +45,6 @@ type End =
 // The commit that the worker is about to make.
 type At =
     | Idle
-    | Publishing
     | Flushing
     | Persisting
     // Settling the job as processed, or as failed: for now, or for good.
@@ -70,6 +69,8 @@ struct State {
     failed: Map<Set<Torrent>, Nat>,
     at: At,
     claimed: Set<Torrent>,
+    // The claimed torrents that were not there. They are for the retry job.
+    missing: Set<Torrent>,
     report: Report,
     // The persisted filter, and the hashes that the worker still has to add to it. It does that
     // at its first block, and then only every 5 minutes, which is after the end of a run here.
@@ -106,6 +107,7 @@ impl State {
             failed: {},
             at: Idle,
             claimed: {},
+            missing: {},
             report: Nothing,
             filter: {},
             buffer: {},
@@ -150,19 +152,11 @@ impl State {
         let polled = Self {
             ..self,
             claimed: job,
+            missing: self.are(Gone, job),
             report: Nothing,
             #faults_before: self.faults,
         };
-        if self.are(Gone, job) == {} {
-            polled.block()
-        } else if self.are(Gone, job) == job {
-            polled.fail()
-        } else {
-            Self {
-                ..polled,
-                at: Publishing,
-            }
-        }
+        if polled.missing == job { polled.fail() } else { polled.block() }
     }
 
     fn block(self) -> State {
@@ -195,21 +189,6 @@ impl State {
             ..self,
             faults: if end == Acknowledged { self.faults } else { self.faults + 1 },
         }
-    }
-
-    // The missing torrents get a job of their own, unless it is active already.
-    fn published(self, end: End) -> State {
-        let s = self.ends(end);
-        let retry = s.are(Gone, s.claimed);
-        let left = if end == RolledBack || retry in s.jobs.keys() {
-            s
-        } else {
-            Self {
-                ..s,
-                jobs: s.jobs.update(retry, 0),
-            }
-        };
-        if left.believes(end) { left.block() } else { left.fail() }
     }
 
     fn delete(self, torrents: Set<Torrent>) -> State {
@@ -274,9 +253,13 @@ impl State {
     fn job_ended(self) -> State {
         let job = self.claimed;
         if self.at == Completing {
+            let jobs = self.jobs.remove(job);
+            // The missing torrents get a job of their own, unless it is active already.
+            let retry = self.missing;
             Self {
                 ..self,
-                jobs: self.jobs.remove(job),
+                jobs:
+                    if retry == {} || retry in jobs.keys() { jobs } else { jobs.update(retry, 0) },
                 processed: one_more(self.processed, job),
             }
         } else if self.jobs[job] < MAX_RETRIES {
@@ -301,6 +284,7 @@ impl State {
             ..left,
             at: Idle,
             claimed: {},
+            missing: {},
             report: if s.believes(end) { Settled } else { Error },
         }
     }
@@ -317,21 +301,6 @@ impl State {
     }
 
     // Each end of each commit is an action of its own, so a driven run that misses one fails.
-    action publish(self) -> State {
-        require self.may_end({Publishing}, Acknowledged);
-        self.published(Acknowledged)
-    }
-
-    action publish_fails(self) -> State {
-        require self.may_end({Publishing}, RolledBack);
-        self.published(RolledBack)
-    }
-
-    action publish_goes_unheard(self) -> State {
-        require self.may_end({Publishing}, ReplyLost);
-        self.published(ReplyLost)
-    }
-
     action flush(self) -> State {
         require self.may_end({Flushing}, Acknowledged);
         let left = self.flushed(Acknowledged);
@@ -401,6 +370,7 @@ impl State {
             ..self,
             at: Idle,
             claimed: {},
+            missing: {},
             report: Nothing,
             buffer: {},
             has_flushed: false,
@@ -414,7 +384,6 @@ impl State {
             any job in self.jobs.keys() {
                 self.poll(job)
             },
-            self.publish(),
             self.flush(),
             self.persist(),
             self.settle(),
@@ -422,7 +391,7 @@ impl State {
     }
 
     // The way to a torrent that comes back while its hash still waits, which random steps of `next`
-    // seldom take. A job names one torrent, so there is no retry job to publish.
+    // seldom take. A job names one torrent, so there is no retry job.
     action next_after_a_lost_flush(self) -> State {
         any {
             any job in self.jobs.keys() {
@@ -447,8 +416,6 @@ impl State {
     action next(self) -> State {
         any {
             self.work(),
-            self.publish_fails(),
-            self.publish_goes_unheard(),
             self.flush_fails(),
             self.flush_goes_unheard(),
             self.persist_fails(),
