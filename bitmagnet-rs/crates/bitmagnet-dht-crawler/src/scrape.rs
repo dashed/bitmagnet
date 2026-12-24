@@ -15,6 +15,7 @@ use bitmagnet_dht::{
 };
 use tokio::task::{JoinError, JoinSet};
 
+use crate::search::Search;
 use crate::{DhtPersistSourceInput, DhtPersistSourceRequest};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -59,6 +60,7 @@ struct DhtScrapeWorkerStatsInner {
     tasks_completed: AtomicU64,
     queries_succeeded: AtomicU64,
     queries_failed: AtomicU64,
+    queries_stopped: AtomicU64,
     put_node_commands: AtomicU64,
     drop_addr_commands: AtomicU64,
     peer_values_ignored: AtomicU64,
@@ -94,6 +96,9 @@ pub struct DhtScrapeWorkerStatsHandle {
 /// occurrences, including duplicates, that deliberately produce no table or
 /// persistence projection.
 ///
+/// Once the crawler has stopped, `queries_stopped` adds to `tasks_completed` in
+/// the first equation and to `queries_succeeded + queries_failed`.
+///
 /// On shutdown, `dequeued = tasks_completed + shutdown_tasks_cancelled`.
 /// Adding `shutdown_recursive_nodes_dropped` to the recursive-node equation
 /// accounts for fanout abandoned by graceful task cancellation. In addition,
@@ -106,6 +111,9 @@ pub struct DhtScrapeWorkerStats {
     pub tasks_completed: u64,
     pub queries_succeeded: u64,
     pub queries_failed: u64,
+    /// Requests that were given up because the crawler stopped: their node was not
+    /// asked, or not heard out.
+    pub queries_stopped: u64,
     /// Attempted `PutNode` commands, including rejected or no-op commands.
     pub put_node_commands: u64,
     /// Attempted `DropAddr` commands, including absent-address commands.
@@ -140,6 +148,7 @@ impl DhtScrapeWorkerStatsHandle {
             tasks_completed: inner.tasks_completed.load(Ordering::Relaxed),
             queries_succeeded: inner.queries_succeeded.load(Ordering::Relaxed),
             queries_failed: inner.queries_failed.load(Ordering::Relaxed),
+            queries_stopped: inner.queries_stopped.load(Ordering::Relaxed),
             put_node_commands: inner.put_node_commands.load(Ordering::Relaxed),
             drop_addr_commands: inner.drop_addr_commands.load(Ordering::Relaxed),
             peer_values_ignored: inner.peer_values_ignored.load(Ordering::Relaxed),
@@ -237,6 +246,12 @@ impl DhtScrapeWorker {
         )
     }
 
+    /// Asks nodes only as long as `search` lasts.
+    pub(crate) fn searching(mut self, search: Search) -> Self {
+        self.core.search = search;
+        self
+    }
+
     /// Run until route EOF or caller shutdown.
     ///
     /// Shutdown is biased ahead of ready task joins and receives. Cancelling an
@@ -271,6 +286,7 @@ pub(super) struct DhtScrapeWorkerCore {
     persist_source: DhtPersistSourceInput,
     discovery: DhtDiscoverySender,
     max_inflight: NonZeroUsize,
+    search: Search,
     tasks: JoinSet<()>,
     stats: DhtScrapeWorkerStatsHandle,
     abandoned_recursive_nodes: Arc<AtomicUsize>,
@@ -279,6 +295,12 @@ pub(super) struct DhtScrapeWorkerCore {
 }
 
 impl DhtScrapeWorkerCore {
+    #[cfg(test)]
+    pub(super) fn searching(mut self, search: Search) -> Self {
+        self.search = search;
+        self
+    }
+
     pub(super) fn new(
         input: DhtScrapeReceiver,
         table: KTable,
@@ -293,6 +315,7 @@ impl DhtScrapeWorkerCore {
             persist_source,
             discovery,
             max_inflight,
+            search: Search::without_end(),
             tasks: JoinSet::new(),
             stats,
             abandoned_recursive_nodes: Arc::new(AtomicUsize::new(0)),
@@ -361,6 +384,7 @@ impl DhtScrapeWorkerCore {
                     let discovery = self.discovery.clone();
                     let stats = self.stats.clone();
                     let query = query.clone();
+                    let search = self.search.clone();
                     let fanout_deadline = fanout_deadline.clone();
                     let before_recursive_reserve = before_recursive_reserve.clone();
                     let before_persist_source_send = before_persist_source_send.clone();
@@ -379,6 +403,7 @@ impl DhtScrapeWorkerCore {
                             abandoned_recursive_nodes,
                             abandoned_persist_source_requests,
                             shutdown_in_progress,
+                            &search,
                             query,
                             fanout_deadline,
                             before_recursive_reserve,
@@ -538,6 +563,7 @@ async fn finish_scrape_work<Q, QF, E, FD, BR, BRF, BP, BPF, OC>(
     abandoned_recursive_nodes: Arc<AtomicUsize>,
     abandoned_persist_source_requests: Arc<AtomicUsize>,
     shutdown_in_progress: Arc<AtomicBool>,
+    search: &Search,
     query: Q,
     fanout_deadline: FD,
     before_recursive_reserve: BR,
@@ -554,13 +580,18 @@ async fn finish_scrape_work<Q, QF, E, FD, BR, BRF, BP, BPF, OC>(
     OC: Fn(&KTableCommand),
 {
     increment_saturating(&stats.inner.queries_started);
+    let question = query(request.source_node_addr, request.info_hash);
+    let Some(answer) = search.ask(question).await else {
+        increment_saturating(&stats.inner.queries_stopped);
+        return;
+    };
     let GetPeersScrapeResult {
         id,
         values,
         nodes,
         peers_bloom,
         seeders_bloom,
-    } = match query(request.source_node_addr, request.info_hash).await {
+    } = match answer {
         Ok(result) => {
             increment_saturating(&stats.inner.queries_succeeded);
             result
