@@ -10,6 +10,7 @@ unsorted, then — inside the still-unpublished generation dir — a DuckDB
 `COPY … ORDER BY extension, size` rewrites it (spill to `.sort-tmp` on the PVC,
 ZSTD, row-group 1 M, `preserve_insertion_order=false`; rename-swap before the
 atomic publish). Knobs `BITMAGNET_SORT_MEMORY=8GB`, `BITMAGNET_SORT_THREADS=8`.
+Since then DuckDB gets half of the memory that the process may use, and these two only lower that.
 
 **Production compact (883,130,584 rows): 26 min total — 20.5 min scan + 5.7 min sort.**
 Verified on disk: 882 row groups, `extension` min/max **strictly monotonic** (the
