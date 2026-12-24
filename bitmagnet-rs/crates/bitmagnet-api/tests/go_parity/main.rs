@@ -36,7 +36,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions as _, PgPool, Row as _};
 use tokio::runtime::Runtime;
 
-use database::Database;
+use database::{Database, Files, Torrent, ONE_OF_TWO};
 use request::{Search, FACETS};
 use servers::Servers;
 
@@ -56,12 +56,12 @@ struct Sides {
 }
 
 impl Sides {
-    fn start() -> Result<Self> {
+    fn start(test: &str) -> Result<Self> {
         let runtime = Runtime::new()?;
         let url = std::env::var(TEMPLATE_URL).with_context(|| format!("{TEMPLATE_URL} not set"))?;
         let template: PgConnectOptions = url.parse()?;
         let from = template.get_database().context("no database is named")?;
-        let copy = format!("bitmagnet_go_parity_{}", std::process::id());
+        let copy = format!("bitmagnet_go_parity_{test}_{}", std::process::id());
         let create = format!(r#"CREATE DATABASE "{copy}" TEMPLATE "{from}""#);
         runtime.block_on(run_on_server(&template, &create))?;
         let mut sides = Self {
@@ -321,6 +321,23 @@ fn shrink(it: &Scenario, visit: &mut dyn FnMut(Scenario) -> ControlFlow<()>) -> 
     ControlFlow::Continue(())
 }
 
+/// Where the two answers to the searches differ, but for the parts that are `known` to.
+fn differ(sides: &Sides, it: &Scenario, known: &Differences) -> Result<Differences> {
+    sides.runtime.block_on(async {
+        it.database.write(&sides.pool).await?;
+        let mut found = Differences::new();
+        for search in &it.searches {
+            let body = search.json(search.page, search.limit);
+            for (part, both) in compare(sides, search).await? {
+                if !known.contains_key(&part) {
+                    found.insert(part, format!("{body}\n{both}"));
+                }
+            }
+        }
+        Ok(found)
+    })
+}
+
 /// Looks for a difference in a part of the answers that is not `known` to differ.
 fn search_for_differences(sides: &Sides, known: &Differences) -> (Report, Differences) {
     let config = Config::default()
@@ -332,20 +349,7 @@ fn search_for_differences(sides: &Sides, known: &Differences) -> (Report, Differ
     // Each smaller failure takes the place of the one before.
     let shortest = Mutex::new(Differences::new());
     let report = check(&config, scenario.with_shrink(shrink), |it: Scenario| {
-        let found = sides.runtime.block_on(async {
-            it.database.write(&sides.pool).await?;
-            let mut found = Differences::new();
-            for search in &it.searches {
-                let body = search.json(search.page, search.limit);
-                for (part, both) in compare(sides, search).await? {
-                    if !known.contains_key(&part) {
-                        found.insert(part, format!("{body}\n{both}"));
-                    }
-                }
-            }
-            anyhow::Ok(found)
-        });
-        let found = found.expect("both servers answer");
+        let found = differ(sides, &it, known).expect("both servers answer");
         if found.is_empty() {
             return TestResult::Pass;
         }
@@ -357,10 +361,103 @@ fn search_for_differences(sides: &Sides, known: &Differences) -> (Report, Differ
     (report, shortest.into_inner().unwrap())
 }
 
+/// What the generated searches have found, each as short as it can be.
+fn found_before() -> Vec<(&'static str, Scenario)> {
+    let filter = |facet: &str, values: &[&'static str]| {
+        let mut search = Search::default();
+        let at = FACETS.iter().position(|name| *name == facet);
+        search.filters[at.expect(facet)] = values.iter().copied().map(Some).collect();
+        search
+    };
+    // Go asks for each tag and each genre, and for one of the values of every other facet. The
+    // facet shows the difference as well.
+    let one_of_two = ONE_OF_TWO.iter().map(|(facet, values)| {
+        let mut search = filter(facet, values);
+        search.facets = vec![facet];
+        let database = Database {
+            films: vec![[0].into()],
+            torrents: vec![Torrent::with_one_value_each()],
+        };
+        let searches = vec![filter(facet, &values[..1]), search];
+        (*facet, Scenario { database, searches })
+    });
+    let films = || {
+        let film = || Torrent::plain("a", Files::Unknown).with_type("movie");
+        vec![film(), film()]
+    };
+    let without_a_word = |query: &str| Search {
+        query: Some(query.to_owned()),
+        limit: 1,
+        facets: vec!["contentType"],
+        ..Search::default()
+    };
+    [
+        (
+            "a content has its own seeders, not those of a source",
+            vec![Torrent::plain("a", Files::Unknown).with_sources(&[1])],
+            Search::default(),
+        ),
+        (
+            "a torrent that is a file has the extension of its name",
+            vec![Torrent::plain("a.epub", Files::Single)],
+            Search::default(),
+        ),
+        (
+            "one of the file types is enough",
+            vec![Torrent::plain("a.mkv", Files::Single)],
+            filter("torrentFileType", &["video", "subtitles"]),
+        ),
+        (
+            "the file types that a filter leaves out are not counted",
+            Vec::new(),
+            Search {
+                facets: vec!["torrentFileType"],
+                ..filter("torrentFileType", &["audio", "document"])
+            },
+        ),
+        ("a star is no word", films(), without_a_word("*")),
+        ("a quote is no word", films(), without_a_word("\"")),
+        (
+            "a source can be called null",
+            vec![Torrent::plain("a", Files::Unknown).with_sources(&[2, 3])],
+            Search {
+                facets: vec!["torrentSource"],
+                ..Search::default()
+            },
+        ),
+    ]
+    .into_iter()
+    .map(|(name, torrents, search)| {
+        let database = Database {
+            films: Vec::new(),
+            torrents,
+        };
+        let searches = vec![search];
+        (name, Scenario { database, searches })
+    })
+    .chain(one_of_two)
+    .collect()
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
+fn what_was_found_before_is_equal() {
+    let sides = Sides::start("named").expect("start both servers");
+    let mut wrong = Vec::new();
+    for (name, it) in found_before() {
+        let found = differ(&sides, &it, &Differences::new()).expect("both servers answer");
+        if !found.is_empty() {
+            println!("{name}: {found:#?}");
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 #[test]
 #[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
 fn both_find_the_same_torrents() {
-    let sides = Sides::start().expect("start both servers");
+    let sides = Sides::start("generated").expect("start both servers");
     let mut known = Differences::new();
     let report = loop {
         let (report, found) = search_for_differences(&sides, &known);

@@ -59,12 +59,28 @@ pub(crate) struct Search {
     pub(crate) page: u32,
     pub(crate) limit: u32,
     /// Which of [`ORDERS`], and whether it is descending.
-    order: Option<(usize, bool)>,
+    pub(crate) order: Option<(usize, bool)>,
     /// For each of [`FACETS`]. `None` in a filter is `null`.
-    filters: Vec<Vec<Option<&'static str>>>,
-    size: Option<(Option<u64>, Option<u64>)>,
-    published_at: Option<&'static str>,
+    pub(crate) filters: Vec<Vec<Option<&'static str>>>,
+    pub(crate) size: Option<(Option<u64>, Option<u64>)>,
+    pub(crate) published_at: Option<&'static str>,
     pub(crate) facets: Vec<&'static str>,
+}
+
+impl Default for Search {
+    /// Asks for nothing, as the app does at first.
+    fn default() -> Self {
+        Self {
+            query: None,
+            page: 1,
+            limit: 20,
+            order: None,
+            filters: vec![Vec::new(); FACETS.len()],
+            size: None,
+            published_at: None,
+            facets: Vec::new(),
+        }
+    }
 }
 
 pub(crate) fn search(g: &mut Source) -> Search {

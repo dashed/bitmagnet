@@ -48,6 +48,19 @@ pub(crate) const TIMES: &[&str] = &[
     "now() - interval '400 days'",
 ];
 
+/// For each facet a value of [`Torrent::with_one_value_each`], and one that the torrent lacks.
+#[rustfmt::skip]
+pub(crate) const ONE_OF_TWO: [(&str, [&str; 2]); 8] = [
+    ("contentType", ["movie", "ebook"]),
+    ("torrentSource", ["a", "b"]),
+    ("torrentTag", ["x", "a9"]),
+    ("torrentFileType", ["video", "subtitles"]),
+    ("language", ["en", "fr"]),
+    ("genre", ["tmdb:28", "tmdb:35"]),
+    ("videoResolution", ["V720p", "V1080p"]),
+    ("videoSource", ["BluRay", "CAM"]),
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Database {
     /// The genres of each film that a torrent can have.
@@ -66,7 +79,7 @@ pub(crate) struct Torrent {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Files {
+pub(crate) enum Files {
     Unknown,
     /// The torrent is a file.
     Single,
@@ -94,6 +107,57 @@ pub(crate) struct Content {
     leechers: Option<u32>,
     published_at: &'static str,
     updated_at: &'static str,
+}
+
+impl Torrent {
+    /// It has nothing but a name and files. The sources, tags and contents can be added.
+    pub(crate) fn plain(name: &str, files: Files) -> Self {
+        Self {
+            name: name.to_owned(),
+            size: 0,
+            files,
+            sources: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            contents: vec![Content {
+                kind: Err(None),
+                languages: BTreeSet::new(),
+                resolution: None,
+                source: None,
+                seeders: Some(0),
+                leechers: None,
+                published_at: TIMES[0],
+                updated_at: TIMES[0],
+            }],
+        }
+    }
+
+    /// It has one value for each facet of [`ONE_OF_TWO`].
+    pub(crate) fn with_one_value_each() -> Self {
+        let mut torrent = Self::plain("a.mkv", Files::Single).with_sources(&[1]);
+        torrent.tags.insert("x");
+        let content = &mut torrent.contents[0];
+        content.kind = Ok(0);
+        content.languages.insert("en");
+        content.resolution = Some("V720p");
+        content.source = Some("BluRay");
+        torrent
+    }
+
+    pub(crate) fn with_type(mut self, content_type: &'static str) -> Self {
+        self.contents[0].kind = Err(Some(content_type));
+        self
+    }
+
+    pub(crate) fn with_sources(mut self, sources: &[usize]) -> Self {
+        let row = Origin {
+            seeders: Some(7),
+            leechers: None,
+            published_at: None,
+            seen: 1,
+        };
+        self.sources = sources.iter().map(|at| (*at, row.clone())).collect();
+        self
+    }
 }
 
 pub(crate) fn database(g: &mut Source) -> Database {
