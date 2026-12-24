@@ -78,13 +78,17 @@ fn a_good_run_conforms() {
     campaign.add("good", &read(&good()));
     campaign.finish(&Expected {
         seen: &["enqueue", "persist", "polled", "settle"],
-        inferred: &["classify", "publish_nothing"],
+        inferred: &["classify"],
         not_taken: &[
+            "carve",
             "change",
             "crash",
+            "fail_to_persist",
             "insert_owed",
             "leave",
             "publish",
+            "publish_nothing",
+            "refused_write",
             "reject",
             "split_or_fail",
         ],
@@ -198,13 +202,17 @@ fn a_campaign_that_misses_a_step_fails() {
     campaign.add("good", &read(&good()));
     campaign.finish(&Expected {
         seen: &["enqueue", "persist", "polled", "settle", "split_or_fail"],
-        inferred: &["classify", "publish_nothing"],
+        inferred: &["classify"],
         not_taken: &[
+            "carve",
             "change",
             "crash",
+            "fail_to_persist",
             "insert_owed",
             "leave",
             "publish",
+            "publish_nothing",
+            "refused_write",
             "reject",
         ],
         unobserved: UNOBSERVED,
