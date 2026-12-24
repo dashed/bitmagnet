@@ -65,7 +65,7 @@ fn the_reader_agrees_with_the_binary_on_the_recorded_runs() {
     }
     for (broken, run, line, fields) in [
         ("traces_split_a_single_torrent", "split", 5, &["failed"][..]),
-        ("traces_publish_after_the_settle", "redo", 3, &["active"]),
+        ("traces_carves_into_the_retry_job", "carve", 3, &["active"]),
         (
             "traces_delete_needs_a_neighbour",
             "delete-alone",

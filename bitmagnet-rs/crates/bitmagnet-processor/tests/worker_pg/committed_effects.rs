@@ -431,10 +431,19 @@ async fn every_commit_of_a_split_is_a_step_of_the_model() {
             "settle",
             "split_or_fail",
         ],
-        inferred: &["classify", "publish_nothing"],
+        inferred: &["classify"],
         // No torrent is refused or changes here, and only broken workers owe an
         // insert. Nor is there a reason to give a job back.
-        not_taken: &["change", "insert_owed", "leave", "publish", "reject"],
+        not_taken: &[
+            "carve",
+            "change",
+            "fail_to_persist",
+            "insert_owed",
+            "leave",
+            "publish",
+            "publish_nothing",
+            "reject",
+        ],
         unobserved: UNOBSERVED,
     });
 }

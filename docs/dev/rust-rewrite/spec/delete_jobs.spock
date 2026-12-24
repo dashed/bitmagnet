@@ -3,7 +3,7 @@
 //
 // The steps are the points at which the driver can stop the worker without knowing how it works:
 // when it has read a job's torrents, and when it is about to settle the job. sole_settlement.spock
-// has the parts that this leaves out: splitting, refused hints, a retry job that is published late.
+// has the parts that this leaves out: splitting, and refused hints.
 //
 // Code: bitmagnet-processor writer_plan.rs (persist_writer_plan), persist.rs
 // (persist_write_set), rerun.rs, worker.rs, and bitmagnet-blocking (delete, flush_locked,
@@ -26,6 +26,9 @@ const FLUSH: Flush;
 // A torrent to delete is work, whatever its neighbours do. Go deletes it only beside one that it
 // classifies.
 const DELETES_ALONE: Bool;
+// A new job for the torrents that failed is there before the worker writes anything else, as in Go.
+// Otherwise the transaction that settles the job inserts it.
+const FAILURES_FIRST: Bool;
 // The worker leaves alone a torrent that was written since the job read it, and puts it back into
 // the queue.
 const RECHECKS: Bool;
@@ -66,8 +69,8 @@ struct State {
     read: Map<Torrent, Kind>,
     // The torrents that were written since.
     touched: Set<Torrent>,
-    // Those for which a new job takes the place of the one that it is about to settle.
-    again: Set<Torrent>,
+    // The jobs that take the place of the one that it is about to settle.
+    again: Set<Set<Torrent>>,
     classified: Set<Torrent>,
     // The torrents that failed jobs name.
     failed: Set<Torrent>,
@@ -190,18 +193,24 @@ impl State {
         if RECHECKS { self.there(self.was(Banned) | self.was(Plain)) & self.touched } else { {} }
     }
 
-    // The torrents that failed go into a job of their own, before anything else is written. If
-    // that job is active already, nothing happens.
-    fn publish_failures(self) -> State {
-        let retry = self.failures();
-        if retry == {} || retry in self.jobs.keys() {
-            self
-        } else {
-            Self {
-                ..self,
-                jobs: self.jobs.update(retry, 0),
-            }
+    // If a job is active already, nothing happens.
+    fn insert(self, new: Set<Set<Torrent>>) -> State {
+        let new = new - self.jobs.keys() - {{}};
+        Self {
+            ..self,
+            jobs:
+                {
+                    job -> if job in new {
+                        0
+                    } else {
+                        self.jobs[job]
+                    } for job in self.jobs.keys() | new
+                },
         }
+    }
+
+    fn publish_failures(self) -> State {
+        if FAILURES_FIRST { self.insert({self.failures()}) } else { self }
     }
 
     fn release(self) -> State {
@@ -299,8 +308,8 @@ impl State {
     }
 
     fn delete_and_classify(self) -> State {
-        let again = self.put_back();
-        let banned = self.was(Banned) - again;
+        let left = self.put_back();
+        let banned = self.was(Banned) - left;
         let handed_over = self.hand_over();
         let flushed = if FLUSHES && banned != {} { handed_over.flushed() } else { handed_over };
         // The job deletes its torrents too. After a flush there is nothing left to delete.
@@ -310,8 +319,8 @@ impl State {
             worker: Settling,
             read: {},
             touched: {},
-            again,
-            classified: deleted.classified | (deleted.there(self.was(Plain)) - again),
+            again: if FAILURES_FIRST { {left} } else { {left, self.failures()} },
+            classified: deleted.classified | (deleted.there(self.was(Plain)) - left),
         }
     }
 
@@ -343,13 +352,11 @@ impl State {
 
     action settle(self) -> State {
         require self.worker == Settling;
-        let left = self.jobs.remove(self.claimed);
-        let is_new = self.again != {} && !(self.again in left.keys());
         let settled = Self {
             ..self,
-            jobs: if is_new { left.update(self.again, 0) } else { left },
+            jobs: self.jobs.remove(self.claimed),
         };
-        settled.release()
+        settled.insert(self.again).release()
     }
 
     // The job stays as it was before the claim, and what it wrote is committed.
@@ -447,6 +454,11 @@ impl State {
         }
     }
 
+    // A job is replaced only once it is done.
+    fn no_job_beside_its_own(self, next: State) -> Bool {
+        steps_to(self.write(), next) ==> next.jobs.keys() <= self.jobs.keys()
+    }
+
     // Once no job names a deleted torrent any more, its hash is in the filter or on its way there.
     fn deletions_are_blocked(self) -> Bool {
         all t in self.wanted - self.failed {
@@ -473,6 +485,7 @@ model delete_jobs {
     const FLUSHES = true;
     const FLUSH = Careful;
     const DELETES_ALONE = true;
+    const FAILURES_FIRST = false;
     const RECHECKS = true;
     init = State::init;
     next = State::next;
@@ -484,6 +497,7 @@ model delete_jobs {
         State::deletions_are_audited,
         State::deletions_are_blocked,
     ];
+    step_properties = [State::no_job_beside_its_own];
     properties = [State::jobs_end];
     fairness = [weakly_fair(fn(s: State) { s.work() })];
     deadlock = false;
@@ -530,6 +544,15 @@ model bug_delete_needs_a_neighbour {
     ..driven;
     const DELETES_ALONE = false;
     expect = invariant(State::nothing_is_skipped);
+}
+
+// Go, and the worker before it did that in the settle: if the write or the settle fails, the job
+// runs again beside the new one, and a torrent can fail in both.
+model bug_failures_first {
+    ..driven;
+    const FAILURES_FIRST = true;
+    invariants = [];
+    expect = step_property(State::no_job_beside_its_own);
 }
 
 model bug_no_second_look {
@@ -617,6 +640,12 @@ test bug_needs_a_neighbour {
 test is_not_as_before {
     ..delete_worker;
     model = bug_delete_needs_a_neighbour;
+    expect = diverges;
+}
+
+test replaces_only_what_is_done {
+    ..delete_worker;
+    model = bug_failures_first;
     expect = diverges;
 }
 

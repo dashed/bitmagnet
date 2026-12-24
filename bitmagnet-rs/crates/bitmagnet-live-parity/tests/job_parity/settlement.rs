@@ -49,7 +49,8 @@ pub(crate) enum Fate {
     LeftToGo,
     /// Terminal: alone, the worker does not run it again.
     FailedForGood,
-    /// Alone, the worker replaces it with a job for each torrent.
+    /// Alone, the worker replaces it, and has done nothing else: with a job for the
+    /// torrents that it refuses and one for the others, or with one for each.
     Split,
 }
 
@@ -82,8 +83,8 @@ pub(crate) struct Expected {
     torrents: Vec<Observed>,
     /// The hashes of each job that the worker has to queue.
     queues: Vec<Vec<String>>,
-    /// What Go leaves for the torrents that the worker does not refuse: after
-    /// the job without the others, or after a job for each if it is split.
+    /// What Go leaves for the torrents that the worker does not refuse, if the job
+    /// is split: after one job for them, or after a job for each.
     pub(crate) others: Option<Run>,
     /// One of [`EXCLUSIONS`], if the model has no words for what must happen.
     /// Everything else about the job is still checked.
@@ -202,24 +203,21 @@ impl Sides {
                 kind: kind.to_owned(),
             });
         }
-        let bad = |hash: &&String| refused.contains(*hash) || fails(hash);
+        let clash = hashes.iter().any(clashes);
         // A torrent to delete is as good as one to classify, also where it is the
         // only one. There Go would leave it, on purpose the one difference.
-        let all_bad = hashes.iter().all(|hash| bad(&hash));
-        expected.fate = if hashes.iter().any(clashes) {
-            if sole {
-                Fate::Split
+        expected.fate = if refused.is_empty() && !clash {
+            if hashes.iter().all(fails) {
+                Fate::PutOff
             } else {
-                Fate::LeftToGo
+                Fate::Processed
             }
-        } else if !sole && !refused.is_empty() {
+        } else if !sole {
             Fate::LeftToGo
-        } else if all_bad && hashes.iter().any(fails) {
-            Fate::PutOff
-        } else if all_bad && !refused.is_empty() {
+        } else if refused.len() == hashes.len() {
             Fate::FailedForGood
         } else {
-            Fate::Processed
+            Fate::Split
         };
         if [Fate::Processed, Fate::Split].contains(&expected.fate) && hashes.iter().any(deleted) {
             expected.excluded = Some(DELETES);
@@ -228,14 +226,24 @@ impl Sides {
         let accepted: Vec<String> = accepted.cloned().collect();
         match expected.fate {
             Fate::Split => {
-                expected.queues = hashes.iter().map(|hash| vec![hash.clone()]).collect();
-                let mut jobs: Vec<&[String]> = accepted.iter().map(std::slice::from_ref).collect();
-                if around.child_waits && accepted.first() == hashes.first() {
-                    // That one was queued behind the others.
+                // The refused ones go first. If the others clash, their job is split again.
+                expected.queues = if refused.is_empty() {
+                    hashes.iter().map(|hash| vec![hash.clone()]).collect()
+                } else {
+                    let refused = hashes.iter().filter(|hash| refused.contains(*hash));
+                    vec![refused.cloned().collect(), accepted.clone()]
+                };
+                let mut jobs: Vec<&[String]> = if clash {
+                    accepted.iter().map(std::slice::from_ref).collect()
+                } else {
+                    vec![&accepted]
+                };
+                if around.child_waits && refused.is_empty() {
+                    // The first one was queued behind the others.
                     jobs.rotate_left(1);
                 }
                 let after = self.run_go_on(scenario, &jobs);
-                for torrent in &mut expected.torrents {
+                for torrent in expected.torrents.iter_mut().filter(|_| clash) {
                     let filed = filed(&after.committed, &torrent.info_hash);
                     if expected.excluded.is_none() && filed.is_some() != torrent.content.is_some() {
                         expected.excluded = Some(FARES_OTHERWISE);
@@ -245,34 +253,31 @@ impl Sides {
                 expected.others = Some(after);
             }
             Fate::Processed => {
-                let bad: Vec<String> = hashes.iter().filter(bad).cloned().collect();
-                if !bad.is_empty() {
-                    expected.queues = vec![bad];
+                let failed = hashes.iter().filter(|hash| fails(hash));
+                let failed: Vec<String> = failed.cloned().collect();
+                if !failed.is_empty() {
+                    expected.queues = vec![failed];
                 }
             }
             Fate::PutOff | Fate::LeftToGo | Fate::FailedForGood => {}
-        }
-        if [Fate::Processed, Fate::PutOff].contains(&expected.fate) && !refused.is_empty() {
-            expected.others = Some(self.run_go_on(scenario, &[&accepted]));
         }
         expected
     }
 }
 
 impl Expected {
-    /// Whether everything that is to be queued fails at its first run, so that
-    /// it can run to its end here: nothing waits for a retry.
-    fn ends_soon(&self) -> bool {
-        self.fate == Fate::Split
-            || !self.queues.is_empty()
-                && self.queues.iter().flatten().all(|hash| {
-                    let mut torrents = self.torrents.iter();
-                    torrents.any(|t| t.info_hash == *hash && t.kind == "Refused")
-                })
+    /// Whether the worker refuses some torrents of the job, and not all.
+    pub(crate) fn refuses_a_part(&self) -> bool {
+        self.fate == Fate::Split && self.torrents.iter().any(|t| t.kind == "Refused")
     }
 
     /// The rows of the jobs that are to be queued, as [`queued`] gives them.
     fn rows(&self, scenario: &Scenario) -> Vec<String> {
+        // Go's job for what failed has no priority of its own.
+        let priority = match self.fate {
+            Fate::Split => scenario.job.priority,
+            _ => 0,
+        };
         let row = |hashes: &Vec<String>| {
             let payload = scenario.republished(hashes);
             let mut row = json!({
@@ -281,7 +286,7 @@ impl Expected {
                 "status": "pending",
                 "retries": 0,
                 "max_retries": 2,
-                "priority": 0,
+                "priority": priority,
                 "error": null,
                 "ran_at": null,
                 "deadline": null,
@@ -402,6 +407,10 @@ impl Sides {
                 ConsumeOutcome::Failed { error, .. } => Some((Fate::FailedForGood, error)),
             },
             AdmittedConsumeOutcome::Abstained { reason, .. } => Some((Fate::LeftToGo, reason)),
+            // One new job is for what failed, and the job itself is done.
+            AdmittedConsumeOutcome::Split { children: 1, .. } => {
+                Some((Fate::Processed, String::new()))
+            }
             AdmittedConsumeOutcome::Split { .. } => Some((Fate::Split, String::new())),
         })
     }
@@ -486,7 +495,7 @@ impl Sides {
             objections.push(Objection::Wrote(known));
         }
 
-        if objections.is_empty() && expected.ends_soon() {
+        if objections.is_empty() && split {
             self.run_the_queue(&mut recorder, expected, poll, &mut objections);
         }
         let verdict = self.replay(recorder, scenario, expected, &mut objections);
