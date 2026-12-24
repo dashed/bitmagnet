@@ -54,19 +54,37 @@ def campaigns():
     return lines
 
 
+def modules(text, after=""):
+    """The modules in files of their own that a file names, and the path if it gives one."""
+    for more, name in re.findall(after + r"((?:#\[[^\n]*\n)*)(?:pub(?:\([a-z]+\))? )?mod (\w+);", text):
+        path = re.search(r'path = "([^"]+)"', more)
+        yield name, path and path[1]
+
+
+def places(file, name, path):
+    """Where the module can be that `file` names."""
+    if path:
+        return {file.parent / path}
+    is_first = file.name in ("lib.rs", "main.rs", "mod.rs") or file.parent.name == "bin"
+    folder = file.parent if is_first else file.with_suffix("")
+    return {folder / f"{name}.rs", folder / name / "mod.rs"}
+
+
 def production():
     """The text of the Rust programs and libraries, without tests and comments."""
+    sources = {file: file.read_text() for file in CRATES.glob("*/src/**/*.rs")}
     only_in_tests = set()
-    sources = {}
-    for file in CRATES.glob("*/src/**/*.rs"):
-        text = file.read_text()
-        sources[file] = text
-        for more, name in re.findall(r"#\[cfg\((?:all\()?test\b[^\n]*\]\n((?:#\[[^\n]*\n)*)"
-                                     r"(?:pub(?:\([a-z]+\))? )?mod (\w+);", text):
-            path = re.search(r'path = "([^"]+)"', more)
-            for folder in (file.parent, file.with_suffix("")):
-                only_in_tests |= {folder / path[1]} if path else {
-                    folder / f"{name}.rs", folder / name / "mod.rs"}
+    for file, text in sources.items():
+        for name, path in modules(text, r"#\[cfg\((?:all\()?test\b[^\n]*\]\n"):
+            only_in_tests |= places(file, name, path)
+    # The modules of such a module are for tests as well.
+    look_at = only_in_tests & sources.keys()
+    while look_at:
+        file = look_at.pop()
+        for name, path in modules(sources[file]):
+            more = places(file, name, path) & sources.keys() - only_in_tests
+            only_in_tests |= more
+            look_at |= more
     lines = {}
     for file, text in sources.items():
         if file in only_in_tests:
