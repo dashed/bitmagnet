@@ -137,7 +137,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
-      - run: cargo test --workspace
+      # Without `--no-fail-fast` the first test program that fails hides what the later ones find.
+      - run: cargo test --workspace --no-fail-fast
       # That leaves out the tests that need a database, or minutes. every-test-ran compares this list
       # with what the other jobs ran, so that a new one cannot be forgotten.
       - name: List the ignored tests
