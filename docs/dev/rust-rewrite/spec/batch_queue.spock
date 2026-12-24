@@ -1,14 +1,15 @@
 // How process_torrent_batch jobs queue the work of a reprocess, chunk by chunk.
 //
 // Code: internal/processor/batch (Planner) and its queue/handler.go; in Rust, bitmagnet-queue
-// batch.rs, batch_handler.rs and the function process_torrent_batch_enqueue_plan, which
-// migration 37 changed to skip active rows. Go still fails on them.
+// batch.rs, batch_handler.rs and the function process_torrent_batch_enqueue_plan.
 //
 // A batch job queues one process_torrent job for each page of torrents in its chunk, and one
-// batch job for the next chunk. All of them are inserted by one statement, which commits before
+// batch job for the next chunk. All of them are inserted in one transaction, which commits before
 // the batch job settles. queue_jobs allows one active row per fingerprint. A page's fingerprint
 // is its torrents, mode and flags, not the batch that asked for it, so two batches over the same
-// torrents make the same page jobs.
+// torrents make the same page jobs. A running job may have read its torrents before the second batch
+// asked for them. So what to do about an active row is a decision, and ON_ACTIVE is the one that is
+// checked.
 
 type Batch;
 
@@ -19,15 +20,28 @@ const MAX_RETRIES: Nat;
 const CRASHES: Nat;
 // How often an insert fails for another reason, such as a lost connection.
 const FAILURES: Nat;
-// An insert that meets an active row skips that row, as in Rust. In Go it fails the whole
-// statement.
-const SKIPS_ACTIVE: Bool;
-// The next chunk's job is in the same statement as the pages.
+// How many process_torrent jobs run at once.
+const RUNNERS: Nat;
+
+// What an insert does if a page has an active job.
+type OnActive =
+    // The whole insert fails. Rust did this until migration 37, and Go until migration 39.
+    | FailsTheChunk
+    // The page is skipped: somebody has a job for it. Rust did this from migration 37 to 39.
+    | IsEnough
+    // A job that waits is enough. If it runs, there is one more.
+    | IsHeldOrFollowed
+
+const ON_ACTIVE: OnActive;
+// The next chunk's job is in the same transaction as the pages.
 const CONTINUES: Bool;
 // The batch job settles before its jobs are inserted.
 const SETTLES_FIRST: Bool;
 
 type Row = (Batch, Nat);
+
+// A process_torrent job: its page, and a number. Two active jobs for one page differ in it.
+type Job = (Nat, Nat);
 
 type Phase =
     | Idle
@@ -39,15 +53,13 @@ type Phase =
 struct State {
     // The active batch jobs, with the runs that failed so far.
     batches: Map<Row, 0..=MAX_RETRIES>,
-    // The active process_torrent jobs, by page, and those a worker is running. A running job's
-    // row stays active until it settles.
-    pages: Set<Nat>,
-    running: Set<Nat>,
+    // The active process_torrent jobs, and those a worker is running. A running job's row stays
+    // active until it settles.
+    pages: Set<Job>,
+    running: Set<Job>,
     // The waiting jobs that an insert changed. There must be none: a job keeps its own delay and
     // retries.
-    disturbed: Set<Nat>,
-    // What each batch asked for that no job has finished since.
-    #owed: Set<(Batch, Nat)>,
+    disturbed: Set<Job>,
     // What each batch asked for that no job has started on since.
     unread: Set<(Batch, Nat)>,
     started: Set<Batch>,
@@ -64,7 +76,6 @@ impl State {
             pages: {},
             running: {},
             disturbed: {},
-            #owed: {},
             unread: {},
             started: {},
             failed: {},
@@ -89,7 +100,6 @@ impl State {
             ..self,
             started: self.started | {batch},
             batches: self.batches.update((batch, 0), 0),
-            #owed: self.#owed | {(batch, page) for page in State::all_pages()},
             unread: self.unread | {(batch, page) for page in State::all_pages()},
         }
     }
@@ -100,16 +110,30 @@ impl State {
     }
 
     fn conflicts(self, row: Row) -> Bool {
-        State::pages_of(row.1) & self.pages != {}
+        {(page, 0) for page in State::pages_of(row.1)} & self.pages != {}
         || State::next_row(row) & self.batches.keys() != {}
     }
 
-    // INSERT, against the rows active now. An active row stays as it is.
+    // The job that this page needs, unless one waits already. Number 0 is added without a look at the
+    // others, so two may wait. That is double work, and no harm.
+    fn job_for(self, page: Nat) -> Set<Job> {
+        let active = {job for job in self.pages if job.0 == page};
+        let waiting = active - self.running;
+        let free = {n for n in 0..=active.len() if !((page, n) in active)};
+        if !((page, 0) in active) || (ON_ACTIVE == IsHeldOrFollowed && waiting == {}) {
+            {(page, free.min())}
+        } else {
+            {}
+        }
+    }
+
+    // INSERT, against the rows active now. An active row stays as it is. For the next chunk's job
+    // that is enough even if it runs: it belongs to this batch, and asks for the same.
     fn insert(self, row: Row) -> State {
         let rows = self.batches.keys() | State::next_row(row);
         Self {
             ..self,
-            pages: self.pages | State::pages_of(row.1),
+            pages: self.pages | {job for page in State::pages_of(row.1), job in self.job_for(page)},
             batches:
                 {r -> if r in self.batches.keys() { self.batches[r] } else { 0 } for r in rows},
         }
@@ -124,7 +148,7 @@ impl State {
                 batches: self.batches.remove(row),
                 phase: Settled { row },
             }
-        } else if SKIPS_ACTIVE || !self.conflicts(row) {
+        } else if ON_ACTIVE != FailsTheChunk || !self.conflicts(row) {
             let inserted = self.insert(row);
             Self {
                 ..inserted,
@@ -189,24 +213,24 @@ impl State {
         }
     }
 
-    // A process_torrent worker claims a page and reads its torrents ..
-    action begin(self, page: Nat) -> State {
-        require page in self.pages - self.running;
+    // A process_torrent worker claims a job and reads the torrents of its page. That serves every
+    // batch that has asked for the page ..
+    action begin(self, job: Job) -> State {
+        require job in self.pages - self.running && self.running.len() < RUNNERS;
         Self {
             ..self,
-            running: self.running | {page},
-            unread: {o for o in self.unread if o.1 != page},
+            running: self.running | {job},
+            unread: {o for o in self.unread if o.1 != job.0},
         }
     }
 
-    // .. and settles it. That serves every batch that asked for the page before.
-    action finish(self, page: Nat) -> State {
-        require page in self.running;
+    // .. and settles it.
+    action finish(self, job: Job) -> State {
+        require job in self.running;
         Self {
             ..self,
-            pages: self.pages - {page},
-            running: self.running - {page},
-            #owed: {o for o in self.#owed if o.1 != page},
+            pages: self.pages - {job},
+            running: self.running - {job},
         }
     }
 
@@ -216,7 +240,7 @@ impl State {
                 self.run(row)
             },
             self.settle(),
-            any page in self.pages { self.begin(page), self.finish(page), },
+            any job in self.pages { self.begin(job), self.finish(job), },
         }
     }
 
@@ -234,7 +258,7 @@ impl State {
         }
     }
 
-    // The page jobs are slow: the real worker gets to the limit of skipping them soon.
+    // The page jobs are slow, so that a second batch finds them running.
     action drive_slow_pages(self) -> State {
         any {
             any batch in {b for b: Batch} {
@@ -244,8 +268,8 @@ impl State {
                 self.run(row)
             },
             self.settle(),
-            any page in self.pages {
-                self.begin(page)
+            any job in self.pages {
+                self.begin(job)
             },
         }
     }
@@ -254,23 +278,14 @@ impl State {
         any { self.drive(), self.insert_late(), }
     }
 
-    // What a batch asked for is queued, or a batch job that will get to it is. It need not be
-    // this batch's own: another one over the same torrents does the same work.
-    fn nothing_is_dropped(self) -> Bool {
-        all (_, page) in self.#owed {
-            page in self.pages
-            || self.in_memory(page)
-            || exists (_, chunk) in self.batches.keys() {
-                chunk * CHUNK <= page
-            }
-        }
-    }
-
-    // Stronger: a job starts on every page after the request, so it reads what the torrents are
-    // at that time.
+    // A job starts on every page after each request for it, so that it reads what the torrents are at
+    // that time. It is queued, or a batch job that will get to it is. It need not be this batch's own:
+    // another one over the same torrents does the same work.
     fn every_page_is_read_again(self) -> Bool {
         all (_, page) in self.unread {
-            page in self.pages - self.running
+            exists job in self.pages - self.running {
+                job.0 == page
+            }
             || self.in_memory(page)
             || exists (_, chunk) in self.batches.keys() {
                 chunk * CHUNK <= page
@@ -294,21 +309,21 @@ impl State {
     }
 }
 
-// Rust: an active job already does the work, so the insert skips it.
-model skips_active {
+model batch_queue {
     type Batch = {a, b};
     const CHUNKS = 2;
     const CHUNK = 2;
     const MAX_RETRIES = 2;
     const CRASHES = 2;
     const FAILURES = 0;
-    const SKIPS_ACTIVE = true;
+    const RUNNERS = 1;
+    const ON_ACTIVE = IsHeldOrFollowed;
     const CONTINUES = true;
     const SETTLES_FIRST = false;
     init = State::init;
     next = State::next;
     invariants = [
-        State::nothing_is_dropped,
+        State::every_page_is_read_again,
         State::no_batch_job_fails,
     ];
     properties = [State::everything_ends];
@@ -317,17 +332,18 @@ model skips_active {
 }
 
 // The same when inserts fail for another reason, but not on every run of a job.
-model skips_active_and_inserts_fail {
-    ..skips_active;
+model inserts_fail {
+    ..batch_queue;
     const CRASHES = 0;
     const FAILURES = 2;
 }
 
-// What skipping gives up: a page whose job is running when the request comes is not run again, so
-// a change made after that job read the torrents waits for the next request.
-model known_limit_a_running_job_is_enough {
-    ..skips_active;
+// As it was: a page whose job is running when the request comes was not run again, so a change made
+// after that job read the torrents waited for the next request.
+model bug_a_running_job_is_enough {
+    ..batch_queue;
     const CRASHES = 0;
+    const ON_ACTIVE = IsEnough;
     next = State::drive;
     invariants = [State::every_page_is_read_again];
     properties = [];
@@ -335,53 +351,44 @@ model known_limit_a_running_job_is_enough {
     expect = invariant(State::every_page_is_read_again);
 }
 
-// A batch job whose insert fails on all of its runs ends as failed, and the rest of the batch with
-// it. Go and Rust alike.
-model known_limit_failing_every_time_drops_the_rest {
-    ..skips_active;
-    type Batch = {a};
-    const CRASHES = 0;
-    const FAILURES = 3;
-    invariants = [State::nothing_is_dropped];
-    properties = [];
-    fairness = [];
-    expect = invariant(State::nothing_is_dropped);
+// As it was in Go: one page job left over from an earlier batch, such as one that waits for its retry,
+// fails the whole chunk. After the batch job's retries, the rest is never queued.
+model bug_a_leftover_drops_the_rest {
+    ..bug_a_running_job_is_enough;
+    const ON_ACTIVE = FailsTheChunk;
 }
 
-// Go: one page job left over from an earlier batch, such as one that waits for
-// its retry, fails the whole chunk. After the batch job's retries, the rest is never queued.
-model known_limit_a_leftover_drops_the_rest {
-    ..skips_active;
-    const CRASHES = 0;
-    const SKIPS_ACTIVE = false;
-    invariants = [State::nothing_is_dropped];
-    properties = [];
-    fairness = [];
-    expect = invariant(State::nothing_is_dropped);
-}
-
-// In Go, one batch alone drops nothing, even when its process is killed ..
-model one_batch_drops_nothing {
-    ..known_limit_a_leftover_drops_the_rest;
+// Then a batch's job could also end as failed although all of its work was queued: its process is
+// killed after the insert, and each later run meets its own jobs.
+model bug_a_redo_fails {
+    ..bug_a_leftover_drops_the_rest;
     type Batch = {a};
     const CRASHES = 2;
-    expect = ok;
-}
-
-// .. but its job can end as failed although all of its work was queued.
-model known_limit_a_redo_fails {
-    ..one_batch_drops_nothing;
     invariants = [State::no_batch_job_fails];
     expect = invariant(State::no_batch_job_fails);
 }
 
-model bug_no_next_chunk {
-    ..skips_active;
-    const CONTINUES = false;
-    invariants = [State::nothing_is_dropped];
+// A batch job whose insert fails on all of its runs ends as failed, and the rest of the batch with
+// it. This stays: a job that always fails has to end, and the queue's metrics and the web page show
+// it as failed.
+model known_limit_failing_every_time_drops_the_rest {
+    ..batch_queue;
+    type Batch = {a};
+    const CRASHES = 0;
+    const FAILURES = 3;
+    invariants = [State::every_page_is_read_again];
     properties = [];
     fairness = [];
-    expect = invariant(State::nothing_is_dropped);
+    expect = invariant(State::every_page_is_read_again);
+}
+
+model bug_no_next_chunk {
+    ..batch_queue;
+    const CONTINUES = false;
+    invariants = [State::every_page_is_read_again];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::every_page_is_read_again);
 }
 
 model bug_settles_before_the_insert {
@@ -394,12 +401,14 @@ model bug_settles_before_the_insert {
 // bitmagnet-processor/tests/batch_drive.rs. Its worker is the real program, on PostgreSQL. It is
 // stopped between its insert and its settle, where it goes on or is killed.
 model driven {
-    ..skips_active;
+    ..batch_queue;
     const CRASHES = 1;
     const FAILURES = 1;
+    const RUNNERS = 2;
     next = State::drive;
     properties = [];
     fairness = [];
+    symmetry = [Batch];
 }
 
 // One batch, with enough failures to end one of its jobs.
@@ -413,7 +422,9 @@ model driven_alone {
 }
 
 model driven_slow_pages {
-    ..known_limit_a_running_job_is_enough;
+    ..driven;
+    const CRASHES = 0;
+    const FAILURES = 0;
     next = State::drive_slow_pages;
 }
 
@@ -422,7 +433,7 @@ test batch_worker {
     mode = drive;
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-batch-worker.sh";
-    args = ["kills=1", "failures=1"];
+    args = ["kills=1", "failures=1", "runners=2"];
     seeds = 12;
     steps = 30;
     strategy = random;
@@ -432,30 +443,43 @@ test batch_worker {
 test batch_worker_alone {
     ..batch_worker;
     model = driven_alone;
-    args = ["kills=2", "failures=3"];
+    args = ["kills=2", "failures=3", "runners=2"];
+}
+
+// Here the second batch often finds jobs that run.
+test batch_worker_with_slow_pages {
+    ..batch_worker;
+    model = driven_slow_pages;
+    args = ["kills=0", "failures=0", "runners=2"];
+    // No kill and no failure to see.
+    coverage = partial;
 }
 
 // The insert as it was before migration 37, so a leftover job fails it:
 test bug_strict_insert {
     ..batch_worker;
-    args = ["kills=1", "failures=1", "strict-insert"];
+    args = ["kills=1", "failures=1", "runners=2", "strict-insert"];
+    expect = diverges;
+}
+
+// The insert after migration 37, for which a running job was enough:
+test bug_skips_running {
+    ..batch_worker_with_slow_pages;
+    args = ["kills=0", "failures=0", "runners=2", "skips-running"];
     expect = diverges;
 }
 
 // An insert that starts a waiting job over:
 test bug_resets_active {
     ..batch_worker;
-    args = ["kills=1", "failures=1", "resets-active"];
+    args = ["kills=1", "failures=1", "runners=2", "resets-active"];
     // It waits for a running job, so the worker does not take a step that it should.
     expect = refused_enabled;
 }
 
-// The limit, in the real worker: a page job that has read its torrents is enough for a later request.
-test known_limit_a_running_job_is_enough_for_real {
+// A worker that settles its jobs and queues nothing:
+test bug_queues_nothing {
     ..batch_worker;
-    model = driven_slow_pages;
-    args = ["kills=0", "failures=0"];
-    // No kill and no failure to see.
-    coverage = partial;
-    expect = invariant(State::every_page_is_read_again);
+    args = ["kills=1", "failures=1", "runners=2", "queues-nothing"];
+    expect = diverges;
 }
