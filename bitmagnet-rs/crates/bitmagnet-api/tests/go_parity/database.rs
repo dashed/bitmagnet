@@ -38,8 +38,9 @@ pub(crate) const SIZES: &[u64] = &[
     0, 1, 1000, 1000, 2_147_483_647, 2_147_483_648, 3_221_225_472, 9_007_199_254_740_991,
 ];
 
-/// When something was. The days are far from the ends of a week, a month and a year on most days
-/// that a test can run on, and both servers are asked at the same time.
+/// When something was. `now()` is the time that [`Database::write`] gets. The days are far from the
+/// ends of a week, a month and a year on most days that a test can run on, and both servers are asked
+/// at the same time.
 #[rustfmt::skip]
 pub(crate) const TIMES: &[&str] = &[
     "'2024-01-01 00:00:00+00'", "'2024-01-01 00:00:00+00'", "'2024-01-31 23:59:59+00'",
@@ -160,12 +161,79 @@ impl Torrent {
     }
 }
 
+/// What a search has to ask for to find one torrent with one of its contents.
+pub(crate) struct Aim {
+    /// The torrent's values for each of `FACETS`, in that order. `None` is "unknown".
+    pub(crate) values: [Vec<Option<&'static str>>; 8],
+    pub(crate) words: Vec<String>,
+    pub(crate) size: u64,
+}
+
+impl Database {
+    /// One for each torrent and content.
+    pub(crate) fn aims(&self) -> Vec<Aim> {
+        let of = |torrent: &Torrent| {
+            let aims = torrent
+                .contents
+                .iter()
+                .map(|content| self.aim(torrent, content));
+            aims.collect::<Vec<_>>()
+        };
+        self.torrents.iter().flat_map(of).collect()
+    }
+
+    fn aim(&self, torrent: &Torrent, content: &Content) -> Aim {
+        let known = |values: &BTreeSet<&'static str>| values.iter().copied().map(Some).collect();
+        let sources = torrent.sources.keys().map(|at| Some(SOURCES[*at].0));
+        let files: &[String] = match &torrent.files {
+            Files::Single => std::slice::from_ref(&torrent.name),
+            Files::Several(files) => files,
+            Files::Unknown | Files::TooMany(_) => &[],
+        };
+        let types = files.iter().filter_map(|file| {
+            let (_, extension) = file.rsplit_once('.')?;
+            match extension.to_lowercase().as_str() {
+                "mkv" => Some("video"),
+                "srt" => Some("subtitles"),
+                "mp3" => Some("audio"),
+                "epub" => Some("document"),
+                _ => None,
+            }
+        });
+        let (content_type, genres) = match content.kind {
+            Ok(film) => (Some("movie"), self.films[film].clone()),
+            Err(content_type) => (content_type, BTreeSet::new()),
+        };
+        let words = torrent.name.split([' ', '.', '_']);
+        Aim {
+            values: [
+                vec![content_type],
+                sources.collect(),
+                known(&torrent.tags),
+                known(&types.collect()),
+                known(&content.languages),
+                genres.into_iter().map(|at| Some(GENRE_KEYS[at])).collect(),
+                vec![content.resolution],
+                vec![content.source],
+            ],
+            words: words.map(str::to_owned).collect(),
+            size: torrent.size,
+        }
+    }
+}
+
 pub(crate) fn database(g: &mut Source) -> Database {
-    let films = g.int(0..=2_usize);
+    let films = *g.pick(&[0, 1, 1, 2, 2, 2]);
     let films: Vec<_> = (0..films)
-        .map(|_| some_of(g, &[0, 1, 2]).into_iter().collect())
+        .map(|_| {
+            let mut genres: BTreeSet<_> = some_of(g, &[0, 1, 2]).into_iter().collect();
+            if g.bool_with(0.7) {
+                genres.insert(g.index(GENRES.len()));
+            }
+            genres
+        })
         .collect();
-    let torrents = g.int(0..=9_usize);
+    let torrents = *g.pick(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10]);
     let torrents = (0..torrents).map(|_| torrent(g, films.len())).collect();
     Database { films, torrents }
 }
@@ -238,7 +306,7 @@ fn contents(g: &mut Source, films: usize) -> Vec<Content> {
     let contents = *g.pick(&[1, 1, 1, 2]);
     let mut kinds = Vec::new();
     for _ in 0..contents {
-        let kind = if films > 0 && g.bool() {
+        let kind = if films > 0 && g.bool_with(0.6) {
             Ok(g.index(films))
         } else {
             Err(maybe(g, CONTENT_TYPES))
@@ -302,8 +370,8 @@ impl Database {
         all.into_iter().filter(move |it| it != self)
     }
 
-    /// Replaces everything that a search can see.
-    pub(crate) async fn write(&self, pool: &PgPool) -> sqlx::Result<()> {
+    /// Replaces everything that a search can see. `now` is a time in SQL.
+    pub(crate) async fn write(&self, pool: &PgPool, now: &str) -> sqlx::Result<()> {
         let mut to = pool.begin().await?;
         for table in [
             "torrents",
@@ -366,14 +434,20 @@ impl Database {
             }
         }
         for (torrent, number) in self.torrents.iter().zip(1_u8..) {
-            torrent.write(&[number; 20], &mut to).await?;
+            torrent.write(&[number; 20], now, &mut to).await?;
         }
         to.commit().await
     }
 }
 
 impl Torrent {
-    async fn write(&self, hash: &[u8], to: &mut sqlx::PgTransaction<'_>) -> sqlx::Result<()> {
+    async fn write(
+        &self,
+        hash: &[u8],
+        now: &str,
+        to: &mut sqlx::PgTransaction<'_>,
+    ) -> sqlx::Result<()> {
+        let at = |time: &str| time.replace("now()", now);
         let extension = |path: &str| {
             let (_, extension) = path.rsplit_once('.')?;
             Some(extension.to_lowercase())
@@ -426,7 +500,7 @@ impl Torrent {
                  seen_count, published_at, created_at, updated_at) \
                  VALUES ($1, $2, $3, $4, $5, {}, '2024-03-01 00:00:00.25+00', \
                  '2024-03-02 00:00:00+00')",
-                row.published_at.unwrap_or("NULL"),
+                at(row.published_at.unwrap_or("NULL")),
             );
             sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(SOURCES[*source].0)
@@ -455,7 +529,8 @@ impl Torrent {
                  files_count, tsv, published_at, created_at, updated_at) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::tsvector, \
                  {}, now(), {})",
-                content.published_at, content.updated_at,
+                at(content.published_at),
+                at(content.updated_at),
             );
             sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(hash)

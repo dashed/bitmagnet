@@ -1074,7 +1074,7 @@ impl Composer {
         } else {
             refined_count
         };
-        let page = paginate(refined, u64::from(offset), u64::from(limit));
+        let page = paginate(refined, offset, limit);
         let consumed =
             u64::from(offset).saturating_add(u64::try_from(page.len()).unwrap_or(u64::MAX));
         // Honest HasNextPage (F5): more refined rows remain in THIS decoded window,
@@ -1182,24 +1182,13 @@ fn sort_matching_file_rows(rows: &mut [MatchingFile], sort_by: &[FileRowSort]) {
 }
 
 fn page_matching_file_rows(
-    mut rows: Vec<MatchingFile>,
+    rows: Vec<MatchingFile>,
     offset: u32,
     limit: u32,
 ) -> (Vec<MatchingFile>, bool) {
-    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-    if offset >= rows.len() {
-        return (Vec::new(), false);
-    }
-    let mut page = rows.split_off(offset);
-    if limit == 0 {
-        return (page, false);
-    }
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    let has_next_page = page.len() > limit;
-    if has_next_page {
-        page.truncate(limit);
-    }
-    (page, has_next_page)
+    let end = u64::from(offset) + u64::from(limit);
+    let has_next_page = u64::try_from(rows.len()).unwrap_or(u64::MAX) > end;
+    (paginate(rows, offset, limit), has_next_page)
 }
 
 fn next_path_segment(prefix: &str, path: &str) -> Option<String> {
@@ -1286,7 +1275,7 @@ impl SearchServe for Composer {
             groups[index].info_hashes.push(info_hash);
         }
 
-        Ok((paginate(groups, u64::from(offset), u64::from(limit)), true))
+        Ok((paginate(groups, offset, limit), true))
     }
 
     async fn search_file_rows(
@@ -1393,9 +1382,7 @@ impl SearchServe for Composer {
                 .then_with(|| left.first_seen.cmp(&right.first_seen))
                 .then_with(|| left.text.cmp(&right.text))
         });
-        if limit > 0 {
-            buckets.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        }
+        buckets.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
 
         Ok((
             buckets.into_iter().map(|bucket| bucket.text).collect(),
@@ -1931,6 +1918,23 @@ mod tests {
             candidate_ids(&agg_calls[0].options.filter),
             vec![id(3), id(2)]
         );
+    }
+
+    /// As in PostgreSQL. Someone can ask for no rows to learn the count.
+    #[tokio::test]
+    async fn a_page_of_no_torrents_has_none() {
+        let candidates = Arc::new(FakeCandidates::returning(&[id(1), id(2)], 2));
+        let pg = Arc::new(FakePg::new(
+            vec![item(1, 1, true), item(2, 1, true)],
+            HashMap::from([(id(1), 1), (id(2), 1)]),
+        ));
+        let composer = Composer::new(candidates, pg, config(), None);
+
+        let (result, _) = search(&composer, 0, 0).await;
+
+        assert_eq!(result.items.len(), 0);
+        assert_eq!(result.total_count, 2);
+        assert!(result.has_next_page);
     }
 
     #[test]

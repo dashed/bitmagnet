@@ -124,6 +124,7 @@ for its own search. Each backend searches at most once for a request.
 | the torrents are read, and counting them by facet fails or takes too long | the torrents, with `facets` in `incomplete`                    |
 | PostgreSQL's own search fails                                             | error `unavailable`                                            |
 | PostgreSQL's own search takes too long                                    | error `timed_out`                                              |
+| PostgreSQL's own search finds a torrent that is not in `torrents`          | error `internal`, counted in `bitmagnet_search_incomplete_results_total` |
 
 A search has 20 seconds, 8 of them for its part with the index. There it waits 4 seconds at most for
 its turn to read candidates, so that it has time left to read them. All three are settings, and a
@@ -131,6 +132,11 @@ server does not start without a limit. Each statement tells PostgreSQL how much 
 query ends with its search, and also when the client leaves. The index may be 120 seconds behind: its
 follower reads every 5 seconds and saves a watermark that is 30 seconds old, so about 36 seconds is
 normal.
+
+If `incomplete` has `time`, the page has the best of the candidates that were read in time. Others may
+be left, so a client must not take `hasNextPage: false` for the end. It shows what it has, says that
+there may be more, and offers the same search again or one that asks for less, for example with a
+filter. The next page does not help, because it reads the same candidates first.
 
 The Rust GraphQL server uses the same code. It differs from Go in this:
 
@@ -141,6 +147,8 @@ The Rust GraphQL server uses the same code. It differs from Go in this:
 - Go gives any number of rows, but the path index stops at 200 without a word. Whoever asks for 1,000
   and goes on after them misses 800. Rust has one maximum for both backends, 200, and refuses more. The
   JSON API stops at 100.
+- A `limit` of 0 gives no torrents. In Go, PostgreSQL gives none as well, but the path index gives
+  what it read, up to four on the first page.
 - In Go, a search waits for its turn until the index's part is over, unless
   `SEARCH_PATHSEARCH_SLOT_WAIT` is set.
 - Go checks how far the index is behind only if `SEARCH_PATHSEARCH_MAX_WATERMARK_LAG` is set. Rust

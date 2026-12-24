@@ -40,17 +40,33 @@ model both_workers::bug_unguarded_handoff                                 invari
 model both_workers::driven_alone                                          ok
 model both_workers::driven_handoff                                        ok
 
+model ensure_job::ensure_job                                              ok
+model ensure_job::a_job_for_each_torrent                                  ok
+model ensure_job::everything_is_read_once_the_calls_stop                  ok
+model ensure_job::no_caller_waits_for_a_worker                            ok
+model ensure_job::a_look_at_once                                          ok
+model ensure_job::a_look_at_once_for_each_torrent                         ok
+model ensure_job::beside_go                                               ok
+model ensure_job::bug_an_active_job_is_enough                             invariant State::every_change_is_read
+model ensure_job::bug_another_job_beside_one_that_waits                   invariant State::no_job_is_needless
+model ensure_job::bug_one_more_job_for_each_change                        invariant State::a_number_needs_workers
+model ensure_job::bug_all_before_a_copy_run_at_once                       invariant State::all_before_a_copy_run_at_once
+model ensure_job::bug_no_lock_on_the_job_that_waits                       invariant State::every_change_is_read
+model ensure_job::bug_the_own_job_is_not_marked_first                     invariant State::every_change_is_read
+model ensure_job::bug_no_fixed_order                                      invariant State::no_deadlock
+
 model crawler_stages::room_for_one                               ok
 model crawler_stages::room_for_two                               ok
 model crawler_stages::one_move_at_a_time                         ok
 model crawler_stages::every_hash_gets_through                    ok
 model crawler_stages::a_stop_ends                                ok
-model crawler_stages::today                                      ok
-model crawler_stages::known_bug_a_cut_loses_hashes_silently      invariant State::a_cut_loses_no_hash_silently
+model crawler_stages::a_stop_ends_in_time                        ok
 model crawler_stages::before                                     ok
 model crawler_stages::before_a_stop_waited_for_peers             invariant State::a_stop_waits_only_for_the_database
 model crawler_stages::before_a_torrent_waited_for_a_timer        invariant State::a_torrent_waits_only_for_the_database
+model crawler_stages::before_a_cut_lost_hashes_silently          invariant State::a_cut_loses_no_hash_silently
 model crawler_stages::before_a_silent_peer_held_up_the_stop      property State::a_stop_ends
+model crawler_stages::before_a_stop_from_inside_had_no_clock     property State::a_stop_ends
 model crawler_stages::bug_frees_its_place_early                  invariant State::limits_hold
 model crawler_stages::bug_takes_hashes_after_the_stop            step_property State::nothing_new_after_a_stop
 model crawler_stages::bug_sends_twice                            invariant State::no_hash_is_twice
@@ -62,7 +78,6 @@ model crawler_stages::driven                                     ok in only 1 st
 model crawler_stages::driven_with_room_for_two                   ok in only 1 states
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
-model crawler_stages::driven_until_a_cut                         ok in only 1 states
 
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
@@ -206,6 +221,30 @@ model search_route::bug_never_trusts_again                                proper
 model search_route::bug_hides_the_fallback                                invariant State::an_empty_answer_is_true
 model search_route::bug_hides_lost_facets                                 invariant State::what_is_missing_is_said
 
+model torznab_feed::feed                                             ok
+model torznab_feed::feed_with_more_changes                           ok
+model torznab_feed::known_limit_one_goes_and_another_is_not_seen     invariant State::is_seen_whatever_goes_away
+model torznab_feed::known_limit_one_arrives_and_another_is_repeated  invariant State::is_not_repeated_whatever_arrives
+model torznab_feed::bug_any_order                                    invariant State::an_unchanged_torrent_is_seen
+model torznab_feed::bug_any_order_repeats                            invariant State::an_unchanged_torrent_is_not_repeated
+model torznab_feed::bug_two_moments                                  step_property State::a_page_is_right
+model torznab_feed::bug_drops_what_is_gone                           step_property State::a_page_is_right
+model torznab_feed::bug_failure_is_empty                             step_property State::a_page_is_right
+model torznab_feed::bug_always_empty                                 step_property State::a_page_is_right
+model torznab_feed::bug_ignores_the_offset                           step_property State::a_page_is_right
+model torznab_feed::bug_always_fails                                 step_property State::an_error_has_a_reason
+model torznab_feed::bug_no_time_limit                                property State::every_request_ends
+model torznab_feed::bug_leaves_the_query                             invariant State::only_a_request_runs_a_query
+model torznab_feed::bug_no_maximum                                   invariant State::no_page_is_too_large
+model torznab_feed::driven                                           ok
+model torznab_feed::driven_with_a_short_limit                        ok
+model torznab_feed::driven_by_changes                                ok
+model torznab_feed::driven_slowly                                    ok
+model torznab_feed::driven_to_lose_a_torrent                         ok in only 98 states
+model torznab_feed::driven_with_a_client_that_leaves                 ok in only 13 states
+model torznab_feed::driven_with_a_client_that_waits                  ok in only 23 states
+model torznab_feed::driven_with_failures                             ok
+
 # everystate, for each configuration of a chart
 chart worker_loop/WorkerLoop                              ok
 chart worker_loop/blocked_then_full_list                  ok
@@ -271,18 +310,26 @@ driver crawler_stages::real_crawler                                     ok in 60
 driver crawler_stages::real_crawler_with_room_for_two                   ok in 60 runs
 driver crawler_stages::busy_crawler                                     ok in 60 runs
 driver crawler_stages::busy_crawler_with_room_for_two                   ok in 60 runs
-driver crawler_stages::known_bug_a_real_cut_loses_hashes_silently       invariant(State::a_cut_loses_no_hash_silently)
 driver crawler_stages::bug_refuses_everything                           refused_enabled before its first step
 driver crawler_stages::bug_knows_everything                             diverges
 driver crawler_stages::bug_works_on_one_too_many                        diverges
 driver crawler_stages::before_the_real_crawler_asked_on_after_a_stop    diverges
 driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  diverges
+driver crawler_stages::before_the_real_crawler_was_dropped              diverges
+driver crawler_stages::before_the_real_crawler_waited_for_a_signal      diverges
 
 driver batch_queue::batch_worker                                  ok in 12 runs
 driver batch_queue::batch_worker_alone                            ok in 12 runs
 driver batch_queue::bug_strict_insert                             diverges
 driver batch_queue::bug_resets_active                             refused_enabled
 driver batch_queue::known_limit_a_running_job_is_enough_for_real  invariant(State::every_page_is_read_again)
+
+driver ensure_job::real_ensure_job                             ok in 60 runs
+driver ensure_job::real_ensure_job_for_each_torrent            ok in 60 runs
+driver ensure_job::real_ensure_job_beside_go                   ok in 60 runs
+driver ensure_job::bug_real_ensure_job_only_inserts            diverges
+driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  diverges
+driver ensure_job::bug_real_ensure_job_does_nothing            diverges before its first step
 
 driver queue_worker::batch_worker                                   ok in 4 runs
 driver queue_worker::batch_worker_with_errors                       ok in 2 runs
@@ -336,6 +383,15 @@ driver index_follow::bug_saves_first                              diverges
 driver index_follow::bug_keeps_dead_documents                     diverges
 driver index_follow::bug_short_lag                                diverges
 driver index_follow::known_limit_a_late_commit_for_real           invariant(State::the_watermark_is_true)
+
+driver torznab_feed::the_feed                           ok in 40 runs
+driver torznab_feed::the_feed_with_a_short_limit        ok in 10 runs
+driver torznab_feed::a_failure_is_an_error              ok in 20 runs
+driver torznab_feed::the_feed_changes                   ok in 40 runs
+driver torznab_feed::a_page_is_of_one_moment            ok in 40 runs
+driver torznab_feed::a_torrent_goes_away_under_way      ok in 10 runs
+driver torznab_feed::a_query_ends_with_its_client       ok in 40 runs
+driver torznab_feed::a_request_ends_at_its_limit        ok in 40 runs
 
 [test-pg]
 
@@ -446,6 +502,8 @@ test reader_pg::after_the_limit_the_query_is_gone                               
 test reader_pg::postgresql_keeps_the_limit_by_itself                                  ok
 test reader_pg::after_the_caller_left_the_query_is_gone                               ok
 test reader_pg::a_read_leaves_no_settings_and_no_transaction                          ok
+test reader_pg::a_snapshot_sees_one_moment                                            ok
+test reader_pg::the_limit_is_for_the_whole_snapshot                                   ok
 
 test recorded::the_reader_agrees_with_the_binary_on_the_recorded_runs                 ok
 
@@ -479,6 +537,7 @@ test importer.test::TestSpockDrive                                              
 test httpserver.test::TestImport                                                      ok
 test httpserver.test::TestARepeatedImport                                             ok
 test httpserver.test::TestABadLineClosesTheImport                                     ok
+test httpserver.test::TestALineWithoutAHashIsRefused                                  ok
 test httpserver.test::TestAClashDoesNotFailTheNextGroup                               ok
 test httpserver.test::TestADisconnectEndsTheImport                                    ok
 
@@ -519,7 +578,7 @@ driver search_route::bug_hides_the_fallback                       diverges
 driver search_route::bug_hides_lost_facets                        diverges
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
-generated search_parity  passed 400 tests
+generated search_parity  passed 500 tests
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::what_was_found_before_is_equal  ok
 
@@ -533,3 +592,39 @@ generated file_extension       passed 20000 tests
 generated title_distance       passed 20000 tests
 generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
+
+[lean]
+
+tool lean        4.36.0
+
+# Each theorem of bitmagnet-lean that is not private, with the axioms that its proof rests on. These
+# three are the usual ones of Lean. Any other fails the job, also with a line here.
+theorem Bitmagnet.Queue.addPage_appends                                          Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.addPage_moves_the_cursor_forward                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.addPage_refusal_changes_nothing                          Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.addPage_takes_iff                                        Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.apisDisabled_iff                                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_ascends                                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_ends                                               Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_from_the_beginning_has_one_job_for_each_torrent  Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_has_one_job_for_each_torrent                       Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_of_an_unchanging_table                             Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_takes_only_matches                                 Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_ascends                                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_before_the_last_is_full                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_cursor_is_its_last_torrent                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_is_bounded                                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_is_counted                                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_jobs                                               Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_leaves_the_rest                                    Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.finalize_ends_the_planner                                Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.handle_refuses_sizes_of_zero                             Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.known_limit_a_page_after_the_last_is_taken               Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.known_limit_chunk_size_zero_takes_a_page                 Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.known_limit_finalize_without_a_page_repeats_the_message  no axioms
+theorem Bitmagnet.Queue.known_limit_page_size_zero_selects_nothing               Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.known_limit_the_zero_hash_has_no_job                     Classical.choice, Quot.sound, propext
+
+# The definitions that the theorems are about, beside the real Rust code.
+generated batch_planner  passed 10000 tests
+generated batch_runs     passed 10000 tests

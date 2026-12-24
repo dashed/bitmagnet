@@ -53,6 +53,8 @@ struct Sides {
     /// How many searches both have answered, with every part of the answers looked at.
     compared: AtomicU64,
     copy: String,
+    /// The start of this run, in SQL. "3 days ago" counts from it in every database.
+    now: String,
 }
 
 impl Sides {
@@ -64,9 +66,16 @@ impl Sides {
         let copy = format!("bitmagnet_go_parity_{test}_{}", std::process::id());
         let create = format!(r#"CREATE DATABASE "{copy}" TEMPLATE "{from}""#);
         runtime.block_on(run_on_server(&template, &create))?;
+        let pool = runtime
+            .block_on(PgPoolOptions::new().connect_with(template.clone().database(&copy)))?;
+        let now = sqlx::query_scalar("SELECT format('%L::timestamptz', now())");
+        let now: String = runtime.block_on(now.fetch_one(&pool))?;
+        // "Last month" depends on the day, and both servers read the computer's clock. So a failure
+        // of such a search comes back only on a computer with this date.
+        println!("{test} runs at {now}");
         let mut sides = Self {
-            pool: runtime
-                .block_on(PgPoolOptions::new().connect_with(template.clone().database(&copy)))?,
+            pool,
+            now,
             runtime,
             servers: None,
             copy,
@@ -249,6 +258,7 @@ async fn compare(sides: &Sides, search: &Search) -> Result<Differences> {
 fn describe(search: &Search, answer: &Value, keys: &BTreeMap<String, String>) {
     let found = answer["total"]["count"].as_u64().expect("a number") as usize;
     classify(found == 0, "nothing");
+    classify(!items(answer).is_empty(), ON_THE_PAGE);
     classify(
         found > 0 && items(answer).is_empty(),
         "a page after the end",
@@ -264,6 +274,10 @@ fn describe(search: &Search, answer: &Value, keys: &BTreeMap<String, String>) {
         classify(
             filtered && search.has_filter(facet),
             format!("{facet} filters"),
+        );
+        classify(
+            filtered && search.has_only(facet),
+            format!("{facet} filters alone"),
         );
         let counted = answer["facets"][facet].as_array();
         let counted = counted.is_some_and(|values| !values.is_empty());
@@ -286,13 +300,59 @@ struct Scenario {
 }
 
 /// How many databases there are, and how many searches in each.
-const DATABASES: u64 = 400;
+const DATABASES: u64 = 500;
 const SEARCHES: u64 = 4;
 
+const ON_THE_PAGE: &str = "torrents on the page";
+
+/// How many of the searches have to reach what. Two servers that find nothing agree on little. So most
+/// searches have to show torrents, and each filter has to leave some out, also where it is the only
+/// one.
+///
+/// Behind each is the smallest number in 1,000 runs of a simulation of the generators, with other
+/// seeds and on other days, as "last month" is not always the same.
+#[rustfmt::skip]
+const AT_LEAST: &[(&str, u64)] = &[
+    (ON_THE_PAGE, 1000),                   // 1118
+    ("size filters", 100),                 //  116
+    ("publishedAt filters", 100),          //  115
+    ("a query that finds something", 100), //  226
+    ("torrents that are level", 50),       //   63
+    ("another page", 50),                  //  267
+    ("a page after the end", 50),          //  267
+    ("nothing", 50),                       //  380
+    ("contentType filters", 100),          //  125
+    ("torrentSource filters", 100),        //  103
+    ("torrentTag filters", 100),           //  103
+    ("torrentFileType filters", 100),      //  154
+    ("language filters", 100),             //   99
+    ("genre filters", 100),                //  117
+    ("videoResolution filters", 100),      //  133
+    ("videoSource filters", 100),          //  132
+    ("contentType filters alone", 40),     //   45
+    ("torrentSource filters alone", 40),   //   49
+    ("torrentTag filters alone", 40),      //   46
+    ("torrentFileType filters alone", 40), //  108
+    ("language filters alone", 40),        //   46
+    ("genre filters alone", 40),           //   79
+    ("videoResolution filters alone", 40), //   54
+    ("videoSource filters alone", 40),     //   47
+    ("contentType counts", 100),           //  783
+    ("torrentSource counts", 100),         //  657
+    ("torrentTag counts", 100),            //  656
+    ("torrentFileType counts", 100),       //  593
+    ("language counts", 100),              //  649
+    ("genre counts", 100),                 //  475
+    ("videoResolution counts", 100),       //  788
+    ("videoSource counts", 100),           //  783
+];
+
 fn scenario(g: &mut Source) -> Scenario {
+    let database = database::database(g);
+    let searches = (0..SEARCHES).map(|_| request::search(g, &database));
     Scenario {
-        database: database::database(g),
-        searches: (0..SEARCHES).map(|_| request::search(g)).collect(),
+        searches: searches.collect(),
+        database,
     }
 }
 
@@ -324,7 +384,7 @@ fn shrink(it: &Scenario, visit: &mut dyn FnMut(Scenario) -> ControlFlow<()>) -> 
 /// Where the two answers to the searches differ, but for the parts that are `known` to.
 fn differ(sides: &Sides, it: &Scenario, known: &Differences) -> Result<Differences> {
     sides.runtime.block_on(async {
-        it.database.write(&sides.pool).await?;
+        it.database.write(&sides.pool, &sides.now).await?;
         let mut found = Differences::new();
         for search in &it.searches {
             let body = search.json(search.page, search.limit);
@@ -481,21 +541,13 @@ fn both_find_the_same_torrents() {
     let compared = sides.compared.load(Ordering::Relaxed);
     println!("{compared} searches compared");
     assert_eq!(compared, DATABASES * SEARCHES, "not all were compared");
-    let filters = FACETS.iter().map(|facet| format!("{facet} filters"));
-    let counts = FACETS.iter().map(|facet| format!("{facet} counts"));
-    let others = [
-        "nothing",
-        "a page after the end",
-        "another page",
-        "a query that finds something",
-        "size filters",
-        "publishedAt filters",
-        "torrents that are level",
-    ];
-    let labels = others.into_iter().map(str::to_owned);
-    for label in labels.chain(filters).chain(counts) {
-        let seen = report.labels.get(&*label).copied().unwrap_or_default();
-        println!("{seen:5} {label}");
-        assert!(seen * 100 >= report.tests, "{label}: {seen} tests");
+    let mut too_few = Vec::new();
+    for (label, at_least) in AT_LEAST {
+        let seen = report.labels.get(*label).copied().unwrap_or_default();
+        println!("{seen:5} {label}, of at least {at_least}");
+        if seen < *at_least {
+            too_few.push(label);
+        }
     }
+    assert!(too_few.is_empty(), "too few searches with {too_few:?}");
 }

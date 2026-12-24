@@ -370,26 +370,14 @@ pub(crate) fn torrent_refine(torrent: &Torrent, predicate: &RefinePredicate) -> 
 ///
 /// This ports Go's generic `paginate[T]` in
 /// `internal/search/pathsearch/refine.go`. It is the only place the L3 route
-/// applies the user's page window. A zero limit returns all remaining rows;
-/// the future composer reports the candidate-derived total as an estimate.
-pub fn paginate<T>(mut rows: Vec<T>, offset: u64, limit: u64) -> Vec<T> {
-    let Ok(offset) = usize::try_from(offset) else {
-        return Vec::new();
-    };
-
-    if offset >= rows.len() {
-        return Vec::new();
-    }
-
-    let mut page = rows.split_off(offset);
-    if limit > 0 {
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        if limit < page.len() {
-            page.truncate(limit);
-        }
-    }
-
-    page
+/// applies the user's page window. Go's takes 0 for "all the others", but
+/// PostgreSQL gives no rows for it, and so does this.
+pub fn paginate<T>(rows: Vec<T>, offset: u32, limit: u32) -> Vec<T> {
+    let place = |rows: u32| usize::try_from(rows).unwrap_or(usize::MAX);
+    rows.into_iter()
+        .skip(place(offset))
+        .take(place(limit))
+        .collect()
 }
 
 /// Returns de-duplicated exact-matched paths in first-seen order.
@@ -887,10 +875,10 @@ mod tests {
     }
 
     #[test]
-    fn paginate_matches_go_page_window_semantics() {
+    fn a_page_starts_at_the_offset_and_has_at_most_the_limit() {
         assert!(paginate(vec!["A", "B"], 5, 10).is_empty());
         assert_eq!(paginate(vec!["A", "B", "C", "D"], 1, 2), vec!["B", "C"]);
-        assert_eq!(paginate(vec!["A", "B", "C"], 1, 0), vec!["B", "C"]);
+        assert!(paginate(vec!["A", "B", "C"], 1, 0).is_empty());
         assert_eq!(paginate(vec!["A", "B", "C"], 1, 10), vec!["B", "C"]);
     }
 }

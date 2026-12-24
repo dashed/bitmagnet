@@ -102,6 +102,8 @@ impl From<bitmagnet_service::Error> for Failure {
             Error::Busy => Self::new(Code::Busy, "Too many searches at once."),
             Error::TimedOut => Self::timed_out(),
             Error::Refused(why) => Self::invalid(why, None),
+            // The log has the row.
+            Error::Damaged => Self::new(Code::Internal, "A result is incomplete in the database."),
             // The reason can name tables and addresses, so it is for the log only.
             error @ (Error::Unavailable(_) | Error::NotConfigured(_)) => {
                 tracing::warn!(%error, "a request failed");

@@ -116,7 +116,8 @@ async fn torznab(pool: &PgPool, text: &str, order: TorrentContentOrder) -> Vec<u
         .with_filter(ours())
         .with_order(order);
     let query = build_query(&params).expect("build the query");
-    let items = query.fetch(Reader::without_limit(pool)).await;
+    let snapshot = Reader::without_limit(pool).snapshot().await;
+    let items = query.fetch(snapshot.expect("a snapshot")).await;
     torrents(&items.expect("search"))
 }
 

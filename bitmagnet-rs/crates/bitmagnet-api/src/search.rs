@@ -58,9 +58,9 @@ pub(crate) struct TorrentSearchRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Order {
     by: OrderBy,
-    /// The largest, the newest or the last in the alphabet first. The best match is always first.
-    #[serde(default)]
-    descending: bool,
+    /// The largest, the newest or the last in the alphabet first, and not the other way round, as it
+    /// is without this. For `relevance` the best match is always first, and `false` is refused.
+    descending: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -155,24 +155,18 @@ impl TryFrom<TorrentSearchRequest> for TorrentQuery {
         let wrong =
             |field: &str, message: &str| Err(Failure::invalid(message, Some(field.to_owned())));
         let text = request.query.map(|Text(text)| text);
-        let order = match request.order {
+        let (by, descending) = match request.order {
             Some(Order { by, descending }) => {
                 if by == OrderBy::Relevance && text.is_none() {
                     return wrong("order.by", "relevance needs a query");
                 }
-                if by == OrderBy::Relevance && !descending {
+                if by == OrderBy::Relevance && descending == Some(false) {
                     return wrong("order.descending", "the best match is always first");
                 }
-                Order { by, descending }
+                (by, descending.unwrap_or(by == OrderBy::Relevance))
             }
-            None => Order {
-                by: if text.is_some() {
-                    OrderBy::Relevance
-                } else {
-                    OrderBy::PublishedAt
-                },
-                descending: true,
-            },
+            None if text.is_some() => (OrderBy::Relevance, true),
+            None => (OrderBy::PublishedAt, true),
         };
 
         let size = request.filters.size;
@@ -190,7 +184,14 @@ impl TryFrom<TorrentSearchRequest> for TorrentQuery {
         let small = |number| u32::try_from(number).expect("the largest page and limit are small");
         Ok(Self {
             text,
-            order: vec![order.into()],
+            order: vec![TorrentContentOrder {
+                field: by.into(),
+                direction: if descending {
+                    OrderDirection::Descending
+                } else {
+                    OrderDirection::Ascending
+                },
+            }],
             facets: facet_requests(&request.filters, &request.facets),
             filter: criteria(size, request.filters.published_at),
             limit: PageSize::new(small(limit)).expect("the largest limit is small"),
@@ -202,24 +203,17 @@ impl TryFrom<TorrentSearchRequest> for TorrentQuery {
     }
 }
 
-impl From<Order> for TorrentContentOrder {
-    fn from(order: Order) -> Self {
-        Self {
-            field: match order.by {
-                OrderBy::Relevance => TorrentContentOrderField::Relevance,
-                OrderBy::PublishedAt => TorrentContentOrderField::PublishedAt,
-                OrderBy::UpdatedAt => TorrentContentOrderField::UpdatedAt,
-                OrderBy::Size => TorrentContentOrderField::Size,
-                OrderBy::FilesCount => TorrentContentOrderField::FilesCount,
-                OrderBy::Seeders => TorrentContentOrderField::Seeders,
-                OrderBy::Leechers => TorrentContentOrderField::Leechers,
-                OrderBy::Name => TorrentContentOrderField::Name,
-            },
-            direction: if order.descending {
-                OrderDirection::Descending
-            } else {
-                OrderDirection::Ascending
-            },
+impl From<OrderBy> for TorrentContentOrderField {
+    fn from(by: OrderBy) -> Self {
+        match by {
+            OrderBy::Relevance => Self::Relevance,
+            OrderBy::PublishedAt => Self::PublishedAt,
+            OrderBy::UpdatedAt => Self::UpdatedAt,
+            OrderBy::Size => Self::Size,
+            OrderBy::FilesCount => Self::FilesCount,
+            OrderBy::Seeders => Self::Seeders,
+            OrderBy::Leechers => Self::Leechers,
+            OrderBy::Name => Self::Name,
         }
     }
 }
@@ -300,6 +294,7 @@ impl From<Facet> for TorrentContentFacet {
 pub(crate) struct TorrentSearchAnswer {
     items: Vec<TorrentItem>,
     total: Total,
+    /// If `incomplete` has `time`, `false` does not mean that this is the end.
     has_next_page: bool,
     facets: FacetCounts,
     /// What there was no time or no memory for. The rest of the answer is right.

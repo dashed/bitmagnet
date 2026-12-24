@@ -12,7 +12,7 @@ use clap::Parser;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 fn main() -> anyhow::Result<()> {
     bitmagnet_common::init_tracing();
@@ -208,6 +208,16 @@ async fn run_writer(projection: DhtCrawlerWriterAppProjection) -> anyhow::Result
         projection.shutdown_timeout,
     )
     .await;
+    let unsaved = exit.final_observability.downstream.unsaved();
+    if !unsaved.is_nothing() {
+        warn!(
+            torrents = unsaved.torrents,
+            torrents_unsure = unsaved.torrents_unsure,
+            scrapes = unsaved.scrapes,
+            scrapes_unsure = unsaved.scrapes_unsure,
+            "bitmagnet-dht-crawler ended before the database had saved these"
+        );
+    }
     if !exit.is_success() {
         error!(?exit, "bitmagnet-dht-crawler stopped abnormally");
         bail!("writer process did not complete a clean signal-triggered shutdown");
