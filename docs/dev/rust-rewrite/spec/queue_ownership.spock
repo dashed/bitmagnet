@@ -5,6 +5,7 @@
 // Milestones 9 and 14). Order and guards: issue #16 and the deployment role's installs.
 //
 // Each switch is one step here. go_off_vs_rollback.spock splits the two that can race.
+// Who deletes the finished jobs meanwhile is in queue_cleanup.spock.
 
 type Job;
 

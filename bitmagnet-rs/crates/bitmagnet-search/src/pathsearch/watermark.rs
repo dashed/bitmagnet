@@ -6,12 +6,12 @@
 //! and the follow reader agree on the on-disk format — a mismatch would silently
 //! break the post-backfill freshness hand-off.
 
-use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
+use bitmagnet_common::on_disk;
 
 /// Current wall-clock time as Unix epoch seconds (saturating, never negative).
 #[must_use]
@@ -42,27 +42,18 @@ pub fn read_watermark(path: &Path) -> anyhow::Result<Option<i64>> {
     Ok(Some(watermark))
 }
 
-/// Atomically publish `watermark` to `path` (temp file + rename), creating the
-/// parent directory if needed. The file is on disk before it gets its name, so a
-/// power cut cannot leave an empty one.
+/// Puts `watermark` in the place of what is in `path`, and creates the parent directory if
+/// needed. When this returns it is on disk. A power cut before that leaves the old one or this.
 ///
 /// # Errors
-/// Returns an error if the parent dir, temp write, or rename fails.
+/// Returns an error if the directory cannot be made, or the file not written, synced or named.
 pub fn write_watermark(path: &Path, watermark: i64) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating watermark dir {}", parent.display()))?;
     }
-    let tmp = path.with_extension("tmp");
-    File::create(&tmp)
-        .and_then(|mut file| {
-            file.write_all(format!("{watermark}\n").as_bytes())?;
-            file.sync_all()
-        })
-        .with_context(|| format!("writing temp watermark {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("publishing watermark {}", path.display()))?;
-    Ok(())
+    on_disk::replace(path, &format!("{watermark}\n"))
+        .with_context(|| format!("writing watermark {}", path.display()))
 }
 
 #[cfg(test)]

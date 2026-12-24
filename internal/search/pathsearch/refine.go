@@ -271,13 +271,15 @@ func keepMatching[T any](rows []T, refine func(T) (matched, ok bool)) (kept []T,
 // is the ONLY place the user's page window is applied for the L3 route. The
 // total it would report is ESTIMATED (L3 candidate_total is torrent-doc recall,
 // not an exact refined-file count); the composer sets TotalCountIsEstimate=true.
+// A limit of 0 gives no rows, as in PostgreSQL: the callers put their default in
+// for an omitted one.
 func paginate[T any](rows []T, offset, limit uint) []T {
 	if offset >= uint(len(rows)) {
 		return nil
 	}
 
 	rows = rows[offset:]
-	if limit > 0 && limit < uint(len(rows)) {
+	if limit < uint(len(rows)) {
 		rows = rows[:limit]
 	}
 
