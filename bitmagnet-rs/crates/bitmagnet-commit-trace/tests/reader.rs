@@ -1,7 +1,9 @@
 //! The reader's verdicts, on traces written by hand. No database is needed.
 
 use bitmagnet_commit_trace::process_torrent::{COMMITS, UNOBSERVED};
-use bitmagnet_commit_trace::reader::{Campaign, Expected, Reader, Reason, Recording, Verdict};
+use bitmagnet_commit_trace::reader::{
+    Campaign, Expected, Reader, Reason, Recording, Refusal, Verdict,
+};
 use serde_json::{json, Value};
 
 /// One good torrent, queued, filed and settled.
@@ -52,6 +54,14 @@ fn read(lines: &[Value]) -> Verdict {
             assert!(matches!(again, Verdict::Conforms(_)), "{again}");
         } else {
             assert_eq!(gist(&again), gist(&verdict));
+        }
+        let refusal = checker.refusal(&recording(lines));
+        match again {
+            Verdict::Conforms(_) => assert_eq!(refusal, Ok(None)),
+            Verdict::Refused(Refusal { line, reason, .. }) => {
+                assert_eq!(refusal, Ok(Some((line, reason))));
+            }
+            other => assert!(refusal.is_err(), "{refusal:?}, but {other}"),
         }
     }
     verdict

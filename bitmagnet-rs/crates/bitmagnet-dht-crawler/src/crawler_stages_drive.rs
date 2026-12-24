@@ -52,6 +52,9 @@ use crate::{
     DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
 };
 
+#[path = "crawler_stages_histories.rs"]
+mod histories;
+
 type AnyError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// How long a batch waits for more. The way back gives up after one second.
@@ -704,6 +707,15 @@ impl Crawler {
 
     fn is_stopped(&self) -> bool {
         self.lifecycle.snapshot() != DhtCrawlerPipelineLifecycle::Ready
+    }
+
+    /// Takes the step if there is one to take, and lets the stages run.
+    fn attempt(&mut self, action: &str, args: &[Value]) -> bool {
+        let before = self.state();
+        let took = self.step(action, args);
+        self.settle();
+        // Where no timer runs, more time changes nothing.
+        took && (action != "time_passes" || self.state() != before)
     }
 
     /// Whether the crawler could take the step.
@@ -1385,16 +1397,11 @@ fn drive() {
             }
             "step" => {
                 let crawler = crawler.as_mut().expect("a reset");
-                let before = crawler.state();
                 let action = request["action"].as_str().unwrap();
                 let action = action.rsplit("::").next().unwrap();
-                let took = crawler.step(action, request["args"].as_array().unwrap());
-                crawler.settle();
-                let state = crawler.state();
-                // Where no timer runs, more time changes nothing.
-                let took = took && (action != "time_passes" || state != before);
+                let took = crawler.attempt(action, request["args"].as_array().unwrap());
                 let outcome = if took { "took" } else { "refused" };
-                json!({ "outcome": outcome, "state": state })
+                json!({ "outcome": outcome, "state": crawler.state() })
             }
             "quit" => break,
             op => panic!("{op} is no request"),
