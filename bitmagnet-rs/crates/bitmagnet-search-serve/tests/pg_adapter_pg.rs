@@ -5,7 +5,7 @@
 
 use bitmagnet_model::InfoHash;
 use bitmagnet_search_query::{
-    fetch_aggregations, fetch_aggregations_grouped_for_candidates, Criteria, FacetRequest,
+    fetch_aggregations, fetch_aggregations_grouped_for_candidates, Criteria, FacetRequest, Reader,
     SearchOptions, TorrentContentFacet,
 };
 use bitmagnet_search_serve::{PathsearchMetrics, PgSearch, PgSearchBackend, SearchBuildConfig};
@@ -479,10 +479,11 @@ async fn grouped_aggregations_match_per_value_on_scalar_facets() {
     let parity = |options: SearchOptions| {
         let pool = pool.clone();
         async move {
-            let per_value = fetch_aggregations(&pool, &options, &config, now)
+            let reader = Reader::without_limit(&pool);
+            let per_value = fetch_aggregations(reader, &options, &config, now)
                 .await
                 .expect("per-value aggregations");
-            let grouped = fetch_aggregations_grouped_for_candidates(&pool, &options, &config, now)
+            let grouped = fetch_aggregations_grouped_for_candidates(reader, &options, &config, now)
                 .await
                 .expect("grouped aggregations");
             assert_eq!(

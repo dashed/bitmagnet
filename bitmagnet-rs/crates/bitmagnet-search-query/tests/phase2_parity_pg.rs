@@ -20,7 +20,7 @@ use bitmagnet_diff::{
     runner::{run, Options},
 };
 use bitmagnet_search_query::{
-    search, Aggregations, HydrateOptions, SearchBuildConfig, SearchOptions, SearchResult,
+    search, Aggregations, HydrateOptions, Reader, SearchBuildConfig, SearchOptions, SearchResult,
     SearchResultItem,
 };
 use serde::Deserialize;
@@ -50,7 +50,7 @@ impl Driver for Phase2SearchDriver {
     fn run(&self, input: &Value) -> Result<Value> {
         let input: FixtureInput = serde_json::from_value(input.clone())?;
         let result = self.handle.block_on(search(
-            &self.pool,
+            Reader::without_limit(&self.pool),
             &input.options,
             &input.config,
             HydrateOptions::default(),
