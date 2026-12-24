@@ -11,12 +11,12 @@ use std::net::IpAddr;
 use std::ops::Range;
 
 /// A datagram that is written piece by piece. What nobody writes can be any byte.
-struct Datagram {
-    bytes: [u8; 64],
+struct Datagram<const SIZE: usize> {
+    bytes: [u8; SIZE],
     end: usize,
 }
 
-impl Datagram {
+impl<const SIZE: usize> Datagram<SIZE> {
     fn new() -> Self {
         Self {
             bytes: kani::any(),
@@ -31,15 +31,40 @@ impl Datagram {
         }
     }
 
-    /// Writes a string that can hold anything, and gives back where that is.
-    fn write_any(&mut self, length: u8) -> Range<usize> {
+    /// Writes the length of a string and the colon behind it.
+    fn write_length(&mut self, length: usize) {
+        let digit = |value| b'0' + u8::try_from(value).unwrap();
         if length >= 10 {
-            self.write(&[b'0' + length / 10]);
+            self.write(&[digit(length / 10)]);
         }
-        self.write(&[b'0' + length % 10, b':']);
+        self.write(&[digit(length % 10), b':']);
+    }
+
+    fn write_string(&mut self, text: &[u8]) {
+        self.write_length(text.len());
+        self.write(text);
+    }
+
+    /// Writes a string that can hold anything, and gives back where that is.
+    fn write_any(&mut self, length: usize) -> Range<usize> {
+        self.write_length(length);
         let start = self.end;
-        self.end += usize::from(length);
+        self.end += length;
         start..self.end
+    }
+
+    /// Writes any number with this many digits, and gives it back.
+    fn write_number(&mut self, digits: usize) -> i64 {
+        self.write(b"i");
+        let mut number = 0;
+        for place in 0..digits {
+            let digit = self.bytes[self.end];
+            kani::assume(digit.is_ascii_digit() && (place > 0 || digit != b'0'));
+            number = 10 * number + i64::from(digit - b'0');
+            self.end += 1;
+        }
+        self.write(b"e");
+        number
     }
 }
 
@@ -64,8 +89,8 @@ fn address(bytes: &[u8]) -> Option<CompactAddr> {
 }
 
 /// Reads a list of strings with these lengths, and gives back how many addresses came out.
-fn each_address_of_a_list_comes_out_in_order(lengths: &[u8]) -> usize {
-    let mut datagram = Datagram::new();
+fn each_address_of_a_list_comes_out_in_order(lengths: &[usize]) -> usize {
+    let mut datagram = Datagram::<64>::new();
     let mut places = [0..0, 0..0, 0..0];
     datagram.write(b"l");
     for (place, &length) in places.iter_mut().zip(lengths) {
@@ -125,7 +150,7 @@ fn an_odd_entry_costs_no_other_address() {
 #[kani::unwind(20)]
 fn an_ip_without_a_port_costs_nothing() {
     for length in [4, 6, 16, 18] {
-        let mut datagram = Datagram::new();
+        let mut datagram = Datagram::<64>::new();
         datagram.write(b"d2:ip");
         let ip = datagram.write_any(length);
         datagram.write(b"1:t");
@@ -149,4 +174,113 @@ fn an_ip_without_a_port_costs_nothing() {
         kani::cover!(expected.observed_addr.is_some(), "with a port");
         assert_eq!(read, Ok(expected));
     }
+}
+
+/// The ID that a string of 20 bytes holds.
+fn id(bytes: &[u8]) -> Id20 {
+    let mut id = [0; 20];
+    id.copy_from_slice(bytes);
+    Id20::from(id)
+}
+
+/// A query of BEP 5 with this name, whatever `t` and the ID of who asks are. `write_rest` writes the
+/// arguments behind that ID, and says what they are.
+fn a_query_comes_out<const SIZE: usize>(
+    name: &[u8],
+    write_rest: fn(&mut Datagram<SIZE>, &mut MessageArgs),
+) {
+    let mut datagram = Datagram::<SIZE>::new();
+    datagram.write(b"d1:ad2:id");
+    let who = datagram.write_any(20);
+    let mut args = MessageArgs {
+        id: id(&datagram.bytes[who]),
+        info_hash: None,
+        target: None,
+        token: ByteString::default(),
+        port: None,
+        implied_port: false,
+        want: None,
+        no_seed: 0,
+        scrape: 0,
+    };
+    write_rest(&mut datagram, &mut args);
+    datagram.write(b"e1:q");
+    datagram.write_string(name);
+    datagram.write(b"1:t");
+    let transaction = datagram.write_any(2);
+    datagram.write(b"1:y1:qe");
+
+    let read = KrpcMessage::decode_inbound(&datagram.bytes[..datagram.end]);
+
+    kani::cover!(read.is_ok(), "it is accepted");
+    let expected = KrpcMessage {
+        transaction_id: ByteString::new(&datagram.bytes[transaction]),
+        message_type: ByteString::new(b"q"),
+        query: ByteString::new(name),
+        args: Some(args),
+        response: None,
+        error: None,
+        observed_addr: None,
+        read_only: false,
+        client_id: ByteString::default(),
+    };
+    assert_eq!(read, Ok(expected));
+}
+
+/// A hash of only zeros counts as none, as in Go.
+fn unless_zero(id: Id20) -> Option<Id20> {
+    (id != Id20::from([0; 20])).then_some(id)
+}
+
+fn write_target<const SIZE: usize>(datagram: &mut Datagram<SIZE>, args: &mut MessageArgs) {
+    datagram.write(b"6:target");
+    let target = datagram.write_any(20);
+    args.target = unless_zero(id(&datagram.bytes[target]));
+}
+
+fn write_info_hash<const SIZE: usize>(datagram: &mut Datagram<SIZE>, args: &mut MessageArgs) {
+    datagram.write(b"9:info_hash");
+    let info_hash = datagram.write_any(20);
+    args.info_hash = unless_zero(id(&datagram.bytes[info_hash]));
+}
+
+#[kani::proof]
+#[kani::unwind(24)]
+fn a_ping_comes_out() {
+    a_query_comes_out::<64>(b"ping", |_, _| {});
+}
+
+#[kani::proof]
+#[kani::unwind(24)]
+fn a_find_node_comes_out() {
+    a_query_comes_out::<96>(b"find_node", write_target);
+}
+
+#[kani::proof]
+#[kani::unwind(24)]
+fn a_get_peers_comes_out() {
+    a_query_comes_out::<112>(b"get_peers", write_info_hash);
+}
+
+#[kani::proof]
+#[kani::unwind(24)]
+fn a_sample_infohashes_comes_out() {
+    a_query_comes_out::<112>(b"sample_infohashes", write_target);
+}
+
+/// With a port of 4 digits and a token of 8 bytes.
+#[kani::proof]
+#[kani::unwind(24)]
+#[kani::stub(std::str::from_utf8, super::ascii_is_text)]
+fn an_announce_peer_comes_out() {
+    a_query_comes_out::<160>(b"announce_peer", |datagram, args| {
+        datagram.write(b"12:implied_porti1e");
+        args.implied_port = true;
+        write_info_hash(datagram, args);
+        datagram.write(b"4:port");
+        args.port = Some(datagram.write_number(4));
+        datagram.write(b"5:token");
+        let token = datagram.write_any(8);
+        args.token = ByteString::new(&datagram.bytes[token]);
+    });
 }

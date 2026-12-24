@@ -506,7 +506,10 @@ def kani(crates, *options):
         subprocess.run(["cargo", "kani", *(option for crate in crates for option in ("--package", crate)),
                         "--output-format", "terse", "--jobs", os.environ.get("KANI_JOBS", "2"),
                         "-Z", "unstable-options", "--harness-timeout", "4m",
-                        "-Z", "export-json", "--export-json", report, *options], cwd=WORKSPACE,
+                        "-Z", "export-json", "--export-json", report, *options,
+                        # CBMC follows each byte of an array up to this size. Without that, a decoder that
+                        # reads a fixed key out of a datagram has to consider every other key as well.
+                        "--cbmc-args", "--max-field-sensitivity-array-size", "192"], cwd=WORKSPACE,
                        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30)))
         if not report.exists():
             raise NoVerdict("`cargo kani` gave no report")
