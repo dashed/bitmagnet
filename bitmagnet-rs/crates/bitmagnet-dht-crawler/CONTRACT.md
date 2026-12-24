@@ -1322,7 +1322,8 @@ where the results go.
   blocks a hash or writes a batch is counted as such: it may have taken effect.
 - **A panic** in a task closes the route, drops the other tasks as if the stage had
   been told to end, counts them, and goes on in the caller. The supervisor sees
-  it and tells the other stages to end. Before, a panic counted nothing.
+  it and tells the other stages to end. Before, a panic counted nothing. Only the
+  request that the task worked on is in no public counter: the exit has the panic.
 
 **Triage** takes its batches from the module too (`Intake`), so it shares when a
 batch goes to work, that the queue is taken until all senders are gone, and what
