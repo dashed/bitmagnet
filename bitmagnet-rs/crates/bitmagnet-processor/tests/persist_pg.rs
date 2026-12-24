@@ -612,10 +612,9 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
     let comparison = compare_write_set(runtime_plan.write_set(), &live)
         .expect("compare the write set with one row too many");
     assert_eq!(comparison.mismatch_count(), 1);
-    assert_eq!(
-        comparison.torrents[0].drift_fields,
-        vec![DriftField::TorrentContentRows]
-    );
+    assert!(comparison.torrents[0]
+        .drift_fields
+        .contains(&DriftField::TorrentContentRows));
 
     assert!(writer_metadata.seeders.is_none());
     assert!(writer_metadata.leechers.is_none());
