@@ -40,6 +40,30 @@ model both_workers::bug_unguarded_handoff                                 invari
 model both_workers::driven_alone                                          ok
 model both_workers::driven_handoff                                        ok
 
+model crawler_stages::room_for_one                               ok
+model crawler_stages::room_for_two                               ok
+model crawler_stages::one_move_at_a_time                         ok
+model crawler_stages::every_hash_gets_through                    ok
+model crawler_stages::a_stop_ends                                ok
+model crawler_stages::before                                     ok
+model crawler_stages::known_bug_a_stop_waits_for_peers           invariant State::a_stop_waits_only_for_the_database
+model crawler_stages::known_bug_a_torrent_waits_for_a_timer      invariant State::a_torrent_waits_only_for_the_database
+model crawler_stages::known_bug_a_cut_loses_hashes_silently      invariant State::a_cut_loses_no_hash_silently
+model crawler_stages::known_bug_a_silent_peer_holds_up_the_stop  property State::a_stop_ends
+model crawler_stages::bug_frees_its_place_early                  invariant State::limits_hold
+model crawler_stages::bug_takes_hashes_after_the_stop            step_property State::nothing_new_after_a_stop
+model crawler_stages::bug_sends_twice                            invariant State::no_hash_is_twice
+model crawler_stages::bug_gives_up_silently                      invariant State::no_hash_is_lost
+model crawler_stages::bug_gives_up_what_it_has                   invariant State::a_stop_loses_no_torrent
+model crawler_stages::bug_waits_for_the_way_back                 property State::every_hash_gets_through
+model crawler_stages::driven                                     ok in only 1 states
+model crawler_stages::driven_with_room_for_two                   ok in only 1 states
+model crawler_stages::driven_without_a_stop                      ok in only 1 states
+model crawler_stages::driven_with_room_for_two_without_a_stop    ok in only 1 states
+model crawler_stages::driven_until_a_stop_waits_for_peers        ok in only 1 states
+model crawler_stages::driven_until_a_torrent_waits_for_a_timer   ok in only 1 states
+model crawler_stages::driven_until_a_cut                         ok in only 1 states
+
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
 model queue_ownership::bug_wrong_order_strands_a_job                      property State::every_job_settles
@@ -221,6 +245,17 @@ driver queue_standby::bug_worker_without_a_lock                   diverges
 
 driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
 driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
+
+driver crawler_stages::real_crawler                                   ok in 60 runs
+driver crawler_stages::real_crawler_with_room_for_two                 ok in 60 runs
+driver crawler_stages::real_crawler_without_a_stop                    ok in 60 runs
+driver crawler_stages::real_crawler_with_room_for_two_without_a_stop  ok in 60 runs
+driver crawler_stages::known_bug_the_real_stop_waits_for_peers        invariant(State::a_stop_waits_only_for_the_database)
+driver crawler_stages::known_bug_a_real_torrent_waits_for_a_timer     invariant(State::a_torrent_waits_only_for_the_database)
+driver crawler_stages::known_bug_a_real_cut_loses_hashes_silently     invariant(State::a_cut_loses_no_hash_silently)
+driver crawler_stages::bug_refuses_everything                         refused_enabled
+driver crawler_stages::bug_knows_everything                           diverges
+driver crawler_stages::bug_works_on_one_too_many                      diverges
 
 driver batch_queue::batch_worker                                  ok in 12 runs
 driver batch_queue::batch_worker_alone                            ok in 12 runs
