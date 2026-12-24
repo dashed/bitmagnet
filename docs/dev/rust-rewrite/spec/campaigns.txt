@@ -682,6 +682,7 @@ generated feed_text               passed 5000 tests
 
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
+test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
 test worker_pg::worker_loop::an_altered_run_is_refused           ok
 test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
@@ -748,11 +749,6 @@ test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it    
 
 [drive-pg]
 
-generated index_follow_histories  passed 80 tests
-generated index_follow_loop       passed 60 tests
-generated parquet_publish_histories  passed 100 tests
-generated parquet_versions           passed 30 tests
-
 test importer.test::TestGroupsAreSaved                                                ok
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok
 test importer.test::TestCloseSavesWhatImportTook                                      ok
@@ -772,6 +768,13 @@ test httpserver.test::TestAGroupThatFailsDoesNotFailTheNext                     
 test httpserver.test::TestADisconnectEndsTheImport                                    ok
 test httpserver.test::TestNoLineOfALongImportIsLost                                   ok
 test httpserver.test::TestAnImportThatIsCutOffIsNotComplete                           ok
+
+[stores-pg]
+
+generated index_follow_histories  passed 80 tests
+generated index_follow_loop       passed 60 tests
+generated parquet_publish_histories  passed 100 tests
+generated parquet_versions           passed 30 tests
 
 test follow_pg::cases::the_path_index_passes_as_many_deletions_as_its_limit_and_more  ok
 test follow_pg::cases::a_commit_later_than_the_lag_is_missed_until_a_rewind           ok

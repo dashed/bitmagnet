@@ -54,6 +54,8 @@ mod consume;
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
 mod lost_replies;
+#[path = "drive/roles.rs"]
+mod roles;
 #[path = "worker_pg/stale.rs"]
 mod stale;
 #[path = "worker_pg/worker_loop.rs"]
@@ -99,8 +101,10 @@ async fn reset(pool: &PgPool) {
 /// A copy of the test database for one driver, so that other tests can use the original.
 struct DatabaseCopy {
     options: PgConnectOptions,
+    url: Url,
     admin: sqlx::PgConnection,
     drop: String,
+    roles: Option<roles::Roles>,
 }
 
 impl DatabaseCopy {
@@ -127,9 +131,21 @@ impl DatabaseCopy {
         let options = PgConnectOptions::from_str(url.as_str()).expect("the copy's URL");
         Self {
             options,
+            url,
             admin,
             drop,
+            roles: None,
         }
+    }
+
+    /// Makes the roles of `testdata/roles/FILE` in the copy, and says how the
+    /// deployed program connects.
+    async fn role(&mut self, file: &str) -> PgConnectOptions {
+        let (roles, url) = roles::Roles::make(self.url.as_str(), file)
+            .await
+            .expect("make the program's roles");
+        self.roles = Some(roles);
+        PgConnectOptions::from_str(&url).expect("the program's URL")
     }
 
     async fn drop(mut self) {
@@ -137,6 +153,12 @@ impl DatabaseCopy {
             .execute(&mut self.admin)
             .await
             .expect("drop the copy");
+        if let Some(roles) = self.roles {
+            roles
+                .drop(&mut self.admin)
+                .await
+                .expect("drop the program's roles");
+        }
     }
 }
 

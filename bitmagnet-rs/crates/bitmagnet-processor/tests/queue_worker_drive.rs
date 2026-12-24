@@ -68,9 +68,10 @@ fn main() -> Result<()> {
 }
 
 async fn serve(settings: Settings) -> Result<()> {
-    let database = Database::copy(TEMPLATE_URL, "bitmagnet_queue_worker_drive").await?;
+    let mut database = Database::copy(TEMPLATE_URL, "bitmagnet_queue_worker_drive").await?;
     let served = async {
-        let mut workers = Workers::new(settings, database.url.clone()).await?;
+        let program = database.roles(settings.program.roles()).await?;
+        let mut workers = Workers::new(settings, &database.url, &program).await?;
         let answered = drive::answer(&mut workers).await;
         workers.end().await?;
         answered
@@ -84,6 +85,16 @@ async fn serve(settings: Settings) -> Result<()> {
 enum Program {
     Batch,
     ProcessTorrent,
+}
+
+impl Program {
+    /// The file in `testdata/roles` with the rights that it has in a deployment.
+    fn roles(self) -> &'static str {
+        match self {
+            Self::Batch => "process_torrent_batch.sql",
+            Self::ProcessTorrent => "process_torrent.sql",
+        }
+    }
 }
 
 /// What a test in the spec passes: `PROGRAM stops=N kills=N polls=N errors=N stalls=N [commits-hang] [BUG]`.
@@ -206,11 +217,9 @@ SELECT pid FROM pg_stat_activity \
 WHERE application_name = $1 AND $2 = ANY (pg_blocking_pids(pid))";
 
 impl Workers {
-    async fn new(settings: Settings, url: String) -> Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&url)
-            .await?;
+    /// The program connects to `program`, and the driver as a superuser to `url`.
+    async fn new(settings: Settings, url: &str, program: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new().max_connections(4).connect(url).await?;
         for job in JOBS {
             sqlx::query(
                 "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
@@ -220,12 +229,12 @@ impl Workers {
             .execute(&pool)
             .await?;
         }
-        let mut handlers = PgConnection::connect(&url).await?;
+        let mut handlers = PgConnection::connect(url).await?;
         hold_handlers(&mut handlers).await?;
         let holder = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut handlers)
             .await?;
-        let url = reqwest::Url::parse(&url)?;
+        let url = reqwest::Url::parse(program)?;
         let server = url.socket_addrs(|| Some(5432))?;
         Ok(Self {
             settings,

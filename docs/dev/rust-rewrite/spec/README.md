@@ -81,9 +81,13 @@ states) that no `trace` line names. A pull request that takes a line out, or cha
 warning that shows it.
 
 `campaigns.py drivers` runs as many `test` blocks at once as there are processors. So a driver needs a
-database of its own, and must wait for what it has to see, not for a time. It refuses a step that would
-change nothing: otherwise a run can be long and still go nowhere. In CI, a job leaves out the drivers
-that the list gives to another job.
+database of its own, and should wait for what it has to see, not for a time. If it does depend on a
+limit of less than 30 seconds, name it in `REAL_TIME` in `campaigns.py`, with the reason: of those,
+three at most run at once. Before the first driver it builds what their scripts build with
+`cargo test ... --no-run`, because a compiler takes all processors. A script that calls cargo in
+another way fails the job. A driver refuses a step that would change nothing: otherwise a run can be
+long and still go nowhere. In CI, a job leaves out the drivers that the list gives to another job. Each
+section of the list has to be of a job that compares it, or every verdict fails.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
@@ -136,6 +140,25 @@ What this does not show:
 - Where a driver that must diverge does so. `spock test` 0.18 reports only that it did, and after how
   many steps, which the job prints. It must have taken at least one step first.
 - That a recorded run is complete, beyond its number of lines.
+
+## The rights of each program
+
+A superuser may do everything, so a driver that connects as one can't notice a right that the
+deployed program lacks. These drivers give the program a role that has the rights it needs and no
+others, from a file in `testdata/roles`:
+
+| Program | Role | Drivers |
+| --- | --- | --- |
+| The batch worker | `process_torrent_batch.sql`: calls functions, and reaches no table | `drive-batch-worker.sh`, `drive-queue-worker.sh`, `drive-queue-cleanup.sh` |
+| The `process_torrent` worker | `process_torrent.sql`: tables, by column | `drive-queue-worker.sh`, `drive-both-workers.sh`, `drive-lost-replies.sh`, `drive-two-rust-workers.sh`, and `each_commit_can_fail_or_go_unheard` in `worker_pg/lost_replies.rs` |
+
+The last one is the test that needs all rights of its role: it finds content, deletes, and splits a
+job. No driver needs all rights of the batch worker: none of its jobs fails for good, and none asks for
+a type of content. So `the_batch_worker_needs_all_its_rights_and_no_more` in `queue_pg/rights.rs` calls
+each of its functions, and again without one right after the other.
+
+`CONTRACT.md` of `bitmagnet-processor` has the same list for whoever deploys the `process_torrent`
+worker. The drivers themselves, and the Go worker beside a Rust one, stay superusers.
 
 ## What the broken variants show
 
