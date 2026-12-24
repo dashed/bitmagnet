@@ -767,6 +767,7 @@ model a_wrong_no_only_costs_work {
 model a_wrong_no_ends {
     ..writes_the_filter_and_ends;
     const FORGETS = true;
+    step_properties = [State::no_good_torrent_is_deleted];
 }
 
 model known_limit_a_forgotten_hash_fails_its_job {
