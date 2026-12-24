@@ -369,11 +369,10 @@ fn project_values(values: Option<Vec<CompactAddr>>) -> Vec<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
-    use std::error::Error;
     use std::future::Future;
     use std::pin::Pin;
 
-    use crate::{DeliveryOutcome, RegisterError, TransactionId, TransactionIdSourceError};
+    use crate::{DeliveryOutcome, TransactionId, TransactionIdSourceError};
 
     use super::*;
 
