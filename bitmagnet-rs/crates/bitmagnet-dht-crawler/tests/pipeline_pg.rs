@@ -233,9 +233,7 @@ async fn writer_graph_admits_the_newest_schema_and_drains_without_writes() {
     let local_addr = supervisor.local_addr();
     drop(handles);
 
-    let exit = tokio::time::timeout(Duration::from_secs(10), supervisor.run(ready(())))
-        .await
-        .expect("pre-ready writer shutdown completes within the test deadline");
+    let exit = supervisor.run(ready(()), Duration::from_secs(10)).await;
     let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime, blocking } = exit else {
         panic!("ready shutdown must win before any writer worker starts: {exit:?}");
     };

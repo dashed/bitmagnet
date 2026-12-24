@@ -26,6 +26,7 @@ use std::net::SocketAddrV4;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use bitmagnet_blocking::{BlockingError, BlockingFinalizeOutcome, BlockingFinalizer};
 use bitmagnet_db::{
@@ -42,7 +43,7 @@ use bitmagnet_dht::{
     DhtRuntimeStartError, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats, KTable,
 };
 use tokio::sync::{mpsc, watch};
-use tokio::task::{Id, JoinError, JoinSet};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
 use crate::search::{Search, SearchEnd};
 use crate::{
@@ -805,6 +806,12 @@ impl DhtCrawlerPipelineSupervisor {
     /// Run until external shutdown or the first observed component terminal
     /// event, then perform the complete staged cleanup without early return.
     ///
+    /// The cleanup may take as long as `limit`, and that time starts with it, whatever
+    /// it comes from. When the time is up, each stage drops what it still has and
+    /// counts it, and the maintenance and the finalizer are dropped. So the caller
+    /// gets an exit that says what was lost, which it does not if it drops this future
+    /// instead.
+    ///
     /// External shutdown has biased priority. A downstream-triggered cleanup
     /// cooperatively stops every remaining downstream worker and makes no
     /// no-loss claim. Maintenance/runtime/external triggers initially leave
@@ -820,25 +827,11 @@ impl DhtCrawlerPipelineSupervisor {
     /// finalizer handle remains retained, but must not be called without an
     /// independent proof that every blocking producer has quiesced; otherwise
     /// the caller must abandon it or apply a higher-level recovery policy.
-    pub async fn run<F>(self, shutdown: F) -> DhtCrawlerPipelineExit
+    pub async fn run<F>(self, shutdown: F, limit: Duration) -> DhtCrawlerPipelineExit
     where
         F: Future<Output = ()>,
     {
-        self.run_in_time(shutdown, std::future::pending()).await
-    }
-
-    /// As [`Self::run`], for a caller who can't wait for the database forever.
-    ///
-    /// After the stop, `time_is_up` ends it: each stage drops what it still has and
-    /// counts it, and the finalizer is dropped too. So the caller gets an exit that
-    /// says what was lost, which it does not if it drops this future instead.
-    pub async fn run_in_time<F, T>(self, shutdown: F, time_is_up: T) -> DhtCrawlerPipelineExit
-    where
-        F: Future<Output = ()>,
-        T: Future<Output = ()> + Send + 'static,
-    {
-        let (mut factories, lifecycle) = PipelineFactories::from_supervisor(self);
-        factories.time_is_up = Box::pin(time_is_up);
+        let (factories, lifecycle) = PipelineFactories::from_supervisor(self, limit);
         run_with_factories_and_lifecycle(shutdown, factories, lifecycle).await
     }
 }
@@ -865,6 +858,7 @@ type ScrapeFactory =
     Box<dyn FnOnce(watch::Receiver<bool>) -> BoxFuture<DhtScrapeWorkerExit> + Send>;
 type PersistSourceFactory =
     Box<dyn FnOnce(watch::Receiver<bool>) -> BoxFuture<DhtPersistSourceWorkerExit> + Send>;
+type StopClockFactory = Box<dyn FnOnce() -> BoxFuture<()> + Send>;
 type FinalizerFactory =
     Box<dyn FnOnce() -> BoxFuture<Result<BlockingFinalizeOutcome, BlockingError>> + Send>;
 
@@ -874,8 +868,9 @@ struct PipelineFactories {
     root_drop: Box<dyn FnOnce() + Send>,
     /// After it, no stage asks a node or a peer.
     search_end: SearchEnd,
-    /// After it, every stage drops what it has, and says how much.
-    time_is_up: BoxFuture<()>,
+    /// Starts the clock of the stop. When that ends, every stage drops what it has, and
+    /// says how much.
+    stop_clock: StopClockFactory,
     triage: TriageFactory,
     get_peers: GetPeersFactory,
     request_meta_info: RequestMetaInfoFactory,
@@ -888,6 +883,7 @@ struct PipelineFactories {
 impl PipelineFactories {
     fn from_supervisor(
         supervisor: DhtCrawlerPipelineSupervisor,
+        limit: Duration,
     ) -> (Self, watch::Sender<DhtCrawlerPipelineLifecycle>) {
         let DhtCrawlerPipelineSupervisor {
             runtime,
@@ -927,7 +923,7 @@ impl PipelineFactories {
                 }),
                 root_drop: Box::new(move || drop(root_triage_input)),
                 search_end,
-                time_is_up: Box::pin(std::future::pending()),
+                stop_clock: stop_clock(limit),
                 triage: Box::new(move |stop| Box::pin(triage.run(wait_for_stop(stop)))),
                 get_peers: Box::new(move |stop| Box::pin(get_peers.run(wait_for_stop(stop)))),
                 request_meta_info: Box::new(move |stop| {
@@ -947,16 +943,20 @@ impl PipelineFactories {
     }
 }
 
-/// The signal that ends a stop which takes too long.
+fn stop_clock(limit: Duration) -> StopClockFactory {
+    Box::new(move || Box::pin(tokio::time::sleep(limit)))
+}
+
+/// What ends a stop that takes too long. Its clock runs from the start.
 struct TimeIsUp {
     /// `None` once it has come.
     signal: Option<BoxFuture<()>>,
 }
 
 impl TimeIsUp {
-    fn new(signal: BoxFuture<()>) -> Self {
+    fn after(clock: StopClockFactory) -> Self {
         Self {
-            signal: Some(signal),
+            signal: Some(clock()),
         }
     }
 
@@ -1222,7 +1222,8 @@ fn spawn_task<F>(
     task_kinds: &mut HashMap<Id, TaskKind>,
     kind: TaskKind,
     future: F,
-) where
+) -> AbortHandle
+where
     F: Future<Output = TaskOutput> + Send + 'static,
 {
     let task = tasks.spawn(future);
@@ -1231,6 +1232,7 @@ fn spawn_task<F>(
         previous.is_none(),
         "Tokio task IDs are unique within the set"
     );
+    task
 }
 
 async fn join_next_task(
@@ -1321,7 +1323,7 @@ where
         maintenance,
         root_drop,
         search_end,
-        time_is_up,
+        stop_clock,
         triage,
         get_peers,
         request_meta_info,
@@ -1331,9 +1333,9 @@ where
         finalizer,
     } = factories;
 
-    let mut time_is_up = TimeIsUp::new(time_is_up);
     if pre_ready {
         lifecycle.publish(DhtCrawlerPipelineLifecycle::Stopping);
+        let mut time_is_up = TimeIsUp::after(stop_clock);
         drop((
             maintenance,
             triage,
@@ -1370,7 +1372,7 @@ where
     let mut downstream_start_open = true;
     let mut tasks = JoinSet::new();
     let mut task_kinds = HashMap::new();
-    spawn_task(
+    let maintenance_task = spawn_task(
         &mut tasks,
         &mut task_kinds,
         TaskKind::Maintenance,
@@ -1496,6 +1498,7 @@ where
         }
     };
     lifecycle.publish(DhtCrawlerPipelineLifecycle::Stopping);
+    let mut time_is_up = TimeIsUp::after(stop_clock);
 
     search_end.end();
     let _ = maintenance_stop.send(true);
@@ -1512,6 +1515,7 @@ where
                 runtime_result = Some(result);
             }
             () = time_is_up.comes(), if !time_is_up.is_here() => {
+                maintenance_task.abort();
                 let _ = downstream_stop.send(true);
                 downstream_stop_sent = true;
             }
@@ -1585,7 +1589,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, MutexGuard};
     use std::task::{Context, Poll};
-    use std::time::Duration;
 
     use bitmagnet_dht::{
         dht_discovery_channel, DhtCrawlerMaintenanceSupervisor, DhtDiscoveryOffer,
@@ -1737,8 +1740,10 @@ mod tests {
                 std::future::pending().await
             })
         });
-        factories.time_is_up = Box::pin(async {
-            is_finalizing.await.unwrap();
+        factories.stop_clock = Box::new(|| {
+            Box::pin(async {
+                is_finalizing.await.unwrap();
+            })
         });
         let exit = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1751,6 +1756,108 @@ mod tests {
         };
         assert!(matches!(blocking, Err(error) if error.is_cancelled()));
         assert!(!exit.is_clean_external_shutdown());
+    }
+
+    /// The network can end, the maintenance can end, and a stage can fail. Nobody
+    /// outside tells the crawler to stop then, and nobody but the crawler can know
+    /// that the time for its stop runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_from_inside_ends_when_the_time_is_up() {
+        let triage =
+            DhtCrawlerPipelineTrigger::Downstream(DhtCrawlerPipelineDownstreamChild::Triage);
+        for trigger in [
+            DhtCrawlerPipelineTrigger::Runtime,
+            DhtCrawlerPipelineTrigger::Maintenance,
+            triage,
+        ] {
+            let mut factories = scripted_factories(
+                EventLog::default(),
+                Arc::new(StartGate::default()),
+                MaintenanceMode::Stop,
+                if trigger == triage {
+                    TriageMode::Trigger
+                } else {
+                    TriageMode::Natural
+                },
+                PersistSourceMode::Natural,
+                FinalizerMode::Ok,
+                Arc::new(AtomicUsize::new(0)),
+            );
+            if trigger == DhtCrawlerPipelineTrigger::Runtime {
+                factories.runtime =
+                    Box::new(|_stop| Box::pin(async { Ok(DhtRuntimeExit::Shutdown) }));
+            }
+            if trigger == DhtCrawlerPipelineTrigger::Maintenance {
+                factories.maintenance = Box::new(|_stop| {
+                    scripted_maintenance_run(|_started, stopping| async move {
+                        let _ = stopping.send(());
+                        DhtCrawlerMaintenanceSupervisorExit::ShutdownBeforeStart
+                    })
+                });
+            }
+            // The database never says a word.
+            factories.persist_torrent = Box::new(|stop| {
+                Box::pin(async move {
+                    wait_for_stop(stop).await;
+                    DhtPersistTorrentWorkerExit::Shutdown {
+                        queued_dropped: 0,
+                        preplan_dropped: 0,
+                        write_abandoned: 1,
+                        write_scrapes_suppressed: 1,
+                        scrape_abandoned: 0,
+                    }
+                })
+            });
+            factories.finalizer = Box::new(|| Box::pin(std::future::pending()));
+            factories.stop_clock = stop_clock(Duration::from_secs(15));
+
+            let (elapsed, exit) = run_for_a_day(std::future::pending(), factories).await;
+            assert_eq!(elapsed.as_secs(), 15, "{trigger:?}");
+            assert_eq!(exit.first_trigger, trigger);
+            assert!(matches!(
+                exit.downstream.persist_torrent,
+                Ok(DhtPersistTorrentWorkerExit::Shutdown {
+                    write_abandoned: 1,
+                    ..
+                })
+            ));
+            assert!(matches!(&exit.blocking, Err(error) if error.is_cancelled()));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_maintenance_that_never_ends_is_dropped_when_the_time_is_up() {
+        let mut factories = normal_factories(
+            EventLog::default(),
+            Arc::new(StartGate::default()),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        factories.maintenance = Box::new(|_stop| {
+            scripted_maintenance_run(|_started, _stopping| std::future::pending())
+        });
+        factories.stop_clock = stop_clock(Duration::from_secs(15));
+
+        let (elapsed, exit) = run_for_a_day(PendingThenReady(false), factories).await;
+        assert_eq!(elapsed.as_secs(), 15);
+        assert!(matches!(&exit.maintenance, Err(error) if error.is_cancelled()));
+    }
+
+    /// With a paused clock. Also says how long it took.
+    async fn run_for_a_day<F>(
+        shutdown: F,
+        factories: PipelineFactories,
+    ) -> (Duration, DhtCrawlerPipelineCompletedExit)
+    where
+        F: Future<Output = ()>,
+    {
+        let started = tokio::time::Instant::now();
+        let exit = timeout(
+            Duration::from_secs(24 * 60 * 60),
+            run_with_factories(shutdown, factories),
+        )
+        .await
+        .expect("the stop ends");
+        (started.elapsed(), completed(exit))
     }
 
     fn normal_factories(
@@ -1934,7 +2041,7 @@ mod tests {
                 })
             }),
             search_end: Search::new().1,
-            time_is_up: Box::pin(std::future::pending()),
+            stop_clock: Box::new(|| Box::pin(std::future::pending())),
             root_drop: Box::new(move || {
                 log.push("root_dropped");
                 let _ = root_closed.send(true);
@@ -2740,7 +2847,7 @@ mod tests {
                 })
             },
             search_end: Search::new().1,
-            time_is_up: Box::pin(std::future::pending()),
+            stop_clock: Box::new(|| Box::pin(std::future::pending())),
             root_drop: Box::new(move || drop(root_guard)),
             triage: pending_factory!(
                 DhtInfoHashTriageWorkerExit,
@@ -2833,7 +2940,7 @@ mod tests {
                 })
             },
             search_end: Search::new().1,
-            time_is_up: Box::pin(std::future::pending()),
+            stop_clock: Box::new(|| Box::pin(std::future::pending())),
             root_drop: Box::new(move || {
                 root_drop_count.fetch_add(1, Ordering::SeqCst);
             }),
@@ -3127,7 +3234,7 @@ mod tests {
 
         let exit = timeout(
             Duration::from_secs(5),
-            supervisor.run(std::future::ready(())),
+            supervisor.run(std::future::ready(()), Duration::from_secs(5)),
         )
         .await
         .expect("pre-ready shutdown is bounded");
@@ -3334,7 +3441,7 @@ mod tests {
             assert_eq!(pool.size(), 0, "construction must not acquire PostgreSQL");
             let exit = timeout(
                 Duration::from_secs(5),
-                supervisor.run(std::future::ready(())),
+                supervisor.run(std::future::ready(()), Duration::from_secs(5)),
             )
             .await
             .expect("pre-ready shutdown must remain bounded");

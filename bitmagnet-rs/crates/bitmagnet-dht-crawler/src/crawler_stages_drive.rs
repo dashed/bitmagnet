@@ -345,8 +345,12 @@ struct Crawler {
     stats: DhtCrawlerDownstreamStatsHandle,
     over: Arc<Mutex<BTreeSet<&'static str>>>,
     lifecycle: DhtCrawlerPipelineLifecycleHandle,
-    stop: Option<oneshot::Sender<()>>,
+    /// What can make the crawler stop. The first that does is the trigger.
+    triggers: BTreeMap<&'static str, oneshot::Sender<()>>,
+    trigger: Option<DhtCrawlerPipelineTrigger>,
     supervisor: Option<JoinHandle<DhtCrawlerPipelineExit>>,
+    /// The supervisor has started the clock of its stop.
+    clock_runs: Arc<AtomicBool>,
     time_is_up: Option<oneshot::Sender<()>>,
     /// The time for the stop was up.
     is_cut_off: bool,
@@ -488,6 +492,17 @@ impl Crawler {
         );
 
         let (time_is_up, is_up) = oneshot::channel::<()>();
+        let clock_runs = Arc::new(AtomicBool::new(false));
+        let mut triggers = BTreeMap::new();
+        let mut comes = |trigger| {
+            let (sender, comes) = oneshot::channel::<()>();
+            triggers.insert(trigger, sender);
+            async {
+                let _ = comes.await;
+            }
+        };
+        let (signal, network_ends) = (comes("Signal"), comes("Network"));
+        let maintenance_ends = comes("Maintenance");
         let maintenance = Arc::new(Mutex::new(Some(Maintenance {
             hashes: root.clone(),
             way_back,
@@ -496,7 +511,10 @@ impl Crawler {
         let factories = PipelineFactories {
             runtime: Box::new(|stop| {
                 Box::pin(async {
-                    wait_for_stop(stop).await;
+                    tokio::select! {
+                        () = wait_for_stop(stop) => {}
+                        () = network_ends => {}
+                    }
                     Ok(DhtRuntimeExit::Shutdown)
                 })
             }),
@@ -505,7 +523,10 @@ impl Crawler {
                 let waits = setup.has_bug("maintenance-waits");
                 move |stop| MaintenanceRun {
                     future: Box::pin(async move {
-                        wait_for_stop(stop).await;
+                        tokio::select! {
+                            () = wait_for_stop(stop) => {}
+                            () = maintenance_ends => {}
+                        }
                         let ends = ends.lock().unwrap().take();
                         if let (true, Some(mut ends)) = (waits, ends) {
                             // For all that could send it a node.
@@ -519,8 +540,15 @@ impl Crawler {
             }),
             root_drop: Box::new(move || drop(root)),
             search_end,
-            time_is_up: Box::pin(async {
-                let _ = is_up.await;
+            stop_clock: Box::new({
+                let clock_runs = Arc::clone(&clock_runs);
+                let by_itself = !setup.has_bug("only-a-signal-starts-the-clock");
+                move || {
+                    clock_runs.fetch_or(by_itself, Ordering::Relaxed);
+                    Box::pin(async {
+                        let _ = is_up.await;
+                    })
+                }
             }),
             triage: Box::new({
                 let over = Arc::clone(&over);
@@ -585,14 +613,9 @@ impl Crawler {
             finalizer: Box::new(|| Box::pin(async { Ok(BlockingFinalizeOutcome::NothingPending) })),
         };
 
-        let (stop, stopped) = oneshot::channel::<()>();
         let (publisher, lifecycle) = DhtCrawlerPipelineLifecycleHandle::channel();
         let supervisor = runtime.spawn(run_with_factories_and_lifecycle(
-            async {
-                let _ = stopped.await;
-            },
-            factories,
-            publisher,
+            signal, factories, publisher,
         ));
         drop(guard);
 
@@ -616,7 +639,9 @@ impl Crawler {
             },
             over,
             lifecycle,
-            stop: Some(stop),
+            triggers,
+            trigger: None,
+            clock_runs,
             time_is_up: Some(time_is_up),
             is_cut_off: false,
             supervisor: Some(supervisor),
@@ -646,7 +671,7 @@ impl Crawler {
                 let exit = self.runtime.block_on(supervisor);
                 assert!(
                     match &exit {
-                        Ok(exit) => self.is_cut_off || exit.is_clean_external_shutdown(),
+                        Ok(exit) => self.has_ended_well(exit),
                         Err(error) => error.is_cancelled(),
                     },
                     "{exit:?}"
@@ -661,6 +686,15 @@ impl Crawler {
             before = now;
         }
         panic!("the stages never wait: {before}");
+    }
+
+    fn has_ended_well(&self, exit: &DhtCrawlerPipelineExit) -> bool {
+        let DhtCrawlerPipelineExit::Completed(completed) = exit else {
+            return false;
+        };
+        let is_from_outside = self.trigger == Some(DhtCrawlerPipelineTrigger::ExternalShutdown);
+        self.trigger == Some(completed.first_trigger)
+            && (self.is_cut_off || !is_from_outside || exit.is_clean_external_shutdown())
     }
 
     fn is_stopped(&self) -> bool {
@@ -711,9 +745,9 @@ impl Crawler {
                 self.taken_back += u64::from(took);
                 took
             }
-            "stop" => self.stop.take().is_some_and(|stop| stop.send(()).is_ok()),
+            "stop" => self.stop(word(0)),
             "cut" => match &self.supervisor {
-                Some(supervisor) if self.is_stopped() && !self.is_cut_off => {
+                Some(supervisor) if self.clock_runs.load(Ordering::Relaxed) && !self.is_cut_off => {
                     self.is_cut_off = true;
                     if self.setup.has_bug("drops-the-crawler") {
                         supervisor.abort();
@@ -727,6 +761,22 @@ impl Crawler {
             },
             _ => panic!("{action} is no step"),
         }
+    }
+
+    fn stop(&mut self, trigger: &str) -> bool {
+        if self.trigger.is_some() {
+            return false;
+        }
+        self.trigger = Some(match trigger {
+            "Signal" => DhtCrawlerPipelineTrigger::ExternalShutdown,
+            "Network" => DhtCrawlerPipelineTrigger::Runtime,
+            "Maintenance" => DhtCrawlerPipelineTrigger::Maintenance,
+            _ => panic!("{trigger} is no trigger"),
+        });
+        if trigger == "Signal" && self.setup.has_bug("only-a-signal-starts-the-clock") {
+            self.clock_runs.store(true, Ordering::Relaxed);
+        }
+        self.triggers.remove(trigger).unwrap().send(()).is_ok()
     }
 
     fn offer(&mut self, item: usize) -> bool {
@@ -966,6 +1016,7 @@ impl Crawler {
             "sources": *self.database.sources.lock().unwrap(),
             "stopped": is_stopped,
             "over": *self.over.lock().unwrap(),
+            "clock_runs": self.clock_runs.load(Ordering::Relaxed),
             "cut_off": self.is_cut_off,
         })
     }
@@ -1027,7 +1078,7 @@ fn a_batch_that_is_not_full_is_saved_when_its_timer_ends() {
 #[test]
 fn a_stop_saves_a_torrent_that_a_peer_gave() {
     let mut crawler = crawler_with_one_torrent_in_a_batch_of_two();
-    crawler.takes("stop", json!([]));
+    crawler.takes("stop", json!(["Signal"]));
     assert_eq!(crawler.asks("MetaInfo"), json!([]), "no peer is asked");
     assert_eq!(crawler.asks("SaveTorrent"), json!([0]), "not a timer later");
     crawler.takes("wrote", json!(["SaveTorrent", "Saved"]));
@@ -1047,11 +1098,11 @@ fn a_stop_saves_a_torrent_that_a_peer_gave() {
 fn a_stop_ends_unless_the_maintenance_waits_for_the_stages() {
     let setup = "items=1 queue=1 back=1 inflight=1 batch=1 peers=1";
     let mut crawler = Crawler::start(Setup::parse(setup));
-    crawler.takes("stop", json!([]));
+    crawler.takes("stop", json!(["Signal"]));
     assert!(crawler.exit.is_some());
 
     let mut crawler = Crawler::start(Setup::parse(&format!("{setup} bug=maintenance-waits")));
-    crawler.takes("stop", json!([]));
+    crawler.takes("stop", json!(["Signal"]));
     crawler.pass_time(Duration::from_secs(24 * 60 * 60));
     assert!(crawler.exit.is_none());
     crawler.takes("cut", json!([]));
@@ -1143,7 +1194,7 @@ fn full_crawler() -> Crawler {
 fn a_stop_with_full_queues_and_a_slow_database_ends_in_time() {
     let mut crawler = full_crawler();
     let started = std::time::Instant::now();
-    assert!(crawler.step("stop", &[]));
+    assert!(crawler.step("stop", &[json!("Signal")]));
     let mut seconds = 0;
     loop {
         // The clock moves on when no stage has anything left to do.
@@ -1178,7 +1229,7 @@ fn a_stop_with_full_queues_and_a_slow_database_ends_in_time() {
 #[test]
 fn a_stop_ends_when_the_time_is_up_and_counts_what_it_drops() {
     let mut crawler = full_crawler();
-    crawler.takes("stop", json!([]));
+    crawler.takes("stop", json!(["Signal"]));
     crawler.pass_time(Duration::from_secs(24 * 60 * 60));
     assert!(crawler.exit.is_none(), "it waits for the database");
     crawler.takes("cut", json!([]));
