@@ -30,6 +30,8 @@ const (
 	// MAX_RETRIES and HORIZON in queue_standby.spock.
 	driveMaxRetries = 1
 	driveHorizon    = 4
+	// The first retry waits for 16 seconds, and later ones for longer.
+	driveLeastBackoff = 10 * time.Second
 	// A claim that waits for a lock instead of skipping it fails here.
 	drivePollTimeout = 10 * time.Second
 )
@@ -59,7 +61,7 @@ func TestSpockDrive(t *testing.T) {
 
 	defer func() { _ = d.workerLetsGo() }()
 
-	serveQueue(t, d)
+	serveQueue(t, d.query.QueueJob.UnderlyingDB(), d)
 }
 
 // queueDriver is a queue whose real code takes the steps that spock picks.
@@ -67,18 +69,13 @@ type queueDriver interface {
 	reset() error
 	step(action string, args []json.RawMessage) error
 	state() (map[string]any, error)
-	exec(sql string, args ...any) error
 }
 
 // serveQueue answers `spock test` for a model that counts due times in ticks.
-//
-// A retry that isn't due yet is put half a tick from now after every step, like a job that enqueue
-// makes. The first retry is due after 16 seconds, and on a busy machine the next steps take longer.
-// One that is due already stays as it is, so a worker that doesn't wait is still noticed.
-func serveQueue(t *testing.T, d queueDriver) {
+func serveQueue(t *testing.T, db *gorm.DB, d queueDriver) {
 	t.Helper()
 
-	half := (driveTick / 2).Seconds()
+	failures := map[string]time.Time{}
 
 	spockdrive.Serve(t, func(request spockdrive.Request) (map[string]any, error) {
 		var err error
@@ -96,17 +93,52 @@ func serveQueue(t *testing.T, d queueDriver) {
 			return nil, err
 		}
 
-		if err := d.exec(
-			`UPDATE queue_jobs SET run_after = clock_timestamp() + ? * interval '1 second'
-			 WHERE status = 'retry' AND run_after > clock_timestamp()
-			   AND run_after < clock_timestamp() + ? * interval '1 second'`,
-			half, half,
-		); err != nil {
+		if err := putOffRetries(db, failures); err != nil {
 			return nil, err
 		}
 
 		return d.state()
 	})
+}
+
+// putOffRetries checks that a job that has failed waits, and puts its retry half a tick from now,
+// like a job that enqueue makes. Otherwise it would be due after a few seconds, and on a busy machine
+// the next steps take longer than that.
+//
+// It does so once for each failure, since a tick makes the job older on purpose. The time of the run
+// says which failures it has seen. A retry that is further away than half a tick stays as it is.
+func putOffRetries(db *gorm.DB, seen map[string]time.Time) error {
+	var jobs []model.QueueJob
+	if err := db.Where("status = ?", model.QueueJobStatusRetry).Find(&jobs).Error; err != nil {
+		return err
+	}
+
+	for _, job := range jobs {
+		if !job.RanAt.Valid {
+			return fmt.Errorf("%s waits for a retry, and never ran", job.ID)
+		}
+
+		if job.RanAt.Time.Equal(seen[job.ID]) {
+			continue
+		}
+
+		seen[job.ID] = job.RanAt.Time
+
+		if backoff := job.RunAfter.Sub(job.RanAt.Time); backoff < driveLeastBackoff {
+			return fmt.Errorf("the retry of %s is due after %s, which is too early", job.ID, backoff)
+		}
+
+		halfATick := time.Now().Add(driveTick / 2)
+		if job.RunAfter.After(halfATick) {
+			continue
+		}
+
+		if err := db.Exec("UPDATE queue_jobs SET run_after = ? WHERE id = ?", halfATick, job.ID).Error; err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // queueDrive is the queue's three parties: the Go queue server under test, a worker that

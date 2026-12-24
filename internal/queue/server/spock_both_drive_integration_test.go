@@ -122,12 +122,12 @@ func TestSpockDriveBoth(t *testing.T) {
 	}()
 
 	if start == bothSameTorrent {
-		serveQueue(t, &sameTorrentDrive{d})
+		serveQueue(t, d.db, &sameTorrentDrive{d})
 
 		return
 	}
 
-	serveQueue(t, d)
+	serveQueue(t, d.db, d)
 }
 
 func driveDSN(t *testing.T, database, application string) string {
