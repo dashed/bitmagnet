@@ -4,13 +4,14 @@
 ([#101](https://github.com/dashed/bitmagnet/issues/101)). Spock and Everystate check every case of a small
 size, and these hold for every size.
 
-A proof is about a definition in Lean, not about the Rust code. So each definition here also runs as a
-program, and a test compares it with the real code, step by step. The proof says what the definition does,
-and the test says that the code does the same on the inputs that it tried.
+A proof is about a definition in Lean, not about the code. So the definitions also run as programs, and a
+test compares them with the real code. The proof says what the definition does, and the test says that the
+code does the same on the inputs that it tried. Where nothing compares the two, it says so below.
 
-| Rule              | Definitions and theorems                                                 | Rust code                                                                    | Comparison                                                                                            |
-| ----------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| The batch planner | [`Bitmagnet/Queue/BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-queue`: `batch.rs`, and parts of `batch_handler.rs`, `message.rs` | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs` |
+| Rule                    | Definitions and theorems                                                 | Code                                                                                                   | Comparison                                                                                            |
+| ----------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| The batch planner       | [`Bitmagnet/Queue/BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-queue`: `batch.rs`, and parts of `batch_handler.rs`, `message.rs`                           | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs` |
+| A job reads each change | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)       | `ensure_process_torrent_jobs` of migration 38, and what `claim.rs` and Go's queue server do with a job | none yet                                                                                              |
 
 ## Running it
 
@@ -93,3 +94,114 @@ change between the questions.
 
 It does not reach the saturation of `chunk_size`, which takes 2^64 torrents. And its loop around the planner is a
 copy of the handler's, because the real one asks PostgreSQL. `drive-batch-worker.sh` drives the real handler.
+
+## A job reads each change
+
+Whoever changes a torrent calls `ensure_process_torrent_jobs` in the same transaction. The promise is that once
+this transaction has committed, a job reads the change. Workers and other callers go on all the time, so the
+definition has two parts:
+
+- `Step` is one statement of any transaction, or a part of one: a call, a worker, or the cleanup. A `Run` is any
+  number of steps, by any number of transactions, in any order that the rules of PostgreSQL allow.
+- `alone` is a small function: what a call does if nobody else does anything meanwhile.
+
+**Proven**, for any number of transactions, payloads and jobs, and for any limits:
+
+- **`a_job_reads_what_was_committed`.** When a call has committed, each payload that it asked for has a job that
+  waits. At any later moment, that job still waits, or a worker has claimed it since, or its worker has ended it:
+  as `processed`, after a read that saw this transaction, or as `failed`.
+- **It isn't empty.** `a_call_adds_the_job`, `a_call_locks_a_job_that_waits` and `a_call_adds_a_copy` each show a
+  call that commits.
+- **Each rule is needed.** Without it there is a run that loses a change: a call commits, in the end no job is
+  active and none has failed, and whoever has read the torrents did so before the commit.
+
+  | Theorem                                           | The rule that is off                                 |
+  | ------------------------------------------------- | ---------------------------------------------------- |
+  | `without_a_look_a_change_is_lost`                 | a job that runs is not enough                        |
+  | `without_a_lock_a_change_is_lost`                 | the look locks the job that waits                    |
+  | `without_the_lock_until_the_end_a_change_is_lost` | the lock stays until the commit                      |
+  | `without_a_claim_first_a_change_is_lost`          | a worker claims the job before it reads the torrents |
+
+- **`a_copy_is_added_beside_jobs_that_run`.** A call adds a second job only after a look that saw all lower
+  numbers active, and that passed over every job it saw. It passes over a job only while another transaction runs
+  it, or when it has ended.
+- **`a_call_alone`.** A call that nobody disturbs adds what `alone` says, or raises the error that it says.
+
+**Not true**, each shown by a `known_limit_` theorem:
+
+- The number of a copy doesn't say how many jobs run. A call can reach the limit of copies though no two jobs
+  have ever run at the same time: it is enough that a worker claims each job just when the look comes to it, and
+  gives it back.
+- Number 1 is added without a look, also if a copy waits. Then two jobs read the same torrents.
+
+**What it says about time: nothing.** No theorem says that a worker ever claims the job. One that has failed may
+wait for hours, and one that has used up its tries ends as `failed`.
+
+### What it assumes
+
+| Of PostgreSQL                                                                                                                    | From                                                                                                  |
+| -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| A statement sees what had committed when it began                                                                                | [13.2.1, Read Committed](https://www.postgresql.org/docs/16/transaction-iso.html#XACT-READ-COMMITTED) |
+| A row lock holds until the transaction ends. `FOR UPDATE` keeps out `FOR SHARE`, and two `FOR SHARE` can stand beside each other | [13.3.2, Row-Level Locks](https://www.postgresql.org/docs/16/explicit-locking.html#LOCKING-ROWS)      |
+| A statement that locks a row goes by the newest version of it, not by its snapshot                                               | 13.2.1, and tried, see below                                                                          |
+| A transaction commits all that it did at one moment, or nothing                                                                  | [3.4, Transactions](https://www.postgresql.org/docs/16/tutorial-transactions.html)                    |
+
+The third one decides whether a look can hold a job that has ended. So it was tried with the function of migration
+38 on PostgreSQL 16.16, with a stop between the snapshot of the look and its locks. A worker runs the job when the
+look begins, and then:
+
+| The job meanwhile                    | The look       | The call     |
+| ------------------------------------ | -------------- | ------------ |
+| ends as `processed`, committed       | passes it over | adds a job   |
+| goes to `retry`, committed           | locks it       | adds nothing |
+| is given back by a rollback          | locks it       | adds nothing |
+| is marked `processed`, not committed | passes it over | adds a copy  |
+| still runs                           | passes it over | adds a copy  |
+
+In the first case PostgreSQL keeps the lock on the ended row until the call commits. The model has no such lock.
+Only the cleanup could meet it, and it skips rows that are locked.
+
+Of our code, read and not proven:
+
+- Only the worker that has claimed a job ends it, and it reads the torrents in statements after its claim.
+- The cleanup deletes only jobs that have ended. A purge, and a reprocess that empties the queue first, delete
+  jobs that wait as well. That is what they are for, and then the change is not read.
+- A caller has settled its own job before it asks for the same one, claims none after a call, and rolls back after
+  an error of the function. It may call as often as it likes.
+- A fingerprint belongs to one payload and one number.
+
+### Which step is which
+
+Nothing compares `Step` or `alone` with the code yet. [`ensure_job.spock`](../docs/dev/rust-rewrite/spec/ensure_job.spock) has
+the same steps, and its driver takes them with the real function on PostgreSQL:
+
+| Step in `ensure_job.spock`                | Steps in Lean                                                                                                     |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `calls`                                   | `asks`, and the first insert: `adds`, `isRefused`, or none as long as it is blocked                               |
+| `goes_on`, after an insert that was taken | the insert for the next payload                                                                                   |
+| `goes_on`, after one that was refused     | `looks`. With `LOOKS_AT_ONCE`, as in all tests with the driver, also the rest of the look and the insert after it |
+| `tries`                                   | `locks` or `passes`                                                                                               |
+| `adds_a_copy`                             | `seesNone`, and the insert                                                                                        |
+| `commit`, `roll_back`                     | `commits`, `rollsBack`                                                                                            |
+| `claim`                                   | `claims`, `reads`                                                                                                 |
+| `finish`                                  | `marks` as `processed`, `commits`. If it puts torrents back, the steps of a call come before the commit           |
+| `fail`                                    | `marks` as `retry` and `commits`, or `rollsBack`                                                                  |
+
+The gaps:
+
+- **The parts of one look** are steps in both models, but the driver takes a look as a whole. Two tests in
+  `tests/ensure_job/cases.rs` stop the real function in between.
+- **The end as `failed`, and the cleanup** are only in Lean.
+- That the two models have the same steps is from reading them.
+
+### Left out
+
+- **Deadlocks.** An insert also waits for a worker that has settled the same job and not committed yet. So a call
+  for jobs A and B, and a worker that has settled B and asks for A, can wait for each other. PostgreSQL then ends
+  one of the two with `40P01`. That was tried. No change is saved without a job, as that transaction is rolled
+  back as a whole. In Lean, a step that would wait can't be taken, and no theorem says that a call comes to its
+  end.
+- **Which of several jobs that wait is locked.** The function takes the one that is due first, and the model any.
+- **Rights, the delay, the priority and the number of tries** of a job, and the count that the function returns.
+- **An insert that is dropped without an error**, such as by a trigger. The limit of 1,000 rounds is for that.
+- **Stricter isolation levels.** There, a job that has changed since the snapshot is an error.
