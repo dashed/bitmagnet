@@ -41,7 +41,6 @@ mod shadow;
 mod supported_subset;
 mod tmdb_requests;
 mod worker;
-mod writer_compare;
 mod writer_load;
 mod writer_plan;
 mod writer_projection;
@@ -71,9 +70,6 @@ pub use worker::{
     ProgressMetrics, ShutdownFlushError, SoleMetrics, DEFAULT_ABSTAIN_COOLOFF,
     DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT, DEFAULT_LIVENESS_SLACK,
     DEFAULT_MAX_EXCLUDED, DEFAULT_SHUTDOWN_GRACE, JOB_DURATION_BUCKETS,
-};
-pub use writer_compare::{
-    WriterCompareError, WriterComparison, WriterDriftField, WriterRowComparison,
 };
 pub use writer_load::{load_writer_torrents, InputVersion, WriterLoadError, WriterLoadedTorrent};
 pub use writer_plan::{
@@ -116,8 +112,7 @@ pub struct LoadedTorrent {
 /// The stable, classification-derived projection of a `torrent_contents` row.
 ///
 /// Volatile source snapshots and generated `tsv` values are deliberately not
-/// part of this stable comparison image (contract §5.2(c)); the writer
-/// comparator checks their separately projected persistence values.
+/// part of this stable comparison image (contract §5.2(c)).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TorrentContentWrite {
