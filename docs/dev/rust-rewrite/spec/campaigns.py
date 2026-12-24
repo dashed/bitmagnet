@@ -6,6 +6,7 @@
     campaigns.py traces [DIR]    spock trace, on the runs that worker_pg recorded in SPOCK_TRACE_DIR
     campaigns.py drivers         spock test, which drives the real workers (needs POSTGRES_DSN)
     campaigns.py theorems        lake build, and the axioms of each theorem in bitmagnet-lean
+    campaigns.py proofs          cargo kani, on each crate of bitmagnet-rs that has a proof harness
 
 Each compares the lines of its own kind. In CI, `start DIR` comes first and prints the variables
 that make a job keep in DIR what it ran. `verdict` comes last and compares the job's whole section.
@@ -15,7 +16,7 @@ that make a job keep in DIR what it ran. `verdict` comes last and compares the j
                                  records are in DIR/JOB
 
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
-has no line, ran twice or gave no verdict. SPOCK, EVERYSTATE and LAKE name the binaries.
+has no line, ran twice or gave no verdict. SPOCK, EVERYSTATE, LAKE and CARGO name the binaries.
 """
 
 import json
@@ -33,6 +34,8 @@ SPOCK = os.environ.get("SPOCK", "spock")
 EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
 LEAN = SPEC.parents[3] / "bitmagnet-lean"
 LAKE = os.environ.get("LAKE", "lake")
+RUST = SPEC.parents[3] / "bitmagnet-rs"
+CARGO = os.environ.get("CARGO", "cargo")
 
 
 class NoVerdict(Exception):
@@ -128,6 +131,47 @@ def from_lean(text):
         elif report["replaced"]:
             ended = "error: the program runs other code than the proofs are about"
         yield f"{'theorem' if report['theorem'] else 'definition'} {report['name']}", ended, ""
+
+
+def from_kani(text):
+    """A proof ends with the number of its covers, all reached, and with what it takes on trust: the
+    functions that it replaces, and those of which it uses only the contract."""
+    report = json.loads(text)
+    if report["run_state"] != "COMPLETE":
+        raise NoVerdict(f"Kani did not finish: {report['run_state']}")
+    checks = report["configuration"]["checks"]
+    needed = ("memory_safety", "overflow", "unwinding", "undefined_function", "assertion_reach_checks")
+    if off := [name for name in needed if not checks[name]]:
+        raise NoVerdict(f"Kani ran without {', '.join(off)}")
+    if checks["prove_safety_only"] or report["harness_selection"]["requested_filters"]:
+        raise NoVerdict("Kani ran only a part of the proofs or of their checks")
+    yield "tool kani", report["tools"]["kani"], ""
+    yield "tool cbmc", report["tools"]["cbmc"].split()[0], ""
+    for harness in report["harnesses"]:
+        name = f"{harness['crate_name']}::{harness['name']}"
+        covers, attributes = harness["covers"], harness["attributes"]
+        # What the harnesses assert themselves. That much of a library is never reached is normal.
+        own = [check for check in harness["checks"]["unreachable"] if "proofs::" in check]
+        ended = f"{covers['total']} covers"
+        for stub in attributes["stubs"]:
+            ended += f", {stub['replacement'].split('::')[-1]} for {stub['original'].split('::')[-1]}"
+        for function in attributes["verified_stubs"]:
+            ended += f", by the contract of {function.split('::')[-1]}"
+        if harness["outcome"]["kind"] != "COMPLETED":
+            ended = f"error: {harness['outcome']['kind']}"
+        elif harness["outcome"]["verdict"] != "SUCCESS":
+            why = sorted({failed["description"] for failed in harness["failed_properties"]})
+            ended = f"refuted: {'; '.join(why) or 'Kani does not say why'}"
+        # A harness that reaches nothing holds whatever it asserts. These are never a good end.
+        elif not covers["total"]:
+            ended = "error: it has no cover, so nothing shows that it reaches anything"
+        elif len(covers["satisfied"]) != covers["total"]:
+            missed = covers["unsatisfiable"] + covers["unreachable"] + covers["undetermined"]
+            ended = f"error: not every cover is reached: {', '.join(missed)}"
+        elif own:
+            ended = f"error: never reached: {', '.join(own)}"
+        seconds = harness["resources"]["verification_time_s"]
+        yield f"proof {name}", ended, f"{harness['checks']['total']} checks, {seconds:.0f} s"
 
 
 def from_test_binary(name, text):
@@ -263,6 +307,20 @@ def theorems():
     yield from sorted(from_lean(report))
 
 
+def proofs():
+    crates = sorted({file.relative_to(RUST / "crates").parts[0]
+                     for file in RUST.glob("crates/*/src/**/*.rs") if "kani::proof" in file.read_text()})
+    with tempfile.TemporaryDirectory() as scratch:
+        report = Path(scratch) / "kani.json"
+        packages = [option for crate in crates for option in ("--package", crate)]
+        # It exits with 1 if a proof fails, and then the report says which one.
+        subprocess.run([CARGO, "kani", *packages, "--output-format", "terse", "--jobs", "2",
+                        "-Z", "export-json", "--export-json", report], cwd=RUST)
+        if not report.exists():
+            raise NoVerdict("`cargo kani` gave no report")
+        yield from from_kani(report.read_text())
+
+
 # The list, and the comparison.
 
 
@@ -366,7 +424,7 @@ def start(directory):
     print(f"GOFLAGS=-exec={SPEC / 'ran.sh'}")
 
 
-def ignored(workspace=SPEC.parents[3] / "bitmagnet-rs"):
+def ignored(workspace=RUST):
     """`test BINARY::TEST` for each ignored test, with the names that ran.sh keeps."""
     built = run("cargo", "test", "--workspace", "--lib", "--bins", "--tests", "--no-run",
                 "--message-format=json", cwd=workspace)
@@ -433,6 +491,7 @@ KINDS = {
     "traces": (traces, "trace"),
     "drivers": (drivers, "driver"),
     "theorems": (theorems, "theorem"),
+    "proofs": (proofs, "proof"),
 }
 
 
