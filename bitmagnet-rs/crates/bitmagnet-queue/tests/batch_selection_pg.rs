@@ -87,7 +87,7 @@ async fn the_planner_takes_the_order_of_postgres(
 ) {
     for place in 0..20 {
         for byte in [0x01, 0x7f, 0x80, 0xff] {
-            let mut hash = [0; 20];
+            let mut hash = [0_u8; 20];
             hash[place] = byte;
             sqlx::query(
                 "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
