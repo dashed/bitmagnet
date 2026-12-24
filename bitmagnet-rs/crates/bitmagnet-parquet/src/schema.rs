@@ -18,22 +18,22 @@ use arrow::datatypes::{DataType, Field, Schema};
 
 /// Column name constants shared by the writers, rollups and the sidecar's SQL
 /// (so a rename is a single edit).
-pub mod col {
-    pub const INFO_HASH: &str = "info_hash";
-    pub const FILE_INDEX: &str = "file_index";
-    pub const PATH: &str = "path";
-    pub const EXTENSION: &str = "extension";
-    pub const SIZE: &str = "size";
-    pub const IS_PADDING: &str = "is_padding";
-    pub const FILE_COUNT: &str = "file_count";
-    pub const TOTAL_SIZE: &str = "total_size";
-    pub const MAX_SIZE: &str = "max_size";
+pub(crate) mod col {
+    pub(crate) const INFO_HASH: &str = "info_hash";
+    pub(crate) const FILE_INDEX: &str = "file_index";
+    pub(crate) const PATH: &str = "path";
+    pub(crate) const EXTENSION: &str = "extension";
+    pub(crate) const SIZE: &str = "size";
+    pub(crate) const IS_PADDING: &str = "is_padding";
+    pub(crate) const FILE_COUNT: &str = "file_count";
+    pub(crate) const TOTAL_SIZE: &str = "total_size";
+    pub(crate) const MAX_SIZE: &str = "max_size";
 }
 
 /// The fact schema. `info_hash` is stored as the 40-char hex string (DuckDB
 /// joins/point-lookups on it; the bench measured this as fine). `extension` is
 /// nullable (G1 `None` = SQL NULL).
-pub fn fact_schema() -> Arc<Schema> {
+pub(crate) fn fact_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new(col::INFO_HASH, DataType::Utf8, false),
         Field::new(col::FILE_INDEX, DataType::UInt32, false),
@@ -49,7 +49,7 @@ pub fn fact_schema() -> Arc<Schema> {
 }
 
 /// Per-extension global rollup schema.
-pub fn agg_ext_schema() -> Arc<Schema> {
+pub(crate) fn agg_ext_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new(col::EXTENSION, DataType::Utf8, true),
         Field::new(col::FILE_COUNT, DataType::UInt64, false),
@@ -59,7 +59,7 @@ pub fn agg_ext_schema() -> Arc<Schema> {
 }
 
 /// Per-`(info_hash, extension)` rollup schema (mirror of the PG DROP-gate table).
-pub fn agg_torrent_ext_schema() -> Arc<Schema> {
+pub(crate) fn agg_torrent_ext_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new(col::INFO_HASH, DataType::Utf8, false),
         Field::new(col::EXTENSION, DataType::Utf8, true),

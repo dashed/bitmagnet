@@ -19,10 +19,11 @@
 
 mod lean_program;
 
-use std::collections::BTreeSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
 use std::str::FromStr as _;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use bitmagnet_queue::{
     ensure_jobs_after_commit, fingerprint, process_torrent_job, ProcessTorrentParams, ProtocolId,
@@ -84,6 +85,14 @@ fn numbered(payload: usize, number: usize) -> String {
     }
 }
 
+/// Which copy of which payload a fingerprint belongs to. No case has more copies.
+static NAMES: LazyLock<HashMap<String, (usize, usize)>> = LazyLock::new(|| {
+    (0..PAYLOADS)
+        .flat_map(|payload| (1..=102).map(move |number| (payload, number)))
+        .map(|(payload, number)| (numbered(payload, number), (payload, number)))
+        .collect()
+});
+
 // Generators.
 
 fn case(g: &mut Source) -> Case {
@@ -98,12 +107,26 @@ fn case(g: &mut Source) -> Case {
     } else {
         *g.pick(&[1, 2, 3, 1000, 1000, 1000])
     };
+    // Every payload has only its last number left, so that one call adds several copies.
+    let busy = g.bool_with(0.25);
     let mut rows = Vec::new();
     for payload in 0..PAYLOADS {
         // How likely it is that a number is there, and that it runs.
-        let (there, runs) =
-            *g.pick(&[(0.0, 0.0), (1.0, 1.0), (0.97, 0.99), (0.8, 0.9), (0.6, 0.6)]);
+        let any = *g.pick(&[
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (0.8, 0.9),
+            (0.6, 0.6),
+            (0.6, 0.6),
+        ]);
         for number in 1..=copies + 1 {
+            let (there, runs) = match number.cmp(&copies) {
+                _ if !busy => any,
+                Ordering::Less => (1.0, 1.0),
+                Ordering::Equal => (0.0, 0.0),
+                Ordering::Greater => (0.5, 0.0),
+            };
             if g.bool_with(there) {
                 rows.push(Row {
                     payload,
@@ -267,11 +290,8 @@ fn with_limits(function: &str, case: &Case) -> String {
     function
 }
 
-/// Which copy of which payload a fingerprint belongs to.
 fn name_of(case: &Case, fingerprint: &str) -> (usize, usize) {
-    (0..PAYLOADS)
-        .flat_map(|payload| (1..=case.copies + 2).map(move |number| (payload, number)))
-        .find(|(payload, number)| numbered(*payload, *number) == fingerprint)
+    *(NAMES.get(fingerprint))
         .unwrap_or_else(|| panic!("a job that nobody asked for: {fingerprint}, {case:?}"))
 }
 
@@ -279,7 +299,7 @@ const ACTIVE: &str = "status IN ('pending', 'retry')";
 
 impl Sessions {
     async fn fill(&mut self, function: &str, case: &Case) -> sqlx::Result<()> {
-        sqlx::raw_sql(AssertSqlSafe(format!("TRUNCATE queue_jobs; {function}")))
+        sqlx::raw_sql(AssertSqlSafe(format!("DELETE FROM queue_jobs; {function}")))
             .execute(&mut self.other)
             .await?;
         let column = |of: &dyn Fn(&Row) -> String| case.rows.iter().map(of).collect::<Vec<_>>();
@@ -417,7 +437,8 @@ fn ask(lean: &Definition, case: &Case) -> Value {
         "jobs": jobs,
         "asked": asked,
     }));
-    if let Some(added) = answer["adds"].as_array_mut() {
+    // Not `answer["adds"]`: on a mutable value that puts the key in when it is missing.
+    if let Some(added) = answer.get_mut("adds").and_then(Value::as_array_mut) {
         added.sort_by_key(|job| (job[0].as_str().map(str::to_owned), job[1].as_u64()));
     }
     answer

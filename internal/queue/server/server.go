@@ -34,7 +34,9 @@ type server struct {
 	standbyLag    time.Duration
 	jobsClaimed   *prometheus.CounterVec
 	gcInterval    time.Duration
-	logger        *zap.SugaredLogger
+	// cleanupLastSuccess is set after a sweep whose every batch is known to be committed.
+	cleanupLastSuccess prometheus.Gauge
+	logger             *zap.SugaredLogger
 }
 
 func (s *server) Start(ctx context.Context) (err error) {
@@ -178,6 +180,8 @@ func (s *server) runGarbageCollection(ctx context.Context) {
 		count, err := s.deleteOverdueJobs(ctx)
 		if err != nil {
 			s.logger.Errorw("error deleting old queue jobs", "error", err)
+		} else {
+			s.cleanupLastSuccess.SetToCurrentTime()
 		}
 
 		if count > 0 {

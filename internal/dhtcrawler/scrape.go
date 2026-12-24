@@ -33,7 +33,7 @@ func (c *crawler) requestScrape(
 ) (infoHashWithScrape, error) {
 	res, err := c.client.GetPeersScrape(ctx, req.node, req.infoHash)
 	if err != nil {
-		c.kTable.BatchCommand(ktable.DropAddr{
+		c.dropUnanswered(err, ktable.DropAddr{
 			Addr:   req.node.Addr(),
 			Reason: fmt.Errorf("failed to get peers from p: %w", err),
 		})
