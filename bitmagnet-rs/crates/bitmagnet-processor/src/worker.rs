@@ -1711,7 +1711,7 @@ mod tests {
             for (payload, text) in &refused {
                 match (
                     worker
-                        .process(&job(payload.clone()), admission, &JobNotes::default())
+                        .process(&job(payload.clone()), admission, &JobNotes::new())
                         .await,
                     admission,
                 ) {
@@ -1744,7 +1744,7 @@ mod tests {
             let control = format!(r#"{{{explicit},"InfoHashes":["{hash}"]}}"#);
             assert!(
                 matches!(
-                    worker.process(&job(control), admission, &JobNotes::default()).await,
+                    worker.process(&job(control), admission, &JobNotes::new()).await,
                     Ok(JobVerdict::Fail(ref error)) if error.starts_with(GO_HANDLER_ERROR_PREFIX)
                 ),
                 "{admission:?}"
@@ -2112,13 +2112,13 @@ mod tests {
             AbstainReason::Unsupported,
             AbstainReason::Conflict,
         ] {
-            let notes = JobNotes::default();
+            let notes = JobNotes::new();
             let _ = notes.refused.set(reason);
             let split = AdmittedConsumeOutcome::Split {
                 job: job.clone(),
                 children: 2,
             };
-            assert!(!worker.observe(&split, &notes));
+            worker.observe_job(&split, &notes);
         }
         assert_eq!(sole.split.with_label_values(&["conflict"]).get(), 2);
         assert_eq!(sole.split.with_label_values(&["unsupported"]).get(), 1);
