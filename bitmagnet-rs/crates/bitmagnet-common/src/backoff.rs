@@ -34,6 +34,9 @@ pub const fn doubled(first: u64, failures: u32, longest: u64) -> u64 {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::{doubled, next_round_secs};
