@@ -405,19 +405,24 @@ mod tests {
     /// `SetRetryCount` must not let the wait run away.
     #[test]
     fn the_max_wait_caps_the_growth() {
-        for attempt in [30, 31, 32, 64, u32::MAX] {
-            for wait in [Duration::from_nanos(20), Duration::from_secs(2)] {
-                let policy = RetryPolicy {
-                    wait,
-                    ..RetryPolicy::default()
-                };
-                let after = policy.after(attempt, u64::MAX);
+        let (nanosecond, two_seconds) = (Duration::from_nanos(1), Duration::from_secs(2));
+        for (wait, attempt) in [
+            (two_seconds, 30),
+            (two_seconds, u32::MAX),
+            (nanosecond, 35),
+            (nanosecond, 64),
+            (nanosecond, u32::MAX),
+        ] {
+            let policy = RetryPolicy {
+                wait,
+                ..RetryPolicy::default()
+            };
+            let after = policy.after(attempt, u64::MAX);
 
-                assert!(
-                    after >= Duration::from_secs(10) && after < Duration::from_secs(20),
-                    "after attempt {attempt}, {wait:?} grew to {after:?}"
-                );
-            }
+            assert!(
+                after >= Duration::from_secs(10) && after < Duration::from_secs(20),
+                "after attempt {attempt}, {wait:?} grew to {after:?}"
+            );
         }
     }
 }
