@@ -63,12 +63,25 @@ func (m *manager) Block(ctx context.Context, hashes []protocol.ID, flush bool) e
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
+	added := make([]protocol.ID, 0, len(hashes))
+
 	for _, hash := range hashes {
-		m.buffer[hash] = struct{}{}
+		if _, ok := m.buffer[hash]; !ok {
+			m.buffer[hash] = struct{}{}
+			added = append(added, hash)
+		}
 	}
 
 	if flush || m.shouldFlush() {
 		if flushErr := m.flush(ctx); flushErr != nil {
+			// Whoever wants it done now is told that it failed, so a later flush must not do it. Hashes
+			// that can wait stay, and so do those that were here before.
+			if flush {
+				for _, hash := range added {
+					delete(m.buffer, hash)
+				}
+			}
+
 			return flushErr
 		}
 	}

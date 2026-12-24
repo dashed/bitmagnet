@@ -3,6 +3,7 @@ package gqlmodel
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 
 	"github.com/99designs/gqlgen/graphql"
@@ -207,6 +208,7 @@ func queueJobStatusFacet(input gen.QueueJobStatusFacetInput) q.Facet {
 	return facet(input.Aggregate, graphql.Omittable[*model.FacetLogic]{}, filter, search.QueueJobStatusFacet)
 }
 
+// aggs gives the counts in the order of their labels.
 func aggs[T any, Agg comparable](
 	items q.AggregationItems,
 	parse func(string) (T, error),
@@ -220,23 +222,39 @@ func aggs[T any, Agg comparable](
 	labelMap := make(map[Agg]string, len(items))
 
 	for key, item := range items {
-		if key != "null" {
-			v, err := parse(key)
-			if err != nil {
-				return nil, fmt.Errorf("error parsing aggregation item: %w", err)
-			}
-
-			agg := newAgg(&v, item.Label, item.Count, item.IsEstimate)
-			r = append(r, agg)
-			labelMap[agg] = item.Label
+		v, err := parse(key)
+		if err != nil {
+			return nil, fmt.Errorf("error parsing aggregation item: %w", err)
 		}
+
+		agg := newAgg(&v, item.Label, item.Count, item.IsEstimate)
+		r = append(r, agg)
+		labelMap[agg] = item.Label
 	}
 
 	sort.Slice(r, func(i, j int) bool {
 		return natsort.Compare(labelMap[r[i]], labelMap[r[j]])
 	})
 
-	if null, nullOk := items["null"]; nullOk {
+	return r, nil
+}
+
+// nullableAggs is for a facet that also counts what is unknown, under the key "null". It comes last.
+// Not every facet does: a source or a tag can have that name.
+func nullableAggs[T any, Agg comparable](
+	items q.AggregationItems,
+	parse func(string) (T, error),
+	newAgg func(value *T, label string, count uint, isEstimate bool) Agg,
+) ([]Agg, error) {
+	known := maps.Clone(items)
+	delete(known, "null")
+
+	r, err := aggs(known, parse, newAgg)
+	if err != nil {
+		return nil, err
+	}
+
+	if null, ok := items["null"]; ok {
 		r = append(r, newAgg(nil, null.Label, null.Count, null.IsEstimate))
 	}
 
@@ -244,7 +262,7 @@ func aggs[T any, Agg comparable](
 }
 
 func contentTypeAggs(items q.AggregationItems) ([]gen.ContentTypeAgg, error) {
-	return aggs(items, model.ParseContentType,
+	return nullableAggs(items, model.ParseContentType,
 		func(value *model.ContentType, label string, count uint, isEstimate bool) gen.ContentTypeAgg {
 			return gen.ContentTypeAgg{Value: value, Label: label, Count: int(count), IsEstimate: isEstimate}
 		})
@@ -302,14 +320,14 @@ func genreAggs(items q.AggregationItems) ([]gen.GenreAgg, error) {
 }
 
 func releaseYearAggs(items q.AggregationItems) ([]gen.ReleaseYearAgg, error) {
-	return aggs(items, model.ParseYear,
+	return nullableAggs(items, model.ParseYear,
 		func(value *model.Year, label string, count uint, isEstimate bool) gen.ReleaseYearAgg {
 			return gen.ReleaseYearAgg{Value: value, Label: label, Count: int(count), IsEstimate: isEstimate}
 		})
 }
 
 func videoResolutionAggs(items q.AggregationItems) ([]gen.VideoResolutionAgg, error) {
-	return aggs(items, model.ParseVideoResolution,
+	return nullableAggs(items, model.ParseVideoResolution,
 		func(value *model.VideoResolution, label string, count uint, isEstimate bool) gen.VideoResolutionAgg {
 			return gen.VideoResolutionAgg{
 				Value:      value,
@@ -321,7 +339,7 @@ func videoResolutionAggs(items q.AggregationItems) ([]gen.VideoResolutionAgg, er
 }
 
 func videoSourceAggs(items q.AggregationItems) ([]gen.VideoSourceAgg, error) {
-	return aggs(items, model.ParseVideoSource,
+	return nullableAggs(items, model.ParseVideoSource,
 		func(value *model.VideoSource, label string, count uint, isEstimate bool) gen.VideoSourceAgg {
 			return gen.VideoSourceAgg{Value: value, Label: label, Count: int(count), IsEstimate: isEstimate}
 		})

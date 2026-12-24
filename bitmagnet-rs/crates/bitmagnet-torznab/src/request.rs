@@ -1,55 +1,58 @@
 //! Torznab query-string parsing and profile-path resolution.
 
 /// Torznab function selector.
-pub const PARAM_TYPE: &str = "t";
+pub(crate) const PARAM_TYPE: &str = "t";
 /// Free-text search query.
-pub const PARAM_QUERY: &str = "q";
+pub(crate) const PARAM_QUERY: &str = "q";
 /// Repeatable and comma-separated category IDs.
-pub const PARAM_CAT: &str = "cat";
+pub(crate) const PARAM_CAT: &str = "cat";
 /// IMDb identifier.
-pub const PARAM_IMDB_ID: &str = "imdbid";
+pub(crate) const PARAM_IMDB_ID: &str = "imdbid";
 /// TMDB identifier.
-pub const PARAM_TMDB_ID: &str = "tmdbid";
+pub(crate) const PARAM_TMDB_ID: &str = "tmdbid";
 /// TV season number.
-pub const PARAM_SEASON: &str = "season";
+pub(crate) const PARAM_SEASON: &str = "season";
 /// TV episode number.
-pub const PARAM_EPISODE: &str = "ep";
+pub(crate) const PARAM_EPISODE: &str = "ep";
 /// Page-size override.
-pub const PARAM_LIMIT: &str = "limit";
+pub(crate) const PARAM_LIMIT: &str = "limit";
 /// Result offset.
-pub const PARAM_OFFSET: &str = "offset";
+pub(crate) const PARAM_OFFSET: &str = "offset";
 
 /// Capabilities function.
-pub const FUNCTION_CAPS: &str = "caps";
+pub(crate) const FUNCTION_CAPS: &str = "caps";
 /// General search function.
-pub const FUNCTION_SEARCH: &str = "search";
+pub(crate) const FUNCTION_SEARCH: &str = "search";
 /// Movie search function.
-pub const FUNCTION_MOVIE: &str = "movie";
+pub(crate) const FUNCTION_MOVIE: &str = "movie";
 /// TV search function.
-pub const FUNCTION_TV_SEARCH: &str = "tvsearch";
+pub(crate) const FUNCTION_TV_SEARCH: &str = "tvsearch";
 /// Music search function.
-pub const FUNCTION_MUSIC: &str = "music";
+pub(crate) const FUNCTION_MUSIC: &str = "music";
 /// Book search function.
-pub const FUNCTION_BOOK: &str = "book";
+pub(crate) const FUNCTION_BOOK: &str = "book";
+
+/// No category has this number, and none lies above it.
+const UNKNOWN_CATEGORY: i32 = -1;
 
 /// Parsed HTTP request before Torznab-domain criteria mapping.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TorznabRequest {
-    pub type_: String,
-    pub query: String,
-    pub cats: Vec<i32>,
-    pub imdb_id: Option<String>,
-    pub tmdb_id: Option<String>,
-    pub season: Option<i32>,
-    pub episode: Option<i32>,
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
+pub(crate) struct TorznabRequest {
+    pub(crate) type_: String,
+    pub(crate) query: String,
+    pub(crate) cats: Vec<i32>,
+    pub(crate) imdb_id: Option<String>,
+    pub(crate) tmdb_id: Option<String>,
+    pub(crate) season: Option<i32>,
+    pub(crate) episode: Option<i32>,
+    pub(crate) limit: Option<u32>,
+    pub(crate) offset: Option<u32>,
 }
 
 /// Parses decoded query-string pairs using the same first-value and validity
 /// rules as Gin's `Query`/`QueryArray` accessors in the Go handler.
 #[must_use]
-pub fn parse<I, K, V>(query_pairs: I) -> TorznabRequest
+pub(crate) fn parse<I, K, V>(query_pairs: I) -> TorznabRequest
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
@@ -73,10 +76,12 @@ where
             PARAM_TYPE if type_value.is_none() => type_value = Some(value.to_owned()),
             PARAM_QUERY if query.is_none() => query = Some(value.to_owned()),
             PARAM_CAT => {
+                // Go keeps a number that is too large for a category. It is one that nobody offers.
                 cats.extend(
                     value
                         .split(',')
-                        .filter_map(|token| token.parse::<i32>().ok()),
+                        .filter_map(|token| token.parse::<i64>().ok())
+                        .map(|id| i32::try_from(id).unwrap_or(UNKNOWN_CATEGORY)),
                 );
             }
             PARAM_IMDB_ID if imdb_id.is_none() => imdb_id = Some(value.to_owned()),
@@ -124,7 +129,7 @@ where
 
 /// Resolves the first Torznab path segment to its lowercase profile name.
 #[must_use]
-pub fn profile_name(path: &str) -> String {
+pub(crate) fn profile_name(path: &str) -> String {
     path.trim_matches('/')
         .split('/')
         .next()
@@ -134,7 +139,7 @@ pub fn profile_name(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, profile_name, TorznabRequest};
+    use super::{parse, profile_name, TorznabRequest, UNKNOWN_CATEGORY};
 
     fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
         values
@@ -147,13 +152,13 @@ mod tests {
     fn parses_repeated_and_csv_categories_and_drops_invalid_tokens() {
         let request = parse(pairs(&[
             ("t", "movie"),
-            ("cat", "2000,not-a-number,2030"),
+            ("cat", "2000,not-a-number,2030,4294969296"),
             ("cat", "2040"),
             ("unknown", "ignored"),
         ]));
 
         assert_eq!(request.type_, "movie");
-        assert_eq!(request.cats, [2000, 2030, 2040]);
+        assert_eq!(request.cats, [2000, 2030, UNKNOWN_CATEGORY, 2040]);
     }
 
     #[test]

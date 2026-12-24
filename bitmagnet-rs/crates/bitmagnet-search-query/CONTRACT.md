@@ -82,10 +82,12 @@ Per category (`torznab.Category*`):
 - **Audio/Audiobook (3030)** → `ContentTypeIn([Audiobook])`
 - **Audio (3000)** → `ContentTypeIn([Music])`
 - **Books/Comics (7030)** → `ContentTypeIn([Comic])`
-- **Books (7000)** → `ContentTypeIn([Ebook, Comic, Audiobook])` — **quirk:** this
-  case appends to the *top-level AND* (`options`), NOT to the OR group, unlike
-  every other category. Lane T must place a bare 7000 in the AND bucket, a 7030
-  in the OR bucket.
+- **Books (7000)** → `ContentTypeIn([Ebook, Comic, Audiobook])`, in the OR
+  group like every other category. (It used to be a condition of its own next to
+  the group, in Go too, so films and books together found neither.)
+- **Other (8000)** → `IsNull(ContentType)`
+- A category that Torznab doesn't offer stands for its main category or for
+  nothing. Lane T decides that; see §4 of its `MIRROR-SPEC.md`.
 
 Category-id → content-type/resolution knowledge is **Torznab-domain and lives in
 Lane T**; this crate only sees the resulting `ContentTypeIn`/`VideoResolutionIn`/
@@ -275,7 +277,7 @@ pub enum OrderDirection { Ascending, Descending }
 // query.rs — the entry point + execution
 pub fn build_query(params: &TorznabSearchParams) -> Result<SearchQuery, SearchQueryError>;
 pub struct SearchQuery { /* sql(): &str ; binds(): &[Bind] */ }
-pub enum Bind { Bytea(Vec<u8>), Text(String), Tsquery(String) }
+pub enum Bind { Bytea(Vec<u8>), Text(String), Tsquery(Tsquery) }
 impl SearchQuery {
     pub async fn fetch_info_hashes(&self, pool: &PgPool) -> Result<Vec<InfoHash>>; // Q3 parity output
     pub async fn fetch(&self, pool: &PgPool) -> Result<Vec<SearchResultItem>>;     // rows for XML
@@ -309,6 +311,12 @@ binds it as `torrent_contents.tsv @@ $<n>::tsquery`. Grammar:
 - `&`/`|`/`.` operators → `&`/`|`/`<->`; `!` → negation; `*` → `:*` prefix on the
   preceding lexeme; `"quoted"` → words joined `<->`; `()` → grouped recursively;
 - default operator between adjacent terms is `&`.
+
+A text without a word, such as `*`, asks for nothing: Go leaves the predicate out,
+and the search finds what it finds without `q`. PostgreSQL finds nothing for an
+empty `tsquery`, so `Bind::Tsquery` holds a `bitmagnet_fts::Tsquery`, which has at
+least one word. `ORDER BY` still depends on `q` itself: Go sorts by relevance, which
+is `0` for every row, and then by the id.
 
 Q2 **ports this tokenizer faithfully** — divergence changes the `@@` match set and
 fails parity end-to-end (the fixture input carries the raw `q`, both sides
