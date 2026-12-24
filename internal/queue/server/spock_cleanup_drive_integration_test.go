@@ -236,7 +236,8 @@ func (d *cleanupDrive) stop() error {
 			return err
 		}
 
-		side.asked, side.stopping, side.said, side.swept, side.unheard = false, false, "", 0, 0
+		side.asked, side.stopping = false, false
+		side.before, side.said, side.swept, side.unheard = 0, "", 0, 0
 	}
 
 	return d.worker.letGo()
@@ -1224,7 +1225,14 @@ func (c *rustCleaner) metrics() (string, error) {
 	}
 }
 
-func (c *rustCleaner) stop() error { return c.process.Process.Signal(syscall.SIGTERM) }
+func (c *rustCleaner) stop() error {
+	// It can be turned off after it was killed.
+	if !c.running() {
+		return nil
+	}
+
+	return c.process.Process.Signal(syscall.SIGTERM)
+}
 
 func (c *rustCleaner) kill() {
 	if c.process != nil {

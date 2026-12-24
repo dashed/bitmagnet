@@ -482,6 +482,14 @@ impl State {
         Go in self.asked || Rust in self.asked && RUST_READS_ITS_SETTING
     }
 
+    fn runs(self, side: Side) -> Bool {
+        match self.cleaner[side] {
+            Off => false,
+            Dead => false,
+            _ => true,
+        }
+    }
+
     fn no_cleaner_waits(self) -> Bool {
         all side in {Go, Rust} {
             match self.cleaner[side] {
@@ -495,8 +503,10 @@ impl State {
     // answer that is lost makes it say less.
     fn it_says_what_it_did(self, next: State) -> Bool {
         all side in {Go, Rust} {
-            let did = next.committed[side] != self.committed[side] && next.committed[side] > 0;
-            let said = next.swept[side] != self.swept[side] && next.swept[side] > 0;
+            // Another process counts from 0 again, and can end up with the number of the last one.
+            let starts = !self.runs(side) && next.runs(side);
+            let did = next.committed[side] > 0 && (starts || next.committed[side] != self.committed[side]);
+            let said = next.swept[side] > 0 && (starts || next.swept[side] != self.swept[side]);
             (said ==> did) && (did && next.errors == self.errors ==> said)
         }
     }
@@ -712,6 +722,8 @@ test before {
     seeds = 60;
     steps = 40;
     strategy = random;
+    // What a sweep that waits has found is its own, so the driver leaves out `wanted`.
+    coverage = partial;
 }
 
 // Broken on purpose, in both cleaners, so the test must fail. One that ignores the status:
