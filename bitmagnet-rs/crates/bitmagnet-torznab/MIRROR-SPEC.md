@@ -48,8 +48,9 @@ Exact keys — **no aliases**. Unknown params are ignored.
 | `limit` | `ParamLimit` | int via `Atoi`; set only when `err==nil && v>0` (`handler.go:85`) |
 | `offset` | `ParamOffset` | int via `Atoi`; set whenever `Atoi` succeeds (`handler.go:91`). A negative one finds the first page, and the feed repeats it as Go's `uint(intOffset)`: `-1` is `18446744073709551615` |
 
-A season or an episode that is too large for a database integer is still a condition,
-which no torrent meets.
+A pair of the query string with a `;`, or with a `%` that begins no byte, is left out, as
+by Go's `url.ParseQuery`. A season or an episode that is too large for a database
+integer is still a condition, which no torrent meets.
 
 Season/episode coupling: `episode` is captured only if `season` parsed OK first.
 A bare `ep=` with no `season=` is dropped.

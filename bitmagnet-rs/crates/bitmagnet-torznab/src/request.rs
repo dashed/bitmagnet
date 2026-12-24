@@ -1,5 +1,7 @@
 //! Torznab query-string parsing and profile-path resolution.
 
+use std::borrow::Cow;
+
 /// Torznab function selector.
 pub(crate) const PARAM_TYPE: &str = "t";
 /// Free-text search query.
@@ -127,6 +129,19 @@ fn number(value: &str) -> Option<i32> {
     Some(number.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
 }
 
+/// The decoded pairs of a query string. As in Go's `url.ParseQuery`, a pair with a `;`, or with a `%`
+/// that begins no byte, is left out.
+pub(crate) fn query_pairs(query: &str) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+    let begins_a_byte = |rest: &str| {
+        let digits = rest.as_bytes().get(..2);
+        digits.is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+    };
+    query
+        .split('&')
+        .filter(move |pair| !pair.contains(';') && pair.split('%').skip(1).all(begins_a_byte))
+        .flat_map(|pair| form_urlencoded::parse(pair.as_bytes()))
+}
+
 /// Resolves the first Torznab path segment to its lowercase profile name.
 #[must_use]
 pub(crate) fn profile_name(path: &str) -> String {
@@ -139,7 +154,7 @@ pub(crate) fn profile_name(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, profile_name, TorznabRequest, UNKNOWN_CATEGORY};
+    use super::{parse, profile_name, query_pairs, TorznabRequest, UNKNOWN_CATEGORY};
 
     fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
         values
@@ -214,6 +229,25 @@ mod tests {
         assert_eq!(request.season, Some(i32::MAX));
         assert_eq!(request.episode, Some(i32::MIN));
         assert_eq!(parse([("season", "9223372036854775808")]).season, None);
+    }
+
+    #[test]
+    fn a_pair_that_go_cannot_read_is_left_out() {
+        for (query, expected) in [
+            ("q=a+b%21&t=x", vec![("q", "a b!"), ("t", "x")]),
+            ("q=%zz&t=x", vec![("t", "x")]),
+            ("%zz=1&t=x", vec![("t", "x")]),
+            ("q=100%&t=%4", vec![]),
+            ("q=a;b&t=x;", vec![]),
+            ("&&t&=", vec![("t", ""), ("", "")]),
+        ] {
+            let found: Vec<_> = query_pairs(query).collect();
+            let found: Vec<_> = found
+                .iter()
+                .map(|(key, value)| (&**key, &**value))
+                .collect();
+            assert_eq!(found, expected, "{query}");
+        }
     }
 
     #[test]
