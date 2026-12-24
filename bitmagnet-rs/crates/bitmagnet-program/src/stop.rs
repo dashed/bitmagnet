@@ -1,0 +1,203 @@
+//! The one clock of a stop.
+
+use std::fmt;
+use std::future::Future;
+use std::time::Duration;
+
+use bitmagnet_common::signals::Signal;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// Why a program stops. The first reason counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reason {
+    Signal(Signal),
+    StartFailed,
+    StartTookTooLong,
+    /// The work asked for it, and said why.
+    Asked(&'static str),
+    WorkEnded,
+    HttpEnded,
+    MetricsEnded,
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Signal(signal) => signal.fmt(formatter),
+            Self::StartFailed => formatter.write_str("the start failed"),
+            Self::StartTookTooLong => formatter.write_str("the start took too long"),
+            Self::Asked(why) => formatter.write_str(why),
+            Self::WorkEnded => formatter.write_str("the work ended by itself"),
+            Self::HttpEnded => formatter.write_str("the HTTP server ended by itself"),
+            Self::MetricsEnded => formatter.write_str("the metrics server ended by itself"),
+        }
+    }
+}
+
+/// How the time of a start and of a stop is shared out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Times {
+    pub(crate) start: Duration,
+    /// From the reason to stop until the work hears that its time is up.
+    pub(crate) finish: Duration,
+    /// From then until the work is dropped as it is.
+    pub(crate) count: Duration,
+    /// From then until the program ends, whatever is left.
+    pub(crate) last: Duration,
+    /// How much of `last` a client can take that does not end its request.
+    pub(crate) http: Duration,
+}
+
+impl Times {
+    /// Of a stop within 20 seconds the work has 15, and 2.5 more to count what is left.
+    pub(crate) fn new(start_within: Duration, stop_within: Duration) -> Self {
+        // An `Instant` can't be moved by any number of seconds. Nobody waits longer than this.
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let stop = stop_within.min(DAY);
+        let reserve = (stop / 4).min(Duration::from_secs(5));
+        let count = reserve / 2;
+        let last = reserve - count;
+        Self {
+            start: start_within.min(DAY),
+            finish: stop - reserve,
+            count,
+            last,
+            http: last / 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Asked {
+    first: Option<(Reason, Instant)>,
+    signals: u32,
+    /// When the second signal came.
+    hurried: Option<Instant>,
+}
+
+/// Tells the work when to stop.
+///
+/// Only [`run`](crate::run) makes one, so whoever has one is in a program that listens to signals
+/// and ends in time:
+///
+/// ```compile_fail
+/// let stop = bitmagnet_program::Stop {};
+/// ```
+#[derive(Clone, Debug)]
+pub struct Stop {
+    asked: watch::Sender<Asked>,
+    times: Times,
+}
+
+impl Stop {
+    pub(crate) fn new(times: Times) -> Self {
+        let (asked, _) = watch::channel(Asked::default());
+        Self { asked, times }
+    }
+
+    /// Resolves when the program has to stop: at a signal, because a part of the program has ended,
+    /// or because somebody called [`Self::begin`]. From then on the work takes nothing new and
+    /// finishes what it has.
+    pub fn asked(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut asked = self.asked.subscribe();
+        async move {
+            // It fails if nobody is left who could ask. The program is over then.
+            let _ = asked.wait_for(|asked| asked.first.is_some()).await;
+        }
+    }
+
+    /// Resolves when the time to finish is up: at the end of its limit, or at the second signal.
+    /// The work then drops what it still has, counts that, and ends. It has a little time for that,
+    /// and is then dropped itself.
+    ///
+    /// This never resolves before [`Self::asked`].
+    pub fn time_is_up(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.clone().after_the_time_to_finish(Duration::ZERO)
+    }
+
+    /// Asks the whole program to stop, if nothing has yet. Its time begins now, and `why` is in the
+    /// log. A second call changes nothing.
+    pub fn begin(&self, why: &'static str) {
+        self.begin_for(Reason::Asked(why));
+    }
+
+    pub(crate) fn begin_for(&self, reason: Reason) {
+        let now = Instant::now();
+        let is_first = self.asked.send_if_modified(|asked| {
+            let is_first = asked.first.is_none();
+            asked.first.get_or_insert((reason, now));
+            is_first
+        });
+        if is_first {
+            tracing::info!(%reason, "stopping");
+        }
+    }
+
+    pub(crate) fn hear(&self, signal: Signal) {
+        self.begin_for(Reason::Signal(signal));
+        let now = Instant::now();
+        let is_second = self.asked.send_if_modified(|asked| {
+            asked.signals = asked.signals.saturating_add(1);
+            let is_second = asked.signals == 2;
+            if is_second {
+                asked.hurried = Some(now);
+            }
+            is_second
+        });
+        if is_second {
+            tracing::warn!(%signal, "a second signal: the time to finish is up");
+        }
+    }
+
+    pub(crate) fn times(&self) -> Times {
+        self.times
+    }
+
+    pub(crate) fn reason(&self) -> Option<Reason> {
+        self.asked.borrow().first.map(|(reason, _)| reason)
+    }
+
+    /// Resolves when work that is still there is dropped.
+    pub(crate) fn time_to_drop(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.clone().after_the_time_to_finish(self.times.count)
+    }
+
+    /// Resolves when the program ends, whatever is still there.
+    pub(crate) fn end(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.clone()
+            .after_the_time_to_finish(self.times.count + self.times.last)
+    }
+
+    async fn after_the_time_to_finish(self, more: Duration) {
+        let mut asked = self.asked.subscribe();
+        loop {
+            let up = self.time_to_finish_ends(&asked.borrow_and_update());
+            let wait = async {
+                match up {
+                    Some(up) => tokio::time::sleep_until(up + more).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = wait => return,
+                changed = asked.changed() => changed.expect("this holds a sender itself"),
+            }
+        }
+    }
+
+    fn time_to_finish_ends(&self, asked: &Asked) -> Option<Instant> {
+        let (_, began) = asked.first?;
+        let limit = began + self.times.finish;
+        Some(asked.hurried.map_or(limit, |hurried| hurried.min(limit)))
+    }
+}
+
+#[cfg(test)]
+impl Stop {
+    /// When the clock of the stop began.
+    pub(crate) fn began(&self) -> Option<Instant> {
+        self.asked.borrow().first.map(|(_, began)| began)
+    }
+}

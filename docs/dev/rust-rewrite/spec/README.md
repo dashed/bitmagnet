@@ -27,6 +27,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
+| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs. See [below](#how-a-program-starts-runs-and-ends) |
 
 ## What CI has to run
 
@@ -919,6 +920,40 @@ real crawler.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
+```
+
+## How a program starts, runs and ends
+
+The two DHT programs had a copy each of the same 680 lines: signals, an HTTP server, a metrics server and
+the order in which all of that ends. The copies had drifted apart. Now `bitmagnet-program` has it once,
+and a program brings only its start, its work and what has to be closed.
+
+`program_frame.spock` is the model of that crate. A step is something that happens to the program: time
+passes, a signal comes, the start or the work ends, a client begins a request. After each step the frame
+does all it can. These hold in all of the 227,952 states of `program`, with 3 signals, 2 closers and
+2 stops that the work asks for:
+
+- The first reason to stop starts the only clock. Nothing starts it again, and a second signal ends the
+  time to finish at once.
+- The work hears that its time is up before it is dropped, and has time in between to count what it leaves.
+- The HTTP server answers as long as the work runs. A client that does not end its request is dropped after
+  a part of the time, and that alone is no failure.
+- Nothing is closed while the work or a request still uses it. What was opened last is closed first, and
+  the metrics server ends after everything else.
+- The program ends within its limit. It says that all went well if that is true, and only then.
+
+Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
+`bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
+
+The `test` blocks run the real frame (`bitmagnet-program/src/drive.rs`). Its HTTP server has real sockets
+and clients. The clock stands still until a step moves it. What the driver plays is the rest: the start, the
+work, the closers and the metrics server do what a step says, and say when the frame calls or drops them.
+
+Two things are not in here. If the work blocks every thread of the process, no signal is heard and no time
+passes. And a start that blocks its own thread cannot be given up.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/program_frame.spock     # needs no database
 ```
 
 ## Comparing whole jobs with Go

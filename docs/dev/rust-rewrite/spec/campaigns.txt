@@ -64,6 +64,27 @@ model crawler_stages::driven_with_room_for_two                   ok in only 1 st
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 
+model program_frame::program                                              ok
+model program_frame::bug_never_runs_the_work                              invariant State::it_runs_the_work
+model program_frame::bug_misses_a_signal_during_the_start                 invariant State::hears_every_reason_to_stop
+model program_frame::bug_misses_the_second_signal                         invariant State::time_is_up_at_a_second_signal
+model program_frame::bug_takes_the_first_signal_for_a_second              invariant State::time_is_not_up_early
+model program_frame::bug_clock_starts_late                                invariant State::ends_in_time
+model program_frame::bug_only_a_signal_starts_the_clock                   invariant State::ends_in_time
+model program_frame::bug_starts_the_clock_again                           step_property State::the_clock_starts_once
+model program_frame::bug_time_is_up_before_a_stop                         invariant State::time_is_not_up_early
+model program_frame::bug_leaves_no_time_to_count                          invariant State::there_is_time_to_count
+model program_frame::bug_waits_for_the_work                               invariant State::the_work_is_dropped_in_time
+model program_frame::bug_waits_for_clients                                invariant State::a_client_holds_nothing_up_for_long
+model program_frame::bug_cuts_clients_at_once                             step_property State::a_client_has_time
+model program_frame::bug_closes_http_first                                invariant State::http_answers_while_the_work_runs
+model program_frame::bug_closes_beside_the_work                           invariant State::nothing_closes_beside_the_work
+model program_frame::bug_closes_in_order                                  invariant State::what_was_opened_last_closes_first
+model program_frame::bug_stops_metrics_first                              invariant State::metrics_go_last
+model program_frame::bug_waits_for_metrics                                invariant State::ends_in_time
+model program_frame::bug_says_clean_whatever_was_dropped                  invariant State::a_clean_report_is_true
+model program_frame::bug_fails_for_a_client                               invariant State::a_good_end_is_reported_as_clean
+
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
 model queue_ownership::bug_wrong_order_strands_a_job                      property State::every_job_settles
@@ -278,6 +299,12 @@ driver crawler_stages::before_the_real_crawler_asked_on_after_a_stop    diverges
 driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  diverges
 driver crawler_stages::before_the_real_crawler_was_dropped              diverges
 driver crawler_stages::before_the_real_crawler_waited_for_a_signal      diverges
+
+driver program_frame::frame                                               ok in 150 runs
+driver program_frame::frame_to_every_corner                               ok in 50 runs
+driver program_frame::bug_frame_misses_the_second_signal                  diverges
+driver program_frame::bug_frame_misses_a_signal_during_the_start          diverges
+driver program_frame::bug_frame_refuses_everything                        refused_enabled before its first step
 
 driver batch_queue::batch_worker                                  ok in 12 runs
 driver batch_queue::batch_worker_alone                            ok in 12 runs

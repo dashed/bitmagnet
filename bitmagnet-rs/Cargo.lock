@@ -1221,6 +1221,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-program"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bitmagnet-common",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "bitmagnet-proto"
 version = "0.1.0"
 dependencies = [
