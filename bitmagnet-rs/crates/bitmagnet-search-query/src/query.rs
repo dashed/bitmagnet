@@ -642,7 +642,7 @@ fn assemble_items(
             query_string_rank: row.query_string_rank,
         });
     }
-    items
+    Ok(items)
 }
 
 /// Lower a [`TorznabSearchParams`] to a [`SearchQuery`].
