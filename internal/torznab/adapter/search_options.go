@@ -56,98 +56,19 @@ func searchRequestToQueryOptions(r torznab.SearchRequest) ([]query.Option, error
 			query.OrderBy(order.Clauses(search.OrderDirectionDescending)...))
 	}
 
-	var catsCriteria []query.Criteria
+	categories := torznab.ChooseCategories(r.Cats)
 
-	for _, cat := range r.Cats {
-		var catCriteria []query.Criteria
-
-		switch {
-		case torznab.CategoryMovies.Has(cat):
-			if r.Type != torznab.FunctionMovie || torznab.CategoryMovies.ID == cat {
-				catCriteria = append(
-					catCriteria,
-					search.TorrentContentTypeOrNullCriteria(model.ContentTypeMovie),
-				)
-			}
-
-			switch cat {
-			case torznab.CategoryMoviesSD.ID:
-				catCriteria = append(
-					catCriteria,
-					search.VideoResolutionCriteria(model.VideoResolutionV480p),
-				)
-			case torznab.CategoryMoviesHD.ID:
-				catCriteria = append(catCriteria, search.VideoResolutionCriteria(
-					model.VideoResolutionV720p,
-					model.VideoResolutionV1080p,
-					model.VideoResolutionV1440p,
-					model.VideoResolutionV2160p,
-				))
-			case torznab.CategoryMoviesUHD.ID:
-				catCriteria = append(
-					catCriteria,
-					search.VideoResolutionCriteria(model.VideoResolutionV2160p),
-				)
-			case torznab.CategoryMovies3D.ID:
-				catCriteria = append(catCriteria, search.Video3DCriteria(
-					model.Video3DV3D,
-					model.Video3DV3DSBS,
-					model.Video3DV3DOU,
-				))
-			}
-		case torznab.CategoryTV.Has(cat):
-			if r.Type != torznab.FunctionTV || torznab.CategoryTV.ID == cat {
-				catCriteria = append(
-					catCriteria,
-					search.TorrentContentTypeOrNullCriteria(model.ContentTypeTvShow),
-				)
-			}
-
-			switch cat {
-			case torznab.CategoryTVSD.ID:
-				catCriteria = append(
-					catCriteria,
-					search.VideoResolutionCriteria(model.VideoResolutionV480p),
-				)
-			case torznab.CategoryTVHD.ID:
-				catCriteria = append(catCriteria, search.VideoResolutionCriteria(
-					model.VideoResolutionV720p,
-					model.VideoResolutionV1080p,
-					model.VideoResolutionV1440p,
-					model.VideoResolutionV2160p,
-				))
-			case torznab.CategoryTVUHD.ID:
-				catCriteria = append(
-					catCriteria,
-					search.VideoResolutionCriteria(model.VideoResolutionV2160p),
-				)
-			}
-		case torznab.CategoryXXX.Has(cat):
-			catCriteria = append(catCriteria, search.TorrentContentTypeOrNullCriteria(model.ContentTypeXxx))
-		case torznab.CategoryPC.Has(cat):
-			catCriteria = append(catCriteria,
-				search.TorrentContentTypeOrNullCriteria(model.ContentTypeSoftware, model.ContentTypeGame))
-		case torznab.CategoryAudioAudiobook.Has(cat):
-			catCriteria = append(catCriteria, search.TorrentContentTypeOrNullCriteria(model.ContentTypeAudiobook))
-		case torznab.CategoryAudio.Has(cat):
-			catCriteria = append(catCriteria, search.TorrentContentTypeOrNullCriteria(model.ContentTypeMusic))
-		case torznab.CategoryBooksComics.Has(cat):
-			catCriteria = append(catCriteria, search.TorrentContentTypeOrNullCriteria(model.ContentTypeComic))
-		case torznab.CategoryBooks.Has(cat):
-			options = append(options, query.Where(search.TorrentContentTypeOrNullCriteria(
-				model.ContentTypeEbook,
-				model.ContentTypeComic,
-				model.ContentTypeAudiobook,
-			)))
-		}
-
-		if len(catCriteria) > 0 {
-			catsCriteria = append(catsCriteria, query.And(catCriteria...))
-		}
+	catsCriteria := make([]query.Criteria, 0, len(categories.IDs))
+	for _, cat := range categories.IDs {
+		catsCriteria = append(catsCriteria, query.And(categoryCriteria(r.Type, cat)...))
 	}
 
-	if len(catsCriteria) > 0 {
+	switch {
+	case len(catsCriteria) > 0:
 		options = append(options, query.Where(query.Or(catsCriteria...)))
+	case !categories.Everything:
+		// No type is one of none, so this finds nothing. An empty Or would be no condition.
+		options = append(options, query.Where(search.TorrentContentTypeCriteria()))
 	}
 
 	if r.IMDBID.Valid {
@@ -191,6 +112,97 @@ func searchRequestToQueryOptions(r torznab.SearchRequest) ([]query.Option, error
 	}
 
 	return options, nil
+}
+
+// categoryCriteria is what makes a torrent one of an offered category. There is at least one
+// criterion for each, as none would let every torrent in.
+func categoryCriteria(function string, cat int) []query.Criteria {
+	var criteria []query.Criteria
+
+	switch {
+	case torznab.CategoryMovies.Has(cat):
+		if function != torznab.FunctionMovie || torznab.CategoryMovies.ID == cat {
+			criteria = append(
+				criteria,
+				search.TorrentContentTypeOrNullCriteria(model.ContentTypeMovie),
+			)
+		}
+
+		switch cat {
+		case torznab.CategoryMoviesSD.ID:
+			criteria = append(
+				criteria,
+				search.VideoResolutionCriteria(model.VideoResolutionV480p),
+			)
+		case torznab.CategoryMoviesHD.ID:
+			criteria = append(criteria, search.VideoResolutionCriteria(
+				model.VideoResolutionV720p,
+				model.VideoResolutionV1080p,
+				model.VideoResolutionV1440p,
+				model.VideoResolutionV2160p,
+			))
+		case torznab.CategoryMoviesUHD.ID:
+			criteria = append(
+				criteria,
+				search.VideoResolutionCriteria(model.VideoResolutionV2160p),
+			)
+		case torznab.CategoryMovies3D.ID:
+			criteria = append(criteria, search.Video3DCriteria(
+				model.Video3DV3D,
+				model.Video3DV3DSBS,
+				model.Video3DV3DOU,
+			))
+		}
+	case torznab.CategoryTV.Has(cat):
+		if function != torznab.FunctionTV || torznab.CategoryTV.ID == cat {
+			criteria = append(
+				criteria,
+				search.TorrentContentTypeOrNullCriteria(model.ContentTypeTvShow),
+			)
+		}
+
+		switch cat {
+		case torznab.CategoryTVSD.ID:
+			criteria = append(
+				criteria,
+				search.VideoResolutionCriteria(model.VideoResolutionV480p),
+			)
+		case torznab.CategoryTVHD.ID:
+			criteria = append(criteria, search.VideoResolutionCriteria(
+				model.VideoResolutionV720p,
+				model.VideoResolutionV1080p,
+				model.VideoResolutionV1440p,
+				model.VideoResolutionV2160p,
+			))
+		case torznab.CategoryTVUHD.ID:
+			criteria = append(
+				criteria,
+				search.VideoResolutionCriteria(model.VideoResolutionV2160p),
+			)
+		}
+	case torznab.CategoryXXX.Has(cat):
+		criteria = append(criteria, search.TorrentContentTypeOrNullCriteria(model.ContentTypeXxx))
+	case torznab.CategoryPC.Has(cat):
+		criteria = append(criteria,
+			search.TorrentContentTypeOrNullCriteria(model.ContentTypeSoftware, model.ContentTypeGame))
+	case torznab.CategoryAudioAudiobook.Has(cat):
+		criteria = append(criteria, search.TorrentContentTypeOrNullCriteria(model.ContentTypeAudiobook))
+	case torznab.CategoryAudio.Has(cat):
+		criteria = append(criteria, search.TorrentContentTypeOrNullCriteria(model.ContentTypeMusic))
+	case torznab.CategoryBooksComics.Has(cat):
+		criteria = append(criteria, search.TorrentContentTypeOrNullCriteria(model.ContentTypeComic))
+	case torznab.CategoryBooks.Has(cat):
+		criteria = append(criteria, search.TorrentContentTypeOrNullCriteria(
+			model.ContentTypeEbook,
+			model.ContentTypeComic,
+			model.ContentTypeAudiobook,
+		))
+	case torznab.CategoryOther.Has(cat):
+		// The category of a torrent whose type is not known.
+		criteria = append(criteria, search.TorrentContentTypeOrNullCriteria())
+	}
+
+	return criteria
 }
 
 // identifierContentType constrains an imdb/tmdb identifier lookup by content type

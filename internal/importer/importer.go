@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -53,6 +54,11 @@ type importer struct {
 
 var ErrImportClosed = errors.New("import closed")
 
+// ErrNoInfoHash refuses an item without a hash, or with one of zeros, which is the same here. All such
+// items would become one torrent, and no batch would ever process it again: a batch from the
+// beginning starts after the hash of zeros.
+var ErrNoInfoHash = errors.New("an item has no info hash")
+
 func (i importer) New(ctx context.Context, info Info) ActiveImport {
 	// database/sql can read a query's context after the query. The caller's may be in use again by
 	// then: gin recycles the ones it gives to handlers.
@@ -78,7 +84,7 @@ func (i importer) New(ctx context.Context, info Info) ActiveImport {
 // ActiveImport is one stream of items, which it saves in groups. When Close returns, every item
 // that Import took is saved, or is in the ImportErrors that Close and Err return.
 type ActiveImport interface {
-	// Import takes all the items, or none of them once the import is closed.
+	// Import takes all the items, or none of them if one has no hash or the import is closed.
 	Import(items ...Item) error
 	Closed() bool
 	// Close saves the last group. It can be called again, and also runs when the context ends.
@@ -278,6 +284,10 @@ func (i *activeImport) Import(items ...Item) error {
 
 	if i.stopped {
 		return ErrImportClosed
+	}
+
+	if slices.ContainsFunc(items, func(item Item) bool { return item.InfoHash.IsZero() }) {
+		return ErrNoInfoHash
 	}
 
 	for _, item := range items {

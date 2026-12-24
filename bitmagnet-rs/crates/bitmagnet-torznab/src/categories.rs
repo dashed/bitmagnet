@@ -2,29 +2,29 @@
 
 use crate::response::{Category, Subcategory};
 
-pub const CATEGORY_MOVIES: i32 = 2000;
-pub const CATEGORY_MOVIES_SD: i32 = 2030;
-pub const CATEGORY_MOVIES_HD: i32 = 2040;
-pub const CATEGORY_MOVIES_UHD: i32 = 2045;
-pub const CATEGORY_MOVIES_3D: i32 = 2060;
-pub const CATEGORY_AUDIO: i32 = 3000;
-pub const CATEGORY_AUDIO_AUDIOBOOK: i32 = 3030;
-pub const CATEGORY_PC: i32 = 4000;
-pub const CATEGORY_PC_GAMES: i32 = 4050;
-pub const CATEGORY_TV: i32 = 5000;
-pub const CATEGORY_TV_SD: i32 = 5030;
-pub const CATEGORY_TV_HD: i32 = 5040;
-pub const CATEGORY_TV_UHD: i32 = 5045;
-pub const CATEGORY_XXX: i32 = 6000;
-pub const CATEGORY_XXX_OTHER: i32 = 6070;
-pub const CATEGORY_BOOKS: i32 = 7000;
-pub const CATEGORY_BOOKS_EBOOK: i32 = 7020;
-pub const CATEGORY_BOOKS_COMICS: i32 = 7030;
-pub const CATEGORY_OTHER: i32 = 8000;
+pub(crate) const CATEGORY_MOVIES: i32 = 2000;
+pub(crate) const CATEGORY_MOVIES_SD: i32 = 2030;
+pub(crate) const CATEGORY_MOVIES_HD: i32 = 2040;
+pub(crate) const CATEGORY_MOVIES_UHD: i32 = 2045;
+pub(crate) const CATEGORY_MOVIES_3D: i32 = 2060;
+pub(crate) const CATEGORY_AUDIO: i32 = 3000;
+pub(crate) const CATEGORY_AUDIO_AUDIOBOOK: i32 = 3030;
+pub(crate) const CATEGORY_PC: i32 = 4000;
+pub(crate) const CATEGORY_PC_GAMES: i32 = 4050;
+pub(crate) const CATEGORY_TV: i32 = 5000;
+pub(crate) const CATEGORY_TV_SD: i32 = 5030;
+pub(crate) const CATEGORY_TV_HD: i32 = 5040;
+pub(crate) const CATEGORY_TV_UHD: i32 = 5045;
+pub(crate) const CATEGORY_XXX: i32 = 6000;
+pub(crate) const CATEGORY_XXX_OTHER: i32 = 6070;
+pub(crate) const CATEGORY_BOOKS: i32 = 7000;
+pub(crate) const CATEGORY_BOOKS_EBOOK: i32 = 7020;
+pub(crate) const CATEGORY_BOOKS_COMICS: i32 = 7030;
+pub(crate) const CATEGORY_OTHER: i32 = 8000;
 
 /// Returns a fresh category value for a known Torznab category ID.
 #[must_use]
-pub fn category_by_id(id: i32) -> Option<Category> {
+pub(crate) fn category_by_id(id: i32) -> Option<Category> {
     match id {
         CATEGORY_MOVIES => Some(movies()),
         CATEGORY_MOVIES_SD => Some(leaf(CATEGORY_MOVIES_SD, "Movies/SD")),
@@ -51,8 +51,49 @@ pub fn category_by_id(id: i32) -> Option<Category> {
 
 /// Returns the caps category tree in Go's `TopLevelCategories` order.
 #[must_use]
-pub fn top_level_categories() -> Vec<Category> {
+pub(crate) fn top_level_categories() -> Vec<Category> {
     vec![movies(), audio(), pc(), tv(), xxx(), books(), other()]
+}
+
+/// What the categories of a request ask for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CategoryChoice {
+    Everything,
+    /// A torrent in one of these. There is at least one, and the server offers each of them.
+    These(Vec<i32>),
+    Nothing,
+}
+
+/// Decides which categories a request is about. It is the only place that does.
+///
+/// 1. Categories that the server offers: those. Others next to them change nothing.
+/// 2. Only others, and some lie under a main category that it offers: these main categories. So 5070,
+///    anime, finds what 5000, TV, finds.
+/// 3. Only others, and no main category for them: nothing. Everything would be the wrong answer to a
+///    client that asks for games of a console.
+/// 4. No category at all: everything.
+#[must_use]
+pub(crate) fn choose_categories(requested: &[i32]) -> CategoryChoice {
+    if requested.is_empty() {
+        return CategoryChoice::Everything;
+    }
+    let offers = top_level_categories();
+    let mut offered = Vec::new();
+    let mut main = Vec::new();
+    for &id in requested {
+        if offers.iter().any(|category| category.has(id)) {
+            offered.push(id);
+        }
+        let above = id / 1000 * 1000;
+        if offers.iter().any(|category| category.id == above) && !main.contains(&above) {
+            main.push(above);
+        }
+    }
+    match (offered.is_empty(), main.is_empty()) {
+        (false, _) => CategoryChoice::These(offered),
+        (true, false) => CategoryChoice::These(main),
+        (true, true) => CategoryChoice::Nothing,
+    }
 }
 
 fn category(id: i32, name: &str, subcat: Vec<Subcategory>) -> Category {
@@ -162,6 +203,35 @@ mod tests {
                 (CATEGORY_OTHER, "Other", 0),
             ]
         );
+    }
+
+    /// The same cases as Go's `TestChooseCategories`.
+    #[test]
+    fn categories_are_chosen_as_in_go() {
+        use CategoryChoice::{Everything, Nothing, These};
+
+        for (requested, want) in [
+            (vec![], Everything),
+            (vec![2000], These(vec![2000])),
+            (vec![2000, 7000], These(vec![2000, 7000])),
+            (vec![8000], These(vec![8000])),
+            // Others next to one that is offered change nothing.
+            (vec![2040, 2070], These(vec![2040])),
+            (vec![1000, 2000, 5070], These(vec![2000])),
+            // Only others: the main category, once.
+            (vec![5070], These(vec![5000])),
+            (vec![5070, 5080, 2010], These(vec![5000, 2000])),
+            (vec![1000, 5070], These(vec![5000])),
+            (vec![8010], These(vec![8000])),
+            // No main category either.
+            (vec![1000], Nothing),
+            (vec![0], Nothing),
+            (vec![-1], Nothing),
+            (vec![-2000], Nothing),
+            (vec![9000, 100_000, 102_000], Nothing),
+        ] {
+            assert_eq!(choose_categories(&requested), want, "{requested:?}");
+        }
     }
 
     #[test]

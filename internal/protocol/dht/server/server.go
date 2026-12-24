@@ -11,6 +11,7 @@ import (
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/responder"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 )
@@ -107,9 +108,7 @@ func (s *server) read(ctx context.Context) {
 			continue
 		}
 
-		var msg dht.Msg
-
-		err = bencode.Unmarshal(buffer[:n], &msg)
+		msg, err := unmarshalMsg(buffer[:n])
 		if err != nil {
 			s.logger.Debugw("could not unmarshal packet data", "error", err)
 			continue
@@ -127,6 +126,18 @@ func (s *server) read(ctx context.Context) {
 			go s.handleResponse(recvMsg)
 		}
 	}
+}
+
+func unmarshalMsg(packet []byte) (msg dht.Msg, err error) {
+	defer untrusted.Recover(&err)
+
+	if err = untrusted.Check(packet); err != nil {
+		return msg, err
+	}
+
+	err = bencode.Unmarshal(packet, &msg)
+
+	return msg, err
 }
 
 func (s *server) handleQuery(ctx context.Context, msg dht.RecvMsg) {

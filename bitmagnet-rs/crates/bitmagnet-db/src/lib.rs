@@ -48,7 +48,7 @@ pub use goose::{
     GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
 };
 pub use pool::{connect, ping};
-pub use reader::Reader;
+pub use reader::{Reader, Snapshot};
 pub use stream::{
     read_torrents_with_files, stream_changed_torrents, stream_torrents_for_index,
     stream_torrents_for_index_info_hashes, stream_torrents_with_files, TorrentForIndex,
