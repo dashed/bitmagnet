@@ -1,2 +1,3 @@
 # CRATE of bitmagnet-rs     FOLDER here with its translation and its proofs
+bitmagnet-batch-plan        BatchPlan
 bitmagnet-routing-tree      RoutingTree
