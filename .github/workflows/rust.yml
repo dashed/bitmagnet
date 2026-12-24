@@ -1181,7 +1181,7 @@ jobs:
       # sslmode=disable: the alpine PG service speaks plaintext on localhost, and
       # goose (lib/pq) otherwise defaults to sslmode=require.
       BITMAGNET_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
-      BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
+      BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_queue_test?sslmode=disable
       BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PROCESSOR_WRITER_LOAD_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_writer_gate?sslmode=disable
@@ -1217,6 +1217,7 @@ jobs:
             -v ON_ERROR_STOP=1 \
             -c 'CREATE DATABASE bitmagnet_writer_gate' \
             -c 'CREATE DATABASE bitmagnet_processor_writer_load_test' \
+            -c 'CREATE DATABASE bitmagnet_queue_test' \
             -c 'CREATE DATABASE bitmagnet_graphql_mutation_test' \
             -c 'CREATE DATABASE bitmagnet_graphql_queue_mutation_test' \
             -c 'CREATE DATABASE bitmagnet_graphql_torrent_delete_test' \
@@ -1225,6 +1226,8 @@ jobs:
             "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL" up
           "$(go env GOPATH)/bin/goose" -dir migrations postgres \
             "$BITMAGNET_PROCESSOR_TEST_DATABASE_URL" up
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+            "$BITMAGNET_QUEUE_TEST_DATABASE_URL" up
           "$(go env GOPATH)/bin/goose" -dir migrations postgres \
             "$BITMAGNET_GRAPHQL_MUTATION_TEST_ADMIN_DATABASE_URL" up
           "$(go env GOPATH)/bin/goose" -dir migrations postgres \
@@ -1254,11 +1257,50 @@ jobs:
           echo "$RUNNER_TEMP/$Z3/bin" >> "$GITHUB_PATH"
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
-        id: ready
         working-directory: ${{ github.workspace }}
         run: |
           docs/dev/rust-rewrite/spec/campaigns_test.py
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      # All of it now, because steps below run side by side: Cargo would wait for the other's lock, and
+      # that would count against the time limits of the tests. Each package on its own, as below, because
+      # Cargo joins the features of those that it builds together.
+      - name: Compile all tests
+        id: ready
+        run: |
+          cargo test --no-run -p bitmagnet-queue --test batch_selection_pg --test queue_pg --test ensure_job
+          cargo test --no-run -p bitmagnet-db
+          cargo test --no-run -p bitmagnet-dht-crawler --test pipeline_pg --test save_pg
+          cargo test --no-run -p bitmagnet-processor --test persist_pg --test writer_load_pg --test worker_pg --test batch_cleanup_pg
+          cargo test --no-run -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded
+          cargo test --no-run -p bitmagnet-live-parity --test job_parity --test cleanup_parity --test feed_parity
+          cargo test --no-run -p bitmagnet-torznab --lib --test parity_pg
+          cargo test --no-run -p bitmagnet-graphql --test torrent_files_pg --test queue_jobs_pg --test torrent_tag_mutations_pg --test queue_mutations_pg --test torrent_delete_mutations_pg --test torrent_reprocess_mutations_pg --test metrics_pg --test full_reader_pg
+          cd ..
+          CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest
+          CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/feedoracle" ./internal/torznab
+          CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/crawlerrows" ./internal/dhtcrawler
+          go test -tags integration -c -o "$RUNNER_TEMP/cleanuporacle" ./internal/queue/server
+          # This runs `true` instead of the tests.
+          go test -tags integration -exec true ./internal/parity ./internal/gql/gqlmodel ./internal/database/dao ./internal/queue/manager ./internal/blocking ./internal/gql/resolvers ./internal/database/search ./internal/torznab
+      # This step and the next run in the background. Nothing else may use their databases until the step
+      # that waits for them: this one empties the processor's, and the next makes its own.
+      - name: Run the worker's tests on PostgreSQL
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        background: true
+        run: |
+          set +e; trap 'failed=1' ERR
+          cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
+          cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
+          cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
+          cargo test -p bitmagnet-processor --test batch_cleanup_pg -- --ignored
+          cargo test --no-fail-fast -p bitmagnet-commit-trace --test observer_pg --test recorded -- --include-ignored --test-threads=1
+          exit "${failed:-0}"
+      - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        background: true
+        run: |
+          BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
+            cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
       - name: Run process_torrent_batch PostgreSQL differential
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
@@ -1284,50 +1326,29 @@ jobs:
           cargo test -p bitmagnet-dht-crawler --test pipeline_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test queue_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test ensure_job -- --ignored --test-threads=1
-          cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
-          cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
-          cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
-          cargo test -p bitmagnet-processor --test batch_cleanup_pg -- --ignored
-          cargo test --no-fail-fast -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded -- --include-ignored --test-threads=1
+          cargo test --no-fail-fast -p bitmagnet-commit-trace --test reader -- --include-ignored --test-threads=1
           exit "${failed:-0}"
       - name: Save batches with the Rust crawler, and compare their rows with those of Go's
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        env:
-          CGO_ENABLED: "0"
         run: |
-          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/crawlerrows" ./internal/dhtcrawler)
           BITMAGNET_CRAWLER_ROWS_GO="$RUNNER_TEMP/crawlerrows" \
             cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored --test-threads=1
-      - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        env:
-          CGO_ENABLED: "0"
-        run: |
-          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest)
-          BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
-            cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
       # Go's cleaner and the Rust worker's sweep the same generated jobs.
       - name: Compare the cleanup of finished jobs with Go
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
-          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/cleanuporacle" ./internal/queue/server)
           BITMAGNET_CLEANUP_ORACLE="$RUNNER_TEMP/cleanuporacle" \
             cargo test -p bitmagnet-live-parity --test cleanup_parity -- --ignored --nocapture
       - name: Send generated requests to the Torznab feeds of Go and Rust, and compare the answers
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        env:
-          CGO_ENABLED: "0"
         run: |
-          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/feedoracle" ./internal/torznab)
           BITMAGNET_FEED_ORACLE="$RUNNER_TEMP/feedoracle" \
             cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored --nocapture
           cargo test -p bitmagnet-torznab --lib xml:: -- --nocapture
-      - name: Check the Spock models, and the worker's recorded runs against them
+      - name: Check the Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
-        run: |
-          docs/dev/rust-rewrite/spec/campaigns.py models
-          docs/dev/rust-rewrite/spec/campaigns.py traces
+        run: docs/dev/rust-rewrite/spec/campaigns.py models
       - name: Run GraphQL PostgreSQL read parity
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
@@ -1603,6 +1624,13 @@ jobs:
             --ignored --exact real_pg_router_matches_go_goldens_without_mutation \
             a_torrent_is_in_one_of_the_categories_that_are_asked_for \
             --test-threads=1
+      # It fails if one of them did.
+      - name: Wait for the steps in the background
+        wait-all: true
+      - name: Check the worker's recorded runs against the Spock models
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py traces
       # A step above can pass although a model, a driver or a generated campaign is gone from it.
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}

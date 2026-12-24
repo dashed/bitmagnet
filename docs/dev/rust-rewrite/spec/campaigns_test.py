@@ -119,7 +119,8 @@ def verdict(reports, wanted=LIST):
         saved, broken = campaigns.collect(results())
         (kept / "all.json").write_text(json.dumps({"results": saved, "broken": broken}))
         if reports["ephyra"] is not None:
-            (kept / "ephyra.jsonl").write_text(reports["ephyra"])
+            (kept / "ephyra").mkdir()
+            (kept / "ephyra" / "worker_pg.jsonl").write_text(reports["ephyra"])
         (kept / "tests" / "worker_pg.txt").write_text(reports["worker_pg"])
         with (mock.patch.object(campaigns, "LIST", listed),
               contextlib.redirect_stdout(io.StringIO()) as printed):
@@ -538,6 +539,19 @@ class TestBinaries(unittest.TestCase):
         ]:
             with self.subTest(prints):
                 self.assertEqual(self.ran(name, prints, code), want)
+
+    def test_each_binary_has_a_file_for_ephyra(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            for name in "worker_pg-7646659738e172a8", "job_parity-0123456789abcdef":
+                binary = Path(scratch) / name
+                binary.write_text("#!/bin/sh\necho $0 >> $EPHYRA_REPORT_JSON\n")
+                binary.chmod(0o755)
+                subprocess.run([campaigns.SPEC / "ran.sh", binary], check=True,
+                               env=os.environ | {"CAMPAIGNS": scratch})
+            self.assertEqual(
+                {file.name: len(file.read_text().splitlines())
+                 for file in Path(scratch).glob("ephyra/*")},
+                {"worker_pg.jsonl": 1, "job_parity.jsonl": 1})
 
 
 if __name__ == "__main__":
