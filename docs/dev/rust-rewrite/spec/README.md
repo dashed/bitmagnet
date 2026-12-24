@@ -339,8 +339,9 @@ time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
 Whoever changes a torrent needs a job that reads it afterwards. The queue takes no second active job
 with the same fingerprint, and an insert that skips the conflict is not enough: the job that is there
 may be running, and have read the torrent before the change. `ensure_process_torrent_jobs` of
-migration 38 is for all of them, and `ensure_jobs_after_commit` in `bitmagnet-queue` calls it. It runs
-in the transaction that makes the change:
+migration 38 is for all of them. In Rust `ensure_jobs_after_commit` in `bitmagnet-queue` calls it, and
+in Go `EnsureJobsAfterCommit` in `internal/queue`, which the crawler and the importer use. It runs in
+the transaction that makes the change:
 
 1. Insert the job. If the queue takes it, that is all.
 2. Otherwise look at the job and its copies. If one waits, lock its row until the commit. No worker
@@ -362,9 +363,10 @@ and claims number 2 during a look gets the caller to add number 3.
 For each step that `spock test` picks, `drive-ensure-job.sh` has the real code take it, on a copy of
 the migrated database:
 
-- **The transactions** call `ensure_jobs_after_commit`. A trigger in the copy holds each after every
-  insert, whether the queue took the job or not, so a job can end or be claimed between two
-  statements. One transaction hands in its jobs in the opposite order.
+- **The transactions** call `ensure_jobs_after_commit`, or Go's `EnsureJobsAfterCommit` in a process of
+  its own (`real_ensure_job_called_by_go`, `real_ensure_job_for_each_torrent_called_by_go`). A trigger
+  in the copy holds each after every insert, whether the queue took the job or not, so a job can end
+  or be claimed between two statements. One transaction hands in its jobs in the opposite order.
 - **The jobs** are claimed and settled by the Rust queue, or by Go's real queue server in a process
   of its own (`real_ensure_job_beside_go`). The handler does nothing until a step ends it.
 

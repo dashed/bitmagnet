@@ -278,6 +278,8 @@ driver batch_queue::known_limit_a_running_job_is_enough_for_real  invariant(Stat
 driver ensure_job::real_ensure_job                             ok in 60 runs
 driver ensure_job::real_ensure_job_for_each_torrent            ok in 60 runs
 driver ensure_job::real_ensure_job_beside_go                   ok in 60 runs
+driver ensure_job::real_ensure_job_called_by_go                ok in 60 runs
+driver ensure_job::real_ensure_job_for_each_torrent_called_by_go  ok in 60 runs
 driver ensure_job::bug_real_ensure_job_only_inserts            diverges
 driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  diverges
 driver ensure_job::bug_real_ensure_job_does_nothing            diverges before its first step
