@@ -9,6 +9,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -122,7 +124,7 @@ def verdict(reports, wanted=LIST):
             (kept / "ephyra").mkdir()
             (kept / "ephyra" / "worker_pg.jsonl").write_text(reports["ephyra"])
         (kept / "tests" / "worker_pg.txt").write_text(reports["worker_pg"])
-        with (mock.patch.object(campaigns, "LIST", listed),
+        with (mock.patch.multiple(campaigns, LIST=listed, of_no_job=lambda: []),
               contextlib.redirect_stdout(io.StringIO()) as printed):
             code = campaigns.verdict("job", kept)
         return code, printed.getvalue()
@@ -357,6 +359,37 @@ esac
         self.assertIn("no `test` block starts drive-b.sh; ", broken[0])
         self.assertIn("s.spock --test b --json` gave no report (exit 150)", broken[0])
 
+    def test_few_drivers_run_at_once_if_they_depend_on_real_time(self):
+        for script in campaigns.REAL_TIME:
+            self.assertTrue((campaigns.SPEC / script).exists(), script)
+        entries = ["drive-go-queue.sh", "drive-queue-worker.sh", "drive-a.sh", "drive-b.sh"]
+        listed = [{"spec": "s.spock", "name": f"n{number}", "entry": entries[number % 4]}
+                  for number in range(24)]
+        passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
+        running, most, lock = set(), {}, threading.Lock()
+
+        def run(_, command, *rest, **__):
+            if "--list" in rest:
+                return json.dumps(listed)
+            name = rest[2]
+            kind = Path(entries[int(name[1:]) % 4]).name in campaigns.REAL_TIME
+            with lock:
+                running.add((kind, name))
+                most[kind] = max(most.get(kind, 0), sum(k == kind for k, _ in running))
+                most["all"] = max(most.get("all", 0), len(running))
+            time.sleep(0.02)
+            with lock:
+                running.remove((kind, name))
+            return json.dumps([passes | {"name": name}])
+
+        with (tempfile.TemporaryDirectory() as scratch,
+              mock.patch.multiple(campaigns, SPEC=Path(scratch), run=run, version=lambda _: ()),
+              mock.patch.object(os, "sched_getaffinity", lambda _: range(8))):
+            results, broken = campaigns.collect(campaigns.drivers())
+        self.assertEqual(broken, [])
+        self.assertEqual([name for name, *_ in results], [f"driver s::n{n}" for n in range(24)])
+        self.assertEqual((most[True], most["all"]), (campaigns.REAL_TIME_AT_ONCE, 8))
+
     def test_a_job_runs_its_own_drivers_and_those_of_nobody(self):
         listed = [{"spec": "s.spock", "name": name, "entry": "drive-a.sh"} for name in "abc"]
         passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
@@ -378,6 +411,23 @@ esac
                     results, _ = campaigns.collect(campaigns.drivers())
                 self.assertEqual([name for name, *_ in results[1:]],
                                  [f"driver s::{name}" for name in ran])
+
+    def test_each_section_belongs_to_a_job_that_compares_it(self):
+        self.assertEqual(campaigns.of_no_job(), [])
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            (scratch / "rust.yml").write_text(
+                "jobs:\n  one:\n    steps:\n      - run: spec/campaigns.py verdict\n"
+                "  two:\n    steps:\n      - run: spec/campaigns.py start x\n")
+            (scratch / "list").write_text(
+                "[one]\nmodel a::a  ok\n[two]\nmodel b::b  ok\n[three]\nmodel c::c  ok\n")
+            with mock.patch.multiple(campaigns, WORKFLOWS=scratch, LIST=scratch / "list"):
+                self.assertEqual(campaigns.of_no_job(), ["two", "three"])
+                printed = io.StringIO()
+                with contextlib.redirect_stdout(printed):
+                    code = campaigns.verdict("one", scratch)
+        self.assertEqual(code, 2)
+        self.assertIn("NO VERDICT  [three] in list: no job of this name", printed.getvalue())
 
     def test_a_job_may_come_more_than_once(self):
         first, second = "generated worker_loop  passed 60 tests", "model a::b  ok"

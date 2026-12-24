@@ -94,8 +94,8 @@ defaults:
   run:
     working-directory: bitmagnet-rs
 
-# The two jobs that take longest, drive-pg and test-pg, go on after a step that failed, so that one
-# run shows everything that is wrong. If several fail, begin with the first: a later one can fail
+# The jobs that take longest, drive-pg, stores-pg and test-pg, go on after a step that failed, so that
+# one run shows everything that is wrong. If several fail, begin with the first: a later one can fail
 # because of what that one left in the database.
 #
 # All caches together get 10 GB, and the oldest go first. Only the main line saves any, because
@@ -549,6 +549,7 @@ jobs:
       - cargo-deny
       - test-pg
       - drive-pg
+      - stores-pg
       - search-service-pg
       - every-test-ran
     runs-on: ubuntu-latest
@@ -986,7 +987,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
-      # The drivers copy these two, and the followers' tests empty the second.
+      # The drivers only copy these.
       BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
@@ -1021,12 +1022,21 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
-        id: ready
         working-directory: ${{ github.workspace }}
         run: |
-          npm install --global --ignore-scripts everystate@0.4.6
           npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      # What the drivers start. Some of them depend on real time, and a compiler takes all processors.
+      - name: Compile the drivers
+        id: ready
+        run: |
+          cargo test --no-run -p bitmagnet-processor --test batch_drive --test delete_drive --test queue_worker_drive --test stale_drive --test worker_pg
+          cargo test --no-run -p bitmagnet-queue --test ensure_job --test cleanup_drive
+          cargo test --no-run -p bitmagnet-dht-crawler --lib --test save_pg
+          cargo test --no-run -p bitmagnet-stage-ledger --lib
+          cargo test --no-run -p bitmagnet-search --test follow_drive
+          cargo test --no-run -p bitmagnet-parquet --test publish_drive
+          cargo test --no-run -p bitmagnet-torznab --test feed_drive
       - name: Run the Go importer's PostgreSQL tests
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
@@ -1042,6 +1052,80 @@ jobs:
           go test -tags integration -count=1 ./internal/queue ./internal/queue/server \
             ./internal/processor/batch/queue ./internal/dhtcrawler
           docs/dev/rust-rewrite/spec/campaigns.py drivers
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py verdict
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-drive-pg
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  stores-pg:
+    name: live-PG stores (the search index followers and the Parquet store)
+    runs-on: ubuntu-latest
+    # A test that hangs would hold it for 6 hours.
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      # follow_pg empties the first, and publish_pg copies the second.
+      BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
+      BITMAGNET_PARQUET_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_parquet_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The last step compares campaigns.txt with the base of a pull request.
+          fetch-depth: 2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
+      - name: Apply goose migrations (the Go schema is the source of truth)
+        working-directory: ${{ github.workspace }}
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          psql -X "$POSTGRES_DSN" -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE bitmagnet_search_follow_test' \
+            -c 'CREATE DATABASE bitmagnet_parquet_test'
+          for database in "$BITMAGNET_SEARCH_TEST_DATABASE_URL" "$BITMAGNET_PARQUET_TEST_DATABASE_URL"; do
+            "$(go env GOPATH)/bin/goose" -dir migrations postgres "$database" up
+          done
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          # That job needs the same dependencies, and saves them.
+          shared-key: drive-pg
+          save-if: false
+      # From here on, a test binary in which no test runs fails its step.
+      - name: Start the record of what runs
+        id: ready
+        working-directory: ${{ github.workspace }}
+        run: |
+          npm install --global --ignore-scripts everystate@0.4.6
+          docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       # follow_pg empties its database, runs the real backfills, and asks everystate
       # whether the model allows each run of the loop.
       - name: Run the search index followers on PostgreSQL
@@ -1076,7 +1160,7 @@ jobs:
       - name: Keep the record for every-test-ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ran-drive-pg
+          name: ran-stores-pg
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true
@@ -1741,6 +1825,7 @@ jobs:
       - live-go-parity
       - lean
       - drive-pg
+      - stores-pg
       - test-pg
       - docker-filesearch
     # A pull request that can't change the image skips that job, and the test in it.
