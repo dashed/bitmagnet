@@ -2419,6 +2419,7 @@ async fn claim_locks(pool: &PgPool) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM pg_locks \
          WHERE relation = 'queue_jobs'::regclass \
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
            AND mode IN ('RowShareLock', 'RowExclusiveLock') AND granted",
     )
     .fetch_one(pool)
@@ -2726,7 +2727,7 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> Vec<String> {
 }
 
 /// Sessions of the test database inside a transaction, and advisory locks
-/// held or awaited, other than the session asking.
+/// held or awaited in it, other than the session asking.
 async fn open_transactions_and_advisory_locks(pool: &PgPool) -> (i64, i64) {
     sqlx::query_as(
         "SELECT \
@@ -2734,7 +2735,8 @@ async fn open_transactions_and_advisory_locks(pool: &PgPool) -> (i64, i64) {
             WHERE datname = current_database() AND pid <> pg_backend_pid() \
               AND state LIKE 'idle in transaction%'), \
            (SELECT count(*) FROM pg_locks \
-            WHERE locktype = 'advisory' AND pid <> pg_backend_pid())",
+            WHERE locktype = 'advisory' AND pid <> pg_backend_pid() \
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
     )
     .fetch_one(pool)
     .await
