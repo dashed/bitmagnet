@@ -383,6 +383,13 @@ jobs:
           tags: bitmagnet-filesearch:ci
           cache-from: type=gha,scope=filesearch
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=filesearch' || '' }}
+      - name: Start each program of the image
+        run: |
+          for program in bitmagnet-filesearch bitmagnet-parquet bitmagnet-parity; do
+            docker run --rm --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges --entrypoint "/usr/local/bin/$program" \
+              bitmagnet-filesearch:ci --help | grep -F "Usage: $program"
+          done
       # Only this image has a bitmagnet-parquet that merges with DuckDB.
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: arduino/setup-protoc@v3
@@ -394,7 +401,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - name: Start the record of what runs
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      - name: Fold and merge segments in small containers
+      - name: Fold and merge segments in small containers, and ask the search server
         env:
           RUSTUP_TOOLCHAIN: "1.99.1"
           BITMAGNET_FILESEARCH_IMAGE: bitmagnet-filesearch:ci
