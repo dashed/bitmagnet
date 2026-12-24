@@ -1117,20 +1117,24 @@ fn full_crawler() -> Crawler {
 fn a_stop_with_full_queues_and_a_slow_database_ends_in_time() {
     let mut crawler = full_crawler();
     let started = std::time::Instant::now();
-    crawler.takes("stop", json!([]));
+    assert!(crawler.step("stop", &[]));
     let mut seconds = 0;
-    while crawler.exit.is_none() {
+    loop {
+        // The clock moves on when no stage has anything left to do.
+        let a_second = tokio::time::sleep(Duration::from_secs(1));
+        crawler.runtime.block_on(a_second);
+        if crawler.supervisor.as_ref().unwrap().is_finished() {
+            break;
+        }
         assert!(seconds < 15, "{}", crawler.state()["over"]);
         crawler.looked_up(true);
         crawler.wrote("SaveTorrent", "Saved");
         crawler.wrote("SaveSource", "Saved");
-        crawler.pass_time(Duration::from_secs(1));
         seconds += 1;
     }
-    println!(
-        "the stop took {seconds} s, and {:?} by the clock on the wall",
-        started.elapsed()
-    );
+    let computed = started.elapsed();
+    crawler.settle();
+    println!("the stop took {seconds} s, and {computed:?} of computing");
     assert_eq!(seconds, 4);
     // Whatever peers and nodes have given is saved.
     assert_eq!(
