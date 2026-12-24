@@ -80,7 +80,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
-| What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock` | `drive-crawler-save.sh`, `save_pg/` | `campaigns.py drivers`, `cargo test --test save_pg` |
+| What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
@@ -414,9 +414,18 @@ What is saved is read over other connections. Four `bug_` tests must fail: a cra
 to an active job, one that saves nothing, and one each that takes a missing reply for success and success
 for a missing reply.
 
+Two generated campaigns are beside it. In `crawler_saves` two crawlers, two workers and others who ask
+for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies and
+kills. At the end the last change of each torrent must have been read. `crawler_rows` gives generated
+info dictionaries to the crawlers in Go and in Rust, and compares all rows that they write.
+
 ```sh
 export BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=...   # migrated, and used by nothing else
 spock test docs/dev/rust-rewrite/spec/crawler_save.spock
+
+go test -tags integration -c -o /tmp/crawlerrows ./internal/dhtcrawler
+cd bitmagnet-rs
+BITMAGNET_CRAWLER_ROWS_GO=/tmp/crawlerrows cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored
 ```
 
 ## One loop for the queue workers

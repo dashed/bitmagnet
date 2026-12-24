@@ -1062,13 +1062,19 @@ jobs:
         run: |
           cargo test -p bitmagnet-db -- --ignored
           cargo test -p bitmagnet-dht-crawler --test pipeline_pg -- --ignored --test-threads=1
-          cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test queue_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test ensure_job -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded -- --include-ignored --test-threads=1
+      - name: Save batches with the Rust crawler, and compare their rows with those of Go's
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/crawlerrows" ./internal/dhtcrawler)
+          BITMAGNET_CRAWLER_ROWS_GO="$RUNNER_TEMP/crawlerrows" \
+            cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored --test-threads=1
       - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
         env:
           CGO_ENABLED: "0"

@@ -1,0 +1,394 @@
+//! The rows of a batch are those that Go's crawler writes.
+//!
+//! Both get the same generated info dictionaries, each with a database of its own,
+//! and all their rows are compared. Times are only compared for being there, and
+//! the packed list of files after unpacking, as the two compress differently.
+//! `TestPersistRows` in `internal/dhtcrawler` is the Go part. The variable
+//! `BITMAGNET_CRAWLER_ROWS_GO` names its compiled tests.
+
+use std::fmt::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::Duration;
+
+use bitmagnet_model::deserialize_files;
+use ephyra::prelude::*;
+use ephyra::{gens, TestResult};
+use serde_json::{json, Value};
+use sqlx::{AssertSqlSafe, ConnectOptions as _, Row as _};
+
+use super::commit_proxy::Fate;
+use super::crawler::{hashes, request, Answer, Crawler, Stop, FILES};
+use super::database::{Database, STAGES};
+
+const GO: &str = "BITMAGNET_CRAWLER_ROWS_GO";
+
+#[derive(Debug, Clone, PartialEq)]
+enum Content {
+    /// One file, which has the torrent's name.
+    Single(u64),
+    /// Paths of one or two names.
+    Files(Vec<(Vec<String>, u64)>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Info {
+    name: String,
+    /// The key `name.utf-8`.
+    other_name: Option<String>,
+    content: Content,
+    is_private: Option<bool>,
+    /// As in version 2 (BEP 52), without the keys of version 1.
+    is_v2: bool,
+    /// The torrent is there already, with another name and without its files.
+    is_known: bool,
+}
+
+fn string(text: &[u8]) -> Vec<u8> {
+    [text.len().to_string().as_bytes(), b":", text].concat()
+}
+
+fn number(number: u64) -> Vec<u8> {
+    format!("i{number}e").into_bytes()
+}
+
+fn list(items: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
+    let items: Vec<u8> = items.into_iter().flatten().collect();
+    [b"l", items.as_slice(), b"e"].concat()
+}
+
+/// The keys in their order, as BEP 3 wants them.
+fn dictionary(mut entries: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+    entries.sort_by_key(|(key, _)| *key);
+    entries.dedup_by_key(|(key, _)| *key);
+    let entries = (entries.into_iter()).map(|(key, value)| [string(key.as_bytes()), value]);
+    let entries: Vec<u8> = entries.flatten().flatten().collect();
+    [b"d", entries.as_slice(), b"e"].concat()
+}
+
+impl Info {
+    fn encode(&self) -> Vec<u8> {
+        let mut entries = vec![
+            ("name", string(self.name.as_bytes())),
+            ("piece length", number(16_384)),
+        ];
+        if let Some(name) = &self.other_name {
+            entries.push(("name.utf-8", string(name.as_bytes())));
+        }
+        if let Some(is_private) = self.is_private {
+            entries.push(("private", number(is_private.into())));
+        }
+        let leaf = |size: u64| {
+            let file = dictionary(vec![
+                ("length", number(size)),
+                ("pieces root", string(&[9; 32])),
+            ]);
+            dictionary(vec![("", file)])
+        };
+        if self.is_v2 {
+            entries.push(("meta version", number(2)));
+            let tree = match &self.content {
+                Content::Single(size) => vec![(self.name.as_str(), leaf(*size))],
+                // Each file by its first name: a name can't be a file and a directory.
+                Content::Files(files) => (files.iter())
+                    .map(|(path, size)| match path.as_slice() {
+                        [directory, file] => {
+                            (directory.as_str(), dictionary(vec![(file, leaf(*size))]))
+                        }
+                        path => (path[0].as_str(), leaf(*size)),
+                    })
+                    .collect(),
+            };
+            entries.push(("file tree", dictionary(tree)));
+        } else {
+            entries.push(("pieces", string(&[7; 40])));
+            match &self.content {
+                Content::Single(size) => entries.push(("length", number(*size))),
+                Content::Files(files) => {
+                    let files = files.iter().map(|(path, size)| {
+                        let path = path.iter().map(|name| string(name.as_bytes()));
+                        dictionary(vec![("length", number(*size)), ("path", list(path))])
+                    });
+                    entries.push(("files", list(files)));
+                }
+            }
+        }
+        dictionary(entries)
+    }
+}
+
+/// Up to four words, and most often an extension.
+fn name() -> BoxGen<String> {
+    let word = gens::pick_from(vec![
+        "Synthetic",
+        "Story",
+        "S01E02",
+        "1080p",
+        "x265",
+        "ünïcode",
+        "日本語",
+        "🎬",
+        "'",
+        "\\",
+        "\"",
+        "%",
+        "  ",
+        "..",
+        "(2024)",
+    ]);
+    let separator = gens::pick_from(vec![" ", ".", "_", "-"]);
+    let extension = gens::pick_from(vec![
+        "", ".mkv", ".MP4", ".srt", ".flac", ".nfo", ".", ".tar.gz",
+    ]);
+    (gens::vec(word).len(1..=4), separator, extension)
+        .map(|(words, separator, extension)| words.join(separator) + extension)
+        .boxed()
+}
+
+fn info() -> BoxGen<Info> {
+    let size = || {
+        gens::frequency(vec![
+            (
+                1,
+                BoxGen::new(gens::pick_from(vec![0, 1, 16_384, 5_000_000_000])),
+            ),
+            (2, BoxGen::new(gens::int(0..=2_000_000_000u64))),
+        ])
+    };
+    let file = (gens::vec(name()).len(1..=2), size());
+    let content = gens::frequency(vec![
+        (1, BoxGen::new(size().map(Content::Single))),
+        (
+            2,
+            BoxGen::new(
+                gens::vec(file)
+                    .len(1..=usize::try_from(FILES).expect("few") + 2)
+                    .map(Content::Files),
+            ),
+        ),
+    ]);
+    let one_in_four = || gens::int(0..=3).map(|n| n == 0);
+    (
+        (name(), gens::option(name())),
+        content,
+        gens::option(gens::bool()),
+        (one_in_four(), one_in_four()),
+    )
+        .map(
+            |((name, other_name), content, is_private, (is_v2, is_known))| Info {
+                name,
+                other_name,
+                content,
+                is_private,
+                is_v2,
+                is_known,
+            },
+        )
+        .boxed()
+}
+
+/// Go's crawler, with a database of its own.
+struct Go {
+    process: Child,
+    requests: Option<ChildStdin>,
+    replies: BufReader<ChildStdout>,
+}
+
+impl Go {
+    fn start(database: &Database) -> Self {
+        let program = std::env::var(GO).unwrap_or_else(|_| panic!("{GO} must name Go's tests"));
+        let mut process = Command::new(program)
+            .args(["-test.run", "^TestPersistRows$"])
+            .env("CRAWLER_ROWS_DSN", database.options.to_url_lossy().as_str())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start Go's crawler");
+        Self {
+            requests: process.stdin.take(),
+            replies: BufReader::new(process.stdout.take().expect("its stdout")),
+            process,
+        }
+    }
+
+    /// Returns once the batch is saved.
+    fn save(&mut self, batch: &[(String, Vec<u8>)]) {
+        let batch: Vec<Value> = (batch.iter())
+            .map(|(hash, info)| json!({ "hash": hash, "info": encode_hex(info) }))
+            .collect();
+        let requests = self.requests.as_mut().expect("Go runs");
+        writeln!(requests, "{}", Value::from(batch)).expect("ask Go");
+        let mut reply = String::new();
+        self.replies.read_line(&mut reply).expect("Go's answer");
+        assert_eq!(reply.trim(), "saved", "Go's answer");
+    }
+}
+
+impl Drop for Go {
+    fn drop(&mut self) {
+        self.requests = None;
+        let _ = self.process.wait();
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// Everything that a save has written, except for what differs at each run.
+async fn rows(database: &Database) -> Vec<Value> {
+    let database = database.reconnected().await;
+    let mut rows = Vec::new();
+    for table in STAGES {
+        let sql = format!(
+            "SELECT (SELECT jsonb_object_agg(key, CASE \
+                       WHEN key LIKE '%\\_at' OR key = 'run_after' THEN to_jsonb(value <> 'null') \
+                       ELSE value END) \
+                     FROM jsonb_each(to_jsonb(t) - 'id' - 'files_data' - 'compressed_bytes')) AS row, \
+                    to_jsonb(t) ->> 'files_data' AS files, \
+                    to_jsonb(t) ->> 'compressed_bytes' AS size, \
+                    (SELECT octet_length(files_data) FROM torrents \
+                     WHERE to_jsonb(info_hash) = to_jsonb(t) -> 'info_hash')::text AS real_size \
+             FROM public.{table} t"
+        );
+        let mut found: Vec<Value> = sqlx::query(AssertSqlSafe(sql))
+            .fetch_all(&database.pool)
+            .await
+            .expect("read the rows")
+            .iter()
+            .map(|row| {
+                let files: Option<String> = row.get("files");
+                let size: Option<String> = row.get("size");
+                if table == "torrent_file_summary" {
+                    assert_eq!(size, row.get("real_size"), "the size of the packed files");
+                }
+                json!({
+                    "table": table,
+                    "row": row.get::<Value, _>("row"),
+                    "files": files.map(|files| unpack(&files)),
+                })
+            })
+            .collect();
+        found.sort_by_key(Value::to_string);
+        rows.append(&mut found);
+    }
+    rows
+}
+
+fn unpack(files: &str) -> String {
+    let digits = files.strip_prefix("\\x").expect("bytes");
+    let bytes: Vec<u8> = (0..digits.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&digits[at..at + 2], 16).expect("a byte"))
+        .collect();
+    format!("{:?}", deserialize_files(&bytes).expect("a list of files"))
+}
+
+async fn compare(rust: &Database, go: &mut (Go, Database), batch: &[Info]) -> Result<(), String> {
+    let mut torrents: Vec<(Vec<u8>, bool)> = Vec::new();
+    for info in batch {
+        let raw = info.encode();
+        if torrents.iter().all(|(known, _)| *known != raw) {
+            torrents.push((raw, info.is_known));
+        }
+    }
+    let requests: Vec<_> = torrents.iter().map(|(raw, _)| request(raw)).collect();
+    let hashes = hashes(&requests);
+    for database in [rust, &go.1] {
+        database.empty().await;
+        for (hash, (_, is_known)) in hashes.iter().zip(&torrents) {
+            if *is_known {
+                sqlx::query(
+                    "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at, files_status) \
+                     VALUES (decode($1, 'hex'), 'an older name', 5, false, now(), now(), 'no_info')",
+                )
+                .bind(hash)
+                .execute(&database.pool)
+                .await
+                .expect("a torrent that is there");
+            }
+        }
+    }
+
+    let mut crawler = Crawler::start(rust, "rows", requests.len()).await;
+    let mut stop = crawler.save(rust, &requests).await;
+    if stop == Stop::Commits {
+        stop = crawler.end(rust, Fate::Acknowledged).await;
+    }
+    crawler.kill(rust).await;
+    if stop != Stop::Ended(Answer::Saved) {
+        return Err(format!("the save ends with {stop:?}"));
+    }
+    let infos: Vec<_> = (hashes.into_iter())
+        .zip(torrents.into_iter().map(|(raw, _)| raw))
+        .collect();
+    go.0.save(&infos);
+
+    let (ours, theirs) = (rows(rust).await, rows(&go.1).await);
+    for (ours, theirs) in ours.iter().zip(&theirs) {
+        if ours != theirs {
+            return Err(format!("Rust: {ours}\nGo:   {theirs}"));
+        }
+    }
+    if ours.len() != theirs.len() {
+        return Err(format!("{} rows, and Go has {}", ours.len(), theirs.len()));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_CRAWLER_ROWS_GO"]
+fn a_batch_has_the_rows_of_go() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let (rust, go) = runtime.block_on(async {
+        (
+            Database::copy("rows_rust").await,
+            Database::copy("rows_go").await,
+        )
+    });
+    let program = Go::start(&go);
+    let state = tokio::sync::Mutex::new((program, go));
+    let config = Config::default()
+        .name("crawler_rows")
+        .seed(20_261_224)
+        .tests(200)
+        .timeout(Duration::from_secs(300))
+        .no_regressions();
+    let report = check(&config, gens::vec(info()).len(1..=8), |batch: Vec<Info>| {
+        let has = |wanted: fn(&Info) -> bool| batch.iter().any(wanted);
+        classify(has(|info| info.is_v2), "version 2");
+        classify(has(|info| info.is_known), "a torrent that is there");
+        classify(
+            has(
+                |info| matches!(&info.content, Content::Files(files) if files.len() as u64 > FILES),
+            ),
+            "too many files",
+        );
+        let result = runtime.block_on(async {
+            let mut go = state.lock().await;
+            compare(&rust, &mut go, &batch).await
+        });
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(why) => TestResult::fail(why),
+        }
+    });
+    println!("{report}");
+    report.assert_passed();
+    for common in ["version 2", "a torrent that is there", "too many files"] {
+        assert!(report.labels.contains_key(common), "no batch had {common}");
+    }
+    let (program, go) = state.into_inner();
+    drop(program);
+    runtime.block_on(async {
+        rust.drop().await;
+        go.drop().await;
+    });
+}

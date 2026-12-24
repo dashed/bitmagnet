@@ -430,6 +430,8 @@ trace sole_settlement/generated_beside_go-left-to-go::generated              div
 # Ephyra, against the real code
 generated worker_loop             passed 60 tests
 generated deletes                 passed 80 tests
+generated crawler_saves           passed 60 tests
+generated crawler_rows            passed 200 tests
 generated job_parity              passed 1500 tests
 
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed

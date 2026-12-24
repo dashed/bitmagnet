@@ -15,4 +15,6 @@ mod commit_proxy;
 mod crawler;
 mod database;
 mod drive;
+mod histories;
+mod rows;
 mod worker;
