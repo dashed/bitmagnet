@@ -381,13 +381,15 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use clap::{Args as _, Command, FromArgMatches as _};
+    use clap::{ArgAction, Args as _, Command, FromArgMatches as _};
 
     use super::*;
 
-    /// Reads settings by the names that they have in the environment, without changing that.
+    /// Reads settings by the names that they have in the environment, without changing that. As an
+    /// argument, a switch takes no value, but from the environment it does. So here all of them do.
     fn read(values: &[(&str, &str)]) -> Settings {
-        let command = Settings::augment_args(Command::new("test"));
+        let command = Settings::augment_args(Command::new("test"))
+            .mut_args(|argument| argument.action(ArgAction::Set));
         let flags: Vec<_> = values
             .iter()
             .map(|(name, value)| {
