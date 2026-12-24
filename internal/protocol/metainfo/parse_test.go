@@ -2,7 +2,10 @@ package metainfo_test
 
 import (
 	"bytes"
+	"fmt"
 	"os"
+	"runtime"
+	"sort"
 	"strings"
 	"testing"
 
@@ -253,4 +256,107 @@ func TestParseMetaInfoBytesRefuses(t *testing.T) {
 			assert.NotErrorAs(t, err, &panicked, "only the recover has stopped this: %s", err)
 		})
 	}
+}
+
+// sharedDirs is the info of files that are all in the same directory, inside of others.
+func sharedDirs(dirs []string, files int) []byte {
+	var b bytes.Buffer
+
+	_, _ = b.WriteString(v2Head + "d")
+
+	for _, dir := range dirs {
+		_, _ = fmt.Fprintf(&b, "%d:%sd", len(dir), dir)
+	}
+
+	for i := range files {
+		_, _ = fmt.Fprintf(&b, "10:%06d.jpgd0:d6:lengthi123456eee", i)
+	}
+
+	_, _ = b.WriteString(strings.Repeat("e", len(dirs)+1) + v2Tail)
+
+	return b.Bytes()
+}
+
+// pathSizes returns how much text the paths have once each file has its own.
+func pathSizes(info metainfo.Info) (size int) {
+	for _, file := range info.UpvertedFiles() {
+		for _, part := range file.BestPath() {
+			size += len(part) + len("/")
+		}
+	}
+
+	return size
+}
+
+func TestParseMetaInfoBytesSharedDirs(t *testing.T) {
+	t.Parallel()
+
+	const files = 10_000
+
+	// One character more in the name of the directory is 10,000 more in the paths.
+	info := func(dir int) []byte {
+		return sharedDirs([]string{strings.Repeat("x", dir)}, files)
+	}
+	refused := sort.Search(5_000, func(dir int) bool {
+		return files*(dir+1+16+len("000000.jpg")+1+16) > 8*len(info(dir))+4*1024*1024
+	})
+
+	// The Rust port has the same number.
+	require.Equal(t, 657, refused)
+
+	parsed, err := metainfo.ParseMetaInfoBytes(v2Short(info(refused-1)), info(refused-1))
+	require.NoError(t, err)
+	assert.Len(t, parsed.Info.UpvertedFiles(), files)
+	assert.Less(t, pathSizes(parsed.Info), 8*len(info(refused-1))+4*1024*1024)
+
+	_, err = metainfo.ParseMetaInfoBytes(v2Short(info(refused)), info(refused))
+	require.ErrorContains(t, err, "paths")
+}
+
+// The largest infos that a peer can send have 10 MiB.
+func TestParseMetaInfoBytesManyFiles(t *testing.T) {
+	t.Parallel()
+
+	const files = 200_000
+
+	info := sharedDirs([]string{
+		"A collection of many small pictures from several years (complete, 2001-2024)",
+		"Pictures that somebody has sorted by the place where they were taken",
+		"2014 - some city with a long name, second visit",
+	}, files)
+	require.Less(t, len(info), 10*1024*1024)
+
+	parsed, err := metainfo.ParseMetaInfoBytes(v2Short(info), info)
+	require.NoError(t, err)
+	assert.Len(t, parsed.Info.UpvertedFiles(), files)
+}
+
+// The files of a v1 info share nothing: each has its whole path, however long the name of the info is.
+func TestParseMetaInfoBytesLongNameV1(t *testing.T) {
+	t.Parallel()
+
+	info := []byte("d5:filesl" + strings.Repeat("d6:lengthi123456e4:pathl8:some dir8:some.jpgee", 10_000) +
+		"e4:name1000000:" + strings.Repeat("x", 1_000_000) + "12:piece lengthi16384e6:pieces0:e")
+
+	parsed, err := metainfo.ParseMetaInfoBytes(v1Hash(info), info)
+	require.NoError(t, err)
+	assert.Len(t, parsed.Info.UpvertedFiles(), 10_000)
+}
+
+// This one runs alone, since it measures what is allocated.
+//
+//nolint:paralleltest
+func TestParseMetaInfoBytesRefusesSharedDirsInLittleMemory(t *testing.T) {
+	info := sharedDirs([]string{strings.Repeat("x", 5_000_000)}, 20_000)
+	hash := v2Short(info)
+
+	var before, after runtime.MemStats
+
+	runtime.ReadMemStats(&before)
+
+	_, err := metainfo.ParseMetaInfoBytes(hash, info)
+
+	runtime.ReadMemStats(&after)
+	require.ErrorContains(t, err, "paths")
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(150<<20))
 }
