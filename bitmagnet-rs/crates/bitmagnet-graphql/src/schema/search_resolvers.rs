@@ -810,8 +810,8 @@ fn map_search_item(mut item: SearchResultItem, include_files: bool) -> Result<To
             .map(parse_video_modifier)
             .transpose()?,
         release_group: item.release_group,
-        seeders: item.seeders.map(i64::from),
-        leechers: item.leechers.map(i64::from),
+        seeders: item.torrent_content.seeders.map(i64::from),
+        leechers: item.torrent_content.leechers.map(i64::from),
         dht_seen_count: i64::from(item.dht_seen_count),
         dht_first_seen_at: item.dht_first_seen_at.map(timestamp).transpose()?,
         dht_last_seen_at: item.dht_last_seen_at.map(timestamp).transpose()?,
@@ -1563,8 +1563,8 @@ mod tests {
         let mut item = SearchResultItem::for_test(info_hash, "Movie Name", 5_000_000_000);
         item.content_type = Some(ModelContentType::Movie);
         item.published_at = UnixMicros::from_seconds(1_700_000_000);
-        item.seeders = Some(11);
-        item.leechers = Some(2);
+        item.max_source_seeders = Some(11);
+        item.max_source_leechers = Some(2);
         item.files_count = Some(1);
         item.video_resolution = Some(bitmagnet_search_query::VideoResolution::V1080p);
         item.video_codec = Some("x265".into());
@@ -1585,8 +1585,8 @@ mod tests {
             video_source: Some("BluRay".into()),
             video_codec: Some("x265".into()),
             release_group: Some("GROUP".into()),
-            seeders: Some(11),
-            leechers: Some(2),
+            seeders: Some(9),
+            leechers: Some(1),
             published_at: 1_700_000_000,
             size: 5_000_000_000,
             files_count: Some(1),
@@ -1807,6 +1807,16 @@ mod tests {
         assert_eq!(files[0].extension.as_deref(), Some("mkv"));
         assert_eq!(files[0].size, 5_000_000_000);
         assert_eq!(mapped.languages.unwrap()[0].name, "English");
+    }
+
+    /// Go does the same: `gqlmodel.TorrentContent` has the content's own numbers,
+    /// `gqlmodel.Torrent` the largest ones of its sources.
+    #[test]
+    fn an_item_has_the_seeders_of_the_content_and_its_torrent_those_of_the_sources() {
+        let mapped = map_search_item(sample_item(), false).unwrap();
+        assert_eq!((mapped.seeders, mapped.leechers), (Some(9), Some(1)));
+        let torrent = mapped.torrent;
+        assert_eq!((torrent.seeders, torrent.leechers), (Some(11), Some(2)));
     }
 
     #[test]

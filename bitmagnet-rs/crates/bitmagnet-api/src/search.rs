@@ -455,8 +455,8 @@ impl From<SearchResultItem> for TorrentItem {
         Self {
             info_hash: item.info_hash.to_string(),
             content_type: item.content_type.map(|kind| kind.as_str().to_owned()),
-            seeders: item.seeders,
-            leechers: item.leechers,
+            seeders: item.torrent_content.seeders,
+            leechers: item.torrent_content.leechers,
             dht_seen_count: item.dht_seen_count,
             dht_first_seen_at: item.dht_first_seen_at.and_then(rfc3339_micros),
             dht_last_seen_at: item.dht_last_seen_at.and_then(rfc3339_micros),

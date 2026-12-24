@@ -124,8 +124,8 @@ struct Hydration {
     release_year: Option<i32>,
     imdb_id: Option<String>,
     tmdb_id: Option<String>,
-    seeders: Option<u32>,
-    leechers: Option<u32>,
+    max_source_seeders: Option<u32>,
+    max_source_leechers: Option<u32>,
     files_attr_count: Option<u32>,
     torrent_content: Option<TorrentContent>,
     torrent_content_video_modifier: Option<String>,
@@ -554,8 +554,14 @@ fn decode_hydration_row(row: &PgRow, options: HydrateOptions) -> Result<(String,
             release_year: release_year.filter(|year| *year != 0),
             imdb_id: row.try_get("imdb_id")?,
             tmdb_id: row.try_get("tmdb_id")?,
-            seeders: decode_optional_u32("seeders", row.try_get("seeders")?)?,
-            leechers: decode_optional_u32("leechers", row.try_get("leechers")?)?,
+            max_source_seeders: decode_optional_u32(
+                "max_source_seeders",
+                row.try_get("max_source_seeders")?,
+            )?,
+            max_source_leechers: decode_optional_u32(
+                "max_source_leechers",
+                row.try_get("max_source_leechers")?,
+            )?,
             files_attr_count: decode_optional_u32(
                 "files_attr_count",
                 row.try_get("files_attr_count")?,
@@ -658,8 +664,8 @@ fn assemble_items(
             size: row.size,
             content_type: row.content_type,
             published_at: row.published_at,
-            seeders: h.seeders,
-            leechers: h.leechers,
+            max_source_seeders: h.max_source_seeders,
+            max_source_leechers: h.max_source_leechers,
             files_count: row.files_count,
             files_attr_count: h.files_attr_count,
             video_resolution: row.video_resolution,
@@ -830,8 +836,8 @@ const HYDRATION_SELECT: &str = r#"SELECT torrent_contents.id AS id,
        NULLIF(content.release_year, 0) AS release_year,
        CASE WHEN content.source = 'imdb' THEN content.id ELSE ca_imdb.value END AS imdb_id,
        CASE WHEN content.source = 'tmdb' THEN content.id ELSE ca_tmdb.value END AS tmdb_id,
-       (SELECT max(s.seeders)::bigint FROM torrents_torrent_sources s WHERE s.info_hash = torrent_contents.info_hash) AS seeders,
-       (SELECT max(s.leechers)::bigint FROM torrents_torrent_sources s WHERE s.info_hash = torrent_contents.info_hash) AS leechers"#;
+       (SELECT max(s.seeders)::bigint FROM torrents_torrent_sources s WHERE s.info_hash = torrent_contents.info_hash) AS max_source_seeders,
+       (SELECT max(s.leechers)::bigint FROM torrents_torrent_sources s WHERE s.info_hash = torrent_contents.info_hash) AS max_source_leechers"#;
 const HYDRATION_FROM: &str = r#"
 FROM torrent_contents
 LEFT JOIN torrents ON torrent_contents.info_hash = torrents.info_hash

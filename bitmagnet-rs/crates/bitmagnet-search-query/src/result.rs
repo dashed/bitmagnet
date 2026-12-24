@@ -56,10 +56,12 @@ pub struct SearchResultItem {
     pub content_type: Option<ContentType>,
     /// `torrent_contents.published_at`. Lane T formats it as the RSS date.
     pub published_at: UnixMicros,
-    /// Maximum source-row seeders, preserved for Torznab byte parity.
-    pub seeders: Option<u32>,
-    /// Maximum source-row leechers, preserved for Torznab byte parity.
-    pub leechers: Option<u32>,
+    /// The most seeders that one of the torrent's sources reports. Only Torznab
+    /// shows this number. The content's own one, which orders a search, is
+    /// `torrent_content.seeders`.
+    pub max_source_seeders: Option<u32>,
+    /// Like [`Self::max_source_seeders`], for leechers.
+    pub max_source_leechers: Option<u32>,
     /// `torrent_contents.files_count`. The denormalized file count carried for
     /// ordering and the GraphQL surface; NOT the source of the Torznab `files`
     /// attribute (see [`Self::files_attr_count`]).
@@ -191,7 +193,7 @@ impl SearchResultItem {
     /// Lane T (`bitmagnet-torznab`) cannot build a `SearchResultItem` to drive
     /// its XML goldens for populated feeds without a live DB. This gives a
     /// minimal identity row (all other fields defaulted); every field is `pub`,
-    /// so callers mutate what they need afterwards (e.g. `item.seeders =
+    /// so callers mutate what they need afterwards (e.g. `item.max_source_seeders =
     /// Some(5)`). Hidden from docs because it is not part of the runtime API.
     #[doc(hidden)]
     #[must_use]
@@ -231,8 +233,8 @@ impl SearchResultItem {
             size,
             content_type: None,
             published_at: UnixMicros::default(),
-            seeders: None,
-            leechers: None,
+            max_source_seeders: None,
+            max_source_leechers: None,
             files_count: None,
             files_attr_count: None,
             video_resolution: None,

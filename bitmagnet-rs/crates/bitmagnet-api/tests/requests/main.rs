@@ -12,7 +12,7 @@ use axum::Router;
 use bitmagnet_api::{Api, Server};
 use bitmagnet_service::query::{
     AggregationGroup, AggregationItem, Criteria, FacetLogic, OrderDirection, SearchResult,
-    TorrentContentFacet, TorrentContentOrderField,
+    SearchResultItem, TorrentContentFacet, TorrentContentOrderField,
 };
 use bitmagnet_service::{
     Error, Missing, Reason, Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch,
@@ -388,6 +388,31 @@ fn fallback(reason: Reason) -> Result<TorrentAnswer> {
     nothing(Source::PostgreSql {
         fallback: Some(reason),
     })
+}
+
+/// A search is ordered by these numbers. Those of the sources can be others.
+#[tokio::test]
+async fn an_item_has_the_seeders_of_the_content() {
+    let answer: Answer = || {
+        let info_hash = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
+        let mut item = SearchResultItem::for_test(info_hash, "a film", 1);
+        item.torrent_content.seeders = Some(0);
+        item.torrent_content.leechers = Some(3);
+        item.max_source_seeders = Some(11);
+        item.max_source_leechers = Some(12);
+        let result = SearchResult {
+            items: vec![item],
+            ..SearchResult::default()
+        };
+        let source = Source::PostgreSql { fallback: None };
+        Ok(TorrentAnswer { result, source })
+    };
+    let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
+    let item = &answer["items"][0];
+    assert_eq!(
+        (&item["seeders"], &item["leechers"]),
+        (&json!(0), &json!(3))
+    );
 }
 
 #[tokio::test]
