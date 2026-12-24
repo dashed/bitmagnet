@@ -569,11 +569,14 @@ test dht_loop_to_every_corner {
     seeds = 50;
 }
 
+// No step that the model refuses is tried here. These two refuse a query or a failure only to keep to their
+// history, and the real loop is right to take it.
 test dht_loop_one_failure_less_than_the_limit {
     ..dht_loop;
     model = driven_one_failure_less;
     seeds = 5;
     steps = 50;
+    disabled_every = 0;
 }
 
 test dht_loop_exactly_the_limit {
@@ -581,6 +584,7 @@ test dht_loop_exactly_the_limit {
     model = driven_exactly_the_limit;
     seeds = 2;
     steps = 30;
+    disabled_every = 0;
 }
 
 // What the loop did until now, from the outside:
