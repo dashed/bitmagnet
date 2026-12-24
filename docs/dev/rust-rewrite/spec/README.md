@@ -1378,6 +1378,9 @@ clock that only a step moves. The driver reads the state from what the loop asks
 counters and from its free places. The real socket is not in here; the tests in
 `bitmagnet-dht/tests/no_peer_ends_the_loop.rs` have that.
 
+Five failed receives in a row hardly ever come up by chance. So two of the blocks have a history of their
+own: four failures in a row, then a query, and all of it once more; and exactly five.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
 ```

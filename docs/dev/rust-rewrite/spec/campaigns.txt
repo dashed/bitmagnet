@@ -117,6 +117,8 @@ model dht_loop::bug_drops_the_siblings               invariant State::every_quer
 model dht_loop::bug_leaves_a_send_behind             invariant State::no_send_outlives_it
 model dht_loop::real_limit                           ok
 model dht_loop::driven                               ok in only 1 states
+model dht_loop::driven_one_failure_less              ok in only 1 states
+model dht_loop::driven_exactly_the_limit             ok in only 1 states
 
 model crawler_stages::room_for_one                               ok
 model crawler_stages::room_for_two                               ok
@@ -474,11 +476,13 @@ driver stale_results::is_not_refused_in_silence                   diverges
 driver stale_results::puts_back_only_what_changed                 diverges
 driver stale_results::bug_saves_nothing                           diverges
 
-driver dht_loop::dht_loop                              ok in 150 runs
-driver dht_loop::dht_loop_to_every_corner              ok in 50 runs
-driver dht_loop::bug_dht_loop_stops_at_a_failed_reply  diverges
-driver dht_loop::bug_dht_loop_never_tries_again        diverges
-driver dht_loop::bug_dht_loop_refuses_everything       refused_enabled before its first step
+driver dht_loop::dht_loop                                  ok in 150 runs
+driver dht_loop::dht_loop_to_every_corner                  ok in 50 runs
+driver dht_loop::dht_loop_one_failure_less_than_the_limit  ok in 5 runs
+driver dht_loop::dht_loop_exactly_the_limit                ok in 2 runs
+driver dht_loop::bug_dht_loop_stops_at_a_failed_reply      diverges
+driver dht_loop::bug_dht_loop_never_tries_again            diverges
+driver dht_loop::bug_dht_loop_refuses_everything           refused_enabled before its first step
 
 driver batch_queue::batch_worker                  ok in 12 runs
 driver batch_queue::batch_worker_alone            ok in 12 runs
