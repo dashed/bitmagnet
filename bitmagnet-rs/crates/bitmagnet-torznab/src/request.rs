@@ -1,5 +1,7 @@
 //! Torznab query-string parsing and profile-path resolution.
 
+use std::borrow::Cow;
+
 /// Torznab function selector.
 pub(crate) const PARAM_TYPE: &str = "t";
 /// Free-text search query.
@@ -46,7 +48,7 @@ pub(crate) struct TorznabRequest {
     pub(crate) season: Option<i32>,
     pub(crate) episode: Option<i32>,
     pub(crate) limit: Option<u32>,
-    pub(crate) offset: Option<u32>,
+    pub(crate) offset: Option<u64>,
 }
 
 /// Parses decoded query-string pairs using the same first-value and validity
@@ -94,25 +96,18 @@ where
         }
     }
 
-    let season = season
-        .filter(|value| !value.is_empty())
-        .and_then(|value| value.parse::<i32>().ok());
-    let episode = season.and_then(|_| {
-        episode
-            .filter(|value| !value.is_empty())
-            .and_then(|value| value.parse::<i32>().ok())
-    });
+    let season = season.and_then(|value| number(&value));
+    let episode = season.and_then(|_| number(&episode?));
     let limit = limit
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|value| *value > 0)
         // Any positive Go `int` above Rust's u32 search-limit domain will be
         // clamped by the profile, so saturating here preserves that outcome.
         .map(|value| u32::try_from(value).unwrap_or(u32::MAX));
-    // Go parses an `int` and casts it to an unsigned value. Parsing through
-    // i64 and using `as u32` intentionally preserves negative wrap behavior.
+    // Go casts it, and a negative one becomes a very large one, which the feed repeats.
     let offset = offset
         .and_then(|value| value.parse::<i64>().ok())
-        .map(|value| value as u32);
+        .map(|value| value as u64);
 
     TorznabRequest {
         type_: type_value.unwrap_or_default(),
@@ -127,10 +122,32 @@ where
     }
 }
 
-/// Resolves the first Torznab path segment to its lowercase profile name.
+/// A season or an episode. No torrent has one that is too large for `i32`, and leaving the condition out
+/// would find every torrent.
+fn number(value: &str) -> Option<i32> {
+    let number = value.parse::<i64>().ok()?;
+    Some(number.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
+}
+
+/// The decoded pairs of a query string. As in Go's `url.ParseQuery`, a pair with a `;`, or with a `%`
+/// that begins no byte, is left out.
+pub(crate) fn query_pairs(query: &str) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+    let begins_a_byte = |rest: &str| {
+        let digits = rest.as_bytes().get(..2);
+        digits.is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+    };
+    query
+        .split('&')
+        .filter(move |pair| !pair.contains(';') && pair.split('%').skip(1).all(begins_a_byte))
+        .flat_map(|pair| form_urlencoded::parse(pair.as_bytes()))
+}
+
+/// Resolves the first segment of a Torznab path, as it is in the request, to its lowercase profile name.
 #[must_use]
 pub(crate) fn profile_name(path: &str) -> String {
-    path.trim_matches('/')
+    percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .trim_matches('/')
         .split('/')
         .next()
         .unwrap_or_default()
@@ -139,7 +156,7 @@ pub(crate) fn profile_name(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, profile_name, TorznabRequest, UNKNOWN_CATEGORY};
+    use super::{parse, profile_name, query_pairs, TorznabRequest, UNKNOWN_CATEGORY};
 
     fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
         values
@@ -193,10 +210,46 @@ mod tests {
             request,
             TorznabRequest {
                 query: "first".to_owned(),
-                offset: Some(u32::MAX),
+                offset: Some(u64::MAX),
                 ..TorznabRequest::default()
             }
         );
+    }
+
+    #[test]
+    fn an_offset_keeps_its_64_bits() {
+        let offset = |value| parse([("offset", value)]).offset;
+        assert_eq!(offset("4294967297"), Some(4_294_967_297));
+        assert_eq!(offset("-1"), Some(u64::MAX));
+        // Beyond 64 bits it is no number in Go either.
+        assert_eq!(offset("9223372036854775808"), None);
+    }
+
+    #[test]
+    fn a_season_that_is_too_large_is_still_a_condition() {
+        let request = parse([("season", "2147483648"), ("ep", "-9223372036854775808")]);
+        assert_eq!(request.season, Some(i32::MAX));
+        assert_eq!(request.episode, Some(i32::MIN));
+        assert_eq!(parse([("season", "9223372036854775808")]).season, None);
+    }
+
+    #[test]
+    fn a_pair_that_go_cannot_read_is_left_out() {
+        for (query, expected) in [
+            ("q=a+b%21&t=x", vec![("q", "a b!"), ("t", "x")]),
+            ("q=%zz&t=x", vec![("t", "x")]),
+            ("%zz=1&t=x", vec![("t", "x")]),
+            ("q=100%&t=%4", vec![]),
+            ("q=a;b&t=x;", vec![]),
+            ("&&t&=", vec![("t", ""), ("", "")]),
+        ] {
+            let found: Vec<_> = query_pairs(query).collect();
+            let found: Vec<_> = found
+                .iter()
+                .map(|(key, value)| (&**key, &**value))
+                .collect();
+            assert_eq!(found, expected, "{query}");
+        }
     }
 
     #[test]
@@ -204,5 +257,14 @@ mod tests {
         assert_eq!(profile_name("/"), "");
         assert_eq!(profile_name("/Test/API/"), "test");
         assert_eq!(profile_name("DEFAULT"), "default");
+    }
+
+    #[test]
+    fn a_profile_name_can_need_escaping() {
+        assert_eq!(profile_name("/My%20Films/api"), "my films");
+        assert_eq!(profile_name("/%C3%9Cbung+1"), "übung+1");
+        // Go splits the path after it has decoded it.
+        assert_eq!(profile_name("/films%2Fapi"), "films");
+        assert_eq!(profile_name("/%ff"), "\u{fffd}");
     }
 }
