@@ -12,6 +12,7 @@
 //! admission remain deferred.
 
 mod app_config;
+mod batch_write;
 mod blocking_manager_filter;
 mod downstream_composition;
 mod get_peers;
@@ -99,9 +100,8 @@ pub use peer_wire_meta_info_requester::{
 };
 pub use persist_source::{
     DhtPersistSourceWorker, DhtPersistSourceWorkerConfig, DhtPersistSourceWorkerExit,
-    DhtPersistSourceWorkerStats, DhtPersistSourceWorkerStatsHandle, DhtSourceBatchWriteError,
-    DhtSourceBatchWriter, DhtSourceWrite, PersistSourceCollaboratorError,
-    DHT_PERSIST_SOURCE_BATCH_INTERVAL, DHT_PERSIST_SOURCE_BATCH_LIMIT,
+    DhtPersistSourceWorkerStats, DhtPersistSourceWorkerStatsHandle, DhtSourceBatchWriter,
+    DhtSourceWrite, DHT_PERSIST_SOURCE_BATCH_INTERVAL, DHT_PERSIST_SOURCE_BATCH_LIMIT,
 };
 pub use persist_source_route::{
     dht_persist_source_channel, DhtPersistSourceInput, DhtPersistSourceInputClosed,
@@ -122,9 +122,9 @@ pub use persist_torrent_route::{
 pub use persist_torrent_worker::{
     DhtExistingV2Row, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle,
-    DhtTorrentBatchWriteError, DhtTorrentBatchWriter, DhtTorrentV2Lookup,
-    PersistTorrentCollaboratorError, DHT_PERSIST_TORRENT_BATCH_INTERVAL,
-    DHT_PERSIST_TORRENT_BATCH_LIMIT, DHT_PERSIST_TORRENT_LOOKUP_CHUNK_LIMIT,
+    DhtTorrentBatchWriter, DhtTorrentV2Lookup, PersistTorrentCollaboratorError,
+    DHT_PERSIST_TORRENT_BATCH_INTERVAL, DHT_PERSIST_TORRENT_BATCH_LIMIT,
+    DHT_PERSIST_TORRENT_LOOKUP_CHUNK_LIMIT,
 };
 pub use pg_save::PgSaveError;
 pub use pg_source_batch_writer::{

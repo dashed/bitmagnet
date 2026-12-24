@@ -6,6 +6,8 @@ use std::time::Duration;
 use bitmagnet_queue::{ensure_jobs_after_commit, QueueJob, QueuePgError};
 use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 
+use crate::batch_write::DhtBatchWriteError;
+
 /// How often [`save_again`] tries.
 const ATTEMPTS: usize = 3;
 /// The classes of PostgreSQL's errors that the same transaction may not meet again: the connection, a
@@ -50,12 +52,22 @@ impl PgSaveError {
     }
 }
 
-/// What a writer tells its worker.
+/// What a writer tells its stage, as a [`DhtBatchWriteError`].
 #[derive(Debug)]
 pub(crate) struct NotSaved {
     /// A `COMMIT` was sent, and no reply came. PostgreSQL has saved all of the batch, or nothing.
     pub(crate) maybe_saved: bool,
     pub(crate) error: PgSaveError,
+}
+
+impl From<NotSaved> for DhtBatchWriteError {
+    fn from(NotSaved { maybe_saved, error }: NotSaved) -> Self {
+        if maybe_saved {
+            Self::outcome_unknown(error)
+        } else {
+            Self::rejected(error)
+        }
+    }
 }
 
 /// Inserts some rows of a batch.

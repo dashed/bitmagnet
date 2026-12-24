@@ -37,6 +37,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::batch_write::DhtBatchWriteError;
 use crate::get_peers::DhtGetPeersWorkerCore;
 use crate::persist_source_route::dht_persist_source_channel_with_capacity;
 use crate::persist_torrent_route::dht_persist_torrent_channel_with_capacity;
@@ -47,9 +48,8 @@ use crate::{
     DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerConfig, DhtScrapeWorkerStatsHandle,
-    DhtSourceBatchWriteError, DhtSourceBatchWriter, DhtSourceWrite, DhtTorrentBatchWriteError,
-    DhtTorrentBatchWriter, DhtTorrentTransactionPlan, DhtTorrentTriageLookup, DhtTorrentTriageRow,
-    DhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
+    DhtSourceBatchWriter, DhtSourceWrite, DhtTorrentBatchWriter, DhtTorrentTransactionPlan,
+    DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
 };
 
 type AnyError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -241,8 +241,8 @@ fn failed(what: &str) -> AnyError {
 struct Database {
     items: BTreeMap<Id20, usize>,
     lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, AnyError>>,
-    torrent_writes: Desk<Vec<usize>, Result<(), DhtTorrentBatchWriteError>>,
-    source_writes: Desk<Vec<usize>, Result<(), DhtSourceBatchWriteError>>,
+    torrent_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
+    source_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
     sources: Arc<Mutex<BTreeSet<usize>>>,
 }
@@ -284,7 +284,7 @@ impl DhtTorrentBatchWriter for Database {
     async fn write_batch(
         &self,
         plan: &DhtTorrentTransactionPlan,
-    ) -> Result<(), DhtTorrentBatchWriteError> {
+    ) -> Result<(), DhtBatchWriteError> {
         let items = plan.torrents.iter().map(|row| self.items[&row.info_hash]);
         self.torrent_writes.ask(items.collect()).await
     }
@@ -292,7 +292,7 @@ impl DhtTorrentBatchWriter for Database {
 
 #[async_trait::async_trait]
 impl DhtSourceBatchWriter for Database {
-    async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<(), DhtSourceBatchWriteError> {
+    async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
         let items = rows.iter().map(|row| self.items[&row.info_hash]);
         self.source_writes.ask(items.collect()).await
     }
@@ -885,8 +885,8 @@ impl Crawler {
                     saves(&self.database.torrents, items);
                     match answer {
                         "Saved" => Ok(()),
-                        "Refused" => Err(DhtTorrentBatchWriteError::rejected(refused())),
-                        "Unheard" => Err(DhtTorrentBatchWriteError::outcome_unknown(refused())),
+                        "Refused" => Err(DhtBatchWriteError::rejected(refused())),
+                        "Unheard" => Err(DhtBatchWriteError::outcome_unknown(refused())),
                         _ => panic!("{answer} is no answer"),
                     }
                 },
@@ -897,8 +897,8 @@ impl Crawler {
                     saves(&self.database.sources, items);
                     match answer {
                         "Saved" => Ok(()),
-                        "Refused" => Err(DhtSourceBatchWriteError::rejected(refused())),
-                        "Unheard" => Err(DhtSourceBatchWriteError::outcome_unknown(refused())),
+                        "Refused" => Err(DhtBatchWriteError::rejected(refused())),
+                        "Unheard" => Err(DhtBatchWriteError::outcome_unknown(refused())),
                         _ => panic!("{answer} is no answer"),
                     }
                 },
