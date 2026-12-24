@@ -85,7 +85,7 @@ fn main() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
-    let database = Database::copy(TEMPLATE_URL, "bitmagnet_changes_drive").await?;
+    let mut database = Database::copy(TEMPLATE_URL, "bitmagnet_changes_drive").await?;
     let evidence = std::env::var("SPOCK_DRIVE_CHANGES")
         .is_ok_and(|args| args == "--each-happens")
         .then(|| std::env::var_os("SPOCK_DRIVE_HAPPENED").map(PathBuf::from))
@@ -94,7 +94,8 @@ async fn serve() -> Result<()> {
         std::fs::remove_file(file)?;
     }
     let answered = async {
-        let mut world = World::start(&database.url).await?;
+        let worker = database.roles("process_torrent.sql").await?;
+        let mut world = World::start(&database.url, &worker).await?;
         let answered = drive::answer(&mut world).await;
         world.stop().await?;
         answered?;
@@ -558,7 +559,9 @@ async fn until(what: &str, mut is_so: impl AsyncFnMut() -> Result<bool>) -> Resu
 }
 
 impl World {
-    async fn start(url: &str) -> Result<Self> {
+    /// The worker connects to `worker`, with its rights in a deployment. The driver and the
+    /// requests connect to `url`, as a superuser.
+    async fn start(url: &str, worker: &str) -> Result<Self> {
         let database: PgConnectOptions = url.parse()?;
         let pool = PgPoolOptions::new()
             .max_connections(4)
@@ -566,7 +569,8 @@ impl World {
             .await?;
         let mut sql = String::from(
             "CREATE TABLE drive_fault (who text); \
-             CREATE FUNCTION drive_fault() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             CREATE FUNCTION drive_fault() RETURNS trigger LANGUAGE plpgsql \
+             SECURITY DEFINER SET search_path = public AS $$ BEGIN \
                IF EXISTS (SELECT FROM drive_fault WHERE who = current_setting('application_name')) \
                THEN RAISE EXCEPTION 'drive: this statement fails'; END IF; \
                RETURN NULL; END $$;",
@@ -590,7 +594,7 @@ impl World {
         for name in REQUESTS {
             clients.insert(name, Client::start(name, &database).await?);
         }
-        let (gate, worker_pool) = behind_a_gate("worker", &database).await?;
+        let (gate, worker_pool) = behind_a_gate("worker", &worker.parse()?).await?;
         let films = Arc::new(Films::default());
         let worker = ProcessTorrentWorker::new(
             QueueStore::new(worker_pool.clone()),

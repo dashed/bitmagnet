@@ -77,7 +77,9 @@ impl Gate {
         let cuts = orders.borrow().cuts;
         tokio::select! {
             sent = self.statements(from_program, to_server) => sent,
-            answered = tokio::io::copy(&mut from_server, &mut to_program) => Ok(drop(answered?)),
+            answered = tokio::io::copy(&mut from_server, &mut to_program) => {
+                answered.map(|_| ()).map_err(Into::into)
+            }
             _ = orders.wait_for(|orders| orders.cuts > cuts) => Ok(()),
         }
     }
