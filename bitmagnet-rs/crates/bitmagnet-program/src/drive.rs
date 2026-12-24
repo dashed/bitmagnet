@@ -578,11 +578,6 @@ impl Frame {
         self.settle();
         took
     }
-
-    #[track_caller]
-    fn takes(&mut self, action: &str, args: Value) {
-        assert!(self.step(action, args.as_array().unwrap()), "{action}");
-    }
 }
 
 fn the_start(
@@ -709,7 +704,11 @@ fn router(shared: Shared) -> Router {
     Router::new()
         .route("/probe", get(|| async { "here" }))
         .route("/slow", get(slow))
-        .route("/panic", get(|| async { panic!("on purpose") }))
+        .route("/panic", get(panics))
+}
+
+async fn panics() {
+    panic!("on purpose")
 }
 
 const REPLIES: &str = "SPOCK_DRIVE_REPLIES";

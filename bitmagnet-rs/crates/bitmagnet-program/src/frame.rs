@@ -117,7 +117,7 @@ where
         }
         None => {
             drop(outside.http);
-            (WorkEnd::NeverBegan, Some(HttpEnd::Closed))
+            (WorkEnd::NeverBegan, Some(HttpEnd::Closed), None)
         }
     };
 
