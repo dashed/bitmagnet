@@ -615,8 +615,8 @@ fn a_job_that_changes_during_a_sweep_is_looked_at_again() {
                  UPDATE queue_jobs SET status = 'retry' WHERE id = '1/1'; \
                  UPDATE queue_jobs SET archival_duration = '7 days' WHERE id = '2/1'; \
                  UPDATE queue_jobs SET status = 'failed' WHERE id = '3/1'; \
-                 INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, created_at, run_after) \
-                   SELECT '4/1', fingerprint, queue, 'pending', '{}', now(), now() \
+                 INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, created_at, run_after, archival_duration) \
+                   SELECT '4/1', fingerprint, queue, 'pending', '{}', now(), now(), archival_duration \
                    FROM queue_jobs WHERE id = '0/1'",
                 &mut other,
             );
