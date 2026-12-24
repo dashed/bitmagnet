@@ -249,6 +249,7 @@ async fn compare(sides: &Sides, search: &Search) -> Result<Differences> {
 fn describe(search: &Search, answer: &Value, keys: &BTreeMap<String, String>) {
     let found = answer["total"]["count"].as_u64().expect("a number") as usize;
     classify(found == 0, "nothing");
+    classify(!items(answer).is_empty(), ON_THE_PAGE);
     classify(
         found > 0 && items(answer).is_empty(),
         "a page after the end",
@@ -264,6 +265,10 @@ fn describe(search: &Search, answer: &Value, keys: &BTreeMap<String, String>) {
         classify(
             filtered && search.has_filter(facet),
             format!("{facet} filters"),
+        );
+        classify(
+            filtered && search.has_only(facet),
+            format!("{facet} filters alone"),
         );
         let counted = answer["facets"][facet].as_array();
         let counted = counted.is_some_and(|values| !values.is_empty());
@@ -289,10 +294,14 @@ struct Scenario {
 const DATABASES: u64 = 400;
 const SEARCHES: u64 = 4;
 
+const ON_THE_PAGE: &str = "torrents on the page";
+
 fn scenario(g: &mut Source) -> Scenario {
+    let database = database::database(g);
+    let searches = (0..SEARCHES).map(|_| request::search(g, &database));
     Scenario {
-        database: database::database(g),
-        searches: (0..SEARCHES).map(|_| request::search(g)).collect(),
+        searches: searches.collect(),
+        database,
     }
 }
 
@@ -481,21 +490,36 @@ fn both_find_the_same_torrents() {
     let compared = sides.compared.load(Ordering::Relaxed);
     println!("{compared} searches compared");
     assert_eq!(compared, DATABASES * SEARCHES, "not all were compared");
-    let filters = FACETS.iter().map(|facet| format!("{facet} filters"));
-    let counts = FACETS.iter().map(|facet| format!("{facet} counts"));
+    // Two servers that find nothing agree on little. So most searches have to show torrents, and each
+    // filter has to leave some out, also where nothing else can have done it.
+    let of_each = |what: &str, at_least| {
+        let labels = FACETS
+            .iter()
+            .map(|facet| (format!("{facet} {what}"), at_least));
+        labels.collect::<Vec<_>>()
+    };
     let others = [
-        "nothing",
-        "a page after the end",
-        "another page",
-        "a query that finds something",
-        "size filters",
-        "publishedAt filters",
-        "torrents that are level",
+        (ON_THE_PAGE, 1000),
+        ("size filters", 100),
+        ("publishedAt filters", 100),
+        ("a query that finds something", 100),
+        ("torrents that are level", 50),
+        ("another page", 50),
+        ("a page after the end", 50),
+        ("nothing", 50),
     ];
-    let labels = others.into_iter().map(str::to_owned);
-    for label in labels.chain(filters).chain(counts) {
+    let others = others.map(|(label, at_least)| (label.to_owned(), at_least));
+    let labels = (others.into_iter())
+        .chain(of_each("filters", 100))
+        .chain(of_each("filters alone", 40))
+        .chain(of_each("counts", 100));
+    let mut too_few = Vec::new();
+    for (label, at_least) in labels {
         let seen = report.labels.get(&*label).copied().unwrap_or_default();
-        println!("{seen:5} {label}");
-        assert!(seen * 100 >= report.tests, "{label}: {seen} tests");
+        println!("{seen:5} {label}, of at least {at_least}");
+        if seen < at_least {
+            too_few.push(label);
+        }
     }
+    assert!(too_few.is_empty(), "too few searches with {too_few:?}");
 }

@@ -160,12 +160,79 @@ impl Torrent {
     }
 }
 
+/// What a search has to ask for to find one torrent with one of its contents.
+pub(crate) struct Aim {
+    /// The torrent's values for each of `FACETS`, in that order. `None` is "unknown".
+    pub(crate) values: [Vec<Option<&'static str>>; 8],
+    pub(crate) words: Vec<String>,
+    pub(crate) size: u64,
+}
+
+impl Database {
+    /// One for each torrent and content.
+    pub(crate) fn aims(&self) -> Vec<Aim> {
+        let of = |torrent: &Torrent| {
+            let aims = torrent
+                .contents
+                .iter()
+                .map(|content| self.aim(torrent, content));
+            aims.collect::<Vec<_>>()
+        };
+        self.torrents.iter().flat_map(of).collect()
+    }
+
+    fn aim(&self, torrent: &Torrent, content: &Content) -> Aim {
+        let known = |values: &BTreeSet<&'static str>| values.iter().copied().map(Some).collect();
+        let sources = torrent.sources.keys().map(|at| Some(SOURCES[*at].0));
+        let files: &[String] = match &torrent.files {
+            Files::Single => std::slice::from_ref(&torrent.name),
+            Files::Several(files) => files,
+            Files::Unknown | Files::TooMany(_) => &[],
+        };
+        let types = files.iter().filter_map(|file| {
+            let (_, extension) = file.rsplit_once('.')?;
+            match extension.to_lowercase().as_str() {
+                "mkv" => Some("video"),
+                "srt" => Some("subtitles"),
+                "mp3" => Some("audio"),
+                "epub" => Some("document"),
+                _ => None,
+            }
+        });
+        let (content_type, genres) = match content.kind {
+            Ok(film) => (Some("movie"), self.films[film].clone()),
+            Err(content_type) => (content_type, BTreeSet::new()),
+        };
+        let words = torrent.name.split([' ', '.', '_']);
+        Aim {
+            values: [
+                vec![content_type],
+                sources.collect(),
+                known(&torrent.tags),
+                known(&types.collect()),
+                known(&content.languages),
+                genres.into_iter().map(|at| Some(GENRE_KEYS[at])).collect(),
+                vec![content.resolution],
+                vec![content.source],
+            ],
+            words: words.map(str::to_owned).collect(),
+            size: torrent.size,
+        }
+    }
+}
+
 pub(crate) fn database(g: &mut Source) -> Database {
-    let films = g.int(0..=2_usize);
+    let films = *g.pick(&[0, 1, 2, 2]);
     let films: Vec<_> = (0..films)
-        .map(|_| some_of(g, &[0, 1, 2]).into_iter().collect())
+        .map(|_| {
+            let mut genres: BTreeSet<_> = some_of(g, &[0, 1, 2]).into_iter().collect();
+            if g.bool_with(0.7) {
+                genres.insert(g.index(GENRES.len()));
+            }
+            genres
+        })
         .collect();
-    let torrents = g.int(0..=9_usize);
+    let torrents = *g.pick(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10]);
     let torrents = (0..torrents).map(|_| torrent(g, films.len())).collect();
     Database { films, torrents }
 }

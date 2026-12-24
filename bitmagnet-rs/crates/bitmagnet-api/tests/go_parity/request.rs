@@ -5,7 +5,7 @@ use ephyra::prelude::Source;
 use serde_json::{json, Map, Value};
 
 use crate::database::{
-    some_of, CONTENT_TYPES, GENRE_KEYS, LANGUAGES, RESOLUTIONS, SIZES, SOURCE_KEYS, TAGS,
+    some_of, Database, CONTENT_TYPES, GENRE_KEYS, LANGUAGES, RESOLUTIONS, SIZES, SOURCE_KEYS, TAGS,
     VIDEO_SOURCES, WORDS,
 };
 
@@ -83,8 +83,24 @@ impl Default for Search {
     }
 }
 
-pub(crate) fn search(g: &mut Source) -> Search {
-    let query = g.bool_with(0.6).then(|| query(g));
+/// Most searches aim at a torrent that is there, or they would find little. Half of them ask for one
+/// thing alone. If that leaves a torrent out, nothing else can have done it.
+pub(crate) fn search(g: &mut Source, database: &Database) -> Search {
+    let alone = g.bool_with(0.5).then(|| g.index(FACETS.len() + 2));
+    let wants = |g: &mut Source, one: usize| match alone {
+        Some(alone) => alone == one,
+        None => g.bool_with(0.2),
+    };
+    let (size, published_at) = (FACETS.len(), FACETS.len() + 1);
+    let mut aims = database.aims();
+    if let Some(facet) = alone.filter(|alone| *alone < FACETS.len()) {
+        aims.retain(|aim| !aim.values[facet].is_empty());
+    }
+    let aim = (!aims.is_empty() && g.bool_with(0.9)).then(|| g.pick(&aims));
+    let query = (alone.is_none() && g.bool_with(0.6)).then(|| match aim {
+        Some(aim) if g.bool_with(0.8) => query_of(g, &aim.words),
+        _ => query(g),
+    });
     let order = g.bool_with(0.8).then(|| match g.index(ORDERS.len()) {
         0 if query.is_none() => (1, true),
         0 => (0, true),
@@ -102,9 +118,26 @@ pub(crate) fn search(g: &mut Source) -> Search {
     ];
     let filters = known
         .into_iter()
-        .map(|(values, has_unknown)| {
-            if g.bool_with(0.8) {
+        .enumerate()
+        .map(|(facet, (values, has_unknown))| {
+            if !wants(g, facet) {
                 return Vec::new();
+            }
+            if let Some(aim) = aim {
+                let its = &aim.values[facet];
+                if its.is_empty() {
+                    return Vec::new();
+                }
+                let mut filter = vec![*g.pick(its)];
+                // A torrent needs all the tags and genres, but only one of the others.
+                let other = match FACETS[facet] {
+                    "torrentTag" | "genre" => *g.pick(its),
+                    _ => Some(*g.pick(values)),
+                };
+                if g.bool_with(0.3) && !filter.contains(&other) {
+                    filter.push(other);
+                }
+                return filter;
             }
             let mut filter: Vec<_> = some_of(g, values).into_iter().map(Some).collect();
             if has_unknown && g.bool_with(0.3) {
@@ -120,19 +153,20 @@ pub(crate) fn search(g: &mut Source) -> Search {
     };
     Search {
         query,
-        page: *g.pick(&[1, 1, 1, 2, 3, 10_000]),
+        page: *g.pick(&[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 10_000]),
         limit: *g.pick(&[1, 2, 3, 5, 20, 100]),
         order,
         filters,
-        size: g.bool_with(0.2).then(|| {
-            let (one, other) = (*g.pick(SIZES), *g.pick(SIZES));
+        size: wants(g, size).then(|| {
+            let one = aim.map_or_else(|| *g.pick(SIZES), |aim| aim.size);
+            let other = *g.pick(SIZES);
             match g.int(0..=2_u32) {
                 0 => (Some(one), None),
                 1 => (None, Some(one)),
                 _ => (Some(one.min(other)), Some(one.max(other))),
             }
         }),
-        published_at: g.bool_with(0.2).then(|| {
+        published_at: wants(g, published_at).then(|| {
             *g.pick(&[
                 "2024-01-01",
                 "2024-01-31",
@@ -185,10 +219,15 @@ fn query(g: &mut Source) -> String {
         ];
         return (*g.pick(&odd)).to_owned();
     }
+    let words: Vec<_> = WORDS.iter().map(|word| (*word).to_owned()).collect();
+    query_of(g, &words)
+}
+
+fn query_of(g: &mut Source, from: &[String]) -> String {
     let words = g.int(1..=2_usize);
     let words: Vec<_> = (0..words)
         .map(|_| {
-            let word = *g.pick(WORDS);
+            let word = g.pick(from).as_str();
             match g.int(0..=7_u32) {
                 0 => format!("!{word}"),
                 1 => format!("\"{word}\""),
@@ -253,6 +292,15 @@ impl Search {
         let filters = FACETS.iter().zip(&self.filters);
         let mut filters = filters.filter(|(_, filter)| !filter.is_empty());
         filters.any(|(name, _)| *name == facet)
+    }
+
+    /// Nothing else can leave a torrent out.
+    pub(crate) fn has_only(&self, facet: &str) -> bool {
+        let others = FACETS
+            .iter()
+            .any(|name| *name != facet && self.has_filter(name));
+        let others = others || self.query.is_some() || self.has_size() || self.has_time();
+        self.has_filter(facet) && !others
     }
 
     pub(crate) fn has_size(&self) -> bool {
