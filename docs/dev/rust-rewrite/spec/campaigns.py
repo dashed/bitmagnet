@@ -281,6 +281,7 @@ def theorems():
 
 
 def proofs():
+    os.environ.pop("CI", None)  # as in tools.sh there, or Lake compiles Aeneas's library again
     yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=PROOFS).strip(), ""
     files = []
     for line in (PROOFS / "crates.txt").read_text().splitlines():
