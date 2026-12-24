@@ -1080,19 +1080,33 @@ const fn facet_label(facet: TorrentContentFacet) -> &'static str {
     }
 }
 
+impl TorrentContentFacet {
+    /// The values of a facet that has the same ones in every database, each with its label.
+    /// `null` stands for "unknown".
+    #[must_use]
+    pub const fn fixed_values(self) -> Option<&'static [(&'static str, &'static str)]> {
+        match self {
+            Self::ContentType => Some(CONTENT_TYPE_VALUES),
+            Self::FileType => Some(FILE_TYPE_VALUES),
+            Self::Language => Some(LANGUAGE_VALUES),
+            Self::VideoResolution => Some(VIDEO_RESOLUTION_VALUES),
+            Self::VideoSource => Some(VIDEO_SOURCE_VALUES),
+            Self::Video3D => Some(VIDEO_3D_VALUES),
+            Self::VideoCodec => Some(VIDEO_CODEC_VALUES),
+            Self::VideoModifier => Some(VIDEO_MODIFIER_VALUES),
+            Self::TorrentSource | Self::TorrentTag | Self::ContentGenre | Self::ReleaseYear => None,
+        }
+    }
+}
+
 async fn facet_values(
     reader: Reader<'_>,
     facet: TorrentContentFacet,
 ) -> Result<BTreeMap<String, String>> {
+    if let Some(values) = facet.fixed_values() {
+        return Ok(static_values(values));
+    }
     match facet {
-        TorrentContentFacet::ContentType => Ok(static_values(CONTENT_TYPE_VALUES)),
-        TorrentContentFacet::FileType => Ok(static_values(FILE_TYPE_VALUES)),
-        TorrentContentFacet::Language => Ok(static_values(LANGUAGE_VALUES)),
-        TorrentContentFacet::VideoResolution => Ok(static_values(VIDEO_RESOLUTION_VALUES)),
-        TorrentContentFacet::VideoSource => Ok(static_values(VIDEO_SOURCE_VALUES)),
-        TorrentContentFacet::Video3D => Ok(static_values(VIDEO_3D_VALUES)),
-        TorrentContentFacet::VideoCodec => Ok(static_values(VIDEO_CODEC_VALUES)),
-        TorrentContentFacet::VideoModifier => Ok(static_values(VIDEO_MODIFIER_VALUES)),
         TorrentContentFacet::TorrentSource => {
             let rows = reader
                 .fetch_all(sqlx::query(TORRENT_SOURCE_VALUES_SQL))
@@ -1139,6 +1153,7 @@ async fn facet_values(
             }
             Ok(values)
         }
+        _ => unreachable!("{facet:?} has fixed values"),
     }
 }
 

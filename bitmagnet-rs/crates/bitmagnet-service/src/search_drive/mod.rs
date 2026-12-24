@@ -26,14 +26,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_proto::v1::path_search_health::ServingStatus;
 use bitmagnet_proto::v1::{PathCandidate, PathCandidatesResponse, PathSearchHealth};
-use bitmagnet_search_serve::{poll_once, Client, ClientConfig, HealthConfig, HealthState, Trust};
-use bitmagnet_service::search::{
-    Error, FacetRequest, Missing, OrderDirection, Reason, SearchRuntime, TorrentContentFacet,
-    TorrentContentOrder, TorrentContentOrderField,
+use bitmagnet_search_query::{
+    FacetRequest, OrderDirection, TorrentContentFacet, TorrentContentOrder,
+    TorrentContentOrderField,
 };
-use bitmagnet_service::torrents::{
-    search_torrents, Source, TorrentAnswer, TorrentQuery, DEFAULT_AGGREGATION_BUDGET,
-};
+use bitmagnet_search_serve::{poll_once, Missing, Reason, Trust};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions as _, PgPool};
@@ -44,8 +41,15 @@ use index::Index;
 use relay::{Kind, Relay, Verdict};
 use runtime::{Bug, Watched};
 
+use crate::service::Health;
+use crate::torrents::{Error, Source, TorrentAnswer, TorrentQuery};
+
 /// Names a migrated database. The driver works in a copy of it.
 const TEMPLATE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
+/// The arguments of drive-search.sh.
+const SETUP: &str = "SPOCK_DRIVE_SEARCH";
+/// Where spock reads the replies. The test harness prints to stdout.
+const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
 /// One unit of the model's time. The service's clock stands still but for `pass_time`.
 const UNIT: Duration = Duration::from_secs(5);
 /// Real time in which each step must have done all that it does.
@@ -99,25 +103,28 @@ impl Setup {
     }
 }
 
-fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("drive") => {}
-        // `cargo test` runs this too, without spock.
-        _ => {
-            println!("spock test runs this; see docs/dev/rust-rewrite/spec/search_route.spock");
-            return Ok(());
-        }
-    }
-    let setup = Setup::from_args(args)?;
+/// Does nothing unless `spock test` starts it, with drive-search.sh.
+#[test]
+#[ignore = "started by docs/dev/rust-rewrite/spec/drive-search.sh"]
+fn drive() {
+    let Some(setup) = std::env::var_os(SETUP) else {
+        println!("{SETUP} is not set, run by spock test");
+        return;
+    };
+    let setup = setup.into_string().expect("the setup is text");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
-    runtime.block_on(drive(setup))
+        .build()
+        .expect("a runtime");
+    let answered = Setup::from_args(setup.split_whitespace().map(str::to_owned))
+        .and_then(|setup| runtime.block_on(drive_a_copy(setup)));
+    if let Err(error) = answered {
+        panic!("{error:#}");
+    }
 }
 
 /// Works in a copy of the template database, and drops it in the end.
-async fn drive(setup: Setup) -> Result<()> {
+async fn drive_a_copy(setup: Setup) -> Result<()> {
     let url = std::env::var(TEMPLATE_URL).with_context(|| format!("{TEMPLATE_URL} not set"))?;
     let template: PgConnectOptions = url.parse()?;
     let from = template.get_database().context("no database is named")?;
@@ -177,6 +184,8 @@ async fn answer_all(setup: Setup, database: PgConnectOptions) -> Result<()> {
         address,
         pool,
     };
+    let replies = std::env::var_os(REPLIES).with_context(|| format!("{REPLIES} not set"))?;
+    let mut replies = std::fs::OpenOptions::new().write(true).open(replies)?;
     let mut run: Option<Run> = None;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
@@ -211,9 +220,7 @@ async fn answer_all(setup: Setup, database: PgConnectOptions) -> Result<()> {
             (Ok(_), None) => bail!("no run"),
         };
         let reply = reply.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
-        let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{reply}")?;
-        stdout.flush()?;
+        writeln!(replies, "{reply}")?;
     }
     Ok(())
 }
@@ -283,8 +290,7 @@ struct Check {
 /// One run of the model: a service of its own, and what the driver did.
 struct Run {
     service: Arc<Watched>,
-    client: Arc<Client>,
-    health: Arc<HealthState>,
+    health: Health,
     index: Condition,
     database: Condition,
     faults: u32,
@@ -294,17 +300,9 @@ struct Run {
 
 impl Run {
     async fn start(world: &mut World, trusted: bool) -> Result<Self> {
-        let setup = &world.setup;
-        let client = Arc::new(Client::connect(ClientConfig {
-            address: world.address.to_string(),
-            // The search and the health check have their own limits.
-            timeout: Duration::ZERO,
-        })?);
-        let health = Arc::new(HealthState::new());
-        let service = runtime::service(setup, &world.pool, &client, &health)?;
+        let (service, health) = runtime::service(&world.setup, &world.pool, world.address)?;
         let mut run = Self {
             service: Arc::new(service),
-            client,
             health,
             index: Condition::Up,
             database: Condition::Up,
@@ -314,7 +312,7 @@ impl Run {
         };
         run.settle(world).await?;
         if trusted {
-            run.start_check(world, false);
+            run.start_check(false);
             run.settle(world).await?;
             run.end_check(world);
             run.settle(world).await?;
@@ -448,7 +446,7 @@ impl Run {
             "index": format!("{:?}", self.index),
             "database": format!("{:?}", self.database),
             "faults": self.faults,
-            "trust": match self.health.trust() {
+            "trust": match self.health.state.trust() {
                 Trust::Trusted => json!("Trusted"),
                 Trust::Unavailable => json!({ "NotTrusted": "IndexUnavailable" }),
                 Trust::Behind => json!({ "NotTrusted": "IndexBehind" }),
@@ -487,7 +485,7 @@ impl Run {
             "query": search.query,
             "suits": search.suits,
             "phase": phase,
-            "fallback": option(self.service.declined(request).map(|reason| reason_state(reason))),
+            "fallback": option(self.service.declined(request).map(reason_state)),
             "age": search.age,
             "index_calls": world.index.seen(request),
             "database_calls": world.relay.seen(request, Kind::Page),
@@ -566,7 +564,7 @@ impl Run {
             }
             "check_starts" => {
                 let bug = world.setup.bug == Some(Bug::NeverTrustsAgain);
-                self.start_check(world, bug);
+                self.start_check(bug);
             }
             "check_ends" => self.end_check(world),
             "start" => {
@@ -660,19 +658,13 @@ impl Run {
     }
 
     /// Asks the index how it is, as the service's poller does. `ignored` is a planted bug.
-    fn start_check(&mut self, world: &World, ignored: bool) {
-        let config = HealthConfig {
-            interval: UNIT * world.setup.check,
-            ..HealthConfig::default()
-        };
-        let health = if ignored {
-            Arc::default()
-        } else {
-            Arc::clone(&self.health)
-        };
-        let client = Arc::clone(&self.client);
+    fn start_check(&mut self, ignored: bool) {
+        let mut health = self.health.clone();
+        if ignored {
+            health.state = Arc::default();
+        }
         let task = tokio::spawn(async move {
-            poll_once(client.as_ref(), &health, &config, now()).await;
+            poll_once(health.client.as_ref(), &health.state, &health.config, now()).await;
         });
         self.check = Some(Check { age: 0, task });
     }
@@ -730,19 +722,12 @@ impl Run {
                 logic: None,
                 filter: BTreeSet::new(),
             }],
-            filter: None,
-            limit: 10,
-            offset: 0,
             total_count: true,
             has_next_page: true,
-            aggregation_budget: DEFAULT_AGGREGATION_BUDGET,
+            ..TorrentQuery::default()
         };
         let service = Arc::clone(&self.service);
-        let task = tokio::spawn(async move {
-            let answer =
-                search_torrents(service.as_ref() as &dyn SearchRuntime, asked, false).await;
-            service.change(answer)
-        });
+        let task = tokio::spawn(async move { service.search(asked).await });
         let search = Search {
             query: query.to_owned(),
             suits,
@@ -790,7 +775,7 @@ fn answer_state(answer: &Result<TorrentAnswer, Error>) -> Result<Value> {
         Ok(answer) => answer,
         Err(Error::Busy) => return Ok(json!("Busy")),
         Err(Error::TimedOut) => return Ok(json!("TimedOut")),
-        Err(Error::Backend(_)) => return Ok(json!("Unavailable")),
+        Err(Error::Unavailable(_)) => return Ok(json!("Unavailable")),
         Err(error) => bail!("an unexpected error: {error}"),
     };
     let some = !answer.result.items.is_empty();

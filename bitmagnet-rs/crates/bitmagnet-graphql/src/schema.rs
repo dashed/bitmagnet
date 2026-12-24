@@ -7,6 +7,7 @@ pub mod queue_mutations;
 mod roots;
 pub(crate) mod scalars;
 mod search_resolvers;
+mod search_runtime;
 pub mod torrent_delete_mutations;
 pub mod torrent_files;
 pub mod torrent_reprocess_mutations;
@@ -15,7 +16,7 @@ pub mod torrent_tag_mutations;
 pub mod torrent_tags;
 
 use async_graphql::EmptySubscription;
-pub use bitmagnet_service::{file_search_client, lane_c, lane_s, runtime, search};
+use bitmagnet_service::files::SearchRuntime;
 
 use crate::health::{HealthRuntime, RuntimeConfig};
 
@@ -34,7 +35,7 @@ pub use queue_mutations::{
     QueueMutationsError, QueueMutationsRuntime, QueueMutationsRuntimeData,
 };
 pub use roots::{Mutation, Query};
-pub use search::{SearchRuntime, SearchRuntimeData};
+pub use search_runtime::SearchRuntimeData;
 pub use torrent_delete_mutations::{
     admit_torrent_delete_writer_authority, PgTorrentDeleteMutationsRuntime,
     TorrentDeleteMutationsError, TorrentDeleteMutationsRuntime, TorrentDeleteMutationsRuntimeData,
@@ -230,31 +231,29 @@ mod tests {
 
     use super::{build_runtime_schema, build_runtime_search_schema, build_schema};
     use crate::health::RuntimeConfig;
-    use crate::schema::search::{self, SearchRequest, SearchResult, SearchRuntime};
-    use bitmagnet_service::times::SearchTimes;
+    use bitmagnet_service::files::SearchRuntime;
+    use bitmagnet_service::query::SearchResult;
+    use bitmagnet_service::{Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch};
 
     struct FakeSearchRuntime {
         called: Arc<AtomicBool>,
     }
 
     #[async_trait]
-    impl SearchRuntime for FakeSearchRuntime {
-        fn times(&self) -> SearchTimes {
-            SearchTimes::DEFAULT
-        }
-
-        async fn pg_torrent_content(
-            &self,
-            _request: SearchRequest,
-            _until: tokio::time::Instant,
-        ) -> search::Result<SearchResult> {
+    impl TorrentSearch for FakeSearchRuntime {
+        async fn search(&self, _query: TorrentQuery) -> Result<TorrentAnswer> {
             self.called.store(true, Ordering::Relaxed);
-            Ok(SearchResult {
-                total_count: 17,
-                ..SearchResult::default()
+            Ok(TorrentAnswer {
+                result: SearchResult {
+                    total_count: 17,
+                    ..SearchResult::default()
+                },
+                source: Source::PostgreSql { fallback: None },
             })
         }
     }
+
+    impl SearchRuntime for FakeSearchRuntime {}
 
     #[tokio::test]
     async fn build_schema_injects_version_into_query_resolver() {

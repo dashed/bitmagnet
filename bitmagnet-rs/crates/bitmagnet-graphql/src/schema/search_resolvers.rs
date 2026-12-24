@@ -4,13 +4,19 @@ use std::collections::{BTreeSet, HashSet};
 
 use async_graphql::{Context, Error, MaybeUndefined, Result, ID};
 use bitmagnet_model::{file_extension_from_path, ContentType as ModelContentType, UnixMicros};
+use bitmagnet_service::files::{
+    FileFacetsRequest, FilePathTypeaheadRequest, FileRowSort, FileRowsResult, FileSearchRequest,
+    Filters, SearchRuntime, MAX_PATH_SEARCH_LIMIT,
+};
 use bitmagnet_service::present::{
-    bytes_hex, episodes_label, magnet_uri, natural_cmp, rfc3339_micros,
+    by_label, bytes_hex, episodes_label, magnet_uri, natural_cmp, rfc3339_micros,
 };
-use bitmagnet_service::torrents::{
-    refine_only_query_options, search_torrents, TorrentQuery, DEFAULT_AGGREGATION_BUDGET,
-    DEFAULT_PAGE_SIZE, MAX_PATH_SEARCH_LIMIT,
+use bitmagnet_service::query::{
+    AggregationGroup, AggregationItem, Aggregations, Criteria, FacetLogic, FacetRequest,
+    OrderDirection, SearchResult, SearchResultItem, TorrentContentFacet, TorrentContentOrder,
+    TorrentContentOrderField,
 };
+use bitmagnet_service::TorrentQuery;
 
 use super::enums::{
     ContentType, FacetLogic as GraphqlFacetLogic, FileFacetField, FileType, FilesStatus, Language,
@@ -29,12 +35,7 @@ use super::objects::{
     TorrentSourceAgg, TorrentSourceInfo, TorrentTagAgg, VideoResolutionAgg, VideoSourceAgg,
 };
 use super::scalars::{DateTime, Hash20, Hash32, Year};
-use super::search::{
-    self, Criteria, FacetRequest, FileFacetsRequest, FilePathTypeaheadRequest, FileRowSort,
-    FileRowsResult, FileSearchRequest, Filters, OrderDirection, SearchResult, SearchResultItem,
-    SearchRuntime, SearchRuntimeData, TorrentContentFacet, TorrentContentOrder,
-    TorrentContentOrderField,
-};
+use super::search_runtime::SearchRuntimeData;
 
 const FILE_SEARCH_DEFAULT_LIMIT: u32 = 20;
 const FILE_SEARCH_MAX_LIMIT: u32 = 100;
@@ -66,9 +67,11 @@ async fn search_with_runtime(
     input: TorrentContentSearchQueryInput,
     include_files: bool,
 ) -> Result<TorrentContentSearchResult> {
-    let answer = search_torrents(runtime, torrent_query(&input)?, include_files)
-        .await
-        .map_err(backend_error)?;
+    let query = TorrentQuery {
+        files: include_files,
+        ..torrent_query(&input)?
+    };
+    let answer = runtime.search(query).await.map_err(backend_error)?;
     map_search_result(answer.result, include_files)
 }
 
@@ -93,22 +96,19 @@ async fn collapse_paths_with_runtime(
 
     let raw_limit = optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(0);
     let limit = if raw_limit == 0 {
-        DEFAULT_PAGE_SIZE
+        TorrentQuery::default().limit
     } else {
         raw_limit.min(MAX_PATH_SEARCH_LIMIT)
     };
     let offset = optional_nonnegative_u32(&input.offset, "offset")?.unwrap_or(0);
-    let options = refine_only_query_options(runtime.search_build_config());
     let (groups, served) = runtime
         .collapse_paths(
             Filters {
                 query: input.query_string,
                 ..Filters::default()
             },
-            options,
             limit,
             offset,
-            Vec::new(),
         )
         .await
         .map_err(backend_error)?;
@@ -166,13 +166,7 @@ async fn file_search_with_runtime(
             max_size: request.max_size,
         };
         let (result, served) = runtime
-            .search_file_rows(
-                filters,
-                refine_only_query_options(runtime.search_build_config()),
-                request.limit,
-                request.offset,
-                request.sort.clone(),
-            )
+            .search_file_rows(filters, request.limit, request.offset, request.sort.clone())
             .await
             .map_err(backend_error)?;
         if served {
@@ -186,11 +180,7 @@ async fn file_search_with_runtime(
         ));
     }
 
-    let until = runtime.times().deadline();
-    let result = runtime
-        .file_search(request, until)
-        .await
-        .map_err(backend_error)?;
+    let result = runtime.file_search(request).await.map_err(backend_error)?;
     map_file_rows_result(result)
 }
 
@@ -269,11 +259,7 @@ async fn path_typeahead_with_runtime(
             return Err(Error::new("typeahead prefix too short"));
         }
         let (suggestions, served) = runtime
-            .path_typeahead(
-                request.prefix.clone(),
-                refine_only_query_options(runtime.search_build_config()),
-                request.limit,
-            )
+            .path_typeahead(request.prefix.clone(), request.limit)
             .await
             .map_err(backend_error)?;
         if served {
@@ -292,13 +278,14 @@ fn runtime(ctx: &Context<'_>) -> Result<std::sync::Arc<dyn SearchRuntime>> {
     Ok(ctx.data::<SearchRuntimeData>()?.shared())
 }
 
-fn backend_error(error: search::Error) -> Error {
+fn backend_error(error: bitmagnet_service::Error) -> Error {
     Error::new(error.to_string())
 }
 
 fn torrent_query(input: &TorrentContentSearchQueryInput) -> Result<TorrentQuery> {
     let has_query_string = input.query_string.is_value();
-    let limit = optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(DEFAULT_PAGE_SIZE);
+    let defaults = TorrentQuery::default();
+    let limit = optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(defaults.limit);
     Ok(TorrentQuery {
         text: input.query_string.value().cloned(),
         order: resolved_order(input, has_query_string),
@@ -312,7 +299,8 @@ fn torrent_query(input: &TorrentContentSearchQueryInput) -> Result<TorrentQuery>
             .aggregation_budget
             .value()
             .copied()
-            .unwrap_or(DEFAULT_AGGREGATION_BUDGET),
+            .unwrap_or(defaults.aggregation_budget),
+        files: false,
     })
 }
 
@@ -510,7 +498,7 @@ fn resolved_facets(input: Option<&TorrentContentFacetsInput>) -> Result<Vec<Face
 fn facet_request(
     facet: TorrentContentFacet,
     aggregate: &MaybeUndefined<bool>,
-    logic: Option<search::FacetLogic>,
+    logic: Option<FacetLogic>,
     filter: Option<Vec<String>>,
 ) -> FacetRequest {
     FacetRequest {
@@ -521,10 +509,10 @@ fn facet_request(
     }
 }
 
-fn facet_logic(logic: &MaybeUndefined<GraphqlFacetLogic>) -> Option<search::FacetLogic> {
+fn facet_logic(logic: &MaybeUndefined<GraphqlFacetLogic>) -> Option<FacetLogic> {
     logic.value().map(|logic| match logic {
-        GraphqlFacetLogic::And => search::FacetLogic::And,
-        GraphqlFacetLogic::Or => search::FacetLogic::Or,
+        GraphqlFacetLogic::And => FacetLogic::And,
+        GraphqlFacetLogic::Or => FacetLogic::Or,
     })
 }
 
@@ -768,10 +756,11 @@ fn map_search_item(mut item: SearchResultItem, include_files: bool) -> Result<To
             })
             .collect()
     });
-    let episodes = (!item.episodes.is_empty()).then(|| Episodes {
+    let episodes = (!item.episodes.0.is_empty()).then(|| Episodes {
         label: episodes_label(&item.episodes),
         seasons: item
             .episodes
+            .0
             .iter()
             .map(|(season, episodes)| Season {
                 season: *season,
@@ -799,8 +788,7 @@ fn map_search_item(mut item: SearchResultItem, include_files: bool) -> Result<To
         episodes,
         video_resolution: item
             .video_resolution
-            .as_deref()
-            .map(parse_video_resolution)
+            .map(|resolution| parse_video_resolution(resolution.as_str()))
             .transpose()?,
         video_source: item
             .torrent_content
@@ -813,7 +801,10 @@ fn map_search_item(mut item: SearchResultItem, include_files: bool) -> Result<To
             .as_deref()
             .map(parse_video_codec)
             .transpose()?,
-        video_3d: item.video_3d.as_deref().map(parse_video_3d).transpose()?,
+        video_3d: item
+            .video_3d
+            .map(|video| parse_video_3d(video.as_str()))
+            .transpose()?,
         video_modifier: item
             .torrent_content_video_modifier
             .as_deref()
@@ -958,11 +949,12 @@ fn map_content(content: &bitmagnet_model::Content, item: &SearchResultItem) -> R
     })
 }
 
-fn map_aggregations(aggregations: &search::Aggregations) -> Result<TorrentContentAggregations> {
+fn map_aggregations(aggregations: &Aggregations) -> Result<TorrentContentAggregations> {
     Ok(TorrentContentAggregations {
-        content_type: map_typed_agg(
-            aggregations.get(TorrentContentFacet::ContentType.key()),
-            |value| parse_content_type(value).map(Some),
+        content_type: map_agg(
+            aggregations,
+            TorrentContentFacet::ContentType,
+            parse_content_type,
             |value, item| ContentTypeAgg {
                 value,
                 label: item.label.clone(),
@@ -970,56 +962,65 @@ fn map_aggregations(aggregations: &search::Aggregations) -> Result<TorrentConten
                 is_estimate: item.is_estimate,
             },
         )?,
-        torrent_source: map_non_null_string_agg(
-            aggregations.get(TorrentContentFacet::TorrentSource.key()),
+        torrent_source: map_agg(
+            aggregations,
+            TorrentContentFacet::TorrentSource,
+            |value| Ok(value.to_owned()),
             |value, item| TorrentSourceAgg {
-                value,
+                value: value.expect("has no unknown"),
                 label: item.label.clone(),
                 count: bounded_i32(item.count),
                 is_estimate: item.is_estimate,
             },
         )?,
-        torrent_tag: map_non_null_string_agg(
-            aggregations.get(TorrentContentFacet::TorrentTag.key()),
+        torrent_tag: map_agg(
+            aggregations,
+            TorrentContentFacet::TorrentTag,
+            |value| Ok(value.to_owned()),
             |value, item| TorrentTagAgg {
-                value,
+                value: value.expect("has no unknown"),
                 label: item.label.clone(),
                 count: bounded_i32(item.count),
                 is_estimate: item.is_estimate,
             },
         )?,
-        torrent_file_type: map_typed_agg(
-            aggregations.get(TorrentContentFacet::FileType.key()),
-            |value| parse_file_type(value).map(Some),
+        torrent_file_type: map_agg(
+            aggregations,
+            TorrentContentFacet::FileType,
+            parse_file_type,
             |value, item| TorrentFileTypeAgg {
-                value: value.expect("file type aggregation is non-null"),
+                value: value.expect("file type has no unknown"),
                 label: item.label.clone(),
                 count: bounded_i32(item.count),
                 is_estimate: item.is_estimate,
             },
         )?,
-        language: map_typed_agg(
-            aggregations.get(TorrentContentFacet::Language.key()),
-            |value| parse_language(value).map(Some),
+        language: map_agg(
+            aggregations,
+            TorrentContentFacet::Language,
+            parse_language,
             |value, item| LanguageAgg {
-                value: value.expect("language aggregation is non-null"),
+                value: value.expect("language has no unknown"),
                 label: item.label.clone(),
                 count: bounded_i32(item.count),
                 is_estimate: item.is_estimate,
             },
         )?,
-        genre: map_non_null_string_agg(
-            aggregations.get(TorrentContentFacet::ContentGenre.key()),
+        genre: map_agg(
+            aggregations,
+            TorrentContentFacet::ContentGenre,
+            |value| Ok(value.to_owned()),
             |value, item| GenreAgg {
-                value,
+                value: value.expect("has no unknown"),
                 label: item.label.clone(),
                 count: bounded_i32(item.count),
                 is_estimate: item.is_estimate,
             },
         )?,
-        release_year: map_typed_agg(
-            aggregations.get(TorrentContentFacet::ReleaseYear.key()),
-            |value| Ok(Some(Year(value.to_owned()))),
+        release_year: map_agg(
+            aggregations,
+            TorrentContentFacet::ReleaseYear,
+            |value| Ok(Year(value.to_owned())),
             |value, item| ReleaseYearAgg {
                 value,
                 label: item.label.clone(),
@@ -1027,9 +1028,10 @@ fn map_aggregations(aggregations: &search::Aggregations) -> Result<TorrentConten
                 is_estimate: item.is_estimate,
             },
         )?,
-        video_resolution: map_typed_agg(
-            aggregations.get(TorrentContentFacet::VideoResolution.key()),
-            |value| parse_video_resolution(value).map(Some),
+        video_resolution: map_agg(
+            aggregations,
+            TorrentContentFacet::VideoResolution,
+            parse_video_resolution,
             |value, item| VideoResolutionAgg {
                 value,
                 label: item.label.clone(),
@@ -1037,9 +1039,10 @@ fn map_aggregations(aggregations: &search::Aggregations) -> Result<TorrentConten
                 is_estimate: item.is_estimate,
             },
         )?,
-        video_source: map_typed_agg(
-            aggregations.get(TorrentContentFacet::VideoSource.key()),
-            |value| parse_video_source(value).map(Some),
+        video_source: map_agg(
+            aggregations,
+            TorrentContentFacet::VideoSource,
+            parse_video_source,
             |value, item| VideoSourceAgg {
                 value,
                 label: item.label.clone(),
@@ -1050,48 +1053,20 @@ fn map_aggregations(aggregations: &search::Aggregations) -> Result<TorrentConten
     })
 }
 
-fn map_typed_agg<T, O>(
-    group: Option<&search::AggregationGroup>,
-    parse: impl Fn(&str) -> Result<Option<T>>,
-    build: impl Fn(Option<T>, &search::AggregationItem) -> O,
+fn map_agg<T, O>(
+    counts: &Aggregations,
+    facet: TorrentContentFacet,
+    parse: impl Fn(&str) -> Result<T>,
+    build: impl Fn(Option<T>, &AggregationItem) -> O,
 ) -> Result<Option<Vec<O>>> {
-    let Some(group) = group else {
-        return Ok(None);
-    };
-    let mut values = group
-        .items
-        .iter()
-        .filter(|(value, _)| value.as_str() != "null")
-        .map(|(value, item)| Ok((build(parse(value)?, item), item.label.clone())))
-        .collect::<Result<Vec<_>>>()?;
-    values.sort_by(|left, right| natural_cmp(&left.1, &right.1));
-    let mut out = values
-        .into_iter()
-        .map(|(value, _)| value)
-        .collect::<Vec<_>>();
-    if let Some(item) = group.items.get("null") {
-        out.push(build(None, item));
-    }
-    Ok(Some(out))
-}
-
-fn map_non_null_string_agg<O>(
-    group: Option<&search::AggregationGroup>,
-    build: impl Fn(String, &search::AggregationItem) -> O,
-) -> Result<Option<Vec<O>>> {
-    let Some(group) = group else {
-        return Ok(None);
-    };
-    if group.items.contains_key("null") {
-        return Err(Error::new("non-null aggregation contained a null bucket"));
-    }
-    let mut values = group
-        .items
-        .iter()
-        .map(|(value, item)| (build(value.clone(), item), item.label.clone()))
-        .collect::<Vec<_>>();
-    values.sort_by(|left, right| natural_cmp(&left.1, &right.1));
-    Ok(Some(values.into_iter().map(|(value, _)| value).collect()))
+    by_label(counts, facet)
+        .map(|values| {
+            let values = values.into_iter();
+            values
+                .map(|(value, item)| Ok(build(value.map(&parse).transpose()?, item)))
+                .collect()
+        })
+        .transpose()
 }
 
 fn timestamp(moment: UnixMicros) -> Result<DateTime> {
@@ -1404,26 +1379,18 @@ mod tests {
     use std::sync::Mutex;
 
     use bitmagnet_model::{Content as ModelContent, FilesStatus as ModelFilesStatus};
+    use bitmagnet_service::files::{
+        FileFacet, FileFacetBucket, FileFacetsResult, PathGroup, SearchFeatures,
+    };
     use bitmagnet_service::present::query_escape;
-    use bitmagnet_service::search::{PathAnswer, Reason};
-    use bitmagnet_service::times::SearchTimes;
-    use bitmagnet_service::torrents::SearchPlan;
-    use tokio::time::Instant;
+    use bitmagnet_service::query::TorrentSourceInfo as RuntimeTorrentSourceInfo;
+    use bitmagnet_service::{Source, TorrentAnswer, TorrentSearch};
 
     use super::*;
-    use crate::schema::inputs::{
-        FileSearchSortInput, SizeRangeInput, TorrentContentOrderByInput, TorrentFileTypeFacetInput,
-    };
-    use crate::schema::search::{
-        AggregationGroup, AggregationItem, FileFacet, FileFacetBucket, FileFacetsResult, PathGroup,
-        QueryOptions, SearchBuildConfig, SearchFeatures, SearchRequest,
-        TorrentSourceInfo as RuntimeTorrentSourceInfo,
-    };
+    use crate::schema::inputs::FileSearchSortInput;
 
     #[derive(Default)]
     struct MockRuntime {
-        composer_served: bool,
-        composer_error: bool,
         file_route_served: bool,
         collapse_served: bool,
         typeahead_served: bool,
@@ -1434,95 +1401,57 @@ mod tests {
         file_route_enabled: bool,
         collapse_enabled: bool,
         features: SearchFeatures,
-        build: SearchBuildConfig,
-        composer_result: SearchResult,
-        pg_result: SearchResult,
         file_result: FileRowsResult,
         collapse_groups: Vec<PathGroup>,
         typeahead_result: Vec<String>,
         suggest_result: Vec<String>,
         file_facets_result: FileFacetsResult,
         l2_typeahead_result: Vec<String>,
-        composer_calls: AtomicUsize,
-        pg_calls: AtomicUsize,
         file_route_calls: AtomicUsize,
         l2_file_calls: AtomicUsize,
         collapse_calls: AtomicUsize,
         typeahead_calls: AtomicUsize,
         suggest_calls: AtomicUsize,
         l2_typeahead_calls: AtomicUsize,
-        captured_composer: Mutex<Vec<(Filters, QueryOptions, u32, u32)>>,
-        captured_pg: Mutex<Vec<SearchRequest>>,
+        captured_torrents: Mutex<Vec<TorrentQuery>>,
         captured_file: Mutex<Vec<FileSearchRequest>>,
-        captured_collapse: Mutex<Vec<(Filters, QueryOptions, u32, u32)>>,
+        captured_collapse: Mutex<Vec<(Filters, u32, u32)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TorrentSearch for MockRuntime {
+        async fn search(&self, query: TorrentQuery) -> bitmagnet_service::Result<TorrentAnswer> {
+            self.captured_torrents.lock().unwrap().push(query);
+            Ok(TorrentAnswer {
+                result: SearchResult::default(),
+                source: Source::PostgreSql { fallback: None },
+            })
+        }
     }
 
     #[async_trait::async_trait]
     impl SearchRuntime for MockRuntime {
-        fn times(&self) -> SearchTimes {
-            SearchTimes::DEFAULT
-        }
-
-        async fn pg_torrent_content(
-            &self,
-            request: SearchRequest,
-            _until: Instant,
-        ) -> search::Result<SearchResult> {
-            self.pg_calls.fetch_add(1, AtomicOrdering::Relaxed);
-            self.captured_pg.lock().unwrap().push(request);
-            Ok(self.pg_result.clone())
-        }
-
-        async fn torrent_content(
-            &self,
-            filters: Filters,
-            options: QueryOptions,
-            limit: u32,
-            offset: u32,
-            _sorts: Vec<bitmagnet_proto::v1::SortBy>,
-        ) -> search::Result<PathAnswer<SearchResult>> {
-            self.composer_calls.fetch_add(1, AtomicOrdering::Relaxed);
-            self.captured_composer
-                .lock()
-                .unwrap()
-                .push((filters, options, limit, offset));
-            if self.composer_error {
-                return Err(search::Error::Backend("composer failed".into()));
-            }
-            Ok(if self.composer_served {
-                PathAnswer::Served {
-                    result: self.composer_result.clone(),
-                    missing: Default::default(),
-                }
-            } else {
-                PathAnswer::Declined(Reason::IndexFailed)
-            })
-        }
-
         async fn collapse_paths(
             &self,
             filters: Filters,
-            options: QueryOptions,
             limit: u32,
             offset: u32,
-            _sorts: Vec<bitmagnet_proto::v1::SortBy>,
-        ) -> search::Result<(Vec<PathGroup>, bool)> {
+        ) -> bitmagnet_service::Result<(Vec<PathGroup>, bool)> {
             self.collapse_calls.fetch_add(1, AtomicOrdering::Relaxed);
             self.captured_collapse
                 .lock()
                 .unwrap()
-                .push((filters, options, limit, offset));
+                .push((filters, limit, offset));
             Ok((self.collapse_groups.clone(), self.collapse_served))
         }
 
         async fn search_file_rows(
             &self,
             _filters: Filters,
-            _options: QueryOptions,
             _limit: u32,
             _offset: u32,
             _sort_by: Vec<FileRowSort>,
-        ) -> search::Result<(FileRowsResult, bool)> {
+        ) -> bitmagnet_service::Result<(FileRowsResult, bool)> {
             self.file_route_calls.fetch_add(1, AtomicOrdering::Relaxed);
             Ok((self.file_result.clone(), self.file_route_served))
         }
@@ -1530,8 +1459,7 @@ mod tests {
         async fn file_search(
             &self,
             request: FileSearchRequest,
-            _until: Instant,
-        ) -> search::Result<FileRowsResult> {
+        ) -> bitmagnet_service::Result<FileRowsResult> {
             self.l2_file_calls.fetch_add(1, AtomicOrdering::Relaxed);
             self.captured_file.lock().unwrap().push(request);
             Ok(self.file_result.clone())
@@ -1540,16 +1468,15 @@ mod tests {
         async fn file_search_facets(
             &self,
             _request: FileFacetsRequest,
-        ) -> search::Result<FileFacetsResult> {
+        ) -> bitmagnet_service::Result<FileFacetsResult> {
             Ok(self.file_facets_result.clone())
         }
 
         async fn path_typeahead(
             &self,
             _prefix: String,
-            _options: QueryOptions,
             _limit: u32,
-        ) -> search::Result<(Vec<String>, bool)> {
+        ) -> bitmagnet_service::Result<(Vec<String>, bool)> {
             self.typeahead_calls.fetch_add(1, AtomicOrdering::Relaxed);
             Ok((self.typeahead_result.clone(), self.typeahead_served))
         }
@@ -1558,7 +1485,7 @@ mod tests {
             &self,
             _prefix: String,
             _limit: u32,
-        ) -> search::Result<(Vec<String>, bool)> {
+        ) -> bitmagnet_service::Result<(Vec<String>, bool)> {
             self.suggest_calls.fetch_add(1, AtomicOrdering::Relaxed);
             Ok((self.suggest_result.clone(), self.suggest_served))
         }
@@ -1566,7 +1493,7 @@ mod tests {
         async fn file_path_typeahead(
             &self,
             _request: FilePathTypeaheadRequest,
-        ) -> search::Result<Vec<String>> {
+        ) -> bitmagnet_service::Result<Vec<String>> {
             self.l2_typeahead_calls
                 .fetch_add(1, AtomicOrdering::Relaxed);
             Ok(self.l2_typeahead_result.clone())
@@ -1595,17 +1522,6 @@ mod tests {
         fn features(&self) -> SearchFeatures {
             self.features
         }
-
-        fn search_build_config(&self) -> SearchBuildConfig {
-            self.build
-        }
-    }
-
-    fn build_search_plan(
-        input: &TorrentContentSearchQueryInput,
-        build: SearchBuildConfig,
-    ) -> Result<SearchPlan> {
-        Ok(torrent_query(input)?.plan(build))
     }
 
     /// Reads an input as a request would give it.
@@ -1640,144 +1556,104 @@ mod tests {
         }
     }
 
-    fn empty_search_input() -> TorrentContentSearchQueryInput {
-        TorrentContentSearchQueryInput {
-            aggregation_budget: MaybeUndefined::Undefined,
-            cached: MaybeUndefined::Undefined,
-            facets: MaybeUndefined::Undefined,
-            has_next_page: MaybeUndefined::Undefined,
-            info_hashes: None,
-            limit: MaybeUndefined::Undefined,
-            offset: MaybeUndefined::Undefined,
-            order_by: None,
-            page: MaybeUndefined::Undefined,
-            query_string: MaybeUndefined::Undefined,
-            total_count: MaybeUndefined::Undefined,
-        }
-    }
-
-    fn routed_search_input() -> TorrentContentSearchQueryInput {
-        let mut input = empty_search_input();
-        input.query_string = MaybeUndefined::Value("matrix".into());
-        input.order_by = Some(vec![TorrentContentOrderByInput {
-            descending: MaybeUndefined::Value(true),
-            field: TorrentContentOrderByField::Relevance,
-        }]);
-        input
-    }
-
-    fn routed_runtime(served: bool) -> MockRuntime {
-        MockRuntime {
-            composer_served: served,
-            eligible: true,
-            healthy: true,
-            typeahead_enabled: true,
-            ..MockRuntime::default()
-        }
-    }
-
     fn sample_item() -> SearchResultItem {
         let info_hash: bitmagnet_model::InfoHash =
             "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
-        SearchResultItem {
+        let mut item = SearchResultItem::for_test(info_hash, "Movie Name", 5_000_000_000);
+        item.content_type = Some(ModelContentType::Movie);
+        item.published_at = UnixMicros::from_seconds(1_700_000_000);
+        item.seeders = Some(11);
+        item.leechers = Some(2);
+        item.files_count = Some(1);
+        item.video_resolution = Some(bitmagnet_search_query::VideoResolution::V1080p);
+        item.video_codec = Some("x265".into());
+        item.release_group = Some("GROUP".into());
+        item.release_year = Some(2024);
+        item.imdb_id = Some("tt0133093".into());
+        item.tmdb_id = Some("603".into());
+        item.info_hash_v1 = Some([0x11; 20]);
+        item.info_hash_v2 = Some([0x22; 32]);
+        item.torrent_content = bitmagnet_model::TorrentContent {
+            id: "movie:tmdb:1".into(),
+            info_hash,
+            content_type: Some(ModelContentType::Movie),
+            content_source: Some("tmdb".into()),
+            content_id: Some("1".into()),
+            languages: vec!["en".into()],
+            video_resolution: Some("V1080p".into()),
+            video_source: Some("BluRay".into()),
+            video_codec: Some("x265".into()),
+            release_group: Some("GROUP".into()),
+            seeders: Some(11),
+            leechers: Some(2),
+            published_at: 1_700_000_000,
+            size: 5_000_000_000,
+            files_count: Some(1),
+        };
+        item.torrent_content_video_modifier = Some("REMUX".into());
+        item.torrent_content_created_at = UnixMicros::from_seconds(1_600_000_000);
+        item.torrent_content_updated_at = UnixMicros::from_seconds(1_700_000_001);
+        item.torrent = bitmagnet_model::Torrent {
             info_hash,
             name: "Movie Name".into(),
             size: 5_000_000_000,
-            content_type: Some(ModelContentType::Movie),
-            published_at: UnixMicros::from_seconds(1_700_000_000),
+            private: false,
+            files_status: ModelFilesStatus::Multi,
+            extension: None,
+            files_count: Some(1),
+            files_data: None,
+            file_extensions: vec!["mkv".into()],
+        };
+        item.refine_files = vec![bitmagnet_model::BlobFile {
+            index: 0,
+            path: "Movie.Name.MKV".into(),
+            extension: String::new(),
+            size: 5_000_000_000,
+        }];
+        item.torrent_created_at = UnixMicros::from_seconds(1_600_000_000);
+        item.torrent_updated_at = UnixMicros::from_seconds(1_700_000_001);
+        item.torrent_meta_version = Some(2);
+        item.torrent_sources = vec![RuntimeTorrentSourceInfo {
+            key: "dht".into(),
+            name: "DHT".into(),
+            import_id: None,
             seeders: Some(11),
             leechers: Some(2),
-            files_count: Some(1),
-            video_resolution: Some("V1080p".into()),
-            video_3d: None,
-            video_codec: Some("x265".into()),
-            release_group: Some("GROUP".into()),
-            episodes: search::Episodes::new(),
+            published_at: None,
+            seen_count: 7,
+            first_seen_at: UnixMicros::from_seconds(1_600_000_000),
+            last_seen_at: UnixMicros::from_seconds(1_700_000_001),
+        }];
+        item.torrent_tags = vec!["trusted".into()];
+        item.content = Some(ModelContent {
+            content_type: ModelContentType::Movie,
+            source: "tmdb".into(),
+            id: "1".into(),
+            title: "Movie".into(),
             release_year: Some(2024),
-            imdb_id: Some("tt0133093".into()),
-            tmdb_id: Some("603".into()),
-            info_hash_v1: Some([0x11; 20]),
-            info_hash_v2: Some([0x22; 32]),
-            torrent_content: bitmagnet_model::TorrentContent {
-                id: "movie:tmdb:1".into(),
-                info_hash,
-                content_type: Some(ModelContentType::Movie),
-                content_source: Some("tmdb".into()),
-                content_id: Some("1".into()),
-                languages: vec!["en".into()],
-                video_resolution: Some("V1080p".into()),
-                video_source: Some("BluRay".into()),
-                video_codec: Some("x265".into()),
-                release_group: Some("GROUP".into()),
-                seeders: Some(11),
-                leechers: Some(2),
-                published_at: 1_700_000_000,
-                size: 5_000_000_000,
-                files_count: Some(1),
-            },
-            torrent_content_video_modifier: Some("REMUX".into()),
-            torrent_content_created_at: UnixMicros::from_seconds(1_600_000_000),
-            torrent_content_updated_at: UnixMicros::from_seconds(1_700_000_001),
-            torrent: bitmagnet_model::Torrent {
-                info_hash,
-                name: "Movie Name".into(),
-                size: 5_000_000_000,
-                private: false,
-                files_status: ModelFilesStatus::Multi,
-                extension: None,
-                files_count: Some(1),
-                files_data: None,
-                file_extensions: vec!["mkv".into()],
-            },
-            refine_files: vec![bitmagnet_model::BlobFile {
-                index: 0,
-                path: "Movie.Name.MKV".into(),
-                extension: String::new(),
-                size: 5_000_000_000,
-            }],
-            torrent_created_at: UnixMicros::from_seconds(1_600_000_000),
-            torrent_updated_at: UnixMicros::from_seconds(1_700_000_001),
-            torrent_meta_version: Some(2),
-            torrent_sources: vec![RuntimeTorrentSourceInfo {
-                key: "dht".into(),
-                name: "DHT".into(),
-                import_id: None,
-                seeders: Some(11),
-                leechers: Some(2),
-                seen_count: 7,
-                first_seen_at: UnixMicros::from_seconds(1_600_000_000),
-                last_seen_at: UnixMicros::from_seconds(1_700_000_001),
-            }],
-            torrent_tags: vec!["trusted".into()],
-            content: Some(ModelContent {
-                content_type: ModelContentType::Movie,
-                source: "tmdb".into(),
-                id: "1".into(),
-                title: "Movie".into(),
-                release_year: Some(2024),
-                original_language: Some("en".into()),
-                original_title: None,
-                overview: Some("Overview".into()),
-                runtime: Some(120),
-                popularity: Some(10.0),
-                vote_average: Some(8.0),
-                vote_count: Some(100),
-                release_date: None,
-                adult: None,
-                created_at: Some(1_500_000_000),
-                updated_at: Some(1_500_000_001),
-                tsv: Default::default(),
-                collections: Vec::new(),
-                attributes: Vec::new(),
-            }),
-            content_created_at: Some(UnixMicros(1_500_000_000_000_000)),
-            content_updated_at: Some(UnixMicros(1_500_000_001_250_000)),
-            title: "Movie (2024)".into(),
-            dht_seen_count: 7,
-            dht_first_seen_at: Some(UnixMicros::from_seconds(1_600_000_000)),
-            dht_last_seen_at: Some(UnixMicros::from_seconds(1_700_000_001)),
-            query_string_rank: 0.75,
-        }
+            original_language: Some("en".into()),
+            original_title: None,
+            overview: Some("Overview".into()),
+            runtime: Some(120),
+            popularity: Some(10.0),
+            vote_average: Some(8.0),
+            vote_count: Some(100),
+            release_date: None,
+            adult: None,
+            created_at: Some(1_500_000_000),
+            updated_at: Some(1_500_000_001),
+            tsv: Default::default(),
+            collections: Vec::new(),
+            attributes: Vec::new(),
+        });
+        item.content_created_at = Some(UnixMicros(1_500_000_000_000_000));
+        item.content_updated_at = Some(UnixMicros(1_500_000_001_250_000));
+        item.title = "Movie (2024)".into();
+        item.dht_seen_count = 7;
+        item.dht_first_seen_at = Some(UnixMicros::from_seconds(1_600_000_000));
+        item.dht_last_seen_at = Some(UnixMicros::from_seconds(1_700_000_001));
+        item.query_string_rank = 0.75;
+        item
     }
 
     #[test]
@@ -1793,7 +1669,7 @@ mod tests {
     fn aggregation_group(values: &[(&str, &str)]) -> AggregationGroup {
         AggregationGroup {
             label: "test".into(),
-            logic: search::FacetLogic::Or,
+            logic: FacetLogic::Or,
             items: values
                 .iter()
                 .map(|(value, label)| {
@@ -1831,143 +1707,80 @@ mod tests {
     }
 
     #[test]
-    fn search_plan_shapes_find2_and_all_composer_options() {
-        let mut input = routed_search_input();
-        input.limit = MaybeUndefined::Value(1_000);
-        input.page = MaybeUndefined::Value(2);
-        input.offset = MaybeUndefined::Value(3);
-        input.total_count = MaybeUndefined::Value(true);
-        input.has_next_page = MaybeUndefined::Value(true);
-        input.aggregation_budget = MaybeUndefined::Value(123.0);
-        input.info_hashes = Some(vec![Hash20(
-            "0123456789abcdef0123456789abcdef01234567".into(),
-        )]);
-        input.facets = MaybeUndefined::Value(TorrentContentFacetsInput {
-            content_type: MaybeUndefined::Undefined,
-            genre: MaybeUndefined::Undefined,
-            language: MaybeUndefined::Undefined,
-            published_at: MaybeUndefined::Value("P1Y".into()),
-            release_year: MaybeUndefined::Undefined,
-            size_range: MaybeUndefined::Value(SizeRangeInput {
-                min: MaybeUndefined::Value(10),
-                max: MaybeUndefined::Value(20),
-            }),
-            torrent_file_type: MaybeUndefined::Value(TorrentFileTypeFacetInput {
-                aggregate: MaybeUndefined::Value(true),
-                filter: Some(vec![FileType::Video]),
-                logic: MaybeUndefined::Value(GraphqlFacetLogic::Or),
-            }),
-            torrent_source: MaybeUndefined::Undefined,
-            torrent_tag: MaybeUndefined::Undefined,
-            video_resolution: MaybeUndefined::Undefined,
-            video_source: MaybeUndefined::Undefined,
-        });
-
-        let plan = build_search_plan(
-            &input,
-            SearchBuildConfig {
-                file_extensions_jsonb: true,
-                popularity_sort_default: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(plan.path_limit, MAX_PATH_SEARCH_LIMIT);
-        assert_eq!(plan.offset, 1_003);
-        assert_eq!(plan.pg.options.limit, Some(1_000));
-        assert_eq!(plan.pg.options.aggregation_budget, 123.0);
-        assert!(plan.pg.options.total_count);
-        assert!(plan.pg.options.has_next_page);
-        assert_eq!(plan.pg.options.order.len(), 1);
+    fn an_input_becomes_the_query_that_it_says() {
+        let input = parse_input::<TorrentContentSearchQueryInput>(serde_json::json!({
+            "queryString": "matrix",
+            "orderBy": [{ "field": "relevance", "descending": true }],
+            "limit": 1_000,
+            "page": 2,
+            "offset": 3,
+            "totalCount": true,
+            "hasNextPage": true,
+            "aggregationBudget": 123.0,
+            "infoHashes": ["0123456789abcdef0123456789abcdef01234567"],
+            "facets": {
+                "publishedAt": "P1Y",
+                "sizeRange": { "min": 10, "max": 20 },
+                "torrentFileType": { "aggregate": true, "filter": ["video"], "logic": "or" }
+            }
+        }));
+        let info_hash = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
         assert_eq!(
-            plan.pg.options.order[0].field,
-            TorrentContentOrderField::Seeders
+            torrent_query(&input).unwrap(),
+            TorrentQuery {
+                text: Some("matrix".into()),
+                order: vec![TorrentContentOrder {
+                    field: TorrentContentOrderField::Relevance,
+                    direction: OrderDirection::Descending,
+                }],
+                facets: vec![FacetRequest {
+                    facet: TorrentContentFacet::FileType,
+                    aggregate: true,
+                    logic: Some(FacetLogic::Or),
+                    filter: ["video".into()].into(),
+                }],
+                filter: Some(Criteria::And(vec![
+                    Criteria::SizeRange {
+                        min: Some(10),
+                        max: Some(20),
+                    },
+                    Criteria::PublishedAt("P1Y".into()),
+                    Criteria::TorrentContentInfoHashIn(vec![info_hash]),
+                ])),
+                limit: 1_000,
+                offset: 1_003,
+                total_count: true,
+                has_next_page: true,
+                aggregation_budget: 123.0,
+                files: false,
+            }
         );
-        assert!(plan.composer.combined.hydrate.files_data);
-        assert!(plan.composer.combined.hydrate.content);
-        assert_eq!(plan.composer.combined.options.limit, None);
-        assert_eq!(plan.composer.combined.options.query, None);
-        assert!(!plan.composer.combined.options.total_count);
-        assert!(plan.composer.combined.options.facets[0].aggregate);
-        let refine = plan.composer.refine.as_ref().unwrap();
-        assert!(refine.hydrate.files_data);
-        assert!(!refine.options.facets[0].aggregate);
-        assert!(!plan.composer.agg.hydrate.files_data);
-        assert!(plan.composer.agg.options.facets[0].aggregate);
-        assert_eq!(plan.composer.agg.options.limit, None);
-        assert!(plan.composer.agg.options.order.is_empty());
-        assert!(plan.filters.extensions.contains(&"mkv".to_owned()));
-        assert!(matches!(
-            plan.pg.options.filter,
-            Some(Criteria::And(ref criteria)) if criteria.len() == 3
-        ));
     }
 
     #[test]
     fn omitted_limit_defaults_and_does_not_activate_page_arithmetic() {
-        let mut input = empty_search_input();
-        input.page = MaybeUndefined::Value(9);
-        input.offset = MaybeUndefined::Value(4);
-        let plan = build_search_plan(&input, SearchBuildConfig::default()).unwrap();
-        assert_eq!(plan.pg.options.limit, Some(DEFAULT_PAGE_SIZE));
-        assert_eq!(plan.offset, 4);
-        assert!(plan.pg.options.order.is_empty());
-    }
-
-    #[tokio::test]
-    async fn composer_served_false_falls_back_but_errors_do_not() {
-        let runtime = routed_runtime(false);
-        search_with_runtime(&runtime, routed_search_input(), false)
-            .await
-            .unwrap();
-        assert_eq!(runtime.composer_calls.load(AtomicOrdering::Relaxed), 1);
-        assert_eq!(runtime.pg_calls.load(AtomicOrdering::Relaxed), 1);
-
-        let runtime = MockRuntime {
-            composer_error: true,
-            ..routed_runtime(false)
+        let input = parse_input(serde_json::json!({ "page": 9, "offset": 4 }));
+        let expected = TorrentQuery {
+            offset: 4,
+            ..TorrentQuery::default()
         };
-        let error = search_with_runtime(&runtime, routed_search_input(), false)
-            .await
-            .err()
-            .expect("composer error should propagate");
-        assert!(error.message.contains("composer failed"));
-        assert_eq!(runtime.pg_calls.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(torrent_query(&input).unwrap(), expected);
     }
 
     #[tokio::test]
-    async fn search_projection_controls_composer_file_retention() {
-        let runtime = routed_runtime(true);
-        search_with_runtime(&runtime, routed_search_input(), false)
-            .await
-            .unwrap();
-        assert!(
-            !runtime.captured_composer.lock().unwrap()[0]
-                .1
-                .retain_refine_files
+    async fn a_search_reads_files_only_for_someone_who_selects_them() {
+        let runtime = MockRuntime::default();
+        for include_files in [false, true] {
+            let input = parse_input(serde_json::json!({}));
+            search_with_runtime(&runtime, input, include_files)
+                .await
+                .unwrap();
+        }
+        let asked = runtime.captured_torrents.lock().unwrap();
+        assert_eq!(
+            asked.iter().map(|query| query.files).collect::<Vec<_>>(),
+            [false, true]
         );
-
-        let runtime = routed_runtime(true);
-        search_with_runtime(&runtime, routed_search_input(), true)
-            .await
-            .unwrap();
-        assert!(
-            runtime.captured_composer.lock().unwrap()[0]
-                .1
-                .retain_refine_files
-        );
-    }
-
-    #[tokio::test]
-    async fn exact_route_predicate_bypasses_composer_for_structured_order() {
-        let runtime = routed_runtime(true);
-        let mut input = routed_search_input();
-        input.order_by = Some(vec![TorrentContentOrderByInput {
-            descending: MaybeUndefined::Value(true),
-            field: TorrentContentOrderByField::Seeders,
-        }]);
-        search_with_runtime(&runtime, input, false).await.unwrap();
-        assert_eq!(runtime.composer_calls.load(AtomicOrdering::Relaxed), 0);
-        assert_eq!(runtime.pg_calls.load(AtomicOrdering::Relaxed), 1);
     }
 
     #[test]
@@ -1993,7 +1806,7 @@ mod tests {
 
     #[test]
     fn all_nine_facets_map_with_natural_order_and_null_last() {
-        let mut aggregations = search::Aggregations::new();
+        let mut aggregations = Aggregations::new();
         aggregations.insert(
             TorrentContentFacet::ContentType.key().into(),
             aggregation_group(&[("movie", "Movie")]),
@@ -2139,9 +1952,9 @@ mod tests {
         .expect("unserved collapse should be unavailable");
         assert!(error.message.contains("unavailable"));
         let calls = runtime.captured_collapse.lock().unwrap();
-        assert_eq!(calls[0].2, MAX_PATH_SEARCH_LIMIT);
-        assert_eq!(calls[0].3, 4);
-        assert_eq!(runtime.pg_calls.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(calls[0].1, MAX_PATH_SEARCH_LIMIT);
+        assert_eq!(calls[0].2, 4);
+        assert!(runtime.captured_torrents.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

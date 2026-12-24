@@ -17,12 +17,9 @@ use std::sync::Arc;
 
 use async_graphql::{Request, Variables};
 use bitmagnet_db::{GooseHeadMismatch, PgPool};
-use bitmagnet_graphql::schema::search::{SearchBuildConfig, SearchFeatures};
-use bitmagnet_graphql::{
-    admit_pg, build_runtime_search_schema, DisabledFileSearchBackend, PgAdmissionError,
-    PgL2SearchRuntime, RuntimeConfig, SearchRuntime, SqlxLaneSSearchBackend,
-};
-use bitmagnet_service::times::SearchTimes;
+use bitmagnet_graphql::{admit_pg, build_runtime_search_schema, PgAdmissionError, RuntimeConfig};
+use bitmagnet_service::{PathsearchMetrics, Service, Settings};
+use clap::Parser as _;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
 
@@ -47,6 +44,13 @@ const TABLES: [&str; 13] = [
     "torrents",
     "torrents_torrent_sources",
 ];
+
+/// The search as a server without any setting has it.
+#[derive(clap::Parser)]
+struct Defaults {
+    #[command(flatten)]
+    settings: Settings,
+}
 
 #[tokio::test]
 #[ignore = "requires production-Go-seeded disposable PostgreSQL 16"]
@@ -76,18 +80,14 @@ async fn full_router_uses_one_exact_reader_without_mutation() {
     ));
     assert_goose_mismatch_precedes_listener_bind(&reader_dsn).await;
 
-    let search: Arc<dyn SearchRuntime> = Arc::new(PgL2SearchRuntime::from_backends(
-        SqlxLaneSSearchBackend::new(pool.clone()),
-        DisabledFileSearchBackend,
-        SearchFeatures::default(),
-        SearchBuildConfig::default(),
-        SearchTimes::DEFAULT,
-    ));
+    let metrics = Arc::new(PathsearchMetrics::new());
+    let Defaults { settings } = Defaults::parse_from([""]);
+    let search = Service::start(pool.clone(), &settings, metrics).expect("starts");
     let schema = build_runtime_search_schema(
         "full-reader-pg".to_owned(),
         pool.clone(),
         RuntimeConfig::default(),
-        search,
+        Arc::new(search),
     );
 
     assert_search_facets_and_hydration(&schema).await;

@@ -11,7 +11,7 @@ const LONGEST: Duration = Duration::from_secs(3_600);
 ///
 /// The index has the smaller part, so that there is time left for PostgreSQL to search in its place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SearchTimes {
+pub(crate) struct SearchTimes {
     whole: Duration,
     index: Duration,
 }
@@ -22,14 +22,14 @@ pub struct SearchTimes {
     "the path index's part of a search ({index:?}) must be more than nothing, and less than the \
      whole search ({whole:?}), which may take an hour at most"
 )]
-pub struct InvalidTimes {
+pub(crate) struct InvalidTimes {
     whole: Duration,
     index: Duration,
 }
 
 impl SearchTimes {
     /// 20 seconds for a search, 8 of them with the path index.
-    pub const DEFAULT: Self = Self {
+    pub(crate) const DEFAULT: Self = Self {
         whole: Duration::from_secs(20),
         index: Duration::from_secs(8),
     };
@@ -39,22 +39,28 @@ impl SearchTimes {
     /// # Errors
     ///
     /// If a part would have no time at all.
-    pub fn new(whole: Duration, index: Duration) -> Result<Self, InvalidTimes> {
+    pub(crate) fn new(whole: Duration, index: Duration) -> Result<Self, InvalidTimes> {
         if index.is_zero() || index >= whole || whole > LONGEST {
             return Err(InvalidTimes { whole, index });
         }
         Ok(Self { whole, index })
     }
 
+    /// The limit of a whole search.
+    #[must_use]
+    pub(crate) const fn whole(self) -> Duration {
+        self.whole
+    }
+
     /// The limit of the path index's part.
     #[must_use]
-    pub const fn index(self) -> Duration {
+    pub(crate) const fn index(self) -> Duration {
         self.index
     }
 
     /// When a search that starts now has to end.
     #[must_use]
-    pub fn deadline(self) -> Instant {
+    pub(crate) fn deadline(self) -> Instant {
         Instant::now() + self.whole
     }
 }

@@ -1375,6 +1375,18 @@ fn published_at_sql(
     ))
 }
 
+/// Checks a [`Criteria::PublishedAt`] before a search has it.
+///
+/// # Errors
+///
+/// If it can't be read, or ends before it starts.
+pub fn check_time_frame(time_frame: &str) -> Result<()> {
+    match parse_time_frame(time_frame, Utc::now())? {
+        Some((start, end)) if start > end => Err(invalid_published_at("it ends before it starts")),
+        _ => Ok(()),
+    }
+}
+
 fn parse_time_frame(
     time_frame: &str,
     now: DateTime<Utc>,

@@ -2,21 +2,69 @@
 
 use std::collections::BTreeSet;
 
-use bitmagnet_search_query::file_type_extensions;
+use async_trait::async_trait;
+use bitmagnet_search_query::{
+    file_type_extensions, Criteria, FacetRequest, HydrateOptions, OrderDirection,
+    SearchBuildConfig, SearchOptions, SearchResult, TorrentContentFacet, TorrentContentOrder,
+    TorrentContentOrderField,
+};
+use bitmagnet_search_serve::{Filters, Missing, PathAnswer, QueryOptions, Reason, SearchRequest};
 use tokio::time::{timeout_at, Instant};
 
-use crate::search::{
-    Criteria, Error, FacetRequest, Filters, HydrateOptions, Missing, OrderDirection, PathAnswer,
-    QueryOptions, Reason, Result, SearchBuildConfig, SearchOptions, SearchRequest, SearchResult,
-    SearchRuntime, TorrentContentFacet, TorrentContentOrder, TorrentContentOrderField,
-};
+use crate::backends::{Backends, PathRequest};
+use crate::files::MAX_PATH_SEARCH_LIMIT;
+use crate::times::SearchTimes;
 
-/// The page size of a request that names none.
-pub const DEFAULT_PAGE_SIZE: u32 = 10;
-/// The budget of a request that names none, in PostgreSQL's cost units.
-pub const DEFAULT_AGGREGATION_BUDGET: f64 = 5_000.0;
-/// The largest page that the path index is asked for.
-pub const MAX_PATH_SEARCH_LIMIT: u32 = 200;
+/// Finds torrents.
+#[async_trait]
+pub trait TorrentSearch: Send + Sync {
+    /// Answers one search, within the time limit that the server was started with.
+    ///
+    /// The path index answers if it can. Otherwise PostgreSQL searches in the time that is left,
+    /// and the answer says why. When the index found torrents and there was no turn or no time to
+    /// read one of them, the search ends with an error: a second search would only add to the load.
+    ///
+    /// # Errors
+    ///
+    /// What the backend that ran reports, and [`Error::TimedOut`] at the limit. No answer is empty
+    /// because something failed.
+    async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer>;
+}
+
+/// Why a search has no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// This server was started without what it takes.
+    #[error("{0} is not configured")]
+    NotConfigured(&'static str),
+    /// No backend can answer such a query.
+    #[error("{0}")]
+    Refused(String),
+    /// A backend failed.
+    #[error("{0}")]
+    Unavailable(String),
+    /// Too many searches at once. This one was not tried.
+    #[error("too many searches at once")]
+    Busy,
+    /// The time was over, and there is nothing to show for it. The same search needs as long again,
+    /// so only one that asks for less can help.
+    #[error("the search reached its time limit")]
+    TimedOut,
+}
+
+impl Error {
+    /// The same search can work later.
+    #[must_use]
+    pub const fn is_temporary(&self) -> bool {
+        match self {
+            Self::Busy | Self::Unavailable(_) => true,
+            Self::NotConfigured(_) | Self::Refused(_) | Self::TimedOut => false,
+        }
+    }
+}
+
+/// The answer of a search, or why there is none.
+pub type Result<T> = std::result::Result<T, Error>;
 
 /// One torrent search.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,82 +85,117 @@ pub struct TorrentQuery {
     pub total_count: bool,
     /// Say whether there is another page.
     pub has_next_page: bool,
-    /// How much a count may cost before it is an estimate.
+    /// How much a count may cost before it is an estimate, in PostgreSQL's cost units.
     pub aggregation_budget: f64,
+    /// Give an item of the path index the files that were read for it.
+    pub files: bool,
+}
+
+impl Default for TorrentQuery {
+    /// The first ten torrents, without a count.
+    fn default() -> Self {
+        Self {
+            text: None,
+            order: Vec::new(),
+            facets: Vec::new(),
+            filter: None,
+            limit: 10,
+            offset: 0,
+            total_count: false,
+            has_next_page: false,
+            aggregation_budget: 5_000.0,
+            files: false,
+        }
+    }
 }
 
 /// What each backend is asked for one [`TorrentQuery`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct SearchPlan {
-    /// The path index can answer this query. It has only relevance order, and needs a text.
-    pub suits_path_index: bool,
-    /// What the path index looks for.
-    pub filters: Filters,
+#[derive(Debug, Clone)]
+struct SearchPlan {
+    /// Nothing, if the path index can't answer this query: it has only relevance order, and needs a
+    /// text.
+    path_index: Option<PathRequest>,
     /// PostgreSQL's own search.
-    pub pg: SearchRequest,
-    /// How PostgreSQL reads the path index's candidates.
-    pub composer: QueryOptions,
-    /// Rows of a page from the path index.
-    pub path_limit: u32,
-    /// Rows before the page.
-    pub offset: u32,
+    postgresql: SearchOptions,
 }
 
 impl TorrentQuery {
     /// Shapes the request of each backend.
-    #[must_use]
-    pub fn plan(self, build: SearchBuildConfig) -> SearchPlan {
+    fn plan(self, build: SearchBuildConfig) -> SearchPlan {
         let only_relevance = |order: &[TorrentContentOrder]| {
             order
                 .iter()
                 .all(|order| order.field == TorrentContentOrderField::Relevance)
         };
-        let suits_path_index = self.text.is_some() && only_relevance(&self.order);
+        let path_index = match &self.text {
+            Some(text) if only_relevance(&self.order) => Some(PathRequest {
+                filters: Filters {
+                    query: text.clone(),
+                    extensions: path_extensions(&self.facets),
+                    min_size: 0,
+                    max_size: 0,
+                },
+                candidates: self.candidates(),
+                limit: self.limit.min(MAX_PATH_SEARCH_LIMIT),
+                offset: self.offset,
+            }),
+            _ => None,
+        };
 
-        let mut pg_order = self.order.clone();
+        let mut order = self.order;
         if build.popularity_sort_default
             && self.text.is_some()
-            && pg_order.len() == 1
-            && only_relevance(&pg_order)
+            && order.len() == 1
+            && only_relevance(&order)
         {
-            pg_order = vec![TorrentContentOrder {
+            order = vec![TorrentContentOrder {
                 field: TorrentContentOrderField::Seeders,
                 direction: OrderDirection::Descending,
             }];
         }
-
-        let filters = Filters {
-            query: self.text.clone().unwrap_or_default(),
-            extensions: path_extensions(&self.facets),
-            min_size: 0,
-            max_size: 0,
-        };
-        let pg = SearchRequest {
-            options: SearchOptions {
+        SearchPlan {
+            path_index,
+            postgresql: SearchOptions {
                 query: self.text,
-                filter: self.filter.clone(),
-                order: pg_order,
-                facets: self.facets.clone(),
+                filter: self.filter,
+                order,
+                facets: self.facets,
                 limit: Some(self.limit),
                 offset: self.offset,
                 total_count: self.total_count,
                 has_next_page: self.has_next_page,
                 aggregation_budget: self.aggregation_budget,
             },
-            build,
+        }
+    }
+
+    /// How PostgreSQL reads the path index's candidates.
+    fn candidates(&self) -> QueryOptions {
+        let combined = SearchRequest {
+            options: SearchOptions {
+                filter: self.filter.clone(),
+                order: self.order.clone(),
+                facets: self.facets.clone(),
+                limit: None,
+                ..SearchOptions::default()
+            },
             hydrate: HydrateOptions {
-                torrent: true,
-                content: true,
-                files_data: false,
+                files_data: true,
+                ..HydrateOptions::default()
             },
         };
-        SearchPlan {
-            suits_path_index,
-            filters,
-            pg,
-            composer: composer_query_options(self.filter, self.order, self.facets, build),
-            path_limit: self.limit.min(MAX_PATH_SEARCH_LIMIT),
-            offset: self.offset,
+        let mut refine = combined.clone();
+        for facet in &mut refine.options.facets {
+            facet.aggregate = false;
+        }
+        let mut agg = combined.clone();
+        agg.options.order.clear();
+        agg.hydrate = HydrateOptions::default();
+        QueryOptions {
+            combined,
+            refine: Some(refine),
+            agg,
+            retain_refine_files: self.files,
         }
     }
 }
@@ -143,47 +226,23 @@ pub struct TorrentAnswer {
     pub source: Source,
 }
 
-/// Answers one torrent search, within the runtime's time limit. With `keep_files`, an item from
-/// the path index has the files that were read for it.
-///
-/// The path index answers if it can. Otherwise PostgreSQL searches in the time that is left, and
-/// the answer says why. When the index found torrents and there was no turn or no time to read one
-/// of them, the search ends with an error: a second search would only add to the load.
-///
-/// # Errors
-///
-/// What the backend that ran reports, and [`Error::TimedOut`] at the limit.
-pub async fn search_torrents(
-    runtime: &dyn SearchRuntime,
+/// See [`TorrentSearch::search`].
+pub(crate) async fn search(
+    backends: &dyn Backends,
+    times: SearchTimes,
+    build: SearchBuildConfig,
     query: TorrentQuery,
-    keep_files: bool,
 ) -> Result<TorrentAnswer> {
-    let until = runtime.times().deadline();
-    let mut plan = query.plan(runtime.search_build_config());
-    plan.composer.retain_refine_files = keep_files;
-
-    timeout_at(until, route(runtime, plan, until))
+    let until = times.deadline();
+    timeout_at(until, route(backends, query.plan(build), until))
         .await
         .unwrap_or(Err(Error::TimedOut))
 }
 
-async fn route(
-    runtime: &dyn SearchRuntime,
-    plan: SearchPlan,
-    until: Instant,
-) -> Result<TorrentAnswer> {
+async fn route(backends: &dyn Backends, plan: SearchPlan, until: Instant) -> Result<TorrentAnswer> {
     let mut fallback = None;
-    if runtime.typeahead_enabled() && plan.suits_path_index {
-        let answer = runtime
-            .torrent_content(
-                plan.filters,
-                plan.composer,
-                plan.path_limit,
-                plan.offset,
-                Vec::new(),
-            )
-            .await?;
-        fallback = match answer {
+    if let Some(request) = plan.path_index.filter(|_| backends.asks_path_index()) {
+        fallback = match backends.path_index(request).await? {
             PathAnswer::Served { result, missing } => {
                 return Ok(TorrentAnswer {
                     result,
@@ -196,7 +255,7 @@ async fn route(
     }
 
     Ok(TorrentAnswer {
-        result: runtime.pg_torrent_content(plan.pg, until).await?,
+        result: backends.postgresql(plan.postgresql, until).await?,
         source: Source::PostgreSql { fallback },
     })
 }
@@ -213,89 +272,232 @@ fn path_extensions(facets: &[FacetRequest]) -> Vec<String> {
         .collect()
 }
 
-fn composer_query_options(
-    filter: Option<Criteria>,
-    order: Vec<TorrentContentOrder>,
-    facets: Vec<FacetRequest>,
-    build: SearchBuildConfig,
-) -> QueryOptions {
-    let base = SearchOptions {
-        query: None,
-        filter,
-        order,
-        facets: facets.clone(),
-        limit: None,
-        offset: 0,
-        total_count: false,
-        has_next_page: false,
-        aggregation_budget: DEFAULT_AGGREGATION_BUDGET,
-    };
-    let refine_facets = facets
-        .iter()
-        .cloned()
-        .map(|mut facet| {
-            facet.aggregate = false;
-            facet
-        })
-        .collect();
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
 
-    let combined = SearchRequest {
-        options: base.clone(),
-        build,
-        hydrate: HydrateOptions {
-            torrent: true,
-            content: true,
-            files_data: true,
-        },
-    };
-    let mut refine_options = base.clone();
-    refine_options.facets = refine_facets;
-    let refine = SearchRequest {
-        options: refine_options,
-        build,
-        hydrate: combined.hydrate,
-    };
-    let mut agg_options = base;
-    agg_options.order = Vec::new();
-    let agg = SearchRequest {
-        options: agg_options,
-        build,
-        hydrate: HydrateOptions::default(),
-    };
-    QueryOptions {
-        combined,
-        refine: Some(refine),
-        agg,
-        retain_refine_files: false,
+    use super::*;
+
+    /// Backends that note what they are asked.
+    struct Asked {
+        /// What the path index answers. It is not there without one.
+        index: Option<fn() -> Result<PathAnswer<SearchResult>>>,
+        paths: Mutex<Vec<PathRequest>>,
+        postgresql: Mutex<Vec<SearchOptions>>,
     }
-}
 
-/// Reads candidates for a request that has no other filter.
-#[must_use]
-pub fn refine_only_query_options(build: SearchBuildConfig) -> QueryOptions {
-    let request = SearchRequest {
-        options: SearchOptions {
+    impl Asked {
+        fn new(index: Option<fn() -> Result<PathAnswer<SearchResult>>>) -> Self {
+            Self {
+                index,
+                paths: Mutex::default(),
+                postgresql: Mutex::default(),
+            }
+        }
+
+        async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer> {
+            search(
+                self,
+                SearchTimes::DEFAULT,
+                SearchBuildConfig::default(),
+                query,
+            )
+            .await
+        }
+
+        /// How often each backend was asked.
+        fn calls(&self) -> (usize, usize) {
+            (
+                self.paths.lock().unwrap().len(),
+                self.postgresql.lock().unwrap().len(),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl Backends for Asked {
+        fn asks_path_index(&self) -> bool {
+            self.index.is_some()
+        }
+
+        async fn path_index(&self, request: PathRequest) -> Result<PathAnswer<SearchResult>> {
+            self.paths.lock().unwrap().push(request);
+            self.index.expect("asked only if it is there")()
+        }
+
+        async fn postgresql(
+            &self,
+            options: SearchOptions,
+            _until: Instant,
+        ) -> Result<SearchResult> {
+            self.postgresql.lock().unwrap().push(options);
+            Ok(SearchResult::default())
+        }
+    }
+
+    fn served() -> Result<PathAnswer<SearchResult>> {
+        Ok(PathAnswer::Served {
+            result: SearchResult::default(),
+            missing: [Missing::Facets].into(),
+        })
+    }
+
+    fn by(field: TorrentContentOrderField) -> Vec<TorrentContentOrder> {
+        vec![TorrentContentOrder {
+            field,
+            direction: OrderDirection::Descending,
+        }]
+    }
+
+    fn matrix() -> TorrentQuery {
+        TorrentQuery {
+            text: Some("matrix".to_owned()),
+            order: by(TorrentContentOrderField::Relevance),
+            ..TorrentQuery::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn postgresql_stands_in_and_says_so() {
+        let failed = Asked::new(Some(|| Ok(PathAnswer::Declined(Reason::IndexFailed))));
+        let answer = failed.search(matrix()).await.unwrap();
+        assert_eq!(failed.calls(), (1, 1));
+        let fallback = Some(Reason::IndexFailed);
+        assert_eq!(answer.source, Source::PostgreSql { fallback });
+
+        for index in [None, Some((|| Ok(PathAnswer::Unsuited)) as fn() -> _)] {
+            let answer = Asked::new(index).search(matrix()).await.unwrap();
+            assert_eq!(answer.source, Source::PostgreSql { fallback: None });
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_starts_no_second_search() {
+        let busy = Asked::new(Some(|| Err(Error::Busy)));
+        assert!(matches!(busy.search(matrix()).await, Err(Error::Busy)));
+        assert_eq!(busy.calls(), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn the_path_index_answers_only_by_relevance_and_for_a_text() {
+        let index = Asked::new(Some(served));
+        let answer = index.search(matrix()).await.unwrap();
+        let missing = [Missing::Facets].into();
+        assert_eq!(answer.source, Source::PathIndex { missing });
+        let unordered = TorrentQuery {
+            order: Vec::new(),
+            ..matrix()
+        };
+        index.search(unordered).await.unwrap();
+        assert_eq!(index.calls(), (2, 0));
+
+        let by_seeders = TorrentQuery {
+            order: by(TorrentContentOrderField::Seeders),
+            ..matrix()
+        };
+        index.search(by_seeders).await.unwrap();
+        index.search(TorrentQuery::default()).await.unwrap();
+        assert_eq!(index.calls(), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn files_are_kept_only_if_the_query_wants_them() {
+        for files in [false, true] {
+            let index = Asked::new(Some(served));
+            index
+                .search(TorrentQuery { files, ..matrix() })
+                .await
+                .unwrap();
+            let asked = index.paths.lock().unwrap();
+            assert_eq!(asked[0].candidates.retain_refine_files, files);
+        }
+    }
+
+    #[test]
+    fn each_backend_gets_the_query_in_its_own_form() {
+        let query = TorrentQuery {
+            facets: vec![FacetRequest {
+                facet: TorrentContentFacet::FileType,
+                aggregate: true,
+                logic: None,
+                filter: ["video".to_owned()].into(),
+            }],
+            filter: Some(Criteria::PublishedAt("P1Y".to_owned())),
+            limit: 1_000,
+            offset: 1_003,
+            total_count: true,
+            has_next_page: true,
+            aggregation_budget: 123.0,
+            ..matrix()
+        };
+        let plan = query.clone().plan(SearchBuildConfig {
+            file_extensions_jsonb: true,
+            popularity_sort_default: true,
+        });
+
+        assert_eq!(
+            plan.postgresql,
+            SearchOptions {
+                query: query.text.clone(),
+                filter: query.filter.clone(),
+                order: by(TorrentContentOrderField::Seeders),
+                facets: query.facets.clone(),
+                limit: Some(1_000),
+                offset: 1_003,
+                total_count: true,
+                has_next_page: true,
+                aggregation_budget: 123.0,
+            }
+        );
+
+        let index = plan.path_index.expect("a text by relevance");
+        assert_eq!((index.limit, index.offset), (MAX_PATH_SEARCH_LIMIT, 1_003));
+        assert_eq!(index.filters.query, "matrix");
+        assert!(index.filters.extensions.contains(&"mkv".to_owned()));
+
+        // PostgreSQL gets the candidates from the index, so it has nothing to look for and no page.
+        // It counts facets once, over what is left after the files were read.
+        let candidates = SearchOptions {
+            filter: query.filter,
+            order: query.order,
+            facets: query.facets,
             limit: None,
             ..SearchOptions::default()
-        },
-        build,
-        hydrate: HydrateOptions {
-            torrent: true,
-            content: true,
-            files_data: true,
-        },
-    };
-    QueryOptions {
-        combined: request.clone(),
-        refine: Some(request),
-        agg: SearchRequest {
-            options: SearchOptions {
-                limit: None,
-                ..SearchOptions::default()
-            },
-            build,
-            hydrate: HydrateOptions::default(),
-        },
-        retain_refine_files: false,
+        };
+        let QueryOptions {
+            combined,
+            refine,
+            agg,
+            retain_refine_files: _,
+        } = index.candidates;
+        assert_eq!(combined.options, candidates);
+        assert!(combined.hydrate.files_data);
+        let refine = refine.expect("has its own");
+        assert!(refine.hydrate.files_data);
+        assert!(!refine.options.facets[0].aggregate);
+        assert_eq!(refine.options.order, candidates.order);
+        assert!(!agg.hydrate.files_data);
+        assert!(agg.options.facets[0].aggregate);
+        assert!(agg.options.order.is_empty());
+    }
+
+    #[test]
+    fn seeders_replace_relevance_only_where_that_is_the_default() {
+        let order = |popularity_sort_default, query: TorrentQuery| {
+            let build = SearchBuildConfig {
+                popularity_sort_default,
+                ..SearchBuildConfig::default()
+            };
+            query.plan(build).postgresql.order
+        };
+        let relevance = by(TorrentContentOrderField::Relevance);
+        assert_eq!(order(false, matrix()), relevance);
+        assert_eq!(order(true, matrix()), by(TorrentContentOrderField::Seeders));
+        let twice = [relevance.clone(), relevance].concat();
+        let query = TorrentQuery {
+            order: twice.clone(),
+            ..matrix()
+        };
+        assert_eq!(order(true, query), twice);
     }
 }

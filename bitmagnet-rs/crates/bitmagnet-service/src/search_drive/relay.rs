@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 
 /// What a search asks PostgreSQL for, as the statement itself shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Kind {
+pub(super) enum Kind {
     /// How many files each candidate has.
     Counts,
     /// The rows of some candidates.
@@ -26,7 +26,7 @@ pub(crate) enum Kind {
 
 /// What becomes of a statement that is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Verdict {
+pub(super) enum Verdict {
     Pass,
     Cut,
 }
@@ -50,16 +50,16 @@ struct Lines {
 }
 
 /// Finds the request that a statement belongs to, from its text and its values.
-pub(crate) type Marker = fn(&[u8]) -> Option<String>;
+pub(super) type Marker = fn(&[u8]) -> Option<String>;
 
 #[derive(Clone)]
-pub(crate) struct Relay {
-    pub(crate) address: SocketAddr,
+pub(super) struct Relay {
+    pub(super) address: SocketAddr,
     lines: Arc<Mutex<Lines>>,
 }
 
 impl Relay {
-    pub(crate) async fn start(server: SocketAddr, marker: Marker) -> std::io::Result<Self> {
+    pub(super) async fn start(server: SocketAddr, marker: Marker) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let relay = Self {
             address: listener.local_addr()?,
@@ -88,14 +88,14 @@ impl Relay {
     }
 
     /// What the search `request` waits for, if a statement of it is held.
-    pub(crate) fn holds(&self, request: &str) -> Option<Kind> {
+    pub(super) fn holds(&self, request: &str) -> Option<Kind> {
         let lines = self.lines();
         let kinds = lines.held.values().filter(|held| held.request == request);
         kinds.map(|held| held.kind).min()
     }
 
     /// Lets one statement of `request` go, or closes its connection.
-    pub(crate) fn release(&self, request: &str, verdict: Verdict) {
+    pub(super) fn release(&self, request: &str, verdict: Verdict) {
         let mut lines = self.lines();
         let id = lines
             .held
@@ -108,7 +108,7 @@ impl Relay {
     }
 
     /// From now on, or not any more, the statements of `request` pass.
-    pub(crate) fn open(&self, request: &str, open: bool) {
+    pub(super) fn open(&self, request: &str, open: bool) {
         let mut lines = self.lines();
         if open {
             lines.open.insert(request.to_owned());
@@ -118,17 +118,17 @@ impl Relay {
     }
 
     /// How many statements of this kind `request` has sent.
-    pub(crate) fn seen(&self, request: &str, kind: Kind) -> usize {
+    pub(super) fn seen(&self, request: &str, kind: Kind) -> usize {
         let key = (request.to_owned(), kind);
         self.lines().seen.get(&key).copied().unwrap_or_default()
     }
 
-    pub(crate) fn forget(&self, request: &str) {
+    pub(super) fn forget(&self, request: &str) {
         self.lines().seen.retain(|(seen, _), _| seen != request);
     }
 
     /// A number that stands still when nothing moves, unless PostgreSQL owes a reply.
-    pub(crate) fn moved(&self) -> Option<u64> {
+    pub(super) fn moved(&self) -> Option<u64> {
         let lines = self.lines();
         (lines.owed == 0).then_some(lines.moved)
     }

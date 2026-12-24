@@ -35,16 +35,16 @@ struct Calls {
 }
 
 /// Finds the request that a call belongs to, from what it looks for.
-pub(crate) type Marker = fn(&[u8]) -> Option<String>;
+pub(super) type Marker = fn(&[u8]) -> Option<String>;
 
 #[derive(Clone)]
-pub(crate) struct Index {
+pub(super) struct Index {
     calls: Arc<Mutex<Calls>>,
     marker: Marker,
 }
 
 impl Index {
-    pub(crate) async fn start(marker: Marker) -> std::io::Result<(Self, SocketAddr)> {
+    pub(super) async fn start(marker: Marker) -> std::io::Result<(Self, SocketAddr)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let index = Self {
@@ -67,21 +67,21 @@ impl Index {
     }
 
     /// Somebody waits for this answer.
-    pub(crate) fn is_asked(&self, request: &str) -> bool {
+    pub(super) fn is_asked(&self, request: &str) -> bool {
         let calls = self.calls();
         let mut open = calls.open.iter();
         open.any(|call| call.request == request && !call.given_up)
     }
 
     /// The index works on an answer that nobody waits for.
-    pub(crate) fn is_given_up(&self, request: &str) -> bool {
+    pub(super) fn is_given_up(&self, request: &str) -> bool {
         let calls = self.calls();
         let mut open = calls.open.iter();
         open.any(|call| call.request == request && call.given_up)
     }
 
     /// Answers the calls of `request` that somebody waits for, or those that nobody waits for.
-    pub(crate) fn reply(
+    pub(super) fn reply(
         &self,
         request: &str,
         given_up: bool,
@@ -96,7 +96,7 @@ impl Index {
     }
 
     /// Somebody waits for the answer to a health check.
-    pub(crate) fn is_checked(&self) -> bool {
+    pub(super) fn is_checked(&self) -> bool {
         let calls = self.calls();
         calls
             .health
@@ -104,7 +104,7 @@ impl Index {
             .is_some_and(|check| !check.is_closed())
     }
 
-    pub(crate) fn reply_to_check(&self, reply: Reply<PathSearchHealth>) {
+    pub(super) fn reply_to_check(&self, reply: Reply<PathSearchHealth>) {
         let mut calls = self.calls();
         if let Some(check) = calls.health.take() {
             let _ = check.send(reply);
@@ -113,15 +113,15 @@ impl Index {
     }
 
     /// How often `request` asked.
-    pub(crate) fn seen(&self, request: &str) -> usize {
+    pub(super) fn seen(&self, request: &str) -> usize {
         self.calls().seen.get(request).copied().unwrap_or_default()
     }
 
-    pub(crate) fn forget(&self, request: &str) {
+    pub(super) fn forget(&self, request: &str) {
         self.calls().seen.remove(request);
     }
 
-    pub(crate) fn moved(&self) -> u64 {
+    pub(super) fn moved(&self) -> u64 {
         self.calls().moved
     }
 }

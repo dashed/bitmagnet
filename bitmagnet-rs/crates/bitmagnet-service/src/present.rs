@@ -5,7 +5,9 @@ use std::cmp::Ordering;
 use bitmagnet_model::UnixMicros;
 use chrono::{DateTime, SecondsFormat, Utc};
 
-use crate::search::{Episodes, SearchResultItem};
+use bitmagnet_search_query::{
+    AggregationItem, Aggregations, Episodes, SearchResultItem, TorrentContentFacet,
+};
 
 /// Compares labels as Go's `natsort` does: runs of digits by their value.
 #[must_use]
@@ -41,6 +43,33 @@ pub fn natural_cmp(left: &str, right: &str) -> Ordering {
             }
         }
     }
+}
+
+/// The values of a facet in the order of their labels, with "unknown" as `None` at the end. Nothing
+/// if the facet was not counted.
+#[must_use]
+pub fn by_label(
+    counts: &Aggregations,
+    facet: TorrentContentFacet,
+) -> Option<Vec<(Option<&str>, &AggregationItem)>> {
+    let has_unknown = match facet.fixed_values() {
+        Some(values) => values.iter().any(|(value, _)| *value == "null"),
+        // Someone can call a tag or a source "null".
+        None => facet == TorrentContentFacet::ReleaseYear,
+    };
+    let values = counts.get(facet.key())?.items.iter();
+    let mut values: Vec<_> = values
+        .map(|(value, item)| {
+            let unknown = has_unknown && value == "null";
+            ((!unknown).then_some(value.as_str()), item)
+        })
+        .collect();
+    values.sort_by(|(left, left_item), (right, right_item)| {
+        left.is_none()
+            .cmp(&right.is_none())
+            .then_with(|| natural_cmp(&left_item.label, &right_item.label))
+    });
+    Some(values)
 }
 
 fn take_digit_run(iter: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
@@ -106,6 +135,7 @@ pub fn bytes_hex<const N: usize>(value: &[u8; N]) -> String {
 #[must_use]
 pub fn episodes_label(episodes: &Episodes) -> String {
     let whole = episodes
+        .0
         .iter()
         .filter_map(|(season, values)| values.is_empty().then_some(*season))
         .collect::<Vec<_>>();
@@ -114,6 +144,7 @@ pub fn episodes_label(episodes: &Episodes) -> String {
         whole_labels.insert(start, format!("S{}", format_range(start, end)));
     }
     episodes
+        .0
         .iter()
         .filter_map(|(season, values)| {
             if values.is_empty() {

@@ -7,12 +7,12 @@ use bitmagnet_processor::{project_unattached_persistence, TorrentContentWrite, T
 use sqlx::PgPool;
 
 /// What people search for in the model.
-pub(crate) const QUERIES: [&str; 4] = ["Known", "New", "InFiles", "Nothing"];
+pub(super) const QUERIES: [&str; 4] = ["Known", "New", "InFiles", "Nothing"];
 /// How many torrents match each query but `Nothing`. Two, so that some rows can be there without
 /// all.
-pub(crate) const MATCHES: u8 = 2;
+pub(super) const MATCHES: u8 = 2;
 /// The path index is not asked for words that are shorter than this.
-pub(crate) const SHORTEST: u32 = 9;
+pub(super) const SHORTEST: u32 = 9;
 
 /// More paths than PostgreSQL's text of a torrent has room for. The word that people look for is
 /// in the last one.
@@ -20,7 +20,7 @@ const MANY: u32 = 18_000;
 
 /// The word that a request searches for. It begins with a mark that is in nothing else, so that
 /// the network shows whose search it is.
-pub(crate) fn word(request: &str, query: &str, short: bool) -> String {
+pub(super) fn word(request: &str, query: &str, short: bool) -> String {
     let query = match query {
         "InFiles" => "files".to_owned(),
         "Nothing" => "none".to_owned(),
@@ -31,7 +31,7 @@ pub(crate) fn word(request: &str, query: &str, short: bool) -> String {
 }
 
 /// The request whose word or torrent is in these bytes, which can be written in hexadecimal.
-pub(crate) fn request_of(bytes: &[u8]) -> Option<String> {
+pub(super) fn request_of(bytes: &[u8]) -> Option<String> {
     let after = |mark: &[u8], length: usize| {
         let mut parts = bytes.windows(mark.len() + length);
         parts
@@ -46,7 +46,7 @@ pub(crate) fn request_of(bytes: &[u8]) -> Option<String> {
 }
 
 /// The torrents that match, the best first.
-pub(crate) fn matching(request: &str, query: &str) -> Vec<InfoHash> {
+pub(super) fn matching(request: &str, query: &str) -> Vec<InfoHash> {
     let numbers = if query == "Nothing" { 0 } else { MATCHES };
     let word = word(request, query, true);
     (1..=numbers)
@@ -58,7 +58,7 @@ pub(crate) fn matching(request: &str, query: &str) -> Vec<InfoHash> {
 }
 
 /// Writes what the crawler and the processor would write.
-pub(crate) async fn write(pool: &PgPool, request: &str) -> Result<()> {
+pub(super) async fn write(pool: &PgPool, request: &str) -> Result<()> {
     for query in QUERIES {
         let words = [true, false]
             .map(|short| word(request, query, short))

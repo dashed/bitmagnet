@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 /// `internal/database/query/query.go` plus gqlmodel
 /// `TorrentContentSearchResult`. Lane S S3-S5 fill the count, pagination, and
 /// aggregation fields around the separately hydrated membership-query rows.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchResult {
     /// Exact or budget-estimated total row count requested by `WithTotalCount`.
     pub total_count: u64,

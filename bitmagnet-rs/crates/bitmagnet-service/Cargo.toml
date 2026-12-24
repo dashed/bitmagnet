@@ -7,6 +7,7 @@ license = "MIT"
 # What the web UI can ask, as functions from a typed request to a typed answer. Neither HTTP nor
 # GraphQL belongs here: a transport depends on this crate, never the other way round.
 [dependencies]
+bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-proto = { path = "../bitmagnet-proto" }
@@ -14,6 +15,7 @@ bitmagnet-search-query = { path = "../bitmagnet-search-query" }
 bitmagnet-search-serve = { path = "../bitmagnet-search-serve" }
 async-trait = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+clap = { workspace = true, features = ["derive", "env"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true, features = ["transport"] }
@@ -29,9 +31,3 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
-
-# A program that `spock test` talks to on stdin and stdout.
-[[test]]
-name = "search_drive"
-path = "tests/search_drive/main.rs"
-harness = false
