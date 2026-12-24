@@ -6,7 +6,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs::File;
 use std::future::{pending, ready, Future};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -16,20 +16,24 @@ use std::time::Duration;
 
 use bitmagnet_dht::{
     ByteString, DatagramReceiver, DatagramSender, DhtConcurrentSupervisor,
-    DhtConcurrentSupervisorExit, DhtDispatchOutcome, DhtDispatcher, DhtDriverError,
-    DhtInboundAdmissionPolicy, DhtInboundRateLimitDenial, DhtInboundStats, DhtInboundStatsSnapshot,
-    DhtReply, DhtResponder, DhtResponderError, DhtResponderLookup, DhtResponderSample,
-    DhtResponderTable, DhtSendError, Id20, KTable, KTableCommand, KTableHashPeer, KrpcError,
-    KrpcMessage, MessageArgs, MessageReturn, ReceiveDispatchError, ReceivedDatagram, RoutingNode,
-    RoutingPutResult, TransactionId, TransactionIdIssuer, TransactionIdSourceError,
-    TransactionRegistry, TransactionWaitOutcome, MAX_INBOUND_DATAGRAM_BYTES,
+    DhtConcurrentSupervisorExit, DhtDispatcher, DhtInboundAdmissionPolicy,
+    DhtInboundRateLimitDenial, DhtInboundStats, DhtInboundStatsSnapshot, DhtResponder,
+    DhtResponderLookup, DhtResponderSample, DhtResponderTable, Id20, KTable, KTableCommand,
+    KTableHashPeer, KrpcError, KrpcMessage, MessageArgs, MessageReturn, ReceiveDispatchError,
+    ReceivedDatagram, RoutingNode, RoutingPutResult, TransactionId, TransactionIdIssuer,
+    TransactionIdSourceError, TransactionRegistry, TransactionWaitOutcome,
+    MAX_INBOUND_DATAGRAM_BYTES,
 };
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 /// Far more than any step needs. It only ends a test that would hang.
 const LIMIT: Duration = Duration::from_secs(30);
+
+/// So many receives in a row that fail end the supervisor.
+const GONE_AFTER: usize = 5;
 
 const TOKEN_SECRET: [u8; 20] = [0x5a; 20];
 
@@ -358,7 +362,7 @@ impl DhtInboundAdmissionPolicy for AdmitAll {
     }
 }
 
-type Exit = DhtConcurrentSupervisorExit<Sentinel, Sentinel>;
+type Exit = DhtConcurrentSupervisorExit<Sentinel>;
 
 /// The supervisor as a task of its own, as the runtime runs it, on a scripted
 /// socket.
@@ -419,7 +423,8 @@ impl Running {
     async fn until(&self, what: &str, condition: impl Fn(&Observations) -> bool) {
         tokio::time::timeout(LIMIT, async {
             while !self.see(&condition) {
-                tokio::task::yield_now().await;
+                // Not only a turn for the others: a paused clock moves when everybody waits.
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -440,12 +445,22 @@ impl Running {
         })
     }
 
-    /// The supervisor ends by itself.
-    async fn end(self) -> Exit {
-        tokio::time::timeout(LIMIT, self.task)
+    /// Each receive ends like this one, until the supervisor gives up.
+    async fn end_after_failed_receives(
+        self,
+        failed: Result<Packet, Sentinel>,
+    ) -> ReceiveDispatchError<Sentinel> {
+        for _ in 0..GONE_AFTER {
+            self.receive(failed.clone());
+        }
+        let exit = tokio::time::timeout(LIMIT, self.task)
             .await
             .expect("the supervisor ends")
-            .expect("the supervisor does not panic")
+            .expect("the supervisor does not panic");
+        let DhtConcurrentSupervisorExit::Failed(error) = exit else {
+            panic!("nobody has told it to stop")
+        };
+        error
     }
 
     /// The supervisor ends because it is told to.
@@ -931,7 +946,7 @@ fn assert_bridge_fixture_contract(fixture: &BridgeFixture) {
     let expected_rust_terminal = match receive_kind.as_str() {
         "error" => "failed_receive",
         "overreported" => "failed_overreported_length",
-        _ if send_kind == "error" => "failed_send",
+        _ if send_kind == "error" => "send_failure_swallowed",
         _ => "reply_sent",
     };
     assert_eq!(rust_terminal, expected_rust_terminal, "{id}: Rust terminal");
@@ -1014,7 +1029,7 @@ fn assert_bridge_fixture_contract(fixture: &BridgeFixture) {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recorded_go_runtime_rows_replay_with_table_effects_before_the_send() {
     let fixtures = json_lines::<BridgeFixture>("dht_runtime_bridge.jsonl");
     assert_eq!(fixtures.len(), RUNTIME_BRIDGE_FIXTURE_IDS.len());
@@ -1058,15 +1073,14 @@ async fn recorded_go_runtime_rows_replay_with_table_effects_before_the_send() {
             expected.state.before,
             "{id}: Rust before state"
         );
-        let receive_sentinel = Sentinel(Arc::new(()));
-        let send_sentinel = Sentinel(Arc::new(()));
+        let sentinel = Sentinel(Arc::new(()));
         let packet = match socket.receive_kind.as_str() {
             "datagram" => Ok(Packet {
                 wire: hex::decode(wire_hex).unwrap(),
                 source,
                 reported: None,
             }),
-            "error" => Err(receive_sentinel.clone()),
+            "error" => Err(sentinel.clone()),
             "overreported" => Ok(Packet {
                 wire: hex::decode(wire_hex).unwrap(),
                 source,
@@ -1082,14 +1096,15 @@ async fn recorded_go_runtime_rows_replay_with_table_effects_before_the_send() {
                 token_secret,
                 sample_info_hashes_interval,
             ),
-            failing_send.then(|| SendAction::Fail(send_sentinel.clone())),
+            failing_send.then(|| SendAction::Fail(sentinel.clone())),
             Some(Arc::clone(&table.observed)),
         );
         let observations = Arc::clone(&running.observations);
-        running.receive(packet);
+        let stats = running.stats.clone();
 
         match expected.rust_terminal.as_str() {
-            "reply_sent" => {
+            "reply_sent" | "send_failure_swallowed" => {
+                running.receive(packet);
                 running
                     .until("the reply is sent and the next receive waits", |seen| {
                         seen.send_completions == 1
@@ -1099,45 +1114,24 @@ async fn recorded_go_runtime_rows_replay_with_table_effects_before_the_send() {
                 assert!(expected.continuation_receive_entered, "{id}: Go goes on");
                 running.stop().await;
             }
-            "failed_send" => {
-                let DhtConcurrentSupervisorExit::Failed(DhtDriverError::Send { prepared, error }) =
-                    running.end().await
-                else {
-                    panic!("{id}: expected send error")
-                };
-                assert!(
-                    matches!(*prepared, DhtDispatchOutcome::Reply(_)),
-                    "{id}: prepared reply"
-                );
-                let DhtSendError::Transport(actual) = error else {
-                    panic!("{id}: expected transport send error")
-                };
-                assert!(
-                    Arc::ptr_eq(&actual.0, &send_sentinel.0),
-                    "{id}: send identity"
-                );
-            }
             "failed_receive" => {
-                let DhtConcurrentSupervisorExit::Failed(DhtDriverError::Receive(
-                    ReceiveDispatchError::Transport(actual),
-                )) = running.end().await
+                let ReceiveDispatchError::Transport(actual) =
+                    running.end_after_failed_receives(packet).await
                 else {
                     panic!("{id}: expected receive transport error")
                 };
                 assert!(
-                    Arc::ptr_eq(&actual.0, &receive_sentinel.0),
+                    Arc::ptr_eq(&actual.0, &sentinel.0),
                     "{id}: receive identity"
                 );
             }
             "failed_overreported_length" => assert!(
                 matches!(
-                    running.end().await,
-                    DhtConcurrentSupervisorExit::Failed(DhtDriverError::Receive(
-                        ReceiveDispatchError::OverreportedLength {
-                            reported,
-                            capacity: MAX_INBOUND_DATAGRAM_BYTES,
-                        }
-                    )) if reported == socket.reported_length
+                    running.end_after_failed_receives(packet).await,
+                    ReceiveDispatchError::OverreportedLength {
+                        reported,
+                        capacity: MAX_INBOUND_DATAGRAM_BYTES,
+                    } if reported == socket.reported_length
                 ),
                 "{id}: overreported boundary"
             ),
@@ -1145,7 +1139,19 @@ async fn recorded_go_runtime_rows_replay_with_table_effects_before_the_send() {
         }
 
         let observations = observations.lock().unwrap();
-        assert_eq!(observations.taken, 1, "{id}: one datagram");
+        let received = usize::from(expected.continuation_receive_entered);
+        let failed = if received == 1 { 0 } else { GONE_AFTER };
+        assert_eq!(observations.taken, received + failed, "{id}: receives");
+        assert_eq!(
+            stats.snapshot(),
+            DhtInboundStatsSnapshot {
+                admitted: received as u64,
+                reply_transport_failed: u64::from(expected.send_failure_logged),
+                receive_failed: failed as u64,
+                ..DhtInboundStatsSnapshot::default()
+            },
+            "{id}: counters"
+        );
         assert_eq!(
             observations.sends,
             if expected.wire_present {
@@ -1267,15 +1273,7 @@ async fn recorded_go_ping_and_find_node_rows_replay() {
             },
             "{id}: what Go did"
         );
-        assert_eq!(
-            expected.go_outcome,
-            if input.send_fails {
-                "send_error_swallowed"
-            } else {
-                expected.rust_outcome.as_str()
-            },
-            "{id}: Go and Rust differ only after a failed send"
-        );
+        assert_eq!(expected.go_outcome, expected.rust_outcome, "{id}");
         assert_eq!(expected.send_failure_logged, input.send_fails, "{id}");
 
         let transaction_id =
@@ -1295,12 +1293,10 @@ async fn recorded_go_ping_and_find_node_rows_replay() {
             };
             assert_eq!(table.put_node(node), RoutingPutResult::Accepted, "{id}");
         }
-        let marker = Sentinel(Arc::new(()));
-        let running = Running::start(
-            registry.clone(),
-            table,
-            input.send_fails.then(|| SendAction::Fail(marker.clone())),
-        );
+        let failing_send = input
+            .send_fails
+            .then(|| SendAction::Fail(Sentinel(Arc::new(()))));
+        let running = Running::start(registry.clone(), table, failing_send);
         let observations = Arc::clone(&running.observations);
         let stats = running.stats.clone();
         running.receive(Ok(Packet {
@@ -1309,50 +1305,36 @@ async fn recorded_go_ping_and_find_node_rows_replay() {
             reported: None,
         }));
 
-        let answered = usize::from(expected.send_calls == 1 && !input.send_fails);
-        if input.send_fails {
-            let DhtConcurrentSupervisorExit::Failed(DhtDriverError::Send {
-                prepared,
-                error: DhtSendError::Transport(error),
-            }) = running.end().await
-            else {
-                panic!("{id}: expected the send failure")
-            };
-            assert!(Arc::ptr_eq(&error.0, &marker.0), "{id}");
-            assert_eq!(
-                hex::encode(prepared.reply().wire().unwrap()),
-                expected.wire_hex,
-                "{id}"
-            );
-        } else {
-            running
-                .until("the recorded reply, if there is one", |seen| {
-                    seen.taken == 1 && seen.send_completions == answered
-                })
-                .await;
-            // Before the answer is picked up, its transaction is still there.
-            assert_eq!(
-                registry.pending_count() != 0,
-                expected.pending_after,
-                "{id}"
-            );
-            match (expected.rust_outcome.as_str(), waiting) {
-                ("response_delivered", Some(waiting)) => assert!(matches!(
-                    waiting.wait(Duration::ZERO).await,
-                    TransactionWaitOutcome::Response { .. }
-                )),
-                ("error_delivered", Some(waiting)) => assert!(matches!(
-                    waiting.wait(Duration::ZERO).await,
-                    TransactionWaitOutcome::RemoteError { .. }
-                )),
-                ("zero" | "decode_rejected" | "ignored" | "reply_sent", None) => {}
-                (other, _) => panic!("{id}: unexpected outcome {other}"),
-            }
-            assert_eq!(registry.pending_count(), 0, "{id}");
-            let after = running.answer(ping(b"after")).await;
-            assert_eq!(after.transaction_id.as_bytes(), b"after", "{id}");
-            running.stop().await;
+        running
+            .until("the recorded reply, if there is one", |seen| {
+                seen.taken == 1 && seen.send_completions == expected.send_calls
+            })
+            .await;
+        // Before the answer is picked up, its transaction is still there.
+        assert_eq!(
+            registry.pending_count() != 0,
+            expected.pending_after,
+            "{id}"
+        );
+        match (expected.rust_outcome.as_str(), waiting) {
+            ("response_delivered", Some(waiting)) => assert!(matches!(
+                waiting.wait(Duration::ZERO).await,
+                TransactionWaitOutcome::Response { .. }
+            )),
+            ("error_delivered", Some(waiting)) => assert!(matches!(
+                waiting.wait(Duration::ZERO).await,
+                TransactionWaitOutcome::RemoteError { .. }
+            )),
+            (
+                "zero" | "decode_rejected" | "ignored" | "reply_sent" | "send_error_swallowed",
+                None,
+            ) => {}
+            (other, _) => panic!("{id}: unexpected outcome {other}"),
         }
+        assert_eq!(registry.pending_count(), 0, "{id}");
+        let after = running.answer(ping(b"after")).await;
+        assert_eq!(after.transaction_id.as_bytes(), b"after", "{id}");
+        running.stop().await;
 
         let observations = observations.lock().unwrap();
         let recorded = observations
@@ -1371,11 +1353,11 @@ async fn recorded_go_ping_and_find_node_rows_replay() {
             "{id}: exact destination and bytes"
         );
         // A datagram that is no query never reaches the responder, however it looks.
-        let queries = expected.send_calls + usize::from(!input.send_fails);
         assert_eq!(
             stats.snapshot(),
             DhtInboundStatsSnapshot {
-                admitted: queries as u64,
+                admitted: expected.send_calls as u64 + 1,
+                reply_transport_failed: u64::from(input.send_fails),
                 ..DhtInboundStatsSnapshot::default()
             },
             "{id}: only queries count"
@@ -1422,10 +1404,11 @@ struct StopExpected {
     send_failure_retained_transport: bool,
 }
 
-/// Go logs a failed send and goes on, and panics when a receive fails. Rust
-/// stops at both with the error itself. The bytes of the replies are the same.
-#[tokio::test]
-async fn recorded_go_stops_are_typed_stops_here() {
+/// After a failed send both go on. Go panics at the first receive that fails. Rust
+/// tries again, and stops with the error itself if that does not help. The bytes of
+/// the replies are the same.
+#[tokio::test(start_paused = true)]
+async fn recorded_go_failures_end_the_loop_only_if_the_socket_is_gone() {
     let fixtures = json_lines::<StopFixture>("ping_find_node_supervisor.jsonl");
     assert_eq!(fixtures.len(), 3);
 
@@ -1450,7 +1433,6 @@ async fn recorded_go_stops_are_typed_stops_here() {
             expected.panic_retained_transport, input.receive_fails,
             "{name}"
         );
-        assert_eq!(expected.send_failure_logged, input.send_fails, "{name}");
         assert_eq!(
             expected.send_failure_retained_transport, input.send_fails,
             "{name}"
@@ -1463,7 +1445,7 @@ async fn recorded_go_stops_are_typed_stops_here() {
             input.send_fails.then(|| SendAction::Fail(marker.clone())),
         );
         let observations = Arc::clone(&running.observations);
-        running.receive(if input.receive_fails {
+        let packet = if input.receive_fails {
             Err(marker.clone())
         } else {
             Ok(Packet {
@@ -1471,28 +1453,19 @@ async fn recorded_go_stops_are_typed_stops_here() {
                 source: ping_addr(input.source),
                 reported: None,
             })
-        });
+        };
         match expected.rust_terminal.as_str() {
-            "reply_sent" => {
+            "reply_sent" | "send_failure_swallowed" => {
+                assert_eq!(expected.send_failure_logged, input.send_fails, "{name}");
+                running.receive(packet);
                 running
                     .until("the reply", |seen| seen.send_completions == 1)
                     .await;
                 running.stop().await;
             }
-            "failed_send" => {
-                let DhtConcurrentSupervisorExit::Failed(DhtDriverError::Send {
-                    error: DhtSendError::Transport(error),
-                    ..
-                }) = running.end().await
-                else {
-                    panic!("{name}: expected the send failure")
-                };
-                assert!(Arc::ptr_eq(&error.0, &marker.0), "{name}");
-            }
             "failed_receive" => {
-                let DhtConcurrentSupervisorExit::Failed(DhtDriverError::Receive(
-                    ReceiveDispatchError::Transport(error),
-                )) = running.end().await
+                let ReceiveDispatchError::Transport(error) =
+                    running.end_after_failed_receives(packet).await
                 else {
                     panic!("{name}: expected the receive failure")
                 };
@@ -1675,8 +1648,41 @@ impl DhtResponderTable for NativeTable {
     }
 }
 
+/// What the log has while this lives. Each test runs on a thread of its own.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    fn keep(&self) -> tracing::subscriber::DefaultGuard {
+        let log = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || log.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let bytes = self.0.lock().unwrap().clone();
+        let text = String::from_utf8(bytes).unwrap();
+        text.lines().map(|line| line.trim().to_owned()).collect()
+    }
+}
+
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
-async fn a_local_failure_is_a_202_and_its_cause_survives_a_failed_send() {
+async fn a_local_failure_is_a_202_and_the_log_has_its_cause() {
     let node = RoutingNode {
         id: id(0x41),
         addr: SocketAddr::V6(SocketAddrV6::new(
@@ -1694,28 +1700,51 @@ async fn a_local_failure_is_a_202_and_its_cause_survives_a_failed_send() {
     find_args.target = Some(id(3));
     let query = packet(message(b"N1", b"q", b"find_node", Some(find_args)));
 
-    let running = Running::start(no_queries(), table.clone(), None);
-    let reply = running.answer(query.clone()).await;
-    assert!(reply.response.is_none());
-    assert_eq!(reply.error.unwrap().code, 202);
+    let log = Log::default();
+    let _kept = log.keep();
+    let running = Running::start(no_queries(), table, None);
+    for _ in 0..2 {
+        let reply = running.answer(query.clone()).await;
+        assert!(reply.response.is_none());
+        assert_eq!(reply.error.unwrap().code, 202);
+    }
     running.stop().await;
+    let lines = log.lines();
+    assert_eq!(lines.len(), 1, "one line a minute: {lines:?}");
+    assert!(lines[0].starts_with("ERROR "), "{lines:?}");
+    assert!(lines[0].contains("2001:db8::41"), "{lines:?}");
+}
 
+#[tokio::test(start_paused = true)]
+async fn failed_replies_are_in_the_log_once_a_minute_with_their_number() {
     let marker = Sentinel(Arc::new(()));
-    let running = Running::start(no_queries(), table, [SendAction::Fail(marker.clone())]);
-    running.receive(Ok(query));
-    let DhtConcurrentSupervisorExit::Failed(DhtDriverError::Send {
-        prepared,
-        error: DhtSendError::Transport(error),
-    }) = running.end().await
-    else {
-        panic!("expected the send failure")
-    };
-    assert!(Arc::ptr_eq(&error.0, &marker.0));
-    let DhtDispatchOutcome::LocalFailure { cause, reply } = *prepared else {
-        panic!("the send failure lost the local cause")
-    };
-    assert_eq!(cause, DhtResponderError::NativeIpv6Node(node));
-    assert_eq!(reply.message.error.unwrap().code, 202);
+    let log = Log::default();
+    let _kept = log.keep();
+    let fail = || SendAction::Fail(marker.clone());
+    let running = Running::start(
+        no_queries(),
+        KTable::new(id(0x90)),
+        [fail(), fail(), fail()],
+    );
+    for _ in 0..2 {
+        running.receive(Ok(ping(b"F1")));
+    }
+    running
+        .until("two failed replies", |seen| seen.send_completions == 2)
+        .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    running.receive(Ok(ping(b"F2")));
+    running
+        .until("one more", |seen| seen.send_completions == 3)
+        .await;
+    running.stop().await;
+    let lines = log.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for (line, failures) in lines.iter().zip(["failures=1", "failures=2"]) {
+        assert!(line.starts_with("WARN "), "{line}");
+        assert!(line.contains("supervisor sentinel"), "{line}");
+        assert!(line.contains(failures), "{line}");
+    }
 }
 
 /// An announcement that the responder accepts, for a table that knows nothing.
@@ -1794,10 +1823,10 @@ async fn an_announcement_is_stored_before_its_reply_and_no_end_of_the_send_undoe
     let marker = Sentinel(Arc::new(()));
     let running = Running::start(no_queries(), table.clone(), [SendAction::Fail(marker)]);
     running.receive(Ok(announce(&table)));
-    assert!(matches!(
-        running.end().await,
-        DhtConcurrentSupervisorExit::Failed(DhtDriverError::Send { .. })
-    ));
+    running
+        .until("the send ends", |seen| seen.send_completions == 1)
+        .await;
+    running.stop().await;
     assert_eq!(announced(&table), [source()]);
 
     // The send panics, before or after it has a future.
@@ -1873,47 +1902,42 @@ async fn every_end_drops_the_receive_that_waits() {
     }
 }
 
-#[tokio::test]
-async fn a_failed_receive_ends_the_loop_before_the_next_datagram() {
+/// The loop does not give up a socket that works again, however often that happens.
+#[tokio::test(start_paused = true)]
+async fn only_failed_receives_in_a_row_end_the_loop() {
     let marker = Sentinel(Arc::new(()));
+    let log = Log::default();
+    let _kept = log.keep();
     let running = Running::start(no_queries(), KTable::new(id(0x90)), None);
-    let observations = Arc::clone(&running.observations);
     let stats = running.stats.clone();
-    running.receive(Ok(Packet {
-        wire: Vec::new(),
-        source: source(),
-        reported: None,
-    }));
-    running.receive(Err(marker.clone()));
-    running.receive(Ok(ping(b"P1")));
-    let DhtConcurrentSupervisorExit::Failed(DhtDriverError::Receive(
-        ReceiveDispatchError::Transport(error),
-    )) = running.end().await
+    let start = Instant::now();
+    for round in 1..=3 {
+        for _ in 1..GONE_AFTER {
+            running.receive(Err(marker.clone()));
+        }
+        let answer = running.answer(ping(b"P1")).await;
+        assert!(answer.response.is_some(), "{answer:?}");
+        // 100, 200, 400 and 800 ms. The test looks once in a millisecond.
+        let waited = start.elapsed().as_millis();
+        assert!((1500 * round..1510 * round).contains(&waited), "{waited}");
+    }
+    let start = Instant::now();
+    let ReceiveDispatchError::Transport(error) =
+        running.end_after_failed_receives(Err(marker.clone())).await
     else {
         panic!("expected the receive failure")
     };
     assert!(Arc::ptr_eq(&error.0, &marker.0));
-    let observations = observations.lock().unwrap();
-    assert_eq!(observations.taken, 2);
-    assert!(observations.sends.is_empty());
-    assert_eq!(stats.snapshot(), DhtInboundStatsSnapshot::default());
-}
-
-#[test]
-fn both_errors_name_their_source() {
-    let marker = Sentinel(Arc::new(()));
-    let receive: DhtDriverError<Sentinel, Sentinel> =
-        DhtDriverError::Receive(ReceiveDispatchError::Transport(marker.clone()));
-    assert!(receive.source().is_some());
-    assert!(receive.to_string().starts_with("DHT receive failed: "));
-
-    let send: DhtDriverError<Sentinel, Sentinel> = DhtDriverError::Send {
-        prepared: Box::new(DhtDispatchOutcome::Reply(DhtReply {
-            destination: source(),
-            message: message(b"S1", b"r", b"", None),
-        })),
-        error: DhtSendError::Transport(marker),
-    };
-    assert!(send.source().is_some());
-    assert!(send.to_string().starts_with("DHT send failed: "));
+    assert_eq!(start.elapsed(), Duration::from_millis(1500));
+    assert_eq!(
+        stats.snapshot(),
+        DhtInboundStatsSnapshot {
+            admitted: 3,
+            receive_failed: 3 * 4 + 5,
+            ..DhtInboundStatsSnapshot::default()
+        }
+    );
+    let lines = log.lines();
+    assert_eq!(lines.len(), 1, "one line a minute: {lines:?}");
+    assert!(lines[0].contains("supervisor sentinel"), "{lines:?}");
 }
