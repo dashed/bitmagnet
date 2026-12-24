@@ -36,7 +36,7 @@ var updateDHTCrawlerRequestMetaInfoParity = flag.Bool(
 	"rewrite the DHT crawler request-metainfo parity fixture",
 )
 
-const crawlerRequestMetaInfoFixtureSHA256 = "1811c6f69eef93f6719d57f52609bab0079ccfc32ba2916a6ba08c73e271bee9"
+const crawlerRequestMetaInfoFixtureSHA256 = "f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82"
 
 var crawlerRequestMetaInfoFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",

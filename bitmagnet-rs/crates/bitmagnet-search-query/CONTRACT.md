@@ -523,10 +523,11 @@ That last split is deliberate: Lane S does not mutate `bitmagnet-model` merely
 to reproduce GORM associations. Lane G/C must map both the nested model values
 and the clearly named supplemental fields on `SearchResultItem`.
 
-Seeder semantics are intentionally split. The frozen flat `seeders` and
-`leechers` values remain `max(torrents_torrent_sources.*)` for byte-exact
+Seeder semantics are intentionally split. The flat `max_source_seeders` and
+`max_source_leechers` are `max(torrents_torrent_sources.*)` for byte-exact
 Torznab behavior. `torrent_content.seeders` and `.leechers` come from the
-denormalized `torrent_contents` columns used by GraphQL.
+denormalized `torrent_contents` columns, which the JSON API and GraphQL show
+and which `Seeders` and `Leechers` order by.
 
 `SearchQuery::fetch()` delegates to `fetch_with(...,
 HydrateOptions::default())`. The default leaves `torrent.files_data = None`.

@@ -26,4 +26,4 @@ pub trait CandidateSource: Send + Sync {
 ///
 /// A `None` gate means "no health signal wired" and trusts an empty L3 result
 /// as authoritative.
-pub type HealthGate = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+pub type HealthGate = std::sync::Arc<dyn Fn() -> crate::Trust + Send + Sync>;

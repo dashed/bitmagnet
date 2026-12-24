@@ -17,15 +17,14 @@ use bitmagnet_db::{GooseHeadMismatch, PgPool, NEWEST_MIGRATION};
 use bitmagnet_dht::{DhtRuntimeExit, Id20};
 use bitmagnet_dht_crawler::{
     DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtCrawlerPipelineExit,
-    DhtCrawlerPipelineStartError, DhtCrawlerPipelineSupervisor, DhtTorrentBatchWriteError,
-    DhtTorrentBatchWriter, DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite,
-    DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan, DhtTorrentWrite,
-    PgDhtTorrentBatchWriteStage, PgDhtTorrentBatchWriter, PgDhtTorrentBatchWriterError,
+    DhtCrawlerPipelineStartError, DhtCrawlerPipelineSupervisor, DhtTorrentBatchWriter,
+    DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite,
+    DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan, DhtTorrentWrite, PgDhtTorrentBatchWriter,
 };
 use bitmagnet_model::{FilesStatus, InfoHash, TorrentFileSummary};
 use bitmagnet_queue::{
-    new_queue_job, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
-    PROCESS_TORRENT_SHADOW,
+    process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
+    PROCESS_TORRENT,
 };
 use clap::{CommandFactory, FromArgMatches};
 use sqlx::Row;
@@ -69,8 +68,6 @@ fn writer_projection(expected_goose_version: i64) -> DhtCrawlerAppProjection {
         "0".to_owned(),
         "--expected-goose-version".to_owned(),
         expected_goose_version.to_string(),
-        "--classifier-queue".to_owned(),
-        "shadow".to_owned(),
         "--dht-crawler-scaling-factor".to_owned(),
         "1".to_owned(),
         "--dht-crawler-bootstrap-nodes".to_owned(),
@@ -128,18 +125,15 @@ fn unique_fixture_id() -> Id20 {
     Id20::from_slice(&bytes).expect("twenty-byte fixture ID")
 }
 
-fn shadow_job(info_hash: Id20) -> QueueJob {
-    new_queue_job(
-        PROCESS_TORRENT_SHADOW,
+fn classifier_job(info_hash: Id20) -> QueueJob {
+    process_torrent_job(
         &ProcessTorrentParams {
             info_hashes: vec![ProtocolId::from_bytes(*info_hash.as_bytes())],
             ..ProcessTorrentParams::default()
         },
-        QueueJobOptions::default()
-            .with_max_retries(2)
-            .with_delay(Duration::from_secs(60)),
+        QueueJobOptions::default().with_delay(Duration::from_secs(60)),
     )
-    .expect("fixed process_torrent_shadow payload serializes")
+    .expect("a fixed payload serializes")
 }
 
 fn six_stage_plan(info_hash: Id20, queue_job: QueueJob) -> DhtTorrentTransactionPlan {
@@ -280,10 +274,10 @@ async fn writer_graph_rejects_goose_35_without_writes_or_a_bound_runtime() {
 
 #[tokio::test]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
-async fn torrent_writer_commits_all_six_stages_with_shadow_queue_identity() {
+async fn torrent_writer_commits_all_six_stages() {
     let pool = connect_disposable_database().await;
     let info_hash = unique_fixture_id();
-    let queue_job = shadow_job(info_hash);
+    let queue_job = classifier_job(info_hash);
 
     let writer = PgDhtTorrentBatchWriter::new(pool.clone());
     writer
@@ -309,8 +303,8 @@ async fn torrent_writer_commits_all_six_stages_with_shadow_queue_identity() {
     .bind(&queue_job.fingerprint)
     .fetch_one(&pool)
     .await
-    .expect("read committed shadow queue row");
-    assert_eq!(queue_row.get::<String, _>("queue"), PROCESS_TORRENT_SHADOW);
+    .expect("read the committed job");
+    assert_eq!(queue_row.get::<String, _>("queue"), PROCESS_TORRENT);
     assert_eq!(queue_row.get::<String, _>("status"), "pending");
     assert_eq!(
         queue_row.get::<serde_json::Value, _>("payload"),
@@ -324,73 +318,6 @@ async fn torrent_writer_commits_all_six_stages_with_shadow_queue_identity() {
     assert_eq!(delay.months, 0);
     assert_eq!(delay.days, 0);
     assert_eq!(delay.microseconds, 60_000_000);
-
-    delete_writer_fixture(&pool, info_hash, &queue_job.fingerprint).await;
-    pool.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
-async fn shadow_fingerprint_collision_rolls_back_every_preceding_stage() {
-    let pool = connect_disposable_database().await;
-    let info_hash = unique_fixture_id();
-    let queue_job = shadow_job(info_hash);
-
-    let writer = PgDhtTorrentBatchWriter::new(pool.clone());
-    writer
-        .write_batch(&DhtTorrentTransactionPlan {
-            queue_jobs: vec![queue_job.clone()],
-            ..DhtTorrentTransactionPlan::default()
-        })
-        .await
-        .expect("seed one active shadow fingerprint");
-
-    let error = writer
-        .write_batch(&six_stage_plan(info_hash, queue_job.clone()))
-        .await
-        .expect_err("duplicate active fingerprint rejects the transaction");
-    let DhtTorrentBatchWriteError::Rejected { source } = error else {
-        panic!("a rolled-back queue collision must not be outcome-unknown");
-    };
-    let typed = source
-        .downcast_ref::<PgDhtTorrentBatchWriterError>()
-        .expect("writer retains typed PostgreSQL stage context");
-    let PgDhtTorrentBatchWriterError::ExecuteRolledBack {
-        stage: PgDhtTorrentBatchWriteStage::QueueJobs,
-        chunk_index: 0,
-        row_offset: 0,
-        row_count: 1,
-        source,
-    } = typed
-    else {
-        panic!("active fingerprint must fail in the first queue chunk: {typed}");
-    };
-    let database_error = source
-        .as_database_error()
-        .expect("queue collision preserves a PostgreSQL database error");
-    assert_eq!(database_error.code().as_deref(), Some("23505"));
-    assert_eq!(
-        database_error.constraint(),
-        Some("queue_jobs_fingerprint_idx")
-    );
-
-    for table in [
-        "torrents",
-        "torrent_files",
-        "torrent_file_summary",
-        "torrents_torrent_sources",
-        "torrent_pieces",
-    ] {
-        assert_eq!(keyed_count(&pool, table, info_hash).await, 0, "{table}");
-    }
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue_jobs WHERE fingerprint = $1")
-            .bind(&queue_job.fingerprint)
-            .fetch_one(&pool)
-            .await
-            .expect("count preserved active shadow fingerprint"),
-        1
-    );
 
     delete_writer_fixture(&pool, info_hash, &queue_job.fingerprint).await;
     pool.close().await;

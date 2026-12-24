@@ -1,0 +1,134 @@
+//! Why a request has no answer. Every endpoint fails in this form.
+
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use schemars::JsonSchema;
+use serde::Serialize;
+
+/// The body of every answer with a status of 400 or more.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ErrorAnswer {
+    pub(crate) error: Failure,
+}
+
+/// What went wrong.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "Error")]
+pub(crate) struct Failure {
+    /// For programs.
+    pub(crate) code: Code,
+    /// For people, in English.
+    pub(crate) message: String,
+    /// The same request can work later. If this is false, it takes another request.
+    pub(crate) temporary: bool,
+    /// The part of the request that is wrong, for example `filters.size.min`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) field: Option<String>,
+}
+
+/// The kinds of failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "ErrorCode")]
+pub(crate) enum Code {
+    /// The request makes no sense, and `field` says where.
+    InvalidRequest,
+    /// Nothing is at this path.
+    NotFound,
+    /// The path takes another method.
+    MethodNotAllowed,
+    /// The request is larger than any that makes sense.
+    TooLarge,
+    /// The body is not JSON, by its `Content-Type`.
+    NotJson,
+    /// Too many requests at once.
+    Busy,
+    /// Something that the answer needs does not work at the moment.
+    Unavailable,
+    /// The answer took too long.
+    TimedOut,
+    /// A mistake in the server.
+    Internal,
+}
+
+impl Code {
+    const fn status(self) -> StatusCode {
+        match self {
+            Self::InvalidRequest => StatusCode::BAD_REQUEST,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::NotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::Busy | Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::TimedOut => StatusCode::GATEWAY_TIMEOUT,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl Failure {
+    pub(crate) fn new(code: Code, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            temporary: false,
+            field: None,
+        }
+    }
+
+    /// The request is wrong in `field`, or as a whole.
+    pub(crate) fn invalid(message: impl Into<String>, field: Option<String>) -> Self {
+        Self {
+            field,
+            ..Self::new(Code::InvalidRequest, message)
+        }
+    }
+
+    pub(crate) fn timed_out() -> Self {
+        let message = "This took too long. Ask for less, for example with more filters.";
+        Self::new(Code::TimedOut, message)
+    }
+}
+
+impl From<bitmagnet_service::Error> for Failure {
+    fn from(error: bitmagnet_service::Error) -> Self {
+        use bitmagnet_service::Error;
+
+        let temporary = error.is_temporary();
+        let failure = match error {
+            Error::Busy => Self::new(Code::Busy, "Too many searches at once."),
+            Error::TimedOut => Self::timed_out(),
+            Error::Refused(why) => Self::invalid(why, None),
+            // The log has the row.
+            Error::Damaged => Self::new(Code::Internal, "A result is incomplete in the database."),
+            // The reason can name tables and addresses, so it is for the log only.
+            error @ (Error::Unavailable(_) | Error::NotConfigured(_)) => {
+                tracing::warn!(%error, "a request failed");
+                Self::new(
+                    Code::Unavailable,
+                    "The database or an index did not answer.",
+                )
+            }
+        };
+        Self {
+            temporary,
+            ..failure
+        }
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let status = self.code.status();
+        let temporary = self.temporary;
+        let mut response = (status, Json(ErrorAnswer { error: self })).into_response();
+        if temporary {
+            let seconds = HeaderValue::from_static("2");
+            response.headers_mut().insert(header::RETRY_AFTER, seconds);
+        }
+        response
+    }
+}

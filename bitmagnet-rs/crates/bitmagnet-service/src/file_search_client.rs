@@ -13,32 +13,32 @@ use bitmagnet_proto::FileSearchServiceClient;
 use tonic::transport::{Channel, Endpoint};
 use tonic::Status;
 
-use super::search::{
+use crate::files::{
     FileFacet, FileFacetBucket, FileFacetsRequest, FileFacetsResult, FilePathTypeaheadRequest,
     FileSearchRequest,
 };
 
 /// Maximum `offset + limit` emulated through one cursorless L2 request.
-pub const MAX_L2_FILE_WINDOW: u32 = 500;
+pub(crate) const MAX_L2_FILE_WINDOW: u32 = 500;
 const DEFAULT_FILE_LIMIT: u32 = 20;
 
 /// Configuration for the production tonic file-search client.
 #[derive(Debug, Clone)]
-pub struct FileSearchClientConfig {
+pub(crate) struct FileSearchClientConfig {
     /// Tonic endpoint, such as `http://bitmagnet-filesearch.bitmagnet.svc:50052`.
-    pub endpoint: String,
+    pub(crate) endpoint: String,
     /// Hard deadline for one logical operation. `SearchFiles` and its optional
     /// count share it; zero leaves the deadline to the caller context.
-    pub timeout: Duration,
+    pub(crate) timeout: Duration,
     /// Maximum cursorless `offset + limit` window. Zero selects the safe
     /// default of [`MAX_L2_FILE_WINDOW`]; larger values are rejected.
-    pub max_rows: u32,
+    pub(crate) max_rows: u32,
 }
 
 impl FileSearchClientConfig {
     /// Build a client configuration.
     #[must_use]
-    pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Self {
+    pub(crate) fn new(endpoint: impl Into<String>, timeout: Duration) -> Self {
         Self {
             endpoint: endpoint.into(),
             timeout,
@@ -48,7 +48,7 @@ impl FileSearchClientConfig {
 
     /// Override the cursorless result window.
     #[must_use]
-    pub const fn with_max_rows(mut self, max_rows: u32) -> Self {
+    pub(crate) const fn with_max_rows(mut self, max_rows: u32) -> Self {
         self.max_rows = max_rows;
         self
     }
@@ -56,7 +56,7 @@ impl FileSearchClientConfig {
 
 /// L2 client and protocol errors.
 #[derive(Debug, thiserror::Error)]
-pub enum FileSearchClientError {
+pub(crate) enum FileSearchClientError {
     /// The L2 backend construction switch is off.
     #[error("file search is disabled")]
     Disabled,
@@ -127,11 +127,23 @@ pub enum FileSearchClientError {
 }
 
 /// Result alias for L2 client operations.
-pub type Result<T> = std::result::Result<T, FileSearchClientError>;
+pub(crate) type Result<T> = std::result::Result<T, FileSearchClientError>;
+
+impl From<FileSearchClientError> for crate::torrents::Error {
+    fn from(error: FileSearchClientError) -> Self {
+        let message = error.to_string();
+        match error {
+            FileSearchClientError::Rpc { .. }
+            | FileSearchClientError::Timeout { .. }
+            | FileSearchClientError::InvalidInfoHash { .. } => Self::Unavailable(message),
+            _ => Self::Refused(message),
+        }
+    }
+}
 
 /// One unhydrated file hit returned by L2.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct L2FileHit {
+pub(crate) struct L2FileHit {
     /// Parent torrent hash.
     pub info_hash: InfoHash,
     /// Zero-based file index.
@@ -146,7 +158,7 @@ pub struct L2FileHit {
 
 /// L2 file page before Lane-S torrent-content hydration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct L2FileRowsResult {
+pub(crate) struct L2FileRowsResult {
     /// Ordered hits, including repeated torrent hashes.
     pub hits: Vec<L2FileHit>,
     /// Exact or estimated total count.
@@ -159,7 +171,7 @@ pub struct L2FileRowsResult {
 
 /// Fakeable subset of the generated tonic client.
 #[async_trait]
-pub trait FileSearchRpc: Send + Sync {
+pub(crate) trait FileSearchRpc: Send + Sync {
     /// Call `SearchFiles`.
     async fn search_files(
         &self,
@@ -178,14 +190,14 @@ pub trait FileSearchRpc: Send + Sync {
 
 /// Generated tonic RPC implementation.
 #[derive(Clone)]
-pub struct TonicFileSearchRpc {
+pub(crate) struct TonicFileSearchRpc {
     client: FileSearchServiceClient<Channel>,
 }
 
 impl TonicFileSearchRpc {
     /// Wrap an already-created tonic channel.
     #[must_use]
-    pub fn new(channel: Channel) -> Self {
+    pub(crate) fn new(channel: Channel) -> Self {
         Self {
             client: FileSearchServiceClient::new(channel),
         }
@@ -218,7 +230,7 @@ impl FileSearchRpc for TonicFileSearchRpc {
 
 /// Transport-neutral L2 operations consumed by the GraphQL runtime.
 #[async_trait]
-pub trait L2FileSearchBackend: Send + Sync {
+pub(crate) trait L2FileSearchBackend: Send + Sync {
     /// Search uncollapsed file rows.
     async fn search_files(&self, request: &FileSearchRequest) -> Result<L2FileRowsResult>;
 
@@ -232,7 +244,7 @@ pub trait L2FileSearchBackend: Send + Sync {
 
 /// Fail-closed L2 backend used when `SEARCH_FILE_SEARCH_ENABLED=false`.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct DisabledFileSearchBackend;
+pub(crate) struct DisabledFileSearchBackend;
 
 #[async_trait]
 impl L2FileSearchBackend for DisabledFileSearchBackend {
@@ -250,7 +262,7 @@ impl L2FileSearchBackend for DisabledFileSearchBackend {
 }
 
 /// Bounded L2 client over a fakeable RPC implementation.
-pub struct TonicFileSearchClient<R = TonicFileSearchRpc> {
+pub(crate) struct TonicFileSearchClient<R = TonicFileSearchRpc> {
     rpc: R,
     timeout: Duration,
     max_rows: u32,
@@ -259,7 +271,7 @@ pub struct TonicFileSearchClient<R = TonicFileSearchRpc> {
 impl TonicFileSearchClient<TonicFileSearchRpc> {
     /// Create a lazy production channel. A missing URI scheme is normalized to
     /// `http://`, matching the in-cluster plaintext service.
-    pub fn connect(config: FileSearchClientConfig) -> Result<Self> {
+    pub(crate) fn connect(config: FileSearchClientConfig) -> Result<Self> {
         let max_rows = normalize_max_rows(config.max_rows)?;
         let endpoint = normalize_endpoint(&config.endpoint)?;
         let channel = Endpoint::from_shared(endpoint.clone())
@@ -273,24 +285,18 @@ impl TonicFileSearchClient<TonicFileSearchRpc> {
 }
 
 impl<R> TonicFileSearchClient<R> {
-    /// Wrap an RPC implementation, primarily for deterministic tests.
-    pub fn with_rpc(rpc: R, timeout: Duration) -> Result<Self> {
+    #[cfg(test)]
+    fn with_rpc(rpc: R, timeout: Duration) -> Result<Self> {
         Self::with_rpc_and_max_rows(rpc, timeout, 0)
     }
 
     /// Wrap an RPC implementation with an explicit cursorless window.
-    pub fn with_rpc_and_max_rows(rpc: R, timeout: Duration, max_rows: u32) -> Result<Self> {
+    fn with_rpc_and_max_rows(rpc: R, timeout: Duration, max_rows: u32) -> Result<Self> {
         Ok(Self {
             rpc,
             timeout,
             max_rows: normalize_max_rows(max_rows)?,
         })
-    }
-
-    /// Return the normalized cursorless result window.
-    #[must_use]
-    pub const fn max_rows(&self) -> u32 {
-        self.max_rows
     }
 
     fn deadline(&self) -> Option<tokio::time::Instant> {
@@ -530,7 +536,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::schema::search::{FileRowSort, FileSearchRequest};
+    use crate::files::{FileRowSort, FileSearchRequest};
 
     #[derive(Default)]
     struct FakeRpc {
@@ -590,14 +596,14 @@ mod tests {
             Duration::from_secs(1),
         ))
         .expect("default config");
-        assert_eq!(default.max_rows(), MAX_L2_FILE_WINDOW);
+        assert_eq!(default.max_rows, MAX_L2_FILE_WINDOW);
 
         let custom = TonicFileSearchClient::connect(
             FileSearchClientConfig::new("http://filesearch.test:50052", Duration::from_secs(1))
                 .with_max_rows(123),
         )
         .expect("custom config");
-        assert_eq!(custom.max_rows(), 123);
+        assert_eq!(custom.max_rows, 123);
 
         let error = TonicFileSearchClient::connect(
             FileSearchClientConfig::new("filesearch.test:50052", Duration::from_secs(1))
