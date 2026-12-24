@@ -1238,6 +1238,7 @@ dependencies = [
  "anyhow",
  "bitmagnet-db",
  "chrono",
+ "ephyra",
  "fastrand",
  "futures",
  "hex",

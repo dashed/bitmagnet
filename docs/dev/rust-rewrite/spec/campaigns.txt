@@ -487,6 +487,7 @@ test importer.test::TestSpockDrive                                              
 test httpserver.test::TestImport                                                      ok
 test httpserver.test::TestARepeatedImport                                             ok
 test httpserver.test::TestABadLineClosesTheImport                                     ok
+test httpserver.test::TestALineWithoutAHashIsRefused                                  ok
 test httpserver.test::TestAClashDoesNotFailTheNextGroup                               ok
 test httpserver.test::TestADisconnectEndsTheImport                                    ok
 
@@ -518,3 +519,39 @@ generated file_extension       passed 20000 tests
 generated title_distance       passed 20000 tests
 generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
+
+[lean]
+
+tool lean        4.36.0
+
+# Each theorem of bitmagnet-lean that is not private, with the axioms that its proof rests on. These
+# three are the usual ones of Lean. Any other fails the job, also with a line here.
+theorem Bitmagnet.Queue.addPage_appends                                          Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.addPage_moves_the_cursor_forward                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.addPage_refusal_changes_nothing                          Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.addPage_takes_iff                                        Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.apisDisabled_iff                                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_ascends                                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_ends                                               Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_from_the_beginning_has_one_job_for_each_torrent  Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_has_one_job_for_each_torrent                       Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_of_an_unchanging_table                             Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_takes_only_matches                                 Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_ascends                                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_before_the_last_is_full                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_cursor_is_its_last_torrent                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_is_bounded                                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_is_counted                                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_jobs                                               Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.chunk_leaves_the_rest                                    Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.finalize_ends_the_planner                                Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.handle_refuses_sizes_of_zero                             Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.known_limit_a_page_after_the_last_is_taken               Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.known_limit_chunk_size_zero_takes_a_page                 Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.known_limit_finalize_without_a_page_repeats_the_message  no axioms
+theorem Bitmagnet.Queue.known_limit_page_size_zero_selects_nothing               Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.known_limit_the_zero_hash_has_no_job                     Classical.choice, Quot.sound, propext
+
+# The definitions that the theorems are about, beside the real Rust code.
+generated batch_planner  passed 10000 tests
+generated batch_runs     passed 10000 tests

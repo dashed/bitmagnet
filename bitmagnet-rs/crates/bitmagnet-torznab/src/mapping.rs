@@ -6,10 +6,10 @@ use bitmagnet_search_query::{
 };
 
 use crate::categories::{
-    category_by_id, CATEGORY_AUDIO, CATEGORY_AUDIO_AUDIOBOOK, CATEGORY_BOOKS,
-    CATEGORY_BOOKS_COMICS, CATEGORY_MOVIES, CATEGORY_MOVIES_3D, CATEGORY_MOVIES_HD,
-    CATEGORY_MOVIES_SD, CATEGORY_MOVIES_UHD, CATEGORY_PC, CATEGORY_TV, CATEGORY_TV_HD,
-    CATEGORY_TV_SD, CATEGORY_TV_UHD, CATEGORY_XXX,
+    category_by_id, choose_categories, CategoryChoice, CATEGORY_AUDIO, CATEGORY_AUDIO_AUDIOBOOK,
+    CATEGORY_BOOKS, CATEGORY_BOOKS_COMICS, CATEGORY_MOVIES, CATEGORY_MOVIES_3D, CATEGORY_MOVIES_HD,
+    CATEGORY_MOVIES_SD, CATEGORY_MOVIES_UHD, CATEGORY_OTHER, CATEGORY_PC, CATEGORY_TV,
+    CATEGORY_TV_HD, CATEGORY_TV_SD, CATEGORY_TV_UHD, CATEGORY_XXX,
 };
 use crate::config::Profile;
 use crate::request::{
@@ -54,78 +54,13 @@ pub fn to_search_params(
         }
     }
 
-    let mut category_criteria = Vec::new();
-    for &category_id in &request.cats {
-        let mut per_category = Vec::new();
-
-        if category_has(CATEGORY_MOVIES, category_id) {
-            if request.type_ != FUNCTION_MOVIE || category_id == CATEGORY_MOVIES {
-                per_category.push(content_type_or_null([ContentType::Movie]));
-            }
-            match category_id {
-                CATEGORY_MOVIES_SD => {
-                    per_category.push(Criteria::video_resolution_in([VideoResolution::V480p]))
-                }
-                CATEGORY_MOVIES_HD => per_category.push(Criteria::video_resolution_in([
-                    VideoResolution::V720p,
-                    VideoResolution::V1080p,
-                    VideoResolution::V1440p,
-                    VideoResolution::V2160p,
-                ])),
-                CATEGORY_MOVIES_UHD => {
-                    per_category.push(Criteria::video_resolution_in([VideoResolution::V2160p]))
-                }
-                CATEGORY_MOVIES_3D => per_category.push(Criteria::video_3d_in([
-                    Video3D::V3D,
-                    Video3D::V3DSBS,
-                    Video3D::V3DOU,
-                ])),
-                _ => {}
-            }
-        } else if category_has(CATEGORY_TV, category_id) {
-            if request.type_ != FUNCTION_TV_SEARCH || category_id == CATEGORY_TV {
-                per_category.push(content_type_or_null([ContentType::TvShow]));
-            }
-            match category_id {
-                CATEGORY_TV_SD => {
-                    per_category.push(Criteria::video_resolution_in([VideoResolution::V480p]))
-                }
-                CATEGORY_TV_HD => per_category.push(Criteria::video_resolution_in([
-                    VideoResolution::V720p,
-                    VideoResolution::V1080p,
-                    VideoResolution::V1440p,
-                    VideoResolution::V2160p,
-                ])),
-                CATEGORY_TV_UHD => {
-                    per_category.push(Criteria::video_resolution_in([VideoResolution::V2160p]))
-                }
-                _ => {}
-            }
-        } else if category_has(CATEGORY_XXX, category_id) {
-            per_category.push(content_type_or_null([ContentType::Xxx]));
-        } else if category_has(CATEGORY_PC, category_id) {
-            per_category.push(content_type_or_null([
-                ContentType::Software,
-                ContentType::Game,
-            ]));
-        } else if category_id == CATEGORY_AUDIO_AUDIOBOOK {
-            per_category.push(content_type_or_null([ContentType::Audiobook]));
-        } else if category_has(CATEGORY_AUDIO, category_id) {
-            per_category.push(content_type_or_null([ContentType::Music]));
-        } else if category_id == CATEGORY_BOOKS_COMICS {
-            per_category.push(content_type_or_null([ContentType::Comic]));
-        } else if category_has(CATEGORY_BOOKS, category_id) {
-            // Go appends this directly to `options`, outside `catsCriteria`.
-            criteria.push(book_content_types());
-        }
-
-        if !per_category.is_empty() {
-            category_criteria.push(Criteria::and(per_category));
-        }
-    }
-
-    if !category_criteria.is_empty() {
-        criteria.push(Criteria::or(category_criteria));
+    match choose_categories(&request.cats) {
+        CategoryChoice::Everything => {}
+        CategoryChoice::These(ids) => criteria.push(Criteria::or(
+            ids.iter().map(|id| category_criteria(&request.type_, *id)),
+        )),
+        // An empty `or` is true for no torrent.
+        CategoryChoice::Nothing => criteria.push(Criteria::or([])),
     }
 
     if let Some(imdb_id) = &request.imdb_id {
@@ -178,6 +113,77 @@ pub fn to_search_params(
     Ok(params)
 }
 
+/// What makes a torrent one of an offered category. Each has a condition of its own, as an empty `and`
+/// is true for every torrent.
+fn category_criteria(function: &str, category_id: i32) -> Criteria {
+    let mut criteria = Vec::new();
+
+    if category_has(CATEGORY_MOVIES, category_id) {
+        if function != FUNCTION_MOVIE || category_id == CATEGORY_MOVIES {
+            criteria.push(content_type_or_null([ContentType::Movie]));
+        }
+        match category_id {
+            CATEGORY_MOVIES_SD => {
+                criteria.push(Criteria::video_resolution_in([VideoResolution::V480p]))
+            }
+            CATEGORY_MOVIES_HD => criteria.push(Criteria::video_resolution_in([
+                VideoResolution::V720p,
+                VideoResolution::V1080p,
+                VideoResolution::V1440p,
+                VideoResolution::V2160p,
+            ])),
+            CATEGORY_MOVIES_UHD => {
+                criteria.push(Criteria::video_resolution_in([VideoResolution::V2160p]))
+            }
+            CATEGORY_MOVIES_3D => criteria.push(Criteria::video_3d_in([
+                Video3D::V3D,
+                Video3D::V3DSBS,
+                Video3D::V3DOU,
+            ])),
+            _ => {}
+        }
+    } else if category_has(CATEGORY_TV, category_id) {
+        if function != FUNCTION_TV_SEARCH || category_id == CATEGORY_TV {
+            criteria.push(content_type_or_null([ContentType::TvShow]));
+        }
+        match category_id {
+            CATEGORY_TV_SD => {
+                criteria.push(Criteria::video_resolution_in([VideoResolution::V480p]))
+            }
+            CATEGORY_TV_HD => criteria.push(Criteria::video_resolution_in([
+                VideoResolution::V720p,
+                VideoResolution::V1080p,
+                VideoResolution::V1440p,
+                VideoResolution::V2160p,
+            ])),
+            CATEGORY_TV_UHD => {
+                criteria.push(Criteria::video_resolution_in([VideoResolution::V2160p]))
+            }
+            _ => {}
+        }
+    } else if category_has(CATEGORY_XXX, category_id) {
+        criteria.push(content_type_or_null([ContentType::Xxx]));
+    } else if category_has(CATEGORY_PC, category_id) {
+        criteria.push(content_type_or_null([
+            ContentType::Software,
+            ContentType::Game,
+        ]));
+    } else if category_id == CATEGORY_AUDIO_AUDIOBOOK {
+        criteria.push(content_type_or_null([ContentType::Audiobook]));
+    } else if category_has(CATEGORY_AUDIO, category_id) {
+        criteria.push(content_type_or_null([ContentType::Music]));
+    } else if category_id == CATEGORY_BOOKS_COMICS {
+        criteria.push(content_type_or_null([ContentType::Comic]));
+    } else if category_has(CATEGORY_BOOKS, category_id) {
+        criteria.push(book_content_types());
+    } else if category_id == CATEGORY_OTHER {
+        // The category of a torrent whose type is not known.
+        criteria.push(Criteria::is_null(TorrentContentAttribute::ContentType));
+    }
+
+    Criteria::and(criteria)
+}
+
 fn category_has(category_id: i32, requested_id: i32) -> bool {
     category_by_id(category_id).is_some_and(|category| category.has(requested_id))
 }
@@ -223,13 +229,15 @@ mod tests {
         TorznabSearchParams, Video3D, VideoResolution,
     };
 
-    use super::{content_type_or_null, identifier_content_type, to_search_params};
+    use super::{
+        category_criteria, content_type_or_null, identifier_content_type, to_search_params,
+    };
     use crate::categories::{
-        CATEGORY_AUDIO, CATEGORY_AUDIO_AUDIOBOOK, CATEGORY_BOOKS, CATEGORY_BOOKS_COMICS,
-        CATEGORY_BOOKS_EBOOK, CATEGORY_MOVIES, CATEGORY_MOVIES_3D, CATEGORY_MOVIES_HD,
-        CATEGORY_MOVIES_SD, CATEGORY_MOVIES_UHD, CATEGORY_OTHER, CATEGORY_PC, CATEGORY_PC_GAMES,
-        CATEGORY_TV, CATEGORY_TV_HD, CATEGORY_TV_SD, CATEGORY_TV_UHD, CATEGORY_XXX,
-        CATEGORY_XXX_OTHER,
+        top_level_categories, CATEGORY_AUDIO, CATEGORY_AUDIO_AUDIOBOOK, CATEGORY_BOOKS,
+        CATEGORY_BOOKS_COMICS, CATEGORY_BOOKS_EBOOK, CATEGORY_MOVIES, CATEGORY_MOVIES_3D,
+        CATEGORY_MOVIES_HD, CATEGORY_MOVIES_SD, CATEGORY_MOVIES_UHD, CATEGORY_OTHER, CATEGORY_PC,
+        CATEGORY_PC_GAMES, CATEGORY_TV, CATEGORY_TV_HD, CATEGORY_TV_SD, CATEGORY_TV_UHD,
+        CATEGORY_XXX, CATEGORY_XXX_OTHER,
     };
     use crate::config::Profile;
     use crate::request::TorznabRequest;
@@ -358,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn books_category_is_a_top_level_and_criterion_not_a_category_or() {
+    fn a_torrent_has_to_be_in_one_of_the_categories() {
         let request = TorznabRequest {
             type_: "search".to_owned(),
             cats: vec![7000, 2030],
@@ -369,22 +377,22 @@ mod tests {
             .expect("book and movie categories map");
         assert_eq!(
             actual.filter,
-            Some(Criteria::and([
-                content_type_or_null([
+            Some(Criteria::and([Criteria::or([
+                Criteria::and([content_type_or_null([
                     ContentType::Ebook,
                     ContentType::Comic,
                     ContentType::Audiobook,
-                ]),
-                Criteria::or([Criteria::and([
+                ])]),
+                Criteria::and([
                     content_type_or_null([ContentType::Movie]),
                     Criteria::video_resolution_in([VideoResolution::V480p]),
-                ])]),
-            ]))
+                ]),
+            ])]))
         );
     }
 
     #[test]
-    fn every_go_category_arm_maps_to_the_expected_criteria() {
+    fn every_category_maps_to_its_criteria() {
         let hd = || {
             Criteria::video_resolution_in([
                 VideoResolution::V720p,
@@ -404,7 +412,6 @@ mod tests {
             (
                 CATEGORY_MOVIES,
                 vec![content_type_or_null([ContentType::Movie])],
-                false,
             ),
             (
                 CATEGORY_MOVIES_SD,
@@ -412,12 +419,10 @@ mod tests {
                     content_type_or_null([ContentType::Movie]),
                     Criteria::video_resolution_in([VideoResolution::V480p]),
                 ],
-                false,
             ),
             (
                 CATEGORY_MOVIES_HD,
                 vec![content_type_or_null([ContentType::Movie]), hd()],
-                false,
             ),
             (
                 CATEGORY_MOVIES_UHD,
@@ -425,7 +430,6 @@ mod tests {
                     content_type_or_null([ContentType::Movie]),
                     Criteria::video_resolution_in([VideoResolution::V2160p]),
                 ],
-                false,
             ),
             (
                 CATEGORY_MOVIES_3D,
@@ -433,12 +437,10 @@ mod tests {
                     content_type_or_null([ContentType::Movie]),
                     Criteria::video_3d_in([Video3D::V3D, Video3D::V3DSBS, Video3D::V3DOU]),
                 ],
-                false,
             ),
             (
                 CATEGORY_TV,
                 vec![content_type_or_null([ContentType::TvShow])],
-                false,
             ),
             (
                 CATEGORY_TV_SD,
@@ -446,12 +448,10 @@ mod tests {
                     content_type_or_null([ContentType::TvShow]),
                     Criteria::video_resolution_in([VideoResolution::V480p]),
                 ],
-                false,
             ),
             (
                 CATEGORY_TV_HD,
                 vec![content_type_or_null([ContentType::TvShow]), hd()],
-                false,
             ),
             (
                 CATEGORY_TV_UHD,
@@ -459,17 +459,11 @@ mod tests {
                     content_type_or_null([ContentType::TvShow]),
                     Criteria::video_resolution_in([VideoResolution::V2160p]),
                 ],
-                false,
             ),
-            (
-                CATEGORY_XXX,
-                vec![content_type_or_null([ContentType::Xxx])],
-                false,
-            ),
+            (CATEGORY_XXX, vec![content_type_or_null([ContentType::Xxx])]),
             (
                 CATEGORY_XXX_OTHER,
                 vec![content_type_or_null([ContentType::Xxx])],
-                false,
             ),
             (
                 CATEGORY_PC,
@@ -477,7 +471,6 @@ mod tests {
                     ContentType::Software,
                     ContentType::Game,
                 ])],
-                false,
             ),
             (
                 CATEGORY_PC_GAMES,
@@ -485,30 +478,28 @@ mod tests {
                     ContentType::Software,
                     ContentType::Game,
                 ])],
-                false,
             ),
             (
                 CATEGORY_AUDIO_AUDIOBOOK,
                 vec![content_type_or_null([ContentType::Audiobook])],
-                false,
             ),
             (
                 CATEGORY_AUDIO,
                 vec![content_type_or_null([ContentType::Music])],
-                false,
             ),
             (
                 CATEGORY_BOOKS_COMICS,
                 vec![content_type_or_null([ContentType::Comic])],
-                false,
             ),
-            (CATEGORY_BOOKS, books(), true),
-            (CATEGORY_BOOKS_EBOOK, books(), true),
-            (CATEGORY_OTHER, Vec::new(), false),
-            (9999, Vec::new(), false),
+            (CATEGORY_BOOKS, books()),
+            (CATEGORY_BOOKS_EBOOK, books()),
+            (
+                CATEGORY_OTHER,
+                vec![Criteria::is_null(TorrentContentAttribute::ContentType)],
+            ),
         ];
 
-        for (category_id, leaves, top_level) in cases {
+        for (category_id, leaves) in cases {
             let request = TorznabRequest {
                 type_: "search".to_owned(),
                 cats: vec![category_id],
@@ -516,16 +507,35 @@ mod tests {
             };
             let actual = to_search_params(&request, &Profile::default_profile())
                 .expect("category request maps");
-            let expected = if leaves.is_empty() {
-                None
-            } else if top_level {
-                Some(Criteria::and(leaves))
-            } else {
-                Some(Criteria::and([Criteria::or([Criteria::and(leaves)])]))
-            };
+            let expected = Criteria::and([Criteria::or([Criteria::and(leaves)])]);
 
-            assert_eq!(actual.filter, expected, "category {category_id}");
+            assert_eq!(actual.filter, Some(expected), "category {category_id}");
         }
+    }
+
+    #[test]
+    fn every_category_has_a_condition() {
+        for function in ["search", "movie", "tvsearch", "music", "book"] {
+            for category in top_level_categories() {
+                let below = category.subcat.iter().map(|subcategory| subcategory.id);
+                for id in std::iter::once(category.id).chain(below) {
+                    let criteria = category_criteria(function, id);
+                    assert_ne!(criteria, Criteria::and([]), "t={function}&cat={id}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_category_without_a_main_one_finds_nothing() {
+        let request = TorznabRequest {
+            type_: "search".to_owned(),
+            cats: vec![1000],
+            ..TorznabRequest::default()
+        };
+        let actual =
+            to_search_params(&request, &Profile::default_profile()).expect("the request maps");
+        assert_eq!(actual.filter, Some(Criteria::and([Criteria::or([])])));
     }
 
     #[test]
