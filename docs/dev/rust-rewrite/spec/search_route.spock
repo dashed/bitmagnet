@@ -834,6 +834,20 @@ impl State {
         }
     }
 
+    // Two searches for the same: say, for a page and for the next one.
+    fn all_pages_come_from_one_backend(self) -> Bool {
+        all r: Request,
+        q: Request {
+            match self.searches[r].phase {
+                Answered(FromIndex { .. }) => match self.searches[q].phase {
+                    Answered(FromPostgreSql { .. }) => false,
+                    _ => true,
+                },
+                _ => true,
+            }
+        }
+    }
+
     // Even when no backend ever answers.
     fn every_search_ends() -> Temporal {
         all r: Request {
@@ -959,6 +973,15 @@ model known_limit_behind_until_the_next_check {
     ..an_index_that_keeps_up_never_misses;
     const FALLS_BEHIND = true;
     expect = invariant(State::an_empty_answer_is_true);
+}
+
+// The two backends find other torrents, and in another order. So a torrent can be on two pages, or on
+// none. The answer says which backend it comes from, and a client has to start again if that changes.
+model known_limit_the_next_page_comes_from_the_other_backend {
+    ..two_searches;
+    invariants = [State::all_pages_come_from_one_backend];
+    step_properties = [];
+    expect = invariant(State::all_pages_come_from_one_backend);
 }
 
 // The path index's part of the search used to answer these with an empty page and no error.

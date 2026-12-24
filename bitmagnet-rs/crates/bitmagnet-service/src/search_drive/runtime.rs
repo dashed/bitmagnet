@@ -18,7 +18,7 @@ use super::{torrents, Setup, UNIT};
 use crate::backends::{Backends, Connections, PathRequest};
 use crate::service::{connect, Health, PathIndexSettings};
 use crate::times::SearchTimes;
-use crate::torrents::{search, Error, Source, TorrentAnswer, TorrentQuery};
+use crate::torrents::{search, Error, Rules, Source, TorrentAnswer, TorrentQuery};
 
 /// What the service must not do. The first three are what the Rust code did before.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,8 +97,11 @@ pub(super) fn service(
     let (backends, health) = connect(pool.clone(), build, Some(index), &metrics)?;
     let watched = Watched {
         backends,
-        times,
-        build,
+        rules: Rules {
+            times,
+            build,
+            ..Rules::default()
+        },
         bug: setup.bug,
         declined: Mutex::default(),
     };
@@ -108,8 +111,7 @@ pub(super) fn service(
 /// The real backends. It notes why the index declined a search, which an answer says only later.
 pub(super) struct Watched {
     backends: Connections,
-    times: SearchTimes,
-    build: SearchBuildConfig,
+    rules: Rules,
     bug: Option<Bug>,
     declined: Mutex<BTreeMap<String, Reason>>,
 }
@@ -129,7 +131,7 @@ impl Watched {
 
     /// What the service answers, unless a bug hides something in it.
     pub(super) async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer, Error> {
-        let answer = search(self, self.times, self.build, query).await;
+        let answer = search(self, self.rules, query).await;
         if self.bug == Some(Bug::AlwaysRefuses) {
             return Err(Error::Unavailable("no".to_owned()));
         }

@@ -6,7 +6,7 @@ use async_graphql::{Context, Error, MaybeUndefined, Result, ID};
 use bitmagnet_model::{file_extension_from_path, ContentType as ModelContentType, UnixMicros};
 use bitmagnet_service::files::{
     FileFacetsRequest, FilePathTypeaheadRequest, FileRowSort, FileRowsResult, FileSearchRequest,
-    Filters, SearchRuntime, MAX_PATH_SEARCH_LIMIT,
+    Filters, SearchRuntime,
 };
 use bitmagnet_service::present::{
     by_label, bytes_hex, episodes_label, magnet_uri, natural_cmp, rfc3339_micros,
@@ -16,7 +16,7 @@ use bitmagnet_service::query::{
     OrderDirection, SearchResult, SearchResultItem, TorrentContentFacet, TorrentContentOrder,
     TorrentContentOrderField,
 };
-use bitmagnet_service::TorrentQuery;
+use bitmagnet_service::{PageSize, TorrentQuery};
 
 use super::enums::{
     ContentType, FacetLogic as GraphqlFacetLogic, FileFacetField, FileType, FilesStatus, Language,
@@ -68,7 +68,7 @@ async fn search_with_runtime(
     include_files: bool,
 ) -> Result<TorrentContentSearchResult> {
     let query = TorrentQuery {
-        files: include_files,
+        with_files: include_files,
         ..torrent_query(&input)?
     };
     let answer = runtime.search(query).await.map_err(backend_error)?;
@@ -96,9 +96,9 @@ async fn collapse_paths_with_runtime(
 
     let raw_limit = optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(0);
     let limit = if raw_limit == 0 {
-        TorrentQuery::default().limit
+        PageSize::default().rows()
     } else {
-        raw_limit.min(MAX_PATH_SEARCH_LIMIT)
+        raw_limit.min(PageSize::MOST)
     };
     let offset = optional_nonnegative_u32(&input.offset, "offset")?.unwrap_or(0);
     let (groups, served) = runtime
@@ -284,23 +284,24 @@ fn backend_error(error: bitmagnet_service::Error) -> Error {
 
 fn torrent_query(input: &TorrentContentSearchQueryInput) -> Result<TorrentQuery> {
     let has_query_string = input.query_string.is_value();
-    let defaults = TorrentQuery::default();
-    let limit = optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(defaults.limit);
+    let limit = match optional_nonnegative_u32(&input.limit, "limit")? {
+        // Go gives as many rows as somebody asks for, unless the path index answers. Then it stops
+        // at the same number without a word, and whoever goes on after that misses some.
+        Some(rows) => PageSize::new(rows)
+            .ok_or_else(|| Error::new(format!("limit {rows} is more than {}", PageSize::MOST)))?,
+        None => PageSize::default(),
+    };
     Ok(TorrentQuery {
         text: input.query_string.value().cloned(),
         order: resolved_order(input, has_query_string),
         facets: resolved_facets(input.facets.value())?,
         filter: resolved_filter(input)?,
         limit,
-        offset: search_page_offset(input, input.limit.is_value(), limit)?,
+        offset: search_page_offset(input, input.limit.is_value(), limit.rows())?,
         total_count: input.total_count.value().copied().unwrap_or(false),
         has_next_page: input.has_next_page.value().copied().unwrap_or(false),
-        aggregation_budget: input
-            .aggregation_budget
-            .value()
-            .copied()
-            .unwrap_or(defaults.aggregation_budget),
-        files: false,
+        aggregation_budget: input.aggregation_budget.value().copied(),
+        with_files: false,
     })
 }
 
@@ -1711,7 +1712,7 @@ mod tests {
         let input = parse_input::<TorrentContentSearchQueryInput>(serde_json::json!({
             "queryString": "matrix",
             "orderBy": [{ "field": "relevance", "descending": true }],
-            "limit": 1_000,
+            "limit": 200,
             "page": 2,
             "offset": 3,
             "totalCount": true,
@@ -1747,14 +1748,21 @@ mod tests {
                     Criteria::PublishedAt("P1Y".into()),
                     Criteria::TorrentContentInfoHashIn(vec![info_hash]),
                 ])),
-                limit: 1_000,
-                offset: 1_003,
+                limit: PageSize::new(200).unwrap(),
+                offset: 203,
                 total_count: true,
                 has_next_page: true,
-                aggregation_budget: 123.0,
-                files: false,
+                aggregation_budget: Some(123.0),
+                with_files: false,
             }
         );
+    }
+
+    #[test]
+    fn a_page_that_no_backend_can_fill_is_refused() {
+        let input = parse_input(serde_json::json!({ "limit": 201 }));
+        let error = torrent_query(&input).unwrap_err();
+        assert_eq!(error.message, "limit 201 is more than 200");
     }
 
     #[test]
@@ -1778,7 +1786,10 @@ mod tests {
         }
         let asked = runtime.captured_torrents.lock().unwrap();
         assert_eq!(
-            asked.iter().map(|query| query.files).collect::<Vec<_>>(),
+            asked
+                .iter()
+                .map(|query| query.with_files)
+                .collect::<Vec<_>>(),
             [false, true]
         );
     }
@@ -1817,7 +1828,8 @@ mod tests {
         );
         aggregations.insert(
             TorrentContentFacet::TorrentTag.key().into(),
-            aggregation_group(&[("trusted", "Trusted")]),
+            // Someone can call a tag "null". It is no unknown value.
+            aggregation_group(&[("trusted", "trusted"), ("null", "null")]),
         );
         aggregations.insert(
             TorrentContentFacet::FileType.key().into(),
@@ -1846,7 +1858,9 @@ mod tests {
 
         let mapped = map_aggregations(&aggregations).unwrap();
         assert!(mapped.content_type.is_some());
-        assert!(mapped.torrent_tag.is_some());
+        let tags = mapped.torrent_tag.unwrap();
+        let tags: Vec<_> = tags.iter().map(|tag| tag.value.as_str()).collect();
+        assert_eq!(tags, ["null", "trusted"]);
         assert!(mapped.torrent_file_type.is_some());
         assert!(mapped.language.is_some());
         assert!(mapped.genre.is_some());
@@ -1952,7 +1966,7 @@ mod tests {
         .expect("unserved collapse should be unavailable");
         assert!(error.message.contains("unavailable"));
         let calls = runtime.captured_collapse.lock().unwrap();
-        assert_eq!(calls[0].1, MAX_PATH_SEARCH_LIMIT);
+        assert_eq!(calls[0].1, PageSize::MOST);
         assert_eq!(calls[0].2, 4);
         assert!(runtime.captured_torrents.lock().unwrap().is_empty());
     }

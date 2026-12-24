@@ -20,4 +20,4 @@ pub mod query;
 pub use bitmagnet_search_serve::{Missing, PathsearchMetrics, Reason};
 pub use service::{Service, StartError};
 pub use settings::Settings;
-pub use torrents::{Error, Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch};
+pub use torrents::{Error, PageSize, Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch};

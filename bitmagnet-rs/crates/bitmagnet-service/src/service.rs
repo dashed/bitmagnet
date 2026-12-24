@@ -14,23 +14,19 @@ use tokio::task::JoinHandle;
 
 use crate::backends::Connections;
 use crate::file_search_client::{
-    DisabledFileSearchBackend, L2FileSearchBackend, TonicFileSearchClient,
+    DisabledFileSearchBackend, FileSearchClientConfig, L2FileSearchBackend, TonicFileSearchClient,
 };
 use crate::files::{
     self, FileFacetsRequest, FileFacetsResult, FilePathTypeaheadRequest, FileRowSort,
-    FileRowsResult, FileSearchClientConfig, FileSearchRequest, Filters, PathGroup, SearchFeatures,
-    SearchRuntime,
+    FileRowsResult, FileSearchRequest, Filters, PathGroup, SearchFeatures, SearchRuntime,
 };
 use crate::settings::Settings;
-use crate::times::SearchTimes;
-use crate::torrents::{self, Result, TorrentAnswer, TorrentQuery, TorrentSearch};
+use crate::torrents::{self, Result, Rules, TorrentAnswer, TorrentQuery, TorrentSearch};
 
 /// What [`Settings`] mean for each part of a [`Service`].
 #[derive(Debug)]
 pub(crate) struct Wiring {
-    pub(crate) times: SearchTimes,
-    /// Which columns PostgreSQL's search uses, and its order by default.
-    pub(crate) build: SearchBuildConfig,
+    pub(crate) rules: Rules,
     /// Without one, PostgreSQL answers every search.
     pub(crate) path_index: Option<PathIndexSettings>,
     /// What the GraphQL server offers for files.
@@ -55,7 +51,7 @@ pub struct StartError(pub(crate) String);
 /// The searches of one server. Its health check of the path index ends with it.
 pub struct Service {
     connections: Connections,
-    times: SearchTimes,
+    rules: Rules,
     files: Arc<dyn L2FileSearchBackend>,
     features: SearchFeatures,
     _health_check: Option<HealthCheck>,
@@ -96,7 +92,7 @@ impl Service {
     /// How long one search may take.
     #[must_use]
     pub const fn time_limit(&self) -> Duration {
-        self.times.whole()
+        self.rules.times.whole()
     }
 
     fn open(
@@ -112,7 +108,10 @@ impl Service {
             }
             None => Arc::new(DisabledFileSearchBackend),
         };
-        let (connections, health) = connect(pool, wiring.build, wiring.path_index, &metrics)?;
+        let Wiring {
+            rules, path_index, ..
+        } = wiring;
+        let (connections, health) = connect(pool, rules.build, path_index, &metrics)?;
         let health_check = health.map(|health| {
             let Health {
                 client,
@@ -127,7 +126,7 @@ impl Service {
 
         Ok(Self {
             connections,
-            times: wiring.times,
+            rules,
             files,
             features: wiring.features,
             _health_check: health_check,
@@ -205,7 +204,7 @@ fn check(bounds: &ComposerConfig) -> std::result::Result<(), StartError> {
 #[async_trait]
 impl TorrentSearch for Service {
     async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer> {
-        torrents::search(&self.connections, self.times, self.connections.build, query).await
+        torrents::search(&self.connections, self.rules, query).await
     }
 }
 
@@ -248,7 +247,7 @@ impl SearchRuntime for Service {
     }
 
     async fn file_search(&self, request: FileSearchRequest) -> Result<FileRowsResult> {
-        let until = self.times.deadline();
+        let until = self.rules.times.deadline();
         files::search(self.files.as_ref(), &self.connections, &request, until).await
     }
 
@@ -295,8 +294,7 @@ mod tests {
     fn start(path_index: Option<PathIndexSettings>) -> std::result::Result<Service, StartError> {
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/nothing").expect("a valid address");
         let wiring = Wiring {
-            times: SearchTimes::DEFAULT,
-            build: SearchBuildConfig::default(),
+            rules: Rules::default(),
             path_index,
             features: SearchFeatures {
                 file_search_enabled: true,

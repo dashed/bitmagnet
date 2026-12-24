@@ -92,8 +92,8 @@ async fn asked(request: Value) -> TorrentQuery {
 #[tokio::test]
 async fn an_empty_request_is_for_the_newest_torrents() {
     let query = asked(json!({})).await;
-    assert_eq!((query.limit, query.offset), (20, 0));
-    assert!(query.total_count && query.has_next_page && !query.files);
+    assert_eq!((query.limit.rows(), query.offset), (20, 0));
+    assert!(query.total_count && query.has_next_page && !query.with_files);
     assert_eq!((query.text, query.filter), (None, None));
     assert!(query.facets.is_empty());
     let [order] = query.order[..] else {
@@ -129,7 +129,7 @@ async fn every_part_of_a_request_reaches_the_search() {
     }))
     .await;
     assert_eq!(query.text.as_deref(), Some("a\"\"|b"));
-    assert_eq!((query.limit, query.offset), (100, 999_900));
+    assert_eq!((query.limit.rows(), query.offset), (100, 999_900));
     assert_eq!(query.order[0].field, TorrentContentOrderField::FilesCount);
     assert_eq!(query.order[0].direction, OrderDirection::Ascending);
     let size = Criteria::SizeRange {

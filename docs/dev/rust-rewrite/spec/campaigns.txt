@@ -168,6 +168,7 @@ model search_route::driven_one                                            ok
 model search_route::driven_two                                            ok
 model search_route::driven_two_that_do_not_wait                           ok
 model search_route::known_limit_behind_until_the_next_check               invariant State::an_empty_answer_is_true
+model search_route::known_limit_the_next_page_comes_from_the_other_backend invariant State::all_pages_come_from_one_backend
 model search_route::bug_overload_is_empty_as_before                       invariant State::an_error_is_never_empty
 model search_route::bug_late_rows_are_empty_as_before                     invariant State::an_error_is_never_empty
 model search_route::bug_no_limit_for_postgresql_as_before                 invariant State::a_search_ends_in_time

@@ -6,7 +6,7 @@ use bitmagnet_service::query::{
     Aggregations, Criteria, FacetRequest, OrderDirection, SearchResultItem, TorrentContentFacet,
     TorrentContentOrder, TorrentContentOrderField,
 };
-use bitmagnet_service::{Missing, Reason, Source, TorrentAnswer, TorrentQuery};
+use bitmagnet_service::{Missing, PageSize, Reason, Source, TorrentAnswer, TorrentQuery};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -193,7 +193,7 @@ impl TryFrom<TorrentSearchRequest> for TorrentQuery {
             order: vec![order.into()],
             facets: facet_requests(&request.filters, &request.facets),
             filter: criteria(size, request.filters.published_at),
-            limit: small(limit),
+            limit: PageSize::new(small(limit)).expect("the largest limit is small"),
             offset: small((page - 1) * limit),
             total_count: true,
             has_next_page: true,
@@ -304,7 +304,8 @@ pub(crate) struct TorrentSearchAnswer {
     facets: FacetCounts,
     /// What there was no time or no memory for. The rest of the answer is right.
     incomplete: Vec<Part>,
-    /// Who found the torrents.
+    /// Who found the torrents. The two find other torrents, and in another order. If this changes from
+    /// one page to the next, start again from the first page: a torrent can be on both, or on neither.
     backend: Backend,
     /// Why PostgreSQL found them, although this search could have used the path index. It knows
     /// the names of a torrent's files only up to a size limit, and matches whole words. So an

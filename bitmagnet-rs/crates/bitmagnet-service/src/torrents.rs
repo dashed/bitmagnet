@@ -12,7 +12,6 @@ use bitmagnet_search_serve::{Filters, Missing, PathAnswer, QueryOptions, Reason,
 use tokio::time::{timeout_at, Instant};
 
 use crate::backends::{Backends, PathRequest};
-use crate::files::MAX_PATH_SEARCH_LIMIT;
 use crate::times::SearchTimes;
 
 /// Finds torrents.
@@ -78,17 +77,50 @@ pub struct TorrentQuery {
     /// What else to keep.
     pub filter: Option<Criteria>,
     /// Rows of a page.
-    pub limit: u32,
+    pub limit: PageSize,
     /// Rows before the page.
     pub offset: u32,
     /// Count all rows.
     pub total_count: bool,
     /// Say whether there is another page.
     pub has_next_page: bool,
-    /// How much a count may cost before it is an estimate, in PostgreSQL's cost units.
-    pub aggregation_budget: f64,
+    /// Another budget for counting than the server's setting. Only the GraphQL server passes one on,
+    /// until it goes (#44).
+    pub aggregation_budget: Option<f64>,
     /// Give an item of the path index the files that were read for it.
-    pub files: bool,
+    pub with_files: bool,
+}
+
+/// How many rows a page has. Both backends give as many, so the next page starts where this ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageSize(u32);
+
+impl PageSize {
+    /// The most rows of a page.
+    pub const MOST: u32 = 200;
+
+    /// Nothing if it is more than [`Self::MOST`]. No rows at all is possible, for someone who only
+    /// wants to count.
+    #[must_use]
+    pub const fn new(rows: u32) -> Option<Self> {
+        if rows <= Self::MOST {
+            Some(Self(rows))
+        } else {
+            None
+        }
+    }
+
+    /// How many rows.
+    #[must_use]
+    pub const fn rows(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for PageSize {
+    fn default() -> Self {
+        Self(10)
+    }
 }
 
 impl Default for TorrentQuery {
@@ -99,12 +131,32 @@ impl Default for TorrentQuery {
             order: Vec::new(),
             facets: Vec::new(),
             filter: None,
-            limit: 10,
+            limit: PageSize::default(),
             offset: 0,
             total_count: false,
             has_next_page: false,
+            aggregation_budget: None,
+            with_files: false,
+        }
+    }
+}
+
+/// What the settings say about every search.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Rules {
+    pub(crate) times: SearchTimes,
+    /// Which columns PostgreSQL's search uses, and its order by default.
+    pub(crate) build: SearchBuildConfig,
+    /// How much a count may cost before it is an estimate, in PostgreSQL's cost units.
+    pub(crate) aggregation_budget: f64,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            times: SearchTimes::DEFAULT,
+            build: SearchBuildConfig::default(),
             aggregation_budget: 5_000.0,
-            files: false,
         }
     }
 }
@@ -121,7 +173,7 @@ struct SearchPlan {
 
 impl TorrentQuery {
     /// Shapes the request of each backend.
-    fn plan(self, build: SearchBuildConfig) -> SearchPlan {
+    fn plan(self, rules: Rules) -> SearchPlan {
         let only_relevance = |order: &[TorrentContentOrder]| {
             order
                 .iter()
@@ -136,14 +188,14 @@ impl TorrentQuery {
                     max_size: 0,
                 },
                 candidates: self.candidates(),
-                limit: self.limit.min(MAX_PATH_SEARCH_LIMIT),
+                limit: self.limit.rows(),
                 offset: self.offset,
             }),
             _ => None,
         };
 
         let mut order = self.order;
-        if build.popularity_sort_default
+        if rules.build.popularity_sort_default
             && self.text.is_some()
             && order.len() == 1
             && only_relevance(&order)
@@ -160,11 +212,11 @@ impl TorrentQuery {
                 filter: self.filter,
                 order,
                 facets: self.facets,
-                limit: Some(self.limit),
+                limit: Some(self.limit.rows()),
                 offset: self.offset,
                 total_count: self.total_count,
                 has_next_page: self.has_next_page,
-                aggregation_budget: self.aggregation_budget,
+                aggregation_budget: self.aggregation_budget.unwrap_or(rules.aggregation_budget),
             },
         }
     }
@@ -195,12 +247,15 @@ impl TorrentQuery {
             combined,
             refine: Some(refine),
             agg,
-            retain_refine_files: self.files,
+            retain_refine_files: self.with_files,
         }
     }
 }
 
 /// The backend that answered a torrent search, and what its answer can lack.
+///
+/// The two find other torrents, and in another order. If the backend changes from one page to the
+/// next, a torrent can be on both or on neither, so a client has to start again from the first page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// The path index, and PostgreSQL for the torrents that it named.
@@ -229,12 +284,11 @@ pub struct TorrentAnswer {
 /// See [`TorrentSearch::search`].
 pub(crate) async fn search(
     backends: &dyn Backends,
-    times: SearchTimes,
-    build: SearchBuildConfig,
+    rules: Rules,
     query: TorrentQuery,
 ) -> Result<TorrentAnswer> {
-    let until = times.deadline();
-    timeout_at(until, route(backends, query.plan(build), until))
+    let until = rules.times.deadline();
+    timeout_at(until, route(backends, query.plan(rules), until))
         .await
         .unwrap_or(Err(Error::TimedOut))
 }
@@ -296,13 +350,7 @@ mod tests {
         }
 
         async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer> {
-            search(
-                self,
-                SearchTimes::DEFAULT,
-                SearchBuildConfig::default(),
-                query,
-            )
-            .await
+            search(self, Rules::default(), query).await
         }
 
         /// How often each backend was asked.
@@ -402,14 +450,15 @@ mod tests {
 
     #[tokio::test]
     async fn files_are_kept_only_if_the_query_wants_them() {
-        for files in [false, true] {
+        for with_files in [false, true] {
             let index = Asked::new(Some(served));
-            index
-                .search(TorrentQuery { files, ..matrix() })
-                .await
-                .unwrap();
+            let query = TorrentQuery {
+                with_files,
+                ..matrix()
+            };
+            index.search(query).await.unwrap();
             let asked = index.paths.lock().unwrap();
-            assert_eq!(asked[0].candidates.retain_refine_files, files);
+            assert_eq!(asked[0].candidates.retain_refine_files, with_files);
         }
     }
 
@@ -423,16 +472,19 @@ mod tests {
                 filter: ["video".to_owned()].into(),
             }],
             filter: Some(Criteria::PublishedAt("P1Y".to_owned())),
-            limit: 1_000,
+            limit: PageSize::new(PageSize::MOST).unwrap(),
             offset: 1_003,
             total_count: true,
             has_next_page: true,
-            aggregation_budget: 123.0,
+            aggregation_budget: Some(123.0),
             ..matrix()
         };
-        let plan = query.clone().plan(SearchBuildConfig {
-            file_extensions_jsonb: true,
-            popularity_sort_default: true,
+        let plan = query.clone().plan(Rules {
+            build: SearchBuildConfig {
+                file_extensions_jsonb: true,
+                popularity_sort_default: true,
+            },
+            ..Rules::default()
         });
 
         assert_eq!(
@@ -442,7 +494,7 @@ mod tests {
                 filter: query.filter.clone(),
                 order: by(TorrentContentOrderField::Seeders),
                 facets: query.facets.clone(),
-                limit: Some(1_000),
+                limit: Some(200),
                 offset: 1_003,
                 total_count: true,
                 has_next_page: true,
@@ -451,7 +503,7 @@ mod tests {
         );
 
         let index = plan.path_index.expect("a text by relevance");
-        assert_eq!((index.limit, index.offset), (MAX_PATH_SEARCH_LIMIT, 1_003));
+        assert_eq!((index.limit, index.offset), (200, 1_003));
         assert_eq!(index.filters.query, "matrix");
         assert!(index.filters.extensions.contains(&"mkv".to_owned()));
 
@@ -482,13 +534,33 @@ mod tests {
     }
 
     #[test]
+    fn a_page_is_never_larger_than_both_backends_allow() {
+        assert_eq!(PageSize::new(0).map(PageSize::rows), Some(0));
+        assert_eq!(PageSize::new(200).map(PageSize::rows), Some(200));
+        assert_eq!(PageSize::new(201), None);
+    }
+
+    #[test]
+    fn the_server_says_how_much_a_count_may_cost() {
+        let rules = Rules {
+            aggregation_budget: 7.0,
+            ..Rules::default()
+        };
+        assert_eq!(matrix().plan(rules).postgresql.aggregation_budget, 7.0);
+    }
+
+    #[test]
     fn seeders_replace_relevance_only_where_that_is_the_default() {
         let order = |popularity_sort_default, query: TorrentQuery| {
             let build = SearchBuildConfig {
                 popularity_sort_default,
                 ..SearchBuildConfig::default()
             };
-            query.plan(build).postgresql.order
+            let rules = Rules {
+                build,
+                ..Rules::default()
+            };
+            query.plan(rules).postgresql.order
         };
         let relevance = by(TorrentContentOrderField::Relevance);
         assert_eq!(order(false, matrix()), relevance);

@@ -101,7 +101,9 @@ PostgreSQL can also search alone, but it does not find the same torrents. Its te
 the name, and the paths of the files only until the text is as large as PostgreSQL allows
 (`UpdateTsv` in `internal/model/torrent_contents.go`). It also matches whole words, and the index any
 part of a path. So a page that PostgreSQL gave in place of the index can be shorter, or empty, and it
-says so in `fallback`.
+says so in `fallback`. The order differs too. If one page comes from the index and the next one from
+PostgreSQL, a torrent can be on both or on neither. `backend` says which one it was, and a client that
+sees it change has to start again from the first page.
 
 A search has a time limit, and its part with the index a shorter one, so that PostgreSQL has time left
 for its own search. Each backend searches at most once for a request.
@@ -123,10 +125,12 @@ for its own search. Each backend searches at most once for a request.
 | PostgreSQL's own search fails                                             | error `unavailable`                                            |
 | PostgreSQL's own search takes too long                                    | error `timed_out`                                              |
 
-A search has 20 seconds, 8 of them for its part with the index. Both are settings, and a server does
-not start without a limit. Each statement tells PostgreSQL how much time is left, so a query ends with
-its search, and also when the client leaves. The index may be 120 seconds behind: its follower reads
-every 5 seconds and saves a watermark that is 30 seconds old, so about 36 seconds is normal.
+A search has 20 seconds, 8 of them for its part with the index. There it waits 4 seconds at most for
+its turn to read candidates, so that it has time left to read them. All three are settings, and a
+server does not start without a limit. Each statement tells PostgreSQL how much time is left, so a
+query ends with its search, and also when the client leaves. The index may be 120 seconds behind: its
+follower reads every 5 seconds and saves a watermark that is 30 seconds old, so about 36 seconds is
+normal.
 
 The Rust GraphQL server uses the same code. It differs from Go in this:
 
@@ -134,6 +138,11 @@ The Rust GraphQL server uses the same code. It differs from Go in this:
   error. In both, PostgreSQL is not asked to search as well.
 - Go returns the error of a failing index. Rust lets PostgreSQL search.
 - Go has no time limit for PostgreSQL's own search.
+- Go gives any number of rows, but the path index stops at 200 without a word. Whoever asks for 1,000
+  and goes on after them misses 800. Rust has one maximum for both backends, 200, and refuses more. The
+  JSON API stops at 100.
+- In Go, a search waits for its turn until the index's part is over, unless
+  `SEARCH_PATHSEARCH_SLOT_WAIT` is set.
 - Go checks how far the index is behind only if `SEARCH_PATHSEARCH_MAX_WATERMARK_LAG` is set. Rust
   checks by default, and an index that does not say how far it is counts as too far behind.
 

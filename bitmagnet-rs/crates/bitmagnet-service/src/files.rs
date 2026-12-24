@@ -13,12 +13,8 @@ use bitmagnet_search_serve::{QueryOptions, SearchRequest};
 use tokio::time::{timeout_at, Instant};
 
 use crate::backends::Backends;
-pub use crate::file_search_client::FileSearchClientConfig;
 use crate::file_search_client::{L2FileRowsResult, L2FileSearchBackend};
 use crate::torrents::{Error, Result, TorrentSearch};
-
-/// The largest page that the path index is asked for.
-pub const MAX_PATH_SEARCH_LIMIT: u32 = 200;
 
 /// Feature switches evaluated by the resolver layer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

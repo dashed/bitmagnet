@@ -6,9 +6,11 @@ use bitmagnet_common::go::{parse_go_bool, parse_go_duration};
 use bitmagnet_search_query::SearchBuildConfig;
 use bitmagnet_search_serve::{ClientConfig, ComposerConfig, HealthConfig};
 
-use crate::files::{FileSearchClientConfig, SearchFeatures};
+use crate::file_search_client::FileSearchClientConfig;
+use crate::files::SearchFeatures;
 use crate::service::{PathIndexSettings, StartError, Wiring};
 use crate::times::SearchTimes;
+use crate::torrents::Rules;
 
 /// What a server searches with, and for how long. A server flattens this into its own arguments.
 ///
@@ -205,6 +207,11 @@ pub struct Settings {
     )]
     search_time_limit: Duration,
 
+    /// How much counting torrents may cost before the number is an estimate, in PostgreSQL's cost
+    /// units.
+    #[arg(long, env = "SEARCH_AGGREGATION_BUDGET", default_value_t = 5_000.0)]
+    aggregation_budget: f64,
+
     /// End-to-end L3 candidate plus exact-refine deadline. It is a part of the time of the search,
     /// so it must be shorter; zero uses the default.
     #[arg(
@@ -224,10 +231,11 @@ pub struct Settings {
     pathsearch_max_concurrent_refines: i32,
 
     /// Time a blob-decode refine waits for a concurrency slot; zero waits until the route deadline.
+    /// Go's default is zero, but whoever gets a slot that late has no time left to read anything.
     #[arg(
         long,
         env = "SEARCH_PATHSEARCH_SLOT_WAIT",
-        default_value = "0",
+        default_value = "4s",
         value_parser = parse_go_duration
     )]
     pathsearch_slot_wait: Duration,
@@ -301,12 +309,20 @@ impl Settings {
                 "SEARCH_TIME_LIMIT and SEARCH_PATHSEARCH_ROUTE_TIMEOUT: {error}"
             ))
         })?;
+        // PostgreSQL's function takes 0 for "count, whatever it costs".
+        if !(self.aggregation_budget.is_finite() && self.aggregation_budget > 0.0) {
+            let message = "SEARCH_AGGREGATION_BUDGET must be more than nothing";
+            return Err(StartError(message.to_owned()));
+        }
         Ok(Wiring {
-            times,
-            build: SearchBuildConfig {
-                file_extensions_jsonb: self.features_drop_compatible_reads
-                    || self.features_file_extensions_jsonb,
-                popularity_sort_default: self.features_popularity_sort_default,
+            rules: Rules {
+                times,
+                build: SearchBuildConfig {
+                    file_extensions_jsonb: self.features_drop_compatible_reads
+                        || self.features_file_extensions_jsonb,
+                    popularity_sort_default: self.features_popularity_sort_default,
+                },
+                aggregation_budget: self.aggregation_budget,
             },
             path_index: self.pathsearch_enabled.then(|| self.path_index(times)),
             features: SearchFeatures {
@@ -397,8 +413,7 @@ mod tests {
     #[test]
     fn by_default_postgresql_searches_alone_within_the_limit() {
         let wiring = read(&[]).wiring().expect("valid");
-        assert_eq!(wiring.times, SearchTimes::DEFAULT);
-        assert_eq!(wiring.build, SearchBuildConfig::default());
+        assert_same(&wiring.rules, &Rules::default());
         assert!(wiring.path_index.is_none());
         assert!(wiring.file_index.is_none());
         assert_same(&wiring.features, &SearchFeatures::default());
@@ -418,7 +433,11 @@ mod tests {
         );
         assert_eq!(index.client.timeout, Duration::from_secs(5));
         assert_same(&index.health, &HealthConfig::default());
-        assert_same(&index.bounds, &ComposerConfig::default());
+        let bounds = ComposerConfig {
+            slot_wait: Some(Duration::from_secs(4)),
+            ..ComposerConfig::default()
+        };
+        assert_same(&index.bounds, &bounds);
         let files = FileSearchClientConfig::new(
             "bitmagnet-filesearch.bitmagnet.svc:50052",
             Duration::from_secs(5),
@@ -457,6 +476,7 @@ mod tests {
             ("SEARCH_PATHSEARCH_RETAINED_BYTE_BUDGET", "7006"),
             ("SEARCH_TIME_LIMIT", "15s"),
             ("SEARCH_PATHSEARCH_ROUTE_TIMEOUT", "7s"),
+            ("SEARCH_AGGREGATION_BUDGET", "123.5"),
             ("SEARCH_PATHSEARCH_MAX_CONCURRENT_REFINES", "-4"),
             ("SEARCH_PATHSEARCH_SLOT_WAIT", "2s"),
             ("SEARCH_FEATURES_DROP_COMPATIBLE_READS", "1"),
@@ -471,11 +491,12 @@ mod tests {
         let seconds = Duration::from_secs;
 
         assert_eq!(
-            wiring.times,
+            wiring.rules.times,
             SearchTimes::new(seconds(15), seconds(7)).expect("valid")
         );
-        assert!(wiring.build.file_extensions_jsonb);
-        assert!(wiring.build.popularity_sort_default);
+        assert!(wiring.rules.build.file_extensions_jsonb);
+        assert!(wiring.rules.build.popularity_sort_default);
+        assert_eq!(wiring.rules.aggregation_budget, 123.5);
         assert!(wiring.features.file_search_enabled);
         assert!(wiring.features.file_search_facets_enabled);
         assert!(!wiring.features.file_search_typeahead_rpc_enabled);
@@ -528,6 +549,12 @@ mod tests {
             assert!(error.contains("SEARCH_TIME_LIMIT"), "{error}");
         }
         let zero = read(&[("SEARCH_PATHSEARCH_ROUTE_TIMEOUT", "0")]);
-        assert_eq!(zero.wiring().expect("valid").times, SearchTimes::DEFAULT);
+        let rules = zero.wiring().expect("valid").rules;
+        assert_eq!(rules.times, SearchTimes::DEFAULT);
+        for budget in ["0", "-1", "inf", "NaN"] {
+            let settings = read(&[("SEARCH_AGGREGATION_BUDGET", budget)]);
+            let error = settings.wiring().expect_err(budget).to_string();
+            assert!(error.contains("SEARCH_AGGREGATION_BUDGET"), "{error}");
+        }
     }
 }
