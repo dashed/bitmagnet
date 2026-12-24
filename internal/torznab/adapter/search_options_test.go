@@ -37,3 +37,24 @@ func TestIdentifierContentType(t *testing.T) {
 		})
 	}
 }
+
+// Without a condition of its own, a category would let every torrent in.
+func TestEveryCategoryHasACondition(t *testing.T) {
+	t.Parallel()
+
+	for _, function := range []string{
+		torznab.FunctionSearch,
+		torznab.FunctionMovie,
+		torznab.FunctionTV,
+		torznab.FunctionMusic,
+		torznab.FunctionBook,
+	} {
+		for _, category := range torznab.TopLevelCategories {
+			assert.NotEmpty(t, categoryCriteria(function, category.ID), "t=%s&cat=%d", function, category.ID)
+
+			for _, sub := range category.Subcat {
+				assert.NotEmpty(t, categoryCriteria(function, sub.ID), "t=%s&cat=%d", function, sub.ID)
+			}
+		}
+	}
+}
