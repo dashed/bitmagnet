@@ -40,6 +40,9 @@ name and not translate.
 3. `./translate.sh` writes `Translated.lean`. If Aeneas can't translate something, write it more plainly in Rust.
    Never edit the translation. The script fails if a function of the crate is not in it. One public function that
    Aeneas can't translate may be named in `crates.txt`, if all it does is call another one that is translated.
+   A translation counts only once Lean has compiled it: Aeneas can report success for code that Lean refuses.
+   It did so for `ended: self.ended || count < page_size` in a struct literal. A small function of its own for
+   the expression helped.
 4. `Spec.lean`, `Proof/` and `Promises.lean` are written by hand. Each file is a Lean module: `module`,
    `public import`, `@[expose] public section`. A plain `import Aeneas` needs several times the memory.
 5. Each theorem of `Promises.lean` that is not `private` gets a line in `campaigns.txt`, under `[proofs]`.
@@ -88,6 +91,48 @@ something that is missing.
 - At most `usize::MAX` calls after `new`. With more, a count could overflow, on paper.
 - `bitmagnet-dht` wraps the crate and converts its own type for an ID. That is not translated. Tests with the
   recorded answers of Go go through it.
+
+### Planted bugs
+
+Proofs that accept any code would be worth nothing. So each of these bugs was put into `src/lib.rs`, one at a
+time. The crate was translated again, and Lean checked all proofs against that translation. An unmodified copy
+went the same way, and all of it passes.
+
+A proof that breaks says where, and not which promise is false: another way to write the same function can
+break a proof too. So each crate also ran 20,000 random histories against `Spec.lean` written out in Rust. The
+unmodified copy gave no wrong answer. Of the others, the last column has the first one.
+
+| Bug in the Rust code                                             | Proof that stops, at the changed step | Promises without a proof      | First wrong answer                    |
+| ---------------------------------------------------------------- | ------------------------------------- | ----------------------------- | ------------------------------------- |
+| A drop leaves the cached count of a branch as it was             | `remove_spec`                         | drop                          | the count is wrong                    |
+| A branch whose last member is in the second child stays a branch | `remove_spec`                         | drop                          | the rule of admission                 |
+| A drop leaves the count of the bucket as it was                  | `drop_spec`                           | drop                          | an ID with room is refused            |
+| `put` doesn't look whether the ID is a member                    | `put_spec`                            | put                           | it is not called a member, or a panic |
+| The origin is not refused, and goes into the last bucket         | `put_spec`                            | put                           | the origin gets in                    |
+| A bucket takes one more than its capacity                        | `put_spec`                            | put                           | the rule of admission                 |
+| A refused ID still raises the count of its bucket                | `put_spec`                            | put                           | an ID with room is refused            |
+| `put` refuses every ID that is not a member                      | `put_spec`                            | put                           | an ID with room is refused            |
+| A leaf counts by its distance, and not by the rule of Go         | `leaf_closer_spec`                    | put                           | the rule of admission                 |
+| The comparison with a leaf starts one bit too late               | `closer_spec`                         | put                           | the rule of admission                 |
+| `contains` stays one level behind after the first branch         | `contains_spec`                       | put, `contains_is_membership` | a member is not found                 |
+| `closest` asks the second child for the whole limit              | `closest_spec`                        | `closest`                     | more than the limit                   |
+| `closest` starts with the branch away from the target            | `closest_spec`                        | `closest`                     | not the first ones                    |
+
+- **put** stands for `every_history`, `put_adds_or_changes_nothing`, `admission_rule`, `origin_never_gets_in` and
+  `gets_in_while_there_is_room`. All five rest on one lemma, `put_spec`, and fall together. Only the histories
+  say which of them is false.
+- **drop** stands for `every_history` and `drop_removes_exactly`. `count_is_true` keeps its proof even if a drop
+  leaves a wrong count: it speaks of a tree that stands for a set, and after such a drop nothing says any more
+  that the tree does.
+- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`.
+
+A call of the derived `Debug` in `put` tests no promise: Aeneas already refuses to translate it.
+
+Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
+room for one more than its capacity.
+
+CI doesn't run these again. For another crate do both, the proofs and the histories. If a planted bug makes a
+function disappear, Lean only complains about a missing name. Plant it in another way then.
 
 ## The books of a crawler stage
 

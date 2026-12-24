@@ -16,7 +16,7 @@ const PASSING: [&str; 5] = ["08", "40", "53", "57", "58"];
 
 /// Why a batch is not saved, or may not be.
 #[derive(Debug, thiserror::Error)]
-pub enum PgSaveError {
+pub(crate) enum PgSaveError {
     #[error("begin: {0}")]
     Begin(#[source] sqlx::Error),
     #[error("insert the rows {rows:?} of {table}: {source}")]

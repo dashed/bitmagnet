@@ -12,7 +12,7 @@ use crate::pg_save::{inserts, save};
 use crate::{DhtSourceBatchWriter, DhtSourceWrite};
 
 /// Maximum number of source rows emitted by one dynamic SQL statement.
-pub const PG_DHT_SOURCE_WRITE_CHUNK_LIMIT: usize = 100;
+pub(crate) const PG_DHT_SOURCE_WRITE_CHUNK_LIMIT: usize = 100;
 
 const DHT_SOURCE: &str = "dht";
 const UPSERT_PREFIX: &str = "\
@@ -33,7 +33,7 @@ seen_count = torrents_torrent_sources.seen_count + 1";
 
 /// Why a batch is refused before PostgreSQL is asked.
 #[derive(Debug, thiserror::Error)]
-pub enum PgDhtSourceBatchWriterError {
+pub(crate) enum PgDhtSourceBatchWriterError {
     /// An info hash occurred more than once in the supposedly unique batch.
     #[error(
         "duplicate DHT source info hash {info_hash} at indexes {first_index} and {duplicate_index}"

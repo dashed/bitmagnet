@@ -17,9 +17,9 @@ use crate::{
 };
 
 /// Maximum rows in one torrents/files/summaries/sources statement.
-pub const PG_DHT_TORRENT_WRITE_CHUNK_LIMIT: usize = 100;
+pub(crate) const PG_DHT_TORRENT_WRITE_CHUNK_LIMIT: usize = 100;
 /// Maximum rows in one pieces statement.
-pub const PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT: usize = 10;
+pub(crate) const PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT: usize = 10;
 
 const TORRENTS: &str = "torrents";
 const FILES: &str = "torrent_files";
@@ -29,7 +29,7 @@ const PIECES: &str = "torrent_pieces";
 
 /// Why a batch is not saved, or may not be.
 #[derive(Debug, thiserror::Error)]
-pub enum PgDhtTorrentBatchWriterError {
+pub(crate) enum PgDhtTorrentBatchWriterError {
     #[error(
         "duplicate torrent info hash {info_hash} at indexes {first_index} and {duplicate_index}"
     )]

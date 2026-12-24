@@ -27,13 +27,13 @@ pub enum DhtBatchWriteError {
 }
 
 impl DhtBatchWriteError {
-    pub fn rejected(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+    pub(crate) fn rejected(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self::Rejected {
             source: source.into(),
         }
     }
 
-    pub fn outcome_unknown(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+    pub(crate) fn outcome_unknown(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self::OutcomeUnknown {
             source: source.into(),
         }
