@@ -1076,6 +1076,8 @@ jobs:
           (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest)
           BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
             cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
+      - name: Read every text of a generated Torznab feed back
+        run: cargo test -p bitmagnet-torznab --lib xml:: -- --nocapture
       - name: Check the Spock models, and the worker's recorded runs against them
         working-directory: ${{ github.workspace }}
         run: |
