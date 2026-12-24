@@ -4462,7 +4462,7 @@ async fn a_find_404_fails_its_torrent_and_a_details_404_is_unmatched() {
     assert!(
         matches!(
             &outcome,
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) if job.id == id
+            AdmittedConsumeOutcome::Split { job, children: 1 } if job.id == id
         ),
         "{outcome:?}"
     );
