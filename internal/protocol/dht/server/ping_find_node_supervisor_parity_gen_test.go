@@ -154,12 +154,12 @@ func TestGenerateDHTPingFindNodeSupervisorParity(t *testing.T) {
 			responseErr: dhtresponder.ErrMethodUnknown,
 		},
 		{
-			id: "send_failure_go_swallow_rust_stop", goTerminal: "send_failure_swallowed",
-			rustTerminal: "failed_send", wire: query("S1", dht.QPing), source: remote,
+			id: "send_failure_is_swallowed", goTerminal: "send_failure_swallowed",
+			rustTerminal: "send_failure_swallowed", wire: query("S1", dht.QPing), source: remote,
 			response: dht.Return{ID: localID}, sendErr: sentinel,
 		},
 		{
-			id: "receive_failure_go_panic_rust_stop", goTerminal: "receive_panic",
+			id: "receive_failure_go_panic_rust_retry_then_stop", goTerminal: "receive_panic",
 			rustTerminal: "failed_receive", source: remote, receiveErr: sentinel,
 		},
 	}

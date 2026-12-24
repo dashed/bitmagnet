@@ -981,6 +981,7 @@ version = "0.1.0"
 dependencies = [
  "bendy",
  "bitmagnet-bloom",
+ "bitmagnet-common",
  "bitmagnet-routing-tree",
  "getrandom 0.3.4",
  "hex",
@@ -991,6 +992,8 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.18",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
