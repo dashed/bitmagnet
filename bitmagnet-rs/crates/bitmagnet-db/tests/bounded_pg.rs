@@ -123,9 +123,12 @@ async fn a_commit_that_fails_gives_out_the_error() {
         .expect("the insert itself works")
         .commit()
         .await;
-    let Err(CommitError::RolledBack(sqlx::Error::Database(error))) = committed else {
+    let Err(CommitError::RolledBack(BoundedError::Database(error))) = committed else {
         panic!("{committed:?}")
     };
+    let error = error
+        .into_database_error()
+        .expect("PostgreSQL's own answer");
     assert_eq!(error.code().as_deref(), Some("23505"));
     assert!(table.numbers().await.is_empty());
 
@@ -150,15 +153,18 @@ async fn without_a_commit_nothing_is_written() {
         .fetch_all(sqlx::query(table.sql(late)))
         .await;
     assert!(matches!(late, Err(BoundedError::TimedOut)), "{late:?}");
-    // The commit comes too late.
+    // The commit comes too late, and is not sent.
     let limit = Duration::from_millis(300);
     let written = table.begin(limit).await.fetch_all(insert()).await;
     tokio::time::sleep(limit).await;
     let committed = written.expect("insert").commit().await;
-    assert!(matches!(
-        committed,
-        Err(CommitError::Unknown(BoundedError::TimedOut))
-    ));
+    assert!(
+        matches!(
+            committed,
+            Err(CommitError::RolledBack(BoundedError::TimedOut))
+        ),
+        "{committed:?}"
+    );
 
     // Each of these would still hold a lock on the table.
     let lock = "SET lock_timeout = '10s'; LOCK TABLE NAME IN ACCESS EXCLUSIVE MODE";

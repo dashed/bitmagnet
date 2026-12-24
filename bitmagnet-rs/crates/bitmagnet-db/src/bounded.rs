@@ -31,9 +31,10 @@ pub enum BoundedError {
 /// Why a commit gives out nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum CommitError {
-    /// PostgreSQL refused, such as for a deferred constraint. Nothing was saved.
-    #[error("PostgreSQL rolled back instead of committing: {0}")]
-    RolledBack(#[source] sqlx::Error),
+    /// PostgreSQL refused, such as for a deferred constraint, or there was no time left to ask it.
+    /// Nothing was saved.
+    #[error("rolled back instead of committed: {0}")]
+    RolledBack(#[source] BoundedError),
     /// The answer did not arrive. Everything was saved, or nothing.
     #[error("unknown whether PostgreSQL committed: {0}")]
     Unknown(#[source] BoundedError),
@@ -136,8 +137,12 @@ impl<T> BoundedTransaction<T> {
     ///
     /// # Errors
     ///
-    /// [`CommitError::Unknown`] unless PostgreSQL said that it rolled back. The limit is one reason.
+    /// [`CommitError::Unknown`] once PostgreSQL was asked, unless it says that it rolled back.
     pub async fn commit(mut self) -> Result<T, CommitError> {
+        // A timeout looks at the clock only after it has sent the COMMIT.
+        if self.until <= Instant::now() {
+            return Err(CommitError::RolledBack(BoundedError::TimedOut));
+        }
         match run(&mut self.connection, self.until, "COMMIT").await {
             Ok(()) => {
                 self.connection.give_back();
@@ -145,7 +150,7 @@ impl<T> BoundedTransaction<T> {
             }
             Err(BoundedError::Database(error)) if refuses(&error) => {
                 self.connection.give_back();
-                Err(CommitError::RolledBack(error))
+                Err(CommitError::RolledBack(error.into()))
             }
             Err(error) => Err(CommitError::Unknown(error)),
         }
