@@ -312,8 +312,13 @@ of them. So a switch moves no data, and the way back is the old route.
 
 Before the switch:
 
-- `config.yml` of the Go app has no `torznab.profiles`. This server only knows the
-  default profile, and answers 404 for any other. Go takes profiles from that file.
+- If the Go app has `torznab.profiles`, `TORZNAB_CONFIG_FILE` names the file with
+  them. This server reads nothing else of it. Go looks for them in this order: the
+  files of `EXTRA_CONFIG_FILES` from the last to the first, `config.yml` where it was
+  started, and `bitmagnet/config.yml` in the user's configuration directory.
+  Without the variable, this server only knows the default profile, answers 404 for
+  any other, and says so in its log when it starts. It does not start with a file that
+  it can't read, or with a profile that Go would refuse.
 - `BITMAGNET_TORZNAB_EXPECTED_GOOSE_VERSION` is the migration that the database is
   at. The server does not start with another one.
 - Its database role may only `SELECT`.

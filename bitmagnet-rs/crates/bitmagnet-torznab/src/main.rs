@@ -1,6 +1,7 @@
 //! Entry point for the PostgreSQL-backed Torznab HTTP adapter.
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -13,7 +14,7 @@ use bitmagnet_common::metrics::{
     maybe_spawn_metrics_server, register_histogram, register_int_counter,
 };
 use bitmagnet_db::DbConfig;
-use bitmagnet_torznab::{admit_pg, pg_router, Config};
+use bitmagnet_torznab::{admit_pg, pg_router, profiles_from_go_config, Config};
 use clap::Parser;
 use prometheus::{Histogram, IntCounter};
 use tracing::info;
@@ -45,6 +46,11 @@ struct Args {
         value_parser = parse_time_limit
     )]
     search_time_limit: Duration,
+
+    /// The `config.yml` of the Go app, to take the Torznab profiles from. Without it, there is only the
+    /// default one.
+    #[arg(long, env = "TORZNAB_CONFIG_FILE")]
+    config_file: Option<PathBuf>,
 }
 
 /// Request metrics for the Rust Torznab adapter.
@@ -82,6 +88,8 @@ async fn main() -> anyhow::Result<()> {
         .parse::<SocketAddr>()
         .with_context(|| format!("invalid listen address {:?}", args.listen_addr))?;
 
+    let config = read_profiles(args.config_file.as_deref())?;
+
     let pool = bitmagnet_db::connect(&DbConfig::from_compatible_env()?).await?;
     let goose_head = admit_pg(&pool, args.expected_goose_version).await?;
     info!(
@@ -92,11 +100,7 @@ async fn main() -> anyhow::Result<()> {
     let _metrics_server = maybe_spawn_metrics_server().await?;
     let request_metrics = TorznabMetrics::register();
 
-    let app = pg_router(
-        Config::default().merge_defaults(),
-        pool,
-        args.search_time_limit,
-    );
+    let app = pg_router(config, pool, args.search_time_limit);
     let app = with_request_metrics(app, request_metrics);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -107,6 +111,21 @@ async fn main() -> anyhow::Result<()> {
 
     info!("bitmagnet-torznab stopped");
     Ok(())
+}
+
+fn read_profiles(file: Option<&Path>) -> anyhow::Result<Config> {
+    let Some(file) = file else {
+        info!("only the default profile, as TORZNAB_CONFIG_FILE names no file");
+        return Ok(Config::default());
+    };
+    let yaml = std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
+    let config =
+        profiles_from_go_config(&yaml).with_context(|| format!("in {}", file.display()))?;
+    let ids: Vec<&str> = (config.profiles.iter())
+        .map(|profile| profile.id.as_str())
+        .collect();
+    info!(?ids, "profiles beside the default one");
+    Ok(config.merge_defaults())
 }
 
 fn parse_positive_i64(value: &str) -> Result<i64, String> {

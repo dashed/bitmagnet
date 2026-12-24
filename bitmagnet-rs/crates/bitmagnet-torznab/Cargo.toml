@@ -26,6 +26,7 @@ form_urlencoded = "1"
 percent-encoding = "2"
 prometheus.workspace = true
 serde = { workspace = true }
+serde_yaml = "0.9"
 sqlx.workspace = true
 thiserror = { workspace = true }
 tokio = { workspace = true }

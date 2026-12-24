@@ -438,6 +438,7 @@ generated deletes                 passed 80 tests
 generated job_parity              passed 1500 tests
 generated feed_parity             passed 5000 tests
 generated feed_text               passed 5000 tests
+generated feed_config             passed 3000 tests
 
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.

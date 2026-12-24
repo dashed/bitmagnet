@@ -12,6 +12,7 @@
 //!   cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored
 //! ```
 
+mod config;
 mod request;
 mod store;
 
@@ -21,10 +22,9 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use bitmagnet_live_parity::oracle::GoProcess;
-use bitmagnet_torznab::{pg_router, Config as FeedConfig, Profile};
+use bitmagnet_torznab::{pg_router, profiles_from_go_config};
 use ephyra::prelude::*;
 use ephyra::TestResult;
-use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use tokio::runtime::Runtime;
 
@@ -66,59 +66,51 @@ struct Servers {
     rust: String,
 }
 
-fn profiles() -> Vec<Profile> {
-    let profile = |id: &str| Profile {
-        id: id.to_owned(),
-        ..Profile::default()
-    };
-    vec![
-        Profile {
-            title: "Small <&\"'>".to_owned(),
-            default_limit: 3,
-            max_limit: 7,
-            ..profile("Small")
-        },
-        Profile {
-            disable_order_by_relevance: true,
-            default_limit: 5,
-            ..profile("dated")
-        },
-        Profile {
-            tags: vec!["kept".to_owned(), "other".to_owned()],
-            ..profile("tagged")
-        },
-    ]
+/// What Go and Rust both read their profiles from: one with every key, one with none but its id, and
+/// one with some.
+const CONFIG: &str = r#"
+http_server:
+  local_address: ":0"
+torznab:
+  profiles:
+    - id: Small
+      title: Small <&"'>
+      disable_order_by_relevance: true
+      default_limit: 3
+      max_limit: 7
+      tags: [kept, other]
+    - id: bare
+    - id: Tagged
+      max_limit: 50
+      tags:
+        - kept
+"#;
+
+/// Starts Go with this config.yml. It names its address and the database that it has made.
+fn start_go(yaml: &str) -> (GoProcess, BTreeMap<String, String>) {
+    assert!(
+        std::env::var_os("POSTGRES_DSN").is_some(),
+        "POSTGRES_DSN must name a PostgreSQL server, or Go skips its test"
+    );
+    let name = format!("feed_parity.{}.{}.yml", std::process::id(), yaml.len());
+    let file = std::env::temp_dir().join(name);
+    std::fs::write(&file, yaml).expect("write a config.yml");
+    let setting = (
+        "BITMAGNET_FEED_ORACLE_CONFIG",
+        file.to_str().expect("a UTF-8 path"),
+    );
+    let package = "-tags integration ./internal/torznab";
+    let mut go = GoProcess::start("BITMAGNET_FEED_ORACLE", package, "TestFeedOracle", setting)
+        .expect("start the Go oracle");
+    let started = go.read().expect("a database and an address");
+    let _ = std::fs::remove_file(&file);
+    (go, started)
 }
 
 impl Servers {
     fn start() -> Self {
-        assert!(
-            std::env::var_os("POSTGRES_DSN").is_some(),
-            "POSTGRES_DSN must name a PostgreSQL server, or Go skips its test"
-        );
-        let config = FeedConfig {
-            profiles: profiles(),
-        };
-        let for_go: Vec<_> = (config.profiles.iter())
-            .map(|profile| {
-                json!({
-                    "ID": profile.id,
-                    "Title": profile.title,
-                    "DisableOrderByRelevance": profile.disable_order_by_relevance,
-                    "DefaultLimit": profile.default_limit,
-                    "MaxLimit": profile.max_limit,
-                    "Tags": profile.tags,
-                })
-            })
-            .collect();
-        let mut go = GoProcess::start(
-            "BITMAGNET_FEED_ORACLE",
-            "-tags integration ./internal/torznab",
-            "TestFeedOracle",
-            ("BITMAGNET_FEED_ORACLE_PROFILES", &json!(for_go).to_string()),
-        )
-        .expect("start the Go oracle");
-        let started: BTreeMap<String, String> = go.read().expect("a database and an address");
+        let config = profiles_from_go_config(CONFIG).expect("the profiles");
+        let (go, started) = start_go(CONFIG);
         let runtime = Runtime::new().expect("a runtime");
         let rust = runtime.block_on(async {
             let pool = PgPoolOptions::new()
@@ -243,7 +235,7 @@ const DIFFERED: &[&str] = &[
     // Rust found nothing for a text without a word. Go leaves it out, and still orders by relevance.
     "/torznab/api?t=search&q=*",
     "/torznab/api?t=search&q=%22%22&limit=3&offset=2",
-    "/torznab/dated?t=search&q=!",
+    "/torznab/bare?t=search&q=!",
 ];
 
 #[test]

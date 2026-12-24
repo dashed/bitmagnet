@@ -1,12 +1,9 @@
 //! Torznab profiles and profile-list configuration.
 
-use serde::{Deserialize, Serialize};
-
 use crate::response::{caps, Caps};
 
 /// Per-path Torznab behavior and search limits.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Profile {
     pub id: String,
     pub title: String,
@@ -60,8 +57,7 @@ impl Profile {
 }
 
 /// User-defined Torznab profiles.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Config {
     pub profiles: Vec<Profile>,
 }
@@ -158,21 +154,5 @@ mod tests {
         assert_eq!(caps.server.title, "bitmagnet");
         assert_eq!(caps.limits.max, 100);
         assert_eq!(caps.limits.default, 100);
-    }
-
-    #[test]
-    fn serde_accepts_profiles_with_fields_that_merge_from_defaults() {
-        let config: Config = serde_json::from_str(r#"{"profiles":[{"id":"test"}]}"#)
-            .expect("partial profile config deserializes");
-        let profile = config
-            .merge_defaults()
-            .profiles
-            .into_iter()
-            .next()
-            .expect("profile is present");
-
-        assert_eq!(profile.title, "bitmagnet");
-        assert_eq!(profile.default_limit, 100);
-        assert_eq!(profile.max_limit, 100);
     }
 }

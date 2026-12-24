@@ -34,7 +34,7 @@ const PATHS: &[(u32, &str)] = &[
     (1, "/torznab/Default"),
     (3, "/torznab/small/api"),
     (2, "/torznab/SMALL"),
-    (2, "/torznab/dated"),
+    (2, "/torznab/bare"),
     (2, "/torznab/tagged/api"),
     (1, "/torznab/none/api"),
     (1, "/torznab/none%2Fapi"),

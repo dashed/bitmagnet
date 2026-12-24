@@ -9,6 +9,7 @@
 
 mod categories;
 mod config;
+mod go_config;
 mod mapping;
 mod pg;
 mod request;
@@ -18,4 +19,5 @@ mod service;
 mod xml;
 
 pub use config::{Config, Profile};
+pub use go_config::{profiles_from_go_config, ConfigError};
 pub use pg::{admit_pg, pg_router, PgAdmissionError};
