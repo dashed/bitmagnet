@@ -1,8 +1,8 @@
 //! Stands between a program and PostgreSQL, and decides how each of its commits ends.
 //!
 //! The program connects to it as to a server. The proxy reads what the program sends, and holds
-//! the one message that makes something durable: the `COMMIT` of a transaction that wrote, or the
-//! `Sync` after a write outside one. By then the server has run the statements. The test then
+//! the one message that makes something durable: the `COMMIT` of a transaction that wrote or
+//! locked something, or the `Sync` after a write outside one. By then the server has run the statements. The test then
 //! picks a [`Fate`]. A reply is lost only after the server has sent it, so whether the commit
 //! happened is known each time, though the program can't tell.
 //!
@@ -26,7 +26,8 @@ pub(super) enum Commit {
     Publish,
     /// The filter of blocked torrents, and the deletion of those torrents.
     Flush,
-    /// What the job writes about its torrents.
+    /// What the job writes about its torrents. That can be nothing, if a flush
+    /// has already deleted those that it is to delete.
     Persist,
     /// The job's own row.
     Settle,
@@ -35,7 +36,7 @@ pub(super) enum Commit {
 }
 
 impl Commit {
-    /// `None` if the statements write nothing.
+    /// `None` if the statements lock and write nothing.
     fn of(statements: &[String]) -> Option<Self> {
         let any = |part: &str| statements.iter().any(|sql| sql.contains(part));
         let writes = |sql: &String| {
@@ -48,9 +49,11 @@ impl Commit {
             Some(Self::Settle)
         } else if any("lo_put") {
             Some(Self::Flush)
-        } else if any("INTO torrent_contents") || any("DELETE FROM public.torrents") {
+        } else if (statements.iter())
+            .any(|sql| sql.contains("FROM public.torrents") && sql.contains("SKIP LOCKED"))
+        {
             Some(Self::Persist)
-        } else if any("INTO queue_jobs") {
+        } else if any("ensure_process_torrent_jobs") {
             Some(Self::Publish)
         } else {
             statements.iter().any(writes).then_some(Self::Other)
@@ -272,7 +275,8 @@ impl Session {
             b'S' if !self.in_transaction => {}
             b'Q' => {
                 let sql = text();
-                if sql.starts_with("BEGIN") || sql.starts_with("ROLLBACK") {
+                let undoes_all = sql.starts_with("ROLLBACK") && !sql.starts_with("ROLLBACK TO");
+                if sql.starts_with("BEGIN") || undoes_all {
                     self.in_transaction = sql.starts_with("BEGIN");
                     self.statements.clear();
                     return None;
