@@ -45,12 +45,13 @@ model crawler_stages::room_for_two                               ok
 model crawler_stages::one_move_at_a_time                         ok
 model crawler_stages::every_hash_gets_through                    ok
 model crawler_stages::a_stop_ends                                ok
-model crawler_stages::today                                      ok
-model crawler_stages::known_bug_a_cut_loses_hashes_silently      invariant State::a_cut_loses_no_hash_silently
+model crawler_stages::a_stop_ends_in_time                        ok
 model crawler_stages::before                                     ok
 model crawler_stages::before_a_stop_waited_for_peers             invariant State::a_stop_waits_only_for_the_database
 model crawler_stages::before_a_torrent_waited_for_a_timer        invariant State::a_torrent_waits_only_for_the_database
+model crawler_stages::before_a_cut_lost_hashes_silently          invariant State::a_cut_loses_no_hash_silently
 model crawler_stages::before_a_silent_peer_held_up_the_stop      property State::a_stop_ends
+model crawler_stages::before_a_stop_from_inside_had_no_clock     property State::a_stop_ends
 model crawler_stages::bug_frees_its_place_early                  invariant State::limits_hold
 model crawler_stages::bug_takes_hashes_after_the_stop            step_property State::nothing_new_after_a_stop
 model crawler_stages::bug_sends_twice                            invariant State::no_hash_is_twice
@@ -62,7 +63,6 @@ model crawler_stages::driven                                     ok in only 1 st
 model crawler_stages::driven_with_room_for_two                   ok in only 1 states
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
-model crawler_stages::driven_until_a_cut                         ok in only 1 states
 
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
@@ -271,12 +271,13 @@ driver crawler_stages::real_crawler                                     ok in 60
 driver crawler_stages::real_crawler_with_room_for_two                   ok in 60 runs
 driver crawler_stages::busy_crawler                                     ok in 60 runs
 driver crawler_stages::busy_crawler_with_room_for_two                   ok in 60 runs
-driver crawler_stages::known_bug_a_real_cut_loses_hashes_silently       invariant(State::a_cut_loses_no_hash_silently)
 driver crawler_stages::bug_refuses_everything                           refused_enabled before its first step
 driver crawler_stages::bug_knows_everything                             diverges
 driver crawler_stages::bug_works_on_one_too_many                        diverges
 driver crawler_stages::before_the_real_crawler_asked_on_after_a_stop    diverges
 driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  diverges
+driver crawler_stages::before_the_real_crawler_was_dropped              diverges
+driver crawler_stages::before_the_real_crawler_waited_for_a_signal      diverges
 
 driver batch_queue::batch_worker                                  ok in 12 runs
 driver batch_queue::batch_worker_alone                            ok in 12 runs
