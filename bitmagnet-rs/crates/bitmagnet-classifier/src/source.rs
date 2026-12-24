@@ -74,7 +74,7 @@ pub enum SourceError {
 }
 
 /// Digest the exact embedded classifier configuration that [`Source::load_core`]
-/// parses and the default workflow that the shadow runtime supports.
+/// parses and the default workflow.
 pub fn core_config_digest() -> Result<String, SourceError> {
     effective_config_digest(CORE_YAML, CORE_DEFAULT_WORKFLOW)
 }
