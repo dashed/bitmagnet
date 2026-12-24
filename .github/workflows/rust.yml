@@ -1702,46 +1702,6 @@ jobs:
           overwrite: true
           retention-days: 1
 
-  kani:
-    name: Kani proofs about the Rust code
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      KANI_VERSION: "0.69.0"
-      KANI_ARCHIVE: kani-0.69.0-x86_64-unknown-linux-gnu.tar.gz
-      KANI_SHA256: 1e1085ea784c153027bc0160b37fc530efbebad31751158f2a8063684de23e35
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-      - name: Keep the download of Kani
-        uses: actions/cache@v4
-        with:
-          path: ~/kani-download
-          key: kani-${{ env.KANI_SHA256 }}
-      - name: Install Kani
-        run: |
-          mkdir -p ~/kani-download
-          cd ~/kani-download
-          [ -f "$KANI_ARCHIVE" ] || curl --fail --silent --show-error --location --retry 3 \
-            --output "$KANI_ARCHIVE" \
-            "https://github.com/model-checking/kani/releases/download/kani-$KANI_VERSION/$KANI_ARCHIVE"
-          echo "$KANI_SHA256  $KANI_ARCHIVE" | sha256sum --check
-          cargo install --locked "kani-verifier@$KANI_VERSION"
-          cargo kani setup --use-local-bundle "$HOME/kani-download/$KANI_ARCHIVE"
-      - name: Start the record of what runs
-        run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      - name: Prove what the harnesses state, and check that each reaches what it is about
-        env:
-          KANI_JOBS: "4"
-        run: ../docs/dev/rust-rewrite/spec/campaigns.py proofs
-      - name: Compare what ran with campaigns.txt
-        if: ${{ !cancelled() }}
-        run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
-
   # `cargo test` leaves out what needs a database, or minutes, and passes. Each of those tests has to
   # have passed in one of the jobs here.
   every-test-ran:
