@@ -47,6 +47,8 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | none | L5 | P2 |
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
+| Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 
 ## DHT messages
@@ -550,6 +552,40 @@ Folding layers of the file search never changes an answer, and a deleted torrent
 - **Way to L3:** Lean: laying layers over each other is associative, and folding any run of them changes nothing. The definition also runs, beside the real SQL.
 - **Done when:** Generated layers give the same answer from the definition, the unfolded and the folded files.
 - **Depends on:** parquet-publish, [#101](https://github.com/dashed/bitmagnet/issues/101)
+
+### search-answers
+
+Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/torrents.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Choke points:** `\bComposer::new\(` only in `bitmagnet-service/src/service.rs`, `bitmagnet-search-serve/src/bin/search-serve-rss.rs`; `bitmagnet_search_query::search\b|bitmagnet_search_query::\{[^}]*\bsearch\b` only in `bitmagnet-service/src/backends.rs`, `bitmagnet-search-serve/src/pg.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/search_route.spock`
+- **Evidence:** `model search_route::*`, `driver search_route::*`
+- **Controls:** in the same campaigns
+- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend (`known_limit_*`).
+- **Missing:** A proof about the real choice between the backends.
+- **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
+- **Way to L5:** Kani on that function, for every answer of the index and every error.
+- **Done when:** The routers that the model refuses are refused by the proof as well.
+
+### search-pages
+
+The pages of a torrent search neither skip nor repeat a torrent while nothing changes.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Choke points:** `\btotal_order\(` only in `bitmagnet-search-query/src/order.rs`, `bitmagnet-search-query/src/query.rs`, `bitmagnet-search-query/src/search.rs`
+- **Ways around it:** none known
+- **Now:** none.
+- **Evidence:** none that gives a level
+- **Controls:** none yet
+- **Missing:** The path index gives equal candidates in the order of their place in its files, which an update can change. And a client that reads page by page, in a model and against the real server.
+- **Architecture:** The index orders equal candidates by their info hash.
+- **Way to L3:** Spock updates the real index while a client reads page by page.
+- **Done when:** An order that depends on the place in the index is refused.
 
 ### torznab-pages
 

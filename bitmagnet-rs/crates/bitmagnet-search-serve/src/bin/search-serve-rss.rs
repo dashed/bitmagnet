@@ -14,9 +14,10 @@ use bitmagnet_proto::v1::{
 };
 use bitmagnet_search_serve::{
     Aggregations, CandidateSource, Composer, ComposerConfig, Criteria, Filters, HydrateOptions,
-    PgSearchBackend, QueryOptions, RefineMetadata, SearchOptions, SearchRequest, SearchResult,
-    SearchResultItem, SearchServe, DEFAULT_MAX_CANDIDATES, DEFAULT_MAX_CHUNK_TORRENTS,
-    DEFAULT_MAX_DECODE_CANDIDATES, DEFAULT_MAX_REFINE_DECOMPRESSED_BYTES, DEFAULT_MAX_REFINE_FILES,
+    PathAnswer, PgSearchBackend, QueryOptions, RefineMetadata, SearchOptions, SearchRequest,
+    SearchResult, SearchResultItem, SearchServe, DEFAULT_MAX_CANDIDATES,
+    DEFAULT_MAX_CHUNK_TORRENTS, DEFAULT_MAX_DECODE_CANDIDATES,
+    DEFAULT_MAX_REFINE_DECOMPRESSED_BYTES, DEFAULT_MAX_REFINE_FILES,
     DEFAULT_REFINE_DECODED_BYTE_BUDGET, DEFAULT_REFINE_FILE_BUDGET, DEFAULT_RETAINED_BYTE_BUDGET,
     DEFAULT_RETAINED_FILE_BUDGET,
 };
@@ -192,6 +193,7 @@ impl PgSearchBackend for DiskPg {
     async fn torrent_content(
         &self,
         request: SearchRequest,
+        _until: tokio::time::Instant,
     ) -> bitmagnet_search_serve::Result<SearchResult> {
         if !request.hydrate.files_data {
             return Ok(empty_result());
@@ -245,6 +247,7 @@ impl PgSearchBackend for DiskPg {
     async fn refine_metadata(
         &self,
         ids: &[InfoHash],
+        _until: tokio::time::Instant,
     ) -> bitmagnet_search_serve::Result<HashMap<InfoHash, RefineMetadata>> {
         Ok(ids
             .iter()
@@ -267,6 +270,7 @@ impl PgSearchBackend for DiskPg {
     async fn refined_aggregations(
         &self,
         _request: SearchRequest,
+        _until: tokio::time::Instant,
     ) -> bitmagnet_search_serve::Result<bitmagnet_search_serve::Aggregations> {
         // This blob-load harness exercises hydration and refine only; the
         // ranked route serves without facets here.
@@ -415,7 +419,7 @@ async fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
 
     let baseline_rss_kib = proc_status_kib("VmRSS")?;
     let started = Instant::now();
-    let (result, served) = composer
+    let answer = composer
         .torrent_content(
             Filters {
                 query: "inception".to_owned(),
@@ -428,9 +432,9 @@ async fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
         )
         .await?;
     let elapsed_ms = started.elapsed().as_millis();
-    if !served {
+    let PathAnswer::Served { result, .. } = answer else {
         return Err("RSS harness route unexpectedly fell back".into());
-    }
+    };
 
     let retained_files = result
         .items
