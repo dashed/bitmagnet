@@ -38,7 +38,8 @@ name and not translate.
    `bitmagnet-routing-tree`.
 2. `crates.txt` gets a line with the crate and a folder, and `lakefile.toml` a `lean_lib` for the folder.
 3. `./translate.sh` writes `Translated.lean`. If Aeneas can't translate something, write it more plainly in Rust.
-   Never edit the translation.
+   Never edit the translation. The script fails if a function of the crate is not in it. One public function that
+   Aeneas can't translate may be named in `crates.txt`, if all it does is call another one that is translated.
 4. `Spec.lean`, `Proof/` and `Promises.lean` are written by hand. Each file is a Lean module: `module`,
    `public import`, `@[expose] public section`. A plain `import Aeneas` needs several times the memory.
 5. Each theorem of `Promises.lean` that is not `private` gets a line in `campaigns.txt`, under `[proofs]`.
@@ -103,8 +104,9 @@ items or results have that fate. The other theorems are about books that are tho
 | 3. After the end nothing starts, and in the end nothing is left.         | `nothing_starts_after_the_end`, `nothing_is_left`                   |
 
 **Left out of the translation:** the derived `Debug`, and `Ledger::new`. It is one line, which gives the number in
-its `NonZeroU64` to `with_limit`: the translator does not know that type. The driver of `stage_ledger.spock` goes
-through `new`.
+its `NonZeroU64` to `with_limit`: the translator does not know that type. Nothing is proven about that line. The
+driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `crates.txt` names it, and
+`complete.py` fails if any other function is missing.
 
 **Bounds and assumptions:**
 
