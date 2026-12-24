@@ -773,10 +773,6 @@ test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it    
 
 [drive-pg]
 
-generated crawler_histories       passed 1000 tests
-
-test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
-
 test importer.test::TestGroupsAreSaved                                                ok
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok
 test importer.test::TestCloseSavesWhatImportTook                                      ok
@@ -796,6 +792,21 @@ test httpserver.test::TestAGroupThatFailsDoesNotFailTheNext                     
 test httpserver.test::TestADisconnectEndsTheImport                                    ok
 test httpserver.test::TestNoLineOfALongImportIsLost                                   ok
 test httpserver.test::TestAnImportThatIsCutOffIsNotComplete                           ok
+
+[test-long]
+
+# The broken crawlers have to be found: the number of histories before that is always the same.
+generated crawler_histories                                  passed 1000 tests
+generated crawler_histories::refuses-everything              failed 0 tests
+generated crawler_histories::knows-everything                failed 0 tests
+generated crawler_histories::one-too-many                    failed 0 tests
+generated crawler_histories::asks-on                         failed 0 tests
+generated crawler_histories::maintenance-waits               failed 0 tests
+generated crawler_histories::drops-the-crawler               failed 23 tests
+generated crawler_histories::only-a-signal-starts-the-clock  failed 0 tests
+
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
 
 [stores-pg]
 

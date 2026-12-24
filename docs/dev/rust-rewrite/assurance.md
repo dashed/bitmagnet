@@ -176,7 +176,7 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Ways around it:** A stage whose work on a hash ends without a result counts the reason itself, such as a node that named no peer. If it forgets that, the books only say that the hash was worked on.
 - **Now:** L1, L2, L3. For one stage, the model is proven for every number of hashes, results and batches and every limit. In the code, what a stage works on is a value that counts itself when it is dropped, and a batch that ends twice does not compile. All six stages use the module, and triage gives each hash one of four routes.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
-- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `generated crawler_histories`, `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
+- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `generated crawler_histories`, `generated crawler_histories::*`, `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Controls:** in the same campaigns
 - **Bounds:** The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories.
 - **Missing:** For level 4, a type for the reason, which a stage has to give back with each hash. For level 5, anything about the code of the loop: only that of the books is proven.
@@ -214,7 +214,7 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Ways around it:** A stage takes any future for its stop, also one that never ends.
 - **Now:** L1, L2, L3. The clock starts in one place for all three triggers. A stage on the module ends in one place, and the books refuse a hash or a batch after that, whatever its loop does.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
-- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `generated crawler_histories`, `inductive stage_ledger::*`, `driver stage_ledger::*`
+- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `generated crawler_histories`, `generated crawler_histories::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Controls:** in the same campaigns
 - **Bounds:** One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches.
 - **Missing:** For level 4, a value for the stop that only the supervisor's clock makes.

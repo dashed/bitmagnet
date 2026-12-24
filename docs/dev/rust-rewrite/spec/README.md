@@ -1356,7 +1356,7 @@ short one. `histories_find_each_broken_crawler` breaks the crawler in each way t
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
-cd bitmagnet-rs && cargo test -p bitmagnet-dht-crawler --lib histories -- --nocapture
+cd bitmagnet-rs && cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
 ```
 
 ### The books of one stage

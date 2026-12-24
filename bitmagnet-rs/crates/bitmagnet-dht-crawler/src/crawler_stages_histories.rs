@@ -488,6 +488,7 @@ fn config(name: &str, histories: u64) -> Config {
 }
 
 #[test]
+#[ignore = "takes a minute without --release"]
 fn every_history_of_the_crawler_is_one_of_the_model() {
     let histories = std::env::var("BITMAGNET_CRAWLER_HISTORIES").map_or(1_000, |number| {
         number.parse().expect("a number of histories")
@@ -562,7 +563,7 @@ fn histories_find_each_broken_crawler() {
         ),
     ] {
         let report = check(
-            &config(bug, 200),
+            &config(&format!("crawler_histories::{bug}"), 200),
             history.with_shrink(shrink),
             |history: History| match models.judge(&history, Some(bug)) {
                 Ok(_) => TestResult::Pass,
