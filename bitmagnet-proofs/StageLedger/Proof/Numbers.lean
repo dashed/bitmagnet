@@ -84,6 +84,18 @@ theorem items_of_closed {c : Nat} {l : List Item} :
 
 variable {limit : Nat} {s : Stage}
 
+theorem numbers_take (h : s.isClosed = false) : (s.step limit .take).2.numbers = { s.numbers with
+    taken := s.numbers.taken + 1, filling := s.numbers.filling + 1 } := by
+  simp [step, h, numbers, Item.isAtWork]
+
+theorem numbers_take_closed (h : s.isClosed = true) : (s.step limit .take).2.numbers = { s.numbers with
+    queueDropped := s.numbers.queueDropped + 1 } := by
+  simp [step, h, numbers]
+
+theorem numbers_find {b : Nat} : ({ s with results := s.results ++ [.waiting b] } : Stage).numbers =
+    { s.numbers with found := s.numbers.found + 1, waiting := s.numbers.waiting + 1 } := by
+  simp [numbers, List.countP_cons, Found.isWaiting]
+
 theorem numbers_start (h : ¬(s.isClosed = true ∨ limit ≤ s.batches.length)) :
     (s.step limit .start).2.numbers = { s.numbers with
       filling := 0, atWork := s.numbers.atWork + s.numbers.filling } := by

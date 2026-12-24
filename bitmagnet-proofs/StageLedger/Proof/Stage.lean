@@ -89,6 +89,30 @@ theorem acts_new {limit s} (h : Sound limit s) : s.acts s.started = none :=
 
 variable {limit : Nat} {s : Stage}
 
+/-- The end of a batch frees one place. -/
+theorem length_filter_batch {a : Bool} {b : Nat} (h : Sound limit s) (hb : s.acts b = some a) :
+    (s.batches.filter fun x => x.1 ≠ b).length + 1 = s.batches.length := by
+  have hn := h.names
+  simp only [acts] at hb
+  generalize s.batches = l at hn hb
+  induction l with
+  | nil => simp at hb
+  | cons x l ih =>
+    obtain ⟨n, v⟩ := x
+    simp only [List.map_cons, List.nodup_cons] at hn
+    by_cases h : n = b
+    · subst h
+      have : l.filter (fun x => x.1 ≠ n) = l := by
+        apply List.filter_eq_self.2
+        intro x hx
+        simp only [ne_eq, decide_not, Bool.not_eq_true', decide_eq_false_iff_not]
+        rintro rfl
+        exact hn.1 (List.mem_map.2 ⟨x, hx, rfl⟩)
+      rw [List.filter_cons_of_neg (by simp), this, List.length_cons]
+    · have h' : ¬ b = n := fun e => h e.symm
+      simp only [List.lookup, beq_eq_false_iff_ne.2 h'] at hb
+      rw [List.filter_cons_of_pos (by simp [h]), List.length_cons, List.length_cons, ih hn.2 hb]
+
 theorem fate_cases (acts : Bool) (how : Ending) :
     (fate acts how).isAtWork = false ∧ fate acts how ≠ .filling := by
   cases acts <;> cases how <;> simp [fate, Item.isAtWork]
