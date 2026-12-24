@@ -55,6 +55,19 @@ fn a_second_signal_can_only_shorten_the_time_to_finish() {
     assert_eq!(after(Some(16)), 15);
 }
 
+#[tokio::test(start_paused = true)]
+async fn whoever_begins_a_stop_gets_its_one_clock() {
+    let stop = Stop::new(Times::new(LONG, Duration::from_secs(20)));
+    let began = tokio::time::Instant::now();
+    let first = stop.begin("a part has ended");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    stop.begin("another part has ended").await;
+    assert_eq!(began.elapsed(), Duration::from_secs(15));
+    first.await;
+    assert_eq!(began.elapsed(), Duration::from_secs(15));
+    assert_eq!(stop.reason(), Some(Reason::Asked("a part has ended")));
+}
+
 /// Hears one signal once `at` is over, and then nothing.
 struct Once(Option<Duration>);
 
