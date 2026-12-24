@@ -23,8 +23,8 @@ use super::world::{time_of, World};
 
 /// A quarter of this is what a fold takes at once: two of the segments that are made here, or a
 /// single one.
-const FOLD_TWO: &[&str] = &["BITMAGNET_SORT_MEMORY=32000B", "fold", "--tier", "0"];
-const FOLD_NONE: &[&str] = &["BITMAGNET_SORT_MEMORY=4B", "fold", "--tier", "0"];
+pub(super) const FOLD_TWO: &[&str] = &["BITMAGNET_SORT_MEMORY=32000B", "fold", "--tier", "0"];
+pub(super) const FOLD_NONE: &[&str] = &["BITMAGNET_SORT_MEMORY=4B", "fold", "--tier", "0"];
 const FOLD_AGAIN: &[&str] = &["BITMAGNET_SORT_MEMORY=32000B", "fold", "--tier", "1"];
 const FOLDS: std::ops::RangeInclusive<usize> = 5..=8;
 const JOBS: [&[&str]; 9] = [

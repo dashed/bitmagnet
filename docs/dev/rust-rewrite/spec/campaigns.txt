@@ -439,6 +439,7 @@ test job_parity::controls::broken_workers_are_rejected_for_what_they_do         
 generated index_follow_histories  passed 80 tests
 generated index_follow_loop       passed 60 tests
 generated parquet_publish_histories  passed 60 tests
+generated parquet_versions           passed 30 tests
 
 test importer.test::TestGroupsAreSaved                                                ok
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok
@@ -488,6 +489,7 @@ test publish_pg::cases::a_seal_is_seen_at_once                                  
 test publish_pg::cases::a_follower_shows_the_changes                             ok
 test publish_pg::cases::a_first_compaction_can_be_cut_at_any_point               ok
 test publish_pg::histories::every_history_ends_with_what_postgresql_has          ok
+test publish_pg::versions::two_versions_can_take_turns                           ok
 
 [live-go-parity]
 

@@ -17,5 +17,6 @@ mod histories;
 mod traced;
 #[path = "../support/tree.rs"]
 mod tree;
+mod versions;
 #[path = "../support/world.rs"]
 mod world;

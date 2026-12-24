@@ -827,6 +827,8 @@ that reach the disk in another order than one directory after another, and damag
 - `cases` has each bug that was found, one by one.
 - `histories` has Ephyra pick changes, commands, two at once, failures, kills and power cuts. In the
   end one seal and one delta must be enough for the files to have what PostgreSQL has.
+- `versions` has Ephyra pick which commands the version before this one runs, on the same tree. See
+  [below](#the-version-before-this-one).
 
 ```sh
 export BITMAGNET_PARQUET_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/a_migrated_database?sslmode=disable'
@@ -856,18 +858,26 @@ it had loaded. Damage between the first and the last bytes of a file is not noti
   copy of the base is no way back once `merge-base` has pruned deletions that it does not have: it
   would keep those torrents for ever.
 
-### An older version beside this one
+### The version before this one
 
-The files and the names have kept their format, so either version reads what the other wrote. What
-follows is from reading the code of both; no test runs them side by side.
+The files and the names have kept their format. After an upgrade a command or the file search finds
+a tree of the version before, and after going back, that version finds a tree of this one. In
+`publish_pg/versions.rs`, both versions run commands on one tree, in turns and at the same time.
 
-- **Safe:** an older `delta`, `follow`, `seal` or `fold` beside a new command. The manifest has the
-  same lock in both. An older `prune` does not touch a draft, because it does not know the name.
-- **Not safe:** what an older command writes is not synced, by anyone. An older `compact` leaves the
-  old segments on top of its base, and the next new command moves the watermark back to them: the
-  changes since then are read again, and nothing is lost.
-- **Not safe:** an older `prune` can still delete a segment in the moment between its rename and the
-  new manifest, if it is old enough by its age. Stop it first.
+- **An upgrade needs nothing.** The first command repairs what a power cut or a kill has left.
+- **Going back needs nothing** for `seal`, `fold`, `merge-base`, `delta`, `follow` and `prune`. The
+  version before refuses to fold if a newer segment has a higher tier than an older one, so no
+  command makes such a manifest.
+- **Its `compact` does not know the manifest.** It would leave the old segments on top of the new
+  base, and its next `seal` refuses to go on. Stop everything and delete `manifest` before it. This
+  version's `compact` always writes a manifest.
+- **What it writes is not synced**, by anyone.
+- **At the same time:** `seal`, `fold`, `merge-base`, `delta` and `follow` can run beside commands of
+  this version. A `delta` that began before a `seal` can end after it, and then hide what the segment
+  has, until the next `delta`. That was so between two commands of the version before, too.
+- **Not at the same time:** `prune`. That of the version before can delete a segment in the moment
+  between its rename and the new manifest. That of this version can delete what the version before is
+  writing, if `--gc-grace-secs` is shorter than that takes.
 
 ## Comparing whole jobs with Go
 
