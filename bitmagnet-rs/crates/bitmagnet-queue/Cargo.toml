@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Phase-3 Lane Q — PG job-queue substrate for the bitmagnet Rust rewrite."
 
 [dependencies]
+bitmagnet-batch-plan = { path = "../bitmagnet-batch-plan" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # The jitter of a worker's pauses.

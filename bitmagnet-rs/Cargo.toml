@@ -19,6 +19,7 @@ members = [
     "crates/bitmagnet-service",
     "crates/bitmagnet-api",
     "crates/bitmagnet-graphql",
+    "crates/bitmagnet-batch-plan",
     "crates/bitmagnet-queue",
     "crates/bitmagnet-release",
     # Property tests against the running Go code; see its lib.rs.
