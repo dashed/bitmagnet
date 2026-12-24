@@ -15,6 +15,7 @@ use crate::query::{
 };
 use crate::{ContentType, FileType};
 use bitmagnet_db::Reader;
+use bitmagnet_fts::Tsquery;
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use sqlx::Row;
@@ -666,9 +667,8 @@ pub(crate) fn build_base_query(
     }
     let mut where_conditions = Vec::new();
 
-    if let Some(query) = options.query.as_deref().filter(|query| !query.is_empty()) {
-        let placeholder =
-            state.push_bind(Bind::Tsquery(bitmagnet_fts::app_query_to_tsquery(query)));
+    if let Some(tsquery) = options.query.as_deref().and_then(Tsquery::parse) {
+        let placeholder = state.push_bind(Bind::Tsquery(tsquery));
         where_conditions.push(format!("torrent_contents.tsv @@ {placeholder}::tsquery"));
     }
 
@@ -1229,7 +1229,7 @@ fn inline_binds(sql: &str, binds: &[Bind]) -> String {
 fn bind_literal(bind: &Bind) -> String {
     match bind {
         Bind::Text(value) => quote_literal(value),
-        Bind::Tsquery(value) => format!("{}::tsquery", quote_literal(value)),
+        Bind::Tsquery(value) => format!("{}::tsquery", quote_literal(value.as_str())),
         Bind::Timestamp(value) => format!("{}::timestamptz", quote_literal(value)),
         Bind::TextArray(values) => format!(
             "array[{}]::text[]",
@@ -1448,7 +1448,7 @@ mod tests {
         let sql = "SELECT $1, $2, $3, $4, $5, $6, $7";
         let binds = vec![
             Bind::Text("O'Brien".to_owned()),
-            Bind::Tsquery("foo'bar".to_owned()),
+            Bind::Tsquery(Tsquery::parse("اصنع").unwrap()),
             Bind::Timestamp("2026-07-12T12:00:00Z".to_owned()),
             Bind::TextArray(vec!["alpha".to_owned(), "b'eta".to_owned()]),
             Bind::TextArray(Vec::new()),
@@ -1458,7 +1458,7 @@ mod tests {
 
         assert_eq!(
             inline_binds(sql, &binds),
-            "SELECT 'O''Brien', 'foo''bar'::tsquery, '2026-07-12T12:00:00Z'::timestamptz, array['alpha','b''eta']::text[], array[]::text[], '\\x00abff'::bytea, 'last'"
+            "SELECT 'O''Brien', '''Sn`'''::tsquery, '2026-07-12T12:00:00Z'::timestamptz, array['alpha','b''eta']::text[], array[]::text[], '\\x00abff'::bytea, 'last'"
         );
     }
 
