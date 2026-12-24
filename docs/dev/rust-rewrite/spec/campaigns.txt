@@ -140,6 +140,31 @@ model lost_replies::bug_a_lost_flush_deletes_again                        invari
 model lost_replies::takes_silence_for_success                             ok
 model lost_replies::takes_success_for_silence                             ok
 
+model blocked_hashes::writes_the_filter                                   ok
+model blocked_hashes::writes_the_filter_and_ends                          ok
+model blocked_hashes::keeps_rows                                          ok
+model blocked_hashes::keeps_rows_and_ends                                 ok
+model blocked_hashes::writes_the_filter_beside_go                         ok
+model blocked_hashes::keeps_rows_beside_go                                ok
+model blocked_hashes::known_limit_a_deleted_torrent_fails_in_go           invariant State::no_deleted_torrent_fails
+model blocked_hashes::known_limit_a_kill_forgets_a_hash                   invariant State::no_hash_is_forgotten
+model blocked_hashes::known_limit_a_deleted_torrent_fails                 invariant State::no_deleted_torrent_fails
+model blocked_hashes::known_limit_the_crawler_hears_of_it_late            invariant State::the_crawler_brings_nothing_back
+model blocked_hashes::known_limit_go_reads_the_filter_late                invariant State::the_crawler_brings_nothing_back
+model blocked_hashes::bug_blocks_before_it_deletes                        invariant State::blocks_only_what_is_gone
+model blocked_hashes::bug_blocks_after_it_has_deleted                     invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_writes_the_filter_without_the_lock              invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_writes_the_filter_without_the_lock_beside_go    invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_a_job_does_not_ask                              invariant State::no_deleted_torrent_fails
+model blocked_hashes::bug_deletes_nothing                                 invariant State::processed_means_deleted
+model blocked_hashes::bug_a_row_before_the_deletion                       invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_a_row_after_the_deletion                        invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_a_flush_clears_before_it_writes                 invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_a_flush_clears_what_came_meanwhile              invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_a_flush_blocks_what_came_back                   invariant State::blocks_only_what_is_gone
+model blocked_hashes::bug_two_flushes_without_the_lock                    invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_nothing_flushes                                 property State::every_hash_reaches_the_filter
+
 model index_follow::pages                                                 ok
 model index_follow::one_torrent                                           ok
 model index_follow::a_power_cut                                           ok

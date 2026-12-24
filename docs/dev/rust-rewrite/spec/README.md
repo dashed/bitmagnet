@@ -22,6 +22,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
+| `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes, if the transaction that deletes the torrent also writes the hash. **No today.** See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
@@ -424,6 +425,36 @@ The URL names a migrated database that nothing else is connected to. The driver 
   `does_flush` are for the flush: it deletes and blocks whatever has a waiting hash, as Go's does and
   the worker's did before [#34](https://github.com/dashed/bitmagnet/issues/34), it blocks a torrent
   that it leaves alone, or it does nothing.
+
+## Where a blocked hash is kept
+
+When the classifier deletes a torrent, its hash goes into a filter, so that the crawler does not save
+the torrent again. Go and Rust share the filter, which is one large object of 25 MB.
+`blocked_hashes.spock` compares where the hash can be until then
+([#34](https://github.com/dashed/bitmagnet/issues/34)):
+
+| | In memory, as today | In a row, moved by a flush | In the filter at once |
+| --- | --- | --- | --- |
+| A killed worker forgets hashes | **Yes** | No | No |
+| A job that runs again fails over a torrent that it deleted | **Yes** | No, if it asks | No, if it asks |
+| A crawler that asks the database hears of a hash | After the flush | At once | At once |
+| Go's crawler hears of it | After the flush, and up to 5 minutes | the same | After up to 5 minutes |
+| Needs a flush, and something that starts it | Yes | Yes | No |
+
+The row can be in a table of its own, or be a job in `queue_jobs`: the steps are the same. The models
+have two processes that work on two torrents. One transaction can be open while the other process, an
+import or the crawler does something. Any of them can fail, commit unheard, or be killed.
+
+What each needs is shown by a `bug_` model:
+
+- The hash is written in the transaction that deletes. Before it, a rollback leaves a good torrent
+  blocked. After it, a kill forgets the hash.
+- Whoever writes the filter takes the lock first, and then reads it. Go does the same.
+- A flush removes only the rows that it has read, in the transaction that writes the filter. It
+  leaves out what has come back, and something has to start it.
+
+Go stays as it is. Its own deletions can still be forgotten, and a job that Go takes over after Rust
+has deleted its torrent still fails.
 
 ## The worker's loop
 
