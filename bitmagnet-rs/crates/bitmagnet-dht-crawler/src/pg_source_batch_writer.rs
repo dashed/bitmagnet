@@ -1,14 +1,13 @@
 //! PostgreSQL adapter for atomic DHT source-batch persistence.
 
 use std::collections::HashMap;
-use std::error::Error;
-use std::fmt;
 
 use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::Id20;
 use sqlx::{Postgres, QueryBuilder};
 
+use crate::pg_save::{inserts, save, NotSaved, PgSaveError};
 use crate::{DhtSourceBatchWriteError, DhtSourceBatchWriter, DhtSourceWrite};
 
 /// Maximum number of source rows emitted by one dynamic SQL statement.
@@ -31,152 +30,39 @@ published_at = EXCLUDED.published_at, \
 updated_at = EXCLUDED.updated_at, \
 seen_count = torrents_torrent_sources.seen_count + 1";
 
-/// PostgreSQL operation or validation error underlying one typed writer result.
-///
-/// The variant is the failed stage. Chunk context uses a zero-based chunk index
-/// and source offset. [`RollbackFailed`](Self::RollbackFailed) retains both the
-/// original execute error and the rollback error because either can be needed
-/// to diagnose an outcome whose final database state is unknowable.
-#[derive(Debug)]
+/// Why a batch is not saved, or may not be.
+#[derive(Debug, thiserror::Error)]
 pub enum PgDhtSourceBatchWriterError {
     /// An info hash occurred more than once in the supposedly unique batch.
+    #[error(
+        "duplicate DHT source info hash {info_hash} at indexes {first_index} and {duplicate_index}"
+    )]
     DuplicateInfoHash {
-        /// Duplicated hash.
         info_hash: Id20,
-        /// Zero-based index of the first occurrence.
         first_index: usize,
-        /// Zero-based index of the later occurrence.
         duplicate_index: usize,
     },
-    /// A cardinality does not fit PostgreSQL's signed `integer` type.
+    /// `seeders` or `leechers` does not fit PostgreSQL's signed `integer` type.
+    #[error("DHT source {field} value {value} at index {source_index} exceeds PostgreSQL integer")]
     CountOutOfRange {
-        /// Zero-based source index.
         source_index: usize,
-        /// `seeders` or `leechers`.
         field: &'static str,
-        /// Rejected unsigned value.
         value: u32,
     },
-    /// Opening the transaction failed, so no write could start.
-    Begin {
-        /// SQLx error from `BEGIN`.
-        source: Box<sqlx::Error>,
-    },
-    /// A chunk failed and the explicit rollback completed successfully.
-    ExecuteRolledBack {
-        /// Zero-based chunk index.
-        chunk_index: usize,
-        /// Zero-based input offset of the chunk.
-        source_offset: usize,
-        /// Number of sources in the chunk.
-        source_count: usize,
-        /// SQLx error from executing the chunk.
-        source: Box<sqlx::Error>,
-    },
-    /// A chunk failed and the subsequent explicit rollback also failed.
-    RollbackFailed {
-        /// Zero-based chunk index.
-        chunk_index: usize,
-        /// Zero-based input offset of the chunk.
-        source_offset: usize,
-        /// Number of sources in the chunk.
-        source_count: usize,
-        /// Original SQLx chunk-execution error.
-        execute_error: Box<sqlx::Error>,
-        /// SQLx error from the rollback attempt.
-        rollback_error: Box<sqlx::Error>,
-    },
-    /// `COMMIT` returned an error after all chunks executed.
-    Commit {
-        /// SQLx error from `COMMIT`.
-        source: Box<sqlx::Error>,
-    },
+    #[error(transparent)]
+    Save(#[from] PgSaveError),
 }
 
-impl fmt::Display for PgDhtSourceBatchWriterError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateInfoHash {
-                info_hash,
-                first_index,
-                duplicate_index,
-            } => write!(
-                formatter,
-                "duplicate DHT source info hash {info_hash} at indexes {first_index} and {duplicate_index}"
-            ),
-            Self::CountOutOfRange {
-                source_index,
-                field,
-                value,
-            } => write!(
-                formatter,
-                "DHT source {field} value {value} at index {source_index} exceeds PostgreSQL integer"
-            ),
-            Self::Begin { source } => {
-                write!(formatter, "begin DHT source batch transaction: {source}")
-            }
-            Self::ExecuteRolledBack {
-                chunk_index,
-                source_offset,
-                source_count,
-                source,
-            } => write!(
-                formatter,
-                "execute DHT source chunk {chunk_index} at offset {source_offset} with {source_count} sources, then rolled back: {source}"
-            ),
-            Self::RollbackFailed {
-                chunk_index,
-                source_offset,
-                source_count,
-                execute_error,
-                rollback_error,
-            } => write!(
-                formatter,
-                "execute DHT source chunk {chunk_index} at offset {source_offset} with {source_count} sources failed ({execute_error}); rollback also failed ({rollback_error})"
-            ),
-            Self::Commit { source } => {
-                write!(formatter, "commit DHT source batch transaction: {source}")
-            }
-        }
-    }
-}
-
-impl Error for PgDhtSourceBatchWriterError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::DuplicateInfoHash { .. } | Self::CountOutOfRange { .. } => None,
-            Self::Begin { source }
-            | Self::ExecuteRolledBack { source, .. }
-            | Self::Commit { source } => Some(source.as_ref()),
-            Self::RollbackFailed { rollback_error, .. } => Some(rollback_error.as_ref()),
-        }
-    }
-}
-
-/// PostgreSQL-backed [`DhtSourceBatchWriter`].
+/// Saves each batch in one transaction of PostgreSQL.
 ///
-/// The adapter owns only a cheap clone of an application-configured [`PgPool`].
-/// It does not create, close, or retry the pool or its transactions. Every
-/// nonempty call is prevalidated before `BEGIN`, then written in ordered chunks
-/// inside one transaction. PostgreSQL's transaction-stable
-/// `CURRENT_TIMESTAMP` supplies both timestamps in every chunk. Go instead
-/// samples the application clock once with `time.Now()` and binds that instant
-/// to every row. Using the database transaction clock is an intentional Rust
-/// delta in clock authority and capture instant. Parent-missing hashes are
-/// intentional logical no-ops, and affected-row counts are ignored.
-/// Go binds each hash as 40 lowercase hexadecimal characters and calls
-/// PostgreSQL `decode(..., 'hex')`; Rust binds the already validated 20 raw
-/// bytes directly as `bytea`. This is an intentional construction delta with
-/// the same intended stored bytes.
+/// - What PostgreSQL would refuse in the batch itself is an error before the transaction begins.
+/// - A torrent that is not in the database is left out, and that is no error.
+/// - A batch is not tried again, as each time counts as one more time that the torrent was seen.
+/// - The rows are written in the order of their info hashes. So two writers with the same torrents wait
+///   for each other and don't deadlock.
+/// - They get the time of PostgreSQL, where Go sends its own.
 ///
-/// Dynamic statements use SQLx's runtime query builder and are deliberately
-/// non-persistent because their placeholder count varies by chunk. Tests are
-/// offline and do not claim live schema, constraint, query-plan, rollback, or
-/// cancellation evidence. They prove the timestamp SQL shape, not equality to
-/// Go's live application-clock instant, and do not prove live PostgreSQL codec
-/// equality between Go's decode path and Rust's direct bytes. Dropping an
-/// in-flight future retains the worker contract's unknown-outcome semantics; it
-/// does not prove PostgreSQL stopped.
+/// Go: `runPersistSources` in `internal/dhtcrawler/persist.go`.
 #[derive(Clone, Debug)]
 #[must_use = "the adapter must be installed as a DHT source batch writer"]
 pub struct PgDhtSourceBatchWriter {
@@ -188,65 +74,6 @@ impl PgDhtSourceBatchWriter {
     pub const fn new(pool: PgPool) -> Self {
         Self { pool }
     }
-
-    /// Access the shared pool used by this adapter.
-    #[must_use]
-    pub const fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
-    async fn write_batch_db(
-        &self,
-        sources: &[DhtSourceWrite],
-    ) -> Result<(), DhtSourceBatchWriteError> {
-        if sources.is_empty() {
-            return Ok(());
-        }
-
-        let prepared = prepare_sources(sources).map_err(DhtSourceBatchWriteError::rejected)?;
-        let mut transaction = self.pool.begin().await.map_err(|source| {
-            DhtSourceBatchWriteError::rejected(PgDhtSourceBatchWriterError::Begin {
-                source: Box::new(source),
-            })
-        })?;
-
-        for (chunk_index, chunk) in prepared.chunks(PG_DHT_SOURCE_WRITE_CHUNK_LIMIT).enumerate() {
-            let source_offset = chunk_index * PG_DHT_SOURCE_WRITE_CHUNK_LIMIT;
-            let mut query = build_upsert_query(chunk);
-            let result = query
-                .build()
-                .persistent(false)
-                .execute(&mut *transaction)
-                .await;
-            if let Err(execute_error) = result {
-                return match transaction.rollback().await {
-                    Ok(()) => Err(DhtSourceBatchWriteError::rejected(
-                        PgDhtSourceBatchWriterError::ExecuteRolledBack {
-                            chunk_index,
-                            source_offset,
-                            source_count: chunk.len(),
-                            source: Box::new(execute_error),
-                        },
-                    )),
-                    Err(rollback_error) => Err(DhtSourceBatchWriteError::outcome_unknown(
-                        PgDhtSourceBatchWriterError::RollbackFailed {
-                            chunk_index,
-                            source_offset,
-                            source_count: chunk.len(),
-                            execute_error: Box::new(execute_error),
-                            rollback_error: Box::new(rollback_error),
-                        },
-                    )),
-                };
-            }
-        }
-
-        transaction.commit().await.map_err(|source| {
-            DhtSourceBatchWriteError::outcome_unknown(PgDhtSourceBatchWriterError::Commit {
-                source: Box::new(source),
-            })
-        })
-    }
 }
 
 #[async_trait]
@@ -255,7 +82,25 @@ impl DhtSourceBatchWriter for PgDhtSourceBatchWriter {
         &self,
         sources: &[DhtSourceWrite],
     ) -> Result<(), DhtSourceBatchWriteError> {
-        self.write_batch_db(sources).await
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let prepared = prepare_sources(sources).map_err(DhtSourceBatchWriteError::rejected)?;
+        let inserts = inserts(
+            "torrents_torrent_sources",
+            &prepared,
+            PG_DHT_SOURCE_WRITE_CHUNK_LIMIT,
+            build_upsert_query,
+        );
+        let saved = save(&self.pool, inserts, &[]).await;
+        saved.map_err(|NotSaved { maybe_saved, error }| {
+            let error = PgDhtSourceBatchWriterError::Save(error);
+            if maybe_saved {
+                DhtSourceBatchWriteError::outcome_unknown(error)
+            } else {
+                DhtSourceBatchWriteError::rejected(error)
+            }
+        })
     }
 }
 
@@ -299,6 +144,7 @@ fn prepare_sources(
             leechers,
         });
     }
+    prepared.sort_unstable_by_key(|source| source.info_hash);
     Ok(prepared)
 }
 
@@ -370,7 +216,7 @@ mod tests {
 
     #[test]
     fn prepared_order_sql_shape_argument_count_and_dynamic_statement_policy_are_exact() {
-        let prepared = prepare_sources(&[source(1), source(2)]).unwrap();
+        let prepared = prepare_sources(&[source(2), source(1)]).unwrap();
         assert_eq!(
             prepared,
             [
@@ -489,16 +335,12 @@ mod tests {
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://postgres@127.0.0.1:1/unused")
             .unwrap();
-        let adapter = PgDhtSourceBatchWriter::new(pool);
-        let clone = adapter.clone();
-        assert!(!adapter.pool().is_closed());
-        assert!(!clone.pool().is_closed());
-        let object: Arc<dyn DhtSourceBatchWriter> = Arc::new(clone);
+        let adapter = PgDhtSourceBatchWriter::new(pool.clone());
+        let object: Arc<dyn DhtSourceBatchWriter> = Arc::new(adapter.clone());
         let one = [source(1)];
         assert_send_future(object.write_batch(&one));
 
-        adapter.pool().close().await;
-        assert!(adapter.pool().is_closed());
+        pool.close().await;
         DhtSourceBatchWriter::write_batch(&adapter, &[])
             .await
             .unwrap();
@@ -540,53 +382,7 @@ mod tests {
         assert!(matches!(&begin, DhtSourceBatchWriteError::Rejected { .. }));
         assert!(matches!(
             typed_source(&begin),
-            PgDhtSourceBatchWriterError::Begin { source }
-                if matches!(source.as_ref(), sqlx::Error::PoolClosed)
-        ));
-    }
-
-    #[test]
-    fn stage_errors_preserve_execute_and_rollback_context_and_sources() {
-        let rolled_back = PgDhtSourceBatchWriterError::ExecuteRolledBack {
-            chunk_index: 2,
-            source_offset: 200,
-            source_count: 17,
-            source: Box::new(sqlx::Error::PoolClosed),
-        };
-        assert!(rolled_back
-            .to_string()
-            .contains("chunk 2 at offset 200 with 17"));
-        assert!(
-            matches!(rolled_back.source(), Some(source) if source.to_string() == "attempted to acquire a connection on a closed pool")
-        );
-
-        let rollback_failed = PgDhtSourceBatchWriterError::RollbackFailed {
-            chunk_index: 1,
-            source_offset: 100,
-            source_count: 100,
-            execute_error: Box::new(sqlx::Error::PoolTimedOut),
-            rollback_error: Box::new(sqlx::Error::PoolClosed),
-        };
-        assert!(matches!(
-            &rollback_failed,
-            PgDhtSourceBatchWriterError::RollbackFailed {
-                execute_error,
-                rollback_error,
-                ..
-            } if matches!(execute_error.as_ref(), sqlx::Error::PoolTimedOut)
-                && matches!(rollback_error.as_ref(), sqlx::Error::PoolClosed)
-        ));
-        assert!(
-            matches!(rollback_failed.source(), Some(source) if source.to_string() == "attempted to acquire a connection on a closed pool")
-        );
-
-        let commit = PgDhtSourceBatchWriterError::Commit {
-            source: Box::new(sqlx::Error::PoolClosed),
-        };
-        let classified = DhtSourceBatchWriteError::outcome_unknown(commit);
-        assert!(matches!(
-            classified,
-            DhtSourceBatchWriteError::OutcomeUnknown { .. }
+            PgDhtSourceBatchWriterError::Save(PgSaveError::Begin(sqlx::Error::PoolClosed))
         ));
     }
 }

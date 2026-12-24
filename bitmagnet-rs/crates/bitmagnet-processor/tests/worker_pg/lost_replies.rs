@@ -705,11 +705,12 @@ impl Drive {
         .collect()
     }
 
-    /// The torrents of the job whose row the worker has locked.
+    /// The torrents of the job that the worker has claimed. It can also have locked one
+    /// that waits, `FOR SHARE`, because that job already does what a new one would.
     async fn claimed(&self, jobs: &[DrivenJob]) -> BTreeSet<String> {
         let mut tx = self.pool.begin().await.expect("begin");
         let free: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM queue_jobs FOR UPDATE SKIP LOCKED")
+            sqlx::query_scalar("SELECT id FROM queue_jobs FOR SHARE SKIP LOCKED")
                 .fetch_all(&mut *tx)
                 .await
                 .expect("read the jobs that are free");
@@ -747,39 +748,17 @@ async fn drive() {
         .open(replies)
         .expect("open the way back to spock");
     let variant = std::env::var(DRIVE_VARIANT).expect("a variant");
-    let mut url: Url = std::env::var(TEST_DATABASE_URL)
-        .expect("a migrated database")
-        .parse()
-        .expect("its URL");
-    let from = url.path().trim_start_matches('/').to_owned();
-    let copy = format!("bitmagnet_lost_replies_{}", std::process::id());
-    url.set_path("/postgres");
-    let mut admin = PgConnection::connect(url.as_str())
-        .await
-        .expect("connect to copy the database");
-    let drop = format!(r#"DROP DATABASE IF EXISTS "{copy}" WITH (FORCE)"#);
-    let create = format!(r#"CREATE DATABASE "{copy}" TEMPLATE "{from}""#);
-    for sql in [&drop, &create] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
-            .execute(&mut admin)
-            .await
-            .expect("copy the database");
-    }
-    url.set_path(&format!("/{copy}"));
-
-    let (roles, worker) = Roles::make(url.as_str(), "process_torrent.sql")
-        .await
-        .expect("make the worker's role");
+    let mut copy = DatabaseCopy::new("bitmagnet_lost_replies").await;
+    let worker = copy.role("process_torrent.sql").await;
     // The worker makes its own filter. One in the copied database belongs to a superuser.
-    let mut inside = PgConnection::connect(url.as_str())
+    let mut inside = PgConnection::connect_with(&copy.options)
         .await
         .expect("connect to the copy");
     sqlx::raw_sql("DELETE FROM bloom_filters")
         .execute(&mut inside)
         .await
         .expect("empty the filters");
-    let options = |url: &str| PgConnectOptions::from_str(url).expect("the copy's URL");
-    let mut drive = Drive::start(options(url.as_str()), options(&worker), &variant).await;
+    let mut drive = Drive::start(copy.options.clone(), worker, &variant).await;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.expect("a request")).expect("JSON");
         let took = match request["op"].as_str() {
@@ -799,12 +778,5 @@ async fn drive() {
         let reply = json!({ "outcome": outcome, "state": drive.state().await });
         writeln!(replies, "{reply}").expect("reply");
     }
-    sqlx::raw_sql(sqlx::AssertSqlSafe(drop))
-        .execute(&mut admin)
-        .await
-        .expect("drop the copy");
-    roles
-        .drop(&mut admin)
-        .await
-        .expect("drop the worker's role");
+    copy.drop().await;
 }

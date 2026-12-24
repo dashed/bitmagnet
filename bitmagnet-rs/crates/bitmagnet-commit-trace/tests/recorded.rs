@@ -13,7 +13,7 @@ const fn model(model: &'static str) -> Reader {
     Reader {
         spec: "docs/dev/rust-rewrite/spec/sole_settlement.spock",
         model,
-        fields: &["active", "deleted", "failed", "persisted"],
+        fields: &["active", "deleted", "failed", "persisted", "rows"],
     }
 }
 
@@ -64,8 +64,19 @@ fn the_reader_agrees_with_the_binary_on_the_recorded_runs() {
         );
     }
     for (broken, run, line, fields) in [
-        ("traces_split_a_single_torrent", "split", 5, &["failed"][..]),
-        ("traces_publish_after_the_settle", "redo", 3, &["active"]),
+        // Split into itself, the job is done and an identical one waits. The real one fails.
+        (
+            "traces_split_a_single_torrent",
+            "split",
+            5,
+            &["active", "failed", "rows"][..],
+        ),
+        (
+            "traces_publish_after_the_settle",
+            "redo",
+            3,
+            &["active", "rows"],
+        ),
         (
             "traces_delete_needs_a_neighbour",
             "delete-alone",
@@ -76,13 +87,15 @@ fn the_reader_agrees_with_the_binary_on_the_recorded_runs() {
             "traces_delete_needs_a_neighbour",
             "delete-beside-failed",
             3,
-            &["active", "deleted"],
+            &["active", "deleted", "rows"],
         ),
+        // The broken one may also leave the job as it is. An identical job waits after both, and
+        // only its rows say that the real worker has ended the old one.
         (
             "traces_deletes_a_changed_torrent",
             "delete-changed",
             4,
-            &["active"],
+            &["rows"],
         ),
     ] {
         match model(broken).read(&recorded(run)) {

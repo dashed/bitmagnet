@@ -981,6 +981,7 @@ version = "0.1.0"
 dependencies = [
  "bendy",
  "bitmagnet-bloom",
+ "bitmagnet-routing-tree",
  "getrandom 0.3.4",
  "hex",
  "md-5",
@@ -996,6 +997,7 @@ dependencies = [
 name = "bitmagnet-dht-crawler"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "bendy",
  "bitmagnet-blocking",
@@ -1006,6 +1008,8 @@ dependencies = [
  "bitmagnet-queue",
  "bitmagnet-stage-ledger",
  "clap",
+ "ephyra",
+ "futures",
  "getrandom 0.3.4",
  "serde",
  "serde_json",
@@ -1050,9 +1054,8 @@ dependencies = [
  "bitmagnet-common",
  "bitmagnet-dht",
  "bitmagnet-dht-crawler",
+ "bitmagnet-program",
  "clap",
- "hyper",
- "hyper-util",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -1254,6 +1257,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-program"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bitmagnet-common",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "bitmagnet-proto"
 version = "0.1.0"
 dependencies = [
@@ -1304,6 +1321,10 @@ dependencies = [
  "bitmagnet-model",
  "bitmagnet-tmdb",
 ]
+
+[[package]]
+name = "bitmagnet-routing-tree"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-search"

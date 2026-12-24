@@ -9,6 +9,7 @@ pub mod go;
 pub mod metrics;
 pub mod on_disk;
 pub mod serve;
+pub mod signals;
 pub mod strcase;
 
 use std::net::SocketAddr;

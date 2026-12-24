@@ -1,11 +1,7 @@
-use anyhow::{bail, Context as _};
-use bitmagnet_dht_crawler::{DhtCrawlerObserveOnlyAppConfig, DhtCrawlerObserveOnlySupervisor};
-use bitmagnet_dht_observe::{
-    register_observe_only_metrics, supervise_observe_only_process, DhtObserveShutdownTimeout,
-    DhtObserveSignalReceiver,
-};
+use bitmagnet_dht_crawler::DhtCrawlerObserveOnlyAppConfig;
+use bitmagnet_dht_observe::{observe, DhtObserveShutdownTimeout, DHT_OBSERVE_START_TIMEOUT};
+use bitmagnet_program::{run, Ended, Program};
 use clap::Parser;
-use tracing::{error, info};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -28,65 +24,17 @@ struct Args {
     graceful_shutdown_timeout: DhtObserveShutdownTimeout,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<Ended> {
     bitmagnet_common::init_tracing();
     let args = Args::parse();
-    let projection = args.observe.projection()?;
-    let signals = DhtObserveSignalReceiver::install()
-        .context("could not install observe-only process signal handlers")?;
-    let (http_addr, graph) = projection.into_parts();
-
-    // TCP and the optional metrics listener bind before the DHT UDP runtime,
-    // so address conflicts cannot leave a partially started graph behind.
-    let listener = tokio::net::TcpListener::bind(http_addr)
-        .await
-        .with_context(|| format!("could not bind observe-only HTTP listener {http_addr}"))?;
-    let bound_http_addr = listener.local_addr()?;
-    let metrics = bitmagnet_common::metrics::maybe_spawn_metrics_server()
-        .await
-        .context("could not bind optional observe-only metrics listener")?;
-    let (supervisor, observability) = match DhtCrawlerObserveOnlySupervisor::start(graph).await {
-        Ok(started) => started,
-        Err(error) => {
-            if let Some((handle, _)) = metrics {
-                handle.abort();
-                let _ = handle.await;
-            }
-            return Err(error.into());
-        }
+    let (http, graph) = args.observe.projection()?.into_parts();
+    let program = Program {
+        name: "bitmagnet-dht-observe",
+        http,
+        start_within: DHT_OBSERVE_START_TIMEOUT,
+        stop_within: args.graceful_shutdown_timeout.duration(),
     };
-    let dht_addr = supervisor.local_addr();
-    register_observe_only_metrics(observability.clone());
-    let metrics_handle = match metrics {
-        Some((handle, address)) => {
-            info!(%address, "observe-only metrics listener started");
-            Some(handle)
-        }
-        None => {
-            info!(
-                "observe-only metrics listener disabled; BITMAGNET_METRICS_ADDR is unset or empty"
-            );
-            None
-        }
-    };
-
-    info!(http_addr = %bound_http_addr, %dht_addr, "bitmagnet-dht-observe started");
-    let exit = supervise_observe_only_process(
-        listener,
-        supervisor,
-        observability,
-        metrics_handle,
-        signals.recv(),
-        args.graceful_shutdown_timeout,
-    )
-    .await;
-    if !exit.is_success() {
-        error!(?exit, "bitmagnet-dht-observe stopped abnormally");
-        bail!("observe-only process did not complete a clean signal-triggered shutdown");
-    }
-    info!(?exit, "bitmagnet-dht-observe stopped cleanly");
-    Ok(())
+    Ok(run(program, async |_| observe(graph).await))
 }
 
 #[cfg(test)]
