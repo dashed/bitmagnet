@@ -852,6 +852,19 @@ it had loaded. Damage between the first and the last bytes of a file is not noti
   copy of the base is no way back once `merge-base` has pruned deletions that it does not have: it
   would keep those torrents for ever.
 
+### An older version beside this one
+
+The files and the names have kept their format, so either version reads what the other wrote. What
+follows is from reading the code of both; no test runs them side by side.
+
+- **Safe:** an older `delta`, `follow`, `seal` or `fold` beside a new command. The manifest has the
+  same lock in both. An older `prune` does not touch a draft, because it does not know the name.
+- **Not safe:** what an older command writes is not synced, by anyone. An older `compact` leaves the
+  old segments on top of its base, and the next new command moves the watermark back to them: the
+  changes since then are read again, and nothing is lost.
+- **Not safe:** an older `prune` can still delete a segment in the moment between its rename and the
+  new manifest, if it is old enough by its age. Stop it first.
+
 ## Comparing whole jobs with Go
 
 The models say who runs a job and when. What a job writes has no model, because there Go's own code

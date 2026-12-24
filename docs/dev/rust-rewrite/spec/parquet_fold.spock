@@ -8,16 +8,12 @@
 
 // How many segments are sealed.
 const SEALS: Nat;
-
 // What a segment can have.
 const SIZES: Set<Nat>;
-
 // What a fold takes at most, all inputs together.
 const MOST: Nat;
-
 // A fold with more than this is killed.
 const MEMORY: Nat;
-
 // How many folds are killed for another reason.
 const KILLS: Nat;
 
@@ -63,7 +59,8 @@ impl State {
 
     // `count` segments that were not folded, from `at` on.
     fn is_group(self, at: Int, count: Int) -> Bool {
-        count > 1 && at + count <= self.segments.len()
+        count > 1
+        && at + count <= self.segments.len()
         && !self.segments.slice(at, at + count).any(fn(segment) { segment.is_folded })
     }
 

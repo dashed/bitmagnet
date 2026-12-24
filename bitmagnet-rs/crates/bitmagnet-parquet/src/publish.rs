@@ -433,7 +433,12 @@ impl Layout {
             |number: &u64| matches!(self.version_dir(kind, *number).try_exists(), Ok(false));
         let mut numbers = numbers.into_iter();
         let free = numbers.find(is_free);
-        free.with_context(|| format!("no number is free in {}", self.kind_dir(kind).display()))
+        free.with_context(|| {
+            format!(
+                "no number is free in {}. `bitmagnet-parquet prune` deletes what nothing leads to",
+                self.kind_dir(kind).display()
+            )
+        })
     }
 
     fn place(&self, new: Finished, kind: Kind, number: u64) -> Result<OnDisk> {

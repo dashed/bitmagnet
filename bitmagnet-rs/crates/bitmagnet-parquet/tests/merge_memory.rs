@@ -9,7 +9,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::hash::{DefaultHasher, Hasher as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -90,9 +90,10 @@ fn write_tree(root: &Path) -> Layout {
         .unwrap();
     for at in 1..=SEGMENTS {
         let torrents = torrents_in(at).map(|torrent| (torrent, at));
-        let (from, to) = (99 + at.cast_signed(), 100 + at.cast_signed());
+        // Ten seconds apart. A fold needs a free number between its neighbours.
+        let to = 100 + 10 * at.cast_signed();
         let segment = files(&layout, Kind::Segment, torrents);
-        layout.publish(Change::Seal { segment, from, to }).unwrap();
+        layout.publish(Change::Seal { segment, from: to - 10, to }).unwrap();
     }
     layout
 }
