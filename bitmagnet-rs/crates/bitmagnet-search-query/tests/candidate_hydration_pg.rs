@@ -10,20 +10,15 @@
 //! ```
 
 use bitmagnet_search_query::{
-    search, search_candidates, Criteria, HydrateOptions, InfoHash, SearchBuildConfig, SearchOptions,
+    search, search_candidates, Criteria, HydrateOptions, InfoHash, Reader, SearchBuildConfig,
+    SearchOptions,
 };
 use sqlx::PgPool;
 
 #[test]
 #[ignore = "requires disposable PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
 fn candidate_hydration_matches_established_path() {
-    let dsn = match std::env::var("BITMAGNET_POSTGRES_DSN") {
-        Ok(dsn) if !dsn.is_empty() => dsn,
-        _ => {
-            eprintln!("BITMAGNET_POSTGRES_DSN not set; skipping candidate hydration live test");
-            return;
-        }
-    };
+    let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("BITMAGNET_POSTGRES_DSN");
     let runtime = tokio::runtime::Runtime::new().expect("create Tokio runtime");
     runtime.block_on(async {
         let pool = PgPool::connect(&dsn)
@@ -75,12 +70,13 @@ fn candidate_hydration_matches_established_path() {
                 max_files_data_bytes: Some(0),
             },
         ] {
-            let established = search(&pool, &options, &config, hydrate)
+            let established = search(Reader::without_limit(&pool), &options, &config, hydrate)
                 .await
                 .expect("execute established hydration path");
-            let candidate = search_candidates(&pool, &options, &config, hydrate)
-                .await
-                .expect("execute optimized candidate hydration path");
+            let candidate =
+                search_candidates(Reader::without_limit(&pool), &options, &config, hydrate)
+                    .await
+                    .expect("execute optimized candidate hydration path");
             results.push((established, candidate));
         }
 

@@ -1,8 +1,7 @@
 //! Pure comparison of a materialized processor write-set with settled live rows.
 //!
 //! Both sides are projected onto the stable fields frozen by contract §5.2(c).
-//! The result uses a closed set of drift labels so callers can safely expose
-//! counters without turning row values into metric-label cardinality.
+//! The result uses a closed set of drift labels, so callers can count them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -89,7 +88,7 @@ pub enum DriftField {
 }
 
 impl DriftField {
-    /// Low-cardinality label value for `bitmagnet_ingest_shadow_*` metrics.
+    /// The label that reports use.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DeleteSignal => "delete_signal",
