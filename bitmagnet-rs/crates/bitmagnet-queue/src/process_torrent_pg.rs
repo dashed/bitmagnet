@@ -351,7 +351,7 @@ impl QueueStore {
     {
         let claim = Claim::ProcessTorrent {
             admission,
-            excluded_ids,
+            excluded_ids: excluded_ids.to_vec(),
         };
         let Some(claimed) = Claimed::next(self.pool(), claim).await? else {
             return Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty));

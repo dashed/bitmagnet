@@ -1163,7 +1163,7 @@ async fn shutdown_lets_an_in_flight_job_settle_within_the_grace() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         lock.rollback().await.expect("release torrent_contents");
     };
-    let ((), ()) = tokio::time::timeout(Duration::from_secs(20), async {
+    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(
             worker.run_until(async {
                 let _ = stopped.await;
@@ -1173,6 +1173,7 @@ async fn shutdown_lets_an_in_flight_job_settle_within_the_grace() {
     })
     .await
     .expect("the worker stops once its in-flight job settles");
+    stopped.unwrap();
 
     let row = job_row(&pool, &id).await;
     assert_eq!((row.status.as_str(), row.retries), ("processed", 0));
@@ -1209,7 +1210,7 @@ async fn shutdown_abandons_a_job_still_running_after_the_grace() {
         stop.send(()).expect("worker is running");
     };
     // The job timeout is ten minutes; only the grace can end this in time.
-    let ((), ()) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
             stopping.run_until(async {
                 let _ = stopped.await;
@@ -1219,6 +1220,7 @@ async fn shutdown_abandons_a_job_still_running_after_the_grace() {
     })
     .await
     .expect("shutdown is bounded by the grace, not the job timeout");
+    stopped.unwrap();
     drop(stopping);
     lock.rollback().await.expect("release torrent_contents");
 
@@ -1285,7 +1287,7 @@ async fn database_errors_are_counted_and_the_worker_keeps_polling() {
         .await;
         stop.send(()).expect("worker is still running");
     };
-    let ((), ()) = tokio::time::timeout(Duration::from_secs(20), async {
+    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(
             worker.run_until(async {
                 let _ = stopped.await;
@@ -1295,6 +1297,7 @@ async fn database_errors_are_counted_and_the_worker_keeps_polling() {
     })
     .await
     .expect("the worker outlives database errors and then processes the job");
+    stopped.unwrap();
 
     let row = job_row(&pool, &id).await;
     assert_eq!((row.status.as_str(), row.retries), ("processed", 0));
@@ -1649,16 +1652,18 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
         stop.send(()).expect("worker is still running");
         (stalled, live_for, after)
     };
-    let ((), (stalled, live_for, after)) = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(
-            stalling.run_until(async {
-                let _ = stopped.await;
-            }),
-            observe
-        )
-    })
-    .await
-    .expect("the stalled job times out and the worker stops");
+    let (stopped, (stalled, live_for, after)) =
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                stalling.run_until(async {
+                    let _ = stopped.await;
+                }),
+                observe
+            )
+        })
+        .await
+        .expect("the stalled job times out and the worker stops");
+    stopped.unwrap();
     assert!(stalled.iter().all(Result::is_ok), "{stalled:?}");
     assert!(
         live_for > Duration::from_millis(100) + slack,
@@ -1714,16 +1719,18 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
         stop.send(()).expect("worker is still running");
         (first, stale, recovered)
     };
-    let ((), (first, stale, recovered)) = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(
-            wedged.run_until(async {
-                let _ = stopped.await;
-            }),
-            observe
-        )
-    })
-    .await
-    .expect("the claim completes once the lock is released");
+    let (stopped, (first, stale, recovered)) =
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                wedged.run_until(async {
+                    let _ = stopped.await;
+                }),
+                observe
+            )
+        })
+        .await
+        .expect("the claim completes once the lock is released");
+    stopped.unwrap();
     assert!(first.is_ok(), "{first:?}");
     let (text, at) = stale.expect("a wedged claim goes stale");
     assert!(
@@ -2138,7 +2145,7 @@ impl BlockingFinalizer for RecordingFinalizer {
 /// Two blocking jobs inside `max_flush_wait`. Each job deletes its banned
 /// torrent itself, but only the first job's block flushes: the second's hash
 /// stays buffered, out of the persisted filter, until the worker's timed flush
-/// adds it, with no third job and no shutdown. The shutdown flush then finds
+/// adds it, with no third job and no shutdown. The last flush then finds
 /// nothing to do.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
@@ -2148,7 +2155,7 @@ async fn the_timed_flush_persists_a_later_jobs_blocked_hash_before_shutdown() {
     reset(&pool).await;
     let manager = PersistentBlockingManager::with_max_flush_wait(pool.clone(), WAIT);
     let worker = worker_blocking_with(&pool, &manager)
-        .with_timed_blocking_flush(Arc::new(manager.clone()), manager.max_flush_wait());
+        .with_blocking_flush(Arc::new(manager.clone()), manager.max_flush_wait());
 
     // The manager's first block flushes.
     let first = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
@@ -2177,7 +2184,7 @@ async fn the_timed_flush_persists_a_later_jobs_blocked_hash_before_shutdown() {
         panic!("timed out waiting for the second job");
     };
     tokio::select! {
-        () = run.as_mut() => panic!("the worker loop returned before shutdown"),
+        _ = run.as_mut() => panic!("the worker loop returned before shutdown"),
         () = processed => {}
     }
     assert!(
@@ -2199,7 +2206,7 @@ async fn the_timed_flush_persists_a_later_jobs_blocked_hash_before_shutdown() {
         panic!("timed out waiting for the timed flush");
     };
     tokio::select! {
-        () = run.as_mut() => panic!("the worker loop returned before shutdown"),
+        _ = run.as_mut() => panic!("the worker loop returned before shutdown"),
         () = rewritten => {}
     }
     assert!(started.elapsed() >= WAIT, "rewritten by the timed flush");
@@ -2214,8 +2221,9 @@ async fn the_timed_flush_persists_a_later_jobs_blocked_hash_before_shutdown() {
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), run)
         .await
-        .expect("the loop stops");
-    // What the binary's shutdown flush does: nothing is left.
+        .expect("the loop stops")
+        .expect("the last flush ends well");
+    // Nothing is left.
     assert_eq!(
         manager.finalize().await.unwrap(),
         BlockingFinalizeOutcome::NothingPending
@@ -2247,7 +2255,7 @@ async fn an_empty_timed_flush_writes_nothing() {
         outcomes: Mutex::new(Vec::new()),
     });
     let worker = worker_blocking_with(&pool, &manager)
-        .with_timed_blocking_flush(recorder.clone(), manager.max_flush_wait());
+        .with_blocking_flush(recorder.clone(), manager.max_flush_wait());
     let id = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
     worker.run_once().await.unwrap();
     assert_eq!(job_status(&pool, &id).await, "processed");
@@ -2265,7 +2273,8 @@ async fn an_empty_timed_flush_writes_nothing() {
         }),
     )
     .await
-    .expect("four timed flushes");
+    .expect("four timed flushes")
+    .unwrap();
     let outcomes = recorder.outcomes.lock().expect("outcomes lock").clone();
     assert!(
         outcomes.len() >= 4
@@ -2279,8 +2288,7 @@ async fn an_empty_timed_flush_writes_nothing() {
 }
 
 /// A blocked hash still buffered when the loop stops reaches the filter once,
-/// by the shutdown flush `run_then_flush` runs after the loop, as the binary
-/// does; a second flush finds nothing.
+/// by the flush that ends the loop; a second flush finds nothing.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn shutdown_flushes_a_pending_block_exactly_once() {
@@ -2288,8 +2296,12 @@ async fn shutdown_flushes_a_pending_block_exactly_once() {
     reset(&pool).await;
     let manager =
         PersistentBlockingManager::with_max_flush_wait(pool.clone(), Duration::from_secs(3_600));
+    let recorder = Arc::new(RecordingFinalizer {
+        manager: manager.clone(),
+        outcomes: Mutex::new(Vec::new()),
+    });
     let worker = worker_blocking_with(&pool, &manager)
-        .with_timed_blocking_flush(Arc::new(manager.clone()), manager.max_flush_wait());
+        .with_blocking_flush(recorder.clone(), manager.max_flush_wait());
 
     let first = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
     worker.run_once().await.unwrap();
@@ -2297,18 +2309,15 @@ async fn shutdown_flushes_a_pending_block_exactly_once() {
     let before = filter_object_versions(&pool).await;
     let second = enqueue_blocking_job(&pool, HASH_BANNED_LATER, HASH_KEPT_LATER).await;
     let flushed_at_stop = Mutex::new(None);
-    let outcome = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(30),
-        worker.run_then_flush(
-            async {
-                while job_status(&pool, &second).await != "processed" {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                *flushed_at_stop.lock().expect("versions lock") =
-                    Some(filter_object_versions(&pool).await);
-            },
-            &manager,
-        ),
+        worker.run_until(async {
+            while job_status(&pool, &second).await != "processed" {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            *flushed_at_stop.lock().expect("versions lock") =
+                Some(filter_object_versions(&pool).await);
+        }),
     )
     .await
     .expect("the loop stops")
@@ -2320,10 +2329,10 @@ async fn shutdown_flushes_a_pending_block_exactly_once() {
     );
 
     assert_eq!(
-        outcome,
-        BlockingFinalizeOutcome::Flushed {
+        *recorder.outcomes.lock().expect("outcomes lock"),
+        [BlockingFinalizeOutcome::Flushed {
             unique_hash_count: 1
-        }
+        }]
     );
     let after = filter_object_versions(&pool).await;
     assert_ne!(after, before);
@@ -2466,24 +2475,21 @@ async fn timed_flushes_run_between_a_backlogs_jobs_never_beside_one() {
         PersistentBlockingManager::with_max_flush_wait(pool.clone(), Duration::from_secs(3_600));
     let finalizer = Arc::new(ObservedFinalizer::new(&pool, &manager, false));
     let worker =
-        worker_blocking_with(&pool, &manager).with_timed_blocking_flush(finalizer.clone(), PERIOD);
+        worker_blocking_with(&pool, &manager).with_blocking_flush(finalizer.clone(), PERIOD);
     let banned = enqueue_blocking_backlog(&pool, JOBS).await;
 
     let started = tokio::time::Instant::now();
     let drained = Mutex::new(None);
-    let shutdown = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(60),
-        worker.run_then_flush(
-            async {
-                while processed_jobs(&pool).await < JOBS {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                *drained.lock().expect("drained lock") = Some(started.elapsed());
-                // Idle a few periods.
-                tokio::time::sleep(PERIOD * 5).await;
-            },
-            &manager,
-        ),
+        worker.run_until(async {
+            while processed_jobs(&pool).await < JOBS {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            *drained.lock().expect("drained lock") = Some(started.elapsed());
+            // Idle a few periods.
+            tokio::time::sleep(PERIOD * 5).await;
+        }),
     )
     .await
     .expect("the loop stops")
@@ -2500,8 +2506,16 @@ async fn timed_flushes_run_between_a_backlogs_jobs_never_beside_one() {
     let flushes = finalizer.flushes();
     assert!(
         flushes.iter().all(|flush| flush.claim_locks == 0),
-        "a timed flush began beside a job: {flushes:?}"
+        "a flush began beside a job: {flushes:?}"
     );
+    // The first job's `block` flushed its own hash.
+    let flushed: usize = flushes
+        .iter()
+        .map(|flush| flushed_hashes(flush.outcome))
+        .sum();
+    assert_eq!(flushed, JOBS - 1, "{flushes:?}");
+    // The last one comes with the stop, whatever the period.
+    let (_, flushes) = flushes.split_last().expect("the last flush");
     assert!(
         flushes.iter().any(|flush| flush.processed < JOBS
             && matches!(flush.outcome, BlockingFinalizeOutcome::Flushed { .. })),
@@ -2514,13 +2528,6 @@ async fn timed_flushes_run_between_a_backlogs_jobs_never_beside_one() {
             "a timed flush began within a period of the last: {pair:?}"
         );
     }
-    // The first job's `block` flushed its own hash.
-    let flushed = flushes
-        .iter()
-        .map(|flush| flushed_hashes(flush.outcome))
-        .sum::<usize>()
-        + flushed_hashes(shutdown);
-    assert_eq!(flushed, JOBS - 1, "{flushes:?} then {shutdown:?}");
     assert_eq!(
         PersistentBlockingManager::new(pool.clone())
             .filter(&banned)
@@ -2543,15 +2550,12 @@ async fn a_shutdown_during_a_timed_flush_between_jobs_claims_nothing_more() {
         PersistentBlockingManager::with_max_flush_wait(pool.clone(), Duration::from_secs(3_600));
     let finalizer = Arc::new(ObservedFinalizer::new(&pool, &manager, true));
     let worker = worker_blocking_with(&pool, &manager)
-        .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(30));
+        .with_blocking_flush(finalizer.clone(), Duration::from_millis(30));
     enqueue_blocking_backlog(&pool, JOBS).await;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let run = worker.run_then_flush(
-        async {
-            let _ = stopped.await;
-        },
-        &manager,
-    );
+    let run = worker.run_until(async {
+        let _ = stopped.await;
+    });
     tokio::pin!(run);
 
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -2570,7 +2574,7 @@ async fn a_shutdown_during_a_timed_flush_between_jobs_claims_nothing_more() {
     assert_eq!(claim_locks(&pool).await, 0, "no job in flight");
     stop.send(()).unwrap();
     finalizer.release.notify_one();
-    let shutdown = tokio::time::timeout(Duration::from_secs(30), &mut run)
+    tokio::time::timeout(Duration::from_secs(30), &mut run)
         .await
         .expect("the loop returns once the flush completes")
         .expect("the shutdown flush commits");
@@ -2591,9 +2595,11 @@ async fn a_shutdown_during_a_timed_flush_between_jobs_claims_nothing_more() {
             .iter()
             .map(|flush| (flush.processed, flush.claim_locks, flush.outcome))
             .collect::<Vec<_>>(),
-        [(processed, 0, timed)]
+        [
+            (processed, 0, timed),
+            (processed, 0, BlockingFinalizeOutcome::NothingPending)
+        ]
     );
-    assert_eq!(shutdown, BlockingFinalizeOutcome::NothingPending);
 }
 
 /// A timed flush waits at most 5 s for the filter's advisory lock, which
@@ -2610,7 +2616,7 @@ async fn a_timed_flush_gives_up_on_a_held_filter_lock_and_keeps_its_buffer() {
     let failures = bitmagnet_processor::register_blocking_failure_metrics(&registry).unwrap();
     let worker = worker_blocking_with(&pool, &manager)
         .with_blocking_failure_metrics(failures.clone())
-        .with_timed_blocking_flush(Arc::new(manager.clone()), Duration::from_millis(100));
+        .with_blocking_flush(Arc::new(manager.clone()), Duration::from_millis(100));
     for (banned, kept) in [(HASH_A, HASH_B), (HASH_BANNED_LATER, HASH_KEPT_LATER)] {
         let id = enqueue_blocking_job(&pool, banned, kept).await;
         worker.run_once().await.unwrap();
@@ -2628,17 +2634,22 @@ async fn a_timed_flush_gives_up_on_a_held_filter_lock_and_keeps_its_buffer() {
     .expect("hold the filter's advisory lock");
     let lock_timeouts = failures.with_label_values(&["bloom_filter", "other"]);
     let started = tokio::time::Instant::now();
+    let mut waited = Duration::ZERO;
     tokio::time::timeout(
         Duration::from_secs(30),
         worker.run_until(async {
             while lock_timeouts.get() == 0 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
+            waited = started.elapsed();
+            assert_eq!(filter_object_versions(&pool).await, before);
+            // The last flush gets the lock.
+            holder.rollback().await.expect("release the lock");
         }),
     )
     .await
-    .expect("a timed flush gives up");
-    let waited = started.elapsed();
+    .expect("a timed flush gives up")
+    .expect("the last flush commits");
     assert!(
         (Duration::from_secs(5)..Duration::from_secs(9)).contains(&waited),
         "{waited:?}"
@@ -2651,14 +2662,9 @@ async fn a_timed_flush_gives_up_on_a_held_filter_lock_and_keeps_its_buffer() {
         counted,
         BTreeMap::from([("op=\"bloom_filter\",sqlstate_class=\"other\"".to_owned(), 1)])
     );
-    assert_eq!(filter_object_versions(&pool).await, before);
-
-    holder.rollback().await.expect("release the lock");
     assert_eq!(
         manager.finalize().await.unwrap(),
-        BlockingFinalizeOutcome::Flushed {
-            unique_hash_count: 1
-        }
+        BlockingFinalizeOutcome::NothingPending
     );
     let hashes = [HASH_BANNED_LATER, HASH_KEPT_LATER].map(|hash| hash.parse().unwrap());
     assert_eq!(
@@ -2721,7 +2727,7 @@ async fn a_flush_past_the_flush_timeout_is_abandoned_and_keeps_its_buffer() {
         },
     )
     .with_blocking_failure_metrics(failures.clone())
-    .with_timed_blocking_flush(Arc::new(manager.clone()), Duration::from_millis(100));
+    .with_blocking_flush(Arc::new(manager.clone()), Duration::from_millis(100));
     for (banned, kept) in [(HASH_A, HASH_B), (HASH_BANNED_LATER, HASH_KEPT_LATER)] {
         let id = enqueue_blocking_job(&pool, banned, kept).await;
         worker.run_once().await.unwrap();
@@ -2739,21 +2745,25 @@ async fn a_flush_past_the_flush_timeout_is_abandoned_and_keeps_its_buffer() {
     .expect("hold the filter's advisory lock");
     let started = tokio::time::Instant::now();
     let timeouts = failures.with_label_values(&["other", "none"]);
-    tokio::time::timeout(
+    let mut stopped = started;
+    let error = tokio::time::timeout(
         Duration::from_secs(30),
         worker.run_until(async {
             while timeouts.get() == 0 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
+            stopped = tokio::time::Instant::now();
         }),
     )
     .await
-    .expect("a timed flush times out");
-    let waited = started.elapsed();
-    assert!(
-        (FLUSH_TIMEOUT..Duration::from_secs(3)).contains(&waited),
-        "{waited:?}"
-    );
+    .expect("both flushes end")
+    .expect_err("the last flush times out");
+    for waited in [stopped - started, stopped.elapsed()] {
+        assert!(
+            (FLUSH_TIMEOUT..Duration::from_secs(3)).contains(&waited),
+            "{waited:?}"
+        );
+    }
     let counted: BTreeMap<String, u64> = scraped_blocking_failures(&registry)
         .into_iter()
         .filter(|(_, count)| *count > 0)
@@ -2763,19 +2773,6 @@ async fn a_flush_past_the_flush_timeout_is_abandoned_and_keeps_its_buffer() {
         BTreeMap::from([("op=\"other\",sqlstate_class=\"none\"".to_owned(), 1)])
     );
 
-    let started = tokio::time::Instant::now();
-    let error = tokio::time::timeout(
-        Duration::from_secs(30),
-        worker.run_then_flush(std::future::ready(()), &manager),
-    )
-    .await
-    .expect("the shutdown flush ends")
-    .expect_err("the shutdown flush times out");
-    let waited = started.elapsed();
-    assert!(
-        (FLUSH_TIMEOUT..Duration::from_secs(3)).contains(&waited),
-        "{waited:?}"
-    );
     assert_eq!(
         error_chain(&error),
         [
@@ -7610,7 +7607,8 @@ async fn a_sole_worker_claims_each_job_a_401_abstains_once() {
     // job behind, then an empty poll.
     worker
         .run_until(tokio::time::sleep(Duration::from_millis(1_500)))
-        .await;
+        .await
+        .unwrap();
     let mut expected = stuck.clone();
     expected.push(behind.clone());
     assert_eq!(capture.claims(), expected, "{}", capture.text());
@@ -7619,7 +7617,8 @@ async fn a_sole_worker_claims_each_job_a_401_abstains_once() {
     // Past the cool-off, two more empty polls claim none of them again.
     worker
         .run_until(tokio::time::sleep(Duration::from_millis(3_000)))
-        .await;
+        .await
+        .unwrap();
     drop(logs);
     assert_eq!(capture.claims(), expected, "{}", capture.text());
     assert_eq!(
@@ -7649,7 +7648,7 @@ async fn a_sole_worker_past_its_exclusion_list_sleeps_instead_of_looping() {
     let span = Duration::from_millis(1_500);
     let worker = sole_401_worker(&pool, &tmdb, 2, interval).with_metrics(metrics.clone());
     let (capture, logs) = capture_logs();
-    worker.run_until(tokio::time::sleep(span)).await;
+    worker.run_until(tokio::time::sleep(span)).await.unwrap();
     drop(logs);
 
     let claims = capture.claims();

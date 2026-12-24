@@ -126,7 +126,7 @@ const SETTLE_PROCESS_TORRENT_BATCH: SettleSql = SettleSql {
 };
 
 /// Which job a consumer takes next.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Claim<'a> {
     /// The next due job of this queue.
     Next(&'a str),
@@ -134,7 +134,7 @@ pub enum Claim<'a> {
     /// not one of `excluded_ids`.
     ProcessTorrent {
         admission: ProcessTorrentAdmission,
-        excluded_ids: &'a [String],
+        excluded_ids: Vec<String>,
     },
 }
 
