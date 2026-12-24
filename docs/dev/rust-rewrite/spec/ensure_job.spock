@@ -10,8 +10,10 @@
 //
 // A copy is the same job under a fingerprint of its own. The copies have numbers, and the job itself
 // is number 1. Whoever finds number 1 free adds it without a look, even if a copy waits: one job too
-// many does no harm. The next number is only taken if all before it run at that moment, so there are
-// never many.
+// many does no harm. The next number is only taken if each job before it ran during the look.
+//
+// The look is one statement, but not one moment. PostgreSQL reads the queue as it was when the
+// statement began, and locks the rows afterwards, one by one. Workers go on in between.
 //
 // `spock test` picks the steps, and the real code takes them on PostgreSQL, one statement at a time.
 // The jobs are claimed by the real Rust queue, or by Go's real queue server (drive-ensure-job.sh,
@@ -44,6 +46,9 @@ type OnActive =
     | IsLookedAt
 
 const ON_ACTIVE: OnActive;
+// Whether workers wait while someone looks. PostgreSQL has no such look, but the driver can only
+// take a whole one.
+const LOOKS_AT_ONCE: Bool;
 // Whether the look locks a job that waits, until the transaction ends.
 const LOCKS: Bool;
 // Whether a job that puts torrents back has first given up its own place in the queue. The lock of
@@ -76,6 +81,16 @@ type Phase =
         at: Job,
         insert: Insert,
     }
+    // In the look. These jobs were active when it began, and it has not tried to lock them yet. It
+    // adds the number that was `free` then, if none of them waits.
+    | Looks {
+        changes: Set<Torrent>,
+        todo: Set<Set<Torrent>>,
+        adds: Set<Job>,
+        holds: Set<Job>,
+        untried: Set<Job>,
+        free: Job,
+    }
     // It has all its jobs, and is about to commit.
     | Commits { changes: Set<Torrent>, adds: Set<Job>, holds: Set<Job> }
 
@@ -96,10 +111,15 @@ struct State {
     give_backs: 0..=GIVE_BACKS,
     faults: 0..=FAULTS,
     failures: 0..=FAILURES,
-    // Only the rules read these. Someone added a copy although a job waited.
-    #needless: Bool,
+    // Only the rules read these. The jobs that have waited since a caller's look began, and how often
+    // a worker has given up a job with the same torrents since then.
+    #waited: Map<Caller, Set<Job>>,
+    #ends: Map<Caller, Nat>,
     // The most jobs with the same torrents that ever ran at once.
     #busiest: Nat,
+    // Someone added a copy although a job waited, or with a number that is too high.
+    #needless: Bool,
+    #too_high: Bool,
 }
 
 impl State {
@@ -113,14 +133,18 @@ impl State {
             give_backs: 0,
             faults: 0,
             failures: 0,
-            #needless: false,
+            #waited: {c -> {} for c: Caller},
+            #ends: {c -> 0 for c: Caller},
             #busiest: 0,
+            #needless: false,
+            #too_high: false,
         }
     }
 
     fn adds(self, c: Caller) -> Set<Job> {
         match self.caller[c] {
             Asks { adds,.. } => adds,
+            Looks { adds,.. } => adds,
             Commits { adds,.. } => adds,
             Idle => ({}),
         }
@@ -129,6 +153,7 @@ impl State {
     fn holds(self, c: Caller) -> Set<Job> {
         match self.caller[c] {
             Asks { holds,.. } => holds,
+            Looks { holds,.. } => holds,
             Commits { holds,.. } => holds,
             Idle => ({}),
         }
@@ -137,6 +162,7 @@ impl State {
     fn changes(self, c: Caller) -> Set<Torrent> {
         match self.caller[c] {
             Asks { changes,.. } => changes,
+            Looks { changes,.. } => changes,
             Commits { changes,.. } => changes,
             Idle => ({}),
         }
@@ -215,23 +241,75 @@ impl State {
         {job for job in self.jobs.keys() if job.0 == torrents}
     }
 
-    // Its next statements, up to the next insert.
+    // After an insert: the next one, or the beginning of a look.
     action goes_on(self, c: Caller) -> State {
-        require let Asks { changes, todo, holds, at, insert,.. } = self.caller[c];
+        require let Asks { changes, todo, adds, holds, at, insert } = self.caller[c];
         require insert != Blocked;
         let active = self.active(at.0);
         let waiting = {job for job in active if self.jobs[job] == Waiting};
+        let free = first_free(at.0, active);
         if insert == Added || ON_ACTIVE == IsEnough {
             self.next_job(c, todo, changes, holds)
+        } else if ON_ACTIVE == IsLookedAt && !LOOKS_AT_ONCE {
+            Self {
+                ..self.becomes(c, Looks { changes, todo, adds, holds, untried: active, free }),
+                #waited: self.#waited.update(c, waiting),
+            }
         } else if ON_ACTIVE == IsLookedAt && waiting != {} {
             any job in waiting {
                 self.next_job(c, todo, changes, if LOCKS { holds | {job} } else { holds })
             }
         } else {
             Self {
-                ..self.inserts(c, todo, changes, holds, first_free(at.0, active)),
+                ..self.inserts(c, todo, changes, holds, free),
                 #needless: self.#needless || waiting != {},
+                #too_high: self.#too_high || free.1 > self.#busiest + 1,
             }
+        }
+    }
+
+    // It tries to lock the row of a job, as the row is now. If the job waits, that is all it needs.
+    // Otherwise it passes the job over.
+    action tries(self, c: Caller, job: Job) -> State {
+        require let Looks { changes, todo, adds, holds, untried, free } = self.caller[c];
+        require job in untried;
+        if self.jobs[job] == Waiting {
+            self.next_job(c, todo, changes, if LOCKS { holds | {job} } else { holds }).has_looked(c)
+        } else {
+            self.becomes(c, Looks { changes, todo, adds, holds, untried: untried - {job}, free },)
+        }
+    }
+
+    // It has passed over all of them.
+    action adds_a_copy(self, c: Caller) -> State {
+        require let Looks { changes, todo, holds, untried, free,.. } = self.caller[c];
+        require untried == {};
+        Self {
+            ..self.inserts(c, todo, changes, holds, free).has_looked(c),
+            #needless: self.#needless || self.#waited[c] != {},
+            #too_high: self.#too_high || free.1 > self.#busiest + self.#ends[c] + 1,
+        }
+    }
+
+    fn has_looked(self, c: Caller) -> State {
+        Self {
+            ..self,
+            #waited: self.#waited.update(c, {}),
+            #ends: self.#ends.update(c, 0),
+        }
+    }
+
+    // How often a worker has given up a job during each look, if it gives up one of these now.
+    fn ends_with(self, torrents: Set<Torrent>) -> Map<Caller, Nat> {
+        {
+            c -> match self.caller[c] {
+                Looks { free,.. } => if free.0 == torrents {
+                    self.#ends[c] + 1
+                } else {
+                    self.#ends[c]
+                },
+                _ => self.#ends[c],
+            } for c: Caller
         }
     }
 
@@ -295,7 +373,7 @@ impl State {
     action roll_back(self, c: Caller) -> State {
         require self.faults < FAULTS && self.caller[c] != Idle && !self.is_blocked(c);
         Self {
-            ..self.lets_go(c, Added).becomes(c, Idle),
+            ..self.lets_go(c, Added).becomes(c, Idle).has_looked(c),
             faults: self.faults + 1,
         }
     }
@@ -310,6 +388,7 @@ impl State {
         Self {
             ..self,
             jobs: self.jobs.update(job, Running { read: {t -> self.changed[t] for t in job.0} }),
+            #waited: {c -> self.#waited[c] - {job} for c: Caller},
             #busiest:
                 if beside.len() + 1 > self.#busiest { beside.len() + 1 } else { self.#busiest },
         }
@@ -318,6 +397,9 @@ impl State {
     // The job ends. In the same transaction it puts back the torrents that it did not do, which then
     // have to be read once more, and asks for their job like everyone else. That is one step here, so
     // nobody may have added the same one just now.
+    //
+    // Whoever has seen the job in a look passes it over, as if it had tried the row by now. That a new
+    // job may have the same name does not matter to it.
     action finish(self, job: Job, left: Set<Torrent>) -> State {
         require job in self.jobs.keys();
         require let Running { read } = self.jobs[job];
@@ -338,6 +420,7 @@ impl State {
         };
         // To itself, it is one that waits.
         let finds_itself = !MARKS_FIRST && first == job;
+        let adds_one = left != {} && !one_waits && !finds_itself;
         Self {
             ..self,
             changed:
@@ -350,13 +433,24 @@ impl State {
                         self.read[t]
                     } for t: Torrent
                 },
-            jobs:
-                if left == {} || one_waits || finds_itself {
-                    others
-                } else {
-                    others.update(next, Waiting)
-                },
+            jobs: if adds_one { others.update(next, Waiting) } else { others },
             give_backs: if left == {} { self.give_backs } else { self.give_backs + 1 },
+            caller:
+                {
+                    c -> match self.caller[c] {
+                        Looks { changes, todo, adds, holds, untried, free } => Looks {
+                            changes,
+                            todo,
+                            adds,
+                            holds,
+                            untried: untried - {job},
+                            free,
+                        },
+                        _ => self.caller[c],
+                    } for c: Caller
+                },
+            #ends: self.ends_with(job.0),
+            #too_high: self.#too_high || adds_one && next.1 > self.#busiest + 1,
         }
     }
 
@@ -368,18 +462,29 @@ impl State {
             ..self,
             failures: self.failures + 1,
             jobs: self.jobs.update(job, Waiting),
+            #ends: self.ends_with(job.0),
+        }
+    }
+
+    action looks(self, c: Caller) -> State {
+        any {
+            any job in self.jobs.keys() {
+                self.tries(c, job)
+            },
+            self.adds_a_copy(c),
         }
     }
 
     action callers_go_on(self) -> State {
-        any c: Caller { self.goes_on(c), self.commit(c), }
+        any c: Caller { self.goes_on(c), self.looks(c), self.commit(c), }
     }
 
     action workers_go_on(self) -> State {
         any job in self.jobs.keys() { self.claim(job), self.finish(job, {}), }
     }
 
-    action next(self) -> State {
+    // All steps if a look is one.
+    action next_at_once(self) -> State {
         any {
             any c: Caller {
                 any torrents in {t for t: Torrent}.subsets() {
@@ -399,6 +504,15 @@ impl State {
         }
     }
 
+    action next(self) -> State {
+        any {
+            self.next_at_once(),
+            any c: Caller {
+                self.looks(c)
+            },
+        }
+    }
+
     // Every change has a job that reads it, or has been read.
     fn every_change_is_read(self) -> Bool {
         all t: Torrent {
@@ -413,14 +527,21 @@ impl State {
         }
     }
 
-    // Nobody adds a copy while a job waits.
+    // Nobody adds a copy if a job waits for as long as the look takes. So each job before the copy ran
+    // at some moment of the look.
     fn no_job_is_needless(self) -> Bool {
         !self.#needless
     }
 
-    // A copy with a high number needs as many workers at once. How often a torrent changes does not
-    // matter.
+    // The number of a copy is as high as the most workers that had such a job at once, and one more. For
+    // each number above that, a worker has to give up such a job within the look, and claim another. How
+    // often a torrent changes does not matter.
     fn a_number_needs_workers(self) -> Bool {
+        !self.#too_high
+    }
+
+    // Too much to ask. See `bug_all_before_a_copy_run_at_once`.
+    fn all_before_a_copy_run_at_once(self) -> Bool {
         all job in self.jobs.keys() {
             job.1 <= self.#busiest + 1
         }
@@ -470,6 +591,7 @@ model ensure_job {
     const FIRST = a;
     const BACKWARDS = {};
     const ON_ACTIVE = IsLookedAt;
+    const LOOKS_AT_ONCE = false;
     const LOCKS = true;
     const MARKS_FIRST = true;
     init = State::init;
@@ -527,6 +649,14 @@ model bug_one_more_job_for_each_change {
     expect = invariant(State::a_number_needs_workers);
 }
 
+// Not a bug of the code, but of an earlier rule. Number 1 runs and number 2 waits when a look begins.
+// One worker ends the first and claims the second. The look passes over both, and adds number 3.
+model bug_all_before_a_copy_run_at_once {
+    ..ensure_job;
+    invariants = [State::all_before_a_copy_run_at_once];
+    expect = invariant(State::all_before_a_copy_run_at_once);
+}
+
 // A worker claims the job after the look, and reads the torrents before the commit.
 model bug_no_lock_on_the_job_that_waits {
     ..ensure_job;
@@ -548,9 +678,21 @@ model bug_no_fixed_order {
     expect = invariant(State::no_deadlock);
 }
 
+// What the driver can do: between two inserts, the code goes through a whole look.
+model a_look_at_once {
+    ..ensure_job;
+    const LOOKS_AT_ONCE = true;
+    next = State::next_at_once;
+}
+
+model a_look_at_once_for_each_torrent {
+    ..a_look_at_once;
+    const SPLITS = true;
+}
+
 // The real code on PostgreSQL. It takes about one step in eight that must be refused.
 test real_ensure_job {
-    model = ensure_job;
+    model = a_look_at_once;
     mode = drive;
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-ensure-job.sh";
@@ -563,13 +705,13 @@ test real_ensure_job {
 
 test real_ensure_job_for_each_torrent {
     ..real_ensure_job;
-    model = a_job_for_each_torrent;
+    model = a_look_at_once_for_each_torrent;
     args = ["calls=3", "give-backs=1", "faults=1", "failures=1", "splits"];
 }
 
 // Go's queue server runs the jobs. It never puts anything back.
 model beside_go {
-    ..ensure_job;
+    ..a_look_at_once;
     const GIVE_BACKS = 0;
 }
 

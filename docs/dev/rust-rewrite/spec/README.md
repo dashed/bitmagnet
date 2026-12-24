@@ -27,6 +27,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
+| `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | **Not if the stop takes too long.** See [below](#the-stages-of-the-crawler) |
 
 ## What CI has to run
 
@@ -51,7 +52,8 @@ states) that no `trace` line names. A pull request that takes a line out, or cha
 warning that shows it.
 
 `campaigns.py drivers` runs as many `test` blocks at once as there are processors. So a driver needs a
-database of its own, and must wait for what it has to see, not for a time.
+database of its own, and must wait for what it has to see, not for a time. It refuses a step that would
+change nothing: otherwise a run can be long and still go nowhere.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
@@ -381,13 +383,17 @@ in the transaction that makes the change:
 1. Insert the job. If the queue takes it, that is all.
 2. Otherwise look at the job and its copies. If one waits, lock its row until the commit. No worker
    can claim it before, so it reads the change.
-3. Otherwise all of them run. Insert the next copy, which has the same payload and a fingerprint of
-   its own, and start at 2 again if someone else was faster.
+3. Otherwise each of them runs, or did so during the look. Insert the next copy, which has the same
+   payload and a fingerprint of its own, and start at 2 again if someone else was faster. After 1,000
+   rounds that is an error, so a call always ends.
 
-`ensure_job.spock` takes these steps one statement at a time, with two transactions that also fail,
-and with jobs that are claimed, end, fail, and put back what they did not do. Each `bug_` model leaves
-out one thing: the look, the lock, the fixed order of the jobs, or settling a job before its own
-transaction asks for the same one again.
+`ensure_job.spock` takes these steps one after the other, with two transactions that also fail, and
+with jobs that are claimed, end, fail, and put back what they did not do. The look is one statement,
+but PostgreSQL reads the queue first and locks the rows afterwards, one by one. So it is several steps
+too, and workers go on in between. Each `bug_` model leaves out one thing: the look, the lock, the
+fixed order of the jobs, or settling a job before its own transaction asks for the same one again.
+`bug_all_before_a_copy_run_at_once` is a rule that asks too much instead. One worker that ends number 1
+and claims number 2 during a look gets the caller to add number 3.
 
 ### Driving the real operation
 
@@ -399,6 +405,9 @@ the migrated database:
   statements. One transaction hands in its jobs in the opposite order.
 - **The jobs** are claimed and settled by the Rust queue, or by Go's real queue server in a process
   of its own (`real_ensure_job_beside_go`). The handler does nothing until a step ends it.
+
+The code is not held inside a look, so the tests use models in which the look is one step. Two cases in
+`tests/ensure_job` hold it there, in a copy of the function that waits after it has read the queue.
 
 After every step the driver reads from PostgreSQL which jobs are active, who has locked their rows,
 which jobs an open transaction has added, and which changes are committed. It knows itself what a job
@@ -862,6 +871,80 @@ time into the watermark file: that costs a read and a commit per page. If deleti
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
 
+## The stages of the crawler
+
+Issue [#38](https://github.com/dashed/bitmagnet/issues/38). The DHT crawler in Rust is a chain of six
+stages. Each has a queue with a limit, and a sender waits for room in it.
+
+```text
+maintenance -> triage -> get-peers -> meta-info -> save-torrent -> scrape -> save-source
+     ^            '------------------------------------------------^  |
+     |                        |                                       |
+     '------ way back --------'---------------------------------------'
+```
+
+| Stage | Queue | Works on | Asks | Waits for |
+| --- | --- | --- | --- | --- |
+| triage | 100 | a batch of up to 1,000, or what came in 20 s | the blocking filter, the database | room at get-peers or scrape, for one hash after the other |
+| get-peers | 100 | 200 hashes at once | one node, up to 4 s | up to 1 s for room on the way back, then room at meta-info |
+| meta-info | 100 | 400 hashes at once | its peers, one after the other, each up to 3 s to connect and 6 s to answer | room at save-torrent |
+| save-torrent | 1,000 | a batch of up to 1,000, or what came in 60 s | the database | room at scrape, for one torrent after the other |
+| scrape | 100 | 200 hashes at once | one node, up to 4 s | as get-peers, then room at save-source |
+| save-source | 1,000 | a batch of up to 1,000, or what came in 60 s | the database | |
+
+The queues and the numbers of hashes at once of triage, get-peers, meta-info and scrape are for a
+scaling factor of 10, the default. **The maintenance** is nine tasks that find nodes and hashes. The
+nodes that get-peers and scrape are told of go back to it over a queue of 1,000. That is the only loop.
+The wait for room there ends after a second, so the loop can't lock up.
+
+**What a stop does.** From then on no node and no peer is asked, and those that are being asked are not
+heard out. Everything else goes on. The maintenance ends first, and the first queue closes. Each stage
+then works off its queue and what it has, and closes the next queue behind it. A hash that a node or a
+peer would have to be asked about is given up and counted, and what they gave before the stop is saved.
+So the database is all that a stop waits for. With every queue full it answers for four batches in a row
+until the crawler ends. At a second for each that is 4 s, of the 15 that the process gives a stop.
+
+If one stage ends early or panics, all others are told to end at once: they drop their queues and what
+they work on, and count it. If the stop is not over 15 of the 20 seconds that the process has, the whole
+crawler is dropped.
+
+The way back makes the pipeline a loop: the maintenance gives the stages hashes, and they give it nodes.
+A stop opens the loop there, as the maintenance does not wait for the stages. All that comes after the
+maintenance is no loop.
+
+`crawler_stages.spock` follows each hash. It is in a queue, being worked on, waiting for room in the
+next queue, or it has left for a reason that a counter has. The steps are what happens to the crawler:
+an answer, a timer, a stop. In between it does all it can. `one_move_at_a_time` checks that the order
+of its own moves makes no difference.
+
+**Three things were wrong with the stop,** and the third still is:
+
+| Model | What happened |
+| --- | --- |
+| `before_a_stop_waited_for_peers` | After a stop, nodes and peers were still asked about every hash that was in the crawler. The last peer of a hash can take minutes to fail |
+| `before_a_torrent_waited_for_a_timer` | Meanwhile, a torrent that a peer gave waited up to a minute for the timer of its batch. The process gives a stop 15 seconds, and then the torrent was lost |
+| `known_bug_a_cut_loses_hashes_silently` | A crawler that is dropped then says nothing about the hashes that it still had |
+
+Go loses all of that at once: it cancels everything when it stops.
+
+### Driving the real stages
+
+The `test` blocks run the real stages, queues and supervisor in memory
+(`bitmagnet-dht-crawler/src/crawler_stages_drive.rs`). The driver plays the nodes, the peers, the
+database and the maintenance, and only a step moves the clock. After each step it waits until no stage
+moves any more. Then it compares who is asked about what, what is saved, and the stages' own counters.
+
+In half of the runs there are 7 hashes and a stop at any time. Few hashes get far there, as every answer
+is as often a failure. In the other half (`busy_crawler`) there are 24, and the stop comes only after
+half of them, so that the queues fill. What needs a certain order, chance finds rarely. So these also have
+tests of their own beside the driver, step by step and without the model: the second fault above, the
+limits, a maintenance that waits for the way back, and a stop with every queue full, at the sizes of the
+real crawler.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
+```
+
 ## Comparing whole jobs with Go
 
 The models say who runs a job and when. What a job writes has no model, because there Go's own code
@@ -960,8 +1043,9 @@ longer needed. The model has two limits to keep in mind:
 - `batch_queue.spock` has two batches over the same four pages, and one batch worker. Its driven runs
   kill the worker between its insert and its settle, not in the middle of a statement.
 - `ensure_job.spock` has two torrents and no time. A job that waits for its next try counts as one that
-  waits, however long that takes. When a job puts torrents back, that and its end are one step. The
-  limit of 100 copies is not in it, `there_is_a_limit_to_the_copies` in `tests/ensure_job` is.
+  waits, however long that takes. When a job puts torrents back, that and its end are one step, with
+  the look in it. The limits of 100 copies and 1,000 rounds are not in the model, but in the cases of
+  `tests/ensure_job`.
 - `queue_worker.spock` has two jobs, two stops, one kill, two errors and one claim that hangs. A pause
   is a step without a length, and the driver measures the real one. The driven programs run one at a
   time. The timed flush, the last flush and the health check are not in it, and the programs are not
@@ -1005,5 +1089,9 @@ longer needed. The model has two limits to keep in mind:
   has three windows of up to two pages, or one window of four. A power cut there leaves up to two
   files that are not listed, and takes back nothing: that is for the Spock model. It assumes that a
   merge ends.
+- `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
+  the driven runs. A hash comes only once, a batch fails or succeeds as a whole, and no stage panics. The
+  nine tasks of the maintenance are one object there, and so are the routing table and the blocking
+  filter, which never fail.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
   made up. It generates no job of more than three torrents, and only short file lists.

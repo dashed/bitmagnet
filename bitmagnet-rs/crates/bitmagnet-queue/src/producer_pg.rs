@@ -403,8 +403,9 @@ where
 /// # Errors
 ///
 /// An invalid job, before the first statement. Or a database error, and then the
-/// caller must roll back: one of them, `53400`, says that a job runs 100 times at
-/// once, which is the limit.
+/// caller must roll back. Two of them come from the function itself: `53400` says
+/// that a job runs 100 times at once, which is the limit, and `QJ001` that
+/// something drops the insert without an error, such as a trigger.
 pub async fn ensure_jobs_after_commit(
     transaction: &mut Transaction<'_, Postgres>,
     jobs: &[QueueJob],

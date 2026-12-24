@@ -11,10 +11,13 @@
 --   1. insert it. If the queue takes it, done
 --   2. otherwise look at it and its copies. If one waits, lock its row until the
 --      transaction ends, so no worker claims it before. Done
---   3. otherwise all of them run. Insert the next copy: the same payload under
---      sha256(queue || payload || '#2'), then '#3' and so on. If someone else was
---      faster, go to 2
+--   3. otherwise each of them runs, or did so during the look. Insert the next
+--      copy: the same payload under sha256(queue || payload || '#2'), then '#3'
+--      and so on. If someone else was faster, go to 2
 -- Returns how many jobs it added.
+--
+-- It always ends: after 100 copies of a job with 53400, and after 1,000 rounds of
+-- 2 and 3 for one job with QJ001. The transaction has failed then.
 --
 -- - A payload comes as the exact text that Go and Rust hash. The stored jsonb is
 --   normalized, and has another hash.
@@ -47,10 +50,12 @@ SET search_path = pg_catalog, pg_temp
 AS $function$
 DECLARE
   max_copies CONSTANT integer := 100;
+  max_rounds CONSTANT integer := 1000;
   job record;
   copies text[];
   next_fingerprint text;
   one_waits boolean;
+  rounds integer;
   added bigint := 0;
 BEGIN
   IF job_payloads IS NULL
@@ -115,8 +120,8 @@ BEGIN
   LOOP
     copies := NULL;
     next_fingerprint := job.fingerprint;
+    rounds := 0;
 
-    -- Each further round means that others have added or ended a job in between.
     LOOP
       INSERT INTO public.queue_jobs
         (
@@ -198,6 +203,20 @@ BEGIN
           'process_torrent job % runs % times at once, which is the limit',
           job.fingerprint, max_copies
           USING ERRCODE = '53400';
+      END IF;
+
+      -- If the insert of the next round is refused too, another transaction has
+      -- added that copy since this look. Contention can't do that 1,000 times in a
+      -- row. So something drops the insert without an error, such as a trigger that
+      -- returns NULL, and the caller must not keep its locks forever.
+      rounds := rounds + 1;
+      IF rounds = max_rounds THEN
+        RAISE EXCEPTION
+          'process_torrent job % is not in the queue after % rounds',
+          job.fingerprint, max_rounds
+          USING
+            ERRCODE = 'QJ001',
+            HINT = 'A trigger on queue_jobs may drop the insert.';
       END IF;
     END LOOP;
   END LOOP;
