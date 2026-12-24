@@ -69,7 +69,7 @@ def page (c : Chunk) (hashes : List InfoHash) : Option (Option Plan × Chunk) :=
   else
     some (some { hashes, priority := if c.request.apisDisabled then 4 else 10 }, { c with
       after := hashes.getLast h
-      -- `saturating_add`: `ofNatClamp` gives the largest `UInt64` for anything above it.
+      -- `add`: `ofNatClamp` gives the largest `UInt64` for anything above it.
       selected := .ofNatClamp (c.selected.toNat + hashes.length)
       ended := c.ended || hashes.length < c.request.pageSize.toNat })
 
