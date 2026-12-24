@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bitmagnet_dht::{
     DhtBootstrapPingProducerConfig, DhtCrawlerMaintenanceConfig, DhtCrawlerMaintenanceConfigError,
-    DhtRuntimeConfig, DhtRuntimeConfigError, DHT_CHANNEL_MAX_CAPACITY,
+    DhtRuntimeConfig, DhtRuntimeConfigError,
 };
 use clap::Parser;
 
@@ -19,7 +19,8 @@ use crate::{
 ///
 /// Order is application behavior: the bootstrap producer traverses this list in
 /// order. Keep this synchronized with `internal/dhtcrawler/config.go`.
-pub const DEFAULT_BOOTSTRAP_NODES: [&str; 6] = [
+#[cfg(test)]
+const DEFAULT_BOOTSTRAP_NODES: [&str; 6] = [
     "router.utorrent.com:6881",
     "router.bittorrent.com:6881",
     "dht.transmissionbt.com:6881",
@@ -42,7 +43,8 @@ const DEFAULT_METAINFO_KEY_MUTEX_SIZE: usize = 1_000;
 
 /// Largest application scaling factor whose `100 * S` discovery route fits
 /// Tokio's bounded-channel limit.
-pub const DHT_CRAWLER_MAX_SCALING_FACTOR: usize = DHT_CHANNEL_MAX_CAPACITY / 100;
+#[cfg(test)]
+const DHT_CRAWLER_MAX_SCALING_FACTOR: usize = bitmagnet_dht::DHT_CHANNEL_MAX_CAPACITY / 100;
 
 /// Complete side-effect-free projection for the observe-only executable.
 #[derive(Clone, Debug, PartialEq, Eq)]

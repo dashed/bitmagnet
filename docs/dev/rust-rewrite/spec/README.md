@@ -34,6 +34,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
+| `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
 | `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the observer. The crawler still has a copy of its own. See [below](#how-a-program-starts-runs-and-ends) |
@@ -117,6 +118,7 @@ In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
+| The books of a crawler stage, for every history | `bitmagnet-stage-ledger` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
@@ -1366,6 +1368,38 @@ every size. It says nothing about the Rust code: that is what the `test` blocks 
 same steps with the real ledger and compare every number. `any_size~DropsUncounted` is the same proof of a
 model with that flaw. `campaigns.py` puts the flaw in, and the proof has to fail at the step that the line
 names.
+
+## The loop that takes every datagram
+
+All that the DHT hears comes through one loop, `DhtConcurrentSupervisor::run`. Until now any reply that
+could not be sent ended it, and with it the program. Who asks has a say in where the reply goes and how
+long it gets: a query from port 0 was enough.
+
+`dht_loop.spock` is the model of that loop. A step is something that happens to it: a query arrives, a
+receive fails or the socket goes, a send ends, time passes, somebody asks for the stop. These hold in all
+of the 149,351 states of `dht`, with 5 queries, room for 2 replies and 2 refusals, and 3 receives that fail
+although the socket is fine:
+
+- Only a socket that is gone ends the loop by itself, and it always does, in a time that is known.
+- After a failed receive the loop waits before it tries again, whatever else happens. It never tries twice
+  in a tick, and never later than it should.
+- A stop ends it at once, also in such a wait.
+- Each query is answered, refused or dropped, and each of these is counted. A reply that fails takes no
+  other with it, and its place is free again.
+- No send goes on after the end.
+
+The first three `bug_` models are what the loop did: it ended at a failed reply, at a failed refusal and at
+one failed receive. The others break one of these rules each. `real_limit` has the numbers of the code, for
+fewer queries: five failures in a row, after waits of 1, 2, 4 and 8 ticks of 100 ms.
+
+The `test` blocks run the real loop (`bitmagnet-dht/src/dht_loop_drive.rs`) with a scripted socket and a
+clock that only a step moves. The driver reads the state from what the loop asks of the socket, from its
+counters and from its free places. The real socket is not in here; the tests in
+`bitmagnet-dht/tests/no_peer_ends_the_loop.rs` have that.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
+```
 
 ## How a program starts, runs and ends
 

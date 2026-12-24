@@ -8,10 +8,10 @@ A proof is about a definition in Lean, not about the code. So the definitions al
 test compares them with the real code. The proof says what the definition does, and the test says that the
 code does the same on the inputs that it tried. Where nothing compares the two, it says so below.
 
-| Rule                    | Definitions and theorems                                                 | Code                                                                                                   | Comparison                                                                                                                    |
-| ----------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
-| The batch planner       | [`Bitmagnet/Queue/BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-queue`: `batch.rs`, and parts of `batch_handler.rs`, `message.rs`                           | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs`                         |
-| A job reads each change | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)       | `ensure_process_torrent_jobs` of migration 38, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
+| Rule                    | Definitions and theorems                                                                                     | Code                                                                                                   | Comparison                                                                                                                    |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| The batch planner       | [`BatchPlan.lean`](Bitmagnet/Queue/BatchPlan.lean), [`BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-batch-plan`. In `bitmagnet-queue`: `batch.rs`, parts of `batch_handler.rs`, `message.rs`    | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs`                         |
+| A job reads each change | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)                                           | `ensure_process_torrent_jobs` of migration 38, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
 
 ## Running it
 
@@ -37,14 +37,15 @@ under its old name shows only in the diff.
 
 ## The batch planner
 
-| Lean                                                             | Rust                                                                             |
-| ---------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `Planner.new`, `selection`, `shouldQuery`, `addPage`, `finalize` | the methods of `BatchPlanner`                                                    |
-| `BatchMessage`, `apisDisabled`                                   | `ProcessTorrentBatchParams`                                                      |
-| `torrentsJob`, `batchJob`                                        | `process_torrent_job`, `process_torrent_batch_job`, and the fields of `QueueJob` |
-| `Planner.fill`, `handle`                                         | the loop and the two checks in `handle_process_torrent_batch_payload_with_clock` |
-| `Table.page`                                                     | `process_torrent_batch_select_page` of migration 31                              |
-| `run`                                                            | the queue, which gives each batch job to the handler                             |
+| Lean                                                             | Rust                                                                                        |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `BatchPlan.Request`, `Plan`, `Chunk` and its functions           | the same names in the crate `bitmagnet-batch-plan`: every decision about a page             |
+| `Planner.new`, `selection`, `shouldQuery`, `addPage`, `finalize` | the methods of `BatchPlanner`, which holds a `Chunk`                                        |
+| `BatchMessage`, `apisDisabled`                                   | `ProcessTorrentBatchParams`                                                                 |
+| `jobFor`, `torrentsJob`, `batchJob`                              | `job_for`, `process_torrent_job`, `process_torrent_batch_job`, and the fields of `QueueJob` |
+| `Planner.fill`, `handle`                                         | the loop and the two checks in `handle_process_torrent_batch_payload_with_clock`            |
+| `Table.page`                                                     | `process_torrent_batch_select_page` of migration 31                                         |
+| `run`                                                            | the queue, which gives each batch job to the handler                                        |
 
 **Proven**, for every page size, chunk size and message, and for every answer of the database unless a line
 says otherwise. _B_ is the page size, _C_ the chunk size, both above 0:

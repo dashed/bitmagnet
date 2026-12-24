@@ -1,13 +1,15 @@
 //! Pure `process_torrent_batch` page-to-job planning.
 //!
-//! PostgreSQL owns candidate selection. This module owns the deterministic
-//! boundary after each ordered page is returned: child job grouping, the
-//! API-disabled priority, chunk overshoot, keyset cursor, and continuation job.
+//! PostgreSQL owns candidate selection. [`Chunk`] decides what follows from each
+//! ordered page: which torrents become one job and at which priority, the chunk
+//! overshoot, the keyset cursor, and whether a continuation is needed. The
+//! planner here only turns these answers into jobs.
 
 use crate::{
     process_torrent_batch_job, process_torrent_job, GoTime, JobError, ProcessTorrentBatchParams,
     ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
 };
+use bitmagnet_batch_plan::{Chunk, Plan, Refused, Request};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
@@ -41,10 +43,8 @@ pub struct BatchSelection {
 
 pub struct BatchPlanner {
     message: ProcessTorrentBatchParams,
+    chunk: Chunk,
     jobs: Vec<QueueJob>,
-    max_info_hash: ProtocolId,
-    chunk_size: u64,
-    done: bool,
     finalized: bool,
 }
 
@@ -52,24 +52,27 @@ impl BatchPlanner {
     #[must_use]
     pub fn new(message: ProcessTorrentBatchParams) -> Self {
         Self {
-            max_info_hash: message.info_hash_greater_than,
+            chunk: Chunk::new(Request {
+                after: *message.info_hash_greater_than.as_bytes(),
+                page_size: message.batch_size,
+                chunk_size: message.chunk_size,
+                apis_disabled: message.apis_disabled(),
+            }),
             message,
             jobs: Vec::new(),
-            chunk_size: 0,
-            done: false,
             finalized: false,
         }
     }
 
     #[must_use]
     pub const fn max_info_hash(&self) -> ProtocolId {
-        self.max_info_hash
+        ProtocolId::from_bytes(self.chunk.after())
     }
 
     #[must_use]
     pub fn selection(&self) -> BatchSelection {
         BatchSelection {
-            after_exclusive: self.max_info_hash,
+            after_exclusive: self.max_info_hash(),
             updated_before: self.message.updated_before.clone(),
             content_types: self.message.content_types.clone(),
             orphans: self.message.orphans,
@@ -80,47 +83,22 @@ impl BatchPlanner {
 
     #[must_use]
     pub const fn should_query(&self) -> bool {
-        !self.done && (self.chunk_size == 0 || self.chunk_size < self.message.chunk_size)
+        self.chunk.wants_a_page()
     }
 
     pub fn add_page(&mut self, info_hashes: &[ProtocolId]) -> Result<(), BatchPlanError> {
         if self.finalized {
             return Err(BatchPlanError::Finalized);
         }
-        if info_hashes.is_empty() {
-            self.done = true;
-            return Ok(());
+        let page = info_hashes.iter().map(|id| *id.as_bytes()).collect();
+        let answer = self
+            .chunk
+            .page(page)
+            .map_err(|Refused| BatchPlanError::InvalidPage)?;
+        if let Some(plan) = &answer.job {
+            self.jobs.push(job_for(plan, &self.message)?);
         }
-        if self.message.batch_size > 0
-            && u64::try_from(info_hashes.len()).unwrap_or(u64::MAX) > self.message.batch_size
-        {
-            return Err(BatchPlanError::InvalidPage);
-        }
-        let mut previous = self.max_info_hash;
-        for info_hash in info_hashes {
-            if *info_hash <= previous {
-                return Err(BatchPlanError::InvalidPage);
-            }
-            previous = *info_hash;
-        }
-
-        let priority = if self.message.apis_disabled() { 4 } else { 10 };
-        self.jobs.push(process_torrent_job(
-            &ProcessTorrentParams {
-                classify_mode: self.message.classify_mode,
-                classifier_workflow: self.message.classifier_workflow.clone(),
-                classifier_flags: self.message.classifier_flags.clone(),
-                info_hashes: info_hashes.to_vec(),
-            },
-            QueueJobOptions::default().with_priority(priority),
-        )?);
-        self.max_info_hash = *info_hashes.last().expect("non-empty page checked above");
-        self.chunk_size = self
-            .chunk_size
-            .saturating_add(u64::try_from(info_hashes.len()).unwrap_or(u64::MAX));
-        if info_hashes.len() < usize::try_from(self.message.batch_size).unwrap_or(usize::MAX) {
-            self.done = true;
-        }
+        self.chunk = answer.next;
         Ok(())
     }
 
@@ -129,9 +107,11 @@ impl BatchPlanner {
             return Err(BatchPlanError::Finalized);
         }
         self.finalized = true;
-        if !self.done {
+        let end = self.chunk.finish();
+        let max_info_hash = ProtocolId::from_bytes(end.after);
+        if !end.done {
             let mut continuation = self.message.clone();
-            continuation.info_hash_greater_than = self.max_info_hash;
+            continuation.info_hash_greater_than = max_info_hash;
             self.jobs.push(process_torrent_batch_job(
                 &continuation,
                 QueueJobOptions::default(),
@@ -139,11 +119,25 @@ impl BatchPlanner {
         }
         Ok(BatchPlan {
             jobs: self.jobs.clone(),
-            max_info_hash: self.max_info_hash,
-            chunk_size: self.chunk_size,
-            done: self.done,
+            max_info_hash,
+            chunk_size: end.selected,
+            done: end.done,
         })
     }
+}
+
+/// The torrents and the priority come from the plan, and the rest from the batch.
+fn job_for(plan: &Plan, batch: &ProcessTorrentBatchParams) -> Result<QueueJob, JobError> {
+    let hashes = plan.hashes().iter().copied();
+    process_torrent_job(
+        &ProcessTorrentParams {
+            classify_mode: batch.classify_mode,
+            classifier_workflow: batch.classifier_workflow.clone(),
+            classifier_flags: batch.classifier_flags.clone(),
+            info_hashes: hashes.map(ProtocolId::from_bytes).collect(),
+        },
+        QueueJobOptions::default().with_priority(plan.priority()),
+    )
 }
 
 #[cfg(test)]
