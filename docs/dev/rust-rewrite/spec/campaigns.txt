@@ -115,10 +115,10 @@ model queue_worker::process_torrent_today                                 invari
 model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
 model same_torrent::one_worker_keeps_one_row                              ok in only 59 states
 model same_torrent::bug_only_rust_deletes_all_others                      invariant State::at_most_one_row
-model same_torrent::only_go_deletes_all_others                            ok in only 117 states
+model same_torrent::only_go_deletes_all_others                            ok
 model same_torrent::both_delete_all_others                                ok
 model same_torrent::known_limit_the_older_answer_can_win                  invariant State::the_row_is_current
-model same_torrent::both_lock_before_reading                              ok in only 93 states
+model same_torrent::both_lock_before_reading                              ok
 model same_torrent::bug_two_workers_that_do_not_compare                   invariant State::at_most_one_row
 model same_torrent::a_changed_torrent_runs_again                          ok
 model same_torrent::bug_a_change_fails_the_run                            invariant State::no_job_fails
@@ -126,7 +126,7 @@ model same_torrent::bug_a_change_ends_the_job                             invari
 model same_torrent::bug_one_of_them_does_not_compare                      invariant State::at_most_one_row
 model same_torrent::bug_nothing_is_ever_written                           invariant State::each_run_has_a_cause
 model same_torrent::driven                                                ok
-model same_torrent::driven_without_a_comparison                           ok in only 237 states
+model same_torrent::driven_without_a_comparison                           ok
 
 model stale_results::stale_results                                        ok
 model stale_results::stopped_before_it_ends                               ok
