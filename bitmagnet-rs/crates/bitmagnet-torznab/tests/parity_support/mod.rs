@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 pub(crate) fn goldens_dir() -> PathBuf {
@@ -9,10 +8,6 @@ pub(crate) fn goldens_dir() -> PathBuf {
 }
 
 pub(crate) fn load_corpus(path: &Path) -> Vec<CorpusQuery> {
-    read_jsonl(path)
-}
-
-pub(crate) fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Vec<T> {
     let text = fs::read_to_string(path).expect("jsonl is readable");
     text.lines()
         .filter(|line| !line.trim().is_empty())

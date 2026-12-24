@@ -48,7 +48,7 @@ use std::future::Future;
 
 use crate::claim::{Claim, Claimed};
 use crate::pg::{ConsumeOutcome, DequeuedJob};
-use crate::{ActiveJobInsertReceipt, QueueJob, QueuePgError, QueueStore};
+use crate::{QueueJob, QueuePgError, QueueStore};
 
 /// Go's claim with the fixed supported-subset admission predicate.
 ///
@@ -284,14 +284,13 @@ pub enum JobVerdict {
     /// ([`ProcessTorrentAdmission::Sole`]), for a job no consumer will
     /// process.
     FailNow(String),
-    /// The job is replaced by these jobs. Each is inserted as
-    /// [`QueueStore::insert_job_idempotent`] inserts it, accepting an active
-    /// fingerprint, but in the claim transaction, which then settles the job
-    /// `processed`. The inserts and the settle commit together or not at all,
-    /// so a crash between them leaves the job to be claimed again and no
-    /// replacement behind. Go has no such verdict; only the queue's only
-    /// consumer gives it ([`ProcessTorrentAdmission::Sole`]), for a job it
-    /// cannot process whole, with one job per torrent.
+    /// The job is replaced by these jobs. The claim transaction settles the job
+    /// `processed`, and then makes sure that each of them runs
+    /// ([`ensure_jobs_after_commit`](crate::ensure_jobs_after_commit)): one that
+    /// waits already does, and one that runs now, or is the job itself, does not.
+    /// All of it commits together or not at all, so a crash leaves the job to be
+    /// claimed again and no replacement behind. Any admission may use it. Go has
+    /// no such verdict.
     Split(Vec<QueueJob>),
     /// The handler cannot reproduce Go for this job and has caused no side
     /// effect. Roll back the claim and leave the row to another worker.
@@ -305,12 +304,9 @@ pub enum AdmittedConsumeOutcome {
     Settled(ConsumeOutcome),
     /// The handler abstained; the row was left untouched and unlocked.
     Abstained { job: DequeuedJob, reason: String },
-    /// The handler split the job ([`JobVerdict::Split`]): its replacements
-    /// were inserted, one receipt each in order, and it settled `processed`.
-    Split {
-        job: DequeuedJob,
-        children: Vec<ActiveJobInsertReceipt>,
-    },
+    /// The handler split the job into `children` others ([`JobVerdict::Split`]),
+    /// and it settled `processed`.
+    Split { job: DequeuedJob, children: usize },
 }
 
 impl QueueStore {
