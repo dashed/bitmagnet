@@ -74,6 +74,7 @@ struct Setup {
     items: usize,
     rescrape: BTreeSet<usize>,
     known: BTreeSet<usize>,
+    blocked: BTreeSet<usize>,
     queue: NonZeroUsize,
     /// For the stages that save. The model has one size for all queues.
     save_queue: Option<NonZeroUsize>,
@@ -92,6 +93,7 @@ impl Setup {
             items: 0,
             rescrape: BTreeSet::new(),
             known: BTreeSet::new(),
+            blocked: BTreeSet::new(),
             queue: NonZeroUsize::MIN,
             save_queue: None,
             back: NonZeroUsize::MIN,
@@ -109,6 +111,7 @@ impl Setup {
                 "items" => setup.items = number(),
                 "rescrape" => setup.rescrape = several(),
                 "known" => setup.known = several(),
+                "blocked" => setup.blocked = several(),
                 "queue" => setup.queue = NonZeroUsize::new(number()).unwrap(),
                 "save_queue" => setup.save_queue = NonZeroUsize::new(number()),
                 "back" => setup.back = NonZeroUsize::new(number()).unwrap(),
@@ -243,6 +246,7 @@ fn failed(what: &str) -> AnyError {
 #[derive(Clone)]
 struct Database {
     items: BTreeMap<Id20, usize>,
+    blocked: BTreeSet<usize>,
     lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, AnyError>>,
     torrent_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
     source_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
@@ -253,7 +257,10 @@ struct Database {
 #[async_trait::async_trait]
 impl DhtInfoHashBlockFilter for Database {
     async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, AnyError> {
-        Ok(info_hashes.to_vec())
+        let is_blocked = |hash: &Id20| self.blocked.contains(&self.items[hash]);
+        Ok((info_hashes.iter().copied())
+            .filter(|hash| !is_blocked(hash))
+            .collect())
     }
 }
 
@@ -389,6 +396,7 @@ impl Crawler {
         let items: BTreeMap<_, _> = (0..setup.items).map(|item| (hash(item), item)).collect();
         let database = Database {
             items: items.clone(),
+            blocked: setup.blocked.clone(),
             lookups: Desk::default(),
             torrent_writes: Desk::default(),
             source_writes: Desk::default(),
@@ -1017,6 +1025,7 @@ impl Crawler {
             ]),
             "ended": [
                 ["IsKnown", triage.discarded],
+                ["IsBlocked", triage.filter_suppressed],
                 ["NotLookedUp", triage.lookup_failure_dropped],
                 ["NoNode", get_peers.queries_failed],
                 ["NoPeers", get_peers.responses_without_peers],
@@ -1028,6 +1037,12 @@ impl Crawler {
                 ["SourceSaved", source.sources_persisted],
                 ["SourceRefused", source.writer_rejected_sources],
                 ["SourceUnheard", source.writer_outcome_unknown_sources],
+            ],
+            "routed": [
+                ["New", triage.get_peers_queued],
+                ["Scraped", triage.scrape_queued],
+                ["Known", triage.discarded],
+                ["Blocked", triage.filter_suppressed],
             ],
             "saved": torrent.projected_persisted,
             "torrents": *self.database.torrents.lock().unwrap(),

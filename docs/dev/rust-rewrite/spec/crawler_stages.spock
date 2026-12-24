@@ -1277,9 +1277,10 @@ model bug_maintenance_waits_for_the_way_back {
 // state.
 model driven {
     ..room_for_one;
-    const ITEMS = 7;
+    const ITEMS = 8;
     const RESCRAPE = {5};
     const KNOWN = {6};
+    const BLOCKED = {7};
     view = State::is_only_for_tests;
 }
 
@@ -1295,6 +1296,7 @@ model busy {
     const ITEMS = 24;
     const RESCRAPE = {4, 9, 14, 19};
     const KNOWN = {7, 17};
+    const BLOCKED = {12, 21};
     next = State::is_busy;
 }
 
@@ -1313,9 +1315,10 @@ test real_crawler {
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-crawler-stages.sh";
     args = [
-        "items=7",
+        "items=8",
         "rescrape=5",
         "known=6",
+        "blocked=7",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1333,9 +1336,10 @@ test real_crawler_with_room_for_two {
     ..real_crawler;
     model = driven_with_room_for_two;
     args = [
-        "items=7",
+        "items=8",
         "rescrape=5",
         "known=6",
+        "blocked=7",
         "queue=1",
         "back=1",
         "inflight=2",
@@ -1353,6 +1357,7 @@ test busy_crawler {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1370,6 +1375,7 @@ test busy_crawler_with_room_for_two {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=2",
@@ -1382,9 +1388,10 @@ test busy_crawler_with_room_for_two {
 test bug_refuses_everything {
     ..real_crawler;
     args = [
-        "items=7",
+        "items=8",
         "rescrape=5",
         "known=6",
+        "blocked=7",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1398,9 +1405,10 @@ test bug_refuses_everything {
 test bug_knows_everything {
     ..real_crawler;
     args = [
-        "items=7",
+        "items=8",
         "rescrape=5",
         "known=6",
+        "blocked=7",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1417,6 +1425,7 @@ test bug_works_on_one_too_many {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1434,6 +1443,7 @@ test before_the_real_crawler_asked_on_after_a_stop {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1450,6 +1460,7 @@ test bug_the_real_maintenance_waits_for_the_way_back {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1467,6 +1478,7 @@ test before_the_real_crawler_was_dropped {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1484,6 +1496,7 @@ test before_the_real_crawler_waited_for_a_signal {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",
