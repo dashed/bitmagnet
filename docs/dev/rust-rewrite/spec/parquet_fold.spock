@@ -1,0 +1,238 @@
+// How `bitmagnet-parquet fold` works off the segments that seals leave.
+//
+// Code: bitmagnet-parquet, src/seal.rs, `run_fold` and `next_to_fold`. The test
+// `folding_leaves_at_most_one_segment` tries `next_to_fold` with every short list of sizes, and
+// the histories in tests/publish_pg have the real program do it.
+//
+// The kernel kills a fold that needs more memory than there is, and what it had done is lost.
+// Seals go on, so if the next fold takes everything too, it needs even more.
+//
+// A seal makes a segment of tier 0. `fold --tier N` makes segments of tier N + 1 out of those of
+// tier N. The version of the tool before this one refuses to do that if one of another tier lies
+// between them. Whoever goes back to it has to find a tree that it can go on with, so the tiers
+// must never grow from old to new. `merge-base` takes segments of every tier.
+
+// How many segments are sealed.
+const SEALS: Nat;
+// What a segment can have.
+const SIZES: Set<Nat>;
+// The tiers that are folded.
+const TIERS: Set<Nat>;
+// What a fold takes at most, all inputs together.
+const MOST: Nat;
+// A fold with more than this is killed.
+const MEMORY: Nat;
+// How many folds are killed for another reason.
+const KILLS: Nat;
+
+type Design =
+// What the code does: the oldest that fit, one group after another. One that is too large to go
+// with the next one gets the next tier, and is not written again.
+    | TakesWhatFits
+    // The same, but it leaves such a one as it is, and goes on after it.
+    | SkipsALargeOne
+    // Before: all in one.
+    | TakesAll
+    // The oldest ones, and nothing if these do not fit.
+    | StopsAtALargeOne
+
+const DESIGN: Design;
+
+struct Segment {
+    size: Nat,
+    tier: Nat,
+}
+
+struct State {
+    // Oldest first.
+    segments: Seq<Segment>,
+    sealed: 0..=SEALS,
+    kills: 0..=KILLS,
+}
+
+fn size_of(segments: Seq<Segment>) -> Nat {
+    segments.fold(0, fn(sum, segment) { sum + segment.size })
+}
+
+impl State {
+    action init() -> State {
+        State { segments: [], sealed: 0, kills: 0 }
+    }
+
+    action seal(self, size: Nat) -> State {
+        require self.sealed < SEALS && size in SIZES;
+        Self {
+            ..self,
+            segments: self.segments.push(Segment { size, tier: 0 }),
+            sealed: self.sealed + 1,
+        }
+    }
+
+    // `count` segments of this tier, from `at` on.
+    fn is_group(self, tier: Nat, at: Int, count: Int) -> Bool {
+        at + count <= self.segments.len()
+        && !self.segments.slice(at, at + count).any(fn(segment) { segment.tier != tier })
+    }
+
+    fn fits(self, tier: Nat, at: Int, count: Int) -> Bool {
+        self.is_group(tier, at, count) && size_of(self.segments.slice(at, at + count)) <= MOST
+    }
+
+    // Where two of this tier are next to each other.
+    fn pairs(self, tier: Nat) -> Set<Int> {
+        {at for at in 0..self.segments.len() if self.is_group(tier, at, 2)}
+    }
+
+    // The most that fit from there on. One alone always does, as it is not written again.
+    fn most_from(self, tier: Nat, at: Int) -> Int {
+        {count for count in 1..=self.segments.len() if count == 1 || self.fits(tier, at, count)}
+            .max()
+    }
+
+    fn all_of(self, tier: Nat) -> Set<Int> {
+        {at for at in 0..self.segments.len() if self.is_group(tier, at, 1)}
+    }
+
+    // Where the group begins, and how many it has. None if there is nothing to do.
+    fn group(self, tier: Nat) -> Option<(Int, Int)> {
+        let pairs = self.pairs(tier);
+        let fitting = {at for at in pairs if self.fits(tier, at, 2)};
+        if pairs == {} {
+            None
+        } else {
+            match DESIGN {
+                TakesWhatFits => Some((pairs.min(), self.most_from(tier, pairs.min()))),
+                TakesAll => Some((pairs.min(), self.all_of(tier).len())),
+                StopsAtALargeOne => if self.fits(tier, pairs.min(), 2) {
+                    Some((pairs.min(), self.most_from(tier, pairs.min())))
+                } else {
+                    None
+                },
+                SkipsALargeOne => if fitting == {} {
+                    None
+                } else {
+                    Some((fitting.min(), self.most_from(tier, fitting.min())))
+                },
+            }
+        }
+    }
+
+    fn memory_for(self, at: Int, count: Int) -> Nat {
+        if count == 1 { 0 } else { size_of(self.segments.slice(at, at + count)) }
+    }
+
+    action fold(self, tier: Nat) -> State {
+        require tier in TIERS && self.group(tier) != None;
+        let (at, count) = match self.group(tier) {
+            Some(group) => group,
+            None => (0, 0),
+        };
+        let inputs = self.segments.slice(at, at + count);
+        if self.memory_for(at, count) > MEMORY {
+            self
+        } else {
+            let output = Segment { size: size_of(inputs), tier: tier + 1 };
+            let after = self.segments.slice(at + count, self.segments.len());
+            Self {
+                ..self,
+                segments: self.segments.slice(0, at).push(output) ++ after,
+            }
+        }
+    }
+
+    // What the folds before this one did stays.
+    action kill(self) -> State {
+        require self.kills < KILLS && self.has_work();
+        Self {
+            ..self,
+            kills: self.kills + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any size in SIZES {
+                self.seal(size)
+            },
+            any tier in TIERS {
+                self.fold(tier)
+            },
+            self.kill(),
+        }
+    }
+
+    fn has_work(self) -> Bool {
+        TIERS.any(fn(tier) { self.pairs(tier) != {} })
+    }
+
+    fn has_enough_memory(self) -> Bool {
+        !TIERS.any(
+            fn(tier) {
+                match self.group(tier) {
+                    None => false,
+                    Some((at, count)) => self.memory_for(at, count) > MEMORY,
+                }
+            },
+        )
+    }
+
+    // The version before this one can go on.
+    fn tiers_never_grow(self) -> Bool {
+        !(1..self.segments.len()).any(
+            fn(at) { self.segments[at - 1].tier < self.segments[at].tier },
+        )
+    }
+
+    // A segment that is too large does not climb with each round.
+    fn no_tier_is_too_high(self) -> Bool {
+        !self.segments.any(fn(segment) { segment.tier > TIERS.max() + 1 })
+    }
+
+    // Some time, at most one of each tier is left.
+    fn the_backlog_shrinks() -> Temporal {
+        leads_to(fn(s: State) { s.has_work() }, fn(s: State) { !s.has_work() })
+    }
+}
+
+model backlog {
+    const SEALS = 5;
+    const SIZES = {1, 2, 5};
+    const TIERS = {0, 1};
+    const MOST = 4;
+    const MEMORY = 6;
+    const KILLS = 2;
+    const DESIGN = TakesWhatFits;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::has_enough_memory,
+        State::tiers_never_grow,
+        State::no_tier_is_too_high,
+    ];
+    properties = [State::the_backlog_shrinks];
+    fairness = [
+        weakly_fair(fn(s: State) { s.fold(0) }),
+        weakly_fair(fn(s: State) { s.fold(1) }),
+    ];
+    deadlock = false;
+}
+
+model before_all_at_once {
+    ..backlog;
+    const DESIGN = TakesAll;
+    invariants = [];
+    expect = property(State::the_backlog_shrinks);
+}
+
+model bug_stops_at_a_large_one {
+    ..backlog;
+    const DESIGN = StopsAtALargeOne;
+    expect = property(State::the_backlog_shrinks);
+}
+
+model bug_skips_a_large_one {
+    ..backlog;
+    const DESIGN = SkipsALargeOne;
+    properties = [];
+    expect = invariant(State::tiers_never_grow);
+}

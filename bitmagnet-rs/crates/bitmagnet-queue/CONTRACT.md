@@ -27,12 +27,6 @@ program, its mirror and its consumer are gone. What is left of it:
   and revoke `PUBLIC` execution. No Rust program calls them. The PostgreSQL gate
   calls them directly, and proves that such a role can write neither queue nor any
   cursor by itself, and cannot settle a live job.
-- The DHT crawler's classifier target `shadow`, which writes a byte-identical
-  Go-default payload to `process_torrent_shadow`. Nothing takes those jobs. The
-  crawler's atomic writer uses a plain queue insert, so an active fingerprint
-  conflict rolls back the surrounding torrent transaction. The target must stay
-  off until some program owns the queue and its admission, capacity and collision
-  policy.
 
 Rust deliberately uses PostgreSQL `clock_timestamp()` for eligibility,
 deadline, settlement, and retry scheduling instead of binding the application
@@ -63,14 +57,14 @@ Planning the returned ordered hashes into child and continuation queue jobs is
 byte/fingerprint-gated against Go. Callers materialize each logical job's
 absolute `run_after` when the job is planned; one application-clock
 `created_at` is shared by the atomic multi-row insert, matching GORM
-slice-create behavior. The capability issues one INSERT. Since migration 37 it
-skips a planned job whose fingerprint is already active, pending or retry, leaves
-that row as it is, inserts the siblings, and returns how many rows it inserted.
-This differs from Go on purpose: there, and up to migration 36 here, one active
-job fails the whole INSERT with SQLSTATE 23505, which can keep the rest of a
-batch out of the queue (`docs/dev/rust-rewrite/spec/batch_queue.spock`). A
-processed or failed row does not block the same fingerprint from being queued
-again. The general strict producer still fails on a collision. It remains
+slice-create behavior. Since migration 39 the capability passes all pages to
+`ensure_process_torrent_jobs` in one call. A page that has a waiting job gets
+none, and that row stays as it is. A page whose jobs all run gets one more, since
+a running job may have read its torrents before this batch asked. The job for the
+next chunk is skipped if it is active. The return value is the number of rows
+added. Go's batch handler does the same with the same function
+(`docs/dev/rust-rewrite/spec/batch_queue.spock`). A processed or failed row does
+not block the same fingerprint from being queued again. The general strict producer still fails on a collision. It remains
 available for non-batch callers and tests, but the batch handler uses only the
 fixed capability.
 
@@ -117,18 +111,6 @@ cancels work at its deadline. If a child committed first, it survives both
 independently, and the next run skips the jobs that are still active. After a
 timeout the parent settles to retry. The loop's test of this boundary uses the
 general strict producer, whose retry fails with SQLSTATE 23505.
-
-The PostgreSQL cleanup primitive now preserves Go's one-pass terminal-row
-predicate exactly: only `processed`/`failed` rows with
-`ran_at + archival_duration < cutoff` are deleted, null `ran_at` values survive,
-and the affected-row count is returned. Periodic immediate-then-10-minute
-scheduling is implemented as an unactivated, shutdown-aware loop: each attempt
-starts immediately or ten minutes after the preceding attempt finishes, and a
-database error is logged without ending the loop. Go remains the sole live
-global cleanup owner until an explicit ownership handoff. Shutdown interrupts
-the wait but drains an already-started sweep; SQLx future drop does not prove a
-server-side PostgreSQL cancellation, so the loop never returns while its DELETE
-may still be completing.
 
 Migration 33 bounds the batch worker's async queue-depth snapshot behind a
 no-argument `SECURITY DEFINER` capability. It hardcodes both the selected queue
@@ -197,24 +179,83 @@ consumer: Go's claim, bounded by `priority <= $2`, with no payload predicate,
 so it takes every due row in Go's order on `queue_jobs_claim_idx`. Its handler
 may return `JobVerdict::FailNow`, which settles the row `failed` with its
 text whatever retries it has left; the claim's retry increment still applies.
-It may also return `JobVerdict::Split(jobs)`: each job is inserted with
-`insert_job_idempotent`'s statement (`insert_job_idempotent_with_executor`),
-an active-fingerprint conflict accepted, on the claim transaction, which then
-settles the row `processed` (`AdmittedConsumeOutcome::Split`, one receipt per
-job). The inserts and the settle commit together, so a crash between them
-leaves the row to be claimed again and no job behind; a failed insert is a
-database error and rolls the claim back. Go has neither verdict, and no other
+It may also return `JobVerdict::Split(jobs)`: the claim transaction settles the
+row `processed`, and then makes sure of each job (`ensure_jobs_after_commit`,
+below). All of it commits together (`AdmittedConsumeOutcome::Split`), so a crash
+in between leaves the row to be claimed again and no job behind; a failed insert
+is a database error and rolls the claim back. Go has neither verdict, and no other
 admission's worker returns them. The processor's Milestone 14 says when the
 worker uses them.
 
+## Making sure that a job runs
+
+The queue takes no second active job with the same fingerprint. An insert that skips the
+conflict, as Go's `ON CONFLICT DO NOTHING` and `insert_job_idempotent`, is not enough for
+whoever has changed a torrent: the active job may be running, and have read the torrent
+before. `ensure_jobs_after_commit(transaction, jobs)` is for them. After the commit, a job
+reads the torrents of each of `jobs`:
+
+- a job that waits is locked until the commit, so no worker claims it before
+- beside a job that runs, it adds a copy. That has the same payload and a fingerprint of its
+  own, `hex(sha256(queue || payload || "#2"))`, then `"#3"`, up to 100. It is the only thing
+  that makes copies, and every other producer insists on `hex(sha256(queue || payload))`.
+  Nobody who claims a job, in Go or here, compares its fingerprint with its payload.
+
+The rule is one function in PostgreSQL, `ensure_process_torrent_jobs` of migration 38, which
+Go and the functions of the batch queue can call too. It is only for the queue
+`process_torrent`, and takes the payload as text, since the fingerprint comes from the text. It
+runs with the rights of its caller, who needs `SELECT`, `INSERT` and `UPDATE` on at least one
+column of `queue_jobs`. Everyone may execute it.
+
+`QueueStore::ensure_jobs(jobs)` does the same in a transaction of its own, for changes that
+are committed.
+
+How many copies there can be depends on the workers, and not on how often a torrent changes, as a
+copy that waits serves every later change. The function looks at the job and its copies in one
+statement, which reads the queue first and then locks the rows one by one, while workers go on. It
+adds a copy only if each of them ran at some moment of that statement. If N workers run the same
+torrents at once, the next number is at most N + 1. Each number above that needs a job to end and
+another one to be claimed within the statement (`State::a_number_needs_workers` in the model): one
+worker that ends number 1 and claims number 2 just then gets the caller to add number 3.
+
+So the 100 copies are used up only if the jobs that run together and those that are claimed during
+one look are 100 in all. That takes about as many workers that run the same torrents, each on a
+connection of its own, or a look that takes very long. If it ever happens, the function raises
+`53400` with the fingerprint of the job, and the caller's transaction fails with all that it wants
+to write. Then look for claims that hang: sessions that stay `idle in transaction` with a lock on
+the rows of `queue_jobs` that have this payload.
+
+A call always ends. If others keep adding the copy that it is about to add, it looks again, and
+after 1,000 such rounds for one job it raises `QJ001`. Contention does not get there. A trigger on
+`queue_jobs` that drops the insert without an error does.
+
+What it does not promise: when the job runs, since a job that has failed waits for its next
+try, and that only one job has a torrent. If number 1 has ended while a copy waits, the next
+caller adds number 1 once more, which costs a run and nothing else.
+
+Two transactions can still deadlock. An insert also waits for a worker that has settled the same
+job and has not committed yet. So a worker that has settled B and asks for A, and a call for A and
+B that has added A, wait for each other. The settle comes before the worker's call, and no order of
+the jobs prevents that. It takes two payloads that share torrents, one of them split into the other.
+PostgreSQL ends one of the two with `40P01`, and that transaction has to be tried again as a whole.
+The crawler, in Go and in Rust, and Go's importer do so.
+
+A transaction that has claimed one of the jobs itself must not call it, as the queue can't
+tell its own lock from none. `Ran` therefore gives out the transaction of a claim only after
+the job is settled in it. A claim on another connection counts as a job that runs.
+
+The model is `docs/dev/rust-rewrite/spec/ensure_job.spock`. `tests/ensure_job` checks each
+sentence above on PostgreSQL, and drives the code through the steps of the model with this
+queue or Go's as the one that runs the jobs.
+
 Still outstanding before Go queue retirement: guarded single-consumer deployment
 wiring for the batch image, bounded multi-worker orchestration for queues that
-require concurrency greater than one, terminal-row cleanup ownership handoff, and
-deployment metrics plumbing.
+require concurrency greater than one, and deployment metrics plumbing. Go still
+[cleans up](#cleaning-up-finished-jobs).
 
 ## The worker loop
 
-`worker::work` decides when a worker claims, waits, flushes and stops. A queue
+`worker::work` decides when a worker claims, waits, flushes, cleans up and stops. A queue
 supplies what differs, as a `QueueWork`: which job to claim, what the handler does
 with it, whether a refused job is remembered, and what there is to flush. The batch
 worker runs on it. The `process_torrent` worker still has a loop of its own
@@ -240,3 +281,77 @@ worker runs on it. The `process_torrent` worker still has a loop of its own
 
 A claim that the database never answers still hangs until a stop. The batch worker
 has no health check that would show it.
+
+## Cleaning up finished jobs
+
+A finished job stays for its `archival_duration`, and is then deleted. One cleaner does that for all
+queues. Go's queue server has always done so, whatever queues it is given. A Rust worker does it if
+its program passes a `Cleanup` to `worker::work`: the batch worker does with `--cleanup`
+(`BITMAGNET_QUEUE_CLEANUP=true`), which is off by default. The program decides nothing else.
+
+**Which jobs.** `processed` and `failed` ones whose time is up: `now() - ran_at > archival_duration`,
+with PostgreSQL's clock. At the exact moment a job stays. One without a `ran_at`, which was finished by
+hand, counts from the later of `run_after` and `created_at`. A job that somebody has locked is left
+for a later sweep. Go has the same rule in a statement of its own.
+
+**Who still needs one.** No worker. They claim `pending` and `retry` jobs only, and only those keep a
+second job with the same fingerprint out. So a worker that did not hear whether its job was settled
+loses nothing here: the job is either waiting, and stays, or finished. Finished jobs are read by the
+queue's pages and metrics, and by `bitmagnet-writeset-replay`, which can go back as far as they are
+kept.
+
+**Who may.** Rust's rule is in `public.queue_delete_overdue_jobs()`, which takes no arguments and
+deletes at most 1,000 jobs. So the worker's role needs `EXECUTE` on it, and no `DELETE`. The tests run
+it with the rights in `testdata/roles/process_torrent_batch.sql`.
+
+**When.** A sweep starts with the worker, and then ten minutes after the last one has ended. It deletes
+batch after batch, each in a transaction of its own, until one is not full. Between two batches the
+worker takes a job, if there is one. An idle worker sweeps in its pause. A long job makes a sweep
+wait, for up to the job timeout.
+
+**What goes wrong.** A batch may take half of the shutdown grace, and at least a second. If it fails or
+takes longer, the next sweep is ten minutes later. Nothing has to be repaired, also if it is unknown
+whether a batch was committed: the next sweep finds what is left. A stop drops the batch. The worker
+does not wait for it, and PostgreSQL rolls it back.
+
+**What shows it.**
+
+| Metric | |
+| --- | --- |
+| `bitmagnet_queue_cleanup_last_success_timestamp_seconds` | When a sweep last got through, also if there was nothing to delete. 0 until one has. Go has it too |
+| `bitmagnet_queue_cleanup_oldest_overdue_seconds` | By how much the most overdue job was late when that sweep deleted it. Up to ten minutes is normal |
+| `bitmagnet_queue_cleanup_deleted_jobs_total` | |
+| `bitmagnet_queue_cleanup_failures_total{outcome}` | Batches that were `rolled_back`, that `timed_out`, or whose outcome is `unknown` |
+
+The first one is what to alert on: no success for half an hour means that nobody cleans up. It has to
+cover a series that is missing or 0 as well.
+
+**If `timed_out` goes up every ten minutes**, the worker may well clean up, but the table is too large for
+one look, or PostgreSQL is too slow. The last batch of a sweep looks through all of `queue_jobs`, as no
+index fits a rule in which each job has its own duration. With 2 million finished jobs (580 MB, in
+memory) that took 2.3 to 3.5 s on a busy machine, and the limit is 10 s with the default grace. Beyond
+it, full batches still go, some sweeps later than they should, but no sweep gets through and
+`last_success` stays where it was. Raise `--shutdown-grace-seconds`, or delete finished jobs by hand.
+There is no index for this because it would cost every settle a write, and it is far off: a job has up
+to 100 torrents by default, so 2 million jobs are up to 200 million torrents within the 7 days.
+
+### From Go to Rust, and back
+
+Go stays the cleaner until a Rust worker is deployed that has the setting on. **While that worker is not
+running, nobody cleans up.** Two cleaners at once do no harm, as each leaves what the other has. So
+turn the next one on first, and the last one off once the next one has swept:
+
+1. Apply the migration `queue_delete_overdue_jobs`, and give the worker's role `EXECUTE` on the function.
+2. Start the worker with the setting on. Go still cleans up.
+3. Wait until the worker's `last_success` is over 0 and has moved on once more, ten minutes later. An
+   image without this setting never gets there. **If `failures_total` went up meanwhile, leave Go's on**,
+   above all with `timed_out`: a batch of Go's may take a minute, so it gets through a larger table than
+   Rust's does with the default grace.
+4. Turn Go's queue server off. It has no setting for the cleanup alone, so its queues must have moved
+   before.
+
+The way back is the same: start Go's queue server, wait until its `last_success` is over 0, and then
+turn the setting off. A Go image from before this metric does not show it. Its first sweep is at the
+start.
+
+`docs/dev/rust-rewrite/spec/queue_cleanup.spock` is the model of this, and drives both real cleaners.

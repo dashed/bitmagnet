@@ -6,7 +6,8 @@
 // has the parts that this leaves out: splitting, refused hints, a retry job that is published late.
 //
 // Code: bitmagnet-processor writer_plan.rs (persist_writer_plan), persist.rs
-// (refuse_changed_targets), worker.rs, and bitmagnet-blocking (delete, flush_locked, versions.rs).
+// (persist_write_set), rerun.rs, worker.rs, and bitmagnet-blocking (delete, flush_locked,
+// versions.rs).
 
 type Torrent;
 
@@ -25,7 +26,8 @@ const FLUSH: Flush;
 // A torrent to delete is work, whatever its neighbours do. Go deletes it only beside one that it
 // classifies.
 const DELETES_ALONE: Bool;
-// The write refuses to delete a torrent that was written since the job read it.
+// The worker leaves alone a torrent that was written since the job read it, and puts it back into
+// the queue.
 const RECHECKS: Bool;
 
 // Banned: the classifier deletes it. Plain: it is classified. Broken: TMDB fails it, every time.
@@ -64,6 +66,8 @@ struct State {
     read: Map<Torrent, Kind>,
     // The torrents that were written since.
     touched: Set<Torrent>,
+    // Those for which a new job takes the place of the one that it is about to settle.
+    again: Set<Torrent>,
     classified: Set<Torrent>,
     // The torrents that failed jobs name.
     failed: Set<Torrent>,
@@ -96,6 +100,7 @@ impl State {
             claimed: {},
             read: {},
             touched: {},
+            again: {},
             classified: {},
             failed: {},
             audited: {},
@@ -135,14 +140,14 @@ impl State {
     }
 
     // Someone else writes a torrent: the same again, another one, or none. An import can bring back
-    // one that is gone, also when its hash is in the filter already. Left out: a change to a torrent
-    // that a job is classifying (#48).
+    // one that is gone, also when its hash is in the filter already. Left out: a torrent that the job
+    // did not find, or that TMDB fails, and a change after the write (stale_results.spock).
     action change(self, t: Torrent, kind: Kind) -> State {
         require self.changes < CHANGES && kind != Broken;
         require self.torrent[t] != Gone || kind != Gone;
         require match self.worker {
             Idle => true,
-            Reading => t in self.claimed && self.read[t] == Banned,
+            Reading => t in self.claimed && self.read[t] in {Banned, Plain},
             Settling => false,
         };
         let is_read = self.worker == Reading;
@@ -154,7 +159,12 @@ impl State {
             audited: if kind == Gone { self.audited | {t} } else { self.audited },
             stale: if kind == Gone { self.stale - {t} } else { self.stale | (self.buffer & {t}) },
             changes: self.changes + 1,
-            wanted: if is_read { self.wanted } else { self.wanted - {t} },
+            wanted:
+                if is_read && (kind != Gone || self.read[t] == Banned) {
+                    self.wanted
+                } else {
+                    self.wanted - {t}
+                },
         }
     }
 
@@ -175,8 +185,9 @@ impl State {
         self.was(Plain) != {} || (DELETES_ALONE && self.was(Banned) != {})
     }
 
-    fn is_refused(self) -> Bool {
-        RECHECKS && self.there(self.was(Banned)) & self.touched != {}
+    // What the worker does not write, because it has changed. What is gone needs nothing.
+    fn put_back(self) -> Set<Torrent> {
+        if RECHECKS { self.there(self.was(Banned) | self.was(Plain)) & self.touched } else { {} }
     }
 
     // The torrents that failed go into a job of their own, before anything else is written. If
@@ -200,6 +211,7 @@ impl State {
             claimed: {},
             read: {},
             touched: {},
+            again: {},
         }
     }
 
@@ -236,8 +248,6 @@ impl State {
                 read: {},
                 touched: {},
             }
-        } else if self.is_refused() {
-            self.publish_failures().retry_or_fail()
         } else {
             self.publish_failures().delete_and_classify()
         }
@@ -245,7 +255,7 @@ impl State {
 
     // The worker's memory has the torrents to delete, as the job read them.
     fn hand_over(self) -> State {
-        let banned = self.was(Banned);
+        let banned = self.was(Banned) - self.put_back();
         Self {
             ..self,
             buffer: self.buffer | banned,
@@ -289,29 +299,26 @@ impl State {
     }
 
     fn delete_and_classify(self) -> State {
-        let banned = self.was(Banned);
+        let again = self.put_back();
+        let banned = self.was(Banned) - again;
         let handed_over = self.hand_over();
         let flushed = if FLUSHES && banned != {} { handed_over.flushed() } else { handed_over };
         // The job deletes its torrents too. After a flush there is nothing left to delete.
         let deleted = flushed.delete(flushed.there(banned));
-        if deleted.there(self.was(Plain)) != self.was(Plain) {
-            // A torrent that the flush has just deleted can't be classified.
-            deleted.retry_or_fail()
-        } else {
-            Self {
-                ..deleted,
-                worker: Settling,
-                read: {},
-                touched: {},
-                classified: deleted.classified | self.was(Plain),
-            }
+        Self {
+            ..deleted,
+            worker: Settling,
+            read: {},
+            touched: {},
+            again,
+            classified: deleted.classified | (deleted.there(self.was(Plain)) - again),
         }
     }
 
     // As `write`, but PostgreSQL refuses the commit that deletes. The worker still has the hashes.
     action fail_to_write(self) -> State {
         require self.worker == Reading && self.failed_commits < FAILED_COMMITS;
-        require self.has_work() && !self.is_refused() && self.there(self.was(Banned)) != {};
+        require self.there(self.was(Banned)) - self.put_back() != {};
         let failed = Self {
             ..self.publish_failures().hand_over(),
             failed_commits: self.failed_commits + 1,
@@ -335,10 +342,22 @@ impl State {
     }
 
     action settle(self) -> State {
-        require self.worker == Settling;
+        require self.worker == Settling && self.again == {};
         let settled = Self {
             ..self,
             jobs: self.jobs.remove(self.claimed),
+        };
+        settled.release()
+    }
+
+    // The job is done, and in the same transaction a new one for the torrents that it left alone
+    // takes its place. They have used up no retry. If such a job is active already, that one will do.
+    action settle_and_requeue(self) -> State {
+        require self.worker == Settling && self.again != {};
+        let left = self.jobs.remove(self.claimed);
+        let settled = Self {
+            ..self,
+            jobs: if self.again in left.keys() { left } else { left.update(self.again, 0) },
         };
         settled.release()
     }
@@ -360,6 +379,7 @@ impl State {
             },
             self.write(),
             self.settle(),
+            self.settle_and_requeue(),
         }
     }
 
@@ -561,7 +581,7 @@ test delete_worker {
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-delete-worker.sh";
     args = ["flush"];
-    // The driver can't give `stale`. It can't see `buffer` here either: to ask the worker for it
+    // The driver can't give `stale` and `again`. It can't see `buffer` here either: to ask the worker for it
     // would flush it.
     coverage = partial;
     // A seed picks what each torrent is, so these have every mix.

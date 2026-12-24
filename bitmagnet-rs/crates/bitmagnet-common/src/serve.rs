@@ -11,6 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tonic::transport::server::Connected;
 
 use crate::accept::Connections;
+use crate::signals::{Signal, Signals};
 
 /// The transport and address on which a gRPC server should listen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +36,13 @@ impl Listen {
 }
 
 /// Resolve when the process receives `SIGINT` (Ctrl-C) or, on Unix, `SIGTERM`.
+///
+/// Without its signal handlers a program could not be stopped in order. So this resolves too if
+/// they can't be installed, and logs that as an error.
 pub async fn shutdown_signal() {
-    wait_for_shutdown_signal().await;
-    tracing::info!("shutdown signal received");
+    if let Some(signal) = next_signal().await {
+        tracing::info!(%signal, "shutdown signal received");
+    }
 }
 
 /// Resolve when the process receives `SIGINT` or, on Unix, `SIGTERM`, without
@@ -46,38 +51,16 @@ pub async fn shutdown_signal() {
 /// This is for loops that detect the signal in one task but deliberately log
 /// only after reaching their own safe shutdown boundary.
 pub async fn wait_for_shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::error!(%error, "failed to install ctrl-c handler");
-        }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(error) => tracing::error!(%error, "failed to install SIGTERM handler"),
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    wait_for_shutdown(ctrl_c, terminate).await;
+    next_signal().await;
 }
 
-async fn wait_for_shutdown<C, T>(ctrl_c: C, terminate: T)
-where
-    C: Future<Output = ()>,
-    T: Future<Output = ()>,
-{
-    tokio::pin!(ctrl_c);
-    tokio::pin!(terminate);
-    tokio::select! {
-        () = &mut ctrl_c => {}
-        () = &mut terminate => {}
+async fn next_signal() -> Option<Signal> {
+    match Signals::install() {
+        Ok(mut signals) => Some(signals.next().await),
+        Err(error) => {
+            tracing::error!(%error, "could not install the signal handlers; stopping");
+            None
+        }
     }
 }
 
@@ -196,11 +179,6 @@ mod tests {
                     .expect("valid IPv6 socket address")
             )
         );
-    }
-
-    #[tokio::test]
-    async fn simulated_sigterm_resolves_shutdown_selector() {
-        wait_for_shutdown(std::future::pending::<()>(), std::future::ready(())).await;
     }
 
     /// It has no file descriptor left, for ever.

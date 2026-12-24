@@ -1,35 +1,30 @@
 //! `bitmagnet-parquet` — the L2 export/refresh CLI.
 //!
-//! Subcommands:
-//! * `base` — full export → sorted fact + rollups → atomic base swap.
-//!   This is the **V3** run: it prints the decode-error count
-//!   (target 0 across all torrents) and exits non-zero if any
-//!   blob failed to decode (`--fail-on-decode-error`).
-//! * `delta` — minute carve (`updated_at > watermark` + deleted list) →
-//!   delta generation (fact + tombstones) → swap + watermark.
-//! * `seal` — carve one immutable segment, manifest-publish it, then
-//!   monotonically advance the delta carve origin.
-//! * `fold` — merge same-tier sealed segments into one higher-tier segment
-//!   (requires the `duckdb-sort` feature).
-//! * `merge-base` — fold base + sealed segments into a fresh base generation
-//!   (requires the `duckdb-sort` feature).
-//! * `compact` — full rebuild + empty-delta reset (`--fail-on-decode-error`
-//!   mirrors `base`).
-//! * `prune` — generation GC: keep `current` + newest-N per kind, delete
-//!   the rest (`--keep-base`/`--keep-delta`/`--dry-run`).
-//! * `from-hex` — OFFLINE smoke: `info_hash|count|hex` lines → a base
-//!   generation with no database (CI / local verification).
-//! * `verify` — STUB: agg-vs-torrent_files parity (Job A); see build notes.
+//! * `compact` — builds everything from PostgreSQL: a new base with every torrent, and an empty
+//!   delta. It is also the way out if a file is damaged. `base` is another name for it.
+//! * `delta` — one delta with everything that has changed since the last segment. `follow` does
+//!   that again and again.
+//! * `seal` — writes those changes to a segment, which never changes.
+//! * `fold` — makes one segment out of several that are next to each other.
+//! * `merge-base` — makes a new base out of the base and all segments, without PostgreSQL.
+//! * `prune` — deletes what nothing leads to.
+//! * `from-hex` — a base out of a text file, without a database.
+//! * `verify` — compares the files in PostgreSQL's two forms.
+//!
+//! They can run at the same time. `fold` and `merge-base` need a build with the `duckdb-sort`
+//! feature, except for a small tree.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use bitmagnet_common::backoff::next_round_secs;
 use bitmagnet_common::serve::wait_for_shutdown_signal;
-use bitmagnet_parquet::export::{self, Sinks};
-use bitmagnet_parquet::fact::SortMode;
-use bitmagnet_parquet::generation::{Kind, Layout};
+use bitmagnet_parquet::export;
+use bitmagnet_parquet::generation::Layout;
+use bitmagnet_parquet::publish::Keep;
 use bitmagnet_parquet::seal::{self, SealOutcome};
+use bitmagnet_parquet::SortMode;
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::{error, info};
 
@@ -57,8 +52,8 @@ enum SortArg {
     /// Buffer + sort by (extension, size) in memory (bounded inputs ONLY).
     Memory,
     /// Spilling DuckDB post-pass sort (full-corpus safe; production image only
-    /// — needs the `duckdb-sort` feature). Env knobs: BITMAGNET_SORT_MEMORY
-    /// (8GB), BITMAGNET_SORT_THREADS (8).
+    /// — needs the `duckdb-sort` feature). BITMAGNET_SORT_MEMORY and
+    /// BITMAGNET_SORT_THREADS can lower what it takes.
     External,
 }
 
@@ -74,29 +69,11 @@ impl From<SortArg> for SortMode {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Full base export (V3 0-decode-errors validation).
-    Base {
-        #[arg(long, env = "BITMAGNET_POSTGRES_DSN")]
-        dsn: String,
-        /// Generation version token (default: current epoch seconds).
-        #[arg(long)]
-        version: Option<String>,
-        #[arg(long, value_enum, default_value = "memory")]
-        sort: SortArg,
-        #[arg(long, default_value_t = 20_000)]
-        page_size: i64,
-        /// Exit non-zero if any blob failed to decode (V3 gate).
-        #[arg(long, default_value_t = false)]
-        fail_on_decode_error: bool,
-    },
     /// Minute delta carve.
     Delta {
         #[arg(long, env = "BITMAGNET_POSTGRES_DSN")]
         dsn: String,
-        #[arg(long)]
-        version: Option<String>,
-        /// New watermark (epoch seconds) to advance to after a successful swap;
-        /// default = the carve start time.
+        /// Read the changes up to here (epoch seconds) instead of up to 30 seconds ago.
         #[arg(long)]
         watermark: Option<i64>,
         /// Where the deleted-torrents list comes from: `audit` reads the
@@ -186,12 +163,11 @@ enum Cmd {
         #[arg(long, hide = true, default_value_t = 0)]
         max_ticks: u64,
     },
-    /// Full rebuild + empty-delta reset.
+    /// Build everything from PostgreSQL: a new base, and an empty delta.
+    #[command(alias = "base")]
     Compact {
         #[arg(long, env = "BITMAGNET_POSTGRES_DSN")]
         dsn: String,
-        #[arg(long)]
-        version: Option<String>,
         #[arg(long, value_enum, default_value = "memory")]
         sort: SortArg,
         #[arg(long, default_value_t = 20_000)]
@@ -200,11 +176,7 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         fail_on_decode_error: bool,
     },
-    /// Generation GC: keep `current` + the newest-N versions per kind, delete
-    /// the rest. Resolves `current` via the live symlink and REFUSES to delete
-    /// it even outside keep-N; `--dry-run` lists the delete set without
-    /// unlinking. Safe to run while the delta CronJob ticks (it only ever
-    /// targets old, non-current dirs; re-checks `current` before each unlink).
+    /// Delete what nothing leads to, and what a killed command has left.
     Prune {
         /// Keep the current base + the newest `keep_base − 1` previous bases.
         #[arg(long, default_value_t = 2)]
@@ -224,8 +196,6 @@ enum Cmd {
     FromHex {
         #[arg(long)]
         input: PathBuf,
-        #[arg(long)]
-        version: Option<String>,
         #[arg(long, value_enum, default_value = "memory")]
         sort: SortArg,
         #[arg(long, default_value_t = false)]
@@ -287,29 +257,8 @@ async fn main() -> Result<()> {
     let layout = Layout::new(cli.root);
 
     match cli.cmd {
-        Cmd::Base {
-            dsn,
-            version,
-            sort,
-            page_size,
-            fail_on_decode_error,
-        } => {
-            let pool = bitmagnet_db::PgPool::connect(&dsn)
-                .await
-                .context("connecting to postgres")?;
-            let version = version.unwrap_or_else(|| now_epoch().to_string());
-            let stats = export::run_base(&pool, &layout, &version, sort.into(), page_size).await?;
-            report("base", &stats);
-            if fail_on_decode_error && !stats.is_clean() {
-                anyhow::bail!(
-                    "V3 FAILED: {} blob decode errors (target 0)",
-                    stats.decode.decode_errors
-                );
-            }
-        }
         Cmd::Delta {
             dsn,
-            version,
             watermark,
             deleted_source,
             deleted_file,
@@ -321,7 +270,6 @@ async fn main() -> Result<()> {
             let stats = one_delta_tick(
                 &pool,
                 &layout,
-                version,
                 watermark,
                 deleted_source,
                 deleted_file.as_deref(),
@@ -343,19 +291,19 @@ async fn main() -> Result<()> {
                 .await
                 .context("connecting to postgres")?;
             let window_end = resolve_seal_window_end(now_epoch(), window_end)?;
-            let since = seal::reconcile_watermark_with_manifest(&layout)?;
+            let names = layout.begin()?;
             let deleted = read_deleted_for_window(
                 &pool,
                 deleted_source,
                 deleted_file.as_deref(),
-                since,
+                names.cut,
                 window_end,
             )
             .await?;
             match seal::run_seal(
                 &pool,
                 &layout,
-                since,
+                &names,
                 window_end,
                 &deleted,
                 page_size,
@@ -377,67 +325,53 @@ async fn main() -> Result<()> {
                     segment,
                     stats,
                     manifest_mver,
-                    watermark_advanced,
                 } => {
                     report("seal", &stats);
                     println!(
-                        "seal: segment=v{} from={} to={} tier={} manifest_mver={} watermark_advanced={}",
-                        segment.version,
-                        segment.from,
-                        segment.to,
-                        segment.tier,
-                        manifest_mver,
-                        watermark_advanced
+                        "seal: segment=v{} from={} to={} tier={} manifest_mver={}",
+                        segment.version, segment.from, segment.to, segment.tier, manifest_mver
                     );
                 }
             }
         }
         Cmd::Fold { tier } => {
-            let outcome = seal::run_fold(&layout, tier, now_epoch() as u64)?;
-            match outcome.output {
-                Some(segment) => println!(
-                    "fold: acted={} input_count={} output=v{} from={} to={} tier={} manifest_mver={}",
-                    outcome.acted,
-                    outcome.input_count,
-                    segment.version,
-                    segment.from,
-                    segment.to,
-                    segment.tier,
-                    outcome.manifest_mver.unwrap_or(0)
-                ),
-                None => println!(
-                    "fold: acted=false input_count={} manifest_mver={}",
-                    outcome.input_count,
-                    outcome.manifest_mver.unwrap_or(0)
-                ),
+            let folded = seal::run_fold(&layout, tier)?;
+            if folded.is_empty() {
+                println!("fold: acted=false");
+            }
+            for merged in folded {
+                println!(
+                    "fold: acted=true input_count={} output=v{} from={} to={} tier={} manifest_mver={}",
+                    merged.input_count,
+                    merged.output.version,
+                    merged.output.from,
+                    merged.output.to,
+                    merged.output.tier,
+                    merged.manifest_mver
+                );
             }
         }
         Cmd::MergeBase {
             dsn,
             prune_margin_secs,
         } => {
-            let outcome = seal::run_merge_base(&layout, now_epoch() as u64)?;
-            match outcome.base.as_ref() {
-                Some(base) => println!(
-                    "merge-base: acted={} input_count={} base=v{} cut={} manifest_mver={}",
-                    outcome.acted,
-                    outcome.input_count,
-                    base.version,
-                    base.cut,
-                    outcome.manifest_mver.unwrap_or(0)
-                ),
-                None => println!(
-                    "merge-base: acted=false input_count={} manifest_mver=0",
-                    outcome.input_count
-                ),
-            }
-            if outcome.acted {
-                if let (Some(dsn), Some(base)) = (dsn.as_deref(), outcome.base.as_ref()) {
-                    swallow_prune_result(
-                        prune_deleted_torrents_after_merge_base(dsn, base.cut, prune_margin_secs)
-                            .await,
-                    );
-                }
+            let Some(merged) = seal::run_merge_base(&layout)? else {
+                println!("merge-base: acted=false");
+                return Ok(());
+            };
+            println!(
+                "merge-base: acted=true input_count={} base=v{} cut={} manifest_mver={}",
+                merged.input_count, merged.output.version, merged.output.cut, merged.manifest_mver
+            );
+            if let Some(dsn) = dsn.as_deref() {
+                swallow_prune_result(
+                    prune_deleted_torrents_after_merge_base(
+                        dsn,
+                        merged.output.cut,
+                        prune_margin_secs,
+                    )
+                    .await,
+                );
             }
         }
         Cmd::Follow {
@@ -466,7 +400,6 @@ async fn main() -> Result<()> {
         }
         Cmd::Compact {
             dsn,
-            version,
             sort,
             page_size,
             fail_on_decode_error,
@@ -474,11 +407,9 @@ async fn main() -> Result<()> {
             let pool = bitmagnet_db::PgPool::connect(&dsn)
                 .await
                 .context("connecting to postgres")?;
-            let version = version.unwrap_or_else(|| now_epoch().to_string());
             let stats = export::run_compaction(
                 &pool,
                 &layout,
-                &version,
                 now_epoch() - export::CARVE_LAG_SECS,
                 sort.into(),
                 page_size,
@@ -498,42 +429,31 @@ async fn main() -> Result<()> {
             dry_run,
             gc_grace_secs,
         } => {
-            let reports = layout.prune(
-                keep_base,
-                keep_delta,
-                Duration::from_secs(gc_grace_secs),
-                dry_run,
-            )?;
-            for r in &reports {
-                let kind = match r.kind {
-                    Kind::Base => "base",
-                    Kind::Segment => "seg",
-                    Kind::Delta => "delta",
-                };
+            let keep = Keep {
+                bases: keep_base,
+                deltas: keep_delta,
+                segments_for: Duration::from_secs(gc_grace_secs),
+            };
+            for pruned in layout.prune(keep, dry_run)? {
                 println!(
-                    "prune {kind}: kept={} deleted={} reclaimed_bytes={} dry_run={}",
-                    r.kept,
-                    r.deleted.len(),
-                    r.reclaimed_bytes,
-                    r.dry_run,
+                    "prune {}: kept={} deleted={} reclaimed_bytes={} dry_run={dry_run}",
+                    pruned.kind.dirname(),
+                    pruned.kept,
+                    pruned.deleted.len(),
+                    pruned.bytes,
                 );
-                for d in &r.deleted {
-                    println!(
-                        "  {} {}",
-                        if dry_run { "WOULD-DELETE" } else { "DELETED" },
-                        d.display()
-                    );
+                let did = if dry_run { "WOULD-DELETE" } else { "DELETED" };
+                for dir in &pruned.deleted {
+                    println!("  {did} {}", dir.display());
                 }
             }
         }
         Cmd::FromHex {
             input,
-            version,
             sort,
             fail_on_decode_error,
         } => {
-            let version = version.unwrap_or_else(|| now_epoch().to_string());
-            let stats = run_from_hex(&layout, &version, sort.into(), &input)?;
+            let stats = export::run_from_hex(&layout, &input, sort.into())?;
             report("from-hex", &stats);
             if fail_on_decode_error && !stats.is_clean() {
                 anyhow::bail!(
@@ -557,7 +477,7 @@ async fn main() -> Result<()> {
                 .map(|h| h.parse())
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("--after must be 40-char info_hash hex: {e}"))?;
-            let opts = bitmagnet_parquet::VerifyOpts {
+            let opts = bitmagnet_parquet::verify::VerifyOpts {
                 sample_size: match mode {
                     VerifyMode::Full => None,
                     VerifyMode::Sample => Some(sample_size),
@@ -635,30 +555,21 @@ fn report(job: &str, s: &export::BuildStats) {
     );
 }
 
-/// One delta carve — the shared body of the `delta` subcommand and each
-/// `follow` tick. Cumulative: carves `(base watermark, window_end]` (plus the
-/// deleted-audit window) into a fresh delta generation that atomically replaces
-/// the current one, and NEVER advances the base watermark (compaction owns it).
-/// `follow` passes `version = None` / `watermark = None` so every tick gets a
-/// fresh version dir and re-evaluates the lagged-now window end.
+/// One delta, for `delta` and for each round of `follow`: everything that has changed since the
+/// last segment.
 async fn one_delta_tick(
     pool: &bitmagnet_db::PgPool,
     layout: &Layout,
-    version: Option<String>,
     watermark: Option<i64>,
     deleted_source: DeletedSource,
     deleted_file: Option<&std::path::Path>,
     page_size: i64,
 ) -> Result<export::BuildStats> {
-    let version = version.unwrap_or_else(|| now_epoch().to_string());
-    // Lagged now: the carve window END (export::CARVE_LAG_SECS closes the
-    // commit-visibility race). The carve ORIGIN is the base watermark —
-    // compaction-owned; ticks never advance it.
     let window_end = watermark.unwrap_or_else(|| now_epoch() - export::CARVE_LAG_SECS);
-    let since = layout.read_watermark();
+    let since = layout.begin()?.cut;
     let deleted =
         read_deleted_for_window(pool, deleted_source, deleted_file, since, window_end).await?;
-    export::run_delta(pool, layout, &version, window_end, &deleted, page_size).await
+    export::run_delta(pool, layout, since, window_end, &deleted, page_size).await
 }
 
 /// Resolve the seal carve end: an explicit override may not exceed the lagged
@@ -702,28 +613,6 @@ async fn read_deleted_for_window(
     }
 }
 
-/// Backoff cap for a failing `follow` loop: a tick that keeps erroring settles
-/// at one retry per 5 minutes rather than hammering PG.
-const FOLLOW_MAX_BACKOFF_SECS: u64 = 300;
-
-/// Seconds to sleep before the next `follow` tick. On success
-/// (`consecutive_failures == 0`) this is the base `interval_secs`; after the
-/// nth consecutive failure it is `min(interval * 2^(n-1), 300)` — exponential
-/// backoff that resets to the base interval as soon as a tick succeeds.
-/// Saturating throughout: no overflow/panic on extreme inputs.
-fn follow_backoff_secs(interval_secs: u64, consecutive_failures: u32) -> u64 {
-    if consecutive_failures == 0 {
-        return interval_secs;
-    }
-    // 2^(n-1); an over-large shift means "way past the cap" → factor = u64::MAX.
-    let factor = 1u64
-        .checked_shl(consecutive_failures - 1)
-        .unwrap_or(u64::MAX);
-    interval_secs
-        .saturating_mul(factor)
-        .min(FOLLOW_MAX_BACKOFF_SECS)
-}
-
 /// Keep this select local: the shared signal helper owns OS signal detection,
 /// while this loop must finish an in-flight delta tick and only consume the
 /// completed signal at its between-tick sleep boundary.
@@ -742,7 +631,7 @@ async fn wait_for_follow_sleep(
 
 /// The in-process `follow` loop: run a delta tick, log it, sleep, repeat. A
 /// failed tick is logged at error level and retried with exponential backoff
-/// ([`follow_backoff_secs`]); the loop never exits on a tick failure. Returns
+/// ([`next_round_secs`]); the loop never exits on a tick failure. Returns
 /// only when `max_ticks` (> 0, testing) is reached.
 async fn run_follow(
     pool: &bitmagnet_db::PgPool,
@@ -755,7 +644,6 @@ async fn run_follow(
 ) -> Result<()> {
     use std::time::{Duration, Instant};
 
-    let interval = interval_secs.max(1);
     let mut consecutive_failures: u32 = 0;
     let mut ticks: u64 = 0;
     let mut shutdown_task = tokio::spawn(wait_for_shutdown_signal());
@@ -764,24 +652,14 @@ async fn run_follow(
     // listener, but is only acted on in the sleep phase below.
     tokio::task::yield_now().await;
     info!(
-        interval_secs = interval,
+        interval_secs = next_round_secs(interval_secs, 0),
         max_ticks,
         carve_lag_secs = export::CARVE_LAG_SECS,
         "bitmagnet-parquet follow starting (in-process cumulative delta loop)"
     );
     loop {
         let started = Instant::now();
-        match one_delta_tick(
-            pool,
-            layout,
-            None,
-            None,
-            deleted_source,
-            deleted_file,
-            page_size,
-        )
-        .await
-        {
+        match one_delta_tick(pool, layout, None, deleted_source, deleted_file, page_size).await {
             Ok(stats) => {
                 consecutive_failures = 0;
                 // Same numbers as the `delta` subcommand's report(), plus tick
@@ -798,7 +676,7 @@ async fn run_follow(
             }
             Err(err) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                let backoff = follow_backoff_secs(interval, consecutive_failures);
+                let backoff = next_round_secs(interval_secs, consecutive_failures);
                 error!(
                     error = format!("{err:#}"),
                     consecutive_failures,
@@ -813,7 +691,7 @@ async fn run_follow(
             info!(ticks, "follow reached --max-ticks; exiting");
             break;
         }
-        let sleep = Duration::from_secs(follow_backoff_secs(interval, consecutive_failures));
+        let sleep = Duration::from_secs(next_round_secs(interval_secs, consecutive_failures));
         if wait_for_follow_sleep(sleep, &mut shutdown_task).await? {
             info!(
                 ticks,
@@ -840,40 +718,8 @@ fn read_deleted(path: Option<&std::path::Path>) -> Result<Vec<String>> {
         .collect())
 }
 
-/// OFFLINE base build from `info_hash|files_count|blob_hex` lines (no DB).
-fn run_from_hex(
-    layout: &Layout,
-    version: &str,
-    sort: SortMode,
-    input: &std::path::Path,
-) -> Result<export::BuildStats> {
-    use bitmagnet_model::deserialize_files;
-
-    layout.ensure_dirs()?;
-    let dir = layout.new_version_dir(Kind::Base, version)?;
-    let mut sinks = Sinks::create(&dir, sort, false)?;
-
-    let text =
-        std::fs::read_to_string(input).with_context(|| format!("reading {}", input.display()))?;
-    for line in text.lines() {
-        let mut parts = line.splitn(3, '|');
-        let ih_hex = parts.next().unwrap_or_default();
-        let _count = parts.next().unwrap_or_default();
-        let blob_hex = match parts.next() {
-            Some(h) if !h.is_empty() => h,
-            _ => continue,
-        };
-        let blob = hex::decode(blob_hex).context("hex-decoding blob")?;
-        sinks.push_torrent(ih_hex, deserialize_files(&blob))?;
-    }
-    let stats = sinks.finish(&dir)?;
-    layout.publish(Kind::Base, &dir)?;
-    Ok(stats)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::follow_backoff_secs;
     use super::resolve_seal_window_end;
     use super::swallow_prune_result;
     use super::wait_for_follow_sleep;
@@ -904,40 +750,6 @@ mod tests {
         assert!(resolve_seal_window_end(now, Some(-5)).is_err());
     }
 
-    #[test]
-    fn backoff_is_base_interval_when_no_failures() {
-        // The steady-state cadence: a clean tick sleeps exactly interval_secs.
-        assert_eq!(follow_backoff_secs(15, 0), 15);
-        assert_eq!(follow_backoff_secs(60, 0), 60);
-    }
-
-    #[test]
-    fn backoff_doubles_each_consecutive_failure() {
-        // n-th failure → interval * 2^(n-1): first retry keeps the base cadence,
-        // then doubles.
-        assert_eq!(follow_backoff_secs(15, 1), 15); // 15 * 2^0
-        assert_eq!(follow_backoff_secs(15, 2), 30); // 15 * 2^1
-        assert_eq!(follow_backoff_secs(15, 3), 60);
-        assert_eq!(follow_backoff_secs(15, 4), 120);
-        assert_eq!(follow_backoff_secs(15, 5), 240);
-    }
-
-    #[test]
-    fn backoff_caps_at_300_seconds() {
-        assert_eq!(follow_backoff_secs(15, 6), 300); // 480 → capped
-        assert_eq!(follow_backoff_secs(60, 3), 240); // 240 < cap
-        assert_eq!(follow_backoff_secs(60, 4), 300); // 480 → capped
-    }
-
-    #[test]
-    fn backoff_saturates_without_panicking() {
-        // A huge shift or product must clamp to the cap, never overflow/panic.
-        assert_eq!(follow_backoff_secs(15, 100), 300);
-        assert_eq!(follow_backoff_secs(1, u32::MAX), 300);
-        assert_eq!(follow_backoff_secs(u64::MAX, 1), 300);
-        assert_eq!(follow_backoff_secs(u64::MAX, u32::MAX), 300);
-    }
-
     #[tokio::test]
     async fn follow_sleep_stops_for_simulated_signal() {
         let mut shutdown_task = tokio::spawn(async {});
@@ -946,55 +758,5 @@ mod tests {
             .expect("shutdown selector succeeds");
 
         assert!(stopped);
-    }
-
-    /// A single `follow` tick against a live PostgreSQL: identical carve to the
-    /// `delta` subcommand (cumulative, watermark unchanged). Read-only against
-    /// PG apart from a throwaway generation root under the temp dir. Ignored by
-    /// default:
-    ///
-    /// ```sh
-    /// BITMAGNET_POSTGRES_DSN=postgres://postgres@localhost/bitmagnet \
-    ///   cargo test -p bitmagnet-parquet --bin bitmagnet-parquet -- --ignored
-    /// ```
-    #[tokio::test]
-    #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
-    async fn one_follow_tick_carves_a_delta() {
-        use super::{one_delta_tick, DeletedSource};
-        use bitmagnet_parquet::generation::Layout;
-
-        let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("BITMAGNET_POSTGRES_DSN set");
-        let pool = bitmagnet_db::PgPool::connect(&dsn)
-            .await
-            .expect("connect to postgres");
-
-        let root = std::env::temp_dir().join(format!(
-            "bitmagnet-parquet-follow-it-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let layout = Layout::new(root.clone());
-        layout.ensure_dirs().expect("ensure generation dirs");
-
-        // Exactly what a follow tick runs: version/watermark = None so the tick
-        // mints a fresh version and carves to a lagged now from the base
-        // watermark (0 on a fresh root → full cumulative window).
-        let stats = one_delta_tick(
-            &pool,
-            &layout,
-            None,
-            None,
-            DeletedSource::None,
-            None,
-            20_000,
-        )
-        .await
-        .expect("delta tick completes");
-        assert!(
-            stats.is_clean(),
-            "a clean-corpus tick must report zero decode errors: {stats:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

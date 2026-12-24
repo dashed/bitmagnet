@@ -16,19 +16,19 @@ use tokio::time::timeout;
 
 use crate::{DhtMetaInfoRequester, RequestMetaInfoCollaboratorError};
 
-/// Per-connect timeout used by [`DhtPeerWireMetaInfoRequester::default_config`].
-pub const DHT_PEER_WIRE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Per-connect timeout used by [`DhtPeerWireMetaInfoRequesterConfig::default`].
+pub(crate) const DHT_PEER_WIRE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Timeout budget checked at asynchronous yield points across one request.
 ///
 /// Bounded synchronous decode, assembly, or final parsing already executing in
 /// one poll cannot be preempted and may finish after this wall-clock budget.
-pub const DHT_PEER_WIRE_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+pub(crate) const DHT_PEER_WIRE_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 /// Inclusive maximum BitTorrent frame body length and exclusive metadata-size upper bound.
-pub const DHT_PEER_WIRE_MAX_METADATA_SIZE: usize = 10 * 1024 * 1024;
+pub(crate) const DHT_PEER_WIRE_MAX_METADATA_SIZE: usize = 10 * 1024 * 1024;
 /// BEP 9 metadata piece width.
-pub const DHT_PEER_WIRE_METADATA_PIECE_SIZE: usize = 16 * 1024;
+pub(crate) const DHT_PEER_WIRE_METADATA_PIECE_SIZE: usize = 16 * 1024;
 /// Locally advertised extension-message ID for incoming `ut_metadata` responses.
-pub const DHT_PEER_WIRE_LOCAL_UT_METADATA_ID: u8 = 1;
+pub(crate) const DHT_PEER_WIRE_LOCAL_UT_METADATA_ID: u8 = 1;
 
 const METAINFO_PEER_ID_CLIENT_PREFIX: &[u8; 8] = b"-BM0001-";
 pub(super) const HANDSHAKE_SIZE: usize = 68;
@@ -46,7 +46,7 @@ pub(super) const EXTENSION_HANDSHAKE_REQUEST: &[u8] =
 /// unlike the suffix used by Bitmagnet's distinct DHT node identity.
 /// Application composition should call this once and reuse the result for the
 /// requester's full lifetime; each call intentionally creates a new identity.
-pub fn random_metainfo_peer_id() -> Result<Id20, getrandom::Error> {
+pub(crate) fn random_metainfo_peer_id() -> Result<Id20, getrandom::Error> {
     let mut bytes = [0; 20];
     getrandom::fill(&mut bytes)?;
     Ok(metainfo_peer_id_from_random_bytes(bytes))
@@ -81,7 +81,7 @@ impl Default for DhtPeerWireMetaInfoRequesterConfig {
 
 /// Wire step attached to an I/O failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DhtPeerWireMetaInfoRequesterStage {
+pub(crate) enum DhtPeerWireMetaInfoRequesterStage {
     BitTorrentHandshakeWrite,
     BitTorrentHandshakeRead,
     ExtensionHandshakeWrite,
@@ -105,7 +105,7 @@ impl fmt::Display for DhtPeerWireMetaInfoRequesterStage {
 
 /// Typed failure returned by [`DhtPeerWireMetaInfoRequester`].
 #[derive(Debug, thiserror::Error)]
-pub enum DhtPeerWireMetaInfoRequesterError {
+pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     #[error("peer-wire metainfo requester supports IPv4 peers only, got {0}")]
     UnsupportedAddressFamily(SocketAddr),
     #[error("peer-wire metainfo request for {peer} timed out after {timeout:?}")]
@@ -193,14 +193,14 @@ pub enum DhtPeerWireMetaInfoRequesterError {
 /// attempted once, configures `TCP_NODELAY` and zero linger, and verifies the
 /// exact raw info dictionary against the requested 20-byte identity.
 #[derive(Clone, Copy, Debug)]
-pub struct DhtPeerWireMetaInfoRequester {
+pub(crate) struct DhtPeerWireMetaInfoRequester {
     peer_id: Id20,
     config: DhtPeerWireMetaInfoRequesterConfig,
 }
 
+#[cfg(test)]
 impl DhtPeerWireMetaInfoRequester {
-    #[must_use]
-    pub const fn new(peer_id: Id20) -> Self {
+    pub(crate) const fn new(peer_id: Id20) -> Self {
         Self {
             peer_id,
             config: DhtPeerWireMetaInfoRequesterConfig {
@@ -210,27 +210,22 @@ impl DhtPeerWireMetaInfoRequester {
         }
     }
 
-    #[must_use]
-    pub const fn with_config(peer_id: Id20, config: DhtPeerWireMetaInfoRequesterConfig) -> Self {
-        Self { peer_id, config }
-    }
-
-    #[must_use]
-    pub const fn peer_id(&self) -> Id20 {
+    pub(crate) const fn peer_id(&self) -> Id20 {
         self.peer_id
     }
 
-    #[must_use]
-    pub const fn config(&self) -> DhtPeerWireMetaInfoRequesterConfig {
+    pub(crate) const fn config(&self) -> DhtPeerWireMetaInfoRequesterConfig {
         self.config
     }
+}
 
+impl DhtPeerWireMetaInfoRequester {
     #[must_use]
-    pub const fn default_config() -> DhtPeerWireMetaInfoRequesterConfig {
-        DhtPeerWireMetaInfoRequesterConfig {
-            connect_timeout: DHT_PEER_WIRE_CONNECT_TIMEOUT,
-            request_timeout: DHT_PEER_WIRE_REQUEST_TIMEOUT,
-        }
+    pub(crate) const fn with_config(
+        peer_id: Id20,
+        config: DhtPeerWireMetaInfoRequesterConfig,
+    ) -> Self {
+        Self { peer_id, config }
     }
 
     async fn request_ipv4_with_connector<C, S>(

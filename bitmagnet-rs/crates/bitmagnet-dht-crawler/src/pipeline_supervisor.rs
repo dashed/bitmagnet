@@ -103,7 +103,7 @@ pub struct DhtCrawlerPipelineDownstreamExits {
 ///
 /// The outer result is task panic/cancellation. The inner result is the exact
 /// blocking-manager transaction outcome.
-pub type DhtCrawlerPipelineBlockingResult =
+pub(crate) type DhtCrawlerPipelineBlockingResult =
     Result<Result<BlockingFinalizeOutcome, BlockingError>, JoinError>;
 
 #[derive(Debug, thiserror::Error)]
@@ -190,9 +190,7 @@ impl DhtCrawlerPipelineExit {
             }
             Self::Completed(exit) => {
                 exit.first_trigger == DhtCrawlerPipelineTrigger::ExternalShutdown
-                    && crate::observe_only_supervisor::maintenance_shutdown_is_clean(
-                        &exit.maintenance,
-                    )
+                    && matches!(&exit.maintenance, Ok(exit) if exit.is_clean_shutdown())
                     && matches!(
                         &exit.downstream.triage,
                         Ok(DhtInfoHashTriageWorkerExit::InputClosed)
@@ -1608,9 +1606,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtCrawlerClassifierQueue,
-        DhtGetPeersWorkerStats, DhtInfoHashTriageStats, DhtPersistSourceWorkerStats,
-        DhtPersistTorrentWorkerStats, DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerStats,
+        DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtGetPeersWorkerStats,
+        DhtInfoHashTriageStats, DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerStats,
+        DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerStats,
     };
 
     enum TestGooseAdmission {
@@ -1809,7 +1807,6 @@ mod tests {
                         queued_dropped: 0,
                         preplan_dropped: 0,
                         write_abandoned: 1,
-                        write_scrapes_suppressed: 1,
                         scrape_abandoned: 0,
                     }
                 })
@@ -2137,7 +2134,6 @@ mod tests {
                                 queued_dropped: 0,
                                 preplan_dropped: 0,
                                 write_abandoned: 0,
-                                write_scrapes_suppressed: 0,
                                 scrape_abandoned: 0,
                             }
                         }
@@ -3001,8 +2997,6 @@ mod tests {
                 "bitmagnet-dht-crawler".to_owned(),
                 "--expected-goose-version".to_owned(),
                 "29".to_owned(),
-                "--classifier-queue".to_owned(),
-                "shadow".to_owned(),
                 "--dht-crawler-scaling-factor".to_owned(),
                 scaling_factor.to_string(),
             ])
@@ -3224,14 +3218,6 @@ mod tests {
             .await
             .expect("the admitted offline graph starts");
         let runtime_addr = supervisor.local_addr();
-        assert_eq!(
-            supervisor
-                .downstream
-                .persist_torrent
-                .config_for_test()
-                .classifier_queue,
-            DhtCrawlerClassifierQueue::Shadow
-        );
         assert_eq!(pool.size(), 0, "the injected admission and graph are lazy");
         assert_eq!(
             handles.downstream_stats.triage.snapshot(),

@@ -12,7 +12,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"
 ));
-const FIXTURE_SHA256: &str = "8ad3af9b99c21e32a1cc16554a2473752dbe4211740c064c8f809e680b6e4996";
+const FIXTURE_SHA256: &str = "c64d54995098196c46c62b8e4a86268fe0c34a784a9a67594ccfa98cb4300781";
 
 const FIXTURE_IDS: [&str; 6] = [
     "production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -102,7 +102,7 @@ const GO_NONCLAIMS: [&str; 15] = [
     "Rust_worker_repository_application_supervisor_deployment_or_readiness",
 ];
 
-const NORMALIZED_AST: [(&str, &str); 37] = [
+const NORMALIZED_AST: [(&str, &str); 41] = [
     (
         "batching.In",
         "f5ef939724dc08bc0fa39e9fa2e0863e45acd1c965609ad91fa7082fd6632b21",
@@ -157,7 +157,7 @@ const NORMALIZED_AST: [(&str, &str); 37] = [
     ),
     (
         "factory.New",
-        "0204a00fd63b275339d63d622865858571c153bc81fc738784a78e1c150fec80",
+        "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
     ),
     (
         "factory.Params",
@@ -165,7 +165,7 @@ const NORMALIZED_AST: [(&str, &str); 37] = [
     ),
     (
         "factory.Result",
-        "ba6e8c3112414947f599febf6d342c19a06b91eb386e6a932a04e888523cea65",
+        "e04493f3450b48c5407084e3978997611878f6cc304d84406265e5a70a3a0a72",
     ),
     (
         "metainfo.Info",
@@ -173,7 +173,7 @@ const NORMALIZED_AST: [(&str, &str); 37] = [
     ),
     (
         "metainfo.ParseMetaInfoBytes",
-        "307f086f31502eeeaeca4329a0001972a488b929178ef3a2e9393810ead90240",
+        "e424ae2db7c96a222833c34a02cd79bfa4824f465ccd50d0671949b2f1039fca",
     ),
     (
         "metainfo.ParsedInfo",
@@ -212,12 +212,16 @@ const NORMALIZED_AST: [(&str, &str); 37] = [
         "f71036cb64dfaa18994e0caa7fe63e394a93e3f29cf00312ce7f7d2e2cf358e5",
     ),
     (
+        "persist.Transaction",
+        "4161c44becece5ab729d2b97bc79f2d531c222f421f958a03e5bb96d84f40017",
+    ),
+    (
         "persist.buildTorrentFileSummary",
         "8762a76dd0e409fb062b141ef9cbbf252f192e974b4dbaece52d57ef41b8b139",
     ),
     (
         "persist.createTorrentModel",
-        "ec8602b3a04c724a6941c2012a1b7c4891a53828dc4f34c5cbc7f7978f646852",
+        "2b0048fefb6200d8fdde3de19665f384e29838e3c2b0a26665da82e613cc9cf4",
     ),
     (
         "persist.dropV2Duplicate",
@@ -232,8 +236,16 @@ const NORMALIZED_AST: [(&str, &str); 37] = [
         "8e22d9abdb957e5f12a55187e834b0438ba907820160dda8d33a5542138d4b04",
     ),
     (
+        "persist.mayPass",
+        "e92509ec55371dd833d96012e9ff1dc579f9ea7875eaa4c1a20b624def69f037",
+    ),
+    (
+        "persist.persistBatch",
+        "ae4418c4c2553d131f035d8eadf20654b784609f81f0fee4099f58b360a24ebb",
+    ),
+    (
         "persist.runPersistTorrents",
-        "fb761e3ec7c805218cc826f978352c8ebf831ab35b329ef5d868b9d8d12be199",
+        "98a1c56c96dd294758dc8f16e647065fb5a25777a488cdf83b0c14ac15181528",
     ),
     (
         "persist.torrentFileSummaryPersistQuery",
@@ -250,6 +262,10 @@ const NORMALIZED_AST: [(&str, &str); 37] = [
     (
         "protocol.InfoHashV2.ToShort",
         "3bc66809740dd16c9e4dfd8813d4a19667a1d9a1a353197de3f03144e68d457b",
+    ),
+    (
+        "queue.EnsureJobsAfterCommit",
+        "8b4928fa692bbe8a2ae36f32b33c99ae6a57881cce3b59663b54f638abcb1c35",
     ),
 ];
 
@@ -605,7 +621,7 @@ struct QueuePayload {
     info_hashes: Vec<String>,
 }
 
-const GO_SOURCES: [(&str, &[u8], &str); 42] = [
+const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "go.mod",
         include_bytes!("../../../../go.mod"),
@@ -627,6 +643,11 @@ const GO_SOURCES: [(&str, &[u8], &str); 42] = [
         "72b3c9fd5fbc8ecbfb0ba2bc2ed5e6c1d45de01f03d3e015b2467f114ec70975",
     ),
     (
+        "internal/database/persist/persist.go",
+        include_bytes!("../../../../internal/database/persist/persist.go"),
+        "a944015b681f2a923d9246d042c2ab373350490cfaf6d2287401474fca69fc5e",
+    ),
+    (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
         "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
@@ -634,22 +655,22 @@ const GO_SOURCES: [(&str, &[u8], &str); 42] = [
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6",
+        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
     ),
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6",
+        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
     ),
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "8a76c32f1aeaad074ce22c53193a012ae447a34a3c07e9c2123e9e7e27ac2022",
+        "343646a84b39aa4f3049d724076e605af5d56e21977bfd16798edca9b0937f86",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
         include_bytes!("../../../../internal/dhtcrawler/request_meta_info.go"),
-        "d20fc943aee947055dd5521235a55fd19c5fdd41a4203b8c09523b443c6ea0a6",
+        "2bff25d795f7716e3c10e96c22dffe69266607ab0ce4b677f6e9872e3b5d8d62",
     ),
     (
         "internal/model/duration.go",
@@ -754,7 +775,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 42] = [
     (
         "internal/protocol/metainfo/parse.go",
         include_bytes!("../../../../internal/protocol/metainfo/parse.go"),
-        "7a8820b7549f3115ce6e9ce34f6f7e7ff94e9332ea168af2d1237dde7fde2b9c",
+        "63f15d9d856b1dea15957e36b2d90921fc951f45ec1134831981bac516905c21",
+    ),
+    (
+        "internal/queue/ensure_jobs.go",
+        include_bytes!("../../../../internal/queue/ensure_jobs.go"),
+        "d4b068968dedae2619b1c3f3d51a9e77fe80220d22ed7e96c211c0ff59fde57d",
     ),
     (
         "migrations/00001_init.sql",
@@ -816,6 +842,11 @@ const GO_SOURCES: [(&str, &[u8], &str); 42] = [
         include_bytes!("../../../../migrations/00026_summary_compressed_bytes.sql"),
         "8bf8344a69cab4d5ec21f2ece153d94ad6710c92fafe4e933370d3577e50e98b",
     ),
+    (
+        "migrations/00038_ensure_process_torrent_jobs.sql",
+        include_bytes!("../../../../migrations/00038_ensure_process_torrent_jobs.sql"),
+        "14aadda7b381010a4d15259f5b78ddf067057a46faafdafea1329460c855f8ba",
+    ),
 ];
 
 const PREREQUISITES: [(&str, &[u8], &str); 3] = [
@@ -829,7 +860,7 @@ const PREREQUISITES: [(&str, &[u8], &str); 3] = [
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "e2e9812c56f7bd2e8b698687bd6584212e8fdc496b64f56ca0fa6a09e4e4f40f",
+        "f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82",
     ),
     (
         "testdata/parity/queue/fingerprints.jsonl",
@@ -1017,7 +1048,7 @@ fn assert_source_contract(source: &Source) {
         "3|torrent_file_summary|only_when_nonempty|100|info_hash|update|file_count,total_size,largest_file_size,extensions,has_video,has_subtitle,has_audio,compressed_bytes,updated_at",
         "4|torrents_torrent_sources|always_called|100||do_nothing|",
         "5|torrent_pieces|only_when_savePieces|10||do_nothing|",
-        "6|queue_jobs|always_called|10||gorm_default_insert|",
+        "6|queue_jobs|always_called|0||ensure_process_torrent_jobs|",
     ]));
 
     let schemas = source
@@ -1078,8 +1109,8 @@ fn assert_source_contract(source: &Source) {
             v2_duplicate_metric_before_transaction: true,
             queue_job_delay_millis: 60_000,
             queue_groups_contain_unique_converted_hashes: true,
-            queue_conflict_rolls_back_transaction: true,
-            transaction_retry: false,
+            queue_conflict_rolls_back_transaction: false,
+            transaction_retry: true,
             metrics_or_scrape_on_transaction_error: false,
         }
     );
@@ -1147,8 +1178,8 @@ fn source_hashes_layout_partition_and_contract_are_exact() {
     for (path, bytes, digest) in GO_SOURCES.into_iter().chain(PREREQUISITES) {
         assert_eq!(sha256(bytes), digest, "source drift: {path}");
     }
-    assert_eq!(GO_SOURCES.len(), 42);
-    assert_eq!(NORMALIZED_AST.len(), 37);
+    assert_eq!(GO_SOURCES.len(), 45);
+    assert_eq!(NORMALIZED_AST.len(), 41);
     assert_eq!(PREREQUISITES.len(), 3);
     assert_eq!(expected_map(NORMALIZED_AST).len(), NORMALIZED_AST.len());
     assert_eq!(

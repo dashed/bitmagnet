@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -62,6 +65,59 @@ func New(t *testing.T, prefix string) string {
 	require.NoError(t, goose.UpContext(context.Background(), db, "."))
 
 	return dsn.String()
+}
+
+// Roles makes the roles of testdata/roles/FILE in the database that dsn names, for a superuser, and
+// drops them when the test ends. It returns the URL that the deployed program connects with. A
+// superuser may do everything, so a right that the program lacks does not show when it runs as one.
+func Roles(t *testing.T, dsn string, file string) string {
+	t.Helper()
+
+	_, here, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+
+	text, err := os.ReadFile(filepath.Join(filepath.Dir(here), "../../../testdata/roles", file))
+	require.NoError(t, err)
+
+	program, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	// It keeps no connection, which a test could take for one of the program.
+	execute := func(statements string) error {
+		admin, openErr := sql.Open("pgx", dsn)
+		if openErr != nil {
+			return openErr
+		}
+
+		defer func() { _ = admin.Close() }()
+
+		_, execErr := admin.Exec(statements)
+
+		return execErr
+	}
+	statements := string(text)
+
+	// Roles belong to the whole server, so they are named after the database.
+	for _, role := range []string{"owner", "runtime"} {
+		if !strings.Contains(statements, "{"+role+"}") {
+			continue
+		}
+
+		name := fmt.Sprintf(`"%s_%s"`, strings.TrimPrefix(program.Path, "/"), role)
+		statements = strings.ReplaceAll(statements, "{"+role+"}", name)
+
+		t.Cleanup(func() {
+			if dropErr := execute("DROP OWNED BY " + name + "; DROP ROLE " + name); dropErr != nil {
+				t.Errorf("drop role %s: %v", name, dropErr)
+			}
+		})
+	}
+
+	require.NoError(t, execute(statements))
+
+	program.User = url.UserPassword(strings.TrimPrefix(program.Path, "/")+"_runtime", "test")
+
+	return program.String()
 }
 
 // Open opens a database the way the app does. A plain gorm.Open leaves out the plugin that writes a

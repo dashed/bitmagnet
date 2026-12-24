@@ -1,38 +1,80 @@
 #!/usr/bin/env python3
 """Runs what checks the models here, and compares what ran, and how it ended, with campaigns.txt.
 
-    campaigns.py models          spock check, on every model
+    campaigns.py models          spock check, on every model, and spock prove, on the models without
+                                 a size
     campaigns.py charts          everystate, on every configuration of every chart
     campaigns.py traces [DIR]    spock trace, on the runs that worker_pg recorded in SPOCK_TRACE_DIR
     campaigns.py drivers         spock test, which drives the real workers (needs POSTGRES_DSN)
     campaigns.py theorems        lake build, and the axioms of each theorem in bitmagnet-lean
+    campaigns.py proofs          the same for bitmagnet-proofs, whose theorems are about translated Rust
+    campaigns.py harnesses [CRATE...]
+                                 cargo kani, on these crates of bitmagnet-rs, or on each that has a
+                                 proof harness
 
 Each compares the lines of its own kind. In CI, `start DIR` comes first and prints the variables
 that make a job keep in DIR what it ran. `verdict` comes last and compares the job's whole section.
+There, `drivers` leaves out what the list gives to another job.
 
     campaigns.py ignored         lists the tests that a plain `cargo test` leaves out
-    campaigns.py everywhere DIR  each of them has to have passed in one of the jobs, whose list and
-                                 records are in DIR/JOB
+    campaigns.py everywhere DIR [BINARY...]
+                                 each of them has to have passed in one of the jobs, whose list and
+                                 records are in DIR/JOB, but for those of a BINARY, whose job was
+                                 skipped
 
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
-has no line, ran twice or gave no verdict. SPOCK, EVERYSTATE and LAKE name the binaries.
+has no line, ran twice or gave no verdict. `start` does so if a tool is missing that the job needs.
+SPOCK, EVERYSTATE and LAKE name the binaries.
 """
 
 import json
 import os
 import re
+import resource
+import shutil
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SPEC = Path(__file__).resolve().parent
 LIST = SPEC / "campaigns.txt"
+WORKFLOWS = SPEC.parents[3] / ".github/workflows"
 SPOCK = os.environ.get("SPOCK", "spock")
 EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
+WORKSPACE = SPEC.parents[3] / "bitmagnet-rs"
 LEAN = SPEC.parents[3] / "bitmagnet-lean"
+PROOFS = SPEC.parents[3] / "bitmagnet-proofs"
 LAKE = os.environ.get("LAKE", "lake")
+# `spock prove` starts it by this name.
+SOLVER = "z3"
+# What the lines of each kind need. A driver reads with jq which binary Cargo has built.
+TOOLS = {
+    "model": (SPOCK,),
+    "inductive": (SPOCK, SOLVER),
+    "trace": (SPOCK,),
+    "driver": (SPOCK, "jq"),
+    "chart": (EVERYSTATE,),
+    "theorem": (LAKE,),
+    "proof": (LAKE,),
+    "harness": ("cargo-kani",),
+}
+
+
+# These drivers depend on real time, by a limit that is short for a machine with much to do. All others
+# wait for what they need to see, for 30 seconds or more.
+REAL_TIME = {
+    "drive-both-workers.sh": "it gives up after 5 s on a row that a worker still has",
+    "drive-go-importer.sh": "one mistake shows in what has no answer after 2 s",
+    "drive-go-queue.sh": "a poll has 10 s",
+    "drive-queue-cleanup.sh": "a cleaner has 3 s to stop, and 2 s to say that it has swept",
+    "drive-queue-worker.sh": "a worker has 3 s to stop, 8 s for its job, and polls each second",
+    "drive-torznab-feed.sh": "a query has 3 s, and 8 s to end after that",
+    "drive-two-rust-workers.sh": "a job has 1.5 s, and a lock 10 s",
+}
+REAL_TIME_AT_ONCE = 3
 
 
 class NoVerdict(Exception):
@@ -56,6 +98,9 @@ def holds(states):
 
 def from_spock_check(text):
     for report in map(json.loads, text.splitlines()):
+        if "obligations" in report:
+            yield from_spock_prove(report)
+            continue
         ended, states = ending(report["outcome"]), report.get("distinct", 0)
         if ended == "ok":
             ended = holds(states)
@@ -63,6 +108,21 @@ def from_spock_check(text):
             ended += f"{UNLIKE_SPEC} {report['expected']}"
         name = f"model {Path(report['spec']).stem}::{report['model']}"
         yield name, ended, f"{states} states, {report['seconds']:.1f} s"
+
+
+def from_spock_prove(report, flaw=None):
+    """A model whose rules hold for every size, by induction, or the steps that break one."""
+    ended, count = ending(report["outcome"]), report["obligations"]
+    if ended == "proved" and report["proved"] == count > 0:
+        ended = f"proved {count} obligations"
+    elif ended == "failed" and not report["unknown"]:
+        ended = f"refused {', '.join(sorted(failure['label'] for failure in report['failures']))}"
+    else:
+        ended = f"error {ended}, {report['unknown']} of {count} obligations have no answer"
+    if flaw is None and not report["passed"]:
+        ended += f"{UNLIKE_SPEC} {report['expected']}"
+    name = f"inductive {Path(report['spec']).stem}::{report['model']}" + (f"~{flaw}" if flaw else "")
+    return name, ended, f"{report['seconds']:.1f} s"
 
 
 def from_everystate(name, rules, text):
@@ -118,7 +178,7 @@ def from_ephyra(text):
         yield f"generated {report['name']}", ended, details
 
 
-def from_lean(text):
+def from_lean(text, kind="theorem"):
     """A theorem ends with the axioms that its proof rests on."""
     for report in map(json.loads, text.splitlines()):
         ended = ", ".join(report["axioms"]) or "no axioms"
@@ -127,7 +187,66 @@ def from_lean(text):
             ended = f"error: rests on {', '.join(sorted(other))}"
         elif report["replaced"]:
             ended = "error: the program runs other code than the proofs are about"
-        yield f"{'theorem' if report['theorem'] else 'definition'} {report['name']}", ended, ""
+        yield f"{kind if report['theorem'] else 'definition'} {report['name']}", ended, ""
+
+
+def from_proofs(text):
+    """Each theorem of `Promises.lean` is a proof. Of the lemmas and the translation only what may
+    not be there, such as a function that Aeneas could name and not translate."""
+    for line in text.splitlines():
+        kind = "proof" if json.loads(line)["module"].endswith(".Promises") else "lemma"
+        for result in from_lean(line, kind):
+            if kind == "proof" or result[1].startswith("error"):
+                yield result
+
+
+def from_kani(text):
+    """A harness ends with the number of its covers, all reached, and with what it takes on trust: the
+    functions that it replaces, and those of which it uses only the contract."""
+    report = json.loads(text)
+    if report["run_state"] != "COMPLETE":
+        raise NoVerdict(f"Kani did not finish: {report['run_state']}")
+    checks = report["configuration"]["checks"]
+    needed = ("memory_safety", "overflow", "unwinding", "undefined_function", "assertion_reach_checks")
+    if off := [name for name in needed if not checks[name]]:
+        raise NoVerdict(f"Kani ran without {', '.join(off)}")
+    if checks["prove_safety_only"] or report["harness_selection"]["requested_filters"]:
+        raise NoVerdict("Kani ran only a part of the proofs or of their checks")
+    yield "tool kani", report["tools"]["kani"], ""
+    yield "tool cbmc", report["tools"]["cbmc"].split()[0], ""
+    for harness in report["harnesses"]:
+        name = f"{harness['crate_name']}::{harness['name']}"
+        covers, attributes = harness["covers"], harness["attributes"]
+        # What a harness asserts itself, or the function that it shares with others: the covers are where
+        # the assertions are. That a proof does not reach all of a library, of a reference or of what
+        # stands for a function is normal. The name of a check is FUNCTION.CLASS.NUMBER.
+        places = {harness["name"], *(cover.rsplit(".", 2)[0] for cover in covers["satisfied"])}
+        own = [check for check in harness["checks"]["unreachable"] if check.rsplit(".", 2)[0] in places]
+        ended = f"{covers['total']} covers"
+        for original, replacement in sorted((stub["original"].split("::")[-1].strip(),
+                                             stub["replacement"].split("::")[-1].strip())
+                                            for stub in attributes["stubs"]):
+            ended += f", {replacement} for {original}"
+        for function in attributes["verified_stubs"]:
+            ended += f", by the contract of {function.split('::')[-1]}"
+        if harness["outcome"]["kind"] != "COMPLETED":
+            ended = f"error: {harness['outcome']['kind']}"
+        elif harness["failed_properties"]:
+            why = sorted({failed["description"] for failed in harness["failed_properties"]})
+            ended = f"refuted: {'; '.join(why)}"
+        # The solver gave up on the way, for want of memory for example.
+        elif harness["outcome"]["verdict"] != "SUCCESS":
+            ended = "error: not every check has an answer"
+        # A harness that reaches nothing holds whatever it asserts. These are never a good end.
+        elif not covers["total"]:
+            ended = "error: it has no cover, so nothing shows that it reaches anything"
+        elif len(covers["satisfied"]) != covers["total"]:
+            missed = covers["unsatisfiable"] + covers["unreachable"] + covers["undetermined"]
+            ended = f"error: not every cover is reached: {', '.join(missed)}"
+        elif own:
+            ended = f"error: never reached: {', '.join(own)}"
+        seconds = harness["resources"]["verification_time_s"]
+        yield f"harness {name}", ended, f"{harness['checks']['total']} checks, {seconds:.0f} s"
 
 
 def from_test_binary(name, text):
@@ -155,14 +274,63 @@ def run(*command, cwd=SPEC, verdicts=()):
 
 
 def version(tool):
-    name, _, number = run(tool, "--version").strip().partition(" ")
-    yield f"tool {name}", number, ""
+    # `spock 0.18.0`, and `Z3 version 4.8.12 - 64 bit`
+    said = run(tool, "--version")
+    if not (words := re.match(r"(\w+)\D+([\d.]+)", said)):
+        raise NoVerdict(f"{tool} does not say which version it is: {said.strip()}")
+    yield f"tool {words[1].lower()}", words[2], ""
 
 
 def models():
     yield from version(SPOCK)
+    if expected("inductive"):
+        yield from version(SOLVER)
     report = run(SPOCK, "check", "--json", "--no-cache", str(SPEC), verdicts=(1, 15, 150))
-    yield from from_spock_check(report)
+    yield from from_spock_check("\n".join(map(answered, report.splitlines())))
+    # `spock check` accepts no model whose proof has to fail, so these are not in the specs.
+    proven = {line for line in expected("inductive") if "~" not in line}
+    tried = {line for line in expected("inductive") if "~" in line}
+    for line in sorted(tried):
+        yield flawed_proof(line.removeprefix("inductive "))
+    if without := proven - {line.partition("~")[0] for line in tried}:
+        raise NoVerdict(f"no line in {LIST.name} tries a flaw on the proof of "
+                        + ", ".join(sorted(without)))
+
+
+def answered(line):
+    """The report on a model. If the solver was too slow for a step of its proof, once more."""
+    report = json.loads(line)
+    if "obligations" in report and report["unknown"]:
+        print(f"{Path(report['spec']).stem}::{report['model']}: no answer for {report['unknown']} "
+              f"of {report['obligations']} steps in 10 seconds each, so again with a minute",
+              file=sys.stderr)
+        return prove(SPEC / Path(report["spec"]).name, report["model"])
+    return line
+
+
+def prove(file, model, *options):
+    # For each step, the solver has a minute here, and 10 seconds in `spock check`.
+    command = (SPOCK, "prove", "--json", "--no-cache", "--timeout", "60", *options)
+    return run(*command, file, "--model", model, verdicts=(1, 12, 13, 15, 150))
+
+
+def flawed_proof(name):
+    """`SPEC::MODEL~FLAW` is the proof of a model again, but with that flaw in its FLAWS."""
+    spec, model, flaw = re.fullmatch(r"(\w+)::(\w+)~(\w+)", name).groups()
+    with tempfile.TemporaryDirectory() as scratch:
+        file = Path(scratch) / f"{spec}.spock"
+        file.write_text(flawed((SPEC / file.name).read_text(), model, flaw))
+        report = prove(file, model, "--ignore-expect", "--triage-depth", "0")
+    return from_spock_prove(json.loads(report), flaw)
+
+
+def flawed(text, model, flaw):
+    """The spec, but this one model has the flaw."""
+    flaws = rf"(^model {model} \{{\n(?:    .*\n)*?    const FLAWS = \{{)\}};"
+    text, changed = re.subn(flaws, rf"\g<1>{flaw}}};", text, flags=re.M)
+    if changed != 1:
+        raise NoVerdict(f"the model {model} has no `const FLAWS = {{}};` for {flaw}")
+    return text
 
 
 def charts():
@@ -230,37 +398,140 @@ def traces():
                         + ", ".join(unused(names)))
 
 
+def cargo_builds(script):
+    """The arguments of each `cargo test` with which a script builds what it starts."""
+    code = re.sub(r"^\s*#.*", "", script.read_text(), flags=re.M)
+    builds = re.findall(r"\bcargo test (.+) --no-run", code)
+    if len(builds) != len(re.findall(r"\bcargo\b", code)):
+        raise NoVerdict(f"{script.name} calls cargo in another way than `cargo test ... --no-run`")
+    return builds
+
+
+def compile_first(scripts):
+    """Builds what the scripts start. Later a compiler would take the time of those in REAL_TIME."""
+    builds, broken = set(), []
+    for script in scripts:
+        try:
+            builds.update(cargo_builds(script))
+        except NoVerdict as error:
+            broken.append(str(error))
+    for build in sorted(builds):
+        try:
+            subprocess.run(["cargo", "test", *build.split(), "--no-run"], cwd=WORKSPACE, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            broken.append(f"`cargo test {build} --no-run` failed: {error}")
+    return broken
+
+
 def drivers():
     yield from version(SPOCK)
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
     started = {Path(test["entry"]).name for test in tests}
+    others = expected("driver").keys() - expected("driver", job=this_job()).keys()
+    tests = [test for test in tests
+             if f"driver {Path(test['spec']).stem}::{test['name']}" not in others]
     broken = [f"no `test` block starts {script.name}"
               for script in sorted(SPEC.glob("drive-*.sh")) if script.name not in started]
+    needed = {Path(test["entry"]).name for test in tests}
+    broken += compile_first(script for script in SPEC.glob("drive-*.sh") if script.name in needed)
 
-    def drive(test):
-        return run(SPOCK, "test", test["spec"], "--test", test["name"], "--json", verdicts=(1,))
+    # Each driver has a database of its own, so they can run at once.
+    reports = [None] * len(tests)
+    in_real_time, others = deque(), deque()
+    for test in enumerate(tests):
+        (in_real_time if Path(test[1]["entry"]).name in REAL_TIME else others).append(test)
 
-    # Each driver has a database of its own and waits for what it needs to see, not for a time. So
-    # they can run at once, and a machine that is too slow gives an error and no other verdict.
-    with ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
-        for report in [pool.submit(drive, test) for test in tests]:
-            try:
-                yield from from_spock_test(report.result())
-            except NoVerdict as error:
-                broken.append(str(error))
+    def drive(*queues):
+        for queue in queues:
+            while queue:
+                try:
+                    number, test = queue.popleft()
+                except IndexError:  # Another thread took the last one.
+                    break
+                try:
+                    reports[number] = run(SPOCK, "test", test["spec"], "--test", test["name"],
+                                          "--json", verdicts=(1,))
+                except NoVerdict as error:
+                    broken.append(str(error))
+
+    at_once = len(os.sched_getaffinity(0))
+    takes = [(in_real_time, others)] * REAL_TIME_AT_ONCE + [(others,)] * at_once
+    with ThreadPoolExecutor(at_once) as pool:
+        for thread in [pool.submit(drive, *queues) for queues in takes[:at_once]]:
+            thread.result()
+    for report in reports:
+        try:
+            yield from from_spock_test(report or "[]")
+        except NoVerdict as error:
+            broken.append(str(error))
     if broken:
         raise NoVerdict("; ".join(broken))
 
 
+def built(project, files):
+    """What Theorems.lean reports of a Lean project, after building it."""
+    # `--wfail`, because a proof with `sorry` in it is only a warning.
+    if subprocess.run([LAKE, "build", "--wfail"], cwd=project).returncode != 0:
+        raise NoVerdict("`lake build` failed")
+    modules = [".".join(file.relative_to(project).with_suffix("").parts) for file in files]
+    return run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules, cwd=project)
+
+
 def theorems():
     yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=LEAN).strip(), ""
-    # `--wfail`, because a proof with `sorry` in it is only a warning.
-    if subprocess.run([LAKE, "build", "--wfail"], cwd=LEAN).returncode != 0:
-        raise NoVerdict("`lake build` failed")
-    modules = [".".join(file.relative_to(LEAN).with_suffix("").parts)
-               for file in LEAN.glob("Bitmagnet/**/*.lean")]
-    report = run(LAKE, "env", "lean", "--run", "Theorems.lean", *modules, cwd=LEAN)
-    yield from sorted(from_lean(report))
+    yield from sorted(from_lean(built(LEAN, LEAN.glob("Bitmagnet/**/*.lean"))))
+
+
+def proofs():
+    os.environ.pop("CI", None)  # as in tools.sh there, or Lake compiles Aeneas's library again
+    yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=PROOFS).strip(), ""
+    files = []
+    for line in (PROOFS / "crates.txt").read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            _, folder, *_ = line.split()
+            files += (PROOFS / folder).glob("**/*.lean")
+            for name in ("Translated", "Spec", "Promises"):
+                if PROOFS / folder / f"{name}.lean" not in files:
+                    raise NoVerdict(f"{folder} has no {name}.lean")
+    yield from sorted(from_proofs(built(PROOFS, files)))
+
+
+def kani(crates, *options):
+    """Kani's report on the harnesses of these crates."""
+    with tempfile.TemporaryDirectory() as scratch:
+        report = Path(scratch) / "kani.json"
+        # It exits with 1 if a proof fails, and then the report says which one. The limits are for each
+        # harness: without them, one that needs all memory ends the machine, and nothing says which.
+        subprocess.run(["cargo", "kani", *(option for crate in crates for option in ("--package", crate)),
+                        "--output-format", "terse", "--jobs", os.environ.get("KANI_JOBS", "2"),
+                        "-Z", "unstable-options", "--harness-timeout", "4m",
+                        "-Z", "export-json", "--export-json", report, *options], cwd=WORKSPACE,
+                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30)))
+        if not report.exists():
+            raise NoVerdict("`cargo kani` gave no report")
+        return report.read_text()
+
+
+def crate_of(line):
+    """The crate that a line about a harness names, as Cargo writes it."""
+    return line.split()[1].partition("::")[0].replace("_", "-")
+
+
+def with_harnesses():
+    """The crates with a proof harness, and those that have one on the list."""
+    return sorted({file.relative_to(WORKSPACE / "crates").parts[0]
+                   for file in WORKSPACE.glob("crates/*/src/**/*.rs") if "kani::proof" in file.read_text()}
+                  | set(map(crate_of, expected("harness"))))
+
+
+def harnesses():
+    every = with_harnesses()
+    # CI gives each of its machines some of the crates.
+    named = [crates.split() for file in WORKFLOWS.glob("*.yml") for crates in re.findall(
+        r"campaigns\.py harnesses((?: [a-z-]+)*)$", file.read_text(), re.M)]
+    if [] not in named and (left := set(every).difference(*named)):
+        raise NoVerdict(f"no job runs the harnesses of {', '.join(sorted(left))}")
+    yield from from_kani(kani(sys.argv[2:] or every))
 
 
 # The list, and the comparison.
@@ -281,8 +552,16 @@ def sections(text):
     return jobs
 
 
-def expected(*kinds):
-    lines = [line for job in sections(LIST.read_text()).values() for line in job.items()]
+def this_job():
+    """The CI job that this runs in, if the list has it."""
+    job = os.environ.get("GITHUB_JOB")
+    return job if job in sections(LIST.read_text()) else None
+
+
+def expected(*kinds, job=None):
+    """The lines of these kinds, of one job or of all."""
+    lines = [line for name, listed in sections(LIST.read_text()).items() if job in (None, name)
+             for line in listed.items()]
     return {campaign: ended for campaign, ended in lines if campaign.split()[0] in kinds}
 
 
@@ -303,7 +582,8 @@ def compare(job, wanted, results, broken=()):
         elif ended != wanted[campaign]:
             other.append(f"WRONG END   {campaign}: `{ended}`, not `{wanted[campaign]}`")
         else:
-            good = campaign.startswith("theorem ") or re.match(r"ok|matches|passed|\d", ended)
+            good = campaign.startswith(("theorem ", "proof ")) or re.match(
+                r"ok|matches|passed|proved|\d", ended)
             group = "Known limits" if "known_limit_" in campaign else (
                 "Holds" if good else "Refused, as it must be")
             table[group].append(f"  {campaign}  {ended}" + (f"  ({details})" if details else ""))
@@ -353,20 +633,30 @@ def collect(campaigns):
     return results, []
 
 
+def absent(job):
+    """The tools that the lines of the job need, and that are not here."""
+    kinds = {line.split()[0] for line in sections(LIST.read_text()).get(job, ())}
+    needed = {tool: kind for kind in sorted(kinds) for tool in TOOLS.get(kind, ())}
+    return [f"{tool} is missing, which the `{kind}` lines of {job} need"
+            for tool, kind in sorted(needed.items()) if not shutil.which(tool)]
+
+
 def start(directory):
+    if missing := absent(os.environ.get("GITHUB_JOB")):
+        print(*missing, sep="\n", file=sys.stderr)
+        sys.exit(2)
     directory = Path(directory).resolve()
     if directory.exists():
         sys.exit(f"{directory} exists: it may hold the results of another run")
     directory.mkdir(parents=True)
     print(f"CAMPAIGNS={directory}")
-    print(f"EPHYRA_REPORT_JSON={directory / 'ephyra.jsonl'}")
     print(f"SPOCK_TRACE_DIR={directory / 'traces'}")
     # Cargo and Go start every test binary through this.
     print(f"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER={SPEC / 'ran.sh'}")
     print(f"GOFLAGS=-exec={SPEC / 'ran.sh'}")
 
 
-def ignored(workspace=SPEC.parents[3] / "bitmagnet-rs"):
+def ignored(workspace=WORKSPACE):
     """`test BINARY::TEST` for each ignored test, with the names that ran.sh keeps."""
     built = run("cargo", "test", "--workspace", "--lib", "--bins", "--tests", "--no-run",
                 "--message-format=json", cwd=workspace)
@@ -383,12 +673,19 @@ def ignored(workspace=SPEC.parents[3] / "bitmagnet-rs"):
             yield f"test {name}::{test}"
 
 
-def everywhere(directory):
+def everywhere(directory, skipped=()):
     """Prints the ignored tests that no job ran. Returns the exit code."""
     lists = list(directory.glob("*/ignored.txt"))
     if len(lists) != 1 or not (wanted := lists[0].read_text().splitlines()):
         print(f"NO VERDICT  {len(lists)} lists of ignored tests, or an empty one, in {directory}")
         return 2
+    for name in skipped:
+        tests = [test for test in wanted if test.startswith(f"test {name}::")]
+        print(f"SKIPPED     {name}: {len(tests)} tests, as nothing that they test has changed")
+        if not tests:
+            print(f"NO VERDICT  no ignored test is in {name}")
+            return 2
+        wanted = [test for test in wanted if test not in tests]
     twice = sorted({test for test in wanted if wanted.count(test) > 1})
     ended = {}
     for file in sorted(set(directory.glob("*/*.txt")) - set(lists)):
@@ -404,17 +701,28 @@ def everywhere(directory):
     return 2 if twice or never else 0
 
 
+def of_no_job():
+    """The sections of the list that no job compares with what it ran."""
+    comparing = re.compile(rf"campaigns\.py ({'|'.join(['verdict', *KINDS])}( bitmagnet-[a-z-]+)*)$", re.M)
+    compared = {job[1] for file in WORKFLOWS.glob("*.yml") for job in re.finditer(
+        r"(?ms)^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:$|\Z)", file.read_text())
+        if comparing.search(job[2])}
+    return [name for name in sections(LIST.read_text()) if name not in compared]
+
+
 def verdict(job, directory):
     wanted = sections(LIST.read_text()).get(job, {})
-    results, broken = [], []
+    results = []
+    broken = [f"[{name}] in {LIST.name}: no job of this name compares its lines, so nobody misses them"
+              for name in of_no_job()]
     for file in sorted(directory.glob("*.json")):
         saved = json.loads(file.read_text())
         results += saved["results"]
         broken += saved["broken"]
 
     def recorded():
-        if (reports := directory / "ephyra.jsonl").exists():
-            yield from from_ephyra(reports.read_text())
+        for file in sorted(directory.glob("ephyra/*.jsonl")):
+            yield from from_ephyra(file.read_text())
         # A listed test brings in all of its module, so a new one beside it needs a line too.
         modules = {name.rpartition("::")[0] for name in wanted if name.startswith("test ")}
         for file in sorted(directory.glob("tests/*.txt")):
@@ -428,11 +736,13 @@ def verdict(job, directory):
 
 
 KINDS = {
-    "models": (models, "model"),
+    "models": (models, "model", "inductive"),
     "charts": (charts, "chart"),
     "traces": (traces, "trace"),
     "drivers": (drivers, "driver"),
     "theorems": (theorems, "theorem"),
+    "proofs": (proofs, "proof"),
+    "harnesses": (harnesses, "harness"),
 }
 
 
@@ -443,23 +753,27 @@ def main():
         start(sys.argv[2])
     elif command == "ignored" and len(sys.argv) == 2:
         print(*ignored(), sep="\n")
-    elif command == "everywhere" and len(sys.argv) == 3:
-        return everywhere(Path(sys.argv[2]))
+    elif command == "everywhere" and len(sys.argv) >= 3:
+        return everywhere(Path(sys.argv[2]), sys.argv[3:])
     elif command == "verdict" and kept:
         code = verdict(os.environ["GITHUB_JOB"], Path(kept))
         no_longer_expected()
         return code
     elif command in KINDS:
-        campaigns, kind = KINDS[command]
+        campaigns, *kinds = KINDS[command]
         results, broken = collect(campaigns())
         if kept:
             with open(Path(kept) / f"{command}.json", "x") as file:
                 json.dump({"results": results, "broken": broken}, file)
         tools = [name for name, *_ in results if name.startswith("tool ")]
-        wanted = expected(kind) | {name: ended for name, ended in expected("tool").items()
-                                   if name in tools}
-        job = next(job for job, lines in sections(LIST.read_text()).items()
-                   if any(line.startswith(f"{kind} ") for line in lines))
+        # Only drivers are in more than one job. The other kinds run whole, wherever they do.
+        job = this_job() if "driver" in kinds else None
+        wanted = expected(*kinds, job=job) | {
+            name: ended for name, ended in expected("tool").items() if name in tools}
+        if command == "harnesses" and (crates := sys.argv[2:]):
+            wanted = {name: ended for name, ended in wanted.items() if name in tools or crate_of(name) in crates}
+        job = job or next(job for job, lines in sections(LIST.read_text()).items()
+                          if any(line.startswith(f"{kinds[0]} ") for line in lines))
         return compare(job, wanted, results, broken)
     else:
         sys.exit(__doc__)

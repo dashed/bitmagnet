@@ -83,6 +83,7 @@ use bitmagnet_classifier::resolver::tmdb::{
     TvDetailsResponse,
 };
 use bitmagnet_classifier::ResolveError;
+use bitmagnet_common::backoff::doubled;
 use reqwest::Url;
 use serde::de::DeserializeOwned;
 use tokio::sync::{Mutex, Semaphore};
@@ -93,7 +94,7 @@ use crate::limiter::RateLimiter;
 use crate::request as requests;
 use crate::request::TmdbRequestSpec;
 use crate::transport::{
-    execute_with_retry, HttpResponse, ReqwestTransport, RetryPolicy, Transport,
+    execute_with_retry, nanos, HttpResponse, ReqwestTransport, RetryPolicy, Transport,
 };
 
 /// Go `semaphore.NewWeighted(2)` (`requester_lazy.go:76`).
@@ -167,10 +168,7 @@ impl KeyCheckRetry {
     /// The wait after `failures` failed validations in a row (at least one).
     #[must_use]
     pub fn after(self, failures: u32) -> Duration {
-        let doublings = failures.saturating_sub(1).min(31);
-        self.initial
-            .checked_mul(1_u32 << doublings)
-            .map_or(self.max, |wait| wait.min(self.max))
+        Duration::from_nanos(doubled(nanos(self.initial), failures, nanos(self.max)))
     }
 }
 

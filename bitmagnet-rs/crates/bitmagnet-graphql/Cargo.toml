@@ -20,6 +20,7 @@ bitmagnet-proto = { path = "../bitmagnet-proto" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-search-query = { path = "../bitmagnet-search-query" }
 bitmagnet-search-serve = { path = "../bitmagnet-search-serve" }
+bitmagnet-service = { path = "../bitmagnet-service" }
 anyhow = { workspace = true }
 async-trait = "0.1"
 async-graphql = "7"

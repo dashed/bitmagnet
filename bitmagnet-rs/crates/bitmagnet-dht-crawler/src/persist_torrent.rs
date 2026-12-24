@@ -17,49 +17,24 @@ use bitmagnet_model::{
     TorrentFileSummary,
 };
 use bitmagnet_queue::{
-    new_queue_job, process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob,
-    QueueJobOptions, PROCESS_TORRENT_SHADOW,
+    process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
 };
 
+use crate::batch_write::Saved;
 use crate::DhtPersistTorrentRequest;
 
 /// Go's production default retained-file threshold.
-pub const DHT_TORRENT_DEFAULT_SAVE_FILES_THRESHOLD: u64 = 100;
+pub(crate) const DHT_TORRENT_DEFAULT_SAVE_FILES_THRESHOLD: u64 = 100;
 /// Go's exact classifier job payload limit.
 pub const DHT_TORRENT_CLASSIFIER_BATCH_LIMIT: usize = 100;
 /// Go delays classifier jobs by one minute so the first scrape can run.
-pub const DHT_TORRENT_CLASSIFIER_DELAY: Duration = Duration::from_secs(60);
+pub(crate) const DHT_TORRENT_CLASSIFIER_DELAY: Duration = Duration::from_secs(60);
 /// Source key seeded by the production migration.
-pub const DHT_TORRENT_SOURCE: &str = "dht";
-
-/// Classifier queue selected for jobs emitted with persisted DHT torrents.
-///
-/// `Shadow` isolates classifier consumption from Go's live queue, but it does
-/// not make torrent persistence itself read-only: the surrounding transaction
-/// still writes every planned torrent, source, file, pieces, and queue row.
-/// Nothing takes jobs from that queue, so Shadow activation requires a consumer
-/// and an active-fingerprint collision gate.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum DhtCrawlerClassifierQueue {
-    Shadow,
-    #[default]
-    Live,
-}
-
-impl DhtCrawlerClassifierQueue {
-    /// Exact PostgreSQL queue name selected by this target.
-    #[must_use]
-    pub const fn queue_name(self) -> &'static str {
-        match self {
-            Self::Shadow => PROCESS_TORRENT_SHADOW,
-            Self::Live => bitmagnet_queue::PROCESS_TORRENT,
-        }
-    }
-}
+pub(crate) const DHT_TORRENT_SOURCE: &str = "dht";
 
 /// An already-resolved full-v2-to-primary snapshot supplied by a later lookup
 /// adapter. The planner neither queries nor resolves conflicting database rows.
-pub type DhtResolvedExistingV2 = BTreeMap<[u8; 32], Id20>;
+pub(crate) type DhtResolvedExistingV2 = BTreeMap<[u8; 32], Id20>;
 
 /// Pure torrent-projection policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,49 +54,27 @@ impl Default for DhtTorrentPlanConfig {
 
 /// Reusable, effect-free planner configured with one projection policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DhtTorrentPlanner {
+pub(crate) struct DhtTorrentPlanner {
     config: DhtTorrentPlanConfig,
-    classifier_queue: DhtCrawlerClassifierQueue,
 }
 
 impl DhtTorrentPlanner {
     /// Construct a planner. This performs no lookup or other external effect.
     #[must_use]
-    pub const fn new(config: DhtTorrentPlanConfig) -> Self {
-        Self::with_classifier_queue(config, DhtCrawlerClassifierQueue::Live)
+    pub(crate) const fn new(config: DhtTorrentPlanConfig) -> Self {
+        Self { config }
     }
 
-    /// Construct a planner with an explicit classifier queue target.
-    ///
-    /// This performs no lookup or other external effect.
-    #[must_use]
-    pub const fn with_classifier_queue(
-        config: DhtTorrentPlanConfig,
-        classifier_queue: DhtCrawlerClassifierQueue,
-    ) -> Self {
-        Self {
-            config,
-            classifier_queue,
-        }
-    }
-
-    /// Return the immutable projection policy.
-    #[must_use]
-    pub const fn config(&self) -> DhtTorrentPlanConfig {
+    #[cfg(test)]
+    pub(crate) const fn config(&self) -> DhtTorrentPlanConfig {
         self.config
-    }
-
-    /// Return the immutable classifier queue target.
-    #[must_use]
-    pub const fn classifier_queue(&self) -> DhtCrawlerClassifierQueue {
-        self.classifier_queue
     }
 
     /// Produce the sorted, unique full-v2 keys carried by identity-valid
     /// requests that a caller must resolve before invoking [`Self::plan`].
     /// Identity-invalid input never causes lookup I/O.
     #[must_use]
-    pub fn v2_lookup_keys(&self, requests: &[DhtPersistTorrentRequest]) -> Vec<[u8; 32]> {
+    pub(crate) fn v2_lookup_keys(&self, requests: &[DhtPersistTorrentRequest]) -> Vec<[u8; 32]> {
         requests
             .iter()
             .filter(|request| request_carries_primary_identity(request))
@@ -133,7 +86,7 @@ impl DhtTorrentPlanner {
 
     /// Plan one ordered batch from an already-resolved v2 snapshot.
     #[must_use]
-    pub fn plan(
+    pub(crate) fn plan(
         &self,
         requests: &[DhtPersistTorrentRequest],
         existing_v2: &DhtResolvedExistingV2,
@@ -143,7 +96,7 @@ impl DhtTorrentPlanner {
             existing_v2,
             self.config,
             &mut |files| serialize_files(files).map_err(|error| error.to_string()),
-            &mut |hashes| build_classifier_job(hashes, self.classifier_queue),
+            &mut build_classifier_job,
         )
     }
 }
@@ -203,7 +156,7 @@ pub struct DhtTorrentPiecesWrite {
 
 /// Stable planner diagnostics for Go-compatible availability fallbacks.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DhtTorrentPlanDiagnostic {
+pub(crate) enum DhtTorrentPlanDiagnostic {
     /// Go keeps the relational projection when optional blob encoding fails.
     BlobEncodingFailed {
         input_index: u64,
@@ -217,7 +170,7 @@ pub enum DhtTorrentPlanDiagnostic {
 
 /// A request that could not be safely projected.
 #[derive(Debug)]
-pub struct DhtTorrentProjectionFailure {
+pub(crate) struct DhtTorrentProjectionFailure {
     pub input_index: u64,
     pub info_hash: Id20,
     pub error: DhtTorrentProjectionError,
@@ -226,7 +179,7 @@ pub struct DhtTorrentProjectionFailure {
 /// Checked failures that Go currently relies on upstream validation or native
 /// integer behavior to avoid.
 #[derive(Debug, PartialEq, Eq)]
-pub enum DhtTorrentProjectionError {
+pub(crate) enum DhtTorrentProjectionError {
     IdentityMismatch,
     InvalidNameUtf8,
     NameContainsNul,
@@ -309,7 +262,7 @@ impl Error for DhtTorrentProjectionError {
 
 /// Exact planner conservation counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DhtTorrentPlanCounts {
+pub(crate) struct DhtTorrentPlanCounts {
     pub input: u64,
     pub v2_dropped: u64,
     pub primary_dropped: u64,
@@ -318,9 +271,14 @@ pub struct DhtTorrentPlanCounts {
 }
 
 impl DhtTorrentPlanCounts {
+    /// Those that the transaction does not have.
+    pub(crate) const fn left_out(self) -> u64 {
+        self.input - self.projected
+    }
+
     /// Every input has exactly one terminal planner disposition.
     #[must_use]
-    pub const fn conserves(self) -> bool {
+    pub(crate) const fn conserves(self) -> bool {
         let Some(total) = self.v2_dropped.checked_add(self.primary_dropped) else {
             return false;
         };
@@ -349,25 +307,22 @@ pub struct DhtTorrentTransactionPlan {
 
 /// All inert outputs of one pure planning call.
 #[derive(Debug, Default)]
-pub struct DhtTorrentPersistPlan {
+pub(crate) struct DhtTorrentPersistPlan {
     pub transaction: DhtTorrentTransactionPlan,
     pub classifier_groups: Vec<Vec<Id20>>,
     /// Deterministic first-primary input order. Go sends the same set through
-    /// map iteration, whose order is unspecified.
-    pub scrape_candidates: Vec<DhtInfoHashTriageRequest>,
+    /// map iteration, whose order is unspecified. The way to them is [`Self::into_scrapes`].
+    scrape_candidates: Vec<DhtInfoHashTriageRequest>,
     pub projection_failures: Vec<DhtTorrentProjectionFailure>,
     pub diagnostics: Vec<DhtTorrentPlanDiagnostic>,
     pub counts: DhtTorrentPlanCounts,
 }
 
-/// Plan one ordered batch without performing any external effect.
-#[must_use]
-pub fn plan_dht_torrent_batch(
-    requests: &[DhtPersistTorrentRequest],
-    existing_v2: &DhtResolvedExistingV2,
-    config: DhtTorrentPlanConfig,
-) -> DhtTorrentPersistPlan {
-    DhtTorrentPlanner::new(config).plan(requests, existing_v2)
+impl DhtTorrentPersistPlan {
+    /// The torrents to scrape, once the batch is saved. The scrape finds nothing to update before.
+    pub(crate) fn into_scrapes(self, _: Saved) -> Vec<DhtInfoHashTriageRequest> {
+        self.scrape_candidates
+    }
 }
 
 type BlobEncoder<'a> = dyn FnMut(&[BlobFile]) -> Result<Vec<u8>, String> + 'a;
@@ -729,10 +684,7 @@ fn checked_file_summary(
     })
 }
 
-fn build_classifier_job(
-    hashes: &[Id20],
-    classifier_queue: DhtCrawlerClassifierQueue,
-) -> Result<QueueJob, String> {
+fn build_classifier_job(hashes: &[Id20]) -> Result<QueueJob, String> {
     let params = ProcessTorrentParams {
         info_hashes: hashes
             .iter()
@@ -741,13 +693,7 @@ fn build_classifier_job(
         ..ProcessTorrentParams::default()
     };
     let options = QueueJobOptions::default().with_delay(DHT_TORRENT_CLASSIFIER_DELAY);
-    match classifier_queue {
-        DhtCrawlerClassifierQueue::Shadow => {
-            new_queue_job(PROCESS_TORRENT_SHADOW, &params, options.with_max_retries(2))
-        }
-        DhtCrawlerClassifierQueue::Live => process_torrent_job(&params, options),
-    }
-    .map_err(|error| error.to_string())
+    process_torrent_job(&params, options).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -757,9 +703,7 @@ mod tests {
 
     use bitmagnet_metainfo::parse_info_bytes;
     use bitmagnet_model::{deserialize_files, FileType};
-    use bitmagnet_queue::{
-        fingerprint, QueueJobStatus, DEFAULT_ARCHIVAL_DURATION, PROCESS_TORRENT,
-    };
+    use bitmagnet_queue::{QueueJobStatus, DEFAULT_ARCHIVAL_DURATION};
     use serde_json::Value;
     use sha1::Sha1;
     use sha2::Digest;
@@ -1146,15 +1090,6 @@ mod tests {
                 save_files_threshold: 100,
             }
         );
-        assert_eq!(planner.classifier_queue(), DhtCrawlerClassifierQueue::Live);
-        assert_eq!(
-            DhtCrawlerClassifierQueue::default().queue_name(),
-            PROCESS_TORRENT
-        );
-        assert_eq!(
-            DhtCrawlerClassifierQueue::Shadow.queue_name(),
-            PROCESS_TORRENT_SHADOW
-        );
         assert_eq!(DHT_TORRENT_CLASSIFIER_BATCH_LIMIT, 100);
         assert_eq!(DHT_TORRENT_CLASSIFIER_DELAY, Duration::from_secs(60));
         assert_eq!(DHT_TORRENT_SOURCE, "dht");
@@ -1298,7 +1233,7 @@ mod tests {
 
         let jobs: Vec<_> = groups
             .iter()
-            .map(|group| build_classifier_job(group, DhtCrawlerClassifierQueue::Live).unwrap())
+            .map(|group| build_classifier_job(group).unwrap())
             .collect();
         for (actual, expected) in jobs.iter().zip(expected["queueJobs"].as_array().unwrap()) {
             assert_eq!(actual.queue, text(expected, "queue"));
@@ -1327,46 +1262,17 @@ mod tests {
     }
 
     #[test]
-    fn classifier_queue_target_changes_only_queue_and_fingerprint() {
-        let hashes = [id_from_number(1), id_from_number(2)];
-        let live = build_classifier_job(&hashes, DhtCrawlerClassifierQueue::Live).unwrap();
-        let shadow = build_classifier_job(&hashes, DhtCrawlerClassifierQueue::Shadow).unwrap();
-
-        assert_eq!(live.queue, PROCESS_TORRENT);
-        assert_eq!(shadow.queue, PROCESS_TORRENT_SHADOW);
-        assert_eq!(live.payload, shadow.payload);
-        assert_eq!(live.status, shadow.status);
-        assert_eq!(live.max_retries, 2);
-        assert_eq!(live.max_retries, shadow.max_retries);
-        assert_eq!(live.priority, shadow.priority);
-        assert_eq!(live.archival_duration, shadow.archival_duration);
-        assert_eq!(live.delay, DHT_TORRENT_CLASSIFIER_DELAY);
-        assert_eq!(live.delay, shadow.delay);
-        assert_eq!(
-            live.fingerprint,
-            fingerprint(PROCESS_TORRENT, &live.payload)
-        );
-        assert_eq!(
-            shadow.fingerprint,
-            fingerprint(PROCESS_TORRENT_SHADOW, &shadow.payload)
-        );
-        assert_ne!(live.fingerprint, shadow.fingerprint);
-    }
-
-    #[test]
     fn blob_failure_keeps_relational_projection_and_classifier() {
         let rows = fixture_rows();
         let case = &rows[2]["input"]["cases"][0];
         let request = fixture_request(case, "127.0.0.1:6881".parse().unwrap());
         let mut encoder = |_files: &[BlobFile]| Err("scripted encoder failure".to_owned());
-        let mut jobs =
-            |hashes: &[Id20]| build_classifier_job(hashes, DhtCrawlerClassifierQueue::Live);
         let plan = plan_with(
             &[request],
             &DhtResolvedExistingV2::new(),
             fixture_config(case),
             &mut encoder,
-            &mut jobs,
+            &mut build_classifier_job,
         );
 
         assert_eq!(plan.transaction.torrents.len(), 1);

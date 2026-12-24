@@ -107,10 +107,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        dht_discovery_channel, ByteString, CryptoTransactionIdIssuer, DatagramReceiver,
-        DatagramSender, DhtDiscoveryOffer, DhtDiscoveryStats, DhtDriver, DhtDriverError,
-        DhtResponderLookup, DhtResponderSample, DhtSendError, Id20, KTableCommand, KTableHashPeer,
-        KrpcError, MessageArgs, MessageReturn, ReceivedDatagram, RoutingNode, TransactionRegistry,
+        dht_discovery_channel, send_dht_reply, ByteString, DatagramSender, DhtDiscoveryOffer,
+        DhtDiscoveryStats, DhtResponderLookup, DhtResponderSample, DhtSendError, Id20,
+        KTableCommand, KTableHashPeer, KrpcError, MessageArgs, MessageReturn, RoutingNode,
     };
 
     #[derive(Clone)]
@@ -118,35 +117,10 @@ mod tests {
         node: Option<RoutingNode>,
     }
 
-    struct OneReceiver {
-        source: SocketAddr,
-        wire: Option<Vec<u8>>,
-    }
-
     #[derive(Debug, PartialEq, Eq)]
     struct SendFailure;
 
     struct FailingSender;
-
-    impl DatagramReceiver for OneReceiver {
-        type Error = std::convert::Infallible;
-
-        fn receive<'a>(
-            &'a mut self,
-            buffer: &'a mut [u8],
-        ) -> Pin<Box<dyn Future<Output = Result<ReceivedDatagram, Self::Error>> + Send + 'a>>
-        {
-            let source = self.source;
-            let wire = self.wire.take().expect("one scripted receive");
-            Box::pin(async move {
-                buffer[..wire.len()].copy_from_slice(&wire);
-                Ok(ReceivedDatagram {
-                    length: wire.len(),
-                    source,
-                })
-            })
-        }
-    }
 
     impl DatagramSender for FailingSender {
         type Error = SendFailure;
@@ -454,25 +428,12 @@ mod tests {
         let source = "192.0.2.1:6881".parse().unwrap();
         let mut request_args = args(None);
         request_args.id = Id20::from_hex("0000000000000000000000000000000000000042").unwrap();
-        let mut request = request(b"ping", Some(request_args));
-        request.message_type = ByteString::new(b"q".to_vec());
-        request.response = None;
-        request.error = None;
-        let mut driver = DhtDriver::from_dispatcher(
-            OneReceiver {
-                source,
-                wire: Some(request.encode().unwrap()),
-            },
-            TransactionRegistry::<CryptoTransactionIdIssuer>::default(),
-            FailingSender,
-            dispatcher,
-        );
-
-        let Err(DhtDriverError::Send { prepared, error }) = driver.drive_one().await else {
-            panic!("expected exact reply transport failure")
-        };
-        assert!(matches!(*prepared, DhtDispatchOutcome::Reply(_)));
-        assert!(matches!(error, DhtSendError::Transport(SendFailure)));
+        let prepared = dispatcher.dispatch(source, &request(b"ping", Some(request_args)));
+        assert!(matches!(prepared, DhtDispatchOutcome::Reply(_)));
+        assert!(matches!(
+            send_dht_reply(&mut FailingSender, prepared.reply()).await,
+            Err(DhtSendError::Transport(SendFailure))
+        ));
         assert_eq!(
             discovered.try_recv().unwrap(),
             RoutingNode {

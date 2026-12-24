@@ -20,6 +20,7 @@ use sqlx::{Connection as _, PgConnection};
 use tokio::task::JoinHandle;
 
 use super::commit_proxy::{Commit, CommitProxy, Fate, Held};
+use super::roles::Roles;
 use super::*;
 
 type Polled = Result<AdmittedConsumeOutcome, String>;
@@ -134,7 +135,7 @@ impl Driven {
 /// The persisted filter, read without the blocking manager, which writes it.
 async fn persisted_filter(connection: &mut PgConnection) -> Option<StableBloomFilter> {
     let bytes: Vec<u8> =
-        sqlx::query_scalar("SELECT lo_get(oid) FROM bloom_filters WHERE key = 'blocked_torrents'")
+        sqlx::query_scalar("SELECT lo_get(oid) FROM bloom_filters WHERE oid IS NOT NULL")
             .fetch_optional(connection)
             .await
             .expect("read the persisted filter")?;
@@ -219,9 +220,12 @@ fn purpose(commit: &observer::Commit) -> Commit {
 /// not there, and ends each `commit` with `fate`. Then drops that worker and
 /// lets a second one finish. Returns what the first one said, and what each left.
 ///
+/// The torrent with new content had another classification, which goes. If the
+/// commit is rolled back, `bloom_filters` has had a row without a filter.
+///
 /// The observer's triggers say independently of the proxy which of the first
 /// worker's transactions committed, and whether anything was rolled back.
-async fn run_job(commit: Commit, fate: Fate) -> (Polled, Left, Left) {
+async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Polled, Left, Left) {
     let url = std::env::var(TEST_DATABASE_URL).expect("checked by connect");
     let pool = connect().await;
     seed_tmdb_fixture(&pool).await;
@@ -233,6 +237,24 @@ async fn run_job(commit: Commit, fate: Fate) -> (Polled, Left, Left) {
     ] {
         sqlx::raw_sql(sql).execute(&pool).await.expect("seed");
     }
+    sqlx::query(
+        "INSERT INTO torrent_contents (info_hash, content_type, languages, created_at, \
+         updated_at, tsv, published_at, size) \
+         VALUES (decode($1, 'hex'), 'audiobook', '[]', now(), now(), '', now(), 1)",
+    )
+    .bind(HASH_FOUND)
+    .execute(&pool)
+    .await
+    .expect("seed another classification");
+    if fate == Fate::RolledBack {
+        sqlx::raw_sql(
+            "INSERT INTO bloom_filters (key, created_at, updated_at) \
+             VALUES ('blocked_torrents', now(), now())",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed a row without a filter");
+    }
     enqueue(
         &QueueStore::new(pool.clone()),
         &flags_on_params(&[HASH_FOUND, HASH_A, HASH_MISSING]),
@@ -242,7 +264,7 @@ async fn run_job(commit: Commit, fate: Fate) -> (Polled, Left, Left) {
     let mut observer = Observer::start(&url, TEST_DATABASE_NAME, process_torrent::TABLES)
         .await
         .expect("observe the database");
-    let mut first = Driven::start(observer.connect_as("first"), found_answers()).await;
+    let mut first = Driven::start(worker.clone().application_name("first"), found_answers()).await;
     let mut said = first.poll().await;
     while said.is_none() {
         let held = first.held.as_ref().expect("a commit").commit;
@@ -268,7 +290,8 @@ async fn run_job(commit: Commit, fate: Fate) -> (Polled, Left, Left) {
         "{ended:?}: {look:?}"
     );
 
-    let mut second = Driven::start(observer.connect_as("second"), found_answers()).await;
+    let mut second =
+        Driven::start(worker.clone().application_name("second"), found_answers()).await;
     for _ in 0..20 {
         sqlx::raw_sql(
             "UPDATE queue_jobs SET run_after = now() - interval '1 second' \
@@ -299,7 +322,15 @@ async fn each_commit_can_fail_or_go_unheard() {
     use Commit::{Flush, Persist, Publish, Settle};
     use Fate::{Acknowledged, ReplyLost, RolledBack};
 
-    let (said, by_first, whole) = run_job(Settle, Acknowledged).await;
+    // It finds content, deletes a torrent and splits a job, so it needs all rights of its role.
+    let url = std::env::var(TEST_DATABASE_URL).expect("a migrated database");
+    let mut admin = connect().await.acquire().await.expect("connect").detach();
+    let (roles, worker) = Roles::make(&url, "process_torrent.sql")
+        .await
+        .expect("make the worker's role");
+    let worker = PgConnectOptions::from_str(&worker).expect("the worker's URL");
+
+    let (said, by_first, whole) = run_job(&worker, Settle, Acknowledged).await;
     assert!(
         matches!(
             said,
@@ -317,6 +348,8 @@ async fn each_commit_can_fail_or_go_unheard() {
         whole.jobs,
         ["[found,banned,missing] processed 0", "[missing] failed 2"]
     );
+    let is_old = |row: &String| row.contains("audiobook");
+    assert!(!whole.image.iter().any(is_old), "{whole:?}");
     let written = |left: &Left| attached(&left.image, HASH_FOUND, "\"777\"");
     let content = |left: &Left| (left.image.iter()).any(|row| row.contains("\"Found Film\""));
     let tag = format!("tag {HASH_FOUND} by-hand");
@@ -340,7 +373,7 @@ async fn each_commit_can_fail_or_go_unheard() {
         (Settle, ReplyLost, "processed", true, true, true, false),
     ] {
         let case = format!("{commit:?} {fate:?}");
-        let (said, by_first, end) = run_job(commit, fate).await;
+        let (said, by_first, end) = run_job(&worker, commit, fate).await;
         assert_eq!(said.is_err(), commit == Settle, "{case}: {said:?}");
         let mut jobs = vec![format!("[found,banned,missing] {job} 0")];
         if retry_job {
@@ -373,6 +406,10 @@ async fn each_commit_can_fail_or_go_unheard() {
             "{case}"
         );
     }
+    roles
+        .drop(&mut admin)
+        .await
+        .expect("drop the worker's role");
 }
 
 const DRIVE_REPLIES: &str = "SPOCK_DRIVE_REPLIES";
@@ -407,11 +444,12 @@ struct Drive {
 }
 
 impl Drive {
-    async fn start(options: PgConnectOptions, variant: &str) -> Self {
+    /// The worker connects with rights of its own, and the driver as a superuser.
+    async fn start(superuser: PgConnectOptions, options: PgConnectOptions, variant: &str) -> Self {
         Self {
             pool: PgPoolOptions::new()
                 .max_connections(2)
-                .connect_with(options.clone())
+                .connect_with(superuser)
                 .await
                 .expect("connect the driver"),
             ends: match variant {
@@ -690,11 +728,12 @@ impl Drive {
         .collect()
     }
 
-    /// The torrents of the job whose row the worker has locked.
+    /// The torrents of the job that the worker has claimed. It can also have locked one
+    /// that waits, `FOR SHARE`, because that job already does what a new one would.
     async fn claimed(&self, jobs: &[DrivenJob]) -> BTreeSet<String> {
         let mut tx = self.pool.begin().await.expect("begin");
         let free: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM queue_jobs FOR UPDATE SKIP LOCKED")
+            sqlx::query_scalar("SELECT id FROM queue_jobs FOR SHARE SKIP LOCKED")
                 .fetch_all(&mut *tx)
                 .await
                 .expect("read the jobs that are free");
@@ -732,28 +771,17 @@ async fn drive() {
         .open(replies)
         .expect("open the way back to spock");
     let variant = std::env::var(DRIVE_VARIANT).expect("a variant");
-    let mut url: Url = std::env::var(TEST_DATABASE_URL)
-        .expect("a migrated database")
-        .parse()
-        .expect("its URL");
-    let from = url.path().trim_start_matches('/').to_owned();
-    let copy = format!("bitmagnet_lost_replies_{}", std::process::id());
-    url.set_path("/postgres");
-    let mut admin = PgConnection::connect(url.as_str())
+    let mut copy = DatabaseCopy::new("bitmagnet_lost_replies").await;
+    let worker = copy.role("process_torrent.sql").await;
+    // The worker makes its own filter. One in the copied database belongs to a superuser.
+    let mut inside = PgConnection::connect_with(&copy.options)
         .await
-        .expect("connect to copy the database");
-    let drop = format!(r#"DROP DATABASE IF EXISTS "{copy}" WITH (FORCE)"#);
-    let create = format!(r#"CREATE DATABASE "{copy}" TEMPLATE "{from}""#);
-    for sql in [&drop, &create] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
-            .execute(&mut admin)
-            .await
-            .expect("copy the database");
-    }
-    url.set_path(&format!("/{copy}"));
-
-    let options = PgConnectOptions::from_str(url.as_str()).expect("the copy's URL");
-    let mut drive = Drive::start(options, &variant).await;
+        .expect("connect to the copy");
+    sqlx::raw_sql("DELETE FROM bloom_filters")
+        .execute(&mut inside)
+        .await
+        .expect("empty the filters");
+    let mut drive = Drive::start(copy.options.clone(), worker, &variant).await;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.expect("a request")).expect("JSON");
         let took = match request["op"].as_str() {
@@ -773,8 +801,5 @@ async fn drive() {
         let reply = json!({ "outcome": outcome, "state": drive.state().await });
         writeln!(replies, "{reply}").expect("reply");
     }
-    sqlx::raw_sql(sqlx::AssertSqlSafe(drop))
-        .execute(&mut admin)
-        .await
-        .expect("drop the copy");
+    copy.drop().await;
 }

@@ -10,13 +10,7 @@ pub mod schema;
 
 pub use health::RuntimeConfig;
 pub use pg::{admit_pg, PgAdmissionError};
-pub use schema::file_search_client::{
-    DisabledFileSearchBackend, FileSearchClientConfig, L2FileHit, L2FileRowsResult,
-    L2FileSearchBackend, TonicFileSearchClient, MAX_L2_FILE_WINDOW,
-};
-pub use schema::lane_c::LaneCSearchRuntime;
-pub use schema::lane_s::{LaneSSearchBackend, SqlxLaneSSearchBackend};
-pub use schema::runtime::{hydrate_l2_file_rows, PgL2SearchRuntime};
+pub use schema::SearchRuntimeData;
 pub use schema::{
     admit_torrent_delete_writer_authority, PgTorrentDeleteMutationsRuntime,
     TorrentDeleteMutationsError, TorrentDeleteMutationsRuntime, TorrentDeleteMutationsRuntimeData,
@@ -63,4 +57,3 @@ pub use schema::{
     PgTorrentTagsRuntime, SuggestTagsRequest, SuggestedTagRecord, TorrentTagsError,
     TorrentTagsRuntime, TorrentTagsRuntimeData,
 };
-pub use schema::{SearchRuntime, SearchRuntimeData};
