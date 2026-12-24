@@ -25,7 +25,6 @@
 
 pub mod decode;
 pub mod delta;
-#[cfg(any(feature = "duckdb-sort", test))]
 #[cfg_attr(not(feature = "duckdb-sort"), allow(dead_code))]
 mod duck;
 pub mod export;

@@ -179,6 +179,7 @@ model parquet_publish::bug_never_names                          invariant State:
 model parquet_fold::backlog                   ok
 model parquet_fold::before_all_at_once        property State::the_backlog_shrinks
 model parquet_fold::bug_stops_at_a_large_one  property State::the_backlog_shrinks
+model parquet_fold::bug_skips_a_large_one     invariant State::tiers_never_grow
 
 # everystate, for each configuration of a chart
 chart worker_loop/WorkerLoop                              ok

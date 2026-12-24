@@ -5,6 +5,7 @@
 //! have the files of those that still exist. Every column of every file is read, and the
 //! aggregates must fit the files.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -99,6 +100,11 @@ pub(crate) fn manifest(root: &Path) -> Result<Option<Manifest>> {
         }
     }
     ensure!(has_base, "the manifest names no base");
+    // The version of the program before this one refuses to fold otherwise.
+    ensure!(
+        found.segments.is_sorted_by_key(|segment| Reverse(segment.tier)),
+        "a newer segment has a higher tier: {text}"
+    );
     Ok(Some(found))
 }
 

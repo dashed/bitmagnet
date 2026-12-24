@@ -18,10 +18,18 @@ use sqlx::postgres::PgConnectOptions;
 use super::cases::{COMPACT, DELTA, FOLD, MERGE_BASE, PRUNE, SEAL};
 use super::disk::Contents;
 use super::traced::{Stop, Traced};
-use super::tree;
+use super::tree::{self, Segment};
 use super::world::{time_of, World};
 
-const JOBS: [&[&str]; 6] = [SEAL, DELTA, FOLD, COMPACT, MERGE_BASE, PRUNE];
+/// A quarter of this is what a fold takes at once: two of the segments that are made here, or a
+/// single one.
+const FOLD_TWO: &[&str] = &["BITMAGNET_SORT_MEMORY=32000B", "fold", "--tier", "0"];
+const FOLD_NONE: &[&str] = &["BITMAGNET_SORT_MEMORY=4B", "fold", "--tier", "0"];
+const FOLD_AGAIN: &[&str] = &["BITMAGNET_SORT_MEMORY=32000B", "fold", "--tier", "1"];
+const FOLDS: std::ops::RangeInclusive<usize> = 5..=8;
+const JOBS: [&[&str]; 9] = [
+    SEAL, DELTA, COMPACT, MERGE_BASE, PRUNE, FOLD, FOLD_TWO, FOLD_NONE, FOLD_AGAIN,
+];
 const TORRENTS: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,6 +40,8 @@ enum Trouble {
     Killed,
     /// Of the renames that were not synced, the disk has kept those with a bit in this.
     PowerCut(u8, Contents),
+    /// The same, at the next moment at which there is such a rename.
+    PowerCutAfterARename(u8, Contents),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,21 +56,29 @@ enum Op {
 
 fn history(g: &mut Source) -> Vec<Op> {
     let torrent = || gens::int(1..=TORRENTS);
+    // Mostly seals, as only they give a fold and a merge something to do.
     let job = || {
         gens::frequency(vec![
             (5, BoxGen::new(gens::constant(0_usize))),
-            (2, BoxGen::new(gens::int(1..=5_usize))),
+            (3, BoxGen::new(gens::int(FOLDS))),
+            (3, BoxGen::new(gens::int(1..=4_usize))),
         ])
     };
     let contents = gens::pick_from(vec![Contents::Empty, Contents::CutShort, Contents::Zeros]);
-    let power_cut = (gens::int(0..=15_u8), contents);
+    let power_cut = || (gens::int(0..=15_u8), contents.clone());
     let trouble = gens::frequency(vec![
         (4, BoxGen::new(gens::constant(Trouble::None))),
         (2, BoxGen::new(gens::constant(Trouble::Fails))),
         (2, BoxGen::new(gens::constant(Trouble::Killed))),
         (
+            1,
+            BoxGen::new(power_cut().map(|(kept, contents)| Trouble::PowerCut(kept, contents))),
+        ),
+        (
             2,
-            BoxGen::new(power_cut.map(|(kept, contents)| Trouble::PowerCut(kept, contents))),
+            BoxGen::new(
+                power_cut().map(|(kept, contents)| Trouble::PowerCutAfterARename(kept, contents)),
+            ),
         ),
     ]);
     let run = (job(), gens::int(0..=30_usize), trouble);
@@ -77,7 +95,13 @@ fn history(g: &mut Source) -> Vec<Op> {
             BoxGen::new(both.map(|(one, other, turns)| Op::RunBoth(one, other, turns))),
         ),
     ]);
-    g.draw(&gens::vec(op).len(4..=16))
+    let mut ops = Vec::new();
+    // Some segments to begin with, in most of the histories.
+    for torrent in 1..=g.draw(&gens::int(0..=TORRENTS)) {
+        ops.extend([Op::Put(torrent), Op::Run(0, 0, Trouble::None)]);
+    }
+    ops.extend(g.draw(&gens::vec(op).len(4..=14)));
+    ops
 }
 
 /// Drops one operation, or makes one command go well.
@@ -103,6 +127,7 @@ fn shrink(ops: &Vec<Op>, visit: &mut dyn FnMut(Vec<Op>) -> ControlFlow<()>) -> C
 #[derive(Debug, Default)]
 struct Seen {
     folded: bool,
+    raised: bool,
     failed: bool,
     killed: bool,
     lost_a_rename: bool,
@@ -148,6 +173,7 @@ impl Run<'_> {
     }
 
     async fn run(&mut self, job: &[&str], after: usize, trouble: Trouble) -> Result<()> {
+        let before = tree::manifest(self.world.root())?;
         let (program, mut stop) = self.start(job)?;
         let after = if trouble == Trouble::None {
             usize::MAX
@@ -160,8 +186,9 @@ impl Run<'_> {
                 Stop::Locked => bail!("nobody else has a lock"),
                 Stop::Ended(status) => {
                     ensure!(status.success(), "{job:?} ended with {status}");
-                    let manifest = tree::manifest(self.world.root())?.context("a manifest")?;
-                    self.seen.folded |= manifest.segments.iter().any(|segment| segment.tier > 0);
+                    if let ([.., "fold", _, tier], Some(before)) = (job, before) {
+                        self.check_fold(&before.segments, tier.parse()?)?;
+                    }
                     return self.world.check().await;
                 }
             }
@@ -183,7 +210,15 @@ impl Run<'_> {
                 program.kill()?;
                 self.seen.killed = true;
             }
-            Trouble::PowerCut(kept, contents) => {
+            Trouble::PowerCut(kept, contents) | Trouble::PowerCutAfterARename(kept, contents) => {
+                if matches!(trouble, Trouble::PowerCutAfterARename(..)) {
+                    while matches!(stop, Stop::At(_)) && self.world.pending()?.is_empty() {
+                        stop = program.run()?;
+                    }
+                    if let Stop::Ended(status) = stop {
+                        ensure!(status.success(), "{job:?} ended with {status}");
+                    }
+                }
                 program.kill()?;
                 self.world.check().await?;
                 let pending = self.world.pending()?;
@@ -198,6 +233,29 @@ impl Run<'_> {
             }
         }
         self.world.check().await
+    }
+
+    /// At most one segment of the tier is left, and the others are as they were: none climbs with
+    /// each round.
+    fn check_fold(&mut self, before: &[Segment], tier: u8) -> Result<()> {
+        let after = tree::manifest(self.world.root())?.context("a manifest")?;
+        let after = after.segments;
+        let is_left = |segment: &&Segment| segment.tier == tier;
+        ensure!(
+            after.iter().filter(is_left).count() <= 1,
+            "it could fold more of {after:?}"
+        );
+        let mut others = before.iter().filter(|segment| segment.tier != tier);
+        ensure!(
+            others.all(|segment| after.contains(segment)),
+            "a fold of tier {tier} made {after:?} out of {before:?}"
+        );
+        for segment in after.iter().filter(|segment| !before.contains(segment)) {
+            let is_raised = before.iter().any(|old| old.version == segment.version);
+            self.seen.raised |= is_raised;
+            self.seen.folded |= !is_raised;
+        }
+        Ok(())
     }
 
     /// One of them may be refused, if the other was faster.
@@ -289,6 +347,7 @@ fn every_history_ends_with_what_postgresql_has() {
                 let mut seen = Seen::default();
                 let ran = runtime.block_on(run(&database, &ops, &mut seen));
                 classify(seen.folded, "a fold");
+                classify(seen.raised, "a segment that is too large to fold");
                 classify(seen.failed, "a failed call");
                 classify(seen.killed, "a killed command");
                 classify(seen.lost_a_rename, "a power cut that takes back a rename");
@@ -307,6 +366,7 @@ fn every_history_ends_with_what_postgresql_has() {
     report.assert_passed();
     for common in [
         "a fold",
+        "a segment that is too large to fold",
         "a failed call",
         "a killed command",
         "a power cut that takes back a rename",

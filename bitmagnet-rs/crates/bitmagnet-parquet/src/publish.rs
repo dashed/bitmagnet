@@ -100,6 +100,8 @@ pub enum Change {
         inputs: Vec<SegmentEntry>,
         output: Finished,
     },
+    /// This segment as if it had been folded, for one that is too large to be merged with others.
+    Raise(SegmentEntry),
     /// The base and the segments that `found` leads to, in one base.
     Merge { base: Finished, found: Names },
 }
@@ -180,6 +182,7 @@ impl Layout {
             }
             Change::Seal { segment, from, to } => self.seal(segment, from, to)?,
             Change::Fold { inputs, output } => self.fold(&inputs, output)?,
+            Change::Raise(segment) => self.raise(&segment)?,
             Change::Merge { base, found } => self.merge(base, &found)?,
         }
         // Another command can have been killed since this one began.
@@ -318,7 +321,14 @@ impl Layout {
 
     fn merge(&self, base: Finished, inputs: &Names) -> Result<()> {
         let found = self.manifest()?;
-        let later = segments_of(found.as_ref()).strip_prefix(inputs.segments());
+        // Only a fold can have given one of them another tier since, and its files are the same.
+        let numbers = |segments: &[SegmentEntry]| -> Vec<u64> {
+            segments.iter().map(|segment| segment.version).collect()
+        };
+        let merged = inputs.segments();
+        let later = segments_of(found.as_ref()).split_at_checked(merged.len());
+        let later = later.filter(|(same, _)| numbers(same) == numbers(merged));
+        let later = later.map(|(_, later)| later);
         let later = later.filter(|_| self.current(Kind::Base).ok() == Some(inputs.base.clone()));
         let later = later.context("another command has replaced what this one merged")?;
         self.replace_base(base, inputs.cut, found.as_ref(), later.to_vec())
@@ -402,11 +412,20 @@ impl Layout {
             version,
             from: first.from,
             to: last.to,
-            tier: first.tier.checked_add(1).context("too many tiers")?,
+            tier: next_tier(first)?,
         };
         let mut next = segments.to_vec();
         next.splice(at..after, [output]);
         self.write_manifest(Some(found), found.base.clone(), next)
+    }
+
+    fn raise(&self, segment: &SegmentEntry) -> Result<()> {
+        let found = self.manifest()?;
+        let mut segments = segments_of(found.as_ref()).to_vec();
+        let same = segments.iter_mut().find(|other| *other == segment);
+        same.context("another command has replaced this segment")?.tier = next_tier(segment)?;
+        let found = found.context("no manifest")?;
+        self.write_manifest(Some(&found), found.base.clone(), segments)
     }
 
     fn write_manifest(
@@ -569,6 +588,10 @@ fn size(path: &Path) -> io::Result<u64> {
         size += self::size(&entry?.path())?;
     }
     Ok(size)
+}
+
+fn next_tier(segment: &SegmentEntry) -> Result<u8> {
+    segment.tier.checked_add(1).context("too many tiers")
 }
 
 fn segments_of(manifest: Option<&Manifest>) -> &[SegmentEntry] {
@@ -867,6 +890,11 @@ mod tests {
             [(100, 110, 0), (110, 130, 1), (130, 140, 0), (140, 150, 0)]
         );
         seal(&layout, 150, 160).unwrap();
+        // This does not touch its files, so it does not get in the way of a merge.
+        let last = &folded.segments()[3];
+        let raised = layout.publish(Change::Raise(last.clone())).unwrap();
+        assert_eq!(windows(&raised)[3], (140, 150, 1));
+        assert!(message(layout.publish(Change::Raise(last.clone()))).contains("another command"));
         let merged = merge(&layout, &folded).unwrap();
         assert_eq!((merged.cut, windows(&merged)), (160, vec![(150, 160, 0)]));
         seal(&layout, 160, 170).unwrap();

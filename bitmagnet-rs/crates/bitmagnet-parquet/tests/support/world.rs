@@ -163,10 +163,16 @@ impl World {
             .collect()
     }
 
-    /// Starts a command of the real program, at the time of change number `now`.
+    /// Starts a command of the real program, at the time of change number `now`. As in a shell,
+    /// `NAME=value` can come before it.
     pub(crate) fn start(&self, arguments: &[&str], now: i64) -> Result<(Traced, Stop)> {
+        let (variables, arguments) = match arguments {
+            [first, rest @ ..] if first.contains('=') => (first.split_once('='), rest),
+            _ => (None, arguments),
+        };
         let mut command = Command::new(env!("CARGO_BIN_EXE_bitmagnet-parquet"));
         command
+            .envs(variables)
             .arg("--root")
             .arg(&self.root)
             .args(arguments)

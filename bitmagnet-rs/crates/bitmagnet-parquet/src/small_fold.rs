@@ -11,6 +11,7 @@ use arrow::datatypes::{UInt32Type, UInt64Type};
 use bitmagnet_model::BlobFile;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+use crate::duck::Limits;
 use crate::export::Sinks;
 use crate::fact::SortMode;
 use crate::generation::Layer;
@@ -19,9 +20,9 @@ use crate::schema::col;
 /// Of all layers together, compressed.
 const MAX_BYTES: u64 = 64 << 20;
 
-#[allow(clippy::unnecessary_wraps)] // With DuckDB, this depends on the machine.
+/// How many a fold takes at once.
 pub(crate) fn most_bytes() -> Result<u64> {
-    Ok(MAX_BYTES)
+    Ok(Limits::find()?.fold_inputs().min(MAX_BYTES))
 }
 
 /// The oldest layer comes first. A layer hides what older ones say of each torrent in its

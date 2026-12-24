@@ -147,9 +147,9 @@ async fn count_changed_torrents_up_to(
     Ok(count)
 }
 
-/// Makes one segment out of several of `tier` that are next to each other, the oldest first, and
-/// goes on until no two are left that fit together. Each is published by itself, so a run that
-/// is killed leaves less to do for the next.
+/// Merges the segments of `tier`, the oldest first, as many at once as fit in memory, until at
+/// most one is left. One that is too large to be merged only gets the next tier. Each step is
+/// published by itself, so a run that is killed leaves less to do for the next.
 pub fn run_fold(layout: &Layout, tier: u8) -> Result<Vec<Merged<SegmentEntry>>> {
     let most = most_bytes_to_fold()?;
     let mut names = layout.begin()?;
@@ -163,15 +163,18 @@ pub fn run_fold(layout: &Layout, tier: u8) -> Result<Vec<Merged<SegmentEntry>>> 
         let Some(run) = next_to_fold(names.segments(), &sizes?, tier, most) else {
             return Ok(done);
         };
-        let inputs = names.segments()[run.clone()].to_vec();
-        let layers: Vec<Layer> = inputs.iter().map(|entry| layout.segment(entry)).collect();
-        let draft = layout.draft(Kind::Segment)?;
-        write_merged(&layers, draft.dir())?;
+        let inputs = names.segments()[run].to_vec();
         let (first, input_count) = (inputs[0].from, inputs.len());
-        names = layout.publish(Change::Fold {
-            inputs,
-            output: draft.finish()?,
-        })?;
+        let change = if let [alone] = &inputs[..] {
+            Change::Raise(alone.clone())
+        } else {
+            let layers: Vec<Layer> = inputs.iter().map(|entry| layout.segment(entry)).collect();
+            let draft = layout.draft(Kind::Segment)?;
+            write_merged(&layers, draft.dir())?;
+            let output = draft.finish()?;
+            Change::Fold { inputs, output }
+        };
+        names = layout.publish(change)?;
         let manifest = names.manifest.as_ref();
         let manifest = manifest.context("no manifest after a fold")?;
         let output = manifest.segments.iter().find(|entry| entry.from == first);
@@ -183,26 +186,25 @@ pub fn run_fold(layout: &Layout, tier: u8) -> Result<Vec<Merged<SegmentEntry>>> 
     }
 }
 
-/// The oldest segments of `tier` that are next to each other and have at most `most` bytes
-/// together, if there are two such. One that is too large by itself stays as it is.
+/// Of the first two segments of `tier` that are next to each other, the older one, and those after
+/// it that have at most `most` bytes together with it. Alone, it does not have to be merged.
+///
+/// So the tiers never grow from old to new. The version of this tool before this one refuses to
+/// fold otherwise.
 fn next_to_fold(
     segments: &[SegmentEntry],
     sizes: &[u64],
     tier: u8,
     most: u64,
 ) -> Option<std::ops::Range<usize>> {
-    (0..segments.len()).find_map(|start| {
-        let mut bytes = 0_u64;
-        let fits = segments[start..]
-            .iter()
-            .zip(&sizes[start..])
-            .take_while(|(entry, size)| {
-                bytes = bytes.saturating_add(**size);
-                entry.tier == tier && bytes <= most
-            });
-        let count = fits.count();
-        (count > 1).then(|| start..start + count)
-    })
+    let is_ours = |at: usize| segments.get(at).is_some_and(|entry| entry.tier == tier);
+    let first = (0..segments.len()).find(|at| is_ours(*at) && is_ours(at + 1))?;
+    let mut bytes = 0_u64;
+    let fits = (first..segments.len()).take_while(|at| {
+        bytes = bytes.saturating_add(sizes[*at]);
+        is_ours(*at) && bytes <= most
+    });
+    Some(first..first + fits.count().max(1))
 }
 
 /// Makes a new base out of the base and all segments. `None` if there are no segments.
@@ -426,33 +428,38 @@ mod tests {
         // Those that were folded before are older.
         assert_eq!(next(&[1, 1, 0, 0, 0], &[9, 9, 4, 4, 4]), Some(2..4));
         // One that is too large does not stop the others.
-        assert_eq!(next(&[0, 0, 0], &[11, 3, 3]), Some(1..3));
-        assert_eq!(next(&[0, 0, 0], &[3, 11, 3]), None);
-        assert_eq!(next(&[0, 1, 0], &[3, 3, 3]), None);
-        assert_eq!(next(&[0], &[3]), None);
+        assert_eq!(next(&[0, 0, 0], &[11, 3, 3]), Some(0..1));
+        assert_eq!(next(&[1, 0, 0], &[11, 3, 3]), Some(1..3));
+        assert_eq!(next(&[0, 0, 0], &[3, 11, 3]), Some(0..1));
+        // The last one waits for the next.
+        assert_eq!(next(&[1, 1, 0], &[3, 3, 3]), None);
+        assert_eq!(next(&[0], &[11]), None);
         assert_eq!(next(&[], &[]), None);
     }
 
     /// As in parquet_fold.spock, with every list of up to five segments.
     #[test]
-    fn folding_ends_when_no_two_fit_together() {
+    fn folding_leaves_at_most_one_segment() {
         const MOST: u64 = 4;
-        let choices = [(1, 0), (2, 0), (5, 0), (1, 1)];
-        let lists =
-            (0..=5).flat_map(|count| (0..4_usize.pow(count)).map(move |list| (count, list)));
-        for (count, list) in lists {
-            let chosen = (0..count).map(|at| choices[list / 4_usize.pow(at) % 4]);
-            let (mut sizes, mut tiers): (Vec<u64>, Vec<u8>) = chosen.unzip();
-            while let Some(run) = next_to_fold(&segments(&tiers), &sizes, 0, MOST) {
-                assert!(run.len() > 1 && tiers[run.clone()].iter().all(|tier| *tier == 0));
-                let bytes = sizes[run.clone()].iter().sum();
-                assert!(bytes <= MOST);
-                sizes.splice(run.clone(), [bytes]);
-                tiers.splice(run, [1]);
-            }
-            for at in 1..sizes.len() {
-                let is_left = tiers[at - 1] == 0 && tiers[at] == 0;
-                assert!(!is_left || sizes[at - 1] + sizes[at] > MOST);
+        for (count, sizes) in (0..=5).flat_map(|count| {
+            (0..3_usize.pow(count)).map(move |list| {
+                let size = move |at| [1, 2, 5][list / 3_usize.pow(at) % 3];
+                (count as usize, (0..count).map(size).collect::<Vec<u64>>())
+            })
+        }) {
+            // Some of them were folded before.
+            for folded in 0..=count {
+                let mut sizes = sizes.clone();
+                let mut tiers = [vec![1; folded], vec![0; count - folded]].concat();
+                while let Some(run) = next_to_fold(&segments(&tiers), &sizes, 0, MOST) {
+                    let bytes = sizes[run.clone()].iter().sum();
+                    assert!(run.len() == 1 || bytes <= MOST);
+                    sizes.splice(run.clone(), [bytes]);
+                    tiers.splice(run, [1]);
+                    // The version before this one can go on.
+                    assert!(tiers.is_sorted_by_key(|tier| std::cmp::Reverse(*tier)));
+                }
+                assert!(tiers.iter().filter(|tier| **tier == 0).count() <= 1);
             }
         }
     }

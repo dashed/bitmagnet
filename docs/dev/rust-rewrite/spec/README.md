@@ -839,9 +839,10 @@ cargo test -p bitmagnet-parquet --test publish_pg -- --ignored --test-threads=1
 `fold` and `merge-base` use DuckDB, which was told to take 8 GB whatever the process may use, and a
 fold took every segment there was. Where that is too much the kernel kills it, and the next fold has
 even more to do. Now DuckDB gets half of what the process may use, and a fold takes the oldest
-segments that fit in a quarter of that, one group after another. `parquet_fold.spock` says why that
-is enough. DuckDB takes long to compile, so the tests above merge without it. The job
-`docker-filesearch` runs the real one in a container with 1 GB.
+segments that fit in a quarter of that, one group after another. A segment that is too large to be
+merged with the next one gets the next tier as it is. `parquet_fold.spock` says why that is enough.
+DuckDB takes long to compile, so the tests above merge without it. The job `docker-filesearch` runs
+the real one in a container with 1 GB.
 
 ### Damaged files
 
