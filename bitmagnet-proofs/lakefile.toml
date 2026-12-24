@@ -1,5 +1,5 @@
 name = "bitmagnet-proofs"
-defaultTargets = ["RoutingTree"]
+defaultTargets = ["RoutingTree", "StageLedger"]
 
 [leanOptions]
 autoImplicit = false
@@ -15,3 +15,7 @@ subDir = "backends/lean"
 [[lean_lib]]
 name = "RoutingTree"
 globs = ["RoutingTree.+"]
+
+[[lean_lib]]
+name = "StageLedger"
+globs = ["StageLedger.+"]

@@ -5,9 +5,10 @@ a crate of `bitmagnet-rs` into Lean, and official Lean checks what is proven abo
 [`bitmagnet-lean`](../bitmagnet-lean) it is different: there the definitions are written by hand, and tests
 compare them with the code.
 
-| Crate                    | Promise                                                                                      | Folder                                                    |
-| ------------------------ | -------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree)) |
+| Crate                    | Promise                                                                                      | Folder                                                                |
+| ------------------------ | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))             |
+| `bitmagnet-stage-ledger` | The books of a crawler stage show what became of each item and each result                   | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage)) |
 
 Each folder has the same files:
 
@@ -37,7 +38,11 @@ name and not translate.
    `bitmagnet-routing-tree`.
 2. `crates.txt` gets a line with the crate and a folder, and `lakefile.toml` a `lean_lib` for the folder.
 3. `./translate.sh` writes `Translated.lean`. If Aeneas can't translate something, write it more plainly in Rust.
-   Never edit the translation.
+   Never edit the translation. The script fails if a function of the crate is not in it. One public function that
+   Aeneas can't translate may be named in `crates.txt`, if all it does is call another one that is translated.
+   A translation counts only once Lean has compiled it: Aeneas can report success for code that Lean refuses.
+   It did so for `ended: self.ended || count < page_size` in a struct literal. A small function of its own for
+   the expression helped.
 4. `Spec.lean`, `Proof/` and `Promises.lean` are written by hand. Each file is a Lean module: `module`,
    `public import`, `@[expose] public section`. A plain `import Aeneas` needs several times the memory.
 5. Each theorem of `Promises.lean` that is not `private` gets a line in `campaigns.txt`, under `[proofs]`.
@@ -86,3 +91,71 @@ something that is missing.
 - At most `usize::MAX` calls after `new`. With more, a count could overflow, on paper.
 - `bitmagnet-dht` wraps the crate and converts its own type for an ID. That is not translated. Tests with the
   recorded answers of Go go through it.
+
+### Planted bugs
+
+Proofs that accept any code would be worth nothing. So each of these bugs was put into `src/lib.rs`, one at a
+time. The crate was translated again, and Lean checked all proofs against that translation. An unmodified copy
+went the same way, and all of it passes.
+
+A proof that breaks says where, and not which promise is false: another way to write the same function can
+break a proof too. So each crate also ran 20,000 random histories against `Spec.lean` written out in Rust. The
+unmodified copy gave no wrong answer. Of the others, the last column has the first one.
+
+| Bug in the Rust code                                             | Proof that stops, at the changed step | Promises without a proof      | First wrong answer                    |
+| ---------------------------------------------------------------- | ------------------------------------- | ----------------------------- | ------------------------------------- |
+| A drop leaves the cached count of a branch as it was             | `remove_spec`                         | drop                          | the count is wrong                    |
+| A branch whose last member is in the second child stays a branch | `remove_spec`                         | drop                          | the rule of admission                 |
+| A drop leaves the count of the bucket as it was                  | `drop_spec`                           | drop                          | an ID with room is refused            |
+| `put` doesn't look whether the ID is a member                    | `put_spec`                            | put                           | it is not called a member, or a panic |
+| The origin is not refused, and goes into the last bucket         | `put_spec`                            | put                           | the origin gets in                    |
+| A bucket takes one more than its capacity                        | `put_spec`                            | put                           | the rule of admission                 |
+| A refused ID still raises the count of its bucket                | `put_spec`                            | put                           | an ID with room is refused            |
+| `put` refuses every ID that is not a member                      | `put_spec`                            | put                           | an ID with room is refused            |
+| A leaf counts by its distance, and not by the rule of Go         | `leaf_closer_spec`                    | put                           | the rule of admission                 |
+| The comparison with a leaf starts one bit too late               | `closer_spec`                         | put                           | the rule of admission                 |
+| `contains` stays one level behind after the first branch         | `contains_spec`                       | put, `contains_is_membership` | a member is not found                 |
+| `closest` asks the second child for the whole limit              | `closest_spec`                        | `closest`                     | more than the limit                   |
+| `closest` starts with the branch away from the target            | `closest_spec`                        | `closest`                     | not the first ones                    |
+
+- **put** stands for `every_history`, `put_adds_or_changes_nothing`, `admission_rule`, `origin_never_gets_in` and
+  `gets_in_while_there_is_room`. All five rest on one lemma, `put_spec`, and fall together. Only the histories
+  say which of them is false.
+- **drop** stands for `every_history` and `drop_removes_exactly`. `count_is_true` keeps its proof even if a drop
+  leaves a wrong count: it speaks of a tree that stands for a set, and after such a drop nothing says any more
+  that the tree does.
+- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`.
+
+A call of the derived `Debug` in `put` tests no promise: Aeneas already refuses to translate it.
+
+Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
+room for one more than its capacity.
+
+CI doesn't run these again. For another crate do both, the proofs and the histories. If a planted bug makes a
+function disappear, Lean only complains about a missing name. Plant it in another way then.
+
+## The books of a crawler stage
+
+`Spec.lean` has each item that a stage took and each result that it found there by itself, with one fate at a
+time: in the batch that fills up, at work in a certain batch, worked, given up, dropped, and so on. The code has
+only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit and any calls, no
+call has panicked or overflowed, each has answered like the specification, and each of the 15 numbers is how many
+items or results have that fate. The other theorems are about books that are those of such a stage (`Shows`):
+
+| Promise                                                                  | Theorems                                                            |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| 1. No item and no result is lost or counted twice.                       | `no_item_is_lost`, `no_result_is_lost`                              |
+| 2. No more batches work than the limit, and one starts if there is room. | `the_limit_holds`, `starts_while_there_is_room`, `has_room_is_true` |
+| 3. After the end nothing starts, and in the end nothing is left.         | `nothing_starts_after_the_end`, `nothing_is_left`                   |
+
+**Left out of the translation:** the derived `Debug`, and `Ledger::new`. It is one line, which gives the number in
+its `NonZeroU64` to `with_limit`: the translator does not know that type. Nothing is proven about that line. The
+driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `crates.txt` names it, and
+`complete.py` fails if any other function is missing.
+
+**Bounds and assumptions:**
+
+- At most `u64::MAX` calls after `new`. A stage that takes a million items a second needs 584,000 years for that.
+- An entry goes back to the ledger that made it, and is not copied. Rust sees to the second: an `Entry` can't be
+  cloned or made elsewhere, and `end` takes it. In the crawler `Held` keeps an entry and its ledger together.
+- The crawler's loop, which calls all this, is not translated. `crawler_stages.spock` drives it.
