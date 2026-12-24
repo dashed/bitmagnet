@@ -870,6 +870,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-batch-plan"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-blocking"
 version = "0.1.0"
 dependencies = [
@@ -1285,6 +1289,7 @@ name = "bitmagnet-queue"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitmagnet-batch-plan",
  "bitmagnet-db",
  "chrono",
  "ephyra",

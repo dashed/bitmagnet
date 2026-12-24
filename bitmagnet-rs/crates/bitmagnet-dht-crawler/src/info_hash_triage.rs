@@ -17,18 +17,18 @@ use bitmagnet_stage_ledger::Ending;
 use crate::stage::{as_usize, Batches, Books, Intake};
 
 /// Go production's maximum number of requests in one triage batch.
-pub const DHT_INFO_HASH_TRIAGE_BATCH_LIMIT: usize = 1_000;
+pub(crate) const DHT_INFO_HASH_TRIAGE_BATCH_LIMIT: usize = 1_000;
 /// Rust's owned first-item-relative flush interval, equal in length to Go's
 /// production batching ticker.
-pub const DHT_INFO_HASH_TRIAGE_BATCH_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const DHT_INFO_HASH_TRIAGE_BATCH_INTERVAL: Duration = Duration::from_secs(20);
 /// Go production's default maximum retained file count.
-pub const DHT_INFO_HASH_TRIAGE_SAVE_FILES_THRESHOLD: u64 = 100;
+pub(crate) const DHT_INFO_HASH_TRIAGE_SAVE_FILES_THRESHOLD: u64 = 100;
 /// Go production's default age at which DHT swarm counts need rescraping.
-pub const DHT_INFO_HASH_TRIAGE_RESCRAPE_THRESHOLD: Duration =
+pub(crate) const DHT_INFO_HASH_TRIAGE_RESCRAPE_THRESHOLD: Duration =
     Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Error type returned by injected blocking-filter and database collaborators.
-pub type TriageCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
+pub(crate) type TriageCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
 
 /// Blocking-policy projection needed by info-hash triage.
 #[async_trait]
@@ -69,7 +69,7 @@ pub trait DhtInfoHashTriageClock: Send + Sync {
 
 /// Production wall clock.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SystemDhtInfoHashTriageClock;
+pub(crate) struct SystemDhtInfoHashTriageClock;
 
 impl DhtInfoHashTriageClock for SystemDhtInfoHashTriageClock {
     fn now_unix_micros(&self) -> i64 {

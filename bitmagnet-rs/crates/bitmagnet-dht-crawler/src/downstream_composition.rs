@@ -129,6 +129,10 @@ impl DhtCrawlerDownstreamConfig {
 
 /// Invalid taskless downstream route policy.
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "so far each of them is a capacity"
+)]
 pub enum DhtCrawlerDownstreamConfigError {
     #[error("the root triage capacity {capacity} exceeds Tokio's maximum of {maximum}")]
     RootTriageCapacityOutOfRange {
