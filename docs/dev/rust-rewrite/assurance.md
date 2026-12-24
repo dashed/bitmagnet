@@ -348,7 +348,7 @@ Each queue worker does its work with the rights that are listed for it, and no o
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
 - **Now:** L3.
-- **Evidence:** `driver batch_queue::batch_worker*`, `driver queue_worker::*_worker*`, `driver both_workers::*`, `driver lost_replies::real_worker*`
+- **Evidence:** `driver batch_queue::batch_worker*`, `driver queue_worker::*_worker*`, `driver both_workers::*`, `driver lost_replies::real_worker*`, `test queue_pg::rights::*`
 - **Controls:** Each right taken from its role, one at a time: @@CONTROLS@@
 - **Bounds:** What the runs of these drivers execute.
 - **Missing:** The driver of the deletions, `delete_drive`, still connects as a superuser. Nothing compares the files with the roles of a deployment.

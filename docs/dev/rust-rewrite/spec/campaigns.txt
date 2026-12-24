@@ -557,6 +557,7 @@ generated feed_text               passed 5000 tests
 
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
+test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
 test worker_pg::worker_loop::an_altered_run_is_refused           ok
 test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
