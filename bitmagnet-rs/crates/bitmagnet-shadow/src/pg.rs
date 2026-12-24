@@ -92,7 +92,7 @@ fn predicate(spec: &PairSpec, binds: &mut Vec<Bind>) -> String {
     }
     // Mirror of the sidecar's default `NOT is_padding`: torrent_files has no
     // such column, so the SAME classification the export materializes
-    // (bitmagnet_parquet::decode::is_padding_path — BEP-47 `.pad/` prefix +
+    // (bitmagnet_parquet::is_padding_path — BEP-47 `.pad/` prefix +
     // BitComet `_____padding_file` marker) is expressed as exact string ops
     // (left/strpos, NOT LIKE — underscores would be wildcards).
     if !spec.include_padding {

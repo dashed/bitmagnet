@@ -1,0 +1,16 @@
+# Only src/publish.rs gives a name to a file, or deletes one, so only it can get the order wrong.
+disallowed-methods = [
+  { path = "std::fs::rename", reason = "see src/publish.rs" },
+  { path = "std::fs::write", reason = "see src/publish.rs" },
+  { path = "std::fs::hard_link", reason = "see src/publish.rs" },
+  { path = "std::os::unix::fs::symlink", reason = "see src/publish.rs" },
+  { path = "std::fs::remove_file", reason = "see src/publish.rs" },
+  { path = "std::fs::remove_dir", reason = "see src/publish.rs" },
+  { path = "std::fs::remove_dir_all", reason = "see src/publish.rs" },
+  { path = "std::fs::File::sync_all", reason = "see src/publish.rs" },
+  { path = "std::fs::File::sync_data", reason = "see src/publish.rs" },
+  { path = "bitmagnet_common::on_disk::Synced::sync", reason = "see src/publish.rs" },
+  { path = "bitmagnet_common::on_disk::Synced::rename", reason = "see src/publish.rs" },
+  { path = "bitmagnet_common::on_disk::replace", reason = "see src/publish.rs" },
+  { path = "bitmagnet_common::on_disk::replace_link", reason = "see src/publish.rs" },
+]
