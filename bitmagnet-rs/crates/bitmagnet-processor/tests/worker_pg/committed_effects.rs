@@ -464,6 +464,7 @@ async fn every_commit_of_a_split_is_a_step_of_the_model() {
             "leave",
             "publish",
             "publish_nothing",
+            "refused_write",
             "reject",
         ],
         unobserved: UNOBSERVED,
