@@ -425,7 +425,8 @@ fn a_batch_has_the_rows_of_go() {
         .name("crawler_rows")
         .seed(20_261_224)
         .tests(200)
-        .timeout(Duration::from_secs(300))
+        // With other work on the machine, 200 batches took more than five minutes.
+        .timeout(Duration::from_secs(1_200))
         .no_regressions();
     let report = check(&config, gens::vec(info()).len(1..=8), |batch: Vec<Info>| {
         let has = |wanted: fn(&Info) -> bool| batch.iter().any(wanted);
