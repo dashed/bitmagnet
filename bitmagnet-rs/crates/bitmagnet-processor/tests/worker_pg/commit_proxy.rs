@@ -91,6 +91,22 @@ impl Held {
     }
 }
 
+/// A `BEGIN` that waits until the test lets it go.
+pub(super) struct Begin(oneshot::Sender<()>);
+
+impl Begin {
+    pub(super) fn go(self) {
+        assert!(self.0.send(()).is_ok(), "the program gave up its BEGIN");
+    }
+}
+
+/// Where the proxy hands over what it holds.
+#[derive(Clone)]
+struct Hold {
+    commits: mpsc::UnboundedSender<Held>,
+    begins: Option<mpsc::UnboundedSender<Begin>>,
+}
+
 #[derive(Default)]
 struct Connections {
     cut: watch::Sender<()>,
@@ -100,17 +116,32 @@ struct Connections {
 pub(super) struct CommitProxy {
     pub(super) address: SocketAddr,
     held: mpsc::UnboundedReceiver<Held>,
+    begins: mpsc::UnboundedReceiver<Begin>,
     connections: Arc<Mutex<Connections>>,
     accepting: JoinHandle<()>,
 }
 
 impl CommitProxy {
     pub(super) async fn before(server: SocketAddr) -> Self {
+        Self::start(server, false).await
+    }
+
+    /// Holds each `BEGIN` too, so the test sees every transaction before it starts.
+    pub(super) async fn before_transactions(server: SocketAddr) -> Self {
+        Self::start(server, true).await
+    }
+
+    async fn start(server: SocketAddr, holds_begins: bool) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("listen for the program");
         let address = listener.local_addr().expect("the proxy's address");
-        let (hold, held) = mpsc::unbounded_channel();
+        let (commits, held) = mpsc::unbounded_channel();
+        let (sender, begins) = mpsc::unbounded_channel();
+        let hold = Hold {
+            commits,
+            begins: holds_begins.then_some(sender),
+        };
         let connections = Arc::new(Mutex::new(Connections::default()));
         let accepted = Arc::clone(&connections);
         let accepting = tokio::spawn(async move {
@@ -128,6 +159,7 @@ impl CommitProxy {
         Self {
             address,
             held,
+            begins,
             connections,
             accepting,
         }
@@ -136,6 +168,11 @@ impl CommitProxy {
     /// The program's next commit.
     pub(super) async fn held(&mut self) -> Held {
         self.held.recv().await.expect("the proxy is running")
+    }
+
+    /// The program's next `BEGIN`, if it has sent one.
+    pub(super) fn begin(&mut self) -> Option<Begin> {
+        self.begins.try_recv().ok()
     }
 
     /// Breaks every connection, as when the program is killed. Returns once the server has rolled
@@ -257,12 +294,7 @@ impl Session {
 }
 
 /// Passes on what the two sides send, up to the end of the connection.
-async fn relay(
-    mut client: Pipe,
-    mut server: Pipe,
-    hold: &mpsc::UnboundedSender<Held>,
-    mut cut: watch::Receiver<()>,
-) {
+async fn relay(mut client: Pipe, mut server: Pipe, hold: &Hold, mut cut: watch::Receiver<()>) {
     let mut done = None;
     // An error is the end of the connection too.
     let _ = pass(&mut client, &mut server, hold, &mut cut, &mut done).await;
@@ -276,7 +308,7 @@ async fn relay(
 async fn pass(
     client: &mut Pipe,
     server: &mut Pipe,
-    hold: &mpsc::UnboundedSender<Held>,
+    hold: &Hold,
     cut: &mut watch::Receiver<()>,
     last: &mut Option<oneshot::Sender<()>>,
 ) -> io::Result<()> {
@@ -305,6 +337,16 @@ async fn pass(
             } else {
                 None
             };
+            let begins = started && message.starts_with(b"Q") && message[5..].starts_with(b"BEGIN");
+            if let (true, Some(hold)) = (begins, &hold.begins) {
+                let (go, goes) = oneshot::channel();
+                let _ = hold.send(Begin(go));
+                tokio::select! {
+                    _ = cut.changed() => return Ok(()),
+                    Ok(()) = goes => {}
+                    else => return Ok(()),
+                }
+            }
             started = true;
             let Some((commit, statements)) = commit else {
                 server.write(&message).await?;
@@ -316,7 +358,7 @@ async fn pass(
                 statements,
                 decide,
             };
-            if hold.send(held).is_err() {
+            if hold.commits.send(held).is_err() {
                 return Ok(());
             }
             let decided = tokio::select! {

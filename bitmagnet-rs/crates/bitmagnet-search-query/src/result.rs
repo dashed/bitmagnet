@@ -15,7 +15,7 @@
 use crate::aggregations::Aggregations;
 use crate::criteria::{Episodes, Video3D, VideoResolution};
 use bitmagnet_model::{
-    BlobFile, Content, ContentType, FilesStatus, InfoHash, Torrent, TorrentContent,
+    BlobFile, Content, ContentType, FilesStatus, InfoHash, Torrent, TorrentContent, UnixMicros,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 /// `internal/database/query/query.go` plus gqlmodel
 /// `TorrentContentSearchResult`. Lane S S3-S5 fill the count, pagination, and
 /// aggregation fields around the separately hydrated membership-query rows.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchResult {
     /// Exact or budget-estimated total row count requested by `WithTotalCount`.
     pub total_count: u64,
@@ -54,14 +54,14 @@ pub struct SearchResultItem {
     pub size: u64,
     /// `torrent_contents.content_type`, if classified.
     pub content_type: Option<ContentType>,
-    /// `torrent_contents.published_at` as a Unix epoch (seconds), mirroring the
-    /// `EXTRACT(EPOCH ...)::bigint` house style in `bitmagnet-db`. Lane T
-    /// formats it as the RSS date.
-    pub published_at: i64,
-    /// Maximum source-row seeders, preserved for Torznab byte parity.
-    pub seeders: Option<u32>,
-    /// Maximum source-row leechers, preserved for Torznab byte parity.
-    pub leechers: Option<u32>,
+    /// `torrent_contents.published_at`. Lane T formats it as the RSS date.
+    pub published_at: UnixMicros,
+    /// The most seeders that one of the torrent's sources reports. Only Torznab
+    /// shows this number. The content's own one, which orders a search, is
+    /// `torrent_content.seeders`.
+    pub max_source_seeders: Option<u32>,
+    /// Like [`Self::max_source_seeders`], for leechers.
+    pub max_source_leechers: Option<u32>,
     /// `torrent_contents.files_count`. The denormalized file count carried for
     /// ordering and the GraphQL surface; NOT the source of the Torznab `files`
     /// attribute (see [`Self::files_attr_count`]).
@@ -112,12 +112,12 @@ pub struct SearchResultItem {
     pub torrent_content: TorrentContent,
     /// `torrent_contents.video_modifier`, supplemental to [`TorrentContent`].
     pub torrent_content_video_modifier: Option<String>,
-    /// `torrent_contents.created_at` as Unix seconds, supplemental to
+    /// `torrent_contents.created_at`, supplemental to
     /// [`TorrentContent`].
-    pub torrent_content_created_at: i64,
-    /// `torrent_contents.updated_at` as Unix seconds, supplemental to
+    pub torrent_content_created_at: UnixMicros,
+    /// `torrent_contents.updated_at`, supplemental to
     /// [`TorrentContent`].
-    pub torrent_content_updated_at: i64,
+    pub torrent_content_updated_at: UnixMicros,
     /// The scalar `torrents` row hydrated by Go's
     /// `HydrateTorrentContentTorrent`. `files_data` is `None` unless
     /// [`crate::HydrateOptions::files_data`] is enabled.
@@ -129,10 +129,10 @@ pub struct SearchResultItem {
     /// whether these internal rows are exposed through the API.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refine_files: Vec<BlobFile>,
-    /// `torrents.created_at` as Unix seconds, supplemental to [`Torrent`].
-    pub torrent_created_at: i64,
-    /// `torrents.updated_at` as Unix seconds, supplemental to [`Torrent`].
-    pub torrent_updated_at: i64,
+    /// `torrents.created_at`, supplemental to [`Torrent`].
+    pub torrent_created_at: UnixMicros,
+    /// `torrents.updated_at`, supplemental to [`Torrent`].
+    pub torrent_updated_at: UnixMicros,
     /// `torrents.meta_version`, supplemental to [`Torrent`].
     pub torrent_meta_version: Option<u16>,
     /// Source association rows normally preloaded into Go `Torrent.Sources`.
@@ -142,14 +142,18 @@ pub struct SearchResultItem {
     /// Hydrated content metadata. `None` when the content join has no row,
     /// matching gqlmodel's `if item.Content.ID != ""` guard.
     pub content: Option<Content>,
+    /// `content.created_at`. [`Content`] itself has only whole seconds.
+    pub content_created_at: Option<UnixMicros>,
+    /// `content.updated_at`. [`Content`] itself has only whole seconds.
+    pub content_updated_at: Option<UnixMicros>,
     /// Go `TorrentContent.Title()` derivation.
     pub title: String,
     /// DHT source observation count (Go `DHTSeenStatsFromTorrent`).
     pub dht_seen_count: i32,
-    /// DHT source `created_at` as Unix seconds.
-    pub dht_first_seen_at: Option<i64>,
-    /// DHT source `updated_at` as Unix seconds.
-    pub dht_last_seen_at: Option<i64>,
+    /// DHT source `created_at`.
+    pub dht_first_seen_at: Option<UnixMicros>,
+    /// DHT source `updated_at`.
+    pub dht_last_seen_at: Option<UnixMicros>,
     /// `ts_rank_cd` from the lean membership query, or `0.0` for browse
     /// queries without a tsquery.
     pub query_string_rank: f64,
@@ -172,14 +176,14 @@ pub struct TorrentSourceInfo {
     pub seeders: Option<u32>,
     /// Source-specific leecher count.
     pub leechers: Option<u32>,
-    /// Source-specific publication time as Unix seconds.
-    pub published_at: Option<i64>,
+    /// Source-specific publication time.
+    pub published_at: Option<UnixMicros>,
     /// Number of times this source has observed the torrent.
     pub seen_count: u32,
-    /// Source row `created_at` as Unix seconds.
-    pub first_seen_at: i64,
-    /// Source row `updated_at` as Unix seconds.
-    pub last_seen_at: i64,
+    /// Source row `created_at`.
+    pub first_seen_at: UnixMicros,
+    /// Source row `updated_at`.
+    pub last_seen_at: UnixMicros,
 }
 
 impl SearchResultItem {
@@ -189,7 +193,7 @@ impl SearchResultItem {
     /// Lane T (`bitmagnet-torznab`) cannot build a `SearchResultItem` to drive
     /// its XML goldens for populated feeds without a live DB. This gives a
     /// minimal identity row (all other fields defaulted); every field is `pub`,
-    /// so callers mutate what they need afterwards (e.g. `item.seeders =
+    /// so callers mutate what they need afterwards (e.g. `item.max_source_seeders =
     /// Some(5)`). Hidden from docs because it is not part of the runtime API.
     #[doc(hidden)]
     #[must_use]
@@ -228,9 +232,9 @@ impl SearchResultItem {
             name: name.clone(),
             size,
             content_type: None,
-            published_at: 0,
-            seeders: None,
-            leechers: None,
+            published_at: UnixMicros::default(),
+            max_source_seeders: None,
+            max_source_leechers: None,
             files_count: None,
             files_attr_count: None,
             video_resolution: None,
@@ -245,16 +249,18 @@ impl SearchResultItem {
             info_hash_v2: None,
             torrent_content,
             torrent_content_video_modifier: None,
-            torrent_content_created_at: 0,
-            torrent_content_updated_at: 0,
+            torrent_content_created_at: UnixMicros::default(),
+            torrent_content_updated_at: UnixMicros::default(),
             torrent,
             refine_files: Vec::new(),
-            torrent_created_at: 0,
-            torrent_updated_at: 0,
+            torrent_created_at: UnixMicros::default(),
+            torrent_updated_at: UnixMicros::default(),
             torrent_meta_version: None,
             torrent_sources: Vec::new(),
             torrent_tags: Vec::new(),
             content: None,
+            content_created_at: None,
+            content_updated_at: None,
             title: name,
             dht_seen_count: 0,
             dht_first_seen_at: None,
@@ -288,7 +294,9 @@ pub(crate) fn derive_title(name: &str, content: Option<&Content>, episodes: &Epi
     parts.join(" ")
 }
 
-pub(crate) fn dht_seen_stats(sources: &[TorrentSourceInfo]) -> (i32, Option<i64>, Option<i64>) {
+pub(crate) fn dht_seen_stats(
+    sources: &[TorrentSourceInfo],
+) -> (i32, Option<UnixMicros>, Option<UnixMicros>) {
     sources
         .iter()
         .find(|source| source.key == "dht")
@@ -423,8 +431,8 @@ mod tests {
                 leechers: Some(2),
                 published_at: None,
                 seen_count: 99,
-                first_seen_at: 10,
-                last_seen_at: 20,
+                first_seen_at: UnixMicros(10),
+                last_seen_at: UnixMicros(20),
             },
             TorrentSourceInfo {
                 key: "dht".to_owned(),
@@ -434,11 +442,14 @@ mod tests {
                 leechers: None,
                 published_at: None,
                 seen_count: 7,
-                first_seen_at: 30,
-                last_seen_at: 40,
+                first_seen_at: UnixMicros(30),
+                last_seen_at: UnixMicros(40),
             },
         ];
-        assert_eq!(dht_seen_stats(&sources), (7, Some(30), Some(40)));
+        assert_eq!(
+            dht_seen_stats(&sources),
+            (7, Some(UnixMicros(30)), Some(UnixMicros(40)))
+        );
     }
 
     #[test]

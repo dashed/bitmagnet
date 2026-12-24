@@ -12,7 +12,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"
 ));
-const FIXTURE_SHA256: &str = "c73be4a48208a0fb032b62165915058cdc591d776b330a11f7e4b7e50403575d";
+const FIXTURE_SHA256: &str = "c64d54995098196c46c62b8e4a86268fe0c34a784a9a67594ccfa98cb4300781";
 
 const FIXTURE_IDS: [&str; 6] = [
     "production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -221,7 +221,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "persist.createTorrentModel",
-        "ec8602b3a04c724a6941c2012a1b7c4891a53828dc4f34c5cbc7f7978f646852",
+        "2b0048fefb6200d8fdde3de19665f384e29838e3c2b0a26665da82e613cc9cf4",
     ),
     (
         "persist.dropV2Duplicate",
@@ -665,7 +665,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "2e7795597b1554baf5cbc124f76d0d1f716470db80ff2fc1af5385b3d545601a",
+        "343646a84b39aa4f3049d724076e605af5d56e21977bfd16798edca9b0937f86",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
@@ -860,7 +860,7 @@ const PREREQUISITES: [(&str, &[u8], &str); 3] = [
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "1811c6f69eef93f6719d57f52609bab0079ccfc32ba2916a6ba08c73e271bee9",
+        "f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82",
     ),
     (
         "testdata/parity/queue/fingerprints.jsonl",
