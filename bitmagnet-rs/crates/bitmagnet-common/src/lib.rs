@@ -3,6 +3,7 @@
 //! bootstrap helpers.
 
 pub mod config;
+pub mod go;
 pub mod metrics;
 pub mod on_disk;
 pub mod serve;

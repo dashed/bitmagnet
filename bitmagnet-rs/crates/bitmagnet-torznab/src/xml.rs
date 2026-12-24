@@ -13,44 +13,29 @@ const NEWZNAB_NAMESPACE: &str = "http://www.newznab.com/DTD/2010/feeds/attribute
 
 /// Failure while formatting a Torznab XML document.
 #[derive(Debug, Error)]
-pub enum XmlError {
+pub(crate) enum XmlError {
     #[error("failed to format XML")]
     Format(#[from] fmt::Error),
 }
 
 impl Caps {
     /// Serializes this caps response with Go-compatible whitespace and escaping.
-    pub fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_caps(self)
-    }
-
-    /// Alias matching the Go response method's name.
-    pub fn xml(&self) -> Result<Vec<u8>, XmlError> {
-        self.to_xml()
     }
 }
 
 impl SearchResult {
     /// Serializes this RSS response with Go-compatible whitespace and escaping.
-    pub fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_search_result(self)
-    }
-
-    /// Alias matching the Go response method's name.
-    pub fn xml(&self) -> Result<Vec<u8>, XmlError> {
-        self.to_xml()
     }
 }
 
 impl TorznabError {
     /// Serializes this Torznab error with Go-compatible whitespace and escaping.
-    pub fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_error(self)
-    }
-
-    /// Alias matching the Go response method's name.
-    pub fn xml(&self) -> Result<Vec<u8>, XmlError> {
-        self.to_xml()
     }
 }
 
@@ -362,6 +347,7 @@ fn render_error(error: &TorznabError) -> Result<Vec<u8>, XmlError> {
 #[cfg(test)]
 mod tests {
     use chrono::DateTime;
+    use quick_xml::events::Event;
 
     use super::push_escaped_xml;
     use crate::response::{
@@ -479,6 +465,44 @@ mod tests {
             result.to_xml().expect("populated search XML renders"),
             expected.as_bytes()
         );
+    }
+
+    /// A client that loses its connection must not take what it has for a shorter feed.
+    #[test]
+    fn a_part_of_a_feed_is_no_document() {
+        let items = ["one", "two"].map(|title| Item {
+            title: title.to_owned(),
+            ..Item::default()
+        });
+        let feed = SearchResult {
+            channel: Channel {
+                items: items.into(),
+                ..Channel::default()
+            },
+        };
+        let feed = feed.to_xml().expect("search XML renders");
+        assert!(is_a_document(&feed));
+        for end in 0..feed.len() {
+            assert!(!is_a_document(&feed[..end]), "the first {end} bytes");
+        }
+    }
+
+    /// Whether every element is closed. The reader itself does not mind one that isn't.
+    fn is_a_document(xml: &[u8]) -> bool {
+        let mut reader = quick_xml::Reader::from_reader(xml);
+        let (mut open, mut elements) = (0, 0);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(_)) => {
+                    open += 1;
+                    elements += 1;
+                }
+                Ok(Event::End(_)) => open -= 1,
+                Ok(Event::Eof) => return open == 0 && elements > 0,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
     }
 
     #[test]
