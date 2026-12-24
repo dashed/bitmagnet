@@ -41,9 +41,10 @@ BEGIN
   IF drive.begun(cleaner.side) >= cleaner.permitted OR statement_timestamp() < cleaner.permitted_at THEN
     RAISE EXCEPTION 'the driver has not asked % for a sweep', cleaner.side;
   END IF;
-  PERFORM nextval(format('drive.%I', 'begun_' || cleaner.side)::regclass);
-  -- PostgreSQL frees this once the sweep's transaction is over and its result is there to see.
+  -- PostgreSQL frees this once the sweep's transaction is over and its result is there to see. It comes
+  -- first: a sweep that has begun and has no lock is over.
   PERFORM pg_advisory_xact_lock_shared(1, hashtext(cleaner.side));
+  PERFORM nextval(format('drive.%I', 'begun_' || cleaner.side)::regclass);
   RETURN NULL;
 END $$;
 

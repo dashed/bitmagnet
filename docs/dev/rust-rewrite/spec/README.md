@@ -442,6 +442,10 @@ nothing, or delete a job at the moment it is due, or the Rust worker never start
 that PostgreSQL has. What must go is worked out beside them. It also breaks Rust's function in eleven
 ways, each of which the same jobs must show, and changes jobs in the middle of a sweep.
 
+There is no TLA+ statechart of the switch. `spock check` goes through every order of its events within
+the bounds of the model, a kill, an error and a lost answer among them. The driver has the real
+processes start, stop and overlap in some of those orders, which `spock test` picks.
+
 What is not in the models: how long a statement takes, and how many jobs fit in a batch. The tests in
 `queue_pg.rs` and `cleanup_integration_test.go` have a backlog of several batches, and a table that
 stays locked. A job that takes long makes a sweep wait, for up to the job timeout.

@@ -50,9 +50,11 @@ const (
 	cleanupSays = 2 * time.Second
 	// Both sides have this metric. It is 0 before their first sweep.
 	cleanupMetric = "bitmagnet_queue_cleanup_last_success_timestamp_seconds"
-	// The connections of a cleaner that have a sweep open.
+	// The connections of a cleaner that have a sweep open. Other tests have a Go and a Rust on the same
+	// server, each in a database of its own.
 	openSweeps = `FROM pg_stat_activity JOIN pg_locks USING (pid)
-		WHERE application_name = ? AND locktype = 'advisory' AND classid = 1`
+		WHERE datname = current_database() AND application_name = ?
+			AND locktype = 'advisory' AND classid = 1`
 )
 
 // cleanupStage gives each cleaner a clock that the driver sets, and stops its sweeps where the driver
