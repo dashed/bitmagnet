@@ -10,7 +10,7 @@ use bitmagnet_dht::{Id20, DHT_CHANNEL_MAX_CAPACITY};
 use tokio::sync::mpsc;
 
 /// Default capacity of the production request-metainfo route.
-pub const DHT_REQUEST_META_INFO_ROUTE_CAPACITY: usize = 100;
+pub(crate) const DHT_REQUEST_META_INFO_ROUTE_CAPACITY: usize = 100;
 
 /// One info hash, its supplying DHT node, and the ordered peers to try.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,8 +24,10 @@ pub struct DhtMetaInfoRequest {
 ///
 /// Construction starts no task. The returned input and receiver own one
 /// bounded FIFO shared by every input clone.
+#[cfg(test)]
 #[must_use]
-pub fn dht_request_meta_info_channel() -> (DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver) {
+pub(crate) fn dht_request_meta_info_channel(
+) -> (DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver) {
     dht_request_meta_info_channel_with_capacity(
         NonZeroUsize::new(DHT_REQUEST_META_INFO_ROUTE_CAPACITY).unwrap(),
     )
@@ -41,7 +43,7 @@ pub fn dht_request_meta_info_channel() -> (DhtRequestMetaInfoInput, DhtRequestMe
 /// Panics before constructing the route if `capacity` exceeds
 /// [`DHT_CHANNEL_MAX_CAPACITY`].
 #[must_use]
-pub fn dht_request_meta_info_channel_with_capacity(
+pub(crate) fn dht_request_meta_info_channel_with_capacity(
     capacity: NonZeroUsize,
 ) -> (DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver) {
     assert!(

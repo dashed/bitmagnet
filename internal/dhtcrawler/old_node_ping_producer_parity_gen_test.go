@@ -29,7 +29,7 @@ var updateDHTCrawlerOldNodePingProducerParity = flag.Bool(
 	"rewrite the Rust DHT crawler old-node ping-producer parity fixture",
 )
 
-const crawlerOldNodePingProducerFixtureSHA256 = "d300e4606f9811f402af6d835748d09dbc59434f733a28079ac0df5e2f99ae5a"
+const crawlerOldNodePingProducerFixtureSHA256 = "5ad65d6f6594a41cdbe3b6b12bc3a85bec82e96944eb4dc49fff91c94bfefb2e"
 
 var crawlerOldNodePingProducerFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",

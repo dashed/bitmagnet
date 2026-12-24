@@ -1,16 +1,20 @@
+use std::fmt::Display;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
+use bitmagnet_common::seldom::Seldom;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::Instant;
 
+use crate::failed_receive::wait_after;
 use crate::{
     send_dht_reply, DatagramReceiver, DatagramSender, DhtDispatchOutcome, DhtDispatcher,
-    DhtDriverError, DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtInboundStats, DhtReply,
-    DhtResponderTable, DhtSendError, KTable, ReceiveDispatchOutcome, ReceiveDispatcher,
+    DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtInboundStats, DhtReply, DhtResponderTable,
+    DhtSendError, KTable, ReceiveDispatchError, ReceiveDispatchOutcome, ReceiveDispatcher,
     TransactionIdIssuer, TransactionRegistry,
 };
 
@@ -30,28 +34,127 @@ impl DhtInboundAdmissionPolicy for DhtInboundRateLimiter {
     }
 }
 
-/// The terminal state of the bounded concurrent DHT supervisor.
+/// How the bounded concurrent DHT supervisor ended.
+///
+/// There is no end for a reply that could not be sent. Anybody can bring that about: who asks has a
+/// say in where the reply goes and how long it gets.
 #[derive(Debug)]
-pub enum DhtConcurrentSupervisorExit<R, S> {
+pub enum DhtConcurrentSupervisorExit<R> {
     /// Shutdown won before another receive or joined handler was processed.
     Shutdown,
-    /// The exact receive or reply-send boundary stopped the supervisor.
-    Failed(DhtDriverError<R, S>),
+    /// So many receives in a row have failed that the socket must be gone. This is the last error.
+    Failed(ReceiveDispatchError<R>),
 }
 
-struct HandlerFailure<E> {
-    prepared: Box<DhtDispatchOutcome>,
-    error: DhtSendError<E>,
+/// The one way in which the supervisor sends a reply.
+struct Replies {
+    stats: DhtInboundStats,
+    unsent: Seldom,
+    failed_here: Seldom,
+}
+
+impl Replies {
+    fn new(stats: DhtInboundStats) -> Self {
+        Self {
+            stats,
+            unsent: Seldom::new(),
+            failed_here: Seldom::new(),
+        }
+    }
+
+    /// Answers an admitted query. It returns nothing, so nobody can stop because of a failure. That
+    /// is counted, and the log has it at most once a minute.
+    async fn answer<S>(&self, sender: &mut S, prepared: &DhtDispatchOutcome)
+    where
+        S: DatagramSender,
+        S::Error: Display,
+    {
+        if let DhtDispatchOutcome::LocalFailure { cause, .. } = prepared {
+            if let Some(failures) = self.failed_here.count() {
+                tracing::error!(%cause, failures, "could not answer a query because of an error here");
+            }
+        }
+        if let Err(error) = send_dht_reply(sender, prepared.reply()).await {
+            match &error {
+                DhtSendError::Encode(_) => self.stats.record_reply_encode_failed(),
+                DhtSendError::Transport(_) => self.stats.record_reply_transport_failed(),
+            }
+            self.warn(&error);
+        }
+    }
+
+    /// The same for a query that was not admitted.
+    async fn refuse<S>(&self, sender: &mut S, refusal: &DhtReply)
+    where
+        S: DatagramSender,
+        S::Error: Display,
+    {
+        match send_dht_reply(sender, refusal).await {
+            Ok(()) => self.stats.record_rejection_sent(),
+            Err(error) => {
+                match &error {
+                    DhtSendError::Encode(_) => self.stats.record_rejection_encode_failed(),
+                    DhtSendError::Transport(_) => self.stats.record_rejection_transport_failed(),
+                }
+                self.warn(&error);
+            }
+        }
+    }
+
+    fn warn<E: Display>(&self, error: &DhtSendError<E>) {
+        if let Some(failures) = self.unsent.count() {
+            tracing::warn!(%error, failures, "could not send a reply; the others go on");
+        }
+    }
+}
+
+/// What the loop does after a failed receive.
+#[derive(Default)]
+struct FailedReceives {
+    in_a_row: u32,
+    /// A moment and not a length: the loop asks again whenever something else has happened.
+    next_try: Option<Instant>,
+    warnings: Seldom,
+}
+
+impl FailedReceives {
+    /// The next datagram, once it is time to ask for one. Dropping this loses nothing.
+    async fn outlast<R, I>(
+        &self,
+        receiver: &mut ReceiveDispatcher<R, I>,
+    ) -> Result<ReceiveDispatchOutcome, ReceiveDispatchError<R::Error>>
+    where
+        R: DatagramReceiver,
+        I: TransactionIdIssuer,
+    {
+        if let Some(next_try) = self.next_try {
+            tokio::time::sleep_until(next_try).await;
+        }
+        receiver.receive_one().await
+    }
+
+    fn forget(&mut self) {
+        self.in_a_row = 0;
+        self.next_try = None;
+    }
+
+    /// Gives the error back if the socket is gone.
+    fn count<E: Display>(&mut self, error: E) -> Result<(), E> {
+        self.in_a_row = self.in_a_row.saturating_add(1);
+        let Some(wait) = wait_after(self.in_a_row) else {
+            return Err(error);
+        };
+        self.next_try = Some(Instant::now() + wait);
+        if let Some(failures) = self.warnings.count() {
+            tracing::warn!(%error, failures, "could not receive a datagram; trying again");
+        }
+        Ok(())
+    }
 }
 
 struct RejectionWork {
-    prepared: Box<DhtDispatchOutcome>,
+    refusal: DhtReply,
     _outstanding: OwnedSemaphorePermit,
-}
-
-struct InboundMode {
-    policy: Arc<dyn DhtInboundAdmissionPolicy>,
-    max_outstanding_rejections: NonZeroUsize,
 }
 
 enum QueueRejectionOutcome {
@@ -63,11 +166,10 @@ enum QueueRejectionOutcome {
 /// A continuous receive supervisor with bounded concurrent query handlers.
 ///
 /// Responses and errors are delivered inline by [`ReceiveDispatcher`] and do
-/// not consume query capacity. [`Self::from_dispatcher`] retains the legacy
-/// silent drop at capacity. [`Self::with_inbound_policy`] instead applies a
-/// capacity-first gate, then a synchronous receive-order policy, and queues
-/// exact 201 rejections through one owned bounded FIFO worker. Capacity denial
-/// deliberately preserves the peer's next rate-policy admission.
+/// not consume query capacity. Each query passes a capacity-first gate, then a
+/// synchronous receive-order policy. Exact 201 rejections go through one owned
+/// bounded FIFO worker. Capacity denial deliberately preserves the peer's next
+/// rate-policy admission.
 pub struct DhtConcurrentSupervisor<R, S, I, T = KTable>
 where
     S: DatagramSender,
@@ -76,36 +178,18 @@ where
     sender: S,
     dispatcher: Arc<DhtDispatcher<T>>,
     handler_permits: Arc<Semaphore>,
-    inbound: Option<InboundMode>,
+    policy: Arc<dyn DhtInboundAdmissionPolicy>,
+    max_outstanding_rejections: NonZeroUsize,
     inbound_stats: DhtInboundStats,
-    handlers: JoinSet<Result<(), HandlerFailure<S::Error>>>,
+    replies: Arc<Replies>,
+    handlers: JoinSet<()>,
 }
 
 impl<R, S, I, T> DhtConcurrentSupervisor<R, S, I, T>
 where
     S: DatagramSender,
 {
-    /// Construct a bounded supervisor around one production-shaped dispatcher.
-    #[must_use]
-    pub fn from_dispatcher(
-        receiver: R,
-        registry: TransactionRegistry<I>,
-        sender: S,
-        dispatcher: DhtDispatcher<T>,
-        max_inflight_queries: NonZeroUsize,
-    ) -> Self {
-        Self {
-            receiver: ReceiveDispatcher::new(receiver, registry),
-            sender,
-            dispatcher: Arc::new(dispatcher),
-            handler_permits: Arc::new(Semaphore::new(max_inflight_queries.get())),
-            inbound: None,
-            inbound_stats: DhtInboundStats::new(),
-            handlers: JoinSet::new(),
-        }
-    }
-
-    /// Construct the production-shaped inbound policy and rejection lane.
+    /// Construct a bounded supervisor around one dispatcher.
     ///
     /// `max_outstanding_rejections` counts both the rejection currently being
     /// sent and every queued rejection. Once that total is reached, the newest
@@ -113,7 +197,7 @@ where
     /// capacity is checked before `policy`, so local saturation consumes no
     /// per-peer or global policy token.
     #[must_use]
-    pub fn with_inbound_policy<P>(
+    pub fn new<P>(
         receiver: R,
         registry: TransactionRegistry<I>,
         sender: S,
@@ -125,16 +209,16 @@ where
     where
         P: DhtInboundAdmissionPolicy,
     {
+        let inbound_stats = DhtInboundStats::new();
         Self {
             receiver: ReceiveDispatcher::new(receiver, registry),
             sender,
             dispatcher: Arc::new(dispatcher),
             handler_permits: Arc::new(Semaphore::new(max_inflight_queries.get())),
-            inbound: Some(InboundMode {
-                policy: Arc::new(policy),
-                max_outstanding_rejections,
-            }),
-            inbound_stats: DhtInboundStats::new(),
+            policy: Arc::new(policy),
+            max_outstanding_rejections,
+            replies: Arc::new(Replies::new(inbound_stats.clone())),
+            inbound_stats,
             handlers: JoinSet::new(),
         }
     }
@@ -145,64 +229,29 @@ where
         self.inbound_stats.clone()
     }
 
-    async fn abort_and_drain_all(
-        &mut self,
-        rejection_workers: &mut JoinSet<Result<(), HandlerFailure<S::Error>>>,
-    ) {
+    async fn abort_and_drain_all(&mut self, rejection_workers: &mut JoinSet<()>) {
         self.handlers.abort_all();
         rejection_workers.abort_all();
         while self.handlers.join_next().await.is_some() {}
         while rejection_workers.join_next().await.is_some() {}
     }
+}
 
-    async fn finish_rejection_worker(
-        &mut self,
-        rejection_workers: &mut JoinSet<Result<(), HandlerFailure<S::Error>>>,
-        joined: Result<Result<(), HandlerFailure<S::Error>>, tokio::task::JoinError>,
-    ) -> DhtConcurrentSupervisorExit<R::Error, S::Error>
-    where
-        R: DatagramReceiver,
-    {
-        enum Terminal<E> {
-            Failure(HandlerFailure<E>),
-            Panic(Box<dyn std::any::Any + Send + 'static>),
-            Cancelled,
-            UnexpectedCleanExit,
-        }
-
-        let terminal = match joined {
-            Ok(Err(failure)) => Terminal::Failure(failure),
-            Err(error) if error.is_panic() => Terminal::Panic(error.into_panic()),
-            Err(error) => {
-                debug_assert!(error.is_cancelled());
-                Terminal::Cancelled
-            }
-            Ok(Ok(())) => Terminal::UnexpectedCleanExit,
-        };
-        self.abort_and_drain_all(rejection_workers).await;
-        match terminal {
-            Terminal::Failure(failure) => {
-                DhtConcurrentSupervisorExit::Failed(DhtDriverError::Send {
-                    prepared: failure.prepared,
-                    error: failure.error,
-                })
-            }
-            Terminal::Panic(payload) => resume_unwind(payload),
-            Terminal::Cancelled => {
-                panic!("DHT rejection worker was cancelled outside supervisor cleanup")
-            }
-            Terminal::UnexpectedCleanExit => {
-                panic!("DHT rejection worker exited while its queue sender remained live")
-            }
-        }
+/// The rejection worker runs for as long as the supervisor. So its end is always an error here.
+fn pass_on_the_end_of_the_rejection_worker(joined: Result<(), JoinError>) -> ! {
+    match joined {
+        Err(error) if error.is_panic() => resume_unwind(error.into_panic()),
+        Err(_) => panic!("DHT rejection worker was cancelled outside supervisor cleanup"),
+        Ok(()) => panic!("DHT rejection worker exited while its queue sender remained live"),
     }
 }
 
 impl<R, S, I, T> DhtConcurrentSupervisor<R, S, I, T>
 where
     R: DatagramReceiver,
+    R::Error: Display,
     S: DatagramSender + Clone + Send + 'static,
-    S::Error: Send + 'static,
+    S::Error: Display + Send + 'static,
     I: TransactionIdIssuer,
     T: DhtResponderTable + 'static,
 {
@@ -211,38 +260,32 @@ where
     /// Shutdown is biased ahead of an admitted-handler join, which is biased
     /// ahead of the rejection-worker join and the next receive. Response and
     /// error envelopes therefore reach the shared registry even while every
-    /// send is backpressured. A receive or child send failure aborts and fully
-    /// drains both owned lanes before returning its exact typed error. A child
-    /// panic is resumed with its original payload after the same cleanup; an
-    /// externally cancelled child is an invariant violation.
-    pub async fn run<F>(&mut self, shutdown: F) -> DhtConcurrentSupervisorExit<R::Error, S::Error>
+    /// send is backpressured. A reply that cannot be sent is counted, and costs
+    /// nobody else anything. After a failed receive the loop tries again, and
+    /// everything else goes on in the meantime. Only a socket that is gone ends
+    /// it: several receives in a row have failed then. That aborts and fully
+    /// drains both owned lanes before the last error is returned. A child panic
+    /// is resumed with its original payload after the same cleanup; an externally
+    /// cancelled child is an invariant violation.
+    pub async fn run<F>(&mut self, shutdown: F) -> DhtConcurrentSupervisorExit<R::Error>
     where
         F: Future<Output = ()>,
     {
         tokio::pin!(shutdown);
 
-        let inbound_policy = self
-            .inbound
-            .as_ref()
-            .map(|inbound| Arc::clone(&inbound.policy));
         let mut rejection_workers = JoinSet::new();
-        let rejection_lane = if let Some(inbound) = self.inbound.as_ref() {
-            let capacity = inbound.max_outstanding_rejections.get();
-            let (tx, rx) = mpsc::channel(capacity);
-            let outstanding = Arc::new(Semaphore::new(capacity));
-            let sender = match catch_unwind(AssertUnwindSafe(|| self.sender.clone())) {
-                Ok(sender) => sender,
-                Err(payload) => {
-                    self.abort_and_drain_all(&mut rejection_workers).await;
-                    resume_unwind(payload);
-                }
-            };
-            let stats = self.inbound_stats.clone();
-            rejection_workers.spawn(rejection_worker(sender, rx, stats));
-            Some((tx, outstanding))
-        } else {
-            None
+        let capacity = self.max_outstanding_rejections.get();
+        let (tx, rx) = mpsc::channel(capacity);
+        let rejection_lane = (tx, Arc::new(Semaphore::new(capacity)));
+        let sender = match catch_unwind(AssertUnwindSafe(|| self.sender.clone())) {
+            Ok(sender) => sender,
+            Err(payload) => {
+                self.abort_and_drain_all(&mut rejection_workers).await;
+                resume_unwind(payload);
+            }
         };
+        rejection_workers.spawn(rejection_worker(sender, rx, Arc::clone(&self.replies)));
+        let mut failed_receives = FailedReceives::default();
 
         loop {
             enum Next<R, H, W> {
@@ -261,22 +304,18 @@ where
                 joined = rejection_workers.join_next(), if !rejection_workers.is_empty() => {
                     Next::RejectionJoined(joined.expect("guarded rejection worker remains present"))
                 }
-                received = self.receiver.receive_one() => Next::Received(received),
+                received = failed_receives.outlast(&mut self.receiver) => Next::Received(received),
             };
 
+            if matches!(next, Next::Received(Ok(_))) {
+                failed_receives.forget();
+            }
             match next {
                 Next::Shutdown => {
                     self.abort_and_drain_all(&mut rejection_workers).await;
                     return DhtConcurrentSupervisorExit::Shutdown;
                 }
-                Next::HandlerJoined(Ok(Ok(()))) => {}
-                Next::HandlerJoined(Ok(Err(failure))) => {
-                    self.abort_and_drain_all(&mut rejection_workers).await;
-                    return DhtConcurrentSupervisorExit::Failed(DhtDriverError::Send {
-                        prepared: failure.prepared,
-                        error: failure.error,
-                    });
-                }
+                Next::HandlerJoined(Ok(())) => {}
                 Next::HandlerJoined(Err(error)) if error.is_panic() => {
                     let payload = error.into_panic();
                     self.abort_and_drain_all(&mut rejection_workers).await;
@@ -288,24 +327,23 @@ where
                     panic!("DHT concurrent handler was cancelled outside supervisor cleanup");
                 }
                 Next::RejectionJoined(joined) => {
-                    return self
-                        .finish_rejection_worker(&mut rejection_workers, joined)
-                        .await;
+                    self.abort_and_drain_all(&mut rejection_workers).await;
+                    pass_on_the_end_of_the_rejection_worker(joined);
                 }
                 Next::Received(Err(error)) => {
-                    self.abort_and_drain_all(&mut rejection_workers).await;
-                    return DhtConcurrentSupervisorExit::Failed(DhtDriverError::Receive(error));
+                    self.inbound_stats.record_receive_failed();
+                    if let Err(error) = failed_receives.count(error) {
+                        self.abort_and_drain_all(&mut rejection_workers).await;
+                        return DhtConcurrentSupervisorExit::Failed(error);
+                    }
                 }
                 Next::Received(Ok(ReceiveDispatchOutcome::Query { source, message })) => {
                     let permit = match Arc::clone(&self.handler_permits).try_acquire_owned() {
                         Ok(permit) => permit,
-                        Err(_) if inbound_policy.is_none() => continue,
                         Err(_) => {
                             self.inbound_stats.record_denied_handler_capacity();
                             let outcome = queue_rejection(
-                                rejection_lane
-                                    .as_ref()
-                                    .expect("inbound policy owns a rejection lane"),
+                                &rejection_lane,
                                 source,
                                 message.transaction_id.clone(),
                                 &self.inbound_stats,
@@ -315,17 +353,15 @@ where
                                     .join_next()
                                     .await
                                     .expect("closed rejection queue retains its worker result");
-                                return self
-                                    .finish_rejection_worker(&mut rejection_workers, joined)
-                                    .await;
+                                self.abort_and_drain_all(&mut rejection_workers).await;
+                                pass_on_the_end_of_the_rejection_worker(joined);
                             }
                             continue;
                         }
                     };
 
-                    if let Some(policy) = inbound_policy.as_ref() {
-                        let admission = catch_unwind(AssertUnwindSafe(|| policy.admit(source)));
-                        let admission = match admission {
+                    let admission =
+                        match catch_unwind(AssertUnwindSafe(|| self.policy.admit(source))) {
                             Ok(admission) => admission,
                             Err(payload) => {
                                 drop(permit);
@@ -333,37 +369,33 @@ where
                                 resume_unwind(payload);
                             }
                         };
-                        if let Err(denial) = admission {
-                            drop(permit);
-                            match denial {
-                                DhtInboundRateLimitDenial::PerIp => {
-                                    self.inbound_stats.record_denied_per_ip();
-                                }
-                                DhtInboundRateLimitDenial::Global => {
-                                    self.inbound_stats.record_denied_global();
-                                }
+                    if let Err(denial) = admission {
+                        drop(permit);
+                        match denial {
+                            DhtInboundRateLimitDenial::PerIp => {
+                                self.inbound_stats.record_denied_per_ip();
                             }
-                            let outcome = queue_rejection(
-                                rejection_lane
-                                    .as_ref()
-                                    .expect("inbound policy owns a rejection lane"),
-                                source,
-                                message.transaction_id.clone(),
-                                &self.inbound_stats,
-                            );
-                            if matches!(outcome, QueueRejectionOutcome::WorkerClosed) {
-                                let joined = rejection_workers
-                                    .join_next()
-                                    .await
-                                    .expect("closed rejection queue retains its worker result");
-                                return self
-                                    .finish_rejection_worker(&mut rejection_workers, joined)
-                                    .await;
+                            DhtInboundRateLimitDenial::Global => {
+                                self.inbound_stats.record_denied_global();
                             }
-                            continue;
                         }
-                        self.inbound_stats.record_admitted();
+                        let outcome = queue_rejection(
+                            &rejection_lane,
+                            source,
+                            message.transaction_id.clone(),
+                            &self.inbound_stats,
+                        );
+                        if matches!(outcome, QueueRejectionOutcome::WorkerClosed) {
+                            let joined = rejection_workers
+                                .join_next()
+                                .await
+                                .expect("closed rejection queue retains its worker result");
+                            self.abort_and_drain_all(&mut rejection_workers).await;
+                            pass_on_the_end_of_the_rejection_worker(joined);
+                        }
+                        continue;
                     }
+                    self.inbound_stats.record_admitted();
 
                     let dispatcher = Arc::clone(&self.dispatcher);
                     let mut sender = match catch_unwind(AssertUnwindSafe(|| self.sender.clone())) {
@@ -374,13 +406,11 @@ where
                             resume_unwind(payload);
                         }
                     };
+                    let replies = Arc::clone(&self.replies);
                     self.handlers.spawn(async move {
                         let _permit = permit;
-                        let prepared = Box::new(dispatcher.dispatch(source, &message));
-                        match send_dht_reply(&mut sender, prepared.reply()).await {
-                            Ok(()) => Ok(()),
-                            Err(error) => Err(HandlerFailure { prepared, error }),
-                        }
+                        let prepared = dispatcher.dispatch(source, &message);
+                        replies.answer(&mut sender, &prepared).await;
                     });
                 }
                 Next::Received(Ok(_)) => {}
@@ -402,12 +432,8 @@ fn queue_rejection(
             return QueueRejectionOutcome::Full;
         }
     };
-    let prepared = Box::new(DhtDispatchOutcome::Reply(DhtReply::too_many_requests(
-        source,
-        transaction_id,
-    )));
     match rejection_lane.0.try_send(RejectionWork {
-        prepared,
+        refusal: DhtReply::too_many_requests(source, transaction_id),
         _outstanding: outstanding,
     }) {
         Ok(()) => {
@@ -425,31 +451,19 @@ fn queue_rejection(
 async fn rejection_worker<S>(
     mut sender: S,
     mut receiver: mpsc::Receiver<RejectionWork>,
-    stats: DhtInboundStats,
-) -> Result<(), HandlerFailure<S::Error>>
-where
+    replies: Arc<Replies>,
+) where
     S: DatagramSender,
+    S::Error: Display,
 {
-    while let Some(RejectionWork {
-        prepared,
-        _outstanding: outstanding,
-    }) = receiver.recv().await
-    {
-        let result = send_dht_reply(&mut sender, prepared.reply()).await;
-        drop(outstanding);
-        match result {
-            Ok(()) => stats.record_rejection_sent(),
-            Err(error) => {
-                match error {
-                    DhtSendError::Encode(_) => stats.record_rejection_encode_failed(),
-                    DhtSendError::Transport(_) => stats.record_rejection_transport_failed(),
-                }
-                return Err(HandlerFailure { prepared, error });
-            }
-        }
+    while let Some(work) = receiver.recv().await {
+        replies.refuse(&mut sender, &work.refusal).await;
     }
-    Ok(())
 }
+
+#[cfg(test)]
+#[path = "dht_loop_drive.rs"]
+mod drive;
 
 #[cfg(test)]
 mod tests {
@@ -465,10 +479,11 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use crate::{
-        dht_discovery_channel, ByteString, DhtDiscoveryStats, DhtInboundStatsSnapshot,
-        DhtResponder, DhtResponderLookup, DhtResponderSample, Id20, KTableCommand, KrpcMessage,
-        MessageArgs, MessageReturn, ReceivedDatagram, RoutingNode, TransactionId,
-        TransactionIdSourceError, TransactionWaitOutcome, MAX_INBOUND_DATAGRAM_BYTES,
+        dht_discovery_channel, ByteString, CompactAddr, CompactNode, DhtDiscoveryStats,
+        DhtInboundStatsSnapshot, DhtResponder, DhtResponderLookup, DhtResponderSample, Id20,
+        KTableCommand, KrpcMessage, MessageArgs, MessageReturn, ReceivedDatagram, RoutingNode,
+        TransactionId, TransactionIdSourceError, TransactionWaitOutcome,
+        MAX_INBOUND_DATAGRAM_BYTES,
     };
 
     use super::*;
@@ -493,7 +508,6 @@ mod tests {
 
     struct ChannelReceiver {
         datagrams: mpsc::UnboundedReceiver<Result<Datagram, TestReceiveError>>,
-        received: mpsc::UnboundedSender<()>,
     }
 
     impl DatagramReceiver for ChannelReceiver {
@@ -511,7 +525,6 @@ mod tests {
                     .await
                     .ok_or(TestReceiveError("input closed"))??;
                 buffer[..datagram.wire.len()].copy_from_slice(&datagram.wire);
-                let _ = self.received.send(());
                 Ok(ReceivedDatagram {
                     length: datagram.wire.len(),
                     source: datagram.source,
@@ -522,17 +535,13 @@ mod tests {
 
     fn channel_receiver() -> (
         mpsc::UnboundedSender<Result<Datagram, TestReceiveError>>,
-        mpsc::UnboundedReceiver<()>,
         ChannelReceiver,
     ) {
         let (datagram_tx, datagram_rx) = mpsc::unbounded_channel();
-        let (received_tx, received_rx) = mpsc::unbounded_channel();
         (
             datagram_tx,
-            received_rx,
             ChannelReceiver {
                 datagrams: datagram_rx,
-                received: received_tx,
             },
         )
     }
@@ -552,7 +561,6 @@ mod tests {
     struct SendState {
         actions: Mutex<VecDeque<SendAction>>,
         started: mpsc::UnboundedSender<usize>,
-        finished: mpsc::UnboundedSender<usize>,
         calls: AtomicUsize,
         records: Mutex<Vec<(SocketAddr, Vec<u8>)>>,
     }
@@ -563,23 +571,16 @@ mod tests {
     impl ScriptedSender {
         fn new(
             actions: impl IntoIterator<Item = SendAction>,
-        ) -> (
-            Self,
-            mpsc::UnboundedReceiver<usize>,
-            mpsc::UnboundedReceiver<usize>,
-        ) {
+        ) -> (Self, mpsc::UnboundedReceiver<usize>) {
             let (started_tx, started_rx) = mpsc::unbounded_channel();
-            let (finished_tx, finished_rx) = mpsc::unbounded_channel();
             (
                 Self(Arc::new(SendState {
                     actions: Mutex::new(actions.into_iter().collect()),
                     started: started_tx,
-                    finished: finished_tx,
                     calls: AtomicUsize::new(0),
                     records: Mutex::new(Vec::new()),
                 })),
                 started_rx,
-                finished_rx,
             )
         }
 
@@ -618,9 +619,8 @@ mod tests {
                 .pop_front()
                 .unwrap_or(SendAction::Return(Ok(())));
             let _ = self.0.started.send(call);
-            let finished = self.0.finished.clone();
             Box::pin(async move {
-                let result = match action {
+                match action {
                     SendAction::Wait { release, dropped } => {
                         let _drop_flag = DropFlag(dropped);
                         release.await.expect("scripted release remains live")
@@ -631,9 +631,7 @@ mod tests {
                     }
                     SendAction::Return(result) => result,
                     SendAction::Panic(payload) => panic_any(payload),
-                };
-                let _ = finished.send(call);
-                result
+                }
             })
         }
     }
@@ -726,14 +724,14 @@ mod tests {
     #[tokio::test]
     async fn inbound_policy_denials_are_typed_and_evaluated_in_receive_order() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let policy = ScriptedPolicy::new([
             Err(DhtInboundRateLimitDenial::PerIp),
             Err(DhtInboundRateLimitDenial::Global),
             Ok(()),
         ]);
         let policy_observer = policy.clone();
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Return(Ok(())),
             SendAction::Return(Ok(())),
             SendAction::Return(Ok(())),
@@ -790,12 +788,12 @@ mod tests {
     #[tokio::test]
     async fn capacity_denial_precedes_policy_and_preserves_its_next_admission() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let policy = ScriptedPolicy::new([Ok(()), Ok(())]);
         let policy_observer = policy.clone();
         let (release_tx, release_rx) = oneshot::channel();
         let blocked_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Wait {
                 release: release_rx,
                 dropped: Arc::clone(&blocked_dropped),
@@ -809,7 +807,7 @@ mod tests {
         let responder =
             DhtResponder::with_token_secret(TestTable::new(), *b"0123456789abcdefghij", 10);
         let dispatcher = DhtDispatcher::from_responder(responder).with_discovery(discovery.clone());
-        let mut supervisor = DhtConcurrentSupervisor::with_inbound_policy(
+        let mut supervisor = DhtConcurrentSupervisor::new(
             receiver,
             registry,
             sender,
@@ -886,10 +884,10 @@ mod tests {
     #[tokio::test]
     async fn rate_denied_announce_sends_exact_go_201_without_mutation() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let source: SocketAddr = "203.0.113.9:6999".parse().unwrap();
         let policy = ScriptedPolicy::new([Err(DhtInboundRateLimitDenial::PerIp)]);
-        let (sender, mut started, _finished) = ScriptedSender::new([SendAction::Return(Ok(()))]);
+        let (sender, mut started) = ScriptedSender::new([SendAction::Return(Ok(()))]);
         let sender_observer = sender.clone();
         let table = TestTable::new();
         let batch_calls = Arc::clone(&table.batch_calls);
@@ -941,10 +939,10 @@ mod tests {
             .unwrap();
         let transaction_id = *registered.transaction_id().as_bytes();
         let pending_query = registered.mark_sent();
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let policy = ScriptedPolicy::new([Err(DhtInboundRateLimitDenial::PerIp), Ok(())]);
         let rejection_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Pending {
                 dropped: Arc::clone(&rejection_dropped),
             },
@@ -993,13 +991,13 @@ mod tests {
     #[tokio::test]
     async fn bound_one_rejection_lane_drops_newest_then_recovers_with_exact_counters() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let policy = ScriptedPolicy::new([Ok(())]);
         let policy_observer = policy.clone();
         let admitted_dropped = Arc::new(AtomicBool::new(false));
         let rejection_dropped = Arc::new(AtomicBool::new(false));
         let (rejection_release_tx, rejection_release_rx) = oneshot::channel();
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Pending {
                 dropped: Arc::clone(&admitted_dropped),
             },
@@ -1063,58 +1061,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejection_send_failure_is_terminal_and_drains_admitted_sibling() {
+    async fn a_refusal_that_cannot_be_sent_is_counted_and_the_next_one_goes_out() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
-        let policy = ScriptedPolicy::new([Ok(()), Err(DhtInboundRateLimitDenial::PerIp)]);
+        let (input, receiver) = channel_receiver();
+        let policy = ScriptedPolicy::new([Ok(())]);
         let admitted_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Pending {
                 dropped: Arc::clone(&admitted_dropped),
             },
-            SendAction::Return(Err(TestSendError("exact rejection failure"))),
+            SendAction::Return(Err(TestSendError("nobody gets there"))),
         ]);
         let table = TestTable::new();
         let batch_calls = Arc::clone(&table.batch_calls);
         let mut supervisor =
             supervisor_with_policy(receiver, registry, sender, table, policy, 2, 1);
         let stats = supervisor.inbound_stats();
-        let task = tokio::spawn(async move { supervisor.run(pending()).await });
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            supervisor
+                .run(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
 
         feed(&input, QUERY_SOURCE, announce_query(b"A1"));
         assert_eq!(started.recv().await, Some(1));
-        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
         feed(&input, QUERY_SOURCE, announce_query(b"D1"));
         assert_eq!(started.recv().await, Some(2));
+        wait_for_stats(&stats, |snapshot| snapshot.rejection_transport_failed == 1).await;
+        // There is room for one refusal. It is free again.
+        feed(&input, QUERY_SOURCE, announce_query(b"D2"));
+        assert_eq!(started.recv().await, Some(3));
+        wait_for_stats(&stats, |snapshot| snapshot.rejection_sent == 1).await;
 
-        let DhtConcurrentSupervisorExit::Failed(DhtDriverError::Send { prepared, error }) =
-            task.await.unwrap()
-        else {
-            panic!("rejection send failure must stop the supervisor");
-        };
-        assert!(matches!(
-            error,
-            DhtSendError::Transport(TestSendError("exact rejection failure"))
-        ));
-        assert_eq!(prepared.reply().message.transaction_id.as_bytes(), b"D1");
-        assert_eq!(prepared.reply().message.error.as_ref().unwrap().code, 201);
         assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
-        assert!(admitted_dropped.load(Ordering::SeqCst));
-        let snapshot = stats.snapshot();
-        assert_eq!(snapshot.admitted, 1);
-        assert_eq!(snapshot.denied_per_ip, 1);
-        assert_eq!(snapshot.rejection_queued, 1);
-        assert_eq!(snapshot.rejection_transport_failed, 1);
-        assert_eq!(snapshot.rejection_sent, 0);
+        assert!(!admitted_dropped.load(Ordering::SeqCst));
+        assert_eq!(
+            stats.snapshot(),
+            DhtInboundStatsSnapshot {
+                admitted: 1,
+                denied_per_ip: 2,
+                rejection_queued: 2,
+                rejection_sent: 1,
+                rejection_transport_failed: 1,
+                ..DhtInboundStatsSnapshot::default()
+            }
+        );
+        shutdown_tx.send(()).unwrap();
+        assert!(matches!(
+            task.await.unwrap(),
+            DhtConcurrentSupervisorExit::Shutdown
+        ));
+    }
+
+    /// The responder makes no such reply, so no query brings this about.
+    #[tokio::test]
+    async fn a_reply_that_cannot_be_encoded_is_counted_apart() {
+        let mut reply = DhtReply::too_many_requests(QUERY_SOURCE, ByteString::new(b"E1"));
+        reply.message.response = Some(MessageReturn {
+            id: Id20::ZERO,
+            nodes: Some(vec![CompactNode {
+                id: Id20::ZERO,
+                addr: CompactAddr {
+                    ip: "2001:db8::1".parse().unwrap(),
+                    port: 6881,
+                },
+            }]),
+            nodes6: None,
+            token: None,
+            values: None,
+            interval: None,
+            num: None,
+            samples: None,
+            seeders_bloom: None,
+            peers_bloom: None,
+        });
+        let stats = DhtInboundStats::new();
+        let replies = Replies::new(stats.clone());
+        let (mut sender, _started) = ScriptedSender::new([]);
+        replies.refuse(&mut sender, &reply).await;
+        replies
+            .answer(&mut sender, &DhtDispatchOutcome::Reply(reply))
+            .await;
+        assert!(sender.records().is_empty());
+        assert_eq!(
+            stats.snapshot(),
+            DhtInboundStatsSnapshot {
+                rejection_encode_failed: 1,
+                reply_encode_failed: 1,
+                ..DhtInboundStatsSnapshot::default()
+            }
+        );
     }
 
     #[tokio::test]
     async fn rejection_sender_panic_preserves_payload_and_drains_admitted_sibling() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let policy = ScriptedPolicy::new([Ok(()), Err(DhtInboundRateLimitDenial::Global)]);
         let admitted_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Pending {
                 dropped: Arc::clone(&admitted_dropped),
             },
@@ -1154,9 +1202,9 @@ mod tests {
             .unwrap();
         let transaction_id = *registered.transaction_id().as_bytes();
         let pending_query = registered.mark_sent();
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let send_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([SendAction::Pending {
+        let (sender, mut started) = ScriptedSender::new([SendAction::Pending {
             dropped: Arc::clone(&send_dropped),
         }]);
         let mut supervisor = supervisor(receiver, registry, sender, TestTable::new(), 1);
@@ -1192,21 +1240,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capacity_drops_newest_before_mutation_then_allows_later_query() {
+    async fn capacity_refuses_newest_before_mutation_then_allows_later_query() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, mut received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let (release_tx, release_rx) = oneshot::channel();
         let first_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, mut finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Wait {
                 release: release_rx,
                 dropped: Arc::clone(&first_dropped),
             },
             SendAction::Return(Ok(())),
+            SendAction::Return(Ok(())),
         ]);
+        let sender_observer = sender.clone();
         let table = TestTable::new();
         let batch_calls = Arc::clone(&table.batch_calls);
         let mut supervisor = supervisor(receiver, registry, sender, table, 1);
+        let handler_permits = Arc::clone(&supervisor.handler_permits);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
             supervisor
@@ -1221,19 +1272,14 @@ mod tests {
         assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
 
         feed(&input, QUERY_SOURCE, announce_query(b"A2"));
-        received.recv().await.unwrap();
-        received.recv().await.unwrap();
-        tokio::task::yield_now().await;
+        assert_eq!(started.recv().await, Some(2));
+        assert_rejection_for_tid(&sender_observer.records(), b"A2");
         assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            started.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
 
         release_tx.send(Ok(())).unwrap();
-        assert_eq!(finished.recv().await, Some(1));
+        wait_for_permit(&handler_permits).await;
         feed(&input, QUERY_SOURCE, announce_query(b"A3"));
-        assert_eq!(started.recv().await, Some(2));
+        assert_eq!(started.recv().await, Some(3));
         assert_eq!(batch_calls.load(Ordering::SeqCst), 2);
 
         shutdown_tx.send(()).unwrap();
@@ -1245,42 +1291,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_failure_aborts_and_drains_blocked_sibling() {
+    async fn a_reply_that_cannot_be_sent_is_counted_and_gives_its_place_back() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let sibling_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Pending {
                 dropped: Arc::clone(&sibling_dropped),
             },
-            SendAction::Return(Err(TestSendError("exact send failure"))),
+            SendAction::Return(Err(TestSendError("nobody gets there"))),
         ]);
+        let sender_observer = sender.clone();
         let mut supervisor = supervisor(receiver, registry, sender, TestTable::new(), 2);
-        let task = tokio::spawn(async move { supervisor.run(pending()).await });
+        let handler_permits = Arc::clone(&supervisor.handler_permits);
+        let stats = supervisor.inbound_stats();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            supervisor
+                .run(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
 
         feed(&input, QUERY_SOURCE, ping_query(b"F1"));
         assert_eq!(started.recv().await, Some(1));
         feed(&input, QUERY_SOURCE, ping_query(b"F2"));
         assert_eq!(started.recv().await, Some(2));
+        wait_for_permit(&handler_permits).await;
+        feed(&input, QUERY_SOURCE, ping_query(b"F3"));
+        assert_eq!(started.recv().await, Some(3));
 
-        let DhtConcurrentSupervisorExit::Failed(DhtDriverError::Send { error, .. }) =
-            task.await.unwrap()
-        else {
-            panic!("send failure must stop the supervisor");
-        };
+        let third = record_for_tid(&sender_observer.records(), b"F3");
+        assert!(third.response.is_some(), "it is answered, not refused");
+        assert!(!sibling_dropped.load(Ordering::SeqCst));
+        assert_eq!(
+            stats.snapshot(),
+            DhtInboundStatsSnapshot {
+                admitted: 3,
+                reply_transport_failed: 1,
+                ..DhtInboundStatsSnapshot::default()
+            }
+        );
+        shutdown_tx.send(()).unwrap();
         assert!(matches!(
-            error,
-            DhtSendError::Transport(TestSendError("exact send failure"))
+            task.await.unwrap(),
+            DhtConcurrentSupervisorExit::Shutdown
         ));
-        assert!(sibling_dropped.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
     async fn handler_panic_resumes_the_original_payload_after_cleanup() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
-        let (sender, _started, _finished) =
-            ScriptedSender::new([SendAction::Panic("exact handler panic")]);
+        let (input, receiver) = channel_receiver();
+        let (sender, _started) = ScriptedSender::new([SendAction::Panic("exact handler panic")]);
         let mut supervisor = supervisor(receiver, registry, sender, TestTable::new(), 1);
         let task = tokio::spawn(async move { supervisor.run(pending()).await });
 
@@ -1297,9 +1361,9 @@ mod tests {
     #[tokio::test]
     async fn shutdown_aborts_and_fully_drains_blocked_handler() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let handler_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([SendAction::Pending {
+        let (sender, mut started) = ScriptedSender::new([SendAction::Pending {
             dropped: Arc::clone(&handler_dropped),
         }]);
         let mut supervisor = supervisor(receiver, registry, sender, TestTable::new(), 1);
@@ -1332,7 +1396,7 @@ mod tests {
         max_outstanding_rejections: usize,
     ) -> DhtConcurrentSupervisor<ChannelReceiver, ScriptedSender, TestIssuer, TestTable> {
         let responder = DhtResponder::with_token_secret(table, *b"0123456789abcdefghij", 10);
-        DhtConcurrentSupervisor::with_inbound_policy(
+        DhtConcurrentSupervisor::new(
             receiver,
             registry,
             sender,
@@ -1398,13 +1462,15 @@ mod tests {
         table: TestTable,
         max_inflight_queries: usize,
     ) -> DhtConcurrentSupervisor<ChannelReceiver, ScriptedSender, TestIssuer, TestTable> {
-        let responder = DhtResponder::with_token_secret(table, *b"0123456789abcdefghij", 10);
-        DhtConcurrentSupervisor::from_dispatcher(
+        let admit_all = ScriptedPolicy::new(std::iter::repeat_n(Ok(()), 16));
+        supervisor_with_policy(
             receiver,
             registry,
             sender,
-            DhtDispatcher::from_responder(responder),
-            NonZeroUsize::new(max_inflight_queries).unwrap(),
+            table,
+            admit_all,
+            max_inflight_queries,
+            1,
         )
     }
 

@@ -36,7 +36,7 @@ var updateDHTCrawlerRequestMetaInfoParity = flag.Bool(
 	"rewrite the DHT crawler request-metainfo parity fixture",
 )
 
-const crawlerRequestMetaInfoFixtureSHA256 = "e2e9812c56f7bd2e8b698687bd6584212e8fdc496b64f56ca0fa6a09e4e4f40f"
+const crawlerRequestMetaInfoFixtureSHA256 = "f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82"
 
 var crawlerRequestMetaInfoFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",
@@ -44,7 +44,7 @@ var crawlerRequestMetaInfoFixtureIDs = [...]string{
 	"ordered_duplicate_peers_fail_through_to_first_allowed_hybrid_success",
 	"all_peer_failures_join_in_attempt_order_and_preserve_causes",
 	"banned_success_invokes_block_hash_false_ignores_block_error_stops_and_emits_none",
-	"cancellation_during_first_request_error_continues_remaining_peers_with_same_cancelled_context",
+	"cancellation_during_first_request_asks_no_other_peer",
 	"cancelled_before_scripted_success_still_checks_ban_and_eagerly_evaluates_unavailable_persist_in",
 	"lane_error_is_swallowed",
 }
@@ -64,11 +64,11 @@ var crawlerRequestMetaInfoExpectedNormalizedASTSHA256 = map[string]string{
 	"crawler.infoHashWithPeers":             "9effbfa014d73da2f826c0c78a8388c8260ff76474f12d47cbab434303bf345e",
 	"crawler.nodeHasPeersForHash":           "1e2206b038dd5c1b70dff5a29cdf044ad7133b4876db75723081ab37c3d3da58",
 	"crawler.start":                         "d61a318ce626352ee4f5cd5dd48191d767bbfe45b6a9def673cd185eada4f67b",
-	"factory.New":                           "0204a00fd63b275339d63d622865858571c153bc81fc738784a78e1c150fec80",
+	"factory.New":                           "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
 	"metainfo.ParsedInfo":                   "51664f615ffbaff8382bef86eadfc7d0b1c722acfd76b2ca86705a921d3065d0",
 	"requester.Requester":                   "f57bed7d9fea486c6fa441a1576432f9ec03a0914e79784b2b6092e810dd76dd",
 	"requester.Response":                    "4b09076bf112c4fc5f81987da2fc81450f18cd6c5aed01ea5daf4e29b8e4cab1",
-	"requestmeta.doRequestMetaInfo":         "f8ea6b497cfe359c313660b37c251a6396a83a186e8f83a42f0571ca0a901ca5",
+	"requestmeta.doRequestMetaInfo":         "0248bfcc9e0bf4837f4ccd2655453931eaed7110968b5cd98a550d15fd619d58",
 	"requestmeta.runRequestMetaInfo":        "97bde956993ae99f1b52b5eac40e95da84b53a3ee10e1f7f16d6f0c0c8b54b91",
 }
 
@@ -254,6 +254,8 @@ func (l *crawlerRequestMetaInfoManualLane) Run(_ context.Context, callback func(
 	return l.returnErr
 }
 
+type crawlerRequestMetaInfoContextKey struct{}
+
 type crawlerRequestMetaInfoRequester struct {
 	wantContext   context.Context
 	outcomes      []crawlerRequestMetaInfoRequesterOutcome
@@ -268,7 +270,8 @@ type crawlerRequestMetaInfoRequester struct {
 func (r *crawlerRequestMetaInfoRequester) Request(
 	ctx context.Context, hash protocol.ID, peer netip.AddrPort,
 ) (metainforequester.Response, error) {
-	r.sameContext = r.sameContext && ctx == r.wantContext
+	// The time for one hash is limited, so the requester gets a context that is derived from the one of the callback.
+	r.sameContext = r.sameContext && ctx.Value(crawlerRequestMetaInfoContextKey{}) == r.wantContext.Value(crawlerRequestMetaInfoContextKey{})
 	r.calls = append(r.calls, crawlerRequestMetaInfoRequesterCall{
 		InfoHash: hash.String(), Peer: crawlerRequestMetaInfoProjectAddress(peer), ContextCancelled: ctx.Err() != nil,
 	})
@@ -277,9 +280,11 @@ func (r *crawlerRequestMetaInfoRequester) Request(
 	if len(r.calls) == r.pendingAtCall {
 		close(r.entered)
 		<-ctx.Done()
-		err := ctx.Err()
-		r.errors = append(r.errors, err)
-		return metainforequester.Response{}, err
+		if outcome.Kind != "success" {
+			err := ctx.Err()
+			r.errors = append(r.errors, err)
+			return metainforequester.Response{}, err
+		}
 	}
 	if outcome.Kind == "error" {
 		err := errors.New(outcome.Error)
@@ -479,11 +484,11 @@ func TestGenerateDHTCrawlerRequestMetaInfoParity(t *testing.T) {
 		},
 		{
 			id: crawlerRequestMetaInfoFixtureIDs[5], classification: "RUNTIME_WITH_OWNED_SHUTDOWN_DELTA", kind: "run",
-			request: request(205, "198.51.100.205:7205", "203.0.113.8:7308", "203.0.113.9:7309"), outcomes: []crawlerRequestMetaInfoRequesterOutcome{{Kind: "pending_until_cancel"}, errorOutcome("remaining peer sees cancelled context")}, cancelRequesterAtCall: 1, handoffMode: "unbuffered_no_receiver",
+			request: request(205, "198.51.100.205:7205", "203.0.113.8:7308", "203.0.113.9:7309"), outcomes: []crawlerRequestMetaInfoRequesterOutcome{{Kind: "pending_until_cancel"}}, cancelRequesterAtCall: 1, handoffMode: "unbuffered_no_receiver",
 		},
 		{
 			id: crawlerRequestMetaInfoFixtureIDs[6], classification: "RUNTIME_WITH_OWNED_SHUTDOWN_DELTA", kind: "run",
-			request: request(206, "198.51.100.206:7206", "203.0.113.10:7310", "203.0.113.11:7311"), outcomes: []crawlerRequestMetaInfoRequesterOutcome{{Kind: "pending_until_cancel"}, success("allowed.after.cancel", 1)}, cancelRequesterAtCall: 1, handoffMode: "unbuffered_no_receiver",
+			request: request(206, "198.51.100.206:7206", "203.0.113.10:7310", "203.0.113.11:7311"), outcomes: []crawlerRequestMetaInfoRequesterOutcome{success("allowed.after.cancel", 1)}, cancelRequesterAtCall: 1, handoffMode: "unbuffered_no_receiver",
 		},
 		{id: crawlerRequestMetaInfoFixtureIDs[7], classification: "GO_ONLY_LANE", kind: "run", handoffMode: "unbuffered_no_receiver", laneReturnError: true},
 	}
@@ -552,7 +557,7 @@ func crawlerRequestMetaInfoSourceFixture(t *testing.T) crawlerRequestMetaInfoFix
 func crawlerRequestMetaInfoRunScenario(t *testing.T, s crawlerRequestMetaInfoScenario) crawlerRequestMetaInfoFixture {
 	t.Helper()
 	events := &crawlerRequestMetaInfoEvents{}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), crawlerRequestMetaInfoContextKey{}, new(int)))
 	defer cancel()
 	manual := &crawlerRequestMetaInfoManualLane{events: events}
 	if s.request != nil {
@@ -586,7 +591,7 @@ func crawlerRequestMetaInfoRunScenario(t *testing.T, s crawlerRequestMetaInfoSce
 		cancelDone = make(chan struct{})
 		go func() { <-blocker.entered; cancel(); close(cancelDone) }()
 	}
-	c := crawler{requestMetaInfo: manual, metainfoRequester: requester, banningChecker: checker, blockingManager: blocker, persistTorrents: handoff}
+	c := crawler{requestMetaInfo: manual, metainfoRequester: requester, banningChecker: checker, blockingManager: blocker, persistTorrents: handoff, peersAsked: newPeersAsked(), maxTimePerHash: maxTimePerHash}
 	expected := crawlerRequestMetaInfoExpected{RequesterCalls: []crawlerRequestMetaInfoRequesterCall{}, BanningCalls: []string{}, BanningErrors: []string{}, BlockCalls: []crawlerRequestMetaInfoBlockCall{}, HandoffDeliveries: []crawlerRequestMetaInfoHandoff{}, Events: []string{}, SameContext: true}
 	if s.kind == "do" {
 		res, err := c.doRequestMetaInfo(ctx, s.request.infoHash, s.request.peers)
@@ -733,8 +738,8 @@ func crawlerRequestMetaInfoPrerequisiteDigests(t *testing.T) map[string]string {
 
 	want := map[string]string{
 		"internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent": "8ba7575e64e9046cac74ca6523bff6445ff5c3e369d5d132607a793a1834e93f",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":                       "e01e22ed70a87da3eef35b0a6ab6b09993c912f4c647f22f34bc953c4cf316bd",
-		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":                "69e6028cd0fca93787173b1c79a294a08479004bc0cd5843e0a199906dd3d4c9",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":                       "e034b1eb6ddcc03dca492a04ae8106f69bd72440bf1c34b524735192f756963f",
+		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":                "1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1",
 		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":                  "9c9fe0ccae23fbfec3602d4701f7472fbf8383687d09b95140401a2a6024e3f2",
 	}
 	crawlerRequestMetaInfoValidateDigests(t, want)

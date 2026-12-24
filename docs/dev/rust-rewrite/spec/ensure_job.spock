@@ -721,6 +721,18 @@ test real_ensure_job_beside_go {
     args = ["calls=3", "give-backs=0", "faults=1", "failures=1", "go"];
 }
 
+// The transactions are Go's, and ask with Go's EnsureJobsAfterCommit. As it is while Go runs all:
+test real_ensure_job_called_by_go {
+    ..real_ensure_job_beside_go;
+    args = ["calls=3", "give-backs=0", "faults=1", "failures=1", "go", "go-callers"];
+}
+
+// ... and with several jobs in one call, beside the Rust worker.
+test real_ensure_job_for_each_torrent_called_by_go {
+    ..real_ensure_job_for_each_torrent;
+    args = ["calls=3", "give-backs=1", "faults=1", "failures=1", "splits", "go-callers"];
+}
+
 // Broken on purpose, so the tests must fail. An insert that skips active jobs:
 test bug_real_ensure_job_only_inserts {
     ..real_ensure_job;

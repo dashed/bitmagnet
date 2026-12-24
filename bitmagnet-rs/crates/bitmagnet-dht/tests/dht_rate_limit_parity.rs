@@ -204,6 +204,7 @@ struct QueryLimiterDefaults {
     per_ip_burst: i64,
     per_ip_capacity: i64,
     per_ip_ttl_nanos: i64,
+    max_wait_nanos: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -720,7 +721,7 @@ fn real_go_query_limiter_fixture_locks_wait_boundary_errors_keys_and_defaults() 
             .collect::<Vec<_>>(),
         [
             "wait_barrier_precedes_delegate",
-            "wait_error_short_circuits_exact",
+            "wait_error_becomes_addr_busy_before_delegate",
             "delegate_error_identity_after_wait",
             "pre_canceled_actual_keyed_limiter",
             "expired_deadline_actual_keyed_limiter",
@@ -756,6 +757,7 @@ fn real_go_query_limiter_fixture_locks_wait_boundary_errors_keys_and_defaults() 
             per_ip_burst,
             per_ip_capacity,
             per_ip_ttl_nanos,
+            max_wait_nanos,
         } = production_defaults;
         assert_eq!(
             (
@@ -766,6 +768,8 @@ fn real_go_query_limiter_fixture_locks_wait_boundary_errors_keys_and_defaults() 
             ),
             (1_000_000_000, 4, 1_000, 20_000_000_000)
         );
+        // Go refuses a query that would wait longer than this. This port waits.
+        assert_eq!(max_wait_nanos, 20_000_000_000);
         let QueryLimiterInput {
             limiter_kind,
             context_kind,
@@ -788,9 +792,9 @@ fn real_go_query_limiter_fixture_locks_wait_boundary_errors_keys_and_defaults() 
                 "scripted_barrier|background|192.0.2.11|barrier_then_success|success",
                 &["1|192.0.2.11|192.0.2.11|wait,delegate|1|0|1122000000000000000000000000000000000000||false|false|false|false"],
             ),
-            "wait_error_short_circuits_exact" => (
+            "wait_error_becomes_addr_busy_before_delegate" => (
                 "scripted|background|192.0.2.12|fixed wait error|must_not_run",
-                &["1|192.0.2.12|192.0.2.12|wait|0|0||fixed wait error|true|false|false|false"],
+                &["1|192.0.2.12|192.0.2.12|wait|0|0||too many queries to the same address|false|false|false|false"],
             ),
             "delegate_error_identity_after_wait" => (
                 "scripted|background|192.0.2.13|success|fixed delegate error",
@@ -811,7 +815,7 @@ fn real_go_query_limiter_fixture_locks_wait_boundary_errors_keys_and_defaults() 
                 "actual_keyed_rate_1_per_hour_burst_1_ttl_0|background_then_1_second_deadline|192.0.2.16,192.0.2.16||first_only",
                 &[
                     "1|192.0.2.16|||1|0|1600000000000000000000000000000000000000||false|false|false|false",
-                    "2|192.0.2.16|||1|0||rate: Wait(n=1) would exceed context deadline|false|false|false|false",
+                    "2|192.0.2.16|||1|0||too many queries to the same address|false|false|false|false",
                 ],
             ),
             "exact_ip_string_keys" => (

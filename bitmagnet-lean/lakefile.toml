@@ -1,5 +1,5 @@
 name = "bitmagnet"
-defaultTargets = ["Bitmagnet", "batch-planner"]
+defaultTargets = ["Bitmagnet", "batch-planner", "ensure-job"]
 
 [leanOptions]
 autoImplicit = false
@@ -11,3 +11,7 @@ globs = ["Bitmagnet.+"]
 [[lean_exe]]
 name = "batch-planner"
 root = "Conformance.BatchPlanner"
+
+[[lean_exe]]
+name = "ensure-job"
+root = "Conformance.EnsureJob"

@@ -22,6 +22,9 @@ struct DhtInboundStatsInner {
     rejection_sent: AtomicU64,
     rejection_encode_failed: AtomicU64,
     rejection_transport_failed: AtomicU64,
+    reply_encode_failed: AtomicU64,
+    reply_transport_failed: AtomicU64,
+    receive_failed: AtomicU64,
 }
 
 /// One non-transactional snapshot of the monotonic inbound DHT counters.
@@ -36,6 +39,11 @@ pub struct DhtInboundStatsSnapshot {
     pub rejection_sent: u64,
     pub rejection_encode_failed: u64,
     pub rejection_transport_failed: u64,
+    /// Replies to admitted queries that could not be encoded.
+    pub reply_encode_failed: u64,
+    /// Replies to admitted queries that could not be sent.
+    pub reply_transport_failed: u64,
+    pub receive_failed: u64,
 }
 
 impl DhtInboundStats {
@@ -68,6 +76,9 @@ impl DhtInboundStats {
                 .inner
                 .rejection_transport_failed
                 .load(Ordering::Relaxed),
+            reply_encode_failed: self.inner.reply_encode_failed.load(Ordering::Relaxed),
+            reply_transport_failed: self.inner.reply_transport_failed.load(Ordering::Relaxed),
+            receive_failed: self.inner.receive_failed.load(Ordering::Relaxed),
         }
     }
 }
@@ -110,6 +121,18 @@ impl DhtInboundStats {
     pub(crate) fn record_rejection_transport_failed(&self) {
         increment_saturating(&self.inner.rejection_transport_failed);
     }
+
+    pub(crate) fn record_reply_encode_failed(&self) {
+        increment_saturating(&self.inner.reply_encode_failed);
+    }
+
+    pub(crate) fn record_reply_transport_failed(&self) {
+        increment_saturating(&self.inner.reply_transport_failed);
+    }
+
+    pub(crate) fn record_receive_failed(&self) {
+        increment_saturating(&self.inner.receive_failed);
+    }
 }
 
 fn increment_saturating(counter: &AtomicU64) {
@@ -138,6 +161,9 @@ mod tests {
         stats.record_rejection_sent();
         clone.record_rejection_encode_failed();
         stats.record_rejection_transport_failed();
+        clone.record_reply_encode_failed();
+        stats.record_reply_transport_failed();
+        clone.record_receive_failed();
 
         assert_eq!(
             clone.snapshot(),
@@ -151,6 +177,9 @@ mod tests {
                 rejection_sent: 1,
                 rejection_encode_failed: 1,
                 rejection_transport_failed: 1,
+                reply_encode_failed: 1,
+                reply_transport_failed: 1,
+                receive_failed: 1,
             }
         );
 

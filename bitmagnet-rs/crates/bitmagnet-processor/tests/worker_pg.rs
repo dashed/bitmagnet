@@ -41,7 +41,10 @@ use sqlx::{PgPool, Row};
 
 #[path = "worker_pg/beside_go.rs"]
 mod beside_go;
+#[path = "worker_pg/claims_first.rs"]
+mod claims_first;
 #[path = "worker_pg/commit_proxy.rs"]
+#[allow(dead_code)] // Its other user needs more of it.
 mod commit_proxy;
 #[path = "worker_pg/committed_effects.rs"]
 mod committed_effects;
@@ -49,6 +52,8 @@ mod committed_effects;
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
 mod lost_replies;
+#[path = "worker_pg/stale.rs"]
+mod stale;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
 
@@ -85,6 +90,50 @@ async fn reset(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("reset worker fixture tables");
+}
+
+/// A copy of the test database for one driver, so that other tests can use the original.
+struct DatabaseCopy {
+    options: PgConnectOptions,
+    admin: sqlx::PgConnection,
+    drop: String,
+}
+
+impl DatabaseCopy {
+    async fn new(prefix: &str) -> Self {
+        let mut url: Url = std::env::var(TEST_DATABASE_URL)
+            .expect("a migrated database")
+            .parse()
+            .expect("its URL");
+        let from = url.path().trim_start_matches('/').to_owned();
+        let copy = format!("{prefix}_{}", std::process::id());
+        url.set_path("/postgres");
+        let mut admin = <sqlx::PgConnection as sqlx::Connection>::connect(url.as_str())
+            .await
+            .expect("connect to copy the database");
+        let drop = format!(r#"DROP DATABASE IF EXISTS "{copy}" WITH (FORCE)"#);
+        let create = format!(r#"CREATE DATABASE "{copy}" TEMPLATE "{from}""#);
+        for sql in [&drop, &create] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+                .execute(&mut admin)
+                .await
+                .expect("copy the database");
+        }
+        url.set_path(&format!("/{copy}"));
+        let options = PgConnectOptions::from_str(url.as_str()).expect("the copy's URL");
+        Self {
+            options,
+            admin,
+            drop,
+        }
+    }
+
+    async fn drop(mut self) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(self.drop))
+            .execute(&mut self.admin)
+            .await
+            .expect("drop the copy");
+    }
 }
 
 /// Seed one torrent with deterministic timestamps and one source row, so the
@@ -285,6 +334,7 @@ async fn success_persists_exactly_what_the_direct_writer_path_persists() {
     assert_eq!(plan.write_set().torrent_contents.len(), 2);
     persist_writer_plan(
         &pool,
+        &params,
         &plan,
         &store,
         &PersistentBlockingManager::new(pool.clone()),
@@ -6147,6 +6197,54 @@ fn sole_worker(pool: &PgPool, tmdb: &Arc<FakeTmdb>) -> ProcessTorrentWorker {
     )
 }
 
+/// An import can name any number of episodes. The worker saves them all, and could not when
+/// `torrent_contents` had a btree index on them (migration 42). Go's handler has the same test:
+/// `TestASeriesOfAThousandEpisodesIsSaved` in internal/queue/server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_series_of_a_thousand_episodes_is_saved() {
+    let pool = connect().await;
+    seed_tmdb_fixture(&pool).await;
+    let episodes = "(SELECT jsonb_build_object('1', jsonb_object_agg(n::text, '{}'::jsonb)) \
+                     FROM generate_series(1, 1000) AS n)";
+    seed_hint(&pool, HASH_UNKNOWN, "tv_show", &[("episodes", episodes)]).await;
+    let tmdb = FakeTmdb::new(Vec::new());
+    let worker = sole_worker(&pool, &tmdb);
+    let payload = format!(r#"{{"InfoHashes":["{HASH_UNKNOWN}"]}}"#);
+
+    for had_the_index in [true, false] {
+        sqlx::raw_sql("DROP INDEX IF EXISTS before_42; DELETE FROM queue_jobs")
+            .execute(&pool)
+            .await
+            .expect("start again");
+        if had_the_index {
+            sqlx::query("CREATE INDEX before_42 ON torrent_contents (episodes)")
+                .execute(&pool)
+                .await
+                .expect("add the old index");
+        }
+        let id = enqueue_raw(&pool, &payload).await;
+        worker.run_once().await.expect("run the job");
+        let job = job_row(&pool, &id).await;
+        let saved: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM torrent_contents, jsonb_object_keys(episodes->'1') \
+             WHERE info_hash = decode($1, 'hex')",
+        )
+        .bind(HASH_UNKNOWN)
+        .fetch_one(&pool)
+        .await
+        .expect("count the episodes");
+        if had_the_index {
+            let error = job.error.expect("the job fails");
+            assert!(error.contains("for index \"before_42\""), "{error}");
+            assert_eq!(saved, 0);
+        } else {
+            assert_eq!((job.status.as_str(), job.error), ("processed", None));
+            assert_eq!(saved, 1000);
+        }
+    }
+}
+
 /// The worker's outcome counter and its sole counters, registered in one
 /// registry, which is returned to read them.
 fn sole_metrics() -> (prometheus::IntCounterVec, SoleMetrics, prometheus::Registry) {
@@ -6657,15 +6755,16 @@ impl SpecTrace {
         }
     }
 
-    /// The active jobs with the runs that failed so far, the torrents that
-    /// failed rows name, the torrents that are gone, and the others whose
-    /// associations a job changed.
+    /// What became of each job's rows, oldest first, the active jobs with the
+    /// runs that failed so far, the torrents that failed rows name, the torrents
+    /// that are gone, and the others whose associations a job changed.
     async fn observe(&self, pool: &PgPool) -> serde_json::Map<String, Value> {
         let mut active = Vec::new();
         let mut failed = BTreeSet::new();
+        let mut rows = BTreeMap::<_, Vec<_>>::new();
         for row in sqlx::query(
             "SELECT payload::text AS payload, status::text AS status, retries \
-             FROM queue_jobs WHERE status <> 'processed' ORDER BY id",
+             FROM queue_jobs ORDER BY created_at, id",
         )
         .fetch_all(pool)
         .await
@@ -6679,7 +6778,16 @@ impl SpecTrace {
                 .iter()
                 .map(|info_hash| Self::label(info_hash.as_str().expect("info hash")))
                 .collect();
-            match row.get::<String, _>("status").as_str() {
+            let status = row.get::<String, _>("status");
+            rows.entry(torrents.clone())
+                .or_default()
+                .push(match status.as_str() {
+                    "processed" => "Processed",
+                    "failed" => "Failed",
+                    _ => "Active",
+                });
+            match status.as_str() {
+                "processed" => {}
                 // Go counts a retry when it runs, so a row's first failure
                 // leaves `retries` at 0.
                 "pending" => active.push(serde_json::json!([torrents, 0])),
@@ -6706,6 +6814,10 @@ impl SpecTrace {
             ("deleted".to_owned(), serde_json::json!(deleted)),
             ("failed".to_owned(), serde_json::json!(failed)),
             ("persisted".to_owned(), serde_json::json!(persisted)),
+            (
+                "rows".to_owned(),
+                serde_json::json!(rows.iter().collect::<Vec<_>>()),
+            ),
         ])
     }
 

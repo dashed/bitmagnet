@@ -22,7 +22,7 @@ mod batch;
 mod batch_handler;
 mod batch_pg;
 mod claim;
-mod gc_pg;
+mod cleanup;
 mod id;
 mod job;
 mod message;
@@ -35,6 +35,7 @@ pub mod worker;
 pub use batch::{BatchPlan, BatchPlanError, BatchPlanner, BatchSelection};
 pub use batch_handler::{BatchHandleError, BatchHandleReport};
 pub use claim::Claim;
+pub use cleanup::Cleanup;
 pub use id::ProtocolId;
 pub use job::{
     fingerprint, new_queue_job, JobError, QueueJob, QueueJobOptions, QueueJobStatus,
@@ -53,7 +54,6 @@ pub use process_torrent_pg::{
 };
 pub use producer_pg::{
     ensure_jobs_after_commit, insert_job_idempotent_with_executor,
-    insert_jobs_strict_with_executor, prepare_pg_queue_job_values, ActiveJobInsertReceipt,
-    PgQueueJobValues, PreparedQueueJob,
+    insert_jobs_strict_with_executor, ActiveJobInsertReceipt, PreparedQueueJob,
 };
 pub use status_pg::ProcessTorrentBatchStatusCount;
