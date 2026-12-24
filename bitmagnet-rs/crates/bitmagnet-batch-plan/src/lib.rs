@@ -111,11 +111,17 @@ impl Chunk {
             request: self.request,
             after: hashes[hashes.len() - 1],
             selected: self.selected.saturating_add(count),
-            ended: self.ended || count < self.request.page_size,
+            ended: self.ends_after(count),
         };
         let priority = if self.request.apis_disabled { 4 } else { 10 };
         let job = Some(Plan { hashes, priority });
         Ok(Answer { job, next })
+    }
+
+    /// Whether a page of `count` torrents is the last one. It is a function of its own because Lean
+    /// doesn't accept the translation if this stands where it is used.
+    const fn ends_after(&self, count: u64) -> bool {
+        self.ended || count < self.request.page_size
     }
 
     #[must_use]
