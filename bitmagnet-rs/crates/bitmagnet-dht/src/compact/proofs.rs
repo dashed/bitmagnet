@@ -255,38 +255,35 @@ fn each_ipv6_node_of_a_list_is_read_from_its_place() {
     each_entry_is_read_from_its_place::<38>();
 }
 
-/// For lists of up to 39 bytes, so with less than one entry and with more. That longer ones are not
-/// taken apart either is a part of the proofs above.
+/// For a byte too few, a byte too many and a single byte. That every other length has no entries is a
+/// part of the proofs above.
 #[kani::proof]
-#[kani::unwind(41)]
+#[kani::unwind(4)]
 fn a_list_with_a_part_of_an_entry_is_an_error() {
     let bytes: [u8; 39] = kani::any();
 
-    for length in 1..=39 {
-        let value = &bytes[..length];
-        if length % 26 != 0 {
-            let error = CompactCodecError::MisalignedNodeList { length, width: 26 };
-            assert_eq!(decode_nodes(value, false), Err(error));
-        }
-        if length % 38 != 0 {
-            let error = CompactCodecError::MisalignedNodeList { length, width: 38 };
-            assert_eq!(decode_nodes(value, true), Err(error));
-        }
-        if length % 20 != 0 {
-            let error = CompactCodecError::MisalignedInfoHashes(length);
-            assert_eq!(decode_samples(value), Err(error));
-        }
-        kani::cover!(length == 27, "a byte too many");
-        kani::cover!(length == 37, "a byte too few");
+    for length in [1, 25, 27] {
+        let error = CompactCodecError::MisalignedNodeList { length, width: 26 };
+        assert_eq!(decode_nodes(&bytes[..length], false), Err(error));
+        kani::cover!(length == 27, "a byte after a node of IPv4");
+    }
+    for length in [1, 37, 39] {
+        let error = CompactCodecError::MisalignedNodeList { length, width: 38 };
+        assert_eq!(decode_nodes(&bytes[..length], true), Err(error));
+        kani::cover!(length == 39, "a byte after a node of IPv6");
+    }
+    for length in [1, 19, 21] {
+        let error = CompactCodecError::MisalignedInfoHashes(length);
+        assert_eq!(decode_samples(&bytes[..length]), Err(error));
+        kani::cover!(length == 21, "a byte after an ID");
     }
 }
 
-// The proofs below take each number of entries by itself, from 0 to 8. The place of a byte in the list
-// is open: entry `number`, and `place` in it.
+// The proofs below take each number of entries by itself, from 0 to 8, and in each list one entry after
+// the other. Open are the content and the `place` in an entry.
 
 fn up_to_8_nodes_are_read_as_specified<const BYTES: usize>(ipv6: bool) {
     let (bytes, width): ([u8; BYTES], _) = (kani::any(), BYTES / 8);
-    let number = kani::any_where(|&number: &usize| number < 8);
     let place = kani::any_where(|&place: &usize| place < width);
 
     for count in 0..=8 {
@@ -294,14 +291,17 @@ fn up_to_8_nodes_are_read_as_specified<const BYTES: usize>(ipv6: bool) {
             panic!("a list of whole nodes is refused");
         };
         assert_eq!(nodes.len(), count);
-        if number < count {
+        for number in 0..count {
             assert_eq!(nodes[number].addr.ip.is_ipv6(), ipv6);
             assert_eq!(
                 bytes[number * width + place],
                 specified_for(nodes[number], place)
             );
             kani::cover!(count == 1, "one");
-            kani::cover!(number == 7 && place == width - 1, "the eighth");
+            kani::cover!(
+                count == 8 && number == 7 && place == width - 1,
+                "the eighth"
+            );
         }
     }
 }
@@ -322,7 +322,6 @@ fn up_to_8_ipv6_nodes_are_read_as_specified() {
 #[kani::unwind(10)]
 fn up_to_8_ids_are_read_as_specified() {
     let bytes: [u8; 8 * 20] = kani::any();
-    let number = kani::any_where(|&number: &usize| number < 8);
     let place = kani::any_where(|&place: &usize| place < 20);
 
     for count in 0..=8 {
@@ -330,10 +329,10 @@ fn up_to_8_ids_are_read_as_specified() {
             panic!("a list of whole IDs is refused");
         };
         assert_eq!(ids.len(), count);
-        if number < count {
+        for number in 0..count {
             assert_eq!(bytes[number * 20 + place], ids[number].0[place]);
             kani::cover!(count == 1, "one");
-            kani::cover!(number == 7 && place == 19, "the eighth");
+            kani::cover!(count == 8 && number == 7 && place == 19, "the eighth");
         }
     }
 }
@@ -348,7 +347,6 @@ fn any_node(addr: CompactAddr) -> CompactNode {
 fn up_to_8_nodes_are_written_as_specified(any_address: fn() -> CompactAddr, ipv6: bool) {
     let nodes = [(); 8].map(|()| any_node(any_address()));
     let width = if ipv6 { 38 } else { 26 };
-    let number = kani::any_where(|&number: &usize| number < 8);
     let place = kani::any_where(|&place: &usize| place < width);
 
     for count in 0..=8 {
@@ -356,13 +354,16 @@ fn up_to_8_nodes_are_written_as_specified(any_address: fn() -> CompactAddr, ipv6
             panic!("nodes of the right family are refused");
         };
         assert_eq!(written.len(), count * width);
-        if number < count {
+        for number in 0..count {
             assert_eq!(
                 written[number * width + place],
                 specified_for(nodes[number], place)
             );
             kani::cover!(count == 1, "one");
-            kani::cover!(number == 7 && place == width - 1, "the eighth");
+            kani::cover!(
+                count == 8 && number == 7 && place == width - 1,
+                "the eighth"
+            );
         }
     }
 }
@@ -383,16 +384,15 @@ fn up_to_8_ipv6_nodes_are_written_as_specified() {
 #[kani::unwind(10)]
 fn up_to_8_ids_are_written_as_specified() {
     let ids: [Id20; 8] = [(); 8].map(|()| Id20(kani::any()));
-    let number = kani::any_where(|&number: &usize| number < 8);
     let place = kani::any_where(|&place: &usize| place < 20);
 
     for count in 0..=8 {
         let written = encode_samples(&ids[..count]);
         assert_eq!(written.len(), count * 20);
-        if number < count {
+        for number in 0..count {
             assert_eq!(written[number * 20 + place], ids[number].0[place]);
             kani::cover!(count == 1, "one");
-            kani::cover!(number == 7 && place == 19, "the eighth");
+            kani::cover!(count == 8 && number == 7 && place == 19, "the eighth");
         }
     }
 }

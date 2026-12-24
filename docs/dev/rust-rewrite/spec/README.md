@@ -1595,11 +1595,12 @@ What this rests on:
   other is an error with its length.
 - An ID is written as 40 lowercase hexadecimal digits, and read back unchanged. No other text is an ID. The proofs are
   about the digits as an array. That `to_hex` makes a `String` of them is left to the tests.
-- In a list of any length, entry `n` is what stands `n` widths from its start. A list that ends with a part of an entry
-  is an error. What `decode_nodes` and `decode_samples` give out as a whole is proven for lists of up to 8 entries: for
-  longer ones, that `collect` keeps each entry and their order is a promise of the standard library.
+- In a list of up to 65,535 bytes, which is more than a datagram can carry, entry `n` is what stands `n` widths from its
+  start, and only whole entries make a list. What `decode_nodes` and `decode_samples` give out as a whole is proven for
+  lists of up to 8 entries.
 - A list of up to 8 nodes or IDs is written entry by entry. A node of the other family is an error, proven for lists of
-  three. Longer lists are written too, for example in the answer to `sample_infohashes`, and only tests cover those.
+  three. Longer lists are read and written too, for example with the answer to `sample_infohashes`. That the same loops
+  treat those in the same way is not proven.
 
 `scrape.rs`, for every content: only 256 bytes are a scrape filter, and an index sets the bit that BEP 33 names and no
 other. Which indexes an address has comes from SHA-1, and is compared with Go for recorded cases.

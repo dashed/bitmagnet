@@ -82,11 +82,11 @@ Addresses, nodes and IDs are read from and written to exactly the bytes that BEP
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/compact.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Ways around it:** none known
-- **Now:** L5. Proven for every single value, and for strings of any length. In a list of any length, each entry is read from its place. Lists as a whole, read or written, are proven for up to 8 entries.
+- **Now:** L5. Proven for every single value, and a string of any other length is an error. In every list that fits in a datagram, each entry is read from its place. Lists as a whole, read or written, are proven for up to 8 entries.
 - **Evidence:** `harness bitmagnet_dht::compact::proofs::*`
 - **Controls:** 15 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
-- **Bounds:** Level 5 is not for every list as a whole. Reading more than 8 entries rests on `collect` of the standard library, and writing more than 8 is only tested. The text of an ID is proven as an array of digits, and not as a `String`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
-- **Missing:** For level 5 of all lists: writing one of any length. A responder writes up to 40 nodes and 20 IDs.
+- **Bounds:** Level 5 is not for every list as a whole. That the loops which read and write 8 entries treat more in the same way is not proven. The text of an ID is proven as an array of digits, and not as a `String`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** For level 5 of all lists: reading and writing one of any length, with a loop contract. A responder writes up to 40 nodes and 20 IDs.
 - **Architecture:** Done: both kinds of lists are read through one function.
 - **Way to L5:** Kani, for every value.
 - **Done when:** The harnesses run in CI, and a wrong width, a wrong order and a lost entry are each refused.

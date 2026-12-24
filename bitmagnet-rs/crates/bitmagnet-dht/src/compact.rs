@@ -194,18 +194,28 @@ fn entries(value: &[u8], width: usize) -> Option<ChunksExact<'_, u8>> {
         .then(|| value.chunks_exact(width))
 }
 
+/// Reads each entry. A list says how many it has, so the room for them is taken once.
+fn read_each<T>(
+    entries: ChunksExact<'_, u8>,
+    read: impl Fn(&[u8]) -> Result<T, CompactCodecError>,
+) -> Result<Vec<T>, CompactCodecError> {
+    let mut each = Vec::with_capacity(entries.len());
+    for entry in entries {
+        each.push(read(entry)?);
+    }
+    Ok(each)
+}
+
 pub(crate) fn decode_nodes(
     value: &[u8],
     ipv6: bool,
 ) -> Result<Vec<CompactNode>, CompactCodecError> {
     let width = if ipv6 { 38 } else { 26 };
-    entries(value, width)
-        .ok_or(CompactCodecError::MisalignedNodeList {
-            length: value.len(),
-            width,
-        })?
-        .map(CompactNode::decode)
-        .collect()
+    let entries = entries(value, width).ok_or(CompactCodecError::MisalignedNodeList {
+        length: value.len(),
+        width,
+    })?;
+    read_each(entries, CompactNode::decode)
 }
 
 pub(crate) fn encode_samples(samples: &[Id20]) -> Vec<u8> {
@@ -217,10 +227,8 @@ pub(crate) fn encode_samples(samples: &[Id20]) -> Vec<u8> {
 }
 
 pub(crate) fn decode_samples(value: &[u8]) -> Result<Vec<Id20>, CompactCodecError> {
-    entries(value, 20)
-        .ok_or(CompactCodecError::MisalignedInfoHashes(value.len()))?
-        .map(Id20::from_slice)
-        .collect()
+    let entries = entries(value, 20).ok_or(CompactCodecError::MisalignedInfoHashes(value.len()))?;
+    read_each(entries, Id20::from_slice)
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
