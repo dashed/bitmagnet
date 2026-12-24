@@ -21,8 +21,8 @@ use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_processor::{
     load_writer_plan, persist_writer_plan, BlockingManager as ProcessorBlockingManager, BoxError,
-    DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError, RetryPublishReceipt,
-    RetryPublisher, WriterPlanError,
+    DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError, RetryPublisher,
+    WriterPlanError,
 };
 use bitmagnet_queue::{
     process_torrent_job, JobError, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
@@ -65,13 +65,14 @@ const WRITER_TABLE_GRANTS: [(&str, &str); 14] = [
     ("torrents", "SELECT"),
     ("torrents_torrent_sources", "SELECT"),
 ];
-/// Column grants beyond the table grants: the idempotent retry insert's
-/// `RETURNING id` and its `ON CONFLICT (fingerprint) WHERE status ...` arbiter.
-/// The writer locks each torrent that it saves, and PostgreSQL asks for `UPDATE`
-/// on some column for that. No column is written.
-const WRITER_COLUMN_GRANTS: [(&str, &str, &str); 4] = [
+/// Column grants beyond the table grants: what `ensure_process_torrent_jobs` reads
+/// to see whether a job waits. The writer locks such a job, and each torrent that
+/// it saves, and PostgreSQL asks for `UPDATE` on some column for that. No column is
+/// written.
+const WRITER_COLUMN_GRANTS: [(&str, &str, &str); 5] = [
     ("queue_jobs", "fingerprint", "SELECT"),
-    ("queue_jobs", "id", "SELECT"),
+    ("queue_jobs", "run_after", "SELECT"),
+    ("queue_jobs", "run_after", "UPDATE"),
     ("queue_jobs", "status", "SELECT"),
     ("torrents", "updated_at", "UPDATE"),
 ];
@@ -344,14 +345,14 @@ impl RetryPublisher for GoRetryPublisher<'_> {
     fn publish_retry<'a>(
         &'a self,
         _kernel_job: &'a QueueJob,
-    ) -> BoxFuture<'a, Result<RetryPublishReceipt, BoxError>> {
+    ) -> BoxFuture<'a, Result<(), BoxError>> {
         Box::pin(async move {
             let job = self
                 .job
                 .as_ref()
                 .ok_or("torrent reprocess retry job was not prepared")?;
             self.store
-                .insert_job_idempotent(job)
+                .ensure_jobs(std::slice::from_ref(job))
                 .await
                 .map_err(|error| Box::new(error) as BoxError)
         })

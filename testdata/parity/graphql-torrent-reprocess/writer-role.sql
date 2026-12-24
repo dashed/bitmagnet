@@ -24,6 +24,7 @@ GRANT SELECT ON goose_db_version, torrents, torrents_torrent_sources, torrent_hi
 GRANT SELECT, INSERT, UPDATE, DELETE ON torrent_contents
   TO bitmagnet_graphql_torrent_reprocess_writer_ci;
 GRANT INSERT ON torrent_tags, queue_jobs TO bitmagnet_graphql_torrent_reprocess_writer_ci;
-GRANT SELECT (id, fingerprint, status) ON queue_jobs TO bitmagnet_graphql_torrent_reprocess_writer_ci;
--- To lock a torrent while its rows are written. No column of it is written.
+GRANT SELECT (fingerprint, run_after, status) ON queue_jobs TO bitmagnet_graphql_torrent_reprocess_writer_ci;
+-- To lock a job that waits, and a torrent while its rows are written. Neither column is written.
+GRANT UPDATE (run_after) ON queue_jobs TO bitmagnet_graphql_torrent_reprocess_writer_ci;
 GRANT UPDATE (updated_at) ON torrents TO bitmagnet_graphql_torrent_reprocess_writer_ci;

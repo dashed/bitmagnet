@@ -96,13 +96,12 @@ completion order. Its fingerprint follows the shared queue contract for that
 concrete order, but production mixed-owner dedup must not rely on Rust and Go
 constructing the same fingerprint for a batch with loaded classifier failures.
 
-The coordinator requires a `RetryPublisher` to durably insert that job, accepting
-an active-fingerprint conflict as Go's `ON CONFLICT DO NOTHING`, before it invokes
-the existing blocker/transaction kernel. `QueueStore` now implements that boundary
-with a one-statement auto-commit insert and returns a typed receipt distinguishing
-the new row ID from an active-fingerprint conflict. The coordinator exposes that
-receipt on success and carries it on any later persistence error instead of
-discarding evidence of the durable side effect. Publish failure prevents any blocker or
+The coordinator requires a `RetryPublisher` to make sure that a job reads these torrents
+again, before it invokes the existing blocker/transaction kernel. `QueueStore` implements
+that with `ensure_jobs`, in a transaction of its own: if an identical job waits, that one
+does it, and if one is running, a copy is queued. Go's `ON CONFLICT DO NOTHING` skips the
+insert in both cases. The receipt, and any later persistence error, say whether a job was
+published. Publish failure prevents any blocker or
 live-table mutation; a later persistence failure deliberately does not retract the
 already-durable retry. When every classification failed it returns an error without
 publishing or persisting so the source queue job owns ordinary retry handling. A
@@ -1970,8 +1969,14 @@ as changed. One that has changed is not locked, so nobody waits for the worker b
 `torrents`, as PostgreSQL asks for that to lock a row. `GRANT UPDATE (updated_at)` is enough.
 Before, only a job that deletes needed it. `torrent_hints` still needs it only for deletions.
 Without it, jobs fail with `permission denied`, so the grant has to come before the worker.
-The role for the GraphQL mutation `torrent.reprocess` needs `UPDATE (updated_at)` on
-`torrents` too, and its list of exact rights has it.
+
+Whoever queues a job with `ensure_process_torrent_jobs` (migration 38) needs `INSERT` on
+`queue_jobs`, `SELECT` on its `fingerprint`, `run_after` and `status`, and `UPDATE` on one of
+its columns. The worker has these rights already, as it claims and settles jobs.
+
+The role for the GraphQL mutation `torrent.reprocess` needs both: `UPDATE (updated_at)` on
+`torrents`, and `SELECT` and `UPDATE` of `run_after` on `queue_jobs`. It no longer needs `SELECT`
+on the column `id`. It must have exactly these rights, or the mutation refuses to start.
 
 **`torrent.reprocess`** has no job of its own. It saves what is unchanged, and
 `persist_writer_plan` queues a job for the rest before it reports success. If that job can't be

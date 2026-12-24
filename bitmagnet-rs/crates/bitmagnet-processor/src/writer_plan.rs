@@ -35,8 +35,6 @@ use crate::{
     WriterProjectionError,
 };
 
-pub use bitmagnet_queue::ActiveJobInsertReceipt as RetryPublishReceipt;
-
 /// Why the queue's only consumer carved a loaded torrent out of its job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CarveReason {
@@ -248,23 +246,17 @@ impl WriterPlan {
 /// The coordinator supplies a Go-compatible [`QueueJob`]: its missing-hash prefix
 /// is exact, while its loaded-failure suffix is one valid Go completion order.
 /// Its fingerprint and max-retry value are derived by the shared queue contract.
-/// An implementation must return only after the job has either been inserted
-/// durably or an active-fingerprint conflict has been accepted as
-/// `ON CONFLICT DO NOTHING` success.
+/// An implementation must return only once it is certain that a job will read the
+/// torrents again: this one, or an identical one that waits already
+/// ([`QueueStore::ensure_jobs`]).
 pub trait RetryPublisher: Send + Sync {
-    fn publish_retry<'a>(
-        &'a self,
-        job: &'a QueueJob,
-    ) -> BoxFuture<'a, Result<RetryPublishReceipt, BoxError>>;
+    fn publish_retry<'a>(&'a self, job: &'a QueueJob) -> BoxFuture<'a, Result<(), BoxError>>;
 }
 
 impl RetryPublisher for QueueStore {
-    fn publish_retry<'a>(
-        &'a self,
-        job: &'a QueueJob,
-    ) -> BoxFuture<'a, Result<RetryPublishReceipt, BoxError>> {
+    fn publish_retry<'a>(&'a self, job: &'a QueueJob) -> BoxFuture<'a, Result<(), BoxError>> {
         Box::pin(async move {
-            self.insert_job_idempotent(job)
+            self.ensure_jobs(std::slice::from_ref(job))
                 .await
                 .map_err(|error| Box::new(error) as BoxError)
         })
@@ -274,8 +266,8 @@ impl RetryPublisher for QueueStore {
 /// Durable side-effect receipt from successful writer-plan coordination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistWriterPlanReceipt {
-    /// Present only for a partial-success plan that published retry intent.
-    pub retry: Option<RetryPublishReceipt>,
+    /// Whether a job for the torrents that failed was published.
+    pub retry: bool,
     /// False only for a plan with nothing to classify, delete or retry.
     pub persisted: bool,
 }
@@ -320,7 +312,7 @@ where
             "torrents changed while they were being classified; queueing a job for them"
         );
         QueueStore::new(pool.clone())
-            .insert_job_idempotent(&job)
+            .ensure_jobs(&[job])
             .await
             .map_err(|source| PersistWriterPlanError::PutBack {
                 torrents,
@@ -454,7 +446,7 @@ where
     if !plan.write_set.has_work() {
         return if plan.retry_info_hashes().is_empty() {
             let receipt = PersistWriterPlanReceipt {
-                retry: None,
+                retry: false,
                 persisted: false,
             };
             Ok((receipt, BTreeSet::new()))
@@ -465,24 +457,21 @@ where
         };
     }
 
-    let retry = if !plan.retry_info_hashes().is_empty() {
+    let retry = !plan.retry_info_hashes().is_empty();
+    if retry {
         let retry_job =
             plan.retry_job()
                 .ok_or_else(|| PersistWriterPlanError::RetryJobMissing {
                     failures: plan.failures.clone(),
                 })?;
-        Some(
-            retry_publisher
-                .publish_retry(retry_job)
-                .await
-                .map_err(|source| PersistWriterPlanError::RetryPublish {
-                    failures: plan.failures.clone(),
-                    source,
-                })?,
-        )
-    } else {
-        None
-    };
+        retry_publisher
+            .publish_retry(retry_job)
+            .await
+            .map_err(|source| PersistWriterPlanError::RetryPublish {
+                failures: plan.failures.clone(),
+                source,
+            })?;
+    }
 
     let changed = persister
         .persist(
@@ -520,8 +509,8 @@ pub enum PersistWriterPlanError {
     },
     #[error("{source}")]
     Persist {
-        /// Durable retry side effect that preceded the failed persistence.
-        retry: Option<RetryPublishReceipt>,
+        /// Whether a job for the torrents that failed was published before that.
+        retry: bool,
         #[source]
         source: PersistError,
     },
@@ -1226,8 +1215,8 @@ mod tests {
         compose_retry_job, compose_writer_failures, compose_writer_plan, compose_writer_plan_in,
         index_loaded_torrents, index_or_carve_loaded_torrents, persist_writer_plan,
         persist_writer_plan_with, project_persistence, split_jobs, validate_supported_params,
-        CarveReason, PersistWriterPlanError, RetryPublishReceipt, RetryPublisher,
-        WriterFailureCause, WriterFailures, WriterPlan, WriterPlanError, WriterPlanPersister,
+        CarveReason, PersistWriterPlanError, RetryPublisher, WriterFailureCause, WriterFailures,
+        WriterPlan, WriterPlanError, WriterPlanPersister,
     };
     use crate::load::{ContentAmbiguity, HintAdmission};
     use crate::{
@@ -1379,7 +1368,6 @@ mod tests {
         events: Arc<Mutex<Vec<&'static str>>>,
         jobs: Mutex<Vec<QueueJob>>,
         fail: bool,
-        receipt: RetryPublishReceipt,
     }
 
     impl FakeRetryPublisher {
@@ -1388,37 +1376,19 @@ mod tests {
                 events,
                 jobs: Mutex::new(Vec::new()),
                 fail,
-                receipt: RetryPublishReceipt::Inserted {
-                    id: "fake-retry-id".to_owned(),
-                },
-            }
-        }
-
-        fn with_receipt(
-            events: Arc<Mutex<Vec<&'static str>>>,
-            receipt: RetryPublishReceipt,
-        ) -> Self {
-            Self {
-                events,
-                jobs: Mutex::new(Vec::new()),
-                fail: false,
-                receipt,
             }
         }
     }
 
     impl RetryPublisher for FakeRetryPublisher {
-        fn publish_retry<'a>(
-            &'a self,
-            job: &'a QueueJob,
-        ) -> BoxFuture<'a, Result<RetryPublishReceipt, BoxError>> {
+        fn publish_retry<'a>(&'a self, job: &'a QueueJob) -> BoxFuture<'a, Result<(), BoxError>> {
             Box::pin(async move {
                 self.events.lock().expect("events mutex").push("publish");
                 self.jobs.lock().expect("jobs mutex").push(job.clone());
                 if self.fail {
                     Err(Box::new(RetryFixtureError) as BoxError)
                 } else {
-                    Ok(self.receipt.clone())
+                    Ok(())
                 }
             })
         }
@@ -1478,13 +1448,7 @@ mod tests {
             events.lock().expect("events mutex").as_slice(),
             ["publish", "persist"]
         );
-        assert_eq!(
-            receipt.retry,
-            Some(RetryPublishReceipt::Inserted {
-                id: "fake-retry-id".to_owned()
-            })
-        );
-        assert!(receipt.persisted);
+        assert!(receipt.retry && receipt.persisted);
         let jobs = publisher.jobs.lock().expect("jobs mutex");
         assert_eq!(jobs.len(), 1);
         let job = &jobs[0];
@@ -1505,34 +1469,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [HASH_B, HASH_C]
         );
-    }
-
-    #[tokio::test]
-    async fn active_fingerprint_receipt_proceeds_to_persistence_and_is_exposed() {
-        let plan = partial_failure_plan();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let publisher = FakeRetryPublisher::with_receipt(
-            Arc::clone(&events),
-            RetryPublishReceipt::ExistingActiveFingerprint,
-        );
-        let persister = FakePersister {
-            events: Arc::clone(&events),
-            fail: false,
-        };
-
-        let (receipt, _) = persist_writer_plan_with(&plan, &publisher, &persister)
-            .await
-            .expect("active retry fingerprint is Go-compatible success");
-
-        assert_eq!(
-            events.lock().expect("events mutex").as_slice(),
-            ["publish", "persist"]
-        );
-        assert_eq!(
-            receipt.retry,
-            Some(RetryPublishReceipt::ExistingActiveFingerprint)
-        );
-        assert!(receipt.persisted);
     }
 
     #[test]
@@ -1701,38 +1637,7 @@ mod tests {
         assert!(matches!(
             error,
             PersistWriterPlanError::Persist {
-                retry: Some(RetryPublishReceipt::Inserted { ref id }),
-                source: PersistError::Database(sqlx::Error::PoolClosed),
-            } if id == "fake-retry-id"
-        ));
-        assert_eq!(
-            events.lock().expect("events mutex").as_slice(),
-            ["publish", "persist"]
-        );
-        assert_eq!(publisher.jobs.lock().expect("jobs mutex").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn persistence_failure_retains_active_fingerprint_receipt() {
-        let plan = partial_failure_plan();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let publisher = FakeRetryPublisher::with_receipt(
-            Arc::clone(&events),
-            RetryPublishReceipt::ExistingActiveFingerprint,
-        );
-        let persister = FakePersister {
-            events: Arc::clone(&events),
-            fail: true,
-        };
-
-        let error = persist_writer_plan_with(&plan, &publisher, &persister)
-            .await
-            .expect_err("late persistence failure retains conflict receipt");
-
-        assert!(matches!(
-            error,
-            PersistWriterPlanError::Persist {
-                retry: Some(RetryPublishReceipt::ExistingActiveFingerprint),
+                retry: true,
                 source: PersistError::Database(sqlx::Error::PoolClosed),
             }
         ));
@@ -1740,6 +1645,7 @@ mod tests {
             events.lock().expect("events mutex").as_slice(),
             ["publish", "persist"]
         );
+        assert_eq!(publisher.jobs.lock().expect("jobs mutex").len(), 1);
     }
 
     #[tokio::test]
@@ -1763,8 +1669,7 @@ mod tests {
             .await
             .expect("all-success plan persists without retry");
 
-        assert_eq!(receipt.retry, None);
-        assert!(receipt.persisted);
+        assert!(!receipt.retry && receipt.persisted);
         assert_eq!(events.lock().expect("events mutex").as_slice(), ["persist"]);
         assert!(publisher.jobs.lock().expect("jobs mutex").is_empty());
     }

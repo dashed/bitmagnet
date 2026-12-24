@@ -34,15 +34,14 @@ use bitmagnet_processor::{
     ProcessTorrentWorkerConfig,
 };
 use bitmagnet_queue::{
-    fingerprint, insert_job_idempotent_with_executor, process_torrent_job, ActiveJobInsertReceipt,
-    AdmittedConsumeOutcome, ProcessTorrentParams, ProtocolId, QueueJobOptions, QueueStore,
-    PROCESS_TORRENT,
+    ensure_jobs_after_commit, fingerprint, process_torrent_job, AdmittedConsumeOutcome,
+    ProcessTorrentParams, ProtocolId, QueueJobOptions, QueueStore, PROCESS_TORRENT,
 };
 use drive::{Database, Drive};
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
-use sqlx::{Connection as _, PgConnection, PgPool, Row as _};
+use sqlx::{Connection as _, PgConnection, PgPool, Postgres, Row as _, Transaction};
 use tokio::task::JoinHandle;
 
 /// Names a migrated database. The driver works in a copy of it.
@@ -439,7 +438,7 @@ impl Workers {
 
     async fn enqueue(
         &self,
-        connection: &mut PgConnection,
+        tx: &mut Transaction<'_, Postgres>,
         torrents: &BTreeSet<&'static str>,
         rematch: bool,
     ) -> Result<()> {
@@ -454,11 +453,7 @@ impl Workers {
             ..ProcessTorrentParams::default()
         };
         let job = process_torrent_job(&params, QueueJobOptions::default())?;
-        let receipt = insert_job_idempotent_with_executor(connection, &job).await?;
-        ensure!(
-            matches!(receipt, ActiveJobInsertReceipt::Inserted { .. }),
-            "the queue has this job"
-        );
+        ensure_jobs_after_commit(tx, &[job]).await?;
         Ok(())
     }
 
@@ -741,8 +736,9 @@ impl Drive for Workers {
                 Some("asked")
             }
             "ask_to_rematch" => {
-                let mut connection = self.pool.acquire().await?;
-                self.enqueue(&mut connection, &torrents(0)?, true).await?;
+                let mut tx = self.pool.begin().await?;
+                self.enqueue(&mut tx, &torrents(0)?, true).await?;
+                tx.commit().await?;
                 Some("asked")
             }
             "touch" => {

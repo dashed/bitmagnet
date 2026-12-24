@@ -279,8 +279,8 @@ there, because the queue refuses a job if an identical one is active:
 4. The first worker writes what it read, and its job ends. Nobody classifies the torrent again.
 
 So whoever queues a job makes sure that one will run after the change is visible
-(`ensure_jobs_after_commit` in `bitmagnet-queue`). If an identical job waits, that one does the work.
-If a worker has it, the queue gets a copy with another fingerprint. In step 3 that is the job for the
+(`ensure_jobs_after_commit`, see [below](#a-job-for-a-change)). If an identical job waits, that one
+does the work. If a worker has it, the queue gets a copy with another fingerprint. In step 3 that is the job for the
 first torrent, so it is classified again. Nobody has to look for changes when a job ends, and it does
 not matter how the job ends.
 

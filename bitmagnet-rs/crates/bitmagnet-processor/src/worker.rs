@@ -139,8 +139,8 @@ use crate::writer_plan::{
 };
 use crate::{
     check_organic_payload, check_payload_key_set, load_writer_plan, BlockingFailure,
-    BlockingManager, LoadError, MaterializeError, Materializer,
-    PersistWriterPlanError, WriterFailures, WriterLoadError, WriterPlanError,
+    BlockingManager, LoadError, MaterializeError, Materializer, PersistWriterPlanError,
+    WriterFailures, WriterLoadError, WriterPlanError,
 };
 
 /// Why the worker left a claimed job to Go: the `reason` label of
@@ -903,7 +903,7 @@ impl ProcessTorrentWorker {
                 tracing::debug!(
                     job_id = %job.id,
                     persisted = receipt.persisted,
-                    retry = ?receipt.retry,
+                    retry = receipt.retry,
                     "process_torrent job persisted"
                 );
                 let carved = plan.failures().carved_reasons();
@@ -911,7 +911,7 @@ impl ProcessTorrentWorker {
                     tracing::info!(
                         job_id = %job.id,
                         carved = carved.len(),
-                        retry = ?receipt.retry,
+                        retry = receipt.retry,
                         "carved unsupported torrents out of process_torrent job into its retry job"
                     );
                     let _ = notes.carved.set(carved);

@@ -22,8 +22,7 @@ use bitmagnet_processor::load::HintAdmission;
 use bitmagnet_processor::{
     compare_write_set, compose_writer_plan, load_torrents, load_writer_torrents,
     persist_writer_plan, project_unattached_persistence, read_live_snapshot, BlockingManager,
-    BoxError, DeleteTarget, LoadedTorrent, Materializer, RetryPublishReceipt, RetryPublisher,
-    TorrentSnapshot,
+    BoxError, DeleteTarget, LoadedTorrent, Materializer, RetryPublisher, TorrentSnapshot,
 };
 use bitmagnet_queue::{ProcessTorrentParams, ProtocolId, QueueJob};
 use futures::future::BoxFuture;
@@ -263,10 +262,7 @@ fn cpu(count: usize, reps: usize, seed: u64) -> anyhow::Result<()> {
 struct Unused;
 
 impl RetryPublisher for Unused {
-    fn publish_retry<'a>(
-        &'a self,
-        _job: &'a QueueJob,
-    ) -> BoxFuture<'a, Result<RetryPublishReceipt, BoxError>> {
+    fn publish_retry<'a>(&'a self, _job: &'a QueueJob) -> BoxFuture<'a, Result<(), BoxError>> {
         Box::pin(async { Err("the profile publishes no retry".into()) })
     }
 }
