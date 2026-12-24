@@ -24,6 +24,8 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
+| `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes. **Before #33 not in every part.** See [below](#cleaning-up-finished-jobs) |
+| `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
@@ -100,6 +102,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
+| The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
 | Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
 | A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
@@ -471,6 +474,64 @@ The model has no flush, and the batch worker refuses no job. The tests in `worke
 `queue_pg.rs` of `bitmagnet-queue` check what the shared loop does then: a flush never runs beside a
 job, has a limit and is not skipped at the end, and a refused job is not polled again at once. They
 also check the limit of a job, and the count of dropped jobs.
+
+## Cleaning up finished jobs
+
+A finished job stays in `queue_jobs` for its `archival_duration` after it ran, 7 days by default. Then a
+cleaner deletes it. Go's queue server has one, and so has the worker loop in Rust if its program asks
+for it. `queue_cleanup.spock` has both, the switch from one to the other, and the way back. In `cleanup`
+
+- only finished jobs whose time is up are deleted, and a sweep that succeeds leaves none of them, but
+  for what somebody else has locked
+- a cleaner is turned off only while the other one is asked for, and has said that it has swept
+- a sweep waits for nobody, and a stop does not wait for a sweep
+- a cleaner says that it has swept only if it has, also when there was nothing to delete. If the answer
+  to its commit is lost, it says nothing, and the next sweep finds what is left
+
+The `before_` models are how the cleaners differed from that before #33, one thing at a time:
+
+| Model | Before |
+| --- | --- |
+| `before_one_statement_deletes_everything` | One statement deleted all there was. If that was more than it got done in its time, nothing was ever deleted again |
+| `before_a_cleaner_waits_for_the_other` | A sweep waited for a row that somebody had locked |
+| `before_a_job_without_a_time_stays` | A finished job without `ran_at` was kept for ever |
+| `before_a_stop_waits_for_the_sweep` | Rust's loop waited for its sweep, however long that took |
+| `before_a_cleaner_says_nothing` | A sweep that deleted nothing and no sweep looked the same |
+| `before_no_program_cleans_up` | With Go turned off, nobody would have cleaned up |
+
+`cleanup_owner.spock` is the loop of the worker that cleans up: a batch of jobs to delete is a step
+between two polls, or in a pause. Its `bug_` models sweep only after a job, only in a pause, delete
+everything before the next poll, or try again at once after an error.
+
+`drive-queue-cleanup.sh` has both real cleaners take the steps that `spock test` picks, on one
+PostgreSQL. Go's runs in the driver, and Rust's in a process of its own, as a step of the shared loop
+with the batch worker's queue. `cleaners` gives that worker no job, and `cleaners_beside_jobs` always
+one. In both a cleaner is seldom told to stop or killed while its sweep is open, so
+`cleaners_interrupted` picks its steps so that it often is. The Rust process has the rights of the
+batch worker and no others (`testdata/roles/process_torrent_batch.sql`): it calls functions, and
+reaches no table. The driver sets the clock that both ask, and nothing else in them is changed. It
+holds a sweep in the middle of its statement, cancels one, cuts a connection once PostgreSQL has
+committed, and kills either side. After every step it reads the jobs, their locks and the committed
+sweeps from PostgreSQL, and from each cleaner the metric that it shows.
+
+```sh
+POSTGRES_DSN=postgres://... spock test docs/dev/rust-rewrite/spec/queue_cleanup.spock
+```
+
+The four `bug_real_cleaners_` and `bug_nobody_` tests must fail: both cleaners ignore the status, delete
+nothing, or delete a job at the moment it is due, or the Rust worker never starts.
+
+`cleanup_parity.rs` has Go and Rust sweep the same generated jobs, with every kind of time and duration
+that PostgreSQL has. What must go is worked out beside them. It also breaks Rust's function in eleven
+ways, each of which the same jobs must show, and changes jobs in the middle of a sweep.
+
+There is no TLA+ statechart of the switch. `spock check` goes through every order of its events within
+the bounds of the model, a kill, an error and a lost answer among them. The driver has the real
+processes start, stop and overlap in some of those orders, which `spock test` picks.
+
+What is not in the models: how long a statement takes, and how many jobs fit in a batch. The tests in
+`queue_pg.rs` and `cleanup_integration_test.go` have a backlog of several batches, and a table that
+stays locked. A job that takes long makes a sweep wait, for up to the job timeout.
 
 ## Driving the real worker through deletions
 

@@ -35,7 +35,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3 | L4 | P1 |
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L2, L3 | L5 | P1 |
 | Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
-| Queue | [A finished job is deleted once its time is up, no other job ever is, and one program does it](#queue-cleanup) | none | L3 | P1 |
+| Queue | [A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | none | L5 | P2 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3 | L4 | P1 |
@@ -338,20 +338,22 @@ After a batch is requested, a job reads every torrent that it selects, also if e
 
 ### queue-cleanup
 
-A finished job is deleted once its time is up, no other job ever is, and one program does it.
+A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/gc_pg.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/cleanup.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `DELETE FROM (public\.)?queue_jobs` only in `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-queue/src/gc_pg.rs`
-- **Ways around it:** No Rust program calls it yet, so Go has to. A user can delete jobs over GraphQL.
-- **Now:** none.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Missing:** It is not wired up. Without Go, nobody would clean up.
-- **Architecture:** A step of the shared loop, and one function in the database that chooses the jobs.
+- **Choke points:** `DELETE FROM (public\.)?queue_jobs` only in `bitmagnet-graphql/src/schema/queue_mutations.rs`; `FROM public\.queue_delete_overdue_jobs` only in `bitmagnet-queue/src/cleanup.rs`
+- **Ways around it:** A user can delete jobs over GraphQL.
+- **Now:** L1, L2, L3. The batch worker does it if `--cleanup` is on, which it is not by default. The database chooses the jobs.
+- **Specification:** `docs/dev/rust-rewrite/spec/queue_cleanup.spock`, `docs/dev/rust-rewrite/spec/cleanup_owner.spock`
+- **Evidence:** `model queue_cleanup::*`, `model cleanup_owner::*`, `driver queue_cleanup::*`, `generated cleanup_parity`
+- **Controls:** in the same campaigns
+- **Bounds:** Two jobs, and in the model four switches, a kill and an error. The drivers take 120 runs of 40 steps, the comparison 600 generated tables.
+- **Missing:** Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off.
+- **Architecture:** None.
 - **Way to L3:** Spock drives both real cleaners through the switch. Ephyra compares them.
-- **Done when:** A program calls it, its role can't delete anything else, and a metric tells a cleaner with nothing to do from none.
-- **Depends on:** [#93](https://github.com/dashed/bitmagnet/pull/93), [#33](https://github.com/dashed/bitmagnet/issues/33)
+- **Done when:** Go's queue server is off, and the metric shows a sweep every ten minutes.
+- **Depends on:** [#33](https://github.com/dashed/bitmagnet/issues/33)
 
 ### backoff
 
@@ -567,7 +569,7 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 | --- | --- | --- | --- |
 | **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a statement that hangs, a limit that somebody forgot | In use for reads and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move. | The crawler's writers after [#89](https://github.com/dashed/bitmagnet/pull/89), then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | [#99](https://github.com/dashed/bitmagnet/pull/99), then every writer moves to it, and roles lose the right to insert jobs in any other way. |
-| **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the shadow use it. | The `process_torrent` worker moves to it, see [#53](https://github.com/dashed/bitmagnet/issues/53). The cleanup becomes a step of it. |
+| **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the shadow use it. The cleanup is a step of it. | The `process_torrent` worker moves to it, see [#53](https://github.com/dashed/bitmagnet/issues/53). |
 | **One stage of the crawler**<br>`bitmagnet-dht-crawler/src/pipeline_supervisor.rs` | A hash lost without a trace, a stage that misses the stop, a limit that one stage counts differently | Six copies, of about 100 lines each. | A trait with two functions, work and hand on. All else is the module's. |
 | **A write for the version that was read**<br>`bitmagnet-blocking/src/versions.rs` | An old result over a new one, a deletion of what came back | The classifier's deletions use it. | The save of classifications, see [#85](https://github.com/dashed/bitmagnet/pull/85). |
 | **Proof that a file is on disk**<br>`bitmagnet-search/src/writer.rs` | A watermark or a manifest that names what a power cut can take back | `OnDisk` in the search index. The Parquet tool ignores a sync that failed (`sync_all().ok()`). Found in:<br>`bitmagnet-parquet/src/generation.rs`<br>`bitmagnet-parquet/src/manifest.rs` | The same idea in the Parquet tool, see [#91](https://github.com/dashed/bitmagnet/pull/91). |
@@ -582,4 +584,3 @@ CI fails if there is another one, or if one of these is wired up or gone.
 - `bitmagnet-common/src/config.rs`: Settings in layers, from the first days of the port. Each program reads its environment by itself. To be used by the one program of [#41](https://github.com/dashed/bitmagnet/issues/41) and [#59](https://github.com/dashed/bitmagnet/issues/59), or deleted there.
 - `bitmagnet-common/src/strcase.rs`: Goes with `config.rs`.
 - `bitmagnet-graphql/src/normalize.rs`: For one test. Goes with GraphQL, see [#44](https://github.com/dashed/bitmagnet/issues/44).
-- `bitmagnet-queue/src/gc_pg.rs`: Not wired up yet, see `queue-cleanup`.

@@ -29,7 +29,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_scrape.jsonl"
 ));
-const FIXTURE_SHA256: &str = "f0a3ffb41b375b3f29210f09fc64b6792cf452f8b49bd8f058263eb6f34c2a80";
+const FIXTURE_SHA256: &str = "4b798adf530cca0ecb0741979065d79e0b5291b5f7699ac6c5f535e9606af2da";
 
 const FIXTURE_IDS: [&str; 8] = [
     "production_source_factory_and_lifecycle_contract",
@@ -186,7 +186,7 @@ const NORMALIZED_AST: [(&str, &str); 21] = [
     ),
     (
         "factory.New",
-        "0204a00fd63b275339d63d622865858571c153bc81fc738784a78e1c150fec80",
+        "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
     ),
     (
         "ktable.DropAddr",
@@ -202,7 +202,7 @@ const NORMALIZED_AST: [(&str, &str); 21] = [
     ),
     (
         "scrape.requestScrape",
-        "02c49474b9674a45d43e3b184e778ddd91abcd9db37239c134a7c26974efe1be",
+        "3297aebade7eb496f8237209a38118e3af0cbc163877293dbe0720e28ca0c600",
     ),
     (
         "scrape.runScrape",
@@ -234,7 +234,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 18] = [
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6",
+        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
     ),
     (
         "internal/dhtcrawler/discovered_nodes.go",
@@ -244,12 +244,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 18] = [
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6",
+        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
     ),
     (
         "internal/dhtcrawler/scrape.go",
         include_bytes!("../../../../internal/dhtcrawler/scrape.go"),
-        "8450576571bc044b1a85cb013ff6b330683b0b2b6e188110614120c3bafc320a",
+        "bf051e1c248e11acbcf7503122d958be0c43ec1986443f27eba993b5974f0694",
     ),
     (
         "internal/protocol/id.go",
@@ -342,7 +342,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 7] = [
             env!("CARGO_MANIFEST_DIR"),
             "/../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"
         )),
-        "69e6028cd0fca93787173b1c79a294a08479004bc0cd5843e0a199906dd3d4c9",
+        "1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1",
     ),
     (
         "testdata/parity/dht/dht_crawler_discovered_nodes.jsonl",
@@ -350,7 +350,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 7] = [
             env!("CARGO_MANIFEST_DIR"),
             "/../../../testdata/parity/dht/dht_crawler_discovered_nodes.jsonl"
         )),
-        "ae6d867378a227284aa0cd93e9120d70afbec1c5e3b19a9f64e09edace4190e0",
+        "095b4b6ff14a912149689192989c6f75fe528d38035859e345163229edb70024",
     ),
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
@@ -358,7 +358,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 7] = [
             env!("CARGO_MANIFEST_DIR"),
             "/../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"
         )),
-        "e01e22ed70a87da3eef35b0a6ab6b09993c912f4c647f22f34bc953c4cf316bd",
+        "e034b1eb6ddcc03dca492a04ae8106f69bd72440bf1c34b524735192f756963f",
     ),
 ];
 

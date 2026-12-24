@@ -28,170 +28,199 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case is := <-c.persistTorrents.Out():
-			torrentsToPersist := make([]*model.Torrent, 0, len(is))
+			c.persistTorrentsInParts(ctx, is)
+		}
+	}
+}
 
-			var torrentFilesToPersist []*model.TorrentFile
+// persistTorrentsInParts persists a batch, and leaves out the torrents that the database refuses.
+func (c *crawler) persistTorrentsInParts(ctx context.Context, is []infoHashWithMetaInfo) {
+	persist.InParts(is, func(part []infoHashWithMetaInfo) error {
+		return c.persistTorrentBatch(ctx, part)
+	}, func(part []infoHashWithMetaInfo, err error) {
+		code := persist.RefusedData(err)
+		if code == "" {
+			c.logger.Errorf("error persisting torrents: %s", err)
+			return
+		}
 
-			var torrentFileSummariesToPersist []*model.TorrentFileSummary
+		for _, i := range part {
+			c.torrentsDropped.WithLabelValues("refused_by_database").Inc()
+			c.logger.Errorw("torrent refused by the database", "infoHash", i.infoHash, "sqlState", code)
+		}
+	})
+}
 
-			var torrentSourcesToPersist []*model.TorrentsTorrentSource
+// persistTorrentBatch persists the torrents in one transaction.
+func (c *crawler) persistTorrentBatch(ctx context.Context, is []infoHashWithMetaInfo) error {
+	torrentsToPersist := make([]*model.Torrent, 0, len(is))
 
-			var torrentPiecesToPersist []*model.TorrentPieces
+	var torrentFilesToPersist []*model.TorrentFile
 
-			var jobs []model.QueueJob
+	var torrentFileSummariesToPersist []*model.TorrentFileSummary
 
-			hashMap := make(map[protocol.ID]infoHashWithMetaInfo, len(is))
+	var torrentSourcesToPersist []*model.TorrentsTorrentSource
 
-			var hashesToClassify []protocol.ID
+	var torrentPiecesToPersist []*model.TorrentPieces
 
-			now := time.Now()
+	var jobs []model.QueueJob
 
-			flushHashesToClassify := func() {
-				if len(hashesToClassify) > 0 {
-					job, err := processor.NewQueueJob(processor.MessageParams{
-						InfoHashes: hashesToClassify,
-					},
-						// delay the classifier by a minute to allow time for the S/L scrape:
-						model.QueueJobDelayBy(time.Minute),
-					)
-					if err != nil {
-						c.logger.Errorf("error creating queue job: %s", err.Error())
-					} else {
-						jobs = append(jobs, job)
-					}
-				}
+	hashMap := make(map[protocol.ID]infoHashWithMetaInfo, len(is))
 
-				hashesToClassify = make([]protocol.ID, 0, classifyBatchSize)
-			}
-			flushHashesToClassify()
+	var hashesToClassify []protocol.ID
 
-			// Collapse hybrid torrents discovered under BOTH their v1 and truncated-v2
-			// infohashes into a single row (first-one-wins). Only hybrids can reach this:
-			// pure-v2 re-discoveries share one truncated primary key (handled by the
-			// ON CONFLICT upsert) and v1-only torrents carry no v2 hash.
-			existingV2 := c.lookupExistingV2(ctx, is)
+	now := time.Now()
 
-			kept, droppedV2 := filterV2Duplicates(is, existingV2)
-			if droppedV2 > 0 {
-				c.torrentsDropped.WithLabelValues("v2_duplicate").Add(float64(droppedV2))
-			}
-
-			for _, i := range kept {
-				if _, ok := hashMap[i.infoHash]; ok {
-					continue
-				}
-
-				hashMap[i.infoHash] = i
-
-				if t, err := createTorrentModel(
-					i.infoHash, i.metaInfo, c.savePieces, c.saveFilesThreshold); err != nil {
-					c.logger.Errorf("error creating torrent model: %s", err.Error())
-				} else {
-					for _, f := range t.Files {
-						fc := f
-						torrentFilesToPersist = append(torrentFilesToPersist, &fc)
-					}
-
-					if len(t.Files) > 0 {
-						// t.FilesData is the exact blob written to torrents.files_data in
-						// this same transaction, so compressed_bytes tracks octet_length.
-						//
-						// Staleness note: a summary is written ONLY when this crawl has
-						// files. A re-crawl that transitions a torrent to ZERO files leaves
-						// the torrents row's files_data set to NULL (DoUpdates) but skips
-						// this block, so a prior summary row keeps a stale file_count AND
-						// compressed_bytes. This is a pre-existing staleness class (it
-						// already applied to file_count) and is near-impossible in practice:
-						// the infohash is a deterministic digest of the file set, so the
-						// same infohash re-crawling with a different file set does not occur.
-						summary := buildTorrentFileSummary(i.infoHash, t.Files, t.FilesData, now)
-						torrentFileSummariesToPersist = append(torrentFileSummariesToPersist, &summary)
-					}
-
-					t.Files = nil
-					for _, s := range t.Sources {
-						sc := s
-						torrentSourcesToPersist = append(torrentSourcesToPersist, &sc)
-					}
-
-					t.Sources = nil
-					if c.savePieces {
-						pc := t.Pieces
-						torrentPiecesToPersist = append(torrentPiecesToPersist, &pc)
-						t.Pieces = model.TorrentPieces{}
-					}
-
-					torrentsToPersist = append(torrentsToPersist, &t)
-
-					hashesToClassify = append(hashesToClassify, i.infoHash)
-					if len(hashesToClassify) >= classifyBatchSize {
-						flushHashesToClassify()
-					}
-				}
-			}
-
-			flushHashesToClassify()
-
-			save := func(tx *dao.Query) error {
-				if err := tx.WithContext(ctx).Torrent.Clauses(clause.OnConflict{
-					Columns: []clause.Column{{Name: string(c.dao.Torrent.InfoHash.ColumnName())}},
-					DoUpdates: clause.AssignmentColumns([]string{
-						string(c.dao.Torrent.Name.ColumnName()),
-						string(c.dao.Torrent.FilesStatus.ColumnName()),
-						string(c.dao.Torrent.FilesCount.ColumnName()),
-						string(c.dao.Torrent.UpdatedAt.ColumnName()),
-						"files_data",
-						"file_extensions",
-					}),
-				}).CreateInBatches(torrentsToPersist, 100); err != nil {
-					return err
-				}
-				if len(torrentFilesToPersist) > 0 {
-					if err := tx.WithContext(ctx).TorrentFile.Clauses(clause.OnConflict{
-						DoNothing: true,
-					}).CreateInBatches(torrentFilesToPersist, 100); err != nil {
-						return err
-					}
-				}
-				if len(torrentFileSummariesToPersist) > 0 {
-					if err := torrentFileSummaryPersistQuery(ctx, tx).
-						CreateInBatches(torrentFileSummariesToPersist, 100).Error; err != nil {
-						return err
-					}
-				}
-				if err := tx.WithContext(ctx).TorrentsTorrentSource.Clauses(clause.OnConflict{
-					DoNothing: true,
-				}).CreateInBatches(torrentSourcesToPersist, 100); err != nil {
-					return err
-				}
-				if c.savePieces {
-					if err := tx.WithContext(ctx).TorrentPieces.Clauses(clause.OnConflict{
-						DoNothing: true,
-					}).CreateInBatches(torrentPiecesToPersist, 10); err != nil {
-						return err
-					}
-				}
-
-				return queue.EnsureJobsAfterCommit(ctx, tx, jobs...)
-			}
-
-			if persistErr := c.persistBatch(ctx, save); persistErr != nil {
-				c.logger.Errorf("error persisting torrents: %s", persistErr)
+	flushHashesToClassify := func() {
+		if len(hashesToClassify) > 0 {
+			job, err := processor.NewQueueJob(processor.MessageParams{
+				InfoHashes: hashesToClassify,
+			},
+				// delay the classifier by a minute to allow time for the S/L scrape:
+				model.QueueJobDelayBy(time.Minute),
+			)
+			if err != nil {
+				c.logger.Errorf("error creating queue job: %s", err.Error())
 			} else {
-				c.persistedTotal.With(prometheus.Labels{"entity": "Torrent"}).Add(float64(len(torrentsToPersist)))
-				c.logger.Debugw("persisted torrents", "count", len(torrentsToPersist))
+				jobs = append(jobs, job)
+			}
+		}
 
-				for _, i := range hashMap {
-					select {
-					case <-ctx.Done():
-						return
-					case c.scrape.In() <- i.nodeHasPeersForHash:
-						continue
-					}
-				}
+		hashesToClassify = make([]protocol.ID, 0, classifyBatchSize)
+	}
+	flushHashesToClassify()
+
+	// Collapse hybrid torrents discovered under BOTH their v1 and truncated-v2
+	// infohashes into a single row (first-one-wins). Only hybrids can reach this:
+	// pure-v2 re-discoveries share one truncated primary key (handled by the
+	// ON CONFLICT upsert) and v1-only torrents carry no v2 hash.
+	existingV2 := c.lookupExistingV2(ctx, is)
+
+	kept, droppedV2 := filterV2Duplicates(is, existingV2)
+	if droppedV2 > 0 {
+		c.torrentsDropped.WithLabelValues("v2_duplicate").Add(float64(droppedV2))
+	}
+
+	for _, i := range kept {
+		if _, ok := hashMap[i.infoHash]; ok {
+			continue
+		}
+
+		hashMap[i.infoHash] = i
+
+		if t, err := createTorrentModel(
+			i.infoHash, i.metaInfo, c.savePieces, c.saveFilesThreshold); err != nil {
+			c.logger.Errorf("error creating torrent model: %s", err.Error())
+		} else {
+			for _, f := range t.Files {
+				fc := f
+				torrentFilesToPersist = append(torrentFilesToPersist, &fc)
+			}
+
+			if len(t.Files) > 0 {
+				// t.FilesData is the exact blob written to torrents.files_data in
+				// this same transaction, so compressed_bytes tracks octet_length.
+				//
+				// Staleness note: a summary is written ONLY when this crawl has
+				// files. A re-crawl that transitions a torrent to ZERO files leaves
+				// the torrents row's files_data set to NULL (DoUpdates) but skips
+				// this block, so a prior summary row keeps a stale file_count AND
+				// compressed_bytes. This is a pre-existing staleness class (it
+				// already applied to file_count) and is near-impossible in practice:
+				// the infohash is a deterministic digest of the file set, so the
+				// same infohash re-crawling with a different file set does not occur.
+				summary := buildTorrentFileSummary(i.infoHash, t.Files, t.FilesData, now)
+				torrentFileSummariesToPersist = append(torrentFileSummariesToPersist, &summary)
+			}
+
+			t.Files = nil
+			for _, s := range t.Sources {
+				sc := s
+				torrentSourcesToPersist = append(torrentSourcesToPersist, &sc)
+			}
+
+			t.Sources = nil
+			if c.savePieces {
+				pc := t.Pieces
+				torrentPiecesToPersist = append(torrentPiecesToPersist, &pc)
+				t.Pieces = model.TorrentPieces{}
+			}
+
+			torrentsToPersist = append(torrentsToPersist, &t)
+
+			hashesToClassify = append(hashesToClassify, i.infoHash)
+			if len(hashesToClassify) >= classifyBatchSize {
+				flushHashesToClassify()
 			}
 		}
 	}
+
+	flushHashesToClassify()
+
+	save := func(tx *dao.Query) error {
+		if err := tx.WithContext(ctx).Torrent.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: string(c.dao.Torrent.InfoHash.ColumnName())}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				string(c.dao.Torrent.Name.ColumnName()),
+				string(c.dao.Torrent.FilesStatus.ColumnName()),
+				string(c.dao.Torrent.FilesCount.ColumnName()),
+				string(c.dao.Torrent.UpdatedAt.ColumnName()),
+				"files_data",
+				"file_extensions",
+			}),
+		}).CreateInBatches(torrentsToPersist, 100); err != nil {
+			return err
+		}
+
+		if len(torrentFilesToPersist) > 0 {
+			if err := tx.WithContext(ctx).TorrentFile.Clauses(clause.OnConflict{
+				DoNothing: true,
+			}).CreateInBatches(torrentFilesToPersist, 100); err != nil {
+				return err
+			}
+		}
+
+		if len(torrentFileSummariesToPersist) > 0 {
+			if err := torrentFileSummaryPersistQuery(ctx, tx).
+				CreateInBatches(torrentFileSummariesToPersist, 100).Error; err != nil {
+				return err
+			}
+		}
+
+		if err := tx.WithContext(ctx).TorrentsTorrentSource.Clauses(clause.OnConflict{
+			DoNothing: true,
+		}).CreateInBatches(torrentSourcesToPersist, 100); err != nil {
+			return err
+		}
+
+		if c.savePieces {
+			if err := tx.WithContext(ctx).TorrentPieces.Clauses(clause.OnConflict{
+				DoNothing: true,
+			}).CreateInBatches(torrentPiecesToPersist, 10); err != nil {
+				return err
+			}
+		}
+
+		return queue.EnsureJobsAfterCommit(ctx, tx, jobs...)
+	}
+
+	if persistErr := c.persistBatch(ctx, save); persistErr != nil {
+		return persistErr
+	}
+
+	c.persistedTotal.With(prometheus.Labels{"entity": "Torrent"}).Add(float64(len(torrentsToPersist)))
+	c.logger.Debugw("persisted torrents", "count", len(torrentsToPersist))
+
+	for _, i := range hashMap {
+		select {
+		case <-ctx.Done():
+			return nil
+		case c.scrape.In() <- i.nodeHasPeersForHash:
+			continue
+		}
+	}
+
+	return nil
 }
 
 // persistBatch saves a batch, or nothing of it. If it runs twice, the second time writes the same
