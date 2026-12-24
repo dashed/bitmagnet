@@ -46,6 +46,8 @@ type Flaw =
     | WaitsForMetrics
     | SaysCleanWhateverWasDropped
     | FailsForAClient
+    // A handler that panicked is taken for one that still runs.
+    | ClosesNothingAfterHttpBroke
 
 const FLAWS: Set<Flaw>;
 
@@ -305,9 +307,12 @@ impl State {
 
     // One after the other, and what was opened last first.
     fn close(self) -> State {
+        let gives_up = ClosesNothingAfterHttpBroke in FLAWS
+        && self.http == Broken
+        && self.work_is_over();
         if self.stop == None {
             self
-        } else if self.is_late() {
+        } else if self.is_late() || gives_up {
             Self {
                 ..self,
                 closers:
@@ -620,6 +625,18 @@ impl State {
         ==> self.work_is_over() && self.http_is_over() && self.closers_are_over()
     }
 
+    // The end of the time is the only excuse, whatever has gone wrong before.
+    fn nothing_is_left_while_there_is_time(self) -> Bool {
+        self.metrics == Abandoned
+        || (
+            exists c: Closer {
+                self.closers[c] == Left
+            }
+        )
+        ==> at_least(self.now, self.since, FINISH + COUNT + LAST)
+        || at_least(self.now, self.hurried, COUNT + LAST)
+    }
+
     fn a_clean_report_is_true(self) -> Bool {
         self.over == Some(true) ==> self.ended_well()
     }
@@ -656,6 +673,7 @@ model program {
         State::nothing_closes_beside_the_work,
         State::what_was_opened_last_closes_first,
         State::metrics_go_last,
+        State::nothing_is_left_while_there_is_time,
         State::a_clean_report_is_true,
         State::a_good_end_is_reported_as_clean,
     ];
@@ -783,6 +801,12 @@ model bug_fails_for_a_client {
     expect = invariant(State::a_good_end_is_reported_as_clean);
 }
 
+model bug_closes_nothing_after_http_broke {
+    ..program;
+    const FLAWS = {ClosesNothingAfterHttpBroke};
+    expect = invariant(State::nothing_is_left_while_there_is_time);
+}
+
 // ---- The real frame
 
 test frame {
@@ -832,6 +856,7 @@ test bug_frame_misses_the_second_signal {
     expect = diverges;
 }
 
+// It misses one only after something was opened, so that at least one step is the same before:
 test bug_frame_misses_a_signal_during_the_start {
     ..frame;
     args = [

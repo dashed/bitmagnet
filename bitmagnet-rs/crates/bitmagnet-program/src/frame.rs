@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::http::{serve, HttpEnd};
 use crate::stop::{Reason, Stop};
-use crate::task::{BoxFuture, Task};
+use crate::task::{BoxFuture, SaysThatItEnded, Task};
 use crate::{Start, Work};
 
 /// What the frame gets from outside before it starts anything.
@@ -42,7 +42,7 @@ pub(crate) type MetricsServer =
 pub(crate) struct Report {
     pub(crate) reason: Reason,
     pub(crate) work: WorkEnd,
-    pub(crate) http: Option<HttpEnd>,
+    pub(crate) http: HttpEnd,
     /// What was still there when the time was over, or panicked.
     pub(crate) not_closed: Vec<&'static str>,
     pub(crate) metrics_ended: bool,
@@ -66,7 +66,7 @@ impl Report {
     pub(crate) fn is_clean(&self) -> bool {
         matches!(self.reason, Reason::Signal(_))
             && matches!(self.work, WorkEnd::NeverBegan | WorkEnd::Ended(Ok(())))
-            && self.http.is_some()
+            && matches!(self.http, HttpEnd::Closed | HttpEnd::Cut)
             && self.not_closed.is_empty()
             && self.metrics_ended
     }
@@ -117,12 +117,12 @@ where
         }
         None => {
             drop(outside.http);
-            (WorkEnd::NeverBegan, Some(HttpEnd::Closed), None)
+            (WorkEnd::NeverBegan, HttpEnd::Closed, None)
         }
     };
 
     // Work that is still there, or a handler, may use what they close.
-    let nobody_uses_it = !matches!(work, WorkEnd::StillThere) && http.is_some();
+    let nobody_uses_it = !work.may_still_run() && !http.may_still_run();
     let mut not_closed = Vec::new();
     let mut is_time_left = nobody_uses_it;
     for (what, close) in at_the_end.closers.into_iter().rev() {
@@ -161,10 +161,11 @@ async fn run_work(
     connections: Connections,
     router: axum::Router,
     begin: Box<dyn FnOnce(Stop) -> Task<()> + Send>,
-) -> (WorkEnd, Option<HttpEnd>) {
+) -> (WorkEnd, HttpEnd) {
     let (tell_http, told) = oneshot::channel();
     tracing::info!("{name} started");
-    let mut http = Task::spawn_part(stop, Reason::HttpEnded, serve(connections, router, told));
+    let says = SaysThatItEnded::new(stop, Reason::HttpEnded);
+    let mut http = Task::spawn(serve(connections, router, told, says));
     let mut work = begin(stop.clone());
 
     let in_time = work.ends_before(stop.time_to_drop()).await;
@@ -188,10 +189,20 @@ async fn run_work(
         },
         http.ends_before(stop.end()),
     );
-    (work, http.and_then(Result::ok).and_then(Result::ok))
+    // If the server itself has panicked, nobody has waited for its handlers.
+    let http = http.and_then(Result::ok).unwrap_or(HttpEnd::StillThere);
+    (work, http)
 }
 
 impl WorkEnd {
+    /// Whether it may still use what the program closes at its end.
+    fn may_still_run(&self) -> bool {
+        match self {
+            Self::StillThere => true,
+            Self::NeverBegan | Self::Ended(_) | Self::Panicked | Self::Dropped => false,
+        }
+    }
+
     /// The program says itself whether its work ended as it should.
     fn judged(self, judge: Box<dyn FnOnce() -> anyhow::Result<()> + Send>) -> Self {
         let verdict = judge();

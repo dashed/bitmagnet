@@ -1220,10 +1220,15 @@ does all it can. These hold in all of the 227,952 states of `program`, with 3 si
   a part of the time, and that alone is no failure.
 - Nothing is closed while the work or a request still uses it. What was opened last is closed first, and
   the metrics server ends after everything else.
+- What is left open is left because the time was over. Nothing else is an excuse, also not a handler that
+  has panicked.
 - The program ends within its limit. It says that all went well if that is true, and only then.
 
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
+
+`bug_closes_nothing_after_http_broke` was the real frame until its first run through the model. After a
+panic of a handler it took the HTTP server for one that still runs, and closed nothing.
 
 The `test` blocks run the real frame (`bitmagnet-program/src/drive.rs`). Its HTTP server has real sockets
 and clients. The clock stands still until a step moves it. What the driver plays is the rest: the start, the

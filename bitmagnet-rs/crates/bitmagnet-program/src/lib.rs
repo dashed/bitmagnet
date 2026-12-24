@@ -198,7 +198,7 @@ where
     let is_clean = match try_run(program, start) {
         Ok((report, tasks_left)) => {
             let is_clean = report.is_clean();
-            if report.http == Some(http::HttpEnd::Cut) {
+            if report.http == http::HttpEnd::Cut {
                 tracing::warn!("a client did not end its request in time and was dropped");
             }
             if is_clean {
