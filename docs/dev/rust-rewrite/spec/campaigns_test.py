@@ -390,6 +390,47 @@ esac
         self.assertEqual([name for name, *_ in results], [f"driver s::n{n}" for n in range(24)])
         self.assertEqual((most[True], most["all"]), (campaigns.REAL_TIME_AT_ONCE, 8))
 
+    def test_everything_is_compiled_before_the_first_driver(self):
+        scripts = sorted(campaigns.SPEC.glob("drive-*.sh"))
+        with_cargo = [script for script in scripts if "cargo test" in script.read_text()]
+        self.assertGreater(len(with_cargo), 10)
+        self.assertEqual([script for script in scripts if campaigns.cargo_builds(script)],
+                         with_cargo)
+
+        did = []
+        passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
+        builds = {"a": "cargo test -p x --test y --no-run \\", "b": "cargo test -p x --lib --no-run |",
+                  "c": "(cd x && cargo test -p x --test y --no-run)", "d": "# Cargo: cargo\ngo test -c",
+                  "e": "cargo build -p x", "of-another-job": "cargo test -p z --lib --no-run"}
+
+        def run(_, command, *rest, **__):
+            if "--list" in rest:
+                return json.dumps([{"spec": "s.spock", "name": name, "entry": f"drive-{name}.sh"}
+                                   for name in builds])
+            did.append("drives")
+            return json.dumps([passes | {"name": rest[2]}])
+
+        def cargo(command, **_):
+            did.append(" ".join(command))
+            if "--lib" in command:
+                raise subprocess.CalledProcessError(101, command)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            for name, build in builds.items():
+                (Path(scratch) / f"drive-{name}.sh").write_text(f"{build}\n")
+            lines = Path(scratch) / "campaigns.txt"
+            lines.write_text("[one]\ndriver s::a  ok\n[two]\ndriver s::of-another-job  ok\n")
+            with (mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=lines, run=run,
+                                      version=lambda _: ()),
+                  mock.patch.object(subprocess, "run", cargo),
+                  mock.patch.dict(os.environ, GITHUB_JOB="one")):
+                results, broken = campaigns.collect(campaigns.drivers())
+        self.assertEqual(did, ["cargo test -p x --lib --no-run", "cargo test -p x --test y --no-run",
+                               *["drives"] * 5])
+        self.assertEqual(len(results), 5)
+        self.assertIn("drive-e.sh calls cargo in another way", broken[0])
+        self.assertIn("`cargo test -p x --lib --no-run` failed", broken[0])
+
     def test_a_job_runs_its_own_drivers_and_those_of_nobody(self):
         listed = [{"spec": "s.spock", "name": name, "entry": "drive-a.sh"} for name in "abc"]
         passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}

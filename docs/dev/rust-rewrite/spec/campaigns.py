@@ -40,6 +40,7 @@ LIST = SPEC / "campaigns.txt"
 WORKFLOWS = SPEC.parents[3] / ".github/workflows"
 SPOCK = os.environ.get("SPOCK", "spock")
 EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
+WORKSPACE = SPEC.parents[3] / "bitmagnet-rs"
 LEAN = SPEC.parents[3] / "bitmagnet-lean"
 PROOFS = SPEC.parents[3] / "bitmagnet-proofs"
 LAKE = os.environ.get("LAKE", "lake")
@@ -343,6 +344,31 @@ def traces():
                         + ", ".join(unused(names)))
 
 
+def cargo_builds(script):
+    """The arguments of each `cargo test` with which a script builds what it starts."""
+    code = re.sub(r"^\s*#.*", "", script.read_text(), flags=re.M)
+    builds = re.findall(r"\bcargo test (.+) --no-run", code)
+    if len(builds) != len(re.findall(r"\bcargo\b", code)):
+        raise NoVerdict(f"{script.name} calls cargo in another way than `cargo test ... --no-run`")
+    return builds
+
+
+def compile_first(scripts):
+    """Builds what the scripts start. Later a compiler would take the time of those in REAL_TIME."""
+    builds, broken = set(), []
+    for script in scripts:
+        try:
+            builds.update(cargo_builds(script))
+        except NoVerdict as error:
+            broken.append(str(error))
+    for build in sorted(builds):
+        try:
+            subprocess.run(["cargo", "test", *build.split(), "--no-run"], cwd=WORKSPACE, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            broken.append(f"`cargo test {build} --no-run` failed: {error}")
+    return broken
+
+
 def drivers():
     yield from version(SPOCK)
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
@@ -352,6 +378,8 @@ def drivers():
              if f"driver {Path(test['spec']).stem}::{test['name']}" not in others]
     broken = [f"no `test` block starts {script.name}"
               for script in sorted(SPEC.glob("drive-*.sh")) if script.name not in started]
+    needed = {Path(test["entry"]).name for test in tests}
+    broken += compile_first(script for script in SPEC.glob("drive-*.sh") if script.name in needed)
 
     # Each driver has a database of its own, so they can run at once.
     reports = [None] * len(tests)
@@ -536,7 +564,7 @@ def start(directory):
     print(f"GOFLAGS=-exec={SPEC / 'ran.sh'}")
 
 
-def ignored(workspace=SPEC.parents[3] / "bitmagnet-rs"):
+def ignored(workspace=WORKSPACE):
     """`test BINARY::TEST` for each ignored test, with the names that ran.sh keeps."""
     built = run("cargo", "test", "--workspace", "--lib", "--bins", "--tests", "--no-run",
                 "--message-format=json", cwd=workspace)

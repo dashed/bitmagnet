@@ -1024,21 +1024,11 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
+        id: ready
         working-directory: ${{ github.workspace }}
         run: |
           npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      # What the drivers start. Some of them depend on real time, and a compiler takes all processors.
-      - name: Compile the drivers
-        id: ready
-        run: |
-          cargo test --no-run -p bitmagnet-processor --test batch_drive --test delete_drive --test queue_worker_drive --test stale_drive --test worker_pg
-          cargo test --no-run -p bitmagnet-queue --test ensure_job --test cleanup_drive
-          cargo test --no-run -p bitmagnet-dht-crawler --lib --test save_pg
-          cargo test --no-run -p bitmagnet-stage-ledger --lib
-          cargo test --no-run -p bitmagnet-search --test follow_drive
-          cargo test --no-run -p bitmagnet-parquet --test publish_drive
-          cargo test --no-run -p bitmagnet-torznab --test feed_drive
       - name: Run the Go importer's PostgreSQL tests
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}

@@ -83,7 +83,9 @@ warning that shows it.
 `campaigns.py drivers` runs as many `test` blocks at once as there are processors. So a driver needs a
 database of its own, and should wait for what it has to see, not for a time. If it does depend on a
 limit of less than 30 seconds, name it in `REAL_TIME` in `campaigns.py`, with the reason: of those,
-three at most run at once. A driver refuses a step that would change nothing: otherwise a run can be
+three at most run at once. Before the first driver it builds what their scripts build with
+`cargo test ... --no-run`, because a compiler takes all processors. A script that calls cargo in
+another way fails the job. A driver refuses a step that would change nothing: otherwise a run can be
 long and still go nowhere. In CI, a job leaves out the drivers that the list gives to another job. Each
 section of the list has to be of a job that compares it, or every verdict fails.
 
