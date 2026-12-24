@@ -81,7 +81,7 @@ impl Trouble {
                 Err(error) => {
                     let now = Instant::now();
                     self.pause_until = Some(now + PAUSE);
-                    if let Some(failures) = self.to_report(now) {
+                    if let Some(failures) = self.due_report(now) {
                         tracing::warn!(
                             %error,
                             failures,
@@ -95,7 +95,7 @@ impl Trouble {
     }
 
     /// Counts a failure, and says how many there were if it is time for a warning.
-    fn to_report(&mut self, now: Instant) -> Option<u64> {
+    fn due_report(&mut self, now: Instant) -> Option<u64> {
         self.failures += 1;
         if self.quiet_until.is_some_and(|until| now < until) {
             return None;
@@ -209,12 +209,12 @@ mod tests {
         let reported = (0..=180)
             .filter_map(|second| {
                 let now = start + Duration::from_secs(second);
-                trouble.to_report(now).map(|failures| (second, failures))
+                trouble.due_report(now).map(|failures| (second, failures))
             })
             .collect::<Vec<_>>();
         assert_eq!(reported, [(0, 1), (60, 60), (120, 60), (180, 60)]);
         // Much later, after a time without a failure.
         let later = start + Duration::from_secs(10_000);
-        assert_eq!(trouble.to_report(later), Some(1));
+        assert_eq!(trouble.due_report(later), Some(1));
     }
 }
