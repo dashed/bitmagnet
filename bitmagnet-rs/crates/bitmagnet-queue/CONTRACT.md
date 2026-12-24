@@ -197,15 +197,48 @@ consumer: Go's claim, bounded by `priority <= $2`, with no payload predicate,
 so it takes every due row in Go's order on `queue_jobs_claim_idx`. Its handler
 may return `JobVerdict::FailNow`, which settles the row `failed` with its
 text whatever retries it has left; the claim's retry increment still applies.
-It may also return `JobVerdict::Split(jobs)`: each job is inserted with
-`insert_job_idempotent`'s statement (`insert_job_idempotent_with_executor`),
-an active-fingerprint conflict accepted, on the claim transaction, which then
-settles the row `processed` (`AdmittedConsumeOutcome::Split`, one receipt per
-job). The inserts and the settle commit together, so a crash between them
-leaves the row to be claimed again and no job behind; a failed insert is a
-database error and rolls the claim back. Go has neither verdict, and no other
+It may also return `JobVerdict::Split(jobs)`: the claim transaction settles the
+row `processed`, and then makes sure of each job (`ensure_jobs_after_commit`,
+below). All of it commits together (`AdmittedConsumeOutcome::Split`), so a crash
+in between leaves the row to be claimed again and no job behind; a failed insert
+is a database error and rolls the claim back. Go has neither verdict, and no other
 admission's worker returns them. The processor's Milestone 14 says when the
 worker uses them.
+
+## Making sure that a job runs
+
+The queue takes no second active job with the same fingerprint. An insert that skips the
+conflict, as Go's `ON CONFLICT DO NOTHING` and `insert_job_idempotent`, is not enough for
+whoever has changed a torrent: the active job may be running, and have read the torrent
+before. `ensure_jobs_after_commit(transaction, jobs)` is for them. After the commit, a job
+reads the torrents of each of `jobs`:
+
+- a job that waits is locked until the commit, so no worker claims it before
+- beside a job that runs, it adds a copy. That has the same payload and a fingerprint of its
+  own, `hex(sha256(queue || payload || "#2"))`, then `"#3"`, up to 100. It is the only thing
+  that makes copies, and every other producer insists on `hex(sha256(queue || payload))`.
+  Nobody who claims a job, in Go or here, compares its fingerprint with its payload.
+
+The rule is one function in PostgreSQL, `ensure_process_torrent_jobs` of migration 38, which
+Go and the functions of the batch queue can call too. It is only for the queue
+`process_torrent`, and takes the payload as text, since the fingerprint comes from the text. It
+runs with the rights of its caller, who needs `SELECT`, `INSERT` and `UPDATE` on at least one
+column of `queue_jobs`. Everyone may execute it.
+
+`QueueStore::ensure_jobs(jobs)` does the same in a transaction of its own, for changes that
+are committed.
+
+What it does not promise: when the job runs, since a job that has failed waits for its next
+try, and that only one job has a torrent. If number 1 has ended while a copy waits, the next
+caller adds number 1 once more, which costs a run and nothing else.
+
+A transaction that has claimed one of the jobs itself must not call it, as the queue can't
+tell its own lock from none. `Ran` therefore gives out the transaction of a claim only after
+the job is settled in it. A claim on another connection counts as a job that runs.
+
+The model is `docs/dev/rust-rewrite/spec/ensure_job.spock`. `tests/ensure_job` checks each
+sentence above on PostgreSQL, and drives the code through the steps of the model with this
+queue or Go's as the one that runs the jobs.
 
 Still outstanding before Go queue retirement: guarded single-consumer deployment
 wiring for the batch image, bounded multi-worker orchestration for queues that

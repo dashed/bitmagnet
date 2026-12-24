@@ -7170,13 +7170,7 @@ async fn a_sole_worker_splits_a_job_the_loader_refuses_whole() {
         panic!("expected a split, got {outcome:?}");
     };
     assert_eq!(job.id, id);
-    assert_eq!(children.len(), 3);
-    assert!(
-        children
-            .iter()
-            .all(|child| matches!(child, ActiveJobInsertReceipt::Inserted { .. })),
-        "{children:?}"
-    );
+    assert_eq!(children, 3);
     let row = job_row(&pool, &id).await;
     assert_eq!(
         (row.status.as_str(), row.retries, row.error),
@@ -7254,8 +7248,8 @@ async fn a_sole_worker_splits_a_job_the_loader_refuses_whole() {
     assert_eq!(queue_job_count(&pool).await, 4);
 }
 
-/// The split's jobs are inserted in the claim transaction: a crash between
-/// them and the settle (here the settle fails) leaves neither, and the job
+/// The split's jobs are inserted in the claim transaction, after the settle: a
+/// crash between them (here the last insert fails) leaves neither, and the job
 /// is claimed again as it was. A replacement already pending is kept rather
 /// than duplicated, and each torrent is then processed exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7295,41 +7289,37 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
     let before = job_row(&pool, &id).await;
     let image_before = live_image(&pool).await;
 
-    // The settle fails after the inserts.
+    // The last insert fails, after the settle.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE FUNCTION fail_split_settle() RETURNS trigger LANGUAGE plpgsql AS $$ \
+        "CREATE FUNCTION fail_split() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN \
-           IF NEW.id = '{id}' AND NEW.status = 'processed' THEN \
-             RAISE EXCEPTION 'crash between publish and settle'; \
+           IF (SELECT status FROM queue_jobs WHERE id = '{id}') = 'processed' \
+             AND (SELECT count(*) FROM queue_jobs) = 3 THEN \
+             RAISE EXCEPTION 'crash after the settle'; \
            END IF; \
            RETURN NEW; \
          END $$; \
-         CREATE TRIGGER fail_split_settle BEFORE UPDATE ON queue_jobs \
-         FOR EACH ROW EXECUTE FUNCTION fail_split_settle();"
+         CREATE TRIGGER fail_split AFTER INSERT ON queue_jobs \
+         FOR EACH ROW EXECUTE FUNCTION fail_split();"
     )))
     .execute(&pool)
     .await
-    .expect("install the failing settle");
+    .expect("install the failing insert");
     let error = worker
         .run_once()
         .await
-        .expect_err("the settle fails")
+        .expect_err("the split fails")
         .to_string();
     trace.polled(&pool).await;
-    assert!(
-        error.contains("crash between publish and settle"),
-        "{error}"
-    );
+    assert!(error.contains("crash after the settle"), "{error}");
     assert_eq!(job_row(&pool, &id).await, before);
     assert_eq!(queue_job_count(&pool).await, 1);
     assert_eq!(metrics.with_label_values(&["error", ""]).get(), 1);
     assert_eq!(sole_counts(&registry), BTreeMap::new());
-    sqlx::raw_sql(
-        "DROP TRIGGER fail_split_settle ON queue_jobs; DROP FUNCTION fail_split_settle();",
-    )
-    .execute(&pool)
-    .await
-    .expect("remove the failing settle");
+    sqlx::raw_sql("DROP TRIGGER fail_split ON queue_jobs; DROP FUNCTION fail_split();")
+        .execute(&pool)
+        .await
+        .expect("remove the failing insert");
 
     // One replacement is already pending, as a producer could have queued it.
     let expected = split_children(&[HASH_LOCAL, HASH_FOUND]);
@@ -7347,17 +7337,7 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
     let AdmittedConsumeOutcome::Split { job, children } = outcome else {
         panic!("expected a split, got {outcome:?}");
     };
-    assert_eq!(job.id, id);
-    assert!(
-        matches!(
-            children.as_slice(),
-            [
-                ActiveJobInsertReceipt::Inserted { .. },
-                ActiveJobInsertReceipt::ExistingActiveFingerprint
-            ]
-        ),
-        "{children:?}"
-    );
+    assert_eq!((&job.id, children), (&id, 2));
     assert_eq!(job_row(&pool, &id).await.status, "processed");
     assert_eq!(queue_job_count(&pool).await, 3);
     assert_eq!(live_image(&pool).await, image_before);

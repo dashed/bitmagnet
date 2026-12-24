@@ -1,0 +1,578 @@
+// Making sure that a job reads what a transaction has changed.
+//
+// The queue takes no second active job with the same fingerprint, whether the first one waits or a
+// worker runs it. A running job may have read the torrents before the change. So whoever changes a
+// torrent asks for a job in the same transaction, one statement after the other:
+//
+//   insert the job. If the queue takes it, done
+//   otherwise look at the job and its copies. If one waits, lock it, done
+//   otherwise all of them run: insert the next copy, and so on
+//
+// A copy is the same job under a fingerprint of its own. The copies have numbers, and the job itself
+// is number 1. Whoever finds number 1 free adds it without a look, even if a copy waits: one job too
+// many does no harm.
+//
+// `spock test` picks the steps, and the real code takes them on PostgreSQL, one statement at a time.
+// The jobs are claimed by the real Rust queue, or by Go's real queue server (drive-ensure-job.sh,
+// bitmagnet-queue/tests/ensure_job).
+//
+// Code: bitmagnet-queue producer_pg.rs (ensure_jobs_after_commit) and claim.rs (Held).
+
+type Torrent;
+
+type Caller;
+
+// How many transactions change something, and how often a job puts back torrents that it did not do.
+const CALLS: Nat;
+const GIVE_BACKS: Nat;
+// Transactions that are rolled back, and jobs that fail and are tried again.
+const FAULTS: Nat;
+const FAILURES: Nat;
+// Whether a transaction asks for a job for each torrent, or for one with all of them.
+const SPLITS: Bool;
+// Everyone asks for the job with this torrent first, except these callers.
+const FIRST: Torrent;
+const BACKWARDS: Set<Caller>;
+
+// What an active job with the same name means.
+type OnActive =
+// Somebody has a job for them. Go's importer and its retries skip the insert like this.
+    | IsEnough
+    // Another copy is added, without a look at who waits.
+    | NeedsAnother
+    | IsLookedAt
+
+const ON_ACTIVE: OnActive;
+// Whether the look locks a job that waits, until the transaction ends.
+const LOCKS: Bool;
+// Whether a job that puts torrents back has first given up its own place in the queue. The lock of
+// its own transaction does not keep it out: to itself, a running job looks like one that waits.
+const MARKS_FIRST: Bool;
+
+// The torrents that a job names, and its number. Everybody asks for number 1 first.
+type Job = (Set<Torrent>, Nat);
+
+type JobState =
+    | Waiting
+    // It has read this many changes of each torrent.
+    | Running { read: Map<Torrent, Nat> }
+
+// What became of the last insert.
+type Insert =
+    | Added
+    | Refused
+    // Another transaction has added the same job and is still open.
+    | Blocked
+
+type Phase =
+    | Idle
+    // Between two statements. `todo` is what it has not asked for yet.
+    | Asks {
+        changes: Set<Torrent>,
+        todo: Set<Set<Torrent>>,
+        adds: Set<Job>,
+        holds: Set<Job>,
+        at: Job,
+        insert: Insert,
+    }
+    // It has all its jobs, and is about to commit.
+    | Commits { changes: Set<Torrent>, adds: Set<Job>, holds: Set<Job> }
+
+fn first_free(torrents: Set<Torrent>, active: Set<Job>) -> Job {
+    let free = {n for n in 1..=active.len() + 1 if !((torrents, n) in active)};
+    (torrents, free.min())
+}
+
+struct State {
+    // How many changes of a torrent somebody has to read. Only what is committed counts.
+    changed: Map<Torrent, Nat>,
+    // How many of them a job has read that ended well.
+    read: Map<Torrent, Nat>,
+    // The active jobs.
+    jobs: Map<Job, JobState>,
+    caller: Map<Caller, Phase>,
+    calls: 0..=CALLS,
+    give_backs: 0..=GIVE_BACKS,
+    faults: 0..=FAULTS,
+    failures: 0..=FAILURES,
+    // Only a rule reads this. Someone added a copy although a job waited.
+    #needless: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            changed: {t -> 0 for t: Torrent},
+            read: {t -> 0 for t: Torrent},
+            jobs: {},
+            caller: {c -> Idle for c: Caller},
+            calls: 0,
+            give_backs: 0,
+            faults: 0,
+            failures: 0,
+            #needless: false,
+        }
+    }
+
+    fn adds(self, c: Caller) -> Set<Job> {
+        match self.caller[c] {
+            Asks { adds,.. } => adds,
+            Commits { adds,.. } => adds,
+            Idle => ({}),
+        }
+    }
+
+    fn holds(self, c: Caller) -> Set<Job> {
+        match self.caller[c] {
+            Asks { holds,.. } => holds,
+            Commits { holds,.. } => holds,
+            Idle => ({}),
+        }
+    }
+
+    fn changes(self, c: Caller) -> Set<Torrent> {
+        match self.caller[c] {
+            Asks { changes,.. } => changes,
+            Commits { changes,.. } => changes,
+            Idle => ({}),
+        }
+    }
+
+    fn is_added(self, job: Job) -> Bool {
+        exists c: Caller {
+            job in self.adds(c)
+        }
+    }
+
+    fn is_blocked(self, c: Caller) -> Bool {
+        match self.caller[c] {
+            Asks { insert,.. } => insert == Blocked,
+            _ => false,
+        }
+    }
+
+    fn becomes(self, c: Caller, phase: Phase) -> State {
+        Self {
+            ..self,
+            caller: self.caller.update(c, phase),
+        }
+    }
+
+    // One insert. An open transaction of one's own never has the same job: each is asked for once.
+    fn inserts(
+        self,
+        c: Caller,
+        todo: Set<Set<Torrent>>,
+        changes: Set<Torrent>,
+        holds: Set<Job>,
+        job: Job,
+    ) -> State {
+        let insert = if self.is_added(job) {
+            Blocked
+        } else if job in self.jobs.keys() {
+            Refused
+        } else {
+            Added
+        };
+        let adds = if insert == Added { self.adds(c) | {job} } else { self.adds(c) };
+        self.becomes(c, Asks { changes, todo, adds, holds, at: job, insert })
+    }
+
+    // It has a job for these, and asks for the next.
+    fn next_job(
+        self,
+        c: Caller,
+        todo: Set<Set<Torrent>>,
+        changes: Set<Torrent>,
+        holds: Set<Job>,
+    ) -> State {
+        if todo == {} {
+            self.becomes(c, Commits { changes, adds: self.adds(c), holds })
+        } else {
+            let next = choose torrents in todo {
+                todo.len() == 1 || (FIRST in torrents) != (c in BACKWARDS)
+            };
+            self.inserts(c, todo - {next}, changes, holds, (next, 1))
+        }
+    }
+
+    // A transaction changes these torrents, and asks for the first job.
+    action calls(self, c: Caller, torrents: Set<Torrent>) -> State {
+        require self.caller[c] == Idle && self.calls < CALLS && torrents != {};
+        let todo = if SPLITS { {{t} for t in torrents} } else { {torrents} };
+        Self {
+            ..self.next_job(c, todo, torrents, {}),
+            calls: self.calls + 1,
+        }
+    }
+
+    // The job for these torrents and its copies, as others see them.
+    fn active(self, torrents: Set<Torrent>) -> Set<Job> {
+        {job for job in self.jobs.keys() if job.0 == torrents}
+    }
+
+    // Its next statements, up to the next insert.
+    action goes_on(self, c: Caller) -> State {
+        require let Asks { changes, todo, holds, at, insert,.. } = self.caller[c];
+        require insert != Blocked;
+        let active = self.active(at.0);
+        let waiting = {job for job in active if self.jobs[job] == Waiting};
+        if insert == Added || ON_ACTIVE == IsEnough {
+            self.next_job(c, todo, changes, holds)
+        } else if ON_ACTIVE == IsLookedAt && waiting != {} {
+            any job in waiting {
+                self.next_job(c, todo, changes, if LOCKS { holds | {job} } else { holds })
+            }
+        } else {
+            Self {
+                ..self.inserts(c, todo, changes, holds, first_free(at.0, active)),
+                #needless: self.#needless || waiting != {},
+            }
+        }
+    }
+
+    // The inserts that waited for this transaction go on.
+    fn lets_go(self, c: Caller, insert: Insert) -> State {
+        let added = self.adds(c);
+        Self {
+            ..self,
+            caller:
+                {
+                    other -> match self.caller[other] {
+                        Asks {
+                            changes,
+                            todo,
+                            adds,
+                            holds,
+                            at,
+                            insert: before
+                        } => if before == Blocked && at in added {
+                            Asks {
+                                changes,
+                                todo,
+                                adds: if insert == Added { adds | {at} } else { adds },
+                                holds,
+                                at,
+                                insert,
+                            }
+                        } else {
+                            self.caller[other]
+                        },
+                        _ => if other == c { Idle } else { self.caller[other] },
+                    } for other: Caller
+                },
+        }
+    }
+
+    action commit(self, c: Caller) -> State {
+        require let Commits { changes, adds,.. } = self.caller[c];
+        Self {
+            ..self.lets_go(c, Refused),
+            changed:
+                {
+                    t -> if t in changes {
+                        self.changed[t] + 1
+                    } else {
+                        self.changed[t]
+                    } for t: Torrent
+                },
+            jobs:
+                {
+                    job -> if job in adds {
+                        Waiting
+                    } else {
+                        self.jobs[job]
+                    } for job in self.jobs.keys() | adds
+                },
+        }
+    }
+
+    // It fails or is killed, wherever it is.
+    action roll_back(self, c: Caller) -> State {
+        require self.faults < FAULTS && self.caller[c] != Idle && !self.is_blocked(c);
+        Self {
+            ..self.lets_go(c, Added).becomes(c, Idle),
+            faults: self.faults + 1,
+        }
+    }
+
+    // A worker claims a job and reads its torrents. It passes over rows that are locked.
+    action claim(self, job: Job) -> State {
+        require job in self.jobs.keys() && self.jobs[job] == Waiting;
+        require all c: Caller {
+            !(job in self.holds(c))
+        };
+        Self {
+            ..self,
+            jobs: self.jobs.update(job, Running { read: {t -> self.changed[t] for t in job.0} }),
+        }
+    }
+
+    // The job ends. In the same transaction it puts back the torrents that it did not do, which then
+    // have to be read once more, and asks for their job like everyone else. That is one step here, so
+    // nobody may have added the same one just now.
+    action finish(self, job: Job, left: Set<Torrent>) -> State {
+        require job in self.jobs.keys();
+        require let Running { read } = self.jobs[job];
+        require left - job.0 == {} && (left == {} || self.give_backs < GIVE_BACKS);
+        let others = self.jobs.remove(job);
+        let active = {other for other in others.keys() if other.0 == left};
+        let first = (left, 1);
+        let next = if first in active { first_free(left, active) } else { first };
+        require left == {}
+        || all c: Caller {
+            all open in self.adds(c) {
+                open.0 != left
+            }
+        };
+        let one_waits = first in active
+        && exists other in active {
+            others[other] == Waiting
+        };
+        // To itself, it is one that waits.
+        let finds_itself = !MARKS_FIRST && first == job;
+        Self {
+            ..self,
+            changed:
+                {t -> if t in left { self.changed[t] + 1 } else { self.changed[t] } for t: Torrent},
+            read:
+                {
+                    t -> if t in job.0 - left && self.read[t] < read[t] {
+                        read[t]
+                    } else {
+                        self.read[t]
+                    } for t: Torrent
+                },
+            jobs:
+                if left == {} || one_waits || finds_itself {
+                    others
+                } else {
+                    others.update(next, Waiting)
+                },
+            give_backs: if left == {} { self.give_backs } else { self.give_backs + 1 },
+        }
+    }
+
+    // The job goes back to the queue, and reads everything again later.
+    action fail(self, job: Job) -> State {
+        require self.failures < FAILURES && job in self.jobs.keys();
+        require self.jobs[job] != Waiting;
+        Self {
+            ..self,
+            failures: self.failures + 1,
+            jobs: self.jobs.update(job, Waiting),
+        }
+    }
+
+    action callers_go_on(self) -> State {
+        any c: Caller { self.goes_on(c), self.commit(c), }
+    }
+
+    action workers_go_on(self) -> State {
+        any job in self.jobs.keys() { self.claim(job), self.finish(job, {}), }
+    }
+
+    action next(self) -> State {
+        any {
+            any c: Caller {
+                any torrents in {t for t: Torrent}.subsets() {
+                    self.calls(c, torrents)
+                },
+                self.goes_on(c),
+                self.commit(c),
+                self.roll_back(c),
+            },
+            any job in self.jobs.keys() {
+                self.claim(job),
+                any left in job.0.subsets() {
+                    self.finish(job, left)
+                },
+                self.fail(job),
+            },
+        }
+    }
+
+    // Every change has a job that reads it, or has been read.
+    fn every_change_is_read(self) -> Bool {
+        all t: Torrent {
+            self.read[t] == self.changed[t]
+            || exists job in self.jobs.keys() {
+                t in job.0
+                && match self.jobs[job] {
+                    Waiting => true,
+                    Running { read } => read[t] == self.changed[t],
+                }
+            }
+        }
+    }
+
+    // Nobody adds a copy while a job waits.
+    fn no_job_is_needless(self) -> Bool {
+        !self.#needless
+    }
+
+    // PostgreSQL would end one of them, for nothing that it did.
+    fn no_deadlock(self) -> Bool {
+        exists c: Caller {
+            !self.is_blocked(c)
+        }
+    }
+
+    fn everything_is_read_in_the_end() -> Temporal {
+        eventually(
+            always(
+                fn(s: State) {
+                    all t: Torrent {
+                        s.read[t] == s.changed[t]
+                    }
+                }
+            )
+        )
+    }
+
+    // Whatever the workers do, or if there are none.
+    fn callers_end() -> Temporal {
+        eventually(
+            always(
+                fn(s: State) {
+                    all c: Caller {
+                        s.caller[c] == Idle
+                    }
+                }
+            )
+        )
+    }
+}
+
+model ensure_job {
+    type Torrent = {a, b};
+    type Caller = {one, two};
+    const CALLS = 3;
+    const GIVE_BACKS = 1;
+    const FAULTS = 1;
+    const FAILURES = 1;
+    const SPLITS = false;
+    const FIRST = a;
+    const BACKWARDS = {};
+    const ON_ACTIVE = IsLookedAt;
+    const LOCKS = true;
+    const MARKS_FIRST = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::every_change_is_read,
+        State::no_job_is_needless,
+        State::no_deadlock,
+    ];
+    deadlock = false;
+}
+
+model a_job_for_each_torrent {
+    ..ensure_job;
+    const SPLITS = true;
+}
+
+model everything_is_read_once_the_calls_stop {
+    ..ensure_job;
+    invariants = [];
+    properties = [State::everything_is_read_in_the_end];
+    fairness = [
+        weakly_fair(fn(s: State) { s.callers_go_on() }),
+        weakly_fair(fn(s: State) { s.workers_go_on() }),
+    ];
+}
+
+// A caller does not wait for a job that runs, not even for one that never ends.
+model no_caller_waits_for_a_worker {
+    ..a_job_for_each_torrent;
+    const CALLS = 2;
+    invariants = [];
+    properties = [State::callers_end];
+    fairness = [weakly_fair(fn(s: State) { s.callers_go_on() })];
+}
+
+// The job that is there runs, and has read the torrents before the change.
+model bug_an_active_job_is_enough {
+    ..ensure_job;
+    const ON_ACTIVE = IsEnough;
+    expect = invariant(State::every_change_is_read);
+}
+
+// Without a look, there is one more copy for each change while one waits.
+model bug_another_job_beside_one_that_waits {
+    ..ensure_job;
+    const ON_ACTIVE = NeedsAnother;
+    expect = invariant(State::no_job_is_needless);
+}
+
+// A worker claims the job after the look, and reads the torrents before the commit.
+model bug_no_lock_on_the_job_that_waits {
+    ..ensure_job;
+    const LOCKS = false;
+    expect = invariant(State::every_change_is_read);
+}
+
+// A job that puts back all its torrents finds itself, and then ends.
+model bug_the_own_job_is_not_marked_first {
+    ..ensure_job;
+    const MARKS_FIRST = false;
+    expect = invariant(State::every_change_is_read);
+}
+
+// Two callers ask for the same two jobs in opposite order.
+model bug_no_fixed_order {
+    ..a_job_for_each_torrent;
+    const BACKWARDS = {two};
+    expect = invariant(State::no_deadlock);
+}
+
+// The real code on PostgreSQL. It takes about one step in eight that must be refused.
+test real_ensure_job {
+    model = ensure_job;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-ensure-job.sh";
+    args = ["calls=3", "give-backs=1", "faults=1", "failures=1"];
+    seeds = 60;
+    steps = 40;
+    strategy = random;
+    disabled_every = 8;
+}
+
+test real_ensure_job_for_each_torrent {
+    ..real_ensure_job;
+    model = a_job_for_each_torrent;
+    args = ["calls=3", "give-backs=1", "faults=1", "failures=1", "splits"];
+}
+
+// Go's queue server runs the jobs. It never puts anything back.
+model beside_go {
+    ..ensure_job;
+    const GIVE_BACKS = 0;
+}
+
+test real_ensure_job_beside_go {
+    ..real_ensure_job;
+    model = beside_go;
+    args = ["calls=3", "give-backs=0", "faults=1", "failures=1", "go"];
+}
+
+// Broken on purpose, so the tests must fail. An insert that skips active jobs:
+test bug_real_ensure_job_only_inserts {
+    ..real_ensure_job;
+    args = ["calls=3", "give-backs=1", "faults=1", "failures=1", "inserts-only"];
+    expect = diverges;
+}
+
+test bug_real_ensure_job_only_inserts_beside_go {
+    ..real_ensure_job_beside_go;
+    args = ["calls=3", "give-backs=0", "faults=1", "failures=1", "go", "inserts-only"];
+    expect = diverges;
+}
+
+// A transaction that asks for no job:
+test bug_real_ensure_job_does_nothing {
+    ..real_ensure_job;
+    args = ["calls=3", "give-backs=1", "faults=1", "failures=1", "asks-for-nothing"];
+    expect = diverges;
+}
