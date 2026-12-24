@@ -1,3 +1,7 @@
+module
+
+public import Bitmagnet.Queue.BatchPlan
+
 /-!
 # The batch planner
 
@@ -5,21 +9,19 @@ A `process_torrent_batch` job reads the torrents that match a selection page by 
 `process_torrent` job of each page. After about `chunkSize` torrents it stops, and leaves a job of its
 own kind that goes on after the last torrent.
 
-The first half of this file is the planner as a definition that also runs. It stands for
-`bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs`, for the loop in `batch_handler.rs` and for the two
+What it decides is in `BatchPlan.lean`. The first half of this file is the planner around that, as a
+definition that also runs. It stands for `bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs`, for the loop in `batch_handler.rs` and for the two
 job constructors in `message.rs`. `../../README.md` says which definition stands for which function, and
 how the two are compared. The second half proves what the planner promises.
 
 Left out: the JSON of a job, and the fingerprint that is computed from it.
 -/
 
+@[expose] public section
+
 namespace Bitmagnet.Queue
 
 /-! ## Messages and jobs -/
-
-/-- `ProtocolId`. The order is lexicographic, as it is for `[u8; 20]` in Rust and `bytea` in
-PostgreSQL. -/
-abbrev InfoHash := Vector UInt8 20
 
 /-- The start of a selection that starts at the beginning. -/
 def InfoHash.zero : InfoHash := Vector.replicate 20 0
@@ -70,12 +72,16 @@ structure Job where
   delaySeconds : Nat := 0
   deriving DecidableEq, Repr
 
-/-- `process_torrent_job`, for one page of a batch. -/
-def torrentsJob (message : BatchMessage) (page : List InfoHash) : Job where
+/-- `job_for`, with `process_torrent_job` in it. -/
+def jobFor (message : BatchMessage) (plan : BatchPlan.Plan) : Job where
   queue := "process_torrent"
-  payload := .torrents message.classifyMode message.classifierWorkflow message.classifierFlags page
+  payload := .torrents message.classifyMode message.classifierWorkflow message.classifierFlags plan.hashes
   maxRetries := 2
-  priority := if message.apisDisabled then 4 else 10
+  priority := plan.priority
+
+/-- The job for a page of a batch. -/
+def torrentsJob (message : BatchMessage) (page : List InfoHash) : Job :=
+  jobFor message { hashes := page, priority := if message.apisDisabled then 4 else 10 }
 
 /-- `process_torrent_batch_job`, which puts a default in the place of a size of 0. -/
 def batchJob (message : BatchMessage) : Job where
@@ -121,7 +127,7 @@ structure Plan where
   done : Bool
   deriving DecidableEq, Repr
 
-/-- `BatchPlanner`. -/
+/-- `BatchPlanner`. Its `chunk` is here as `maxInfoHash`, `chunkSize` and `done`. -/
 structure Planner where
   message : BatchMessage
   jobs : List Job
@@ -147,33 +153,33 @@ def selection (p : Planner) : Selection where
   orderBy := "info_hash_asc"
   limit := p.message.batchSize
 
-def shouldQuery (p : Planner) : Bool :=
-  !p.done && (p.chunkSize = 0 || p.chunkSize < p.message.chunkSize)
+/-- The field `chunk`: what the crate `bitmagnet-batch-plan` keeps of a planner. -/
+def chunk (p : Planner) : BatchPlan.Chunk where
+  request :=
+    { after := p.message.infoHashGreaterThan
+      pageSize := p.message.batchSize
+      chunkSize := p.message.chunkSize
+      apisDisabled := p.message.apisDisabled }
+  after := p.maxInfoHash
+  selected := p.chunkSize
+  ended := p.done
 
-/-- The loop in `add_page`: each hash has to be above the one before it, and the first one above the
-cursor. -/
-def ascendsFrom (previous : InfoHash) : List InfoHash → Bool
-  | [] => true
-  | hash :: rest => if hash ≤ previous then false else ascendsFrom hash rest
+def shouldQuery (p : Planner) : Bool :=
+  p.chunk.wantsAPage
 
 /-- `add_page`. It gives the planner back in any case, so that a refusal that changes something could
 be written down. -/
 def addPage (p : Planner) (page : List InfoHash) : Except PlanError Unit × Planner :=
   if p.finalized then
     (.error .finalized, p)
-  else if h : page = [] then
-    (.ok (), { p with done := true })
-  else if p.message.batchSize > 0 ∧ page.length > p.message.batchSize.toNat then
-    (.error .invalidPage, p)
-  else if !ascendsFrom p.maxInfoHash page then
-    (.error .invalidPage, p)
   else
-    (.ok (), { p with
-      jobs := p.jobs ++ [torrentsJob p.message page]
-      maxInfoHash := page.getLast h
-      -- `saturating_add`: `ofNatClamp` gives the largest `UInt64` for anything above it.
-      chunkSize := .ofNatClamp (p.chunkSize.toNat + page.length)
-      done := p.done || page.length < p.message.batchSize.toNat })
+    match p.chunk.page page with
+    | none => (.error .invalidPage, p)
+    | some (plan, next) => (.ok (), { p with
+        jobs := p.jobs ++ (plan.map (jobFor p.message)).toList
+        maxInfoHash := next.after
+        chunkSize := next.selected
+        done := next.ended })
 
 /-- `finalize`. -/
 def finalize (p : Planner) : Except PlanError Plan × Planner :=
@@ -189,13 +195,45 @@ end Planner
 
 /-! ## The loops around it -/
 
+private theorem Planner.shouldQuery_eq (p : Planner) :
+    p.shouldQuery = (!p.done && (p.chunkSize = 0 || p.chunkSize < p.message.chunkSize)) := rfl
+
+/-- `addPage` and the kernel in one. -/
+private theorem Planner.addPage_eq (p : Planner) (page : List InfoHash) : p.addPage page =
+    if p.finalized then
+      (.error .finalized, p)
+    else if h : page = [] then
+      (.ok (), { p with done := true })
+    else if p.message.batchSize > 0 ∧ page.length > p.message.batchSize.toNat then
+      (.error .invalidPage, p)
+    else if !BatchPlan.ascendsFrom p.maxInfoHash page then
+      (.error .invalidPage, p)
+    else
+      (.ok (), { p with
+        jobs := p.jobs ++ [torrentsJob p.message page]
+        maxInfoHash := page.getLast h
+        chunkSize := .ofNatClamp (p.chunkSize.toNat + page.length)
+        done := p.done || page.length < p.message.batchSize.toNat }) := by
+  unfold Planner.addPage BatchPlan.Chunk.page Planner.chunk
+  by_cases closed : p.finalized = true
+  · simp only [closed, ite_true]
+  by_cases empty : page = []
+  · simp [closed, empty]
+  by_cases large : p.message.batchSize > 0 ∧ page.length > p.message.batchSize.toNat
+  · simp only [closed, empty, large, dite_false, ite_true, ite_false, and_self, Bool.false_eq_true]
+  by_cases ascends : BatchPlan.ascendsFrom p.maxInfoHash page = true
+  · simp only [closed, empty, large, ascends, dite_false, ite_false, Bool.not_true,
+      Bool.false_eq_true, Option.map_some, Option.toList_some, torrentsJob]
+  · simp only [closed, empty, large, ascends, dite_false, ite_false, ite_true, Bool.not_false,
+      Bool.false_eq_true]
+
 /-- What the database answers to each question of a batch, which are counted from its first chunk to
 its last. Nothing is assumed about it here: it may answer the same selection in two ways, or out of
 order. -/
 abbrev Database := Nat → Selection → List InfoHash
 
 /-- How far `fill` still is from its end, at most. -/
-private def Planner.left (p : Planner) : Nat :=
+def Planner.left (p : Planner) : Nat :=
   if p.done then 0
   else if p.chunkSize = 0 then p.message.chunkSize.toNat + 1
   else p.message.chunkSize.toNat - p.chunkSize.toNat
@@ -207,9 +245,9 @@ private theorem toNat_ofNatClamp (n : Nat) :
 private theorem Planner.left_lt {p q : Planner} {page : List InfoHash} (asks : p.shouldQuery = true)
     (added : p.addPage page = (.ok (), q)) : q.left < p.left := by
   have top := p.message.chunkSize.toNat_lt
-  simp only [Planner.shouldQuery, Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_true,
+  simp only [Planner.shouldQuery_eq, Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_true,
     decide_eq_true_eq, UInt64.lt_iff_toNat_lt, ← UInt64.toNat_inj, UInt64.toNat_zero] at asks
-  unfold Planner.addPage at added
+  rw [Planner.addPage_eq] at added
   split at added
   · simp at added
   split at added
@@ -329,11 +367,11 @@ private theorem zero_lt {hash : InfoHash} (named : hash ≠ InfoHash.zero) : Inf
   exact not_lt_zeros hash.toList (by rwa [Vector.length_toList])
 
 private theorem ascendsFrom_iff (previous : InfoHash) (page : List InfoHash) :
-    Planner.ascendsFrom previous page = true ↔ (previous :: page).Pairwise (· < ·) := by
+    BatchPlan.ascendsFrom previous page = true ↔ (previous :: page).Pairwise (· < ·) := by
   induction page generalizing previous with
-  | nil => simp [Planner.ascendsFrom]
+  | nil => simp [BatchPlan.ascendsFrom]
   | cons hash rest ih =>
-    rw [Planner.ascendsFrom]
+    rw [BatchPlan.ascendsFrom]
     split
     · rename_i le
       simp only [Bool.false_eq_true, false_iff, List.pairwise_cons]
@@ -353,7 +391,7 @@ private theorem infoHashes_append (a b : List Job) : infoHashes (a ++ b) = infoH
 
 private theorem infoHashes_torrentsJob (message : BatchMessage) (page : List InfoHash) :
     infoHashes [torrentsJob message page] = page := by
-  simp [infoHashes, Job.infoHashes, torrentsJob]
+  simp [infoHashes, Job.infoHashes, torrentsJob, jobFor]
 
 /-- Exactly these pages are taken: from an open planner, a page that is not larger than `batchSize`
 (if there is one) and whose hashes ascend from the cursor, which is not one of them. -/
@@ -362,7 +400,7 @@ theorem addPage_takes_iff (p : Planner) (page : List InfoHash) :
       p.finalized = false ∧
       (0 < p.message.batchSize.toNat → page.length ≤ p.message.batchSize.toNat) ∧
       (p.maxInfoHash :: page).Pairwise (· < ·) := by
-  unfold Planner.addPage
+  rw [Planner.addPage_eq]
   split
   · simp_all
   split
@@ -386,7 +424,7 @@ theorem addPage_takes_iff (p : Planner) (page : List InfoHash) :
 /-- A refused page changes nothing, whatever was taken before it. -/
 theorem addPage_refusal_changes_nothing (p : Planner) (page : List InfoHash) (error : PlanError)
     (refused : (p.addPage page).1 = .error error) : (p.addPage page).2 = p := by
-  unfold Planner.addPage at refused ⊢
+  rw [Planner.addPage_eq] at refused ⊢
   repeat' split at refused
   all_goals simp_all
 
@@ -400,7 +438,7 @@ private theorem addPage_ok {p q : Planner} {page : List InfoHash}
       maxInfoHash := page.getLast nonempty
       chunkSize := .ofNatClamp (p.chunkSize.toNat + page.length)
       done := p.done || page.length < p.message.batchSize.toNat } := by
-  unfold Planner.addPage at added
+  rw [Planner.addPage_eq] at added
   repeat' split at added
   all_goals simp_all
 
@@ -460,7 +498,7 @@ private theorem Filled.start (message : BatchMessage) : Filled message [] (.new 
   jobs_eq := rfl
   ascends := by simp
   cursor_eq := rfl
-  count_eq := rfl
+  count_eq := by rw [← UInt64.toNat_inj, toNat_ofNatClamp]; rfl
   sizes := by simp
   bound := by simp; omega
 
@@ -501,7 +539,7 @@ private theorem Filled.step {message : BatchMessage} {pages : List (List InfoHas
   rcases addPage_ok added with ⟨rfl, rfl⟩ | ⟨nonempty, rfl⟩
   · exact .inl ⟨rfl, rfl, rfl, { filled with }⟩
   · obtain ⟨rfl, is_open, jobs_eq, before, cursor_eq, count_eq, sizes, bound⟩ := filled
-    simp only [Planner.shouldQuery, Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_true,
+    simp only [Planner.shouldQuery_eq, Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_true,
       decide_eq_true_eq, UInt64.lt_iff_toNat_lt, ← UInt64.toNat_inj, UInt64.toNat_zero, count_eq,
       toNat_ofNatClamp] at asks
     have top := p.message.chunkSize.toNat_lt
@@ -680,7 +718,7 @@ theorem chunk_cursor_is_its_last_torrent (made : handle ask asked message = .ok 
 
 private theorem findSome_torrents (message : BatchMessage) (pages : List (List InfoHash)) :
     (pages.map (torrentsJob message)).findSome? Job.batchMessage = none := by
-  simp [Job.batchMessage, torrentsJob]
+  simp [Job.batchMessage, torrentsJob, jobFor]
 
 /-- A chunk that is not the last leaves one batch job: its own message, but for the cursor. The last
 one leaves none. -/
@@ -707,7 +745,7 @@ theorem chunk_before_the_last_is_full (made : handle ask asked message = .ok (as
   have top := message.chunkSize.toNat_lt
   have count_eq := filled.count_eq
   rw [same] at more
-  simp only [Planner.shouldQuery, show p.done = false from more, filled.message_eq, count_eq,
+  simp only [Planner.shouldQuery_eq, show p.done = false from more, filled.message_eq, count_eq,
     Bool.not_false, Bool.true_and, Bool.or_eq_false_iff, decide_eq_false_iff_not,
     UInt64.lt_iff_toNat_lt, ← UInt64.toNat_inj, UInt64.toNat_zero, toNat_ofNatClamp] at stops
   rw [same, filled.infoHashes_plan]
@@ -1196,6 +1234,13 @@ theorem known_limit_page_size_zero_selects_nothing (table : Table) (message : Ba
   simp only [empty]
   exact ⟨rfl, rfl, rfl⟩
 
+private theorem ones_named : (Vector.replicate 20 1 : InfoHash) ≠ InfoHash.zero := fun same => by
+  simpa [InfoHash.zero] using congrArg (·[0]) same
+
+private theorem ones_taken {p : Planner} (is_open : p.finalized = false) (start : p.maxInfoHash = InfoHash.zero)
+    (size : 1 ≤ p.message.batchSize.toNat) : (p.addPage [.replicate 20 1]).1 = .ok () :=
+  (addPage_takes_iff ..).mpr ⟨is_open, fun _ => size, by simpa [start] using zero_lt ones_named⟩
+
 /-- `chunk_is_bounded` needs a chunk size above 0, because the first page is read in any case. -/
 theorem known_limit_chunk_size_zero_takes_a_page :
     ∃ (message : BatchMessage) (page : List InfoHash),
@@ -1203,7 +1248,10 @@ theorem known_limit_chunk_size_zero_takes_a_page :
       ((Planner.new message).addPage page).1 = .ok () ∧
       message.chunkSize.toNat + message.batchSize.toNat - 1 <
         (infoHashes ((Planner.new message).addPage page).2.jobs).length :=
-  ⟨{ batchSize := 1 }, [.replicate 20 1], rfl, rfl, (addPage_takes_iff ..).mpr (by decide), by decide⟩
+  have taken : ((Planner.new { batchSize := 1 }).addPage [.replicate 20 1]).1 = .ok () :=
+    ones_taken rfl rfl (by decide)
+  ⟨{ batchSize := 1 }, [.replicate 20 1], rfl, rfl, taken, by
+    rw [addPage_appends _ _ taken]; decide⟩
 
 /-- The cursor is exclusive, so a batch from the beginning, where the cursor is all zeros, leaves
 out a torrent whose hash is all zeros, although it matches. -/
@@ -1225,7 +1273,8 @@ theorem known_limit_finalize_without_a_page_repeats_the_message (message : Batch
 theorem known_limit_a_page_after_the_last_is_taken :
     ∃ (p : Planner) (page : List InfoHash), p.done = true ∧ p.shouldQuery = false ∧
       (p.addPage page).1 = .ok () ∧ infoHashes (p.addPage page).2.jobs ≠ infoHashes p.jobs :=
-  ⟨((Planner.new { batchSize := 2, chunkSize := 9 }).addPage [.replicate 20 1]).2,
-    [.replicate 20 2], rfl, rfl, (addPage_takes_iff ..).mpr (by decide), by decide⟩
+  let p := ((Planner.new { batchSize := 2, chunkSize := 9 }).addPage []).2
+  have taken : (p.addPage [.replicate 20 1]).1 = .ok () := ones_taken rfl rfl (by decide)
+  ⟨p, [.replicate 20 1], rfl, rfl, taken, by rw [addPage_appends _ _ taken]; simp⟩
 
 end Bitmagnet.Queue

@@ -3,6 +3,15 @@
  "packagesDir": ".lake/packages",
  "packages": [
   {
+   "type": "path",
+   "scope": "",
+   "name": "bitmagnet",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "../bitmagnet-lean",
+   "configFile": "lakefile.toml"
+  },
+  {
    "url": "https://github.com/AeneasVerif/aeneas",
    "type": "git",
    "subDir": "backends/lean",
