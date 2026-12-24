@@ -10,6 +10,7 @@ description = "BitTorrent DHT KRPC contracts and owned Tokio runtime."
 [dependencies]
 bendy.workspace = true
 bitmagnet-bloom = { path = "../bitmagnet-bloom" }
+bitmagnet-routing-tree = { path = "../bitmagnet-routing-tree" }
 getrandom.workspace = true
 hex.workspace = true
 md-5.workspace = true

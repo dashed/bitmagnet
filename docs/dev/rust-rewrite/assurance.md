@@ -71,15 +71,15 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 
 The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/routing_tree.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-routing-tree/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `RoutingTree::new\(` only in `bitmagnet-dht/src/ktable_core.rs`, `bitmagnet-dht/src/node_table.rs`
+- **Choke points:** `RoutingTree::new\(` only in `bitmagnet-dht/src/routing_tree.rs`, `bitmagnet-dht/src/ktable_core.rs`, `bitmagnet-dht/src/node_table.rs`
 - **Ways around it:** none known
 - **Now:** none. Fixed cases, and recorded answers of Go.
 - **Evidence:** none that gives a level
 - **Controls:** none yet
 - **Missing:** A statement of the rules apart from Go, and anything that holds for every history.
-- **Architecture:** A crate of its own without dependencies, with the few functions that the node table needs.
+- **Architecture:** Done: a crate of its own without dependencies. `bitmagnet-dht` only converts its type for an ID.
 - **Way to L5:** Aeneas translates the real code into Lean, and the theorems are about that translation: membership, counts, no panic, at most 160 levels, `closest`, and the rule of admission.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and eight planted bugs in the Rust code each break a proof.
 - **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38), [#101](https://github.com/dashed/bitmagnet/issues/101)
