@@ -209,20 +209,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_damaged_file_is_not_loaded() {
+    fn a_missing_or_damaged_segment_is_not_loaded() {
         let layout = tree("damaged");
         let manager = GenerationManager::open(layout.clone()).unwrap();
         seal(&layout, 1, 150);
-        let fact = layout.root().join("seg/v150/fact.parquet");
-        std::fs::write(&fact, "").unwrap();
-        let error = manager.reload().unwrap_err();
-        assert!(matches!(&error, GenError::Tree(error) if error.is::<Damaged>()));
-        assert!(
-            error.to_string().contains("bitmagnet-parquet compact"),
-            "{error}"
-        );
-        assert_eq!(manager.current().segment_count, 0);
-        assert!(GenerationManager::open(layout).is_err());
+        let segment = layout.root().join("seg/v150");
+        let spoils: [fn(&Path) -> std::io::Result<()>; 2] = [
+            |segment| std::fs::write(segment.join("fact.parquet"), ""),
+            |segment| std::fs::remove_dir_all(segment),
+        ];
+        for spoil in spoils {
+            spoil(&segment).unwrap();
+            let error = manager.reload().unwrap_err();
+            assert!(matches!(&error, GenError::Tree(error) if error.is::<Damaged>()));
+            let message = error.to_string();
+            assert!(message.contains("bitmagnet-parquet compact"), "{message}");
+            // Queries go on with what was loaded before.
+            assert_eq!(manager.current().segment_count, 0);
+            assert!(GenerationManager::open(layout.clone()).is_err());
+        }
     }
 
     #[test]

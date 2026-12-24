@@ -630,6 +630,12 @@ mod tests {
         layout.publish(Change::Delta { delta, until }).unwrap()
     }
 
+    fn merge(layout: &Layout, found: &Names) -> Result<Names> {
+        let base = files(layout, Kind::Base);
+        let found = found.clone();
+        layout.publish(Change::Merge { base, found })
+    }
+
     /// Files that no name leads to, as a killed command can leave them.
     fn unnamed(layout: &Layout, kind: Kind, name: &str) -> PathBuf {
         let dir = layout.kind_dir(kind).join(name);
@@ -743,15 +749,106 @@ mod tests {
         other[0].to = 190;
         other.push(names.segments()[0].clone());
         assert!(message(fold(&layout, &other)).contains("another command"));
-        let merge = |found: &Names| {
-            let base = files(&layout, Kind::Base);
-            let found = found.clone();
-            layout.publish(Change::Merge { base, found })
-        };
-        let merged = merge(&names).unwrap();
+        // A compaction reads PostgreSQL. What comes from older files does not replace that.
+        let rebuilt = rebuild(&layout, 150).unwrap();
+        assert_eq!(rebuilt.segments(), names.segments());
+        assert!(message(merge(&layout, &names)).contains("another command"));
+        let merged = merge(&layout, &rebuilt).unwrap();
         assert_eq!((merged.cut, windows(&merged)), (200, vec![]));
-        assert!(message(merge(&names)).contains("another command"));
+        assert!(message(merge(&layout, &rebuilt)).contains("another command"));
         assert_eq!(layout.names().unwrap(), merged);
+    }
+
+    /// Threads in the place of processes: each opens the lock for itself.
+    #[test]
+    fn commands_that_publish_at_the_same_time_lose_nothing() {
+        let layout = tree("same-time");
+        rebuild(&layout, 100).unwrap();
+        for round in 0..8_i64 {
+            let cut = 100 + 10 * round;
+            let start = std::sync::Barrier::new(4);
+            let seal = || {
+                let segment = files(&layout, Kind::Segment);
+                start.wait();
+                let (from, to) = (cut, cut + 10);
+                layout.publish(Change::Seal { segment, from, to }).is_ok()
+            };
+            let compact = || {
+                let base = files(&layout, Kind::Base);
+                start.wait();
+                layout.publish(Change::Rebuild { base, until: cut }).is_ok()
+            };
+            let (sealed, compacted) = std::thread::scope(|scope| {
+                let seals = [(); 3].map(|()| scope.spawn(seal));
+                let compact = scope.spawn(compact);
+                (seals.map(|seal| seal.join().unwrap()), compact.join().unwrap())
+            });
+            assert_eq!(sealed.iter().filter(|is_ok| **is_ok).count(), 1);
+            assert!(compacted);
+            let names = layout.names().unwrap();
+            assert_eq!(windows(&names), [(cut, cut + 10, 0)]);
+            assert_eq!(names.manifest.unwrap().mver, 3 + 2 * round.unsigned_abs());
+        }
+    }
+
+    /// A reader has no lock, so a command can move the names while it reads them.
+    #[test]
+    fn names_that_were_not_there_together_are_read_again() {
+        let layout = tree("torn");
+        rebuild(&layout, 100).unwrap();
+        let old = seal(&layout, 100, 110).unwrap();
+        let new = seal(&layout, 110, 120).unwrap();
+        // The delta is empty again, but the segment for it is missing.
+        let torn = Names {
+            delta: new.delta.clone(),
+            shown: new.shown,
+            ..old
+        };
+        let mut torn = Some(torn);
+        let read = || torn.take().map_or_else(|| layout.names(), Ok);
+        assert_eq!(layout.names_from(read).unwrap(), new);
+
+        // These files are gone because others have replaced them. That is not damage.
+        let merged = merge(&layout, &new).unwrap();
+        fs::remove_dir_all(layout.version_dir(Kind::Segment, 110)).unwrap();
+        let mut slow = Some(new);
+        let read = || slow.take().map_or_else(|| layout.names(), Ok);
+        assert_eq!(layout.names_from(read).unwrap(), merged);
+    }
+
+    /// A command that was killed can leave files under a number.
+    #[test]
+    fn a_number_that_is_taken_is_skipped() {
+        let layout = tree("taken");
+        let taken = [
+            (Kind::Base, "v100"),
+            (Kind::Segment, "v110"),
+            (Kind::Segment, "v129"),
+            (Kind::Delta, "v150"),
+        ];
+        let taken = taken.map(|(kind, name)| {
+            let dir = unnamed(&layout, kind, name);
+            fs::write(dir.join("left"), "").unwrap();
+            dir
+        });
+        let names = rebuild(&layout, 100).unwrap();
+        assert!(names.base.unwrap().ends_with("v101"));
+        for to in [110, 120, 130] {
+            seal(&layout, to - 10, to).unwrap();
+        }
+        let versions = |names: &Names| -> Vec<u64> {
+            let segments = names.segments().iter();
+            segments.map(|segment| segment.version).collect()
+        };
+        let names = layout.names().unwrap();
+        assert_eq!(versions(&names), [111, 120, 130]);
+        let folded = fold(&layout, &names.segments()[1..]).unwrap();
+        assert_eq!(versions(&folded), [111, 128]);
+        let refreshed = refresh(&layout, 150);
+        assert!(refreshed.delta.unwrap().ends_with("v151"));
+        // Its number is not what counts.
+        assert_eq!(refresh(&layout, 151).shown, 151);
+        assert!(taken.iter().all(|dir| dir.join("left").exists()));
     }
 
     /// The versions in a manifest have to grow, and a seal takes one while others still write.
@@ -770,13 +867,7 @@ mod tests {
             [(100, 110, 0), (110, 130, 1), (130, 140, 0), (140, 150, 0)]
         );
         seal(&layout, 150, 160).unwrap();
-        let base = files(&layout, Kind::Base);
-        let merged = layout
-            .publish(Change::Merge {
-                base,
-                found: folded,
-            })
-            .unwrap();
+        let merged = merge(&layout, &folded).unwrap();
         assert_eq!((merged.cut, windows(&merged)), (160, vec![(150, 160, 0)]));
         seal(&layout, 160, 170).unwrap();
         // It has a part of what is in the last segment, and all before.
@@ -891,6 +982,24 @@ mod tests {
     fn written_long_ago(layout: &Layout, number: u64) {
         let segment = File::open(layout.version_dir(Kind::Segment, number)).unwrap();
         segment.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    }
+
+    /// The newer ones were never named, and an older version called an empty delta that.
+    #[test]
+    fn prune_leaves_the_current_one_however_old_it_is() {
+        let layout = older_tree("prune-current", "v100", "v200-empty", "100");
+        for name in ["v300", "v400", "v500"] {
+            unnamed(&layout, Kind::Base, name);
+        }
+        for name in ["v100", "v300", "v400"] {
+            unnamed(&layout, Kind::Delta, name);
+        }
+        let pruned = prune(&layout, false);
+        assert_eq!(pruned[..2], [(Kind::Base, 3, 1), (Kind::Delta, 2, 2)]);
+        let names = layout.names().unwrap();
+        assert!(names.base.unwrap().ends_with("v100"));
+        assert!(names.delta.unwrap().ends_with("v200-empty"));
+        assert!(layout.kind_dir(Kind::Delta).join("v400").exists());
     }
 
     #[test]

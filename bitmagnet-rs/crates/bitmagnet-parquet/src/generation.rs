@@ -209,11 +209,16 @@ impl Layout {
     /// # Errors
     /// Returns [`Damaged`] for a name or a file that is not what a command has written.
     pub fn names(&self) -> Result<Names> {
-        let mut found = self.read_names()?;
+        self.names_from(|| self.read_names())
+    }
+
+    /// `read` can come upon names of which another command has moved only some.
+    pub(crate) fn names_from(&self, mut read: impl FnMut() -> Result<Names>) -> Result<Names> {
+        let mut found = read()?;
         for _ in 0..ATTEMPTS {
             let checked = self.layers(&found).iter().try_for_each(Layer::check);
             // If nothing has moved, everything was there at the same time.
-            let again = self.read_names()?;
+            let again = read()?;
             if again == found {
                 return checked.map(|()| found);
             }
