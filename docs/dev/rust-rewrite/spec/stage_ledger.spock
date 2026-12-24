@@ -1,0 +1,535 @@
+// The books of one stage of the crawler: what it holds, and what became of everything else.
+//
+// Code: bitmagnet-stage-ledger. Each action here is one of its functions, by the same
+// name. crawler_stages.spock has the six stages together, and follows each hash.
+//
+// A stage takes hashes from its queue into a batch that fills up. A batch goes to work, and may find
+// results for the next stage. When it ends, its hashes are counted, and so are the results that
+// still wait. Once the stage is closed, nothing goes to work any more.
+//
+// `any_size` is proven by induction, for any number of batches, hashes and results and for every
+// limit. Two things are beyond such a proof, and are checked for small numbers only: that the books
+// have at work what the batches have (`sums_are_right`), and that a closed stage ends.
+
+// The batches that can be at work.
+type Batch;
+
+// How many may be at work at once.
+const LIMIT: Int;
+// With how many hashes a batch may say that it is through at once.
+const DONE: Set<Int>;
+
+type Flaw =
+// The hashes of a batch that is dropped are in no counter.
+    | DropsUncounted
+    // The results that wait when a batch ends are in no counter.
+    | ForgetsResults
+    // A batch is still on the books after it has ended, so it can end again.
+    | EndsTwice
+    // One batch more than the limit goes to work.
+    | IgnoresTheLimit
+    // A hash that comes after the stage is closed still goes into a batch.
+    | TakesWhenClosed
+    // A batch goes to work after the stage is closed.
+    | StartsWhenClosed
+    // What a side effect was about counts as dropped, although it may have taken place.
+    | IsTooSure
+
+const FLAWS: Set<Flaw>;
+
+type Ending =
+    | Worked
+    | GaveUp
+    | Dropped
+    | Panicked
+
+struct State {
+    // The batches at work. For each its hashes that are not done yet, its results that wait for the
+    // next stage, and whether a side effect about these hashes runs now, such as a write.
+    batches: Set<Batch>,
+    items: Map<Batch, Int>,
+    waits: Map<Batch, Int>,
+    acts: Map<Batch, Bool>,
+    is_closed: Bool,
+
+    // The books. `places`: how many batches are at work.
+    places: Int,
+    taken: Int,
+    filling: Int,
+    at_work: Int,
+    worked: Int,
+    gave_up: Int,
+    dropped: Int,
+    // A side effect about them was dropped. It may have taken place or not.
+    unsure: Int,
+    failed: Int,
+    queue_dropped: Int,
+    found: Int,
+    waiting: Int,
+    handed_on: Int,
+    refused: Int,
+    results_dropped: Int,
+    // How many side effects `unsure` is about.
+    acts_dropped: Int,
+
+    // How many batches ever went to work. The code has no such number.
+    #started: Int,
+}
+
+impl State {
+    action init() -> State {
+        Self {
+            batches: {},
+            items: {b -> 0 for b: Batch},
+            waits: {b -> 0 for b: Batch},
+            acts: {b -> false for b: Batch},
+            is_closed: false,
+            places: 0,
+            taken: 0,
+            filling: 0,
+            at_work: 0,
+            worked: 0,
+            gave_up: 0,
+            dropped: 0,
+            unsure: 0,
+            failed: 0,
+            queue_dropped: 0,
+            found: 0,
+            waiting: 0,
+            handed_on: 0,
+            refused: 0,
+            results_dropped: 0,
+            acts_dropped: 0,
+            #started: 0,
+        }
+    }
+
+    // A hash comes out of the queue.
+    action take(self) -> State {
+        if self.is_closed && !(TakesWhenClosed in FLAWS) {
+            Self {
+                ..self,
+                queue_dropped: self.queue_dropped + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                taken: self.taken + 1,
+                filling: self.filling + 1,
+            }
+        }
+    }
+
+    // The batch that fills up goes to work.
+    action start(self, b: Batch) -> State {
+        require !(b in self.batches);
+        require !self.is_closed || StartsWhenClosed in FLAWS;
+        require self.places < LIMIT || IgnoresTheLimit in FLAWS && self.places == LIMIT;
+        Self {
+            ..self,
+            batches: self.batches | {b},
+            items: self.items.update(b, self.filling),
+            waits: self.waits.update(b, 0),
+            acts: self.acts.update(b, false),
+            places: self.places + 1,
+            at_work: self.at_work + self.filling,
+            filling: 0,
+            #started: self.#started + 1,
+        }
+    }
+
+    action find(self, b: Batch) -> State {
+        require b in self.batches;
+        Self {
+            ..self,
+            waits: self.waits.update(b, self.waits[b] + 1),
+            waiting: self.waiting + 1,
+            found: self.found + 1,
+        }
+    }
+
+    // The next stage has taken a result, or refused it because its queue is closed.
+    action hand_on(self, b: Batch, is_taken: Bool) -> State {
+        require b in self.batches && self.waits[b] > 0;
+        Self {
+            ..self,
+            waits: self.waits.update(b, self.waits[b] - 1),
+            waiting: self.waiting - 1,
+            handed_on: self.handed_on + if is_taken { 1 } else { 0 },
+            refused: self.refused + if is_taken { 0 } else { 1 },
+        }
+    }
+
+    // The batch is through with some of its hashes.
+    action done(self, b: Batch, hashes: Int) -> State {
+        require b in self.batches && 0 <= hashes && hashes <= self.items[b];
+        Self {
+            ..self,
+            items: self.items.update(b, self.items[b] - hashes),
+            at_work: self.at_work - hashes,
+            worked: self.worked + hashes,
+        }
+    }
+
+    // A side effect begins, about all hashes that are left.
+    action act(self, b: Batch) -> State {
+        require b in self.batches;
+        Self {
+            ..self,
+            acts: self.acts.update(b, true),
+        }
+    }
+
+    action has_acted(self, b: Batch) -> State {
+        require b in self.batches;
+        Self {
+            ..self,
+            acts: self.acts.update(b, false),
+        }
+    }
+
+    // The batch ends. The results that still wait are dropped, and so is a side effect that still
+    // runs, whatever `how` says.
+    action end(self, b: Batch, how: Ending) -> State {
+        require b in self.batches;
+        let items = self.items[b];
+        let is_unsure = self.acts[b] && how != Panicked && !(IsTooSure in FLAWS);
+        let is_lost = how == Dropped && DropsUncounted in FLAWS;
+        let stays = EndsTwice in FLAWS;
+        Self {
+            ..self,
+            batches: if stays { self.batches } else { self.batches - {b} },
+            items: self.items.update(b, if stays { items } else { 0 }),
+            waits: self.waits.update(b, 0),
+            acts: self.acts.update(b, false),
+            places: self.places - 1,
+            at_work: self.at_work - items,
+            waiting: self.waiting - self.waits[b],
+            results_dropped:
+                self.results_dropped + if ForgetsResults in FLAWS { 0 } else { self.waits[b] },
+            unsure: self.unsure + if is_unsure { items } else { 0 },
+            acts_dropped: self.acts_dropped + if is_unsure { 1 } else { 0 },
+            worked: self.worked + if !is_unsure && how == Worked { items } else { 0 },
+            gave_up: self.gave_up + if !is_unsure && how == GaveUp { items } else { 0 },
+            dropped:
+                self.dropped + if !is_unsure && how == Dropped && !is_lost { items } else { 0 },
+            failed: self.failed + if how == Panicked { items } else { 0 },
+        }
+    }
+
+    // Nothing goes to work any more. The batch that fills up is dropped.
+    action close(self) -> State {
+        Self {
+            ..self,
+            is_closed: true,
+            dropped: self.dropped + self.filling,
+            filling: 0,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.take(),
+            any b: Batch {
+                self.start(b)
+            },
+            any b: Batch {
+                self.find(b)
+            },
+            any b: Batch,
+            is_taken in {true, false} {
+                self.hand_on(b, is_taken)
+            },
+            any b: Batch,
+            hashes in DONE {
+                self.done(b, hashes)
+            },
+            any b: Batch {
+                self.act(b)
+            },
+            any b: Batch {
+                self.has_acted(b)
+            },
+            any b: Batch,
+            how in {Worked, GaveUp, Dropped, Panicked} {
+                self.end(b, how)
+            },
+            self.close(),
+        }
+    }
+
+    fn no_hash_is_lost(self) -> Bool {
+        self.taken == self.filling + self.at_work + self.worked + self.gave_up + self.dropped + self.unsure + self.failed
+    }
+
+    fn no_result_is_lost(self) -> Bool {
+        self.found == self.waiting + self.handed_on + self.refused + self.results_dropped
+    }
+
+    fn the_limit_holds(self) -> Bool {
+        self.places <= LIMIT
+    }
+
+    fn no_batch_is_negative(self) -> Bool {
+        self.filling >= 0
+        && all b: Batch {
+            self.items[b] >= 0 && self.waits[b] >= 0
+        }
+    }
+
+    // Once the stage is closed, no hash is taken and no batch goes to work.
+    fn nothing_starts_once_closed(self, next: State) -> Bool {
+        self.is_closed
+        ==> next.is_closed
+        && next.taken == self.taken
+        && next.#started == self.#started
+        && next.batches <= self.batches
+    }
+
+    // What was counted once stays counted.
+    fn no_count_goes_down(self, next: State) -> Bool {
+        self.taken <= next.taken
+        && self.worked <= next.worked
+        && self.gave_up <= next.gave_up
+        && self.dropped <= next.dropped
+        && self.unsure <= next.unsure
+        && self.failed <= next.failed
+        && self.queue_dropped <= next.queue_dropped
+        && self.found <= next.found
+        && self.handed_on <= next.handed_on
+        && self.refused <= next.refused
+        && self.results_dropped <= next.results_dropped
+        && self.acts_dropped <= next.acts_dropped
+    }
+
+    // What a side effect was about that was dropped is never said to be undone or done.
+    fn is_not_too_sure(self, next: State) -> Bool {
+        all b: Batch {
+            b in self.batches
+            && !(b in next.batches)
+            && self.acts[b]
+            ==> next.unsure == self.unsure + self.items[b]
+            || next.failed == self.failed + self.items[b]
+        }
+    }
+
+    // The books have at work what the batches have.
+    fn sums_are_right(self) -> Bool {
+        self.places == self.batches.len()
+        && self.at_work == sum(self.items, self.batches)
+        && self.waiting == sum(self.waits, self.batches)
+    }
+
+    fn is_small(self) -> Bool {
+        self.taken <= 3 && self.found <= 2 && self.queue_dropped <= 1 && self.#started <= 3
+    }
+
+    fn is_tiny(self) -> Bool {
+        self.taken <= 2 && self.found <= 1 && self.queue_dropped == 0 && self.#started <= 2
+    }
+
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
+    action drops_a_batch(self) -> State {
+        require self.is_closed;
+        any b: Batch {
+            self.end(b, Dropped)
+        }
+    }
+
+    // If each batch is dropped after the stage is closed, the stage ends, and every hash that it
+    // ever took is in a counter.
+    fn a_closed_stage_ends() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                s.is_closed
+            },
+            fn(s: State) {
+                s.batches == {} && s.filling == 0 && s.at_work == 0 && s.waiting == 0
+            }
+        )
+    }
+}
+
+fn sum(of: Map<Batch, Int>, batches: Set<Batch>) -> Int {
+    if batches == {} {
+        0
+    } else {
+        let b = choose b in batches {
+            true
+        };
+        of[b] + sum(of, batches - {b})
+    }
+}
+
+fn some_batch_may_work() -> Bool {
+    LIMIT >= 1
+}
+
+// For every number of batches, hashes and results, and every limit.
+model any_size {
+    const FLAWS = {};
+    assumptions = [some_batch_may_work];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_hash_is_lost,
+        State::no_result_is_lost,
+        State::the_limit_holds,
+        State::no_batch_is_negative,
+    ];
+    step_properties = [
+        State::nothing_starts_once_closed,
+        State::no_count_goes_down,
+        State::is_not_too_sure,
+    ];
+    deadlock = false;
+}
+
+// The same rules for two batches, up to three hashes and two results, and what the proof can't show.
+model small {
+    type Batch = {A, B};
+    const LIMIT = 2;
+    const DONE = {1, 3};
+    const FLAWS = {};
+    init = State::init;
+    next = State::next;
+    constraints = [State::is_small];
+    invariants = [
+        State::no_hash_is_lost,
+        State::no_result_is_lost,
+        State::the_limit_holds,
+        State::no_batch_is_negative,
+        State::sums_are_right,
+    ];
+    step_properties = [
+        State::nothing_starts_once_closed,
+        State::no_count_goes_down,
+        State::is_not_too_sure,
+    ];
+    symmetry = [Batch];
+    deadlock = false;
+}
+
+model small_one_at_a_time {
+    ..small;
+    const LIMIT = 1;
+}
+
+model a_closed_stage_ends {
+    ..small;
+    const DONE = {1};
+    constraints = [State::is_tiny];
+    invariants = [];
+    step_properties = [];
+    symmetry = [];
+    properties = [State::a_closed_stage_ends];
+    fairness = [weakly_fair(fn(s: State) { s.drops_a_batch() })];
+}
+
+model bug_drops_uncounted {
+    ..small;
+    const FLAWS = {DropsUncounted};
+    expect = invariant(State::no_hash_is_lost);
+}
+
+model bug_forgets_results {
+    ..small;
+    const FLAWS = {ForgetsResults};
+    expect = invariant(State::no_result_is_lost);
+}
+
+model bug_ends_twice {
+    ..small;
+    const FLAWS = {EndsTwice};
+    expect = invariant(State::sums_are_right);
+}
+
+model bug_ignores_the_limit {
+    ..small_one_at_a_time;
+    const FLAWS = {IgnoresTheLimit};
+    expect = invariant(State::the_limit_holds);
+}
+
+model bug_takes_when_closed {
+    ..small;
+    const FLAWS = {TakesWhenClosed};
+    expect = step_property(State::nothing_starts_once_closed);
+}
+
+model bug_starts_when_closed {
+    ..small;
+    const FLAWS = {StartsWhenClosed};
+    expect = step_property(State::nothing_starts_once_closed);
+}
+
+model bug_is_too_sure {
+    ..small;
+    const FLAWS = {IsTooSure};
+    expect = step_property(State::is_not_too_sure);
+}
+
+// What the real ledger is checked against below. `spock check` stops at the first state. There is one
+// batch more than may be at work, so that the ledger has to refuse the last one because of the limit.
+model driven {
+    ..small;
+    type Batch = {A, B, C};
+    constraints = [];
+    symmetry = [];
+    view = State::is_only_for_tests;
+}
+
+model driven_one_at_a_time {
+    ..driven;
+    const LIMIT = 1;
+}
+
+// The real ledger. Every fourth step is one that it has to refuse.
+test real_ledger {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-stage-ledger.sh";
+    args = ["limit=2"];
+    seeds = 200;
+    steps = 60;
+    disabled_every = 4;
+    coverage = strict;
+    expect = ok;
+}
+
+test real_ledger_one_at_a_time {
+    ..real_ledger;
+    model = driven_one_at_a_time;
+    args = ["limit=1"];
+}
+
+// Broken on purpose.
+test bug_refuses_everything {
+    ..real_ledger;
+    args = ["limit=2", "bug=refuses-everything"];
+    expect = refused_enabled;
+}
+
+// An entry is lost instead of given back.
+test bug_forgets_a_batch {
+    ..real_ledger;
+    args = ["limit=2", "bug=forgets-a-batch"];
+    expect = diverges;
+}
+
+// The ledger lets one batch more go to work than its stage may have.
+test bug_has_a_higher_limit {
+    ..real_ledger;
+    args = ["limit=3"];
+    expect = diverges;
+}
+
+// And one less.
+test bug_has_a_lower_limit {
+    ..real_ledger;
+    args = ["limit=1"];
+    expect = refused_enabled;
+}

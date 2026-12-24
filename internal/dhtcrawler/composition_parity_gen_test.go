@@ -29,7 +29,7 @@ var updateDHTCrawlerCompositionParity = flag.Bool(
 	"rewrite the Rust DHT crawler composition source fixture",
 )
 
-const crawlerCompositionFixtureSHA256 = "41ab30499a413b3f01716071a93bb8a319609af0a18b6f7db77e43b6e60d465e"
+const crawlerCompositionFixtureSHA256 = "9ecb4ab60c8ce787001dfb90ca0a2885701eba4e65f8b151a02a4f3e54e5a7ba"
 
 const crawlerCompositionFixtureID = "production_construction_and_lifecycle_source_contract"
 
@@ -478,9 +478,9 @@ func crawlerCompositionPrerequisiteDigests(t *testing.T) map[string]string {
 		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":  "1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1",
 		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "e034b1eb6ddcc03dca492a04ae8106f69bd72440bf1c34b524735192f756963f",
 		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "4b798adf530cca0ecb0741979065d79e0b5291b5f7699ac6c5f535e9606af2da",
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "1811c6f69eef93f6719d57f52609bab0079ccfc32ba2916a6ba08c73e271bee9",
-		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc",
-		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "c73be4a48208a0fb032b62165915058cdc591d776b330a11f7e4b7e50403575d",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82",
+		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f",
+		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "c64d54995098196c46c62b8e4a86268fe0c34a784a9a67594ccfa98cb4300781",
 		"testdata/parity/dht/metainfo_requester.jsonl":            "6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2",
 		"testdata/parity/dht/keyed_limiter.jsonl":                 "53787bb82f1b4c51519a4e412848ead5d9e03a316bc8403a928004f2446bfac8",
 		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":    "9c9fe0ccae23fbfec3602d4701f7472fbf8383687d09b95140401a2a6024e3f2",

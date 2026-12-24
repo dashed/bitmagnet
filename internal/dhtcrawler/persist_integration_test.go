@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -133,6 +134,37 @@ func TestADeadlockIsNoLostBatch(t *testing.T) {
 	var attempts int64
 	require.NoError(t, db.Raw("SELECT last_value FROM attempts").Scan(&attempts).Error)
 	require.EqualValues(t, 2, attempts)
+}
+
+// A torrent that has only version 2 keeps the hashes of its pieces apart from its info dictionary, so
+// there are none to save. PostgreSQL refused the NULL that stood for them.
+func TestPiecesOfATorrentWithOnlyVersion2(t *testing.T) {
+	raw := []byte("d9:file treed9:some named0:d6:lengthi1000e11:pieces root32:" + strings.Repeat("r", 32) +
+		"eee12:meta versioni2e4:name9:some name12:piece lengthi16384ee")
+	digest := sha256.Sum256(raw)
+	infoHash := protocol.ID(digest[:20])
+	parsed, err := pmetainfo.ParseMetaInfoBytes(infoHash, raw)
+	require.NoError(t, err)
+	require.Nil(t, parsed.InfoHashV1)
+
+	db := openGorm(t, databasetest.New(t, "crawler_pieces"), nil)
+	c, logged := newPersistingCrawler(db, 1)
+	c.savePieces = true
+	persistBatch(t, c, []infoHashWithMetaInfo{{
+		nodeHasPeersForHash: nodeHasPeersForHash{infoHash: infoHash},
+		metaInfo:            parsed,
+	}})
+	requireCounted(t, c, 1)
+	require.Zero(t, logged.Len())
+
+	var saved []model.TorrentPieces
+
+	require.NoError(t, db.Find(&saved).Error)
+	require.Len(t, saved, 1)
+	require.Equal(t, infoHash, saved[0].InfoHash)
+	require.EqualValues(t, 16_384, saved[0].PieceLength)
+	require.NotNil(t, saved[0].Pieces)
+	require.Empty(t, saved[0].Pieces)
 }
 
 func requireCounted(t *testing.T, c *crawler, torrents int) {

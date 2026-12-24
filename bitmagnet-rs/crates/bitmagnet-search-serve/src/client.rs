@@ -12,6 +12,7 @@ use bitmagnet_proto::PathSearchServiceClient;
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 use tonic::transport::{Channel, Endpoint};
+use tonic::Code;
 use tower::service_fn;
 
 use crate::candidates::CandidateSource;
@@ -129,6 +130,11 @@ impl Client {
 }
 
 fn rpc_error(rpc: &str, status: tonic::Status) -> Error {
+    // The client reports its own time limit as "cancelled", and a server its limit as "deadline
+    // exceeded". A caller that gives up never sees a status, so nothing else ends up here.
+    if matches!(status.code(), Code::Cancelled | Code::DeadlineExceeded) {
+        return Error::TimedOut;
+    }
     Error::Candidate(format!("pathsearch: {rpc} rpc: {status}"))
 }
 

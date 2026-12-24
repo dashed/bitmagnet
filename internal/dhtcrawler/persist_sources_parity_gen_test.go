@@ -33,7 +33,7 @@ var updateDHTCrawlerPersistSourcesParity = flag.Bool(
 	"rewrite the DHT crawler persist-sources parity fixture",
 )
 
-const crawlerPersistSourcesFixtureSHA256 = "dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc"
+const crawlerPersistSourcesFixtureSHA256 = "77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f"
 
 var crawlerPersistSourcesFixtureIDs = [...]string{
 	"production_source_factory_batcher_lifecycle_model_sql_and_schema_contract",
