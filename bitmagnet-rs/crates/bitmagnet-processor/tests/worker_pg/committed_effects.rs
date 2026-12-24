@@ -210,7 +210,7 @@ fn added_jobs(commit: &Commit) -> Vec<Value> {
         .collect()
 }
 
-/// The row of Go's retry job for `info_hash`, as [`added_jobs`] gives it.
+/// The row of a split's job for `info_hash`, as [`added_jobs`] gives it.
 fn child_row(info_hash: &str) -> Value {
     let job = &split_children(&[info_hash])[info_hash];
     json!({
@@ -432,7 +432,7 @@ async fn every_commit_of_a_split_is_a_step_of_the_model() {
             "split_or_fail",
         ],
         inferred: &["classify", "publish_nothing"],
-        // No torrent is carved out of a job or changes here, and only broken workers owe an
+        // No torrent is refused or changes here, and only broken workers owe an
         // insert. Nor is there a reason to give a job back.
         not_taken: &["change", "insert_owed", "leave", "publish", "reject"],
         unobserved: UNOBSERVED,

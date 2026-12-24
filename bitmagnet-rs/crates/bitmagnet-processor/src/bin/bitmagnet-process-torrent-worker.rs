@@ -14,8 +14,8 @@
 //!
 //! With `--sole` as well it is the queue's only consumer: it claims every
 //! payload up to that priority. What it cannot process it no longer leaves to
-//! Go: it carves the torrent out of its job, splits the job into one job per
-//! torrent, or settles the job failed. Only a TMDB 401 still abstains. A
+//! Go: it splits the job into one for the torrents that it refuses and one for
+//! the others, or into one job per torrent, or settles the job failed. Only a TMDB 401 still abstains. A
 //! failed TMDB key check is retried after a backoff of 15 seconds, doubling
 //! to 5 minutes, instead of failing every later call.
 //!
@@ -167,8 +167,8 @@ struct Args {
     )]
     organic_max_priority: Option<i32>,
     /// Be the queue's only consumer: claim every payload at every priority,
-    /// and carve out, split or fail what the worker cannot process instead of
-    /// leaving it to Go. Requires `--admit-organic`. `--organic-max-priority`
+    /// and split or fail what the worker cannot process instead of leaving it
+    /// to Go. Requires `--admit-organic`. `--organic-max-priority`
     /// has no effect beside it.
     #[arg(long, env = "BITMAGNET_PROCESS_TORRENT_WORKER_SOLE")]
     sole: bool,
@@ -966,7 +966,6 @@ mod tests {
         assert_eq!(
             names(&registry),
             [
-                "bitmagnet_process_torrent_worker_sole_carved_torrents_total",
                 "bitmagnet_process_torrent_worker_sole_failed_jobs_total",
                 "bitmagnet_process_torrent_worker_sole_split_jobs_total",
             ]

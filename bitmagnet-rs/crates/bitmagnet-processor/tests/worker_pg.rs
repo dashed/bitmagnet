@@ -698,7 +698,7 @@ async fn failures_retry_with_go_backoff_and_fail_at_max_retries() {
 
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn partial_failure_publishes_gos_retry_job_and_persists_the_rest() {
+async fn a_partial_failure_queues_gos_retry_job_and_persists_the_rest() {
     let pool = connect().await;
     reset(&pool).await;
     seed_fixture_torrents(&pool).await;
@@ -708,7 +708,7 @@ async fn partial_failure_publishes_gos_retry_job_and_persists_the_rest() {
     let worker = worker(&pool, fast_config());
     assert!(matches!(
         worker.run_once().await.unwrap(),
-        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })
+        AdmittedConsumeOutcome::Split { children: 1, .. }
     ));
     assert_eq!(job_row(&pool, &id).await.status, "processed");
     let retry_params = supported_params(&[HASH_MISSING]);
@@ -3991,12 +3991,12 @@ async fn a_tmdb_status_failure_fails_only_its_torrent_and_the_others_still_resol
         .await;
         let worker = tmdb_worker(&pool, &tmdb, parallelism);
 
-        // Go persists the rest, publishes the failed torrent, and returns nil.
+        // The rest is persisted, and a new job has the failed torrent.
         let outcome = worker.run_once().await.unwrap();
         assert!(
             matches!(
                 &outcome,
-                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) if job.id == id
+                AdmittedConsumeOutcome::Split { job, children: 1 } if job.id == id
             ),
             "parallelism {parallelism}: {outcome:?}"
         );
@@ -4063,7 +4063,7 @@ async fn missing_hashes_lead_the_retry_job_ahead_of_a_tmdb_failure() {
     let worker = tmdb_worker(&pool, &tmdb, 1);
     assert!(matches!(
         worker.run_once().await.unwrap(),
-        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) if job.id == id
+        AdmittedConsumeOutcome::Split { job, children: 1 } if job.id == id
     ));
     // Go's `failedHashes` starts with the missing hashes, then the torrents
     // whose classification failed.
@@ -5859,7 +5859,7 @@ async fn organic_retry_jobs_carry_the_resolved_workflow_and_the_mode_and_flags()
         assert!(
             matches!(
                 &outcome,
-                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) if job.id == id
+                AdmittedConsumeOutcome::Split { job, children: 1 } if job.id == id
             ),
             "{payload}: {outcome:?}"
         );
@@ -5874,7 +5874,7 @@ async fn organic_retry_jobs_carry_the_resolved_workflow_and_the_mode_and_flags()
             ("pending", 0, 2),
             "{payload}"
         );
-        // Go publishes it at the default priority, so it is an organic job
+        // It has the default priority, as Go's has, so it is an organic job
         // within the tightest bound.
         let (retry_id, retry_priority): (String, i32) =
             sqlx::query_as("SELECT id, priority FROM queue_jobs WHERE id <> $1")
@@ -6205,7 +6205,7 @@ fn sole_metrics() -> (prometheus::IntCounterVec, SoleMetrics, prometheus::Regist
 }
 
 /// Every nonzero sole series in `registry`, keyed `<counter>/<label values>`,
-/// as `failed/deterministic/hint`, `carved/hint` or `split/conflict`.
+/// as `failed/deterministic/hint` or `split/conflict`.
 fn sole_counts(registry: &prometheus::Registry) -> BTreeMap<String, u64> {
     let exposition = prometheus::TextEncoder::new()
         .encode_to_string(&registry.gather())
@@ -6540,7 +6540,7 @@ async fn a_sole_worker_fails_a_payload_outside_the_organic_admission_at_once() {
 
 /// A single-torrent job refused for a reason a retry would meet again:
 /// beside Go it is abstained and left as it was; the queue's only consumer
-/// carves the torrent out, which leaves nothing, and fails the job at once
+/// has nothing else to split off, and fails the job at once
 /// with the reason and the refusal, writing and publishing nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
@@ -6793,7 +6793,7 @@ async fn seed_unsupported_torrents(pool: &PgPool) {
     }
 }
 
-/// The refusal a carved-out hinted torrent's error names.
+/// The refusal that the error of a hinted torrent names.
 fn hint_refusal(info_hash: &str) -> String {
     format!(
         "{} (video_source)",
@@ -6804,7 +6804,7 @@ fn hint_refusal(info_hash: &str) -> String {
     )
 }
 
-/// The refusal a carved-out torrent with ambiguous associations names.
+/// The refusal that the error of a torrent with ambiguous associations names.
 fn reuse_refusal(info_hash: &str) -> String {
     WriterPlanError::AmbiguousContentReuse {
         info_hash: info_hash.to_owned(),
@@ -6812,250 +6812,131 @@ fn reuse_refusal(info_hash: &str) -> String {
     .to_string()
 }
 
-/// The queue's only consumer carves the torrents it cannot reproduce out of
-/// a job, persists the rest, and publishes the carved ones as Go's retry
-/// job: its exact `NewQueueJob` shape, priority 0, due now. That job, every
-/// torrent in it carved again, fails at once naming each.
+/// If the queue's only consumer cannot reproduce some torrents of a job, it replaces the job
+/// by two, one for these and one for the others, before it asks TMDB or writes anything. Both
+/// keep the job's priority. The first fails at once and names each torrent, and the second is
+/// processed as if it had always been alone.
+///
+/// A settle that fails first changes nothing about that. Before, the refused torrents were in
+/// Go's retry job, which was there to stay, so they failed twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_sole_worker_carves_out_the_torrents_it_cannot_reproduce() {
-    let pool = connect().await;
-    seed_tmdb_fixture(&pool).await;
-    seed_unsupported_torrents(&pool).await;
-    let mut trace = SpecTrace::start(
-        &pool,
-        "carve",
-        &[
-            (HASH_UNKNOWN, "Refused"),
-            (HASH_LOCAL, "Good"),
-            (HASH_A, "Refused"),
-            (HASH_FOUND, "Good"),
-        ],
-    )
-    .await;
-    let id = enqueue_raw_at(
-        &pool,
-        &format!(r#"{{"InfoHashes":["{HASH_UNKNOWN}","{HASH_LOCAL}","{HASH_A}","{HASH_FOUND}"]}}"#),
-        10,
-    )
-    .await;
-    trace.enqueued(&pool).await;
-    let carved_before = (
-        associations(&pool, HASH_UNKNOWN).await,
-        associations(&pool, HASH_A).await,
-    );
-    let tmdb = FakeTmdb::new(found_answers());
-    let (metrics, sole, registry) = sole_metrics();
-    let worker = sole_worker(&pool, &tmdb)
-        .with_metrics(metrics.clone())
-        .with_sole_metrics(sole);
-
-    let outcome = worker.run_once().await.unwrap();
-    trace.polled(&pool).await;
-    assert!(
-        matches!(&outcome, AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) if job.id == id),
-        "{outcome:?}"
-    );
-    let image = live_image(&pool).await;
-    assert!(attached(&image, HASH_LOCAL, "\"42\""), "{image:#?}");
-    assert!(attached(&image, HASH_FOUND, "\"777\""), "{image:#?}");
-    assert_eq!(
-        (
-            associations(&pool, HASH_UNKNOWN).await,
-            associations(&pool, HASH_A).await,
-        ),
-        carved_before
-    );
-    // Go's retry job, in request order.
-    let retry = process_torrent_job(
-        &ProcessTorrentParams {
-            classifier_workflow: "default".to_owned(),
-            info_hashes: [HASH_UNKNOWN, HASH_A]
-                .into_iter()
-                .map(|hash| ProtocolId::from_hex(hash).unwrap())
-                .collect(),
-            ..ProcessTorrentParams::default()
-        },
-        QueueJobOptions::default(),
-    )
-    .unwrap();
-    let row = sqlx::query(
-        "SELECT id, fingerprint, payload::text AS payload, status::text AS status, retries, \
-                max_retries, priority, run_after <= clock_timestamp() AS due \
-         FROM queue_jobs WHERE id <> $1",
-    )
-    .bind(&id)
-    .fetch_one(&pool)
-    .await
-    .expect("exactly one retry job");
-    let retry_id: String = row.get("id");
-    assert_eq!(
-        (
-            row.get::<String, _>("fingerprint"),
-            serde_json::from_str::<Value>(&row.get::<String, _>("payload")).unwrap(),
-            row.get::<String, _>("status"),
-            row.get::<i32, _>("retries"),
-            row.get::<i32, _>("max_retries"),
-            row.get::<i32, _>("priority"),
-            row.get::<bool, _>("due"),
-        ),
-        (
-            retry.fingerprint,
-            serde_json::from_str::<Value>(&retry.payload).unwrap(),
-            "pending".to_owned(),
-            0,
-            2,
-            0,
-            true
+async fn torrents_that_a_sole_worker_cannot_reproduce_fail_once_and_alone() {
+    for fails_first in [false, true] {
+        let pool = connect().await;
+        seed_tmdb_fixture(&pool).await;
+        seed_unsupported_torrents(&pool).await;
+        let mut trace = SpecTrace::start(
+            &pool,
+            if fails_first { "redo" } else { "carve" },
+            &[
+                (HASH_UNKNOWN, "Refused"),
+                (HASH_LOCAL, "Good"),
+                (HASH_A, "Refused"),
+                (HASH_FOUND, "Good"),
+            ],
         )
-    );
-    assert_eq!(metrics.with_label_values(&["processed", ""]).get(), 1);
-    assert_eq!(
-        sole_counts(&registry),
-        BTreeMap::from([
-            ("carved/ambiguous".to_owned(), 1),
-            ("carved/hint".to_owned(), 1),
-        ])
-    );
+        .await;
+        let hashes = [HASH_UNKNOWN, HASH_LOCAL, HASH_A, HASH_FOUND];
+        let payload = format!(r#"{{"InfoHashes":["{}"]}}"#, hashes.join("\",\""));
+        let id = enqueue_raw_at(&pool, &payload, 10).await;
+        trace.enqueued(&pool).await;
+        let before = (job_row(&pool, &id).await, live_image(&pool).await);
+        let tmdb = FakeTmdb::new(found_answers());
+        let (metrics, sole, registry) = sole_metrics();
+        let worker = sole_worker(&pool, &tmdb)
+            .with_metrics(metrics.clone())
+            .with_sole_metrics(sole);
 
-    // The retry job: every torrent carved again, so nothing to do.
-    let outcome = worker.run_once().await.unwrap();
-    trace.polled(&pool).await;
-    let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error }) = outcome else {
-        panic!("expected the retry job to fail, got {outcome:?}");
-    };
-    let expected = format!(
-        "job failed to process: unsupported process_torrent job: hint: {}\nambiguous: {}",
-        hint_refusal(HASH_UNKNOWN),
-        reuse_refusal(HASH_A)
-    );
-    assert_eq!(
-        (job.id.as_str(), error.as_str()),
-        (retry_id.as_str(), expected.as_str())
-    );
-    let row = job_row(&pool, &retry_id).await;
-    assert_eq!(
-        (row.status.as_str(), row.retries, row.error.as_deref()),
-        ("failed", 0, Some(expected.as_str()))
-    );
-    assert_eq!(live_image(&pool).await, image);
-    assert_eq!(metrics.with_label_values(&["failed", ""]).get(), 1);
-    assert_eq!(
-        sole_counts(&registry),
-        BTreeMap::from([
-            ("carved/ambiguous".to_owned(), 1),
-            ("carved/hint".to_owned(), 1),
-            ("failed/deterministic/hint".to_owned(), 1),
-        ])
-    );
-    assert!(matches!(
-        worker.run_once().await.unwrap(),
-        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
-    ));
-    assert_eq!(queue_job_count(&pool).await, 2);
-}
+        if fails_first {
+            sqlx::raw_sql(
+                "CREATE FUNCTION fail_settle() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN RAISE EXCEPTION 'the settle fails'; END $$; \
+                 CREATE TRIGGER fail_settle BEFORE UPDATE ON queue_jobs FOR EACH ROW \
+                 WHEN (NEW.status = 'processed') EXECUTE FUNCTION fail_settle()",
+            )
+            .execute(&pool)
+            .await
+            .expect("make the settle fail");
+            let polled = worker.run_once().await;
+            sqlx::raw_sql("DROP FUNCTION fail_settle CASCADE")
+                .execute(&pool)
+                .await
+                .expect("let it settle again");
+            trace.polled(&pool).await;
+            let error = polled.expect_err("the settle fails").to_string();
+            assert!(error.contains("the settle fails"), "{error}");
+            assert_eq!((job_row(&pool, &id).await, live_image(&pool).await), before);
+            assert_eq!(queue_job_count(&pool).await, 1);
+        }
 
-/// The known limit of carving: the retry job is published before the settle,
-/// on its own statement. When the settle fails, the job is claimed again and
-/// its torrent carved again; the first retry job has failed by then, so a
-/// second is published and fails too. No torrent is lost.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_sole_worker_carves_again_after_a_failed_settle() {
-    let pool = connect().await;
-    seed_tmdb_fixture(&pool).await;
-    seed_unsupported_torrents(&pool).await;
-    let mut trace = SpecTrace::start(
-        &pool,
-        "redo",
-        &[(HASH_UNKNOWN, "Refused"), (HASH_LOCAL, "Good")],
-    )
-    .await;
-    let id = enqueue_raw_at(
-        &pool,
-        &format!(r#"{{"InfoHashes":["{HASH_UNKNOWN}","{HASH_LOCAL}"]}}"#),
-        10,
-    )
-    .await;
-    trace.enqueued(&pool).await;
-    let before = job_row(&pool, &id).await;
-    let tmdb = FakeTmdb::new(vec![]);
-    let worker = sole_worker(&pool, &tmdb);
-
-    // The settle fails after the publish and the persist.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE FUNCTION fail_carve_settle() RETURNS trigger LANGUAGE plpgsql AS $$ \
-         BEGIN \
-           IF NEW.id = '{id}' AND NEW.status = 'processed' THEN \
-             RAISE EXCEPTION 'crash between persist and settle'; \
-           END IF; \
-           RETURN NEW; \
-         END $$; \
-         CREATE TRIGGER fail_carve_settle BEFORE UPDATE ON queue_jobs \
-         FOR EACH ROW EXECUTE FUNCTION fail_carve_settle();"
-    )))
-    .execute(&pool)
-    .await
-    .expect("install the failing settle");
-    let error = worker
-        .run_once()
-        .await
-        .expect_err("the settle fails")
-        .to_string();
-    sqlx::raw_sql(
-        "DROP TRIGGER fail_carve_settle ON queue_jobs; DROP FUNCTION fail_carve_settle();",
-    )
-    .execute(&pool)
-    .await
-    .expect("remove the failing settle");
-    trace.polled(&pool).await;
-    assert!(
-        error.contains("crash between persist and settle"),
-        "{error}"
-    );
-    assert_eq!(job_row(&pool, &id).await, before);
-    let retry = split_children(&[HASH_UNKNOWN])[HASH_UNKNOWN]
-        .fingerprint
-        .clone();
-    assert_eq!(
-        other_jobs(&pool, &id).await,
-        BTreeMap::from([(retry.clone(), ("pending".to_owned(), 0, 2, 0))])
-    );
-    let image = live_image(&pool).await;
-    assert!(attached(&image, HASH_LOCAL, "\"42\""), "{image:#?}");
-
-    // The first retry job, at priority 0, then the job again, then the second.
-    for (run, (expected_id, processed)) in [(None, false), (Some(&id), true), (None, false)]
-        .into_iter()
-        .enumerate()
-    {
         let outcome = worker.run_once().await.unwrap();
         trace.polled(&pool).await;
-        let (job, was_processed) = match outcome {
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => (job, true),
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, .. }) => (job, false),
-            other => panic!("run {run}: expected a settled job, got {other:?}"),
+        assert!(
+            matches!(&outcome, AdmittedConsumeOutcome::Split { job, children: 2 } if job.id == id),
+            "{outcome:?}"
+        );
+        assert_eq!(live_image(&pool).await, before.1);
+        assert!(tmdb.asked().is_empty(), "{:?}", tmdb.asked());
+        let of = |hashes: &[&str]| {
+            let params = ProcessTorrentParams {
+                classifier_workflow: "default".to_owned(),
+                info_hashes: (hashes.iter())
+                    .map(|hash| ProtocolId::from_hex(hash).unwrap())
+                    .collect(),
+                ..ProcessTorrentParams::default()
+            };
+            let job = process_torrent_job(&params, QueueJobOptions::default()).unwrap();
+            (job.fingerprint, ("pending".to_owned(), 0, 2, 10))
         };
-        assert_eq!(was_processed, processed, "run {run}");
-        match expected_id {
-            Some(expected) => assert_eq!(&job.id, expected, "run {run}"),
-            None => assert_eq!(job.fingerprint, retry, "run {run}"),
+        let refused = of(&[HASH_UNKNOWN, HASH_A]);
+        let others = of(&[HASH_LOCAL, HASH_FOUND]);
+        assert_eq!(
+            other_jobs(&pool, &id).await,
+            BTreeMap::from([refused.clone(), others.clone()])
+        );
+        let split = ("split/hint".to_owned(), 1);
+        assert_eq!(sole_counts(&registry), BTreeMap::from([split.clone()]));
+
+        // In either order.
+        let mut ends = BTreeMap::new();
+        for _ in 0..2 {
+            let outcome = worker.run_once().await.unwrap();
+            trace.polled(&pool).await;
+            let (job, error) = match outcome {
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => (job, None),
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error }) => {
+                    assert_eq!(job_row(&pool, &job.id).await.error.as_ref(), Some(&error));
+                    (job, Some(error))
+                }
+                other => panic!("expected a settled job, got {other:?}"),
+            };
+            ends.insert(job.fingerprint, (job.retries, error));
         }
+        let error = format!(
+            "job failed to process: unsupported process_torrent job: hint: {}\nambiguous: {}",
+            hint_refusal(HASH_UNKNOWN),
+            reuse_refusal(HASH_A)
+        );
+        assert_eq!(
+            ends,
+            BTreeMap::from([(refused.0, (0, Some(error))), (others.0, (0, None))])
+        );
+        assert!(matches!(
+            worker.run_once().await.unwrap(),
+            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
+        ));
+        assert_eq!(queue_job_count(&pool).await, 3);
+        let image = live_image(&pool).await;
+        assert!(attached(&image, HASH_LOCAL, "\"42\""), "{image:#?}");
+        assert!(attached(&image, HASH_FOUND, "\"777\""), "{image:#?}");
+        assert_eq!(
+            sole_counts(&registry),
+            BTreeMap::from([split, ("failed/deterministic/hint".to_owned(), 1)])
+        );
+        assert_eq!(metrics.with_label_values(&["processed", ""]).get(), 2);
+        assert_eq!(metrics.with_label_values(&["failed", ""]).get(), 1);
     }
-    assert!(matches!(
-        worker.run_once().await.unwrap(),
-        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
-    ));
-    assert_eq!(job_status(&pool, &id).await, "processed");
-    assert_eq!(live_image(&pool).await, image);
-    let failed: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM queue_jobs WHERE status = 'failed' AND fingerprint = $1",
-    )
-    .bind(&retry)
-    .fetch_one(&pool)
-    .await
-    .expect("count failed retry jobs");
-    assert_eq!((failed, queue_job_count(&pool).await), (2, 3));
 }
 
 /// [`HASH_UNKNOWN`] with 1,024 sources more than its one: past the loader's
@@ -7082,7 +6963,7 @@ async fn seed_too_many_sources(pool: &PgPool) {
 }
 
 /// The single-torrent jobs a split publishes for `info_hashes`, by hash:
-/// Go's retry job for each.
+/// what Go queues for each, but for the priority, which is the parent's.
 fn split_children(info_hashes: &[&str]) -> BTreeMap<String, bitmagnet_queue::QueueJob> {
     info_hashes
         .iter()
@@ -7180,7 +7061,7 @@ async fn a_sole_worker_splits_a_job_the_loader_refuses_whole() {
         other_jobs(&pool, &id).await,
         expected
             .values()
-            .map(|job| (job.fingerprint.clone(), ("pending".to_owned(), 0, 2, 0)))
+            .map(|job| (job.fingerprint.clone(), ("pending".to_owned(), 0, 2, 10)))
             .collect()
     );
     assert_eq!(live_image(&pool).await, image_before);
@@ -7514,7 +7395,7 @@ async fn a_sole_worker_fails_only_the_torrent_a_transport_error_hits() {
     let outcome = sole_worker(&pool, &tmdb).run_once().await.unwrap();
     trace.polled(&pool).await;
     assert!(
-        matches!(&outcome, AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) if job.id == id),
+        matches!(&outcome, AdmittedConsumeOutcome::Split { job, children: 1 } if job.id == id),
         "{outcome:?}"
     );
     let image = live_image(&pool).await;

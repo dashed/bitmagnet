@@ -4,7 +4,8 @@
 //! inside the request (`internal/gql/resolvers/mutation.resolvers.go`), which
 //! is the same function the `process_torrent` queue worker calls. This adapter
 //! therefore builds Go's exact `MessageParams` from the GraphQL input and runs
-//! the existing load → classify → retry-publish → persist kernel.
+//! the existing load → classify → persist kernel, which also queues a job for the
+//! torrents that failed or changed.
 //!
 //! Only the content-attachment-free subset is served: Go's core workflow with
 //! `local_search_enabled` and `apis_enabled` both explicitly off, which is what
@@ -825,28 +826,6 @@ mod tests {
                 "{unsupported:?}"
             );
         }
-    }
-
-    #[test]
-    fn retry_job_uses_go_params_with_the_resolved_workflow() {
-        let params = ProcessTorrentParams {
-            classify_mode: CLASSIFY_MODE_REMATCH,
-            classifier_workflow: String::new(),
-            classifier_flags: flags(&[("apis_enabled", false), ("local_search_enabled", false)]),
-            info_hashes: vec![id(HASH_A), id(HASH_B)],
-        };
-        let job =
-            go_retry_job(&params, &[HASH_B.to_owned(), HASH_B.to_owned()]).expect("retry job");
-        assert_eq!(job.queue, "process_torrent");
-        assert_eq!(job.max_retries, 2);
-        assert_eq!(
-            job.payload,
-            format!(
-                "{{\"ClassifyMode\":1,\"ClassifierWorkflow\":\"default\",\
-                 \"ClassifierFlags\":{{\"apis_enabled\":false,\"local_search_enabled\":false}},\
-                 \"InfoHashes\":[\"{HASH_B}\",\"{HASH_B}\"]}}"
-            )
-        );
     }
 
     /// Pins the invariant that makes `classification_params` exact: in the core
