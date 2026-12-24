@@ -10,7 +10,7 @@ use bitmagnet_dht::{Id20, ScrapeBloomFilter};
 use tokio::sync::mpsc;
 
 /// Fixed capacity of the production scraped-source handoff.
-pub const DHT_PERSIST_SOURCE_ROUTE_CAPACITY: usize = 1_000;
+pub(crate) const DHT_PERSIST_SOURCE_ROUTE_CAPACITY: usize = 1_000;
 
 /// One info hash, its supplying DHT node, and the exact BEP-33 filters.
 ///
