@@ -32,7 +32,7 @@ var updateDHTCrawlerDiscoveredNodesParity = flag.Bool(
 	"rewrite the Rust DHT crawler discovered-nodes parity fixture",
 )
 
-const crawlerDiscoveredNodesFixtureSHA256 = "ae6d867378a227284aa0cd93e9120d70afbec1c5e3b19a9f64e09edace4190e0"
+const crawlerDiscoveredNodesFixtureSHA256 = "095b4b6ff14a912149689192989c6f75fe528d38035859e345163229edb70024"
 
 var crawlerDiscoveredNodesFixtureIDs = [...]string{
 	"production_factory_defaults_and_source_lifecycle",

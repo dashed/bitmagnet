@@ -10,6 +10,8 @@ use std::time::Duration;
 use prometheus::Encoder as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
+use crate::accept::Connections;
+
 const METRICS_ADDR_ENV: &str = "BITMAGNET_METRICS_ADDR";
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 const REQUEST_BUFFER_SIZE: usize = 8 * 1024;
@@ -321,20 +323,15 @@ where
         timeouts,
     });
     tokio::spawn(async move {
+        let mut connections = Connections::new("metrics", listener);
         loop {
-            match listener.accept().await {
-                Ok((stream, _peer_addr)) => {
-                    let served = Arc::clone(&served);
-                    tokio::spawn(async move {
-                        if let Err(error) = serve_metrics_connection(stream, &served).await {
-                            tracing::warn!(%error, "failed to serve metrics connection");
-                        }
-                    });
+            let (stream, _peer_addr) = connections.next().await;
+            let served = Arc::clone(&served);
+            tokio::spawn(async move {
+                if let Err(error) = serve_metrics_connection(stream, &served).await {
+                    tracing::warn!(%error, "failed to serve metrics connection");
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "failed to accept metrics connection");
-                }
-            }
+            });
         }
     })
 }
@@ -797,6 +794,77 @@ mod tests {
 
             handle.abort();
             assert!(handle.await.unwrap_err().is_cancelled());
+        });
+    }
+
+    /// For a while the process has no file descriptor for a connection. The
+    /// listener warns once, and answers as soon as there is one again. In a
+    /// process of its own, with 64 descriptors.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_listener_outlasts_a_shortage_of_file_descriptors() {
+        const NAME: &str = "metrics::tests::the_listener_outlasts_a_shortage_of_file_descriptors";
+        const CHILD: &str = "BITMAGNET_TEST_SHORTAGE";
+        if std::env::var_os(CHILD).is_some() {
+            return answer_after_a_shortage();
+        }
+        let child = std::process::Command::new("sh")
+            .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().expect("the test has a path"))
+            .args([NAME, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("the test starts itself again");
+        let log = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "{log}");
+        assert_eq!(log.matches("failed to accept").count(), 1, "{log}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn answer_after_a_shortage() {
+        use std::io::Write as _;
+
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .init();
+        test_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("ephemeral listener binds");
+            let addr = listener
+                .local_addr()
+                .expect("bound listener has an address");
+            let _server = spawn_metrics_listener(
+                listener,
+                || async { Ok::<_, std::convert::Infallible>(Vec::new()) },
+                None,
+                TIMEOUTS,
+            );
+            // Without an `await`, so the listener has not run yet. The kernel
+            // keeps the connection for it.
+            let mut client = std::net::TcpStream::connect(addr).expect("the kernel connects");
+            client
+                .write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
+                .expect("the kernel takes the request");
+            let mut hoard = Vec::new();
+            while let Ok(file) = std::fs::File::open("/dev/null") {
+                hoard.push(file);
+            }
+            assert!(!hoard.is_empty() && hoard.len() < 64, "{}", hoard.len());
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(hoard);
+
+            client
+                .set_nonblocking(true)
+                .expect("the client has no blocking mode");
+            let mut client = tokio::net::TcpStream::from_std(client).expect("tokio takes it");
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
+                .await
+                .expect("the listener answers when it can again")
+                .expect("the response reads to its end");
+            assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
         });
     }
 

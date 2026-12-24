@@ -28,7 +28,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/metainfo_requester.jsonl"
 ));
-const FIXTURE_SHA256: &str = "e3b966631fcd035b721a6e505b2c368eb8c5c52f2e206c4465872f3d09ea0507";
+const FIXTURE_SHA256: &str = "6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2";
 const FIXTURE_BYTE_LENGTH: usize = 35_519;
 
 const IDS: [&str; 7] = [
@@ -845,7 +845,7 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
     for (key, digest) in [
         (
             "metainfo.ParseMetaInfoBytes",
-            "307f086f31502eeeaeca4329a0001972a488b929178ef3a2e9393810ead90240",
+            "e424ae2db7c96a222833c34a02cd79bfa4824f465ccd50d0671949b2f1039fca",
         ),
         (
             "requester.NewPeerExtensionBits",

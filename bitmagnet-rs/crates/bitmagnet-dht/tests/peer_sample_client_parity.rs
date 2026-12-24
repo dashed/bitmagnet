@@ -193,7 +193,7 @@ where
         self.calls += 1;
         self.destinations.push(destination);
         self.wires.push(datagram.to_vec());
-        let query = KrpcMessage::decode(datagram).expect("decode captured fixture query");
+        let query = KrpcMessage::decode_inbound(datagram).expect("decode captured fixture query");
         self.response.transaction_id = query.transaction_id;
         if self.transport_error.is_none() {
             assert_eq!(
@@ -554,7 +554,8 @@ fn assert_query(fixture: &Fixture, sender: &FixtureSender<ScriptedIssuer>, remot
         "{}",
         fixture.id
     );
-    let query = KrpcMessage::decode(&sender.wires[0]).expect("captured fixture query decodes");
+    let query =
+        KrpcMessage::decode_inbound(&sender.wires[0]).expect("captured fixture query decodes");
     assert_eq!(
         query.transaction_id.as_bytes(),
         transaction_id(&fixture.input.transaction_id_hex).as_bytes(),
@@ -1003,7 +1004,7 @@ where
         datagram: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
         self.calls += 1;
-        let query = KrpcMessage::decode(datagram).expect("decode captured query");
+        let query = KrpcMessage::decode_inbound(datagram).expect("decode captured query");
         let mut response = response_message(Some(self.response.clone()), None);
         response.transaction_id = query.transaction_id;
         assert_eq!(
@@ -1201,7 +1202,7 @@ where
         destination: SocketAddr,
         datagram: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
-        let query = KrpcMessage::decode(datagram).expect("decode captured query");
+        let query = KrpcMessage::decode_inbound(datagram).expect("decode captured query");
         if matches!(self.mode, TerminalMode::Close) {
             self.registry.close();
             return Box::pin(async { Ok(()) });
@@ -1320,7 +1321,7 @@ where
         destination: SocketAddr,
         datagram: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
-        let query = KrpcMessage::decode(datagram).expect("decode captured query");
+        let query = KrpcMessage::decode_inbound(datagram).expect("decode captured query");
         let mut response = response_message(Some(self.response.clone()), None);
         response.transaction_id = query.transaction_id;
         assert_eq!(
@@ -1386,7 +1387,7 @@ impl DatagramSender for CaptureReadySender {
         self.captured
             .lock()
             .unwrap()
-            .push(KrpcMessage::decode(datagram).expect("decode captured query"));
+            .push(KrpcMessage::decode_inbound(datagram).expect("decode captured query"));
         Box::pin(async { Ok(()) })
     }
 }

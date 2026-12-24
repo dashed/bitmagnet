@@ -12,8 +12,10 @@ Each compares the lines of its own kind. In CI, `start DIR` comes first and prin
 that make a job keep in DIR what it ran. `verdict` comes last and compares the job's whole section.
 
     campaigns.py ignored         lists the tests that a plain `cargo test` leaves out
-    campaigns.py everywhere DIR  each of them has to have passed in one of the jobs, whose list and
-                                 records are in DIR/JOB
+    campaigns.py everywhere DIR [BINARY...]
+                                 each of them has to have passed in one of the jobs, whose list and
+                                 records are in DIR/JOB, but for those of a BINARY, whose job was
+                                 skipped
 
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
 has no line, ran twice or gave no verdict. SPOCK, EVERYSTATE and LAKE name the binaries.
@@ -411,12 +413,19 @@ def ignored(workspace=SPEC.parents[3] / "bitmagnet-rs"):
             yield f"test {name}::{test}"
 
 
-def everywhere(directory):
+def everywhere(directory, skipped=()):
     """Prints the ignored tests that no job ran. Returns the exit code."""
     lists = list(directory.glob("*/ignored.txt"))
     if len(lists) != 1 or not (wanted := lists[0].read_text().splitlines()):
         print(f"NO VERDICT  {len(lists)} lists of ignored tests, or an empty one, in {directory}")
         return 2
+    for name in skipped:
+        tests = [test for test in wanted if test.startswith(f"test {name}::")]
+        print(f"SKIPPED     {name}: {len(tests)} tests, as nothing that they test has changed")
+        if not tests:
+            print(f"NO VERDICT  no ignored test is in {name}")
+            return 2
+        wanted = [test for test in wanted if test not in tests]
     twice = sorted({test for test in wanted if wanted.count(test) > 1})
     ended = {}
     for file in sorted(set(directory.glob("*/*.txt")) - set(lists)):
@@ -472,8 +481,8 @@ def main():
         start(sys.argv[2])
     elif command == "ignored" and len(sys.argv) == 2:
         print(*ignored(), sep="\n")
-    elif command == "everywhere" and len(sys.argv) == 3:
-        return everywhere(Path(sys.argv[2]))
+    elif command == "everywhere" and len(sys.argv) >= 3:
+        return everywhere(Path(sys.argv[2]), sys.argv[3:])
     elif command == "verdict" and kept:
         code = verdict(os.environ["GITHUB_JOB"], Path(kept))
         no_longer_expected()

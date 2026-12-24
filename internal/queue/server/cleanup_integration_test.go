@@ -17,6 +17,7 @@ func startCleanup(t *testing.T, srv *server) {
 	t.Helper()
 
 	srv.gcInterval = time.Millisecond
+	srv.cleanupLastSuccess = newCleanupLastSuccess()
 	srv.logger = zap.NewNop().Sugar()
 	ctx, cancel := context.WithCancel(context.Background())
 	ended := make(chan struct{})
