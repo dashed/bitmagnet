@@ -1,5 +1,5 @@
 module
-public import StageLedger.Proof.Books
+public import StageLedger.Proof.Office
 /-!
 # The books of a crawler stage show what became of each item
 
@@ -10,124 +10,11 @@ ends, without a panic and without an overflow, and that its result has the prope
 @[expose] public section
 
 open Aeneas Aeneas.Std Result WP
-open Bitmagnet.Stage
+open Bitmagnet.Stage Bitmagnet.Stage.Stage
 
 namespace bitmagnet_stage_ledger
 
-/-- Books, and the entries of the batches at work. A batch is named by its number: the first is 0. In the
-program each entry belongs to the task that works on the batch. -/
-structure Office where
-  ledger : Ledger
-  entries : List (Nat × Entry) := []
-  started : Nat := 0
-
-/-- A call of the crate. `done` is the only one that brings a number along. -/
-inductive Call where
-  | take
-  | start
-  | find (batch : Nat)
-  | handOn (batch : Nat) (how : HandedOn)
-  | done (batch : Nat) (items : U64)
-  | act (batch : Nat)
-  | hasActed (batch : Nat)
-  | finish (batch : Nat) (how : Ending)
-  | close
-
-/-- What happens to the stage of the specification at a call. -/
-def Call.step : Call → Step
-  | .take => .take
-  | .start => .start
-  | .find b => .find b
-  | .handOn b how => .handOn b how.isTaken
-  | .done b n => .done b n.val
-  | .act b => .act b
-  | .hasActed b => .hasActed b
-  | .finish b how => .finish b how.meant
-  | .close => .close
-
-namespace Office
-
-def put (o : Office) (b : Nat) (t : Ledger) (e : Entry) : Office :=
-  { o with ledger := t, entries := o.entries.map fun x => if x.1 = b then (b, e) else x }
-
-/-- Calls the Rust code. Nobody has an entry of a batch that never was or that has ended, since `end` takes
-it: then there is nothing to call, and the answer is `false`. -/
-def call (o : Office) : Call → Result (Bool × Office)
-  | .take => do
-    let (answer, t) ← o.ledger.take
-    ok (answer, { o with ledger := t })
-  | .start => do
-    let (entry, t) ← o.ledger.start
-    match entry with
-    | none => ok (false, { o with ledger := t })
-    | some e => ok (true, ⟨t, (o.started, e) :: o.entries, o.started + 1⟩)
-  | .find b => match o.entries.lookup b with
-    | none => ok (false, o)
-    | some e => do
-      let (t, e) ← o.ledger.find e
-      ok (true, o.put b t e)
-  | .handOn b how => match o.entries.lookup b with
-    | none => ok (false, o)
-    | some e => do
-      let (answer, t, e) ← o.ledger.hand_on e how
-      ok (answer, o.put b t e)
-  | .done b n => match o.entries.lookup b with
-    | none => ok (false, o)
-    | some e => do
-      let (answer, t, e) ← o.ledger.done e n
-      ok (answer, o.put b t e)
-  | .act b => match o.entries.lookup b with
-    | none => ok (false, o)
-    | some e => do
-      let e ← e.act
-      ok (true, o.put b o.ledger e)
-  | .hasActed b => match o.entries.lookup b with
-    | none => ok (false, o)
-    | some e => do
-      let e ← e.has_acted
-      ok (true, o.put b o.ledger e)
-  | .finish b how => match o.entries.lookup b with
-    | none => ok (false, o)
-    | some e => do
-      let t ← o.ledger.end e how
-      ok (true, { o with ledger := t, entries := o.entries.filter fun x => x.1 ≠ b })
-  | .close => do
-    let t ← o.ledger.close
-    ok (true, { o with ledger := t })
-
-def calls (o : Office) : List Call → Result (List Bool × Office)
-  | [] => ok ([], o)
-  | c :: rest => do
-    let (x, o) ← o.call c
-    let (xs, o) ← o.calls rest
-    ok (x :: xs, o)
-
-/-- The books and the entries are those of the stage `s`. -/
-structure Stands (limit : Nat) (o : Office) (s : Stage) : Prop where
-  shows : Shows limit o.ledger s
-  started : o.started = s.started
-  /-- Whoever has an entry has that of a batch at work, and each batch at work has one. -/
-  entries : ∀ b, match o.entries.lookup b, s.acts b with
-    | none, none => True
-    | some e, some a => Of e s b a
-    | _, _ => False
-
-variable {limit : Nat} {o : Office} {s : Stage}
-
-theorem Stands.at (h : Stands limit o s) (b : Nat) :
-    (o.entries.lookup b = none ∧ s.acts b = none) ∨
-      ∃ e a, o.entries.lookup b = some e ∧ s.acts b = some a ∧ Of e s b a := by
-  have := h.entries b
-  cases h1 : o.entries.lookup b <;> cases h2 : s.acts b <;> simp_all
-
-end Office
-
 open Office
-
-theorem call_spec {limit : Nat} {o : Office} {s : Stage} (h : Stands limit o s) (c : Call)
-    (room : s.size < U64.max) (room' : s.started < U64.max) :
-    o.call c ⦃ x => x.1 = (s.step limit c.step).1 ∧ Stands limit x.2 (s.step limit c.step).2 ⦄ := by
-  sorry
 
 theorem calls_spec {limit : Nat} : ∀ (cs : List Call) {o : Office} {s : Stage}, Stands limit o s →
     s.size + cs.length ≤ U64.max →
@@ -149,10 +36,10 @@ theorem calls_spec {limit : Nat} : ∀ (cs : List Call) {o : Office} {s : Stage}
 `u64` can count: none panics or overflows, each answers like the stage of the specification, and each number
 of the books is the true one (`Shows.counts`): how many items or results that stage has with that fate. -/
 theorem every_history (limit : U64) (cs : List Call) (h : cs.length ≤ U64.max) :
-    (do let t ← Ledger.new limit; Office.calls { ledger := t } cs) ⦃ x =>
+    (do let t ← Ledger.with_limit limit; Office.calls { ledger := t } cs) ⦃ x =>
       let r := Stage.run limit.val {} (cs.map Call.step)
       x.1 = r.1 ∧ x.2.ledger.counts.shown = r.2.numbers ∧ Stands limit.val x.2 r.2 ⦄ := by
-  apply spec_bind (new_spec limit)
+  apply spec_bind (with_limit_spec limit)
   intro t ht
   apply spec_mono (calls_spec cs (o := { ledger := t }) ⟨ht, rfl, fun b => by simp [Stage.acts]⟩ (by simpa [Stage.size] using h))
   rintro x ⟨h1, h2⟩
@@ -182,7 +69,18 @@ theorem starts_while_there_is_room (h : Shows limit t s) :
     t.start ⦃ x => x.1.isSome = true ↔ s.isClosed = false ∧ s.batches.length < limit ⦄ := by
   apply spec_mono (start_spec h)
   rintro ⟨x, t'⟩ ⟨_, h2⟩
-  by_cases hr : s.isClosed = true ∨ limit ≤ s.batches.length <;> cases x <;> simp_all [Stage.step]
+  by_cases hr : s.isClosed = true ∨ limit ≤ s.batches.length
+  · have hr' : ¬(s.isClosed = false ∧ s.batches.length < limit) := by
+      rintro ⟨a, b⟩; rcases hr with hr | hr
+      · simp [a] at hr
+      · omega
+    cases x with
+    | none => simpa using hr'
+    | some e => simp [step, hr] at h2
+  · have hr' : s.isClosed = false ∧ s.batches.length < limit := by simpa using hr
+    cases x with
+    | none => simp only [step, hr, ite_false] at h2; exact absurd h2.1 (by simp)
+    | some e => simpa using hr'
 
 /-- 3. When the last batch has ended after the end of the stage, all that it took is worked, given up,
 dropped, unsure or failed, and no result waits. -/

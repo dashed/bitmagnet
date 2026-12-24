@@ -6,7 +6,7 @@ public import StageLedger.Proof.Histories
 @[expose] public section
 
 open Aeneas Aeneas.Std Result WP
-open Bitmagnet.Stage
+open Bitmagnet.Stage Bitmagnet.Stage.Stage
 
 namespace bitmagnet_stage_ledger
 
@@ -42,8 +42,6 @@ structure Of (e : Entry) (s : Stage) (b : Nat) (acts : Bool) : Prop where
   items : e.items.val = s.items.count (.atWork b)
   waiting : e.waiting.val = s.results.count (.waiting b)
 
-open Bitmagnet.Stage.Stage
-
 variable {limit : Nat} {t : Ledger} {s : Stage} {e : Entry} {b : Nat} {a : Bool}
 
 /-- Each counter by itself, for `omega`. -/
@@ -71,10 +69,16 @@ def HandedOn.isTaken : HandedOn → Bool
   | .Taken => true
   | .Refused => false
 
-theorem new_spec (n : U64) : Ledger.new n ⦃ t => Shows n.val t {} ⦄ := by
-  unfold Ledger.new Counts.Insts.CoreDefaultDefault.default
-  simp only [bind_tc_ok, spec_ok]
-  exact ⟨Stage.sound_new _, rfl, rfl, rfl, rfl⟩
+theorem with_limit_spec (n : U64) : Ledger.with_limit n ⦃ t => Shows n.val t {} ⦄ := by
+  have zero : Counts.Insts.CoreDefaultDefault.default ⦃ c => c.shown = numbers {} ⦄ := by
+    unfold Counts.Insts.CoreDefaultDefault.default
+    refine (spec_ok _).2 ?_
+    rfl
+  unfold Ledger.with_limit
+  apply spec_bind zero
+  intro c hc
+  refine (spec_ok _).2 ?_
+  exact ⟨sound_new _, hc, rfl, rfl, rfl⟩
 
 theorem has_room_spec (h : Shows limit t s) :
     t.has_room ⦃ r => r = decide (¬(s.isClosed = true ∨ limit ≤ s.batches.length)) ⦄ := by
@@ -94,14 +98,14 @@ theorem take_spec (h : Shows limit t s) (room : s.size < U64.max) :
     step as ⟨i, hi⟩
     step as ⟨j, hj⟩
     refine ⟨by simp [step, hc'], hs, ?_, by simpa [step, hc'] using h.batches, h.limit,
-      by simp [step, hc', hc]⟩
+      by simp [step, hc']⟩
     rw [numbers_take hc', ← h.counts]
     simp [Counts.shown, hi, hj]
   · have hc' : s.isClosed = true := by rw [← h.closed, hc]
     simp only [ite_true]
     step as ⟨i, hi⟩
     refine ⟨by simp [step, hc'], hs, ?_, by simpa [step, hc'] using h.batches, h.limit,
-      by simp [step, hc', hc]⟩
+      by simp [step, hc']⟩
     rw [numbers_take_closed hc', ← h.counts]
     simp [Counts.shown, hi]
 
@@ -129,8 +133,8 @@ theorem start_spec (h : Shows limit t s) :
     · rw [numbers_start hr, ← h.counts]
       simp [Counts.shown, hi]
     · have := h.sound.noItems _ (acts_new h.sound)
-      simp only [step, hr, ite_false, items_of_new, this, ite_true]
-      simpa using c.2.1
+      simp only [step, hr, ite_false, items_of_new, this, ite_true, Nat.zero_add]
+      exact c.2.1
     · have := h.sound.noResults _ (acts_new h.sound)
       simp [step, hr, this]
 
@@ -153,7 +157,24 @@ theorem find_spec (h : Shows limit t s) (he : Of e s b a) (hb : s.acts b = some 
   · simp only [step, hb]
     rw [numbers_find, ← h.counts]
     simp [Counts.shown, hj, hk]
-  · simp [step, hb, List.count_cons, hi, hw]
+  · simp [step, hb, hi, hw]
+
+theorem act_spec (h : Shows limit t s) (he : Of e s b a) (hb : s.acts b = some a) :
+    e.act ⦃ x => Shows limit t (s.step limit (.act b)).2 ∧ Of x (s.step limit (.act b)).2 b true ⦄ := by
+  have hs := sound_step h.sound (.act b)
+  unfold Entry.act
+  refine (spec_ok _).2 ?_
+  simp only [step, hb] at hs ⊢
+  exact ⟨⟨hs, h.counts, by simpa using h.batches, h.limit, h.closed⟩, rfl, he.items, he.waiting⟩
+
+theorem has_acted_spec (h : Shows limit t s) (he : Of e s b a) (hb : s.acts b = some a) :
+    e.has_acted ⦃ x => Shows limit t (s.step limit (.hasActed b)).2 ∧
+      Of x (s.step limit (.hasActed b)).2 b false ⦄ := by
+  have hs := sound_step h.sound (.hasActed b)
+  unfold Entry.has_acted
+  refine (spec_ok _).2 ?_
+  simp only [step, hb] at hs ⊢
+  exact ⟨⟨hs, h.counts, by simpa using h.batches, h.limit, h.closed⟩, rfl, he.items, he.waiting⟩
 
 theorem hand_on_spec (h : Shows limit t s) (he : Of e s b a) (hb : s.acts b = some a) (how : HandedOn) :
     t.hand_on e how ⦃ x => x.1 = (s.step limit (.handOn b how.isTaken)).1 ∧
@@ -169,7 +190,7 @@ theorem hand_on_spec (h : Shows limit t s) (he : Of e s b a) (hb : s.acts b = so
   by_cases h0 : e.waiting = 0#u64
   · have hz : s.results.count (.waiting b) = 0 := by rw [← hw, h0]; rfl
     simp only [h0, ite_true, spec_ok, step, hb, hz]
-    exact ⟨rfl, h, he⟩
+    exact ⟨trivial, h, he⟩
   · have hz : ¬ s.results.count (.waiting b) = 0 := by rw [← hw]; intro h'; exact h0 (by scalar_tac)
     have hx (x : Found) (hx : x.isWaiting = false) := results_of_same (n := 1) hx (Nat.pos_of_ne_zero hz)
     simp only [h0, ite_false]
@@ -178,13 +199,11 @@ theorem hand_on_spec (h : Shows limit t s) (he : Of e s b a) (hb : s.acts b = so
     cases how <;> simp only [HandedOn.isTaken] at hs ⊢ <;> step as ⟨k, hk⟩ <;>
       refine ⟨by simp [step, hb, hz], ⟨hs, ?_, by simpa [step, hb, hz] using h.batches, h.limit,
         by simpa [step, hb, hz] using h.closed⟩, he.acts, by simpa [step, hb, hz] using he.items, ?_⟩
-    · simp only [step, hb, hz, ite_false]
-      rw [numbers_handOn true (Nat.pos_of_ne_zero hz), ← h.counts]
+    · rw [step_handOn hb hz, numbers_handOn true (Nat.pos_of_ne_zero hz), ← h.counts]
       simp [Counts.shown]; omega
     · simp only [step, hb, hz, ite_false, ite_true]
       rw [hx _ rfl]; omega
-    · simp only [step, hb, hz, ite_false]
-      rw [numbers_handOn false (Nat.pos_of_ne_zero hz), ← h.counts]
+    · rw [step_handOn hb hz, numbers_handOn false (Nat.pos_of_ne_zero hz), ← h.counts]
       simp [Counts.shown]; omega
     · simp only [step, hb, hz, ite_false]
       rw [hx _ rfl]; omega
@@ -204,7 +223,7 @@ theorem done_spec (h : Shows limit t s) (he : Of e s b a) (hb : s.acts b = some 
   by_cases h0 : s.items.count (.atWork b) < n.val
   · have : n > e.items := by scalar_tac
     simp only [this, ite_true, spec_ok, step, hb, h0]
-    exact ⟨rfl, h, he⟩
+    exact ⟨trivial, h, he⟩
   · have : ¬ n > e.items := by scalar_tac
     simp only [this, ite_false]
     step as ⟨i, hi⟩
@@ -230,6 +249,7 @@ theorem end_spec (h : Shows limit t s) (he : Of e s b a) (hb : s.acts b = some a
   have hle' := count_le_waiting s.results b
   have hn : s.numbers.atWork = s.items.countP Item.isAtWork := rfl
   have hn' : s.numbers.waiting = s.results.countP Found.isWaiting := rfl
+  have hd : s.numbers.actsDropped = s.actsDropped := rfl
   have hs := sound_step h.sound (.finish b how.meant)
   have hl := length_filter_batch h.sound hb
   have hp := h.batches

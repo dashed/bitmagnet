@@ -116,6 +116,11 @@ theorem numbers_done {b n : Nat} (hn : n ≤ s.items.count (.atWork b)) :
   simp [Item.isAtWork] at p m0 m1 m2 m3 m4 m5
   simp only [numbers, length_move, m0, m1, m2, m3, m4, m5, ← p, Nat.add_sub_cancel]
 
+theorem step_handOn {b : Nat} {a t : Bool} (hb : s.acts b = some a) (hz : ¬ s.results.count (.waiting b) = 0) :
+    s.step limit (.handOn b t) = (true, { s with
+      results := move (.waiting b) (if t then .handedOn else .refused) 1 s.results }) := by
+  simp only [step, hb, hz, ite_false]
+
 theorem numbers_handOn {b : Nat} (t : Bool) (hn : 1 ≤ s.results.count (.waiting b)) :
     ({ s with results := move (.waiting b) (if t then .handedOn else .refused) 1 s.results } : Stage).numbers
       = { s.numbers with
