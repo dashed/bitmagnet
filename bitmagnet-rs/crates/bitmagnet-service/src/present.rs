@@ -64,15 +64,10 @@ pub fn by_label(
     counts: &Aggregations,
     facet: TorrentContentFacet,
 ) -> Option<Vec<(Option<&str>, &AggregationItem)>> {
-    let has_unknown = match facet.fixed_values() {
-        Some(values) => values.iter().any(|(value, _)| *value == "null"),
-        // Someone can call a tag or a source "null".
-        None => facet == TorrentContentFacet::ReleaseYear,
-    };
     let values = counts.get(facet.key())?.items.iter();
     let mut values: Vec<_> = values
         .map(|(value, item)| {
-            let unknown = has_unknown && value == "null";
+            let unknown = value == "null" && !facet.has_names();
             ((!unknown).then_some(value.as_str()), item)
         })
         .collect();
