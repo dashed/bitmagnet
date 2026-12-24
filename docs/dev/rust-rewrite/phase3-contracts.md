@@ -464,6 +464,11 @@ mutators"), so the post-denorm shape is frozen here:
 
 ## 5. ⚠️ FULL write-shadow strategy (user decision #4) — DESIGN, NEEDS REVIEW
 
+> **Retired.** The live shadow of §5.2(a) and (b), the mirror and its consumer,
+> was built, retired and removed from the code. The offline replay
+> (`bitmagnet-writeset-replay`) took its place. §5.1, the comparison image of
+> §5.2(c), the read-only role of §5.4 and §5.6 still hold for the replay.
+
 Reads can be shadowed by re-answering and discarding; **writes cannot** — two
 consumers persisting the same job double-write the same rows (`06 R4`). The
 approved posture (decision #4) is the heavier **sustained dual-consume

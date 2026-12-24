@@ -2,13 +2,12 @@
 
 use std::time::Duration;
 
-use bitmagnet_db::PgPool;
 use bitmagnet_queue::{
     ensure_jobs_after_commit, fingerprint, new_queue_job, process_torrent_job,
     ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions, QueuePgError, QueueStore,
     PROCESS_TORRENT,
 };
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, PgPool};
 
 use super::caller::{job, Asks, Caller, Insert, Stop};
 use super::database::Database;
@@ -263,8 +262,8 @@ async fn a_job_that_puts_back_what_another_runs_adds_a_copy() {
 async fn add_waiting(pool: &PgPool, fingerprint: &str, due_in: &str) {
     sqlx::query(
         "INSERT INTO queue_jobs (fingerprint, queue, status, payload, run_after, \
-         archival_duration) \
-         VALUES ($1, 'process_torrent', 'retry', '{}', now() + $2::interval, '7 days')",
+         archival_duration, created_at) \
+         VALUES ($1, 'process_torrent', 'retry', '{}', now() + $2::interval, '7 days', now())",
     )
     .bind(fingerprint)
     .bind(due_in)
@@ -364,11 +363,14 @@ async fn a_transaction_that_asks_twice_adds_one_job() {
         ..ProcessTorrentParams::default()
     };
     let options = QueueJobOptions {
-        max_retries: 7,
         priority: 5,
         delay: Duration::from_secs(3600),
+        ..QueueJobOptions::default()
     };
-    let job = process_torrent_job(&params, options).unwrap();
+    let job = QueueJob {
+        max_retries: 7,
+        ..process_torrent_job(&params, options).unwrap()
+    };
     let mut transaction = database.pool.begin().await.unwrap();
     for _ in 0..2 {
         let jobs = [job.clone(), job.clone()];

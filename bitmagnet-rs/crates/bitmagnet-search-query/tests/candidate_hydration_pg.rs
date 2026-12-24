@@ -10,7 +10,8 @@
 //! ```
 
 use bitmagnet_search_query::{
-    search, search_candidates, Criteria, HydrateOptions, InfoHash, SearchBuildConfig, SearchOptions,
+    search, search_candidates, Criteria, HydrateOptions, InfoHash, Reader, SearchBuildConfig,
+    SearchOptions,
 };
 use sqlx::PgPool;
 
@@ -75,12 +76,13 @@ fn candidate_hydration_matches_established_path() {
                 max_files_data_bytes: Some(0),
             },
         ] {
-            let established = search(&pool, &options, &config, hydrate)
+            let established = search(Reader::without_limit(&pool), &options, &config, hydrate)
                 .await
                 .expect("execute established hydration path");
-            let candidate = search_candidates(&pool, &options, &config, hydrate)
-                .await
-                .expect("execute optimized candidate hydration path");
+            let candidate =
+                search_candidates(Reader::without_limit(&pool), &options, &config, hydrate)
+                    .await
+                    .expect("execute optimized candidate hydration path");
             results.push((established, candidate));
         }
 

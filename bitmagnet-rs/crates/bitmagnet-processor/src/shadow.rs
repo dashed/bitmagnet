@@ -1,4 +1,4 @@
-//! Non-locking live-row projection for the dark processor shadow.
+//! Non-locking live-row projection, which a write set is compared with.
 //!
 //! The reader uses plain `SELECT`s over the four live tables allowed by the
 //! frozen shadow-role contract. Missing torrents are represented explicitly so
@@ -52,7 +52,7 @@ pub async fn read_live_snapshot(
     Ok(snapshot)
 }
 
-pub(crate) async fn read_live_snapshot_in(
+async fn read_live_snapshot_in(
     connection: &mut PgConnection,
     info_hashes: &[String],
 ) -> Result<LiveSnapshot, ShadowReadError> {

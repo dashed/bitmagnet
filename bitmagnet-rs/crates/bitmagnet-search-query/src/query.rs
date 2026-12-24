@@ -20,13 +20,14 @@ use crate::facets::natural_cmp;
 use crate::order::{OrderDirection, TorrentContentOrderField};
 use crate::params::TorznabSearchParams;
 use crate::result::{derive_title, dht_seen_stats, SearchResultItem, TorrentSourceInfo};
+use bitmagnet_db::{ReadError, Reader};
 use bitmagnet_model::{
     Content, ContentType, FileType, FilesStatus, InfoHash, Torrent, TorrentContent,
 };
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveDateTime, SecondsFormat};
 use chrono::{Timelike, Utc};
 use serde::Deserialize;
-use sqlx::{postgres::PgRow, types::Json, PgPool, Row};
+use sqlx::{postgres::PgRow, types::Json, Row};
 use std::collections::BTreeMap;
 
 /// Controls optional, heavyweight result hydration.
@@ -50,6 +51,18 @@ pub enum SearchQueryError {
     /// A database / execution error.
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+    /// The time limit of the [`Reader`] was reached.
+    #[error("the search reached its time limit")]
+    TimedOut,
+}
+
+impl From<ReadError> for SearchQueryError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::TimedOut => Self::TimedOut,
+            ReadError::Database(error) => Self::Db(error),
+        }
+    }
 }
 
 /// A `SearchQueryError` result alias.
@@ -158,7 +171,7 @@ impl SearchQuery {
     }
 
     /// Execute and return the ordered info-hash list — the Q3 parity output.
-    pub async fn fetch_info_hashes(&self, _pool: &PgPool) -> Result<Vec<InfoHash>> {
+    pub async fn fetch_info_hashes(&self, reader: Reader<'_>) -> Result<Vec<InfoHash>> {
         // The builder binds every user-supplied string; only typed integers and
         // fixed SQL tokens are inlined, so the generated statement is audited.
         let mut query = sqlx::query(sqlx::AssertSqlSafe(self.sql()));
@@ -172,7 +185,7 @@ impl SearchQuery {
             };
         }
 
-        let rows = query.fetch_all(_pool).await?;
+        let rows = reader.fetch_all(query).await?;
         let mut info_hashes = Vec::with_capacity(rows.len());
         for row in rows {
             let raw: Vec<u8> = row.try_get("info_hash")?;
@@ -182,15 +195,15 @@ impl SearchQuery {
     }
 
     /// Execute and return fully-hydrated result rows for Lane T's XML.
-    pub async fn fetch(&self, pool: &PgPool) -> Result<Vec<SearchResultItem>> {
-        self.fetch_with(pool, HydrateOptions::default()).await
+    pub async fn fetch(&self, reader: Reader<'_>) -> Result<Vec<SearchResultItem>> {
+        self.fetch_with(reader, HydrateOptions::default()).await
     }
 
     /// Execute and return fully-hydrated result rows, optionally loading the
     /// heavyweight `torrents.files_data` blob in the id-keyed hydration pass.
     pub async fn fetch_with(
         &self,
-        pool: &PgPool,
+        reader: Reader<'_>,
         options: HydrateOptions,
     ) -> Result<Vec<SearchResultItem>> {
         // Query 1 — lean, ordered membership. NO hydration joins/subselects, so the
@@ -208,7 +221,7 @@ impl SearchQuery {
                 Bind::TextArray(value) => query.bind(value),
             };
         }
-        let ordered_rows = query.fetch_all(pool).await?;
+        let ordered_rows = reader.fetch_all(query).await?;
 
         let mut ordered: Vec<OrderedRow> = Vec::with_capacity(ordered_rows.len());
         for row in ordered_rows {
@@ -222,9 +235,8 @@ impl SearchQuery {
         // BY/LIMIT, so its (possibly parallel) plan cannot affect membership or order.
         let ids: Vec<String> = ordered.iter().map(|row| row.id.clone()).collect();
         let hydration_sql = hydration_by_id_sql(options);
-        let hydration_rows = sqlx::query(sqlx::AssertSqlSafe(hydration_sql))
-            .bind(&ids)
-            .fetch_all(pool)
+        let hydration_rows = reader
+            .fetch_all(sqlx::query(sqlx::AssertSqlSafe(hydration_sql)).bind(&ids))
             .await?;
         let mut hydration: std::collections::HashMap<String, Hydration> =
             std::collections::HashMap::with_capacity(hydration_rows.len());
@@ -237,9 +249,11 @@ impl SearchQuery {
             .iter()
             .map(|row| row.info_hash.as_slice().to_vec())
             .collect();
-        let source_rows = sqlx::query(sqlx::AssertSqlSafe(TORRENT_SOURCES_BY_INFO_HASH_SQL))
-            .bind(&info_hashes)
-            .fetch_all(pool)
+        let source_rows = reader
+            .fetch_all(
+                sqlx::query(sqlx::AssertSqlSafe(TORRENT_SOURCES_BY_INFO_HASH_SQL))
+                    .bind(&info_hashes),
+            )
             .await?;
         let mut sources_by_hash: std::collections::HashMap<InfoHash, Vec<TorrentSourceInfo>> =
             std::collections::HashMap::new();
@@ -273,9 +287,10 @@ impl SearchQuery {
                 });
         }
 
-        let tag_rows = sqlx::query(sqlx::AssertSqlSafe(TORRENT_TAGS_BY_INFO_HASH_SQL))
-            .bind(&info_hashes)
-            .fetch_all(pool)
+        let tag_rows = reader
+            .fetch_all(
+                sqlx::query(sqlx::AssertSqlSafe(TORRENT_TAGS_BY_INFO_HASH_SQL)).bind(&info_hashes),
+            )
             .await?;
         let mut tags_by_hash: std::collections::HashMap<InfoHash, Vec<String>> =
             std::collections::HashMap::new();
@@ -308,7 +323,7 @@ impl SearchQuery {
     /// not rely on PostgreSQL preserving CTE order.
     pub(crate) async fn fetch_candidates_with(
         &self,
-        pool: &PgPool,
+        reader: Reader<'_>,
         options: HydrateOptions,
     ) -> Result<Vec<SearchResultItem>> {
         let has_query_string_rank = self.query_string_rank_placeholder().is_some();
@@ -324,7 +339,7 @@ impl SearchQuery {
             };
         }
 
-        let rows = query.fetch_all(pool).await?;
+        let rows = reader.fetch_all(query).await?;
         let mut ordered = Vec::with_capacity(rows.len());
         let mut hydration = std::collections::HashMap::with_capacity(rows.len());
         let mut sources_by_hash = std::collections::HashMap::new();

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use axum::Router;
 use bitmagnet_db::{
     assert_goose_applied_head, read_goose_applied_head, DbError, GooseAppliedHead,
-    GooseHeadMismatch, PgPool,
+    GooseHeadMismatch, PgPool, Reader,
 };
 use bitmagnet_search_query::{SearchResultItem, TorznabSearchParams};
 use thiserror::Error;
@@ -25,7 +25,7 @@ impl SearchClient for PgSearchClient {
         params: TorznabSearchParams,
     ) -> Result<Vec<SearchResultItem>, SearchError> {
         let query = bitmagnet_search_query::build_query(&params)?;
-        Ok(query.fetch(&self.pool).await?)
+        Ok(query.fetch(Reader::without_limit(&self.pool)).await?)
     }
 }
 

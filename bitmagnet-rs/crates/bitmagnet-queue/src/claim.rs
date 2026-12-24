@@ -30,7 +30,7 @@ use crate::pg::{panic_message, parse_status, to_u32, ConsumeOutcome, DequeuedJob
 use crate::producer_pg::ensure_jobs_after_commit;
 use crate::{
     AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueJob, QueueJobStatus,
-    QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
+    QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
 
 mod held {
@@ -115,15 +115,8 @@ UPDATE queue_jobs SET status = 'failed', retries = $2, \
 ran_at = clock_timestamp(), error = $3 WHERE id = $1",
 };
 
-/// The runtime role of this queue has no `UPDATE` on `queue_jobs`, only these
-/// functions (migration 00029).
-const SETTLE_INGEST_SHADOW: SettleSql = SettleSql {
-    processed: "SELECT public.ingest_shadow_settle_processed($1, $2)",
-    retry: "SELECT public.ingest_shadow_settle_retry($1, $2, $3, $4)",
-    failed: "SELECT public.ingest_shadow_settle_failed($1, $2, $3)",
-};
-
-/// As [`SETTLE_INGEST_SHADOW`], for `process_torrent_batch` (migration 00030).
+/// For `process_torrent_batch`. Its runtime role has no `UPDATE` on
+/// `queue_jobs`, only these functions (migration 00030).
 const SETTLE_PROCESS_TORRENT_BATCH: SettleSql = SettleSql {
     processed: "SELECT public.process_torrent_batch_settle_processed($1::text, $2::bigint)",
     retry: "SELECT public.process_torrent_batch_settle_retry(\
@@ -159,10 +152,6 @@ impl<'a> Claim<'a> {
     /// Every difference between the queues is in this function.
     fn statements(self) -> (Query<'a, Postgres, PgArguments>, &'static SettleSql) {
         match self {
-            Self::Next(PROCESS_TORRENT_SHADOW) => (
-                sqlx::query("SELECT * FROM public.ingest_shadow_claim_job()"),
-                &SETTLE_INGEST_SHADOW,
-            ),
             Self::Next(PROCESS_TORRENT_BATCH) => (
                 sqlx::query("SELECT * FROM public.process_torrent_batch_claim_job()"),
                 &SETTLE_PROCESS_TORRENT_BATCH,
