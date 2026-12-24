@@ -205,5 +205,6 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
 
 - At most `u64::MAX` calls after `new`. A stage that takes a million items a second needs 584,000 years for that.
 - An entry goes back to the ledger that made it, and is not copied. Rust sees to the second: an `Entry` can't be
-  cloned or made elsewhere, and `end` takes it. In the crawler `Held` keeps an entry and its ledger together.
+  cloned or made elsewhere, and `end` takes it. In the crawler nobody outside `stage/books.rs` can
+  reach either of them, and there `Held` keeps the two together.
 - The crawler's loop, which calls all this, is not translated. `crawler_stages.spock` drives it.
