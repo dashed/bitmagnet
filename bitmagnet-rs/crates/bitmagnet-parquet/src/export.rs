@@ -294,24 +294,18 @@ mod tests {
             .collect()
     }
 
-    fn dir(tag: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("bmp-export-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
-
     #[test]
     fn base_sinks_produce_all_artifacts_and_count() {
-        let d = dir("base");
-        let mut s = Sinks::create(&d, SortMode::InMemory, false).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let d = temporary.path();
+        let mut s = Sinks::create(d, SortMode::InMemory, false).unwrap();
         s.push_torrent(
             "aa",
             Ok(files(&[("a.mkv", 10), ("b.mkv", 20), ("c.srt", 1)])),
         )
         .unwrap();
         s.push_torrent("bb", Ok(files(&[("d.avi", 5)]))).unwrap();
-        let stats = s.finish(&d).unwrap();
+        let stats = s.finish(d).unwrap();
         assert_eq!(stats.decode.torrents_ok, 2);
         assert_eq!(stats.fact_rows, 4);
         // distinct extensions: mkv, srt, avi
@@ -328,12 +322,13 @@ mod tests {
 
     #[test]
     fn decode_error_is_counted_not_fatal() {
-        let d = dir("err");
-        let mut s = Sinks::create(&d, SortMode::None, false).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let d = temporary.path();
+        let mut s = Sinks::create(d, SortMode::None, false).unwrap();
         s.push_torrent("aa", Ok(files(&[("a.mkv", 1)]))).unwrap();
         s.push_torrent("bb", bitmagnet_model::deserialize_files(b"garbage"))
             .unwrap();
-        let stats = s.finish(&d).unwrap();
+        let stats = s.finish(d).unwrap();
         assert_eq!(stats.decode.torrents_ok, 1);
         assert_eq!(stats.decode.decode_errors, 1);
         assert!(!stats.is_clean()); // V3 would FAIL — surfaced, not hidden
@@ -341,13 +336,14 @@ mod tests {
 
     #[test]
     fn delta_tombstones_changed_and_deleted() {
-        let d = dir("delta");
-        let mut s = Sinks::create(&d, SortMode::InMemory, true).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let d = temporary.path();
+        let mut s = Sinks::create(d, SortMode::InMemory, true).unwrap();
         // changed torrent: tombstone + fact rows
         s.push_torrent("aa", Ok(files(&[("a.mkv", 10)]))).unwrap();
         // deleted torrent: tombstone only, no fact rows
         s.push_deleted("bb").unwrap();
-        let stats = s.finish(&d).unwrap();
+        let stats = s.finish(d).unwrap();
         assert_eq!(stats.fact_rows, 1);
         assert_eq!(stats.tombstones, 2);
         assert!(d.join(artifact::TOMBSTONES).exists());
@@ -359,16 +355,17 @@ mod tests {
         use arrow::array::Array;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-        let d = dir("extsort");
-        let mut s = Sinks::create(&d, SortMode::External, false).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let d = temporary.path();
+        let mut s = Sinks::create(d, SortMode::External, false).unwrap();
         // Arrival order deliberately unsorted; includes a NULL-ext and a pad.
         s.push_torrent("aa", Ok(files(&[("z.srt", 5), ("a.mkv", 9), ("noext", 1)])))
             .unwrap();
         s.push_torrent("bb", Ok(files(&[("b.mkv", 3), (".pad/7", 7)])))
             .unwrap();
-        let stats = s.finish(&d).unwrap();
+        let stats = s.finish(d).unwrap();
         assert_eq!(stats.fact_rows, 5);
-        sort_on_disk(&d).unwrap();
+        sort_on_disk(d).unwrap();
 
         let f = std::fs::File::open(d.join(artifact::FACT)).unwrap();
         let reader = ParquetRecordBatchReaderBuilder::try_new(f).unwrap();
@@ -414,10 +411,11 @@ mod tests {
         // Tie the real blob serializer to the export path.
         let blob = serialize_files(&files(&[("x.mkv", 7)])).unwrap();
         let decoded = bitmagnet_model::deserialize_files(&blob);
-        let d = dir("blob");
-        let mut s = Sinks::create(&d, SortMode::None, false).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let d = temporary.path();
+        let mut s = Sinks::create(d, SortMode::None, false).unwrap();
         s.push_torrent("aa", decoded).unwrap();
-        let stats = s.finish(&d).unwrap();
+        let stats = s.finish(d).unwrap();
         assert_eq!(stats.fact_rows, 1);
     }
 }

@@ -233,8 +233,8 @@ mod tests {
 
     #[test]
     fn streaming_preserves_order_and_roundtrips() {
-        let dir = tempdir();
-        let p = dir.join("fact.parquet");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("fact.parquet");
         let mut w = FactWriter::create(&p, SortMode::None).unwrap();
         w.push(row("aa", 0, Some("mkv"), 5)).unwrap();
         w.push(row("aa", 1, None, 1)).unwrap();
@@ -245,8 +245,8 @@ mod tests {
 
     #[test]
     fn in_memory_sorts_by_ext_then_size_nulls_last() {
-        let dir = tempdir();
-        let p = dir.join("fact.parquet");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("fact.parquet");
         let mut w = FactWriter::create(&p, SortMode::InMemory).unwrap();
         w.push(row("aa", 0, None, 99)).unwrap();
         w.push(row("bb", 0, Some("mkv"), 9)).unwrap();
@@ -262,14 +262,5 @@ mod tests {
                 (None, 99), // NULL extension sorts last
             ]
         );
-    }
-
-    /// Minimal unique temp dir without pulling in the `tempfile` crate.
-    fn tempdir() -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        let uniq = format!("bmp-fact-{}-{:p}", std::process::id(), &p as *const _);
-        p.push(uniq);
-        std::fs::create_dir_all(&p).unwrap();
-        p
     }
 }

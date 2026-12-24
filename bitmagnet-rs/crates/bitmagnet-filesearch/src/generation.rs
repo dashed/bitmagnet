@@ -128,11 +128,27 @@ pub(crate) mod tests {
     use bitmagnet_parquet::publish::{Change, Finished};
     use bitmagnet_parquet::SortMode;
 
-    /// A tree with a base and an empty delta, both without torrents.
-    pub(crate) fn tree(name: &str) -> Layout {
-        let root = std::env::temp_dir().join(format!("filesearch-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let layout = Layout::new(root);
+    /// A tree that is deleted at the end of its test.
+    pub(crate) struct Tree {
+        layout: Layout,
+        _dir: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for Tree {
+        type Target = Layout;
+
+        fn deref(&self) -> &Layout {
+            &self.layout
+        }
+    }
+
+    /// It has a base and an empty delta, both without torrents.
+    pub(crate) fn tree() -> Tree {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Tree {
+            layout: Layout::new(dir.path()),
+            _dir: dir,
+        };
         let base = files(&layout, Kind::Base);
         layout.publish(Change::Rebuild { base, until: 1 }).unwrap();
         layout
@@ -152,7 +168,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_layers_are_in_order() {
-        let layout = tree("order");
+        let layout = tree();
         seal(&layout, 1, 150);
         let found = resolve(&layout).unwrap();
         let facts: Vec<&str> = found
@@ -185,7 +201,7 @@ pub(crate) mod tests {
 
     #[test]
     fn reload_finds_whatever_has_changed() {
-        let layout = tree("reload");
+        let layout = tree();
         let manager = GenerationManager::open(layout.clone()).unwrap();
         assert!(!manager.reload().unwrap().1);
         let delta = files(&layout, Kind::Delta);
@@ -210,7 +226,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_missing_or_damaged_segment_is_not_loaded() {
-        let layout = tree("damaged");
+        let layout = tree();
         let manager = GenerationManager::open(layout.clone()).unwrap();
         seal(&layout, 1, 150);
         let segment = layout.root().join("seg/v150");

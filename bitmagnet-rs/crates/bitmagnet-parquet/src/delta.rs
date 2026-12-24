@@ -102,9 +102,8 @@ mod tests {
 
     #[test]
     fn tombstone_dedups_and_counts() {
-        let dir = std::env::temp_dir().join(format!("bmp-tomb-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("tombstones.parquet");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("tombstones.parquet");
         let mut w = TombstoneWriter::create(&p).unwrap();
         w.add("aa").unwrap();
         w.add("bb").unwrap();

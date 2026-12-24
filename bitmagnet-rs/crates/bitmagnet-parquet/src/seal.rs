@@ -401,14 +401,6 @@ mod tests {
     use crate::fact::SortMode;
     use crate::generation::artifact;
     use std::fs;
-    use std::path::PathBuf;
-
-    fn tmp(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("bmp-seal-{}-{tag}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        p
-    }
 
     fn segments(tiers: &[u8]) -> Vec<SegmentEntry> {
         let entry = |(at, tier): (usize, &u8)| SegmentEntry {
@@ -625,7 +617,8 @@ mod tests {
     /// With both ways to merge: DuckDB's, and the small one in memory.
     #[test]
     fn a_merge_keeps_only_each_torrents_newest_layer() {
-        let root = tmp("fold-e2e");
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
         let base = write_fold_layer(
             &root.join("base"),
             &[

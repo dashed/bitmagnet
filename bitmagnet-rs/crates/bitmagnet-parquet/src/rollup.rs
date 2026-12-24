@@ -226,9 +226,8 @@ mod tests {
 
     #[test]
     fn agg_torrent_ext_collapses_per_torrent() {
-        let dir = std::env::temp_dir().join(format!("bmp-rollup-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("att.parquet");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("att.parquet");
         let mut w = AggTorrentExt::create(&p).unwrap();
         // torrent aa: two mkv + one srt => 2 agg rows
         w.push_torrent(

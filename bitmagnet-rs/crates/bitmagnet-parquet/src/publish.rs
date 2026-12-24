@@ -615,10 +615,26 @@ mod tests {
     use super::*;
     use crate::generation::{artifact, Damaged};
 
-    fn tree(name: &str) -> Layout {
-        let root = std::env::temp_dir().join(format!("publish-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        Layout::new(root)
+    /// A tree that is deleted at the end of its test.
+    struct Tree {
+        layout: Layout,
+        _dir: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for Tree {
+        type Target = Layout;
+
+        fn deref(&self) -> &Layout {
+            &self.layout
+        }
+    }
+
+    fn tree() -> Tree {
+        let dir = tempfile::tempdir().unwrap();
+        Tree {
+            layout: Layout::new(dir.path()),
+            _dir: dir,
+        }
     }
 
     fn write_files(kind: Kind, dir: &Path) {
@@ -669,8 +685,8 @@ mod tests {
     }
 
     /// As the version before this module left it: a base, and a delta with changes up to `mark`.
-    fn older_tree(name: &str, base: &str, delta: &str, mark: &str) -> Layout {
-        let layout = tree(name);
+    fn older_tree(base: &str, delta: &str, mark: &str) -> Tree {
+        let layout = tree();
         for (kind, name) in [(Kind::Base, base), (Kind::Delta, delta)] {
             unnamed(&layout, kind, name);
             std::os::unix::fs::symlink(name, layout.current_link(kind)).unwrap();
@@ -698,7 +714,7 @@ mod tests {
 
     #[test]
     fn the_tree_of_an_older_version_is_read_and_goes_on() {
-        let layout = older_tree("older", "v130", "v130-empty", "100");
+        let layout = older_tree("v130", "v130-empty", "100");
         let names = layout.begin().unwrap();
         assert_eq!((names.cut, names.shown), (100, 100));
         assert!(names.base.unwrap().ends_with("v130"));
@@ -721,7 +737,7 @@ mod tests {
     /// change in it.
     #[test]
     fn a_seal_replaces_an_older_delta_with_a_later_number() {
-        let layout = older_tree("later-number", "v130", "v190", "160");
+        let layout = older_tree("v130", "v190", "160");
         assert_eq!(layout.begin().unwrap().shown, 160);
         // It has not all that this segment has.
         let names = seal(&layout, 100, 180).unwrap();
@@ -729,7 +745,7 @@ mod tests {
         assert!(!names.delta.unwrap().ends_with("v190"));
 
         // A tree from before the mark: nothing says what the delta has.
-        let layout = older_tree("no-mark", "v130", "v190", "160");
+        let layout = older_tree("v130", "v190", "160");
         fs::remove_file(layout.delta_mark_path()).unwrap();
         assert_eq!(layout.begin().unwrap().shown, 100);
         assert_eq!(seal(&layout, 100, 180).unwrap().shown, 180);
@@ -737,14 +753,14 @@ mod tests {
 
     #[test]
     fn the_first_seal_needs_a_base() {
-        let layout = tree("no-base");
+        let layout = tree();
         assert!(message(seal(&layout, 0, 100)).contains("there is no base yet"));
         assert!(layout.begin().unwrap().segments().is_empty());
     }
 
     #[test]
     fn a_seal_moves_the_watermark_and_empties_an_older_delta() {
-        let layout = tree("seal");
+        let layout = tree();
         rebuild(&layout, 100).unwrap();
         let old = refresh(&layout, 150);
         assert_eq!((old.cut, old.shown), (100, 150));
@@ -764,7 +780,7 @@ mod tests {
 
     #[test]
     fn what_is_out_of_date_is_refused() {
-        let layout = tree("refused");
+        let layout = tree();
         rebuild(&layout, 100).unwrap();
         let names = seal(&layout, 100, 200).unwrap();
         assert!(message(seal(&layout, 100, 210)).contains("has sealed up to 200"));
@@ -786,7 +802,7 @@ mod tests {
     /// Threads in the place of processes: each opens the lock for itself.
     #[test]
     fn commands_that_publish_at_the_same_time_lose_nothing() {
-        let layout = tree("same-time");
+        let layout = tree();
         rebuild(&layout, 100).unwrap();
         for round in 0..8_i64 {
             let cut = 100 + 10 * round;
@@ -821,7 +837,7 @@ mod tests {
     /// A reader has no lock, so a command can move the names while it reads them.
     #[test]
     fn names_that_were_not_there_together_are_read_again() {
-        let layout = tree("torn");
+        let layout = tree();
         rebuild(&layout, 100).unwrap();
         let old = seal(&layout, 100, 110).unwrap();
         let new = seal(&layout, 110, 120).unwrap();
@@ -846,7 +862,7 @@ mod tests {
     /// A command that was killed can leave files under a number.
     #[test]
     fn a_number_that_is_taken_is_skipped() {
-        let layout = tree("taken");
+        let layout = tree();
         let taken = [
             (Kind::Base, "v100"),
             (Kind::Segment, "v110"),
@@ -881,7 +897,7 @@ mod tests {
     /// The versions in a manifest have to grow, and a seal takes one while others still write.
     #[test]
     fn a_seal_during_a_fold_a_merge_or_a_compaction_stays() {
-        let layout = tree("during");
+        let layout = tree();
         rebuild(&layout, 100).unwrap();
         for to in [110, 120, 130, 140] {
             seal(&layout, to - 10, to).unwrap();
@@ -909,7 +925,7 @@ mod tests {
 
     #[test]
     fn a_draft_must_be_whole_and_of_the_right_kind() {
-        let layout = tree("draft");
+        let layout = tree();
         let draft = layout.draft(Kind::Segment).unwrap();
         write_files(Kind::Segment, draft.dir());
         fs::remove_file(draft.dir().join(artifact::TOMBSTONES)).unwrap();
@@ -926,7 +942,7 @@ mod tests {
             let file = File::options().write(true).open(path).unwrap();
             file.set_len(file.metadata().unwrap().len() / 2).unwrap();
         };
-        let layout = tree("damaged");
+        let layout = tree();
         type Spoil<'a> = &'a dyn Fn(&Names);
         let damage: [(&str, Spoil<'_>); 5] = [
             ("fact.parquet", &|names: &Names| {
@@ -964,7 +980,7 @@ mod tests {
     /// These two are made from the manifest and PostgreSQL.
     #[test]
     fn a_damaged_delta_or_watermark_is_made_again() {
-        let layout = tree("made-again");
+        let layout = tree();
         rebuild(&layout, 100).unwrap();
         for spoiled in ["", "1", "\0\0\0", "99999999999"] {
             fs::write(layout.watermark_path(), spoiled).unwrap();
@@ -988,7 +1004,7 @@ mod tests {
 
     #[test]
     fn a_command_does_not_wait_for_ever() {
-        let layout = tree("patience");
+        let layout = tree();
         let turn = layout.take_turn().unwrap();
         let begin = Instant::now();
         let refused = layout.take_turn_within(Duration::from_millis(120));
@@ -1019,7 +1035,7 @@ mod tests {
     /// The newer ones were never named, and an older version called an empty delta that.
     #[test]
     fn prune_leaves_the_current_one_however_old_it_is() {
-        let layout = older_tree("prune-current", "v100", "v200-empty", "100");
+        let layout = older_tree("v100", "v200-empty", "100");
         for name in ["v300", "v400", "v500"] {
             unnamed(&layout, Kind::Base, name);
         }
@@ -1036,7 +1052,7 @@ mod tests {
 
     #[test]
     fn prune_leaves_what_has_a_name_or_a_reader_or_a_writer() {
-        let layout = tree("prune");
+        let layout = tree();
         for until in [100, 200, 300] {
             rebuild(&layout, until).unwrap();
         }

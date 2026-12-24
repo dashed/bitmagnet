@@ -330,10 +330,11 @@ impl<E: Engine + 'static> proto::file_search_service_server::FileSearchService
 mod tests {
     use super::*;
     use crate::engine::{FacetBucketRow, FileHitRow, InMemoryEngine, PreviewRows};
+    use crate::generation::tests::{tree, Tree};
     use crate::query::{CountQuery, FileQuery, Filters};
-    fn server(tag: &str) -> FileSearchServer<InMemoryEngine> {
-        let layout = crate::generation::tests::tree(tag);
-        let gens = Arc::new(GenerationManager::open(layout).unwrap());
+    fn server() -> (FileSearchServer<InMemoryEngine>, Tree) {
+        let layout = tree();
+        let gens = Arc::new(GenerationManager::open(layout.clone()).unwrap());
         let engine = Arc::new(InMemoryEngine::new(vec![
             FileHitRow {
                 info_hash: "aa".into(),
@@ -357,7 +358,8 @@ mod tests {
                 size: 1_500_000_000,
             },
         ]));
-        FileSearchServer::new(gens, engine, ServiceConfig::default())
+        let server = FileSearchServer::new(gens, engine, ServiceConfig::default());
+        (server, layout)
     }
 
     use proto::file_search_service_server::FileSearchService as _;
@@ -370,7 +372,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_files_collapsed_default() {
-        let s = server("collapse");
+        let (s, _tree) = server();
         let req = proto::SearchFilesRequest {
             filters: Some(proto::FileFilters {
                 extensions: vec!["mkv".into()],
@@ -399,7 +401,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_files_rows_overfetch_has_next() {
-        let s = server("rows");
+        let (s, _tree) = server();
         let req = proto::SearchFilesRequest {
             filters: Some(proto::FileFilters {
                 extensions: vec!["mkv".into()],
@@ -428,7 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn count_and_facets() {
-        let s = server("count");
+        let (s, _tree) = server();
         let c = s
             .count_files(Request::new(proto::CountFilesRequest {
                 filters: Some(proto::FileFilters {
@@ -456,7 +458,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_reports_versions() {
-        let s = server("health");
+        let (s, _tree) = server();
         let h = s
             .health_check(Request::new(proto::FileHealthCheckRequest {}))
             .await
@@ -558,8 +560,8 @@ mod tests {
         let probe = Duration::from_millis(80);
         let query_deadline = Duration::from_millis(600);
 
-        let layout = crate::generation::tests::tree("budget");
-        let gens = Arc::new(GenerationManager::open(layout).unwrap());
+        let layout = tree();
+        let gens = Arc::new(GenerationManager::open(layout.clone()).unwrap());
         let engine = Arc::new(BudgetSpyEngine {
             probe,
             seen: std::sync::Mutex::new(Vec::new()),
