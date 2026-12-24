@@ -1,0 +1,18 @@
+//! What becomes of the torrents that the crawler saves, on PostgreSQL.
+//!
+//! The crawler's part is the real [`DhtPersistTorrentWorker`] with its real
+//! writer, and the jobs are claimed and settled by the real [`QueueStore`]. Each
+//! test works in a copy of the database that `BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL`
+//! names, and reads what is left over connections of its own.
+//!
+//! [`DhtPersistTorrentWorker`]: bitmagnet_dht_crawler::DhtPersistTorrentWorker
+//! [`QueueStore`]: bitmagnet_queue::QueueStore
+
+mod cases;
+#[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
+#[allow(dead_code)] // Its other user needs more of it.
+mod commit_proxy;
+mod crawler;
+mod database;
+mod drive;
+mod worker;
