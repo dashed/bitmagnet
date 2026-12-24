@@ -15,6 +15,9 @@ use sqlx::postgres::types::Oid;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions as _, PgPool};
 
+#[path = "filter_pg/histories.rs"]
+mod histories;
+
 const DATABASE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
 const LENGTH: i64 = 25_000_091;
 
@@ -240,30 +243,6 @@ async fn a_failed_deletion_is_forgotten() {
         assert_eq!(there(&pool).await, [hash(1)]);
         let asked = [hash(1), hash(2), hash(3), hash(9)];
         assert_eq!(are_blocked(&pool, &asked).await, [hash(2), hash(3)]);
-    })
-    .await;
-}
-
-/// The manager that `delete_and_block` replaces keeps in memory what it could not
-/// delete. So does Go's.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL"]
-async fn known_limit_the_manager_deletes_later_what_failed() {
-    with_database("manager", |pool| async move {
-        refuse_a_deletion(&pool).await;
-        let manager = bitmagnet_blocking::BlockingManager::new(pool.clone());
-        manager.block(&[hash(1)], true).await.unwrap_err();
-
-        // No other torrent can be deleted while the database refuses this one.
-        manager.block(&[hash(2)], true).await.unwrap_err();
-        assert_eq!(there(&pool).await, [hash(1), hash(2), hash(3)]);
-
-        // Then all of them go, though only the last one was asked for.
-        sql(&pool, "DROP TRIGGER refuse ON torrents").await;
-        manager.block(&[hash(3)], true).await.expect("block");
-        assert_eq!(there(&pool).await, []);
-        let all = [hash(1), hash(2), hash(3)];
-        assert_eq!(are_blocked(&pool, &all).await, all);
     })
     .await;
 }

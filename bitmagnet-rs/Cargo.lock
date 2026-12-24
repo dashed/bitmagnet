@@ -878,10 +878,9 @@ name = "bitmagnet-blocking"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "bitmagnet-bloom",
  "bitmagnet-model",
- "chrono",
+ "ephyra",
  "futures",
  "reqwest",
  "serde_json",
@@ -1038,9 +1037,7 @@ name = "bitmagnet-dht-crawler-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "axum",
- "bitmagnet-blocking",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-dht",
@@ -1236,7 +1233,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bitmagnet-blocking",
- "bitmagnet-bloom",
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-common",

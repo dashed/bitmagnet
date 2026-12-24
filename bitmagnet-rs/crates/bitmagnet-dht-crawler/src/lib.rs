@@ -4,7 +4,7 @@
 //! This crate consumes typed DHT discovery products and makes database- and
 //! policy-dependent routing decisions. The core worker still receives injected
 //! collaborators, while this crate supplies concrete adapters for PostgreSQL
-//! triage lookup and the persistent blocking manager. A staged pipeline
+//! triage lookup and the blocked torrents. A staged pipeline
 //! supervisor owns the constructed crawler lifecycle. The separate
 //! `bitmagnet-dht-crawler-app` crate supplies secret-free CLI configuration,
 //! environment-only database loading, process supervision, health endpoints,
@@ -12,7 +12,7 @@
 //! admission remain deferred.
 
 mod app_config;
-mod blocking_manager_filter;
+mod blocked_torrents;
 mod downstream_composition;
 mod get_peers;
 mod info_hash_triage;
@@ -63,6 +63,7 @@ pub use app_config::{
     DhtCrawlerAppConfig, DhtCrawlerAppConfigError, DhtCrawlerAppProjection,
     DhtCrawlerObserveOnlyAppConfig,
 };
+pub use blocked_torrents::PgBlockedTorrents;
 pub use info_hash_triage::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,
     DhtInfoHashTriageWorkerExit, DhtTorrentTriageLookup,

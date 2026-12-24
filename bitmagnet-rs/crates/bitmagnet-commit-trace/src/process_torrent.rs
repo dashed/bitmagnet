@@ -116,10 +116,6 @@ pub enum RecordError {
     File(#[from] std::io::Error),
     #[error("the model has no words for this row: {why}: {row}")]
     Row { why: &'static str, row: String },
-    /// The worker can delete a torrent in a commit of its own, before it writes the rest, and
-    /// the model has one step for both. `delete_jobs.spock` covers deletions.
-    #[error("{label} was deleted, and deletions are not covered commit by commit")]
-    DeletionNotCovered { label: String },
     #[error("an earlier commit is not in the run, since the model has no words for it")]
     NotWhole,
     #[error("the worker's reply is not what the database shows: {0:?}")]
@@ -562,14 +558,10 @@ fn state(
         });
     }
     let present = present(image, torrents)?;
-    if let Some(label) = before.present.difference(&present).next() {
-        return Err(RecordError::DeletionNotCovered {
-            label: label.clone(),
-        });
-    }
+    let deleted: BTreeSet<&String> = before.present.difference(&present).collect();
     let mut persisted = BTreeSet::new();
     let mut misfiled = BTreeSet::new();
-    for torrent in torrents {
+    for torrent in torrents.iter().filter(|t| !deleted.contains(&t.label)) {
         // Filing it again as it was filed before writes a new row, with a new time.
         let filed = filed_under(image, torrent)?;
         if filed == before.filed[&torrent.label] {
@@ -587,8 +579,7 @@ fn state(
             "active".to_owned(),
             pairs(active.iter().map(|job| json!(job)).collect()),
         ),
-        // Said on every line, so that a torrent which should be gone and is not gets noticed.
-        ("deleted".to_owned(), json!([])),
+        ("deleted".to_owned(), json!(deleted)),
         ("failed".to_owned(), json!(failed)),
         ("misfiled".to_owned(), json!(misfiled)),
         ("persisted".to_owned(), json!(persisted)),
@@ -608,7 +599,7 @@ struct Effects {
     ended: Vec<(Job, bool)>,
     /// Rows that stay active after another failed run.
     put_off: Vec<Job>,
-    /// Whether it wrote to `torrent_contents`.
+    /// Whether it wrote to `torrent_contents`, or deleted a torrent.
     filed: bool,
     /// Whether it did anything else to a job.
     other: bool,
@@ -621,7 +612,8 @@ impl Effects {
         let mut jobs: BTreeMap<String, (Option<JobRow>, Option<JobRow>)> = BTreeMap::new();
         let mut order = Vec::new();
         for write in &commit.writes {
-            effects.filed |= write.relation == "torrent_contents";
+            effects.filed |= write.relation == "torrent_contents"
+                || (write.relation == "torrents" && write.new.is_none());
             if write.relation != "queue_jobs" {
                 continue;
             }

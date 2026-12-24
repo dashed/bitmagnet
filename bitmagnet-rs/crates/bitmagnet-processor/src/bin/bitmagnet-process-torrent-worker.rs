@@ -32,11 +32,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bitmagnet_blocking::BlockingManager as PersistentBlockingManager;
 use bitmagnet_classifier::core_config_digest;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
-    install_redacting_panic_hook, register_blocking_failure_metrics, register_progress_metrics,
+    install_redacting_panic_hook, register_already_blocked_metric, register_progress_metrics,
     register_put_back_metric, register_sole_metrics, register_tmdb_request_metrics,
     register_worker_metrics, CountingTransport, Materializer, ProcessTorrentWorker,
     ProcessTorrentWorkerConfig, SoleMetrics,
@@ -119,14 +118,14 @@ struct Args {
     #[arg(long, default_value_t = 600)]
     abstain_cooloff_seconds: u64,
     /// How long an in-flight job may run after SIGTERM before it is abandoned
-    /// (0 abandons it at once). Keep it, plus the blocking-manager flush,
-    /// under the pod's `terminationGracePeriodSeconds`.
+    /// (0 abandons it at once). Keep it under the pod's
+    /// `terminationGracePeriodSeconds`.
     #[arg(long, default_value_t = 20)]
     shutdown_grace_seconds: u64,
     /// What `/livez` allows beyond each wait's own bound (the claim's pool
-    /// acquire timeout, the job timeout, the idle sleep, the flush timeout)
-    /// for the claim and settle statements, which have no client-side bound.
-    /// It then answers 503 until the loop moves on.
+    /// acquire timeout, the job timeout, the idle sleep) for the claim and
+    /// settle statements, which have no client-side bound. It then answers 503
+    /// until the loop moves on.
     #[arg(long, default_value_t = 60)]
     liveness_slack_seconds: u64,
     /// Threads that classify one job's torrents. Jobs stay serial; only the
@@ -220,33 +219,24 @@ async fn run() -> Result<()> {
 
     let metrics = register_worker_metrics(bitmagnet_common::metrics::registry())
         .context("registering worker metrics")?;
-    let blocking_failures =
-        register_blocking_failure_metrics(bitmagnet_common::metrics::registry())
-            .context("registering blocking-failure metrics")?;
+    let already_blocked = register_already_blocked_metric(bitmagnet_common::metrics::registry())
+        .context("registering the metric of blocked torrents")?;
     let put_back = register_put_back_metric(bitmagnet_common::metrics::registry())
         .context("registering the put-back metric")?;
     let progress = register_progress_metrics(bitmagnet_common::metrics::registry())
         .context("registering worker progress metrics")?;
 
-    let blocking_manager = PersistentBlockingManager::new(pool.clone());
-    let config = worker_config(&args);
-    let flush_timeout = config.flush_timeout;
     let mut worker = ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),
         materializer(&args, &pool)?
             .with_classify_parallelism(classify_parallelism(&args)?)
             .context("starting the classify thread pool")?,
-        Arc::new(blocking_manager.clone()),
-        config,
+        worker_config(&args),
     )
     .with_metrics(metrics)
-    .with_blocking_failure_metrics(blocking_failures)
+    .with_already_blocked_metric(already_blocked)
     .with_put_back_metric(put_back)
-    .with_progress_metrics(progress)
-    .with_timed_blocking_flush(
-        Arc::new(blocking_manager.clone()),
-        blocking_manager.max_flush_wait(),
-    );
+    .with_progress_metrics(progress);
     if let Some(sole) = sole_metrics(&args, bitmagnet_common::metrics::registry())? {
         worker = worker.with_sole_metrics(sole);
     }
@@ -273,8 +263,6 @@ async fn run() -> Result<()> {
         job_timeout_seconds = args.job_timeout_seconds,
         shutdown_grace_seconds = args.shutdown_grace_seconds,
         liveness_slack_seconds = args.liveness_slack_seconds,
-        blocking_flush_interval_seconds = blocking_manager.max_flush_wait().as_secs(),
-        blocking_flush_timeout_seconds = flush_timeout.as_secs(),
         "starting persisting Rust process_torrent worker"
     );
     if let (true, Some(max_priority)) = (args.sole, args.organic_max_priority) {
@@ -283,14 +271,11 @@ async fn run() -> Result<()> {
             "--organic-max-priority has no effect with --sole: the queue's only consumer claims every priority"
         );
     }
-    // The flush runs before the pool closes. Its error reads `flushing blocked
-    // info hashes on shutdown`, which the rollback runbook searches for.
     worker
-        .run_then_flush(
-            bitmagnet_common::serve::shutdown_signal(),
-            &blocking_manager,
-        )
-        .await?;
+        .run_until(bitmagnet_common::serve::shutdown_signal())
+        .await;
+    // A worker that was killed leaves no such line.
+    tracing::info!("process_torrent worker stopped");
     Ok(())
 }
 

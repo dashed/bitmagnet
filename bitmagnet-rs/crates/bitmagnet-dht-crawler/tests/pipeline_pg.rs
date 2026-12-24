@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bitmagnet_blocking::BlockingFinalizeOutcome;
 use bitmagnet_db::{GooseHeadMismatch, PgPool, NEWEST_MIGRATION};
 use bitmagnet_dht::{DhtRuntimeExit, Id20};
 use bitmagnet_dht_crawler::{
@@ -228,14 +227,10 @@ async fn writer_graph_admits_the_newest_schema_and_drains_without_writes() {
     drop(handles);
 
     let exit = supervisor.run(ready(()), Duration::from_secs(10)).await;
-    let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime, blocking } = exit else {
+    let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime } = exit else {
         panic!("ready shutdown must win before any writer worker starts: {exit:?}");
     };
     assert!(matches!(runtime, Ok(DhtRuntimeExit::Shutdown)));
-    assert!(matches!(
-        blocking,
-        Ok(Ok(BlockingFinalizeOutcome::NothingPending))
-    ));
 
     let rebound = tokio::net::UdpSocket::bind(SocketAddr::V4(local_addr))
         .await

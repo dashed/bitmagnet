@@ -17,7 +17,6 @@
 
 use std::cmp::max;
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -233,8 +232,6 @@ struct Sides {
 struct Idle;
 
 impl QueueWork for Idle {
-    type FlushError = Infallible;
-
     fn claim(&self) -> Claim<'_> {
         Claim::Next(PROCESS_TORRENT_BATCH)
     }
@@ -250,8 +247,6 @@ const PACE: Pace = Pace {
     job_timeout: Duration::from_secs(1),
     // A batch may take half of it.
     stop_grace: Duration::from_secs(4),
-    flush_every: None,
-    flush_timeout: Duration::ZERO,
 };
 
 fn value(registry: &Registry, name: &str) -> f64 {

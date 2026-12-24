@@ -3,7 +3,7 @@
 //! PostgreSQL. `docs/dev/rust-rewrite/spec/drive-delete-worker.sh` starts it.
 //!
 //! What is real: `ProcessTorrentWorker::run_once` with its claim, loader,
-//! classifier, writer, retries and settle, and the persistent blocking manager.
+//! classifier, writer, retries and settle, and the filter of blocked torrents.
 //! What stands in: TMDB, which fails every request, and the driver decides
 //! which job is due, so that the worker takes the one that spock named.
 //!
@@ -12,10 +12,7 @@
 //! - It locks `torrent_hints`. The worker reads that table after it has taken
 //!   its snapshot of a job's torrents, so what is written then is news to it.
 //! - A trigger on the settle waits for a lock that the driver holds.
-//! - Two other triggers make a commit or a settle fail. A flush between two
-//!   jobs fails because the filter's table is gone for the moment.
-//!
-//! The driver calls the flush itself, as the worker's loop does when it is due.
+//! - Two other triggers make a commit or a settle fail.
 //!
 //! Every reply is read back from the database. The driver keeps no copy of the
 //! model's state. It remembers only what the database forgets: the changes and
@@ -28,8 +25,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use async_trait::async_trait;
-use bitmagnet_blocking::{BlockingFinalizeOutcome, BlockingFinalizer as _, BlockingManager};
-use bitmagnet_bloom::{StableBloomFilter, StableBloomGeometry};
+use bitmagnet_blocking::blocked;
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
 use bitmagnet_model::{Content, ContentType, InfoHash};
@@ -207,17 +203,12 @@ struct Drive {
     pool: PgPool,
     store: QueueStore,
     worker: Arc<ProcessTorrentWorker>,
-    manager: BlockingManager,
-    /// Each operation of the manager flushes what it has in memory.
-    flushes: bool,
     poll: Option<Poll>,
     /// Holds the lock that the settle waits for.
     barrier: PgConnection,
     /// Holds the lock on `torrent_hints` while the worker is at [`Stopped::Reading`],
     /// in the transaction that has the changes.
     reader: PgConnection,
-    /// The persisted filter after the last step that can write it.
-    filter: Option<StableBloomFilter>,
     /// How many jobs have to take the place of the one that is about to be settled:
     /// one for the torrents that were there, but no longer as the worker had read
     /// them, and one for those that failed.
@@ -230,24 +221,18 @@ struct Drive {
 }
 
 impl Drive {
-    /// `variant` says when the worker flushes, and what is broken on purpose.
+    /// `variant` says what is broken on purpose.
     async fn new(variant: &str, url: &str) -> Result<Self> {
-        let mut words = variant.split_whitespace();
-        let max_flush_wait = match words.next() {
-            Some("flush") => Duration::ZERO,
-            Some("buffer") => Duration::from_secs(86_400),
-            other => bail!("flush or buffer, not {other:?}"),
-        };
         // Puts back what the worker deletes, as that commits. Up to then the
         // torrent is gone, so the worker reports success.
-        let undoes = match words.next() {
-            None => "false",
-            Some("deletes-nothing") => "true",
+        let undoes = match variant {
+            "" => "false",
+            "deletes-nothing" => "true",
             // Go's rule, and the worker's before #47.
-            Some("needs-a-neighbour") => {
+            "needs-a-neighbour" => {
                 "NOT EXISTS (SELECT FROM torrent_contents WHERE xmin = pg_current_xact_id()::xid)"
             }
-            Some(other) => bail!("unknown variant {other}"),
+            other => bail!("unknown variant {other}"),
         };
         let options: PgConnectOptions = url.parse()?;
         let pool = PgPoolOptions::new()
@@ -288,19 +273,12 @@ impl Drive {
             .max_connections(4)
             .connect_with(options.clone().application_name(WORKER))
             .await?;
-        let manager = BlockingManager::with_max_flush_wait(worker_pool.clone(), max_flush_wait);
-        // A manager's first block always flushes.
-        manager
-            .block(&["ff".repeat(20).parse()?], true)
-            .await
-            .context("the first flush")?;
         let worker = ProcessTorrentWorker::new(
             QueueStore::new(worker_pool),
             Materializer::from_core_with_resolver(
                 Arc::new(Down),
                 tokio::runtime::Handle::current(),
             )?,
-            Arc::new(manager.clone()),
             ProcessTorrentWorkerConfig {
                 sole: true,
                 ..ProcessTorrentWorkerConfig::default()
@@ -312,12 +290,9 @@ impl Drive {
             store: QueueStore::new(pool.clone()),
             pool,
             worker: Arc::new(worker),
-            manager,
-            flushes: max_flush_wait.is_zero(),
             poll: None,
             barrier,
             reader: PgConnection::connect_with(&options).await?,
-            filter: None,
             new_jobs: 0,
             run: 0,
             changes: 0,
@@ -355,7 +330,6 @@ impl Drive {
             write_torrent(&mut *self.pool.acquire().await?, &self.hash(torrent), name).await?;
             mix /= kinds;
         }
-        self.filter = self.persisted_filter().await?;
         self.changes = 0;
         (self.failed_commits, self.failed_settles) = (0, 0);
         Ok(())
@@ -385,8 +359,6 @@ impl Drive {
                 self.change(torrent, args[1].as_str().context("a kind")?, stopped)
                     .await?
             }
-            ("flush", None) => self.flush().await?,
-            ("fail_to_flush", None) => self.fail_to_flush().await?,
             ("write", Some(Stopped::Reading)) => {
                 self.write().await?;
                 true
@@ -410,8 +382,8 @@ impl Drive {
             }
             ("fail_to_settle", Some(Stopped::Settling)) => self.fail_to_settle().await?,
             (
-                "enqueue" | "read_job" | "change" | "flush" | "fail_to_flush" | "write"
-                | "fail_to_write" | "settle" | "settle_and_requeue" | "fail_to_settle",
+                "enqueue" | "read_job" | "change" | "write" | "fail_to_write" | "settle"
+                | "settle_and_requeue" | "fail_to_settle",
                 _,
             ) => false,
             _ => return Ok("unsupported"),
@@ -526,31 +498,6 @@ impl Drive {
         Ok(true)
     }
 
-    async fn flush(&mut self) -> Result<bool> {
-        let flushed = self.manager.finalize().await?;
-        self.filter = self.persisted_filter().await?;
-        Ok(flushed != BlockingFinalizeOutcome::NothingPending)
-    }
-
-    async fn fail_to_flush(&mut self) -> Result<bool> {
-        if self.failed_commits >= FAILED_COMMITS {
-            return Ok(false);
-        }
-        let rename = "ALTER TABLE bloom_filters RENAME TO bloom_filters_away";
-        sqlx::raw_sql(rename).execute(&self.pool).await?;
-        let flushed = self.manager.finalize().await;
-        let rename = "ALTER TABLE bloom_filters_away RENAME TO bloom_filters";
-        sqlx::raw_sql(rename).execute(&self.pool).await?;
-        match flushed {
-            Ok(BlockingFinalizeOutcome::NothingPending) => Ok(false),
-            Ok(flushed) => bail!("the flush did not fail: {flushed:?}"),
-            Err(_) => {
-                self.failed_commits += 1;
-                Ok(true)
-            }
-        }
-    }
-
     /// Lets the worker go on, until it wants to settle or has given the job back.
     async fn write(&mut self) -> Result<()> {
         let read = self.read().await?;
@@ -560,7 +507,6 @@ impl Drive {
             usize::from(read.values().any(failed)) + usize::from(read.values().any(changed));
         execute(&mut self.reader, "COMMIT").await?;
         self.run_to_a_stop().await?;
-        self.filter = self.persisted_filter().await?;
         if self.stopped().await?.is_some() {
             return Ok(());
         }
@@ -693,18 +639,11 @@ impl Drive {
         let named = |hashes: Vec<String>| -> Result<BTreeSet<_>> {
             hashes.iter().map(|hash| self.torrent(hash)).collect()
         };
-        let (mut filter, mut buffer) = (BTreeSet::new(), BTreeSet::new());
-        for name in TORRENTS {
-            if self.is_filtered(name)? {
-                filter.insert(name);
-            } else if !self.flushes {
-                let hash: InfoHash = self.hash(name).parse()?;
-                if self.manager.filter(&[hash]).await?.is_empty() {
-                    buffer.insert(name);
-                }
-            }
-        }
-        let mut state = json!({
+        let hashes = TORRENTS.map(|name| self.hash(name).parse::<InfoHash>());
+        let hashes: Vec<InfoHash> = hashes.into_iter().collect::<Result<_, _>>()?;
+        let filter = blocked(&mut *self.pool.acquire().await?, &hashes).await?;
+        let filter = named(filter.iter().map(ToString::to_string).collect())?;
+        Ok(json!({
             "torrent": torrent,
             "jobs": active.into_iter().collect::<Vec<_>>(),
             "worker": match stopped {
@@ -722,11 +661,7 @@ impl Drive {
             "changes": self.changes,
             "failed_commits": self.failed_commits,
             "failed_settles": self.failed_settles,
-        });
-        if !self.flushes {
-            state["buffer"] = json!(buffer);
-        }
-        Ok(state)
+        }))
     }
 
     async fn jobs(&self) -> Result<Vec<Job>> {
@@ -775,24 +710,6 @@ impl Drive {
             .into_iter()
             .flat_map(|job| job.torrents.iter().map(|torrent| (*torrent).to_owned()))
             .collect())
-    }
-
-    /// Whether the persisted filter has the torrent's hash.
-    fn is_filtered(&self, torrent: &str) -> Result<bool> {
-        let hash: InfoHash = self.hash(torrent).parse()?;
-        Ok((self.filter.as_ref()).is_some_and(|filter| filter.test(hash.as_slice())))
-    }
-
-    async fn persisted_filter(&self) -> Result<Option<StableBloomFilter>> {
-        let bytes: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT lo_get(oid) FROM bloom_filters WHERE key = 'blocked_torrents'",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        let geometry = StableBloomGeometry::new(100_000_000, 2, 5, 49)?;
-        Ok(bytes
-            .map(|bytes| StableBloomFilter::from_bytes(&bytes, geometry))
-            .transpose()?)
     }
 }
 

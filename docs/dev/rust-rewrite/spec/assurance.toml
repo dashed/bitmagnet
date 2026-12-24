@@ -571,7 +571,7 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 id = "deletions"
 part = "Classification and deletion"
 promise = "A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read"
-owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/pg.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs"]
 spec = ["docs/dev/rust-rewrite/spec/delete_jobs.spock"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
@@ -585,7 +585,7 @@ priority = "P1"
 target = 4
 needs = ["[#47](https://github.com/dashed/bitmagnet/issues/47)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
 [guarantee.only_in]
-'DELETE FROM (public\.)?torrents\b' = ["bitmagnet-blocking/src/pg.rs", "bitmagnet-blocking/src/versions.rs"]
+'DELETE FROM (public\.)?torrents\b' = ["bitmagnet-blocking/src/filter.rs", "bitmagnet-blocking/src/versions.rs"]
 
 [[guarantee]]
 id = "fresh-classification"
@@ -612,22 +612,23 @@ needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issue
 id = "blocked-stays-blocked"
 part = "Classification and deletion"
 promise = "The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed"
-owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/pg.rs"]
-spec = ["docs/dev/rust-rewrite/spec/worker_loop/WorkerLoop.tla"]
-programs = ["bitmagnet-processor"]
-levels = [1]
-bypasses = "Go rewrites the whole filter."
-state = "The model shows that it does **not** hold today: a kill loses what is in memory (`known_limit_kill_loses_a_hash`)."
-bounds = "The filter forgets on purpose, so a hash can leave it again after some thousand others."
-missing = "The deletion and its entry in the filter in one transaction."
-change = "One function that deletes and blocks, and the lock on the filter in one place."
-technique = "Spock drives real workers that are killed, beside Go."
-accept = "`known_limit_kill_loses_a_hash` is gone from campaigns.txt."
-priority = "P0"
-target = 3
-needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#94](https://github.com/dashed/bitmagnet/pull/94)"]
+owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs", "bitmagnet-rs/crates/bitmagnet-bloom/src/partial.rs"]
+spec = ["docs/dev/rust-rewrite/spec/blocked_hashes.spock", "docs/dev/rust-rewrite/spec/deletion_locks.spock", "docs/dev/rust-rewrite/spec/shared_filter.spock", "docs/dev/rust-rewrite/spec/stable_filter.spock"]
+programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app", "bitmagnet-graphql"]
+levels = [1, 2, 3]
+state = "The transaction that deletes a torrent writes its hash to the filter as its last act. Nothing waits in memory."
+evidence = ["model blocked_hashes::*", "model deletion_locks::*", "model shared_filter::*", "driver shared_filter::*", "generated blocked_histories"]
+bypasses = "Go has a buffer of its own, and loses what is in it when it is killed."
+bounds = "The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes."
+missing = "For level 4, a deletion that a user asked for and one of the classifier are two statements. Whoever has the filter's lock can only write the filter and commit already."
+change = "One statement, whose parameter says who decided, see `deletions`."
+technique = "Types for the parameter."
+accept = "`DELETE FROM torrents` is left in one file."
+priority = "P1"
+target = 4
+needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
 [guarantee.only_in]
-'lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters' = ["bitmagnet-blocking/src/pg.rs"]
+'lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters' = ["bitmagnet-blocking/src/filter.rs"]
 
 [[guarantee]]
 id = "filter-cells"
@@ -643,7 +644,7 @@ accept = "The harnesses run in CI, and a wrong mask, a wrong shift and a decreme
 priority = "P0"
 target = 5
 [guarantee.only_in]
-'StableBloomFilter::(new|from_bytes|read_from)\(' = ["bitmagnet-blocking/src/pg.rs", "bitmagnet-dht/src/dht_info_hash_deduper.rs"]
+'StableBloomFilter::(new|from_bytes|read_from)\(' = ["bitmagnet-blocking/src/filter.rs", "bitmagnet-dht/src/dht_info_hash_deduper.rs"]
 
 [[guarantee]]
 id = "parsers"

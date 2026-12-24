@@ -5,7 +5,7 @@
 // (bitmagnet-processor worker.rs).
 //
 // What a job writes is not in here: see sole_settlement.spock and batch_queue.spock. The order of
-// the timed flush, the exclusion list and the last flush is in worker_loop/WorkerLoop.tla.
+// the exclusion list is in worker_loop/WorkerLoop.tla.
 
 type Job;
 

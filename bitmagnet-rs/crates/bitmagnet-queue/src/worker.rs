@@ -1,6 +1,6 @@
 //! The loop of a worker that takes jobs from `queue_jobs`, one at a time.
 //!
-//! [`work`] decides when to claim, wait, flush, clean up and stop. A queue decides which
+//! [`work`] decides when to claim, wait, clean up and stop. A queue decides which
 //! job it takes, what a job does and what is worth a log line ([`QueueWork`]).
 //! It cannot change what follows here, whatever it answers:
 //!
@@ -12,16 +12,14 @@
 //!   database error ends the loop.
 //! - **A stop that ends.** After a stop a job has [`Pace::stop_grace`] left, for
 //!   its handler and its settle. Then it is dropped, and the claim rolls back.
-//! - **No flush beside a job.** A timed flush runs between jobs or during a
-//!   pause. After a stop only the last flush starts.
-//! - **No cleanup beside a job either**, if this worker has the [`Cleanup`] of
+//! - **No cleanup beside a job**, if this worker has the [`Cleanup`] of
 //!   finished jobs. A batch that is due runs before the next poll, or during a
 //!   pause, so it needs neither a job nor the lack of one. The worker polls
 //!   between two batches. A stop drops a batch, which PostgreSQL rolls back.
 //!
-//! So a stop takes at most the longer of the grace and [`Pace::flush_timeout`],
-//! for a timed flush that was running, and then the last flush, which has the
-//! same timeout.
+//! So a stop takes no longer than the grace. A queue keeps nothing in memory that has
+//! to be written at the end: what a job does is in its own transactions. So a process
+//! that is killed loses no more than one that is stopped.
 //!
 //! `docs/dev/rust-rewrite/spec/queue_worker.spock` is the model of this, and
 //! `spock test` drives the real programs through it. The cleanup is in
@@ -42,9 +40,6 @@ use crate::{AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, Que
 
 /// What a queue supplies. [`work`] calls these one at a time, never two at once.
 pub trait QueueWork: Sync {
-    /// Why a flush failed; `Infallible` for a queue that has nothing to flush.
-    type FlushError: std::error::Error + Send + 'static;
-
     /// The job to take next.
     fn claim(&self) -> Claim<'_>;
 
@@ -66,24 +61,10 @@ pub trait QueueWork: Sync {
         Refused::NotRemembered
     }
 
-    /// Writes out what the jobs left in memory, if there is anything.
-    ///
-    /// It is called every [`Pace::flush_every`], and once more after a stop.
-    /// It never runs beside a job. So a flush that falls due during a job waits
-    /// until the job has ended, which can take the whole job timeout and the
-    /// settle, and then runs before the next claim. The next one is due a period
-    /// after it has ended, so flushes that were missed are not made up for.
-    ///
-    /// The loop drops it after [`Pace::flush_timeout`]. It must be safe to call
-    /// again after that, and after an error.
-    fn flush(&self, _when: Flush) -> impl Future<Output = Result<(), Self::FlushError>> + Send {
-        std::future::ready(Ok(()))
-    }
-
     /// What the loop does, for logs, metrics and health checks. Nothing that this
     /// does changes the loop. The loop itself logs and counts database errors and
     /// dropped jobs.
-    fn seen(&self, _event: Event<'_, Self::FlushError>) {}
+    fn seen(&self, _event: Event<'_>) {}
 }
 
 /// Whether the queue skips a job that it refused.
@@ -95,28 +76,9 @@ pub enum Refused {
     NotRemembered,
 }
 
-/// Why a flush runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Flush {
-    /// [`Pace::flush_every`] is over.
-    Timed,
-    /// The worker stops.
-    Last,
-}
-
-/// A flush that did not end well.
-#[derive(Debug, thiserror::Error)]
-pub enum FlushFailure<E: std::error::Error + 'static> {
-    #[error(transparent)]
-    Failed(E),
-    /// It took longer than [`Pace::flush_timeout`], and was dropped.
-    #[error("flush timed out after {0:?}")]
-    TimedOut(Duration),
-}
-
 /// A step of the loop.
 #[derive(Debug)]
-pub enum Event<'a, E: std::error::Error + 'static> {
+pub enum Event<'a> {
     /// It polls. The pool's acquire timeout bounds the wait for a connection.
     /// Nothing bounds the claim itself, but for its lock timeout.
     Polls,
@@ -127,13 +89,9 @@ pub enum Event<'a, E: std::error::Error + 'static> {
     Polled(&'a Result<AdmittedConsumeOutcome, QueuePgError>),
     /// It pauses until then.
     Pauses { until: Instant },
-    /// It flushes, for [`Pace::flush_timeout`] at most.
-    Flushes,
     /// It deletes a batch of finished jobs, for half of [`Pace::stop_grace`] at
     /// most, or a second if that is longer.
     CleansUp,
-    /// A timed flush failed. [`Stopped`] has the error of the last one.
-    TimedFlushFailed(&'a FlushFailure<E>),
 }
 
 /// For a worker that is stopped without a grace: a batch needs some time.
@@ -151,11 +109,6 @@ pub struct Pace {
     pub job_timeout: Duration,
     /// How long a job may go on after a stop.
     pub stop_grace: Duration,
-    /// How long after the last timed flush the next one is due. `None` leaves
-    /// only the flush after a stop.
-    pub flush_every: Option<Duration>,
-    /// How long a flush may take.
-    pub flush_timeout: Duration,
 }
 
 /// What the loop counts, for one queue.
@@ -197,18 +150,9 @@ impl WorkerCounts {
     }
 }
 
-/// How the loop ended, after a stop.
-#[must_use = "the last flush may have failed"]
-#[derive(Debug)]
-pub struct Stopped<E: std::error::Error + 'static> {
-    /// The job that was dropped when the grace was over.
-    pub dropped: Option<String>,
-    /// How the last flush went.
-    pub flushed: Result<(), FlushFailure<E>>,
-}
-
 /// Takes jobs until `stop` resolves, as the module's documentation says. With
-/// `cleanup` it also deletes the finished jobs of all queues.
+/// `cleanup` it also deletes the finished jobs of all queues. The answer is the job
+/// that was dropped when the grace was over, if one was.
 pub async fn work<Q: QueueWork>(
     pool: &PgPool,
     queue: &Q,
@@ -216,7 +160,7 @@ pub async fn work<Q: QueueWork>(
     counts: &WorkerCounts,
     cleanup: Option<&Cleanup>,
     stop: impl Future<Output = ()>,
-) -> Stopped<Q::FlushError> {
+) -> Option<String> {
     let mut stop = Stop {
         order: pin!(stop),
         given: false,
@@ -226,13 +170,11 @@ pub async fn work<Q: QueueWork>(
         queue,
         pace,
         counts,
-        flush_at: pace.flush_every.map(|every| Instant::now() + every),
         sweeper: cleanup.map(Sweeper::new),
         rng: fastrand::Rng::new(),
     };
     let mut dropped = None;
     while !stop.is_given() {
-        worker.flush_if_due().await;
         worker.clean_up_if_due(&mut stop).await;
         match worker.turn(&mut stop).await {
             Turn::GoOn => tokio::task::yield_now().await,
@@ -241,10 +183,7 @@ pub async fn work<Q: QueueWork>(
             Turn::Dropped { job_id } => dropped = Some(job_id),
         }
     }
-    Stopped {
-        dropped,
-        flushed: worker.flush(Flush::Last).await,
-    }
+    dropped
 }
 
 /// The order to stop. Once given it stays given, and it can be asked for again.
@@ -271,8 +210,6 @@ struct Worker<'a, Q> {
     queue: &'a Q,
     pace: &'a Pace,
     counts: &'a WorkerCounts,
-    /// When the next timed flush is due.
-    flush_at: Option<Instant>,
     /// Only the worker that cleans up has one.
     sweeper: Option<Sweeper<'a>>,
     rng: fastrand::Rng,
@@ -362,8 +299,8 @@ impl<Q: QueueWork> Worker<'_, Q> {
         Turn::Dropped { job_id }
     }
 
-    /// Waits for the next poll or a stop. A flush or a cleanup that falls due does
-    /// not move the poll, unless it takes longer than the rest of the pause.
+    /// Waits for the next poll or a stop. A cleanup that falls due does not move the
+    /// poll, unless it takes longer than the rest of the pause.
     async fn pause<S: Future<Output = ()>>(&mut self, stop: &mut Stop<'_, S>) {
         let until = Instant::now()
             + jittered(
@@ -377,7 +314,6 @@ impl<Q: QueueWork> Worker<'_, Q> {
                 biased;
                 () = stop.given() => return,
                 () = tokio::time::sleep_until(until) => return,
-                () = sleep_until_some(self.flush_at) => self.flush_if_due().await,
                 () = sleep_until_some(self.sweeper.as_ref().map(Sweeper::due)) => {
                     self.clean_up_if_due(stop).await;
                 }
@@ -386,19 +322,6 @@ impl<Q: QueueWork> Worker<'_, Q> {
                 until: until.max(Instant::now()),
             });
         }
-    }
-
-    async fn flush_if_due(&mut self) {
-        let (Some(every), Some(at)) = (self.pace.flush_every, self.flush_at) else {
-            return;
-        };
-        if Instant::now() < at {
-            return;
-        }
-        if let Err(failure) = self.flush(Flush::Timed).await {
-            self.queue.seen(Event::TimedFlushFailed(&failure));
-        }
-        self.flush_at = Some(Instant::now() + every);
     }
 
     /// Deletes one batch. A connection that never answers holds up the jobs for
@@ -419,15 +342,6 @@ impl<Q: QueueWork> Worker<'_, Q> {
             () = stop.given() => {}
             () = sweeper.batch(self.pool, limit) => {}
         }
-    }
-
-    async fn flush(&self, when: Flush) -> Result<(), FlushFailure<Q::FlushError>> {
-        let limit = self.pace.flush_timeout;
-        self.queue.seen(Event::Flushes);
-        tokio::time::timeout(limit, self.queue.flush(when))
-            .await
-            .map_err(|_| FlushFailure::TimedOut(limit))?
-            .map_err(FlushFailure::Failed)
     }
 }
 
@@ -454,38 +368,15 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    #[derive(Debug, thiserror::Error)]
-    #[error("the flush failed")]
-    struct Broken;
-
     /// A queue whose every poll fails, as no server listens on its address. It
-    /// writes down when each step began.
+    /// writes down when each poll began.
     #[derive(Default)]
     struct Unreachable {
-        steps: Mutex<Vec<(&'static str, Instant)>>,
-        /// How long a flush takes. It then fails.
-        flush_takes: Option<Duration>,
-    }
-
-    impl Unreachable {
-        fn note(&self, step: &'static str) {
-            self.steps.lock().unwrap().push((step, Instant::now()));
-        }
-
-        fn times(&self, step: &str) -> Vec<Instant> {
-            let steps = self.steps.lock().unwrap();
-            let times = steps.iter().filter(|(name, _)| *name == step);
-            times.map(|(_, at)| *at).collect()
-        }
-
-        fn last(&self) -> &'static str {
-            self.steps.lock().unwrap().last().expect("a step").0
-        }
+        polls: Mutex<Vec<Instant>>,
+        pauses: tokio::sync::Notify,
     }
 
     impl QueueWork for Unreachable {
-        type FlushError = Broken;
-
         fn claim(&self) -> Claim<'_> {
             Claim::Next("unreachable")
         }
@@ -494,24 +385,10 @@ mod tests {
             unreachable!("there is no job")
         }
 
-        async fn flush(&self, when: Flush) -> Result<(), Broken> {
-            self.note(match when {
-                Flush::Timed => "timed flush",
-                Flush::Last => "last flush",
-            });
-            if let Some(takes) = self.flush_takes {
-                tokio::time::sleep(takes).await;
-                self.note("flush ends");
-                return Err(Broken);
-            }
-            Ok(())
-        }
-
-        fn seen(&self, event: Event<'_, Broken>) {
+        fn seen(&self, event: Event<'_>) {
             match event {
-                Event::Polls => self.note("poll"),
-                Event::TimedFlushFailed(FlushFailure::Failed(Broken)) => self.note("failed"),
-                Event::TimedFlushFailed(FlushFailure::TimedOut(_)) => self.note("timed out"),
+                Event::Polls => self.polls.lock().unwrap().push(Instant::now()),
+                Event::Pauses { .. } => self.pauses.notify_one(),
                 _ => {}
             }
         }
@@ -522,8 +399,6 @@ mod tests {
         check_jitter: Duration::ZERO,
         job_timeout: Duration::from_secs(1),
         stop_grace: Duration::from_secs(1),
-        flush_every: None,
-        flush_timeout: Duration::from_secs(5),
     };
 
     /// Runs the loop until `stop`; also the errors that it counted.
@@ -531,17 +406,17 @@ mod tests {
         queue: &Unreachable,
         pace: Pace,
         stop: impl Future<Output = ()>,
-    ) -> (Stopped<Broken>, u64) {
+    ) -> (Option<String>, u64) {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(Duration::from_millis(1))
             .connect_lazy("postgres://postgres@127.0.0.1:1/unreachable")
             .expect("lazy pool");
         let counts = WorkerCounts::register(&Registry::new(), "unreachable").unwrap();
         let looped = work(&pool, queue, &pace, &counts, None, stop);
-        let stopped = tokio::time::timeout(Duration::from_secs(20), looped)
+        let dropped = tokio::time::timeout(Duration::from_secs(20), looped)
             .await
             .expect("a stop ends the loop");
-        (stopped, counts.database_errors.get())
+        (dropped, counts.database_errors.get())
     }
 
     async fn after(millis: u64) {
@@ -557,9 +432,8 @@ mod tests {
             check_interval: interval,
             ..PACE
         };
-        let (stopped, errors) = run(&queue, pace, after(900)).await;
-        assert!(stopped.flushed.is_ok());
-        let polls = queue.times("poll");
+        let (_, errors) = run(&queue, pace, after(900)).await;
+        let polls = queue.polls.lock().unwrap();
         assert!((2..=5).contains(&polls.len()), "{} polls", polls.len());
         for pair in polls.windows(2) {
             assert!(pair[1] - pair[0] >= interval, "{:?}", pair[1] - pair[0]);
@@ -567,77 +441,14 @@ mod tests {
         assert_eq!(errors, polls.len() as u64);
     }
 
-    /// Flushes run on during a pause, and neither move the poll nor spin.
+    /// A stop does not wait for the next poll.
     #[tokio::test]
-    async fn flushes_run_during_a_pause_without_a_poll() {
+    async fn a_stop_ends_a_pause() {
         let queue = Unreachable::default();
-        let pace = Pace {
-            flush_every: Some(Duration::from_millis(50)),
-            ..PACE
-        };
-        let (_, errors) = run(&queue, pace, after(600)).await;
-        assert_eq!(errors, 1);
-        let flushes = queue.times("timed flush").len();
-        assert!((3..=12).contains(&flushes), "{flushes} flushes");
-        assert_eq!(queue.times("last flush").len(), 1);
-        assert_eq!(queue.last(), "last flush");
-    }
-
-    /// A stop does not cut a timed flush short, and then only the last one runs.
-    #[tokio::test]
-    async fn a_stop_waits_for_the_flush_that_runs() {
-        let queue = Unreachable {
-            flush_takes: Some(Duration::from_millis(300)),
-            ..Unreachable::default()
-        };
-        let pace = Pace {
-            flush_every: Some(Duration::from_millis(50)),
-            ..PACE
-        };
-        let (stopped, _) = run(&queue, pace, async {
-            while queue.times("timed flush").is_empty() {
-                after(5).await;
-            }
-        })
-        .await;
-        assert!(matches!(stopped.flushed, Err(FlushFailure::Failed(Broken))));
-        let steps = queue.steps.lock().unwrap();
-        let steps: Vec<_> = steps.iter().map(|(name, _)| *name).collect();
-        let [.., a, b, c, d, e] = steps[..] else {
-            panic!("{steps:?}")
-        };
-        assert_eq!(
-            [a, b, c, d, e],
-            [
-                "timed flush",
-                "flush ends",
-                "failed",
-                "last flush",
-                "flush ends"
-            ]
-        );
-    }
-
-    /// No flush lasts longer than its timeout, neither a timed one nor the last.
-    #[tokio::test]
-    async fn a_flush_that_takes_too_long_is_dropped() {
-        let queue = Unreachable {
-            flush_takes: Some(Duration::from_secs(3_600)),
-            ..Unreachable::default()
-        };
-        let limit = Duration::from_millis(100);
-        let pace = Pace {
-            flush_every: Some(Duration::from_millis(50)),
-            flush_timeout: limit,
-            ..PACE
-        };
-        let (stopped, _) = run(&queue, pace, after(500)).await;
-        assert!(matches!(
-            stopped.flushed,
-            Err(FlushFailure::TimedOut(after)) if after == limit
-        ));
-        assert!(!queue.times("timed out").is_empty());
-        assert!(queue.times("flush ends").is_empty());
+        let start = Instant::now();
+        let (dropped, errors) = run(&queue, PACE, queue.pauses.notified()).await;
+        assert!(start.elapsed() < PACE.check_interval / 2);
+        assert_eq!((dropped, errors), (None, 1));
     }
 
     /// A pause stays within `interval ± jitter`, reaches both ends, and keeps its

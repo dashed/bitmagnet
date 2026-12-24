@@ -4,12 +4,9 @@
 //! reports success. The worker deletes the torrent whatever its neighbours do.
 //! What a job did is read back over a connection of the test's own.
 
-use bitmagnet_blocking::input_versions;
-use bitmagnet_bloom::{StableBloomFilter, StableBloomGeometry};
-use bitmagnet_processor::{BlockingFailure, BlockingManager, BoxError, DeleteTarget};
+use bitmagnet_blocking::{input_versions, InputVersion, UnchangedTorrents};
 use ephyra::prelude::*;
 use ephyra::{gens, TestResult};
-use futures::future::BoxFuture;
 use sqlx::PgConnection;
 
 use super::stale::{queued_besides, run_and_change};
@@ -26,7 +23,7 @@ pub(super) struct Left {
     pub(super) associations: i64,
     /// Its row in `deleted_torrents`, which the search index follows.
     audited: bool,
-    /// Its hash in the persisted filter, which the crawler reads.
+    /// Whether its hash is, which the crawler asks.
     blocked: bool,
 }
 
@@ -35,6 +32,12 @@ pub(super) const DELETED: Left = Left {
     associations: 0,
     audited: true,
     blocked: true,
+};
+
+/// Someone else deleted it, without a word to the filter.
+const GONE: Left = Left {
+    blocked: false,
+    ..DELETED
 };
 
 /// A torrent that is there, with this many associations.
@@ -47,38 +50,33 @@ const fn kept(associations: i64) -> Left {
     }
 }
 
-/// The persisted filter, read without the blocking manager, which writes it.
-async fn persisted_filter(pool: &PgPool) -> Option<StableBloomFilter> {
-    let bytes: Vec<u8> =
-        sqlx::query_scalar("SELECT lo_get(oid) FROM bloom_filters WHERE key = 'blocked_torrents'")
-            .fetch_optional(pool)
-            .await
-            .expect("read the persisted filter")?;
-    let geometry = StableBloomGeometry::new(100_000_000, 2, 5, 49).expect("Go's geometry");
-    Some(StableBloomFilter::from_bytes(&bytes, geometry).expect("decode the persisted filter"))
-}
-
 async fn left_of(info_hashes: &[&str]) -> Vec<Left> {
     let pool = connect().await;
-    let filter = persisted_filter(&pool).await;
+    let hashes: Vec<InfoHash> = (info_hashes.iter())
+        .map(|hash| hash.parse().expect("info hash"))
+        .collect();
+    let mut connection = pool.acquire().await.expect("a connection");
+    let blocked = blocked(&mut connection, &hashes)
+        .await
+        .expect("ask the filter");
+    drop(connection);
     let mut left = Vec::new();
-    for info_hash in info_hashes {
+    for info_hash in &hashes {
         let row = sqlx::query(
             "SELECT EXISTS (SELECT FROM torrents WHERE info_hash = h) AS torrent, \
                     (SELECT count(*) FROM torrent_contents WHERE info_hash = h) AS associations, \
                     EXISTS (SELECT FROM deleted_torrents WHERE info_hash = h) AS audited \
-             FROM decode($1, 'hex') AS h",
+             FROM (SELECT $1::bytea AS h) AS asked",
         )
-        .bind(info_hash)
+        .bind(info_hash.as_slice())
         .fetch_one(&pool)
         .await
         .expect("read what is left of a torrent");
-        let hash: InfoHash = info_hash.parse().expect("info hash");
         left.push(Left {
             torrent: row.get("torrent"),
             associations: row.get("associations"),
             audited: row.get("audited"),
-            blocked: (filter.as_ref()).is_some_and(|filter| filter.test(hash.as_slice())),
+            blocked: blocked.contains(info_hash),
         });
     }
     pool.close().await;
@@ -253,9 +251,10 @@ async fn a_deletion_does_not_depend_on_the_other_torrents_of_its_job() {
 }
 
 /// Makes PostgreSQL refuse one kind of write, until [`allow`].
-async fn refuse(pool: &PgPool, event: &str, when: &str) {
+pub(super) async fn refuse(pool: &PgPool, event: &str, when: &str) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE FUNCTION refuse_for_a_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
+        "DROP FUNCTION IF EXISTS refuse_for_a_test CASCADE; \
+         CREATE FUNCTION refuse_for_a_test() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN RAISE EXCEPTION 'refused for a test'; END $$; \
          CREATE TRIGGER refuse_for_a_test BEFORE {event} FOR EACH ROW WHEN ({when}) \
          EXECUTE FUNCTION refuse_for_a_test();"
@@ -265,7 +264,7 @@ async fn refuse(pool: &PgPool, event: &str, when: &str) {
     .expect("install the refusal");
 }
 
-async fn allow(pool: &PgPool) {
+pub(super) async fn allow(pool: &PgPool) {
     sqlx::raw_sql("DROP FUNCTION IF EXISTS refuse_for_a_test CASCADE")
         .execute(pool)
         .await
@@ -282,7 +281,8 @@ async fn status_and_error(pool: &PgPool, id: &str) -> (String, i32, String) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn a_failed_deletion_is_tried_again_and_then_reported() {
-    const ERROR: &str = "job failed to process: blocking whole-torrent deletes failed";
+    const ERROR: &str = "job failed to process: blocking whole-torrent deletes failed: \
+                         failed to delete blocked torrents: refused for a test";
     let pool = connect().await;
     for recovers in [true, false] {
         seed_with_doomed(&pool).await;
@@ -445,7 +445,8 @@ pub(super) fn changes() -> [Change; 11] {
             name: "deleted by someone else",
             before: &[],
             sql: &["DELETE FROM torrents WHERE info_hash = decode($1, 'hex')"],
-            left: [DELETED, DELETED],
+            // The job didn't delete it, so it doesn't block it.
+            left: [GONE, GONE],
         },
     ]
 }
@@ -486,7 +487,7 @@ async fn run_again(
     name: &str,
 ) {
     let again = queued_besides(pool, &[id]).await;
-    if expected[0] == DELETED {
+    if !expected[0].torrent {
         assert_eq!(again, [], "{name}");
         return;
     }
@@ -498,17 +499,17 @@ async fn run_again(
     assert_eq!(left(HASH_DOOMED).await, expected[1], "{name}, second run");
 }
 
-/// The torrent as it is now, to be deleted for that.
-async fn target(pool: &PgPool, info_hash: &str) -> DeleteTarget {
-    let info_hash: InfoHash = info_hash.parse().expect("info hash");
+/// These torrents as they are now.
+async fn versions(pool: &PgPool, info_hashes: &[&str]) -> BTreeMap<InfoHash, InputVersion> {
+    let info_hashes: Vec<InfoHash> = (info_hashes.iter())
+        .map(|hash| hash.parse().expect("info hash"))
+        .collect();
     let mut connection = pool.acquire().await.expect("a connection");
-    let mut versions = input_versions(&mut connection, &[info_hash])
+    let versions = input_versions(&mut connection, &info_hashes)
         .await
-        .expect("read the version");
-    DeleteTarget {
-        info_hash,
-        version: versions.remove(&info_hash).expect("a torrent"),
-    }
+        .expect("read the versions");
+    assert_eq!(versions.len(), info_hashes.len());
+    versions
 }
 
 /// Not even with every column as it was, and without any other row to tell by.
@@ -524,7 +525,7 @@ async fn a_torrent_that_comes_back_never_has_a_version_from_before() {
         .fetch_one(&pool)
         .await
         .expect("read");
-    let mut seen = vec![target(&pool, HASH_A).await.version];
+    let mut seen = vec![versions(&pool, &[HASH_A]).await];
     let mut connection = pool.acquire().await.expect("connect");
     // Not the generated columns.
     let back = "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, \
@@ -551,157 +552,67 @@ async fn a_torrent_that_comes_back_never_has_a_version_from_before() {
             .await
             .expect("read");
         assert_eq!(now, columns);
-        let version = target(&pool, HASH_A).await.version;
+        let version = versions(&pool, &[HASH_A]).await;
         assert!(!seen.contains(&version), "{version:?} in {seen:?}");
         for vacuum in ["VACUUM (FREEZE) torrents", "VACUUM (FULL, FREEZE) torrents"] {
             sqlx::raw_sql(vacuum).execute(&pool).await.expect("vacuum");
-            assert_eq!(target(&pool, HASH_A).await.version, version, "{vacuum}");
+            assert_eq!(versions(&pool, &[HASH_A]).await, version, "{vacuum}");
         }
         seen.push(version);
     }
 }
 
-/// Another writer's transaction, while a flush is under way.
-#[derive(Clone, Copy, Debug)]
-enum Beside {
-    /// It has written before the flush starts, and commits while that waits for it.
-    Commits,
-    /// The same, but it is rolled back.
-    RollsBack,
-    /// It starts and commits once the flush is under way, but has not come to this torrent.
-    Overtakes,
-}
-
-/// A manager whose next hashes wait: its first call has flushed.
-async fn waiting_manager(pool: &PgPool) -> PersistentBlockingManager {
-    let manager = PersistentBlockingManager::new(pool.clone());
-    manager.filter(&[]).await.expect("the first flush");
-    manager
-}
-
-/// Makes the flush fail once, as when PostgreSQL refuses to write the filter.
-async fn fail_a_flush(pool: &PgPool, manager: &PersistentBlockingManager) {
-    sqlx::query("ALTER TABLE bloom_filters RENAME TO bloom_filters_away")
-        .execute(pool)
-        .await
-        .expect("take the filter away");
-    let flushed = manager.finalize().await;
-    sqlx::query("ALTER TABLE bloom_filters_away RENAME TO bloom_filters")
-        .execute(pool)
-        .await
-        .expect("bring the filter back");
-    flushed.expect_err("a flush without a filter");
-}
-
-/// A hash can wait for its flush long after its torrent was classified. What is
-/// there by then is only deleted if it is still what was classified, and only
-/// what is gone is blocked. Here it has to wait because a flush failed.
+/// A job waits for nobody. Whoever is writing a torrent when the job comes to it can
+/// still commit that or take it back, so the job leaves the torrent alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_waiting_deletion_spares_a_torrent_that_was_written_since() {
-    let pool = connect().await;
-    for change in changes() {
-        let name = change.name;
-        seed_before(&pool, &change).await;
-        let manager = waiting_manager(&pool).await;
-        let both = [
-            target(&pool, HASH_DOOMED).await,
-            target(&pool, HASH_A).await,
-        ];
-        manager.delete(&both).await.expect("let them wait");
-        fail_a_flush(&pool, &manager).await;
-        assert_eq!(left(HASH_DOOMED).await, kept(1), "{name}");
-        change
-            .make(&mut pool.acquire().await.expect("connect"))
-            .await;
-
-        manager.finalize().await.expect("flush");
-
-        assert_eq!(left(HASH_DOOMED).await, change.left[0], "{name}");
-        assert_eq!(left(HASH_A).await, DELETED, "{name}, unchanged");
-        let hash = both[0].info_hash;
-        let eligible = manager.filter(&[hash]).await.expect("ask the manager");
-        assert_eq!(eligible.is_empty(), change.left[0].blocked, "{name}");
-        let later = manager.finalize().await.expect("flush again");
-        assert_eq!(later, BlockingFinalizeOutcome::NothingPending, "{name}");
-    }
-}
-
-/// PostgreSQL gives a statement one view of the database. A flush must also see what was
-/// committed after it started, whether or not it had to wait for that.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_flush_looks_at_what_was_committed_while_it_ran() {
+async fn a_torrent_that_someone_is_writing_is_not_deleted() {
     let pool = connect().await;
     let outside = connect().await;
-    let mut wrong = Vec::new();
     for change in changes() {
-        for beside in [Beside::Commits, Beside::RollsBack, Beside::Overtakes] {
+        for commits in [true, false] {
+            let name = format!("{}, commits: {commits}", change.name);
             seed_before(&pool, &change).await;
-            // The flush comes to this one first.
-            seed_association(&pool, HASH_A, "ebook", None, None).await;
-            let manager = waiting_manager(&pool).await;
-            let both = [
-                target(&pool, HASH_A).await,
-                target(&pool, HASH_DOOMED).await,
-            ];
-            manager.delete(&both).await.expect("let them wait");
-            let mut hold = outside.begin().await.expect("begin the writer");
-            if let Beside::Overtakes = beside {
-                // Whichever row of it the flush wants, it stops there.
-                for sql in [
-                    "SELECT FROM torrents WHERE info_hash = decode($1, 'hex') FOR UPDATE",
-                    "SELECT FROM torrent_contents WHERE info_hash = decode($1, 'hex') FOR UPDATE",
-                ] {
-                    sqlx::query(sql)
-                        .bind(HASH_A)
-                        .execute(&mut *hold)
-                        .await
-                        .expect("hold the first torrent");
-                }
+            let read = versions(&pool, &[HASH_A, HASH_DOOMED]).await;
+            let mut writer = outside.begin().await.expect("begin the writer");
+            change.make(&mut writer).await;
+
+            let held = UnchangedTorrents::begin(&pool, &BTreeMap::new(), &read)
+                .await
+                .expect("lock the torrents");
+            if commits {
+                writer.commit().await.expect("commit the change");
             } else {
-                change.make(&mut hold).await;
+                writer.rollback().await.expect("take the change back");
             }
-            let write = async {
-                wait_until_a_handler_is_stalled(&outside).await;
-                if let Beside::Overtakes = beside {
-                    let mut writer = outside.begin().await.expect("begin the writer");
-                    change.make(&mut writer).await;
-                    writer.commit().await.expect("commit the change");
-                }
-                if let Beside::RollsBack = beside {
-                    hold.rollback().await.expect("take the change back");
-                } else {
-                    hold.commit().await.expect("commit");
-                }
-            };
+            let changed = held.commit().await.expect("delete the torrents");
 
-            let (flushed, ()) = tokio::join!(manager.finalize(), write);
-
-            flushed.expect("flush");
-            let expected = match beside {
-                Beside::RollsBack => DELETED,
-                Beside::Commits | Beside::Overtakes => change.left[0],
+            // Only the seeders are no part of what the job read.
+            let is_spared = change.name != "a source's seeders";
+            let spared = is_spared.then(|| HASH_DOOMED.parse().expect("info hash"));
+            assert_eq!(changed, Vec::from_iter(spared), "{name}");
+            let expected = match (commits, is_spared) {
+                (true, _) => change.left[0],
+                (false, true) => kept(1),
+                (false, false) => DELETED,
             };
-            assert_eq!(left(HASH_A).await, DELETED, "{}, {beside:?}", change.name);
-            let left = left(HASH_DOOMED).await;
-            if left != expected {
-                wrong.push(format!("{}, {beside:?}: {left:?}", change.name));
-            }
+            assert_eq!(left(HASH_DOOMED).await, expected, "{name}");
+            assert_eq!(left(HASH_A).await, DELETED, "{name}");
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A worker's role can have few rights. PostgreSQL asks for `UPDATE` on a column of a
-/// table to lock its rows, though the flush updates neither of these two.
+/// table to lock its rows, though a deletion updates neither of these two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_flush_needs_update_on_one_column_of_torrents_and_of_their_hints() {
+async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() {
     let pool = connect().await;
     seed_with_doomed(&pool).await;
     // The filter is there, and the role doesn't own it.
-    waiting_manager(&pool).await;
+    delete_and_block(&pool, &[HASH_A.parse().expect("info hash")])
+        .await
+        .expect("make the filter");
     let probe = probe_role_pool(
         &pool,
         &[
@@ -715,9 +626,8 @@ async fn a_flush_needs_update_on_one_column_of_torrents_and_of_their_hints() {
     )
     .await;
     grant_the_filter(&pool).await;
-    let manager = waiting_manager(&probe).await;
-    let doomed = target(&pool, HASH_DOOMED).await;
-    manager.delete(&[doomed]).await.expect("let it wait");
+    let doomed = versions(&pool, &[HASH_DOOMED]).await;
+    let begin = async || UnchangedTorrents::begin(&probe, &BTreeMap::new(), &doomed).await;
 
     for (table, revoke, grant) in [
         (
@@ -732,169 +642,22 @@ async fn a_flush_needs_update_on_one_column_of_torrents_and_of_their_hints() {
         ),
     ] {
         sqlx::query(revoke).execute(&pool).await.expect("revoke it");
-        let error = manager.finalize().await.expect_err("a flush without it");
+        let error = begin().await.expect_err("a deletion without it");
         sqlx::query(grant).execute(&pool).await.expect("grant it");
-        let failure = BlockingFailure::of_flush(&error);
-        assert_eq!(failure.sqlstate.as_deref(), Some("42501"), "{failure:?}");
-        let denied = format!("permission denied for table {table}");
-        assert!(failure.error.ends_with(&denied), "{failure:?}");
+        let error = error.as_database_error().expect("the server's error");
+        assert_eq!(error.code().as_deref(), Some("42501"), "{error}");
+        assert_eq!(
+            error.message(),
+            format!("permission denied for table {table}")
+        );
         assert_eq!(left(HASH_DOOMED).await, kept(1), "{table}");
     }
 
-    // The hash was kept, and with both rights the flush does the rest.
-    manager.finalize().await.expect("flush");
+    let held = begin().await.expect("lock the torrent");
+    assert_eq!(held.commit().await.expect("delete the torrent"), []);
     assert_eq!(left(HASH_DOOMED).await, DELETED);
     probe.close().await;
     drop_probe_role(&pool).await;
-}
-
-/// Each of these holds a row of the torrent's when the flush starts, and then needs the
-/// torrent itself, as a foreign key does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_flush_does_not_deadlock_with_another_writer_of_the_torrent() {
-    let pool = connect().await;
-    let outside = connect().await;
-    for (writer, first, then) in [
-        (
-            "a worker that adds a tag",
-            CLASSIFY_AGAIN,
-            "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
-             VALUES (decode($1, 'hex'), 'a-tag', now(), now())",
-        ),
-        (
-            "an importer that adds a source",
-            HINT,
-            "INSERT INTO torrents_torrent_sources (source, info_hash, created_at, updated_at) \
-             VALUES ('another', decode($1, 'hex'), now(), now())",
-        ),
-    ] {
-        seed_with_doomed(&pool).await;
-        for sql in [
-            HINT,
-            "INSERT INTO torrent_sources (key, name, created_at, updated_at) \
-             SELECT 'another', $1, now(), now() ON CONFLICT DO NOTHING",
-        ] {
-            sqlx::query(sql)
-                .bind(HASH_DOOMED)
-                .execute(&pool)
-                .await
-                .expect("seed what the writers need");
-        }
-        let manager = waiting_manager(&pool).await;
-        let doomed = target(&pool, HASH_DOOMED).await;
-        manager.delete(&[doomed]).await.expect("let it wait");
-        let mut transaction = outside.begin().await.expect("begin the writer");
-        let write = |sql| sqlx::query(sql).bind(HASH_DOOMED);
-        write(first)
-            .execute(&mut *transaction)
-            .await
-            .expect("write the first row");
-        let rest = async {
-            wait_until_a_handler_is_stalled(&outside).await;
-            write(then).execute(&mut *transaction).await?;
-            transaction.commit().await
-        };
-
-        let (flushed, written) = tokio::join!(manager.finalize(), rest);
-
-        written.unwrap_or_else(|error: sqlx::Error| panic!("{writer}: {error}"));
-        flushed.unwrap_or_else(|error| panic!("the flush beside {writer}: {error:?}"));
-        assert_eq!(left(HASH_DOOMED).await, kept(1), "{writer}");
-    }
-}
-
-/// Who blocks a hash for itself, such as `torrent.delete`, has no version to
-/// name, and gets rid of whatever torrent has the hash at the flush.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_hash_that_was_blocked_for_itself_goes_whatever_it_is() {
-    let pool = connect().await;
-    for change in changes() {
-        seed_with_doomed(&pool).await;
-        let manager = waiting_manager(&pool).await;
-        let doomed = target(&pool, HASH_DOOMED).await;
-        (manager.block(&[doomed.info_hash], false).await).expect("let it wait");
-        // A job that classified it does not make it any safer.
-        manager.delete(&[doomed]).await.expect("let it wait");
-        change
-            .make(&mut pool.acquire().await.expect("connect"))
-            .await;
-
-        manager.finalize().await.expect("flush");
-
-        assert_eq!(left(HASH_DOOMED).await, DELETED, "{}", change.name);
-    }
-}
-
-/// Someone else writes the torrent once the job has handed it over.
-struct ThenChanges {
-    manager: PersistentBlockingManager,
-    pool: PgPool,
-    change: Mutex<Option<Change>>,
-}
-
-impl BlockingManager for ThenChanges {
-    fn block<'a>(&'a self, targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
-        Box::pin(async move {
-            BlockingManager::block(&self.manager, targets).await?;
-            let change = self.change.lock().expect("change lock").take();
-            if let Some(change) = change {
-                change.make(&mut *self.pool.acquire().await?).await;
-            }
-            Ok(())
-        })
-    }
-}
-
-/// The torrent changes after the last look, but before the job's transaction.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_torrent_that_changed_after_the_last_look_is_not_deleted() {
-    let pool = connect().await;
-    for change in changes() {
-        let (name, expected) = (change.name, change.left);
-        seed_before(&pool, &change).await;
-        let id = enqueue_raw_at(&pool, &payload(&[HASH_DOOMED, HASH_LOCAL]), 10).await;
-        let blocker = Arc::new(ThenChanges {
-            manager: waiting_manager(&pool).await,
-            pool: pool.clone(),
-            change: Mutex::new(Some(change)),
-        });
-        let worker = tmdb_worker_blocking_with(
-            &pool,
-            &half_broken_tmdb(),
-            1,
-            sole_config(),
-            None,
-            blocker.clone(),
-        );
-
-        worker.run_once().await.expect("run the job");
-
-        // The hash waits for a flush whether or not the torrent was deleted.
-        let gone = Left {
-            blocked: false,
-            ..DELETED
-        };
-        let spared = expected[0] != DELETED;
-        let now = if spared { expected[0] } else { gone };
-        assert_eq!(left(HASH_DOOMED).await, now, "{name}");
-        assert_eq!(left(HASH_LOCAL).await, kept(1), "{name}");
-        assert_eq!(job_status(&pool, &id).await, "processed", "{name}");
-
-        blocker.manager.finalize().await.expect("flush");
-        assert_eq!(left(HASH_DOOMED).await, expected[0], "{name}, flushed");
-        let again = queued_besides(&pool, &[&id]).await;
-        assert_eq!(again.len(), usize::from(spared), "{name}: {again:?}");
-        if spared {
-            assert_eq!(again[0].torrents(), [HASH_DOOMED], "{name}");
-            make_ready(&pool, &again[0].id).await;
-            worker.run_once().await.expect("run the new job");
-            blocker.manager.finalize().await.expect("flush again");
-        }
-        assert_eq!(left(HASH_DOOMED).await, expected[1], "{name}, second run");
-    }
 }
 
 /// The runs that `campaigns.py traces` checks against `sole_settlement.spock`.
@@ -951,30 +714,32 @@ async fn deletions_follow_the_model_of_sole_mode() {
     trace.polled(&pool).await;
     assert_eq!(left(HASH_A).await, kept(1));
 
-    // The worker deletes the torrent, and the settle fails. The job runs again
-    // and misses it: Go's error for a job of missing torrents, until it fails.
+    // The worker deletes the torrent, and the settle fails. The job runs again, and
+    // finds that it has nothing left to do.
     seed_with_doomed(&pool).await;
     let mut trace = SpecTrace::start(&pool, "delete-redo", &[(HASH_A, "Doomed")]).await;
     let id = enqueue_raw_at(&pool, &payload(&[HASH_A]), 10).await;
     trace.enqueued(&pool).await;
     refuse(&pool, "UPDATE ON queue_jobs", "NEW.status = 'processed'").await;
-    let worker = sole_worker(&pool, &half_broken_tmdb());
+    let registry = prometheus::Registry::new();
+    let already_blocked =
+        bitmagnet_processor::register_already_blocked_metric(&registry).expect("the counter");
+    let worker = sole_worker(&pool, &half_broken_tmdb())
+        .with_already_blocked_metric(already_blocked.clone());
     let settled = worker.run_once().await;
     allow(&pool).await;
     settled.expect_err("the settle fails");
     trace.polled(&pool).await;
     assert_eq!(left(HASH_A).await, DELETED);
     assert_eq!(job_status(&pool, &id).await, "pending");
-    for (retries, status) in [(0, "retry"), (1, "retry"), (2, "failed")] {
-        make_ready(&pool, &id).await;
-        worker.run_once().await.expect("run the job again");
-        trace.polled(&pool).await;
-        let error = "job failed to process: missing 1 info hashes".to_owned();
-        assert_eq!(
-            status_and_error(&pool, &id).await,
-            (status.to_owned(), retries, error)
-        );
-    }
+    assert_eq!(already_blocked.get(), 0);
+    worker.run_once().await.expect("run the job again");
+    trace.polled(&pool).await;
+    assert_eq!(
+        status_and_error(&pool, &id).await,
+        ("processed".to_owned(), 0, String::new())
+    );
+    assert_eq!(already_blocked.get(), 1);
     assert_eq!(left(HASH_A).await, DELETED);
 }
 
@@ -1003,19 +768,6 @@ fn grouping(g: &mut Source) -> Grouping {
     let kinds = g.draw(&kinds);
     let jobs = kinds.into_iter().map(|kind| (kind, g.int(0..=3usize)));
     jobs.collect()
-}
-
-/// Remembers the blocked hashes. Unlike the real manager it deletes no torrent,
-/// so here the worker's own transaction has to.
-#[derive(Default)]
-pub(super) struct Blocked(Mutex<BTreeSet<String>>);
-
-impl BlockingManager for Blocked {
-    fn block<'a>(&'a self, targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
-        let hashes = targets.iter().map(|target| target.info_hash.to_string());
-        (self.0.lock().expect("blocked lock")).extend(hashes);
-        Box::pin(async { Ok(()) })
-    }
 }
 
 /// Runs the jobs until none is left, and says which torrents did not end as
@@ -1049,15 +801,7 @@ async fn ends_wrong(torrents: &Grouping) -> Vec<String> {
             enqueue_raw_at(&pool, &payload(&named), 10).await;
         }
     }
-    let blocked = Arc::new(Blocked::default());
-    let worker = tmdb_worker_blocking_with(
-        &pool,
-        &half_broken_tmdb(),
-        1,
-        sole_config(),
-        None,
-        blocked.clone(),
-    );
+    let worker = sole_worker(&pool, &half_broken_tmdb());
     for polls in 0.. {
         assert!(polls < 40, "the jobs never end");
         let outcome = worker.run_once().await.expect("run a job");
@@ -1079,10 +823,8 @@ async fn ends_wrong(torrents: &Grouping) -> Vec<String> {
         .collect();
     let hashes: Vec<String> = (0..torrents.len()).map(hash).collect();
     let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
-    let blocked = blocked.0.lock().expect("blocked lock").clone();
     let mut wrong = Vec::new();
-    for (at, ((kind, job), mut left)) in torrents.iter().zip(left_of(&hashes).await).enumerate() {
-        left.blocked = blocked.contains(hashes[at]);
+    for (at, ((kind, job), left)) in torrents.iter().zip(left_of(&hashes).await).enumerate() {
         let gone = Left {
             torrent: false,
             ..kept(0)

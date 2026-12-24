@@ -170,7 +170,7 @@ async fn run_writer(projection: DhtCrawlerWriterAppProjection) -> anyhow::Result
             return finish_startup_signal(result, "during writer graph construction", false);
         }
     };
-    let (supervisor, handles) = match graph_start {
+    let (supervisor, _) = match graph_start {
         Ok(Ok(started)) => started,
         Ok(Err(error)) => {
             let _ = close_pool_until(pool, startup_deadline).await;
@@ -201,7 +201,6 @@ async fn run_writer(projection: DhtCrawlerWriterAppProjection) -> anyhow::Result
         listener,
         pool,
         supervisor,
-        handles,
         observability,
         metrics_handle,
         signal,

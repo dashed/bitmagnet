@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bitmagnet_bloom::{
     Addition, PartLayout, PartialStableBloomFilter, RandomDecrementStartSource,
-    StableBloomCodecError, StableBloomGeometry,
+    StableBloomCodecError, StableBloomFilter, StableBloomGeometry,
 };
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
@@ -79,7 +79,7 @@ pub enum BlockError {
 }
 
 impl BlockError {
-    fn delete(source: sqlx::Error) -> Self {
+    pub(crate) fn delete(source: sqlx::Error) -> Self {
         if is_locked(&source) {
             return Self::Locked(source);
         }
@@ -271,6 +271,11 @@ async fn create(connection: &mut PgConnection, has_row: bool) -> Result<Oid, Blo
         .await
         .map_err(BlockError::filter("create"))?;
     Ok(oid)
+}
+
+/// Whether these are the bytes of a whole filter of blocked torrents.
+pub fn check_filter(bytes: &[u8]) -> Result<(), StableBloomCodecError> {
+    StableBloomFilter::from_bytes(bytes, geometry()).map(drop)
 }
 
 /// Go's.

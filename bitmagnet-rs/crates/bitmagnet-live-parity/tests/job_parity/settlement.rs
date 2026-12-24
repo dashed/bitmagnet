@@ -66,15 +66,8 @@ impl Fate {
     }
 }
 
-/// The worker can commit a deletion apart from the rest, and in the model both
-/// are one step.
-pub(crate) const DELETES: &str = "the worker deletes a torrent";
-
 /// In the model, what becomes of a torrent does not depend on others.
-const FARES_OTHERWISE: &str = "a child fares otherwise after its neighbours";
-
-/// Why the model has no words for a job.
-pub(crate) const EXCLUSIONS: [&str; 2] = [DELETES, FARES_OTHERWISE];
+pub(crate) const FARES_OTHERWISE: &str = "a child fares otherwise after its neighbours";
 
 /// What must become of a scenario's job.
 pub(crate) struct Expected {
@@ -86,9 +79,9 @@ pub(crate) struct Expected {
     /// What Go leaves for the torrents that the worker does not refuse, if the job
     /// is split: after one job for them, or after a job for each.
     pub(crate) others: Option<Run>,
-    /// One of [`EXCLUSIONS`], if the model has no words for what must happen.
+    /// Whether the model has no words for what must happen: [`FARES_OTHERWISE`].
     /// Everything else about the job is still checked.
-    pub(crate) excluded: Option<&'static str>,
+    pub(crate) excluded: bool,
 }
 
 /// What Go makes of a torrent that has a job to itself.
@@ -158,7 +151,7 @@ impl Sides {
             torrents: Vec::new(),
             queues: Vec::new(),
             others: None,
-            excluded: None,
+            excluded: false,
         };
         // Beside Go, one refused torrent is enough, whatever the others are.
         let alone: BTreeMap<&String, Alone> = if !sole && !refused.is_empty() {
@@ -219,9 +212,6 @@ impl Sides {
         } else {
             Fate::Split
         };
-        if [Fate::Processed, Fate::Split].contains(&expected.fate) && hashes.iter().any(deleted) {
-            expected.excluded = Some(DELETES);
-        }
         let accepted = hashes.iter().filter(|hash| !refused.contains(*hash));
         let accepted: Vec<String> = accepted.cloned().collect();
         match expected.fate {
@@ -245,9 +235,7 @@ impl Sides {
                 let after = self.run_go_on(scenario, &jobs);
                 for torrent in expected.torrents.iter_mut().filter(|_| clash) {
                     let filed = filed(&after.committed, &torrent.info_hash);
-                    if expected.excluded.is_none() && filed.is_some() != torrent.content.is_some() {
-                        expected.excluded = Some(FARES_OTHERWISE);
-                    }
+                    expected.excluded |= filed.is_some() != torrent.content.is_some();
                     torrent.content = filed;
                 }
                 expected.others = Some(after);
@@ -378,10 +366,7 @@ pub(crate) struct Settled {
     pub(crate) fate: Fate,
     pub(crate) run: Run,
     pub(crate) objections: Vec<Objection>,
-    /// Why Spock was not asked. A deletion has to happen for that: a worker that
-    /// skips it gets an answer.
-    pub(crate) left_out: Option<&'static str>,
-    /// Spock's answer.
+    /// Spock's answer, unless it was not asked: [`FARES_OTHERWISE`].
     pub(crate) verdict: Option<Verdict>,
 }
 
@@ -503,7 +488,6 @@ impl Sides {
             fate,
             run,
             objections,
-            left_out: expected.excluded.filter(|_| verdict.is_none()),
             verdict,
         }
     }
@@ -528,12 +512,9 @@ impl Sides {
                 objections.push(Objection::Contradicted(poll));
                 BTreeSet::new()
             }
-            Err(RecordError::DeletionNotCovered { .. }) if expected.excluded == Some(DELETES) => {
-                BTreeSet::new()
-            }
             // The commit that has no words was judged when it came.
             Err(RecordError::NotWhole) => BTreeSet::new(),
-            Err(error @ (RecordError::Row { .. } | RecordError::DeletionNotCovered { .. })) => {
+            Err(error @ RecordError::Row { .. }) => {
                 objections.push(Objection::NoWords(error.to_string()));
                 BTreeSet::new()
             }
@@ -652,7 +633,7 @@ impl Sides {
             (None, observer)
         });
         *self.observer.lock().expect("the observer") = Some(observer);
-        let recording = recorded.filter(|_| expected.excluded != Some(FARES_OTHERWISE))?;
+        let recording = recorded.filter(|_| !expected.excluded)?;
         let checker = &self.models[usize::from(scenario.job.sole)];
         let mut checker = checker.lock().expect("Spock failed earlier");
         let verdict = checker.read(&recording);

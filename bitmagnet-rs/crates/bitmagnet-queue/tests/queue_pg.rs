@@ -9,7 +9,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_queue::worker::{work, Event, Flush, Pace, QueueWork, Stopped, WorkerCounts};
+use bitmagnet_queue::worker::{work, Event, Pace, QueueWork, WorkerCounts};
 use bitmagnet_queue::{
     fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim, Cleanup,
     ConsumeOutcome, DequeuedJob, JobVerdict, PreparedQueueJob, ProcessTorrentAdmission, ProtocolId,
@@ -2098,7 +2098,6 @@ async fn a_sole_worker_takes_a_job_at_every_priority() {
 enum Did {
     Claimed(String),
     Ended(String),
-    Flushed(Flush),
     CleansUp,
 }
 
@@ -2130,8 +2129,6 @@ where
     H: Fn(DequeuedJob) -> Fut + Sync,
     Fut: std::future::Future<Output = JobVerdict> + Send,
 {
-    type FlushError = std::convert::Infallible;
-
     fn claim(&self) -> Claim<'_> {
         Claim::Next(LOOP_QUEUE)
     }
@@ -2140,12 +2137,7 @@ where
         (self.handle)(job)
     }
 
-    async fn flush(&self, when: Flush) -> Result<(), Self::FlushError> {
-        self.note(Did::Flushed(when));
-        Ok(())
-    }
-
-    fn seen(&self, event: Event<'_, Self::FlushError>) {
+    fn seen(&self, event: Event<'_>) {
         match event {
             Event::Claimed(job) => self.note(Did::Claimed(job.id.clone())),
             Event::Polled(Ok(
@@ -2170,17 +2162,15 @@ const LOOP_PACE: Pace = Pace {
     check_jitter: Duration::ZERO,
     job_timeout: Duration::from_secs(30),
     stop_grace: Duration::from_secs(30),
-    flush_every: None,
-    flush_timeout: Duration::from_secs(5),
 };
 
-/// Runs the loop until `stop`, and returns how often it dropped a job too.
+/// Runs the loop until `stop`: the job that it dropped, and its metrics.
 async fn run_loop<H, Fut>(
     pool: &PgPool,
     queue: &Recorded<H>,
     pace: &Pace,
     stop: impl std::future::Future<Output = ()>,
-) -> (Stopped<std::convert::Infallible>, String)
+) -> (Option<String>, String)
 where
     H: Fn(DequeuedJob) -> Fut + Sync,
     Fut: std::future::Future<Output = JobVerdict> + Send,
@@ -2214,13 +2204,13 @@ async fn run_loop_with<H, Fut>(
     registry: &prometheus::Registry,
     cleanup: Option<&Cleanup>,
     stop: impl std::future::Future<Output = ()>,
-) -> (Stopped<std::convert::Infallible>, String)
+) -> (Option<String>, String)
 where
     H: Fn(DequeuedJob) -> Fut + Sync,
     Fut: std::future::Future<Output = JobVerdict> + Send,
 {
     let counts = WorkerCounts::register(registry, LOOP_QUEUE).unwrap();
-    let stopped = tokio::time::timeout(
+    let dropped = tokio::time::timeout(
         Duration::from_secs(60),
         work(pool, queue, pace, &counts, cleanup, stop),
     )
@@ -2230,7 +2220,7 @@ where
     prometheus::TextEncoder::new()
         .encode_utf8(&registry.gather(), &mut text)
         .unwrap();
-    (stopped, text)
+    (dropped, text)
 }
 
 async fn seed_loop_jobs(pool: &PgPool, ids: &[&str]) {
@@ -2270,9 +2260,9 @@ async fn a_worker_that_is_told_to_stop_before_it_polls_takes_no_job() {
     let pool = connect().await;
     seed_loop_jobs(&pool, &["first"]).await;
     let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
-    let (stopped, _) = run_loop(&pool, &queue, &LOOP_PACE, std::future::ready(())).await;
-    assert_eq!(stopped.dropped, None);
-    assert_eq!(queue.did(), [Did::Flushed(Flush::Last)]);
+    let (dropped, _) = run_loop(&pool, &queue, &LOOP_PACE, std::future::ready(())).await;
+    assert_eq!(dropped, None);
+    assert_eq!(queue.did(), []);
     assert_eq!(
         job_row(&pool, "first").await,
         ("pending".to_owned(), 0, true)
@@ -2291,17 +2281,14 @@ async fn a_stop_lets_the_job_end_and_takes_no_other() {
         go_on.notified().await;
         JobVerdict::Complete
     });
-    let (stopped, metrics) = run_loop(&pool, &queue, &LOOP_PACE, async {
+    let (dropped, metrics) = run_loop(&pool, &queue, &LOOP_PACE, async {
         started.notified().await;
         // The job ends only after the stop.
         go_on.notify_one();
     })
     .await;
-    assert_eq!(stopped.dropped, None);
-    assert_eq!(
-        queue.did(),
-        [claimed("first"), ended("first"), Did::Flushed(Flush::Last)]
-    );
+    assert_eq!(dropped, None);
+    assert_eq!(queue.did(), [claimed("first"), ended("first")]);
     assert_eq!(job_row(&pool, "first").await.0, "processed");
     assert_eq!(job_row(&pool, "second").await.0, "pending");
     assert!(
@@ -2324,10 +2311,9 @@ async fn a_job_that_outlives_the_grace_of_a_stop_is_dropped() {
         stop_grace: Duration::from_millis(200),
         ..LOOP_PACE
     };
-    let (stopped, metrics) = run_loop(&pool, &queue, &pace, started.notified()).await;
-    assert_eq!(stopped.dropped.as_deref(), Some("first"));
-    assert!(stopped.flushed.is_ok());
-    assert_eq!(queue.did(), [claimed("first"), Did::Flushed(Flush::Last)]);
+    let (dropped, metrics) = run_loop(&pool, &queue, &pace, started.notified()).await;
+    assert_eq!(dropped.as_deref(), Some("first"));
+    assert_eq!(queue.did(), [claimed("first")]);
     assert!(
         metrics.contains("bitmagnet_queue_worker_dropped_jobs_total{queue=\"worker_loop_test\"} 1")
     );
@@ -2370,8 +2356,8 @@ async fn a_job_that_takes_too_long_is_tried_again_and_its_children_stay() {
         job_timeout: Duration::from_secs(2),
         ..LOOP_PACE
     };
-    let (stopped, _) = run_loop(&pool, &queue, &pace, committed.notified()).await;
-    assert_eq!(stopped.dropped, None);
+    let (dropped, _) = run_loop(&pool, &queue, &pace, committed.notified()).await;
+    assert_eq!(dropped, None);
     assert_eq!(job_row(&pool, "first").await, ("retry".to_owned(), 0, true));
     let error: String = sqlx::query_scalar("SELECT error FROM queue_jobs WHERE id = 'first'")
         .fetch_one(&pool)
@@ -2399,58 +2385,10 @@ async fn a_refused_job_that_is_not_remembered_is_not_taken_again_at_once() {
         tokio::time::sleep(Duration::from_millis(700)),
     )
     .await;
-    assert_eq!(
-        queue.did(),
-        [claimed("first"), ended("first"), Did::Flushed(Flush::Last)]
-    );
+    assert_eq!(queue.did(), [claimed("first"), ended("first")]);
     assert_eq!(
         job_row(&pool, "first").await,
         ("pending".to_owned(), 0, true)
-    );
-}
-
-/// A flush that falls due during a job waits for its end, and then runs before
-/// the next claim.
-#[tokio::test]
-#[ignore = "requires the disposable migrated PostgreSQL database"]
-async fn a_flush_never_runs_beside_a_job() {
-    let pool = connect().await;
-    seed_loop_jobs(&pool, &["first", "second"]).await;
-    let queue = Recorded::new(|_| async {
-        // Several periods.
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        JobVerdict::Complete
-    });
-    let pace = Pace {
-        flush_every: Some(Duration::from_millis(50)),
-        ..LOOP_PACE
-    };
-    let (_, _) = run_loop(&pool, &queue, &pace, async {
-        while queue.did().len() < 6 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    let did = queue.did();
-    // The first claim can take longer than a period.
-    let from = did.iter().position(|did| *did == claimed("first")).unwrap();
-    let timed = Did::Flushed(Flush::Timed);
-    assert_eq!(
-        did[from..from + 5],
-        [
-            claimed("first"),
-            ended("first"),
-            timed.clone(),
-            claimed("second"),
-            ended("second"),
-        ]
-    );
-    assert_eq!(did.last(), Some(&Did::Flushed(Flush::Last)));
-    assert_eq!(
-        did.iter()
-            .filter(|did| **did == Did::Flushed(Flush::Last))
-            .count(),
-        1
     );
 }
 
@@ -2620,7 +2558,6 @@ async fn a_cleanup_takes_turns_with_the_jobs() {
             claimed("second"),
             ended("second"),
             Did::CleansUp,
-            Did::Flushed(Flush::Last)
         ]
     );
     let metric = |name| metric(&metrics, name);
@@ -2681,12 +2618,7 @@ async fn nothing_to_delete_does_not_look_like_no_cleanup() {
     assert_eq!(overdue_jobs(&pool).await, 1);
     assert_eq!(
         queue.did(),
-        [
-            Did::CleansUp,
-            claimed("first"),
-            ended("first"),
-            Did::Flushed(Flush::Last)
-        ]
+        [Did::CleansUp, claimed("first"), ended("first"),]
     );
 
     // An administrator cancels one that still had time.

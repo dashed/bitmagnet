@@ -11,12 +11,10 @@
 use std::io::BufRead as _;
 use std::net::SocketAddr;
 
-use bitmagnet_bloom::{StableBloomFilter, StableBloomGeometry};
 use bitmagnet_commit_trace::observer::{self, Observer};
 use bitmagnet_commit_trace::process_torrent;
 use serde_json::json;
 use sqlx::postgres::PgSslMode;
-use sqlx::{Connection as _, PgConnection};
 use tokio::task::JoinHandle;
 
 use super::commit_proxy::{Commit, CommitProxy, Fate, Held};
@@ -28,7 +26,6 @@ type Polled = Result<AdmittedConsumeOutcome, String>;
 struct Driven {
     proxy: CommitProxy,
     worker: Arc<ProcessTorrentWorker>,
-    manager: PersistentBlockingManager,
     polling: Option<JoinHandle<Polled>>,
     held: Option<Held>,
     /// How its commits ended, in order.
@@ -60,7 +57,6 @@ impl Driven {
                 FakeTmdb::new(tmdb),
             )),
         );
-        let manager = PersistentBlockingManager::new(pool.clone());
         let worker = ProcessTorrentWorker::new(
             QueueStore::new(pool),
             Materializer::from_core_with_resolver(
@@ -68,13 +64,11 @@ impl Driven {
                 tokio::runtime::Handle::current(),
             )
             .expect("compile embedded classifier"),
-            Arc::new(manager.clone()),
             sole_config(),
         );
         Self {
             proxy,
             worker: Arc::new(worker),
-            manager,
             polling: None,
             held: None,
             ended: Vec::new(),
@@ -131,22 +125,6 @@ impl Driven {
     }
 }
 
-/// The persisted filter, read without the blocking manager, which writes it.
-async fn persisted_filter(connection: &mut PgConnection) -> Option<StableBloomFilter> {
-    let bytes: Vec<u8> =
-        sqlx::query_scalar("SELECT lo_get(oid) FROM bloom_filters WHERE key = 'blocked_torrents'")
-            .fetch_optional(connection)
-            .await
-            .expect("read the persisted filter")?;
-    let geometry = StableBloomGeometry::new(100_000_000, 2, 5, 49).expect("Go's geometry");
-    Some(StableBloomFilter::from_bytes(&bytes, geometry).expect("decode the persisted filter"))
-}
-
-fn has(filter: Option<&StableBloomFilter>, info_hash: &str) -> bool {
-    let hash: InfoHash = info_hash.parse().expect("an info hash");
-    filter.is_some_and(|filter| filter.test(hash.as_slice()))
-}
-
 /// What a job left behind.
 #[derive(Debug, PartialEq)]
 struct Left {
@@ -187,29 +165,24 @@ async fn left() -> Left {
         .fetch_all(&pool)
         .await
         .expect("read the deletions");
-    let mut connection = pool.acquire().await.expect("a connection").detach();
     let left = Left {
         jobs,
         image: live_image(&pool).await,
         deletions,
-        blocked: has(persisted_filter(&mut connection).await.as_ref(), HASH_A),
+        blocked: !blocked_now(&[HASH_A]).await.is_empty(),
     };
-    connection.close().await.expect("close the connection");
     pool.close().await;
     left
 }
 
 /// What a transaction that committed was for, by the rows that it wrote.
 fn purpose(commit: &observer::Commit) -> Commit {
-    let wrote = |relation: &str| commit.writes.iter().any(|write| write.relation == relation);
     let changed_a_job =
         |write: &observer::Write| write.relation == "queue_jobs" && write.old.is_some();
     if commit.writes.iter().any(changed_a_job) {
         Commit::Settle
-    } else if wrote("torrent_contents") {
-        Commit::Persist
     } else {
-        Commit::Flush
+        Commit::Persist
     }
 }
 
@@ -294,7 +267,7 @@ async fn run_job(commit: Commit, fate: Fate) -> (Polled, Left, Left) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn each_commit_can_fail_or_go_unheard() {
-    use Commit::{Flush, Persist, Settle};
+    use Commit::{Persist, Settle};
     use Fate::{Acknowledged, ReplyLost, RolledBack};
 
     let (said, by_first, whole) = run_job(Settle, Acknowledged).await;
@@ -320,15 +293,12 @@ async fn each_commit_can_fail_or_go_unheard() {
     );
 
     // After the first worker: what the job and its retry job are, and whether the torrent to
-    // keep is written and the other one deleted and blocked. After the second worker: whether a
-    // job for the deleted torrent failed.
-    for (commit, fate, job, retry_job, is_written, is_deleted, deleted_fails) in [
-        (Flush, RolledBack, "retry", false, false, false, false),
-        (Flush, ReplyLost, "retry", false, false, true, true),
-        (Persist, RolledBack, "retry", false, false, true, true),
-        (Persist, ReplyLost, "retry", false, true, true, true),
-        (Settle, RolledBack, "pending", false, true, true, true),
-        (Settle, ReplyLost, "processed", true, true, true, false),
+    // keep is written, and the other one deleted and blocked. Never just one of the two.
+    for (commit, fate, job, retry_job, is_done) in [
+        (Persist, RolledBack, "retry", false, false),
+        (Persist, ReplyLost, "retry", false, true),
+        (Settle, RolledBack, "pending", false, true),
+        (Settle, ReplyLost, "processed", true, true),
     ] {
         let case = format!("{commit:?} {fate:?}");
         let (said, by_first, end) = run_job(commit, fate).await;
@@ -340,27 +310,20 @@ async fn each_commit_can_fail_or_go_unheard() {
         assert_eq!(by_first.jobs, jobs, "{case}");
         assert_eq!(
             (written(&by_first), content(&by_first)),
-            (is_written, is_written),
+            (is_done, is_done),
             "{case}"
         );
         assert_eq!(
             (by_first.deletions.len(), by_first.blocked),
-            (usize::from(is_deleted), is_deleted),
+            (usize::from(is_done), is_done),
             "{case}"
         );
 
         let retries = u8::from(job == "retry");
-        // No torrent is named by two failed jobs.
-        let failed = if deleted_fails {
-            "[banned,missing]"
-        } else {
-            "[missing]"
-        };
-        let mut jobs = vec![
-            format!("{failed} failed 2"),
+        let jobs = [
             format!("[found,banned,missing] processed {retries}"),
+            "[missing] failed 2".to_owned(),
         ];
-        jobs.sort();
         assert_eq!(end.jobs, jobs, "{case}");
         // Otherwise it is as if nothing had gone wrong.
         assert_eq!(end.image, whole.image, "{case}");
@@ -384,21 +347,18 @@ const KINDS: [(&str, Option<&str>); 3] = [
 ];
 
 /// Answers `spock test`. Every reply is read back from the database, but for what
-/// the driver did itself (`produced`, `faults`, `has_flushed`), which commit the
-/// worker waits for, what it still has to flush, and what it said.
+/// the driver did itself (`produced`, `faults`), which commit the worker waits for,
+/// and what it said.
 struct Drive {
     options: PgConnectOptions,
     pool: PgPool,
     /// How the commits end that spock ends in this way.
     ends: fn(Fate) -> Fate,
     driven: Driven,
-    /// The torrents of the job that were not there when the worker claimed it.
+    /// The torrents of the job that were not there when the worker claimed it, and not
+    /// blocked either.
     missing: BTreeSet<String>,
     report: &'static str,
-    /// The worker has heard that a flush of its own was committed.
-    has_flushed: bool,
-    /// The persisted filter after the last commit that writes it.
-    filter: Option<StableBloomFilter>,
     /// Sets the info hashes of a run apart.
     run: u32,
     produced: u32,
@@ -433,8 +393,6 @@ impl Drive {
             options,
             missing: BTreeSet::new(),
             report: "Nothing",
-            has_flushed: false,
-            filter: None,
             run: 0,
             produced: 0,
             faults: 0,
@@ -463,7 +421,6 @@ impl Drive {
         let next = Driven::start(self.options.clone(), Vec::new()).await;
         std::mem::replace(&mut self.driven, next).kill().await;
         self.report = "Nothing";
-        self.has_flushed = false;
     }
 
     fn hash(&self, torrent: &str) -> String {
@@ -505,7 +462,6 @@ impl Drive {
         }
         let (commit, end) = action.split_once('_').unwrap_or((action, ""));
         let commit = match commit {
-            "flush" => Commit::Flush,
             "persist" => Commit::Persist,
             "settle" => Commit::Settle,
             _ => panic!("the driver has no step {action}"),
@@ -523,11 +479,6 @@ impl Drive {
         let said = self.driven.end_commit((self.ends)(fate)).await;
         self.heard(said);
         self.faults += u32::from(fate != Fate::Acknowledged);
-        if commit == Commit::Flush {
-            self.has_flushed |= fate == Fate::Acknowledged;
-            let mut connection = self.pool.acquire().await.expect("a connection");
-            self.filter = persisted_filter(&mut connection).await;
-        }
         true
     }
 
@@ -558,7 +509,11 @@ impl Drive {
         .execute(&self.pool)
         .await
         .expect("make one job due");
-        self.missing = self.gone(&job.torrents).await;
+        let (there, blocked) = (self.named_in("torrents").await, self.blocked().await);
+        self.missing = (job.torrents.iter())
+            .filter(|name| !there.contains(name.as_str()) && !blocked.contains(name.as_str()))
+            .cloned()
+            .collect();
         self.report = "Nothing";
         let said = self.driven.poll().await;
         self.heard(said);
@@ -609,7 +564,7 @@ impl Drive {
             let mut kinds = KINDS.into_iter();
             kinds.find(|(_, of)| *of == name).expect("a kind").0
         };
-        let mut state = json!({
+        json!({
             "torrent": TORRENTS.map(|torrent| (torrent, kind(torrent))),
             "written": self.named_in("torrent_contents").await,
             "deleted": self.named_in("deleted_torrents").await,
@@ -620,32 +575,10 @@ impl Drive {
             "claimed": self.claimed(&jobs).await,
             "missing": if self.driven.held.is_some() { &self.missing } else { &nothing },
             "report": self.report,
-            "filter": BTreeSet::from_iter(self.blocked()),
-            "has_flushed": self.has_flushed,
+            "filter": self.blocked().await,
             "produced": self.produced,
             "faults": self.faults,
-        });
-        // Before that, asking the manager would make it flush.
-        if self.has_flushed {
-            let mut buffer = BTreeSet::new();
-            for torrent in TORRENTS {
-                let hash = self.hash(torrent).parse().expect("an info hash");
-                let left = self.driven.manager.filter(&[hash]).await.expect("filter");
-                if left.is_empty() && !self.blocked().any(|blocked| blocked == torrent) {
-                    buffer.insert(torrent);
-                }
-            }
-            state["buffer"] = json!(buffer);
-        }
-        state
-    }
-
-    async fn gone(&self, torrents: &BTreeSet<String>) -> BTreeSet<String> {
-        let there = self.named_in("torrents").await;
-        let gone = torrents
-            .iter()
-            .filter(|name| !there.contains(name.as_str()));
-        gone.cloned().collect()
+        })
     }
 
     fn at(&self) -> &'static str {
@@ -654,7 +587,6 @@ impl Drive {
         };
         let completes = |sql: &String| sql.contains("SET status = 'processed'");
         match held.commit {
-            Commit::Flush => "Flushing",
             Commit::Persist => "Persisting",
             Commit::Settle if held.statements.iter().any(completes) => "Completing",
             Commit::Settle => "Failing",
@@ -662,9 +594,14 @@ impl Drive {
         }
     }
 
-    fn blocked(&self) -> impl Iterator<Item = &'static str> + '_ {
-        let blocked = |torrent: &&str| has(self.filter.as_ref(), &self.hash(torrent));
-        TORRENTS.into_iter().filter(blocked)
+    async fn blocked(&self) -> BTreeSet<&'static str> {
+        let hash = |torrent: &str| -> InfoHash { self.hash(torrent).parse().expect("a hash") };
+        let mut connection = self.pool.acquire().await.expect("a connection");
+        let blocked = blocked(&mut connection, &TORRENTS.map(hash))
+            .await
+            .expect("ask the filter");
+        let is_blocked = |torrent: &&str| blocked.contains(&hash(torrent));
+        TORRENTS.into_iter().filter(is_blocked).collect()
     }
 
     async fn named_in(&self, table: &str) -> BTreeSet<&'static str> {

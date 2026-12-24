@@ -21,13 +21,12 @@ use async_graphql::{Context, MaybeUndefined, PathSegment, ServerError};
 use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_processor::{
-    load_writer_plan, persist_writer_plan, BlockingManager as ProcessorBlockingManager, BoxError,
-    DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError, WriterPlanError,
+    load_writer_plan, persist_writer_plan, MaterializeError, Materializer, PersistWriterPlanError,
+    WriterPlanError,
 };
 use bitmagnet_queue::{
     ProcessTorrentParams, ProtocolId, CLASSIFY_MODE_DEFAULT, CLASSIFY_MODE_REMATCH,
 };
-use futures::future::BoxFuture;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -185,8 +184,8 @@ impl TorrentReprocessMutationsRuntime for PgTorrentReprocessMutationsRuntime {
         let classification_params = classification_params(&params)?;
 
         let plan = load_writer_plan(&self.pool, &self.materializer, &classification_params).await?;
-        // This writer has no authority over the blocking store, which a deletion
-        // needs. If nothing is classified, Go ignores the deletions, and so
+        // This writer's role has no rights on the filter of blocked torrents, which a
+        // deletion needs. If nothing is classified, Go ignores the deletions, and so
         // does this; the queue worker does not. Otherwise refuse the plan
         // before the retry publication, its first write.
         let write_set = plan.write_set();
@@ -212,8 +211,7 @@ impl TorrentReprocessMutationsRuntime for PgTorrentReprocessMutationsRuntime {
             classifier_workflow: DEFAULT_WORKFLOW.to_owned(),
             ..params
         };
-        let blocking_manager = &RefusingBlockingManager;
-        persist_writer_plan(&self.pool, &request, &plan, blocking_manager).await?;
+        persist_writer_plan(&self.pool, &request, &plan).await?;
         Ok(())
     }
 }
@@ -290,23 +288,6 @@ fn classification_params(
         classifier_flags: Some(flags),
         info_hashes: params.info_hashes.clone(),
     })
-}
-
-/// Torrent deletion is never persisted by this runtime.
-///
-/// `delete_xxx` and `delete_content_types` cannot be set through
-/// `TorrentReprocessInput`, but the core workflow's first rule deletes any
-/// torrent matching `keywords.banned` under every flag set. `reprocess`
-/// refuses such a plan before its first write; this blocker is the backstop
-/// that keeps the writer role free of bloom-filter large-object authority.
-struct RefusingBlockingManager;
-
-impl ProcessorBlockingManager for RefusingBlockingManager {
-    fn block<'a>(&'a self, _targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
-        Box::pin(async {
-            Err("torrent reprocess does not delete torrents in this Rust runtime".into())
-        })
-    }
 }
 
 /// GraphQL context wrapper for the torrent-reprocess runtime.

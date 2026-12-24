@@ -96,17 +96,15 @@
 //! replaced by `REDACTED`, as Go's does. Split jobs and jobs failed at once
 //! are counted by reason ([`register_sole_metrics`]).
 //!
-//! A failed whole-torrent block fails the attempt with Go's text, `blocking
-//! whole-torrent deletes failed`, which names no cause. The worker logs the
-//! cause with the job's ID, the failed step, and the SQLSTATE, and counts the
-//! attempt by step and SQLSTATE class, with a missing grant (`42501`) apart
-//! from the rest of its class: it would otherwise show only as failed jobs.
+//! A torrent is deleted in the transaction that also blocks its hash and writes
+//! the rest of the job. If that fails, the attempt fails with Go's text, `blocking
+//! whole-torrent deletes failed`, which names no cause. The worker logs the cause
+//! with the job's ID and the SQLSTATE, and counts the attempt with the reason
+//! `deletion`. If the filter of blocked torrents only stays locked, that is no
+//! failure of the job: the worker abstains, and takes it again after the cool-off.
 //!
-//! The binary also flushes the blocking manager's buffer on its
-//! `max_flush_wait`, between jobs or while idle. A blocked hash then reaches
-//! the persisted filter Go's crawler reads within that period, without
-//! another blocking job or a shutdown. A failed timed flush is logged and
-//! counted the same way, without a job.
+//! A job can run again after it has deleted its torrents. A torrent that is
+//! missing and blocked is therefore done, not missing.
 //!
 //! A database error while claiming or settling never stops the worker. Like
 //! Go's `serverHandler`, it logs `error handling job`, waits one check
@@ -119,7 +117,7 @@
 //! ([`ProcessTorrentWorker::liveness`]): each wait arms a deadline from its own
 //! bound, so the check goes stale only when the loop is stuck outside them.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -127,7 +125,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use bitmagnet_blocking::{BlockingFinalizeOutcome, BlockingFinalizer, BlockingStoreOp};
+use bitmagnet_blocking::{blocked, BlockError};
 use bitmagnet_queue::{
     AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, ProcessTorrentAdmission,
     ProcessTorrentParams, ProtocolId, QueueJob, QueuePgError, QueueStore,
@@ -136,11 +134,12 @@ use futures::FutureExt;
 use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec};
 
 use crate::liveness::{WorkerLiveness, WorkerPhase};
+use crate::persist::blocking_cause;
 use crate::writer_plan::{load_live_writer_plan, persist_for_job, split_jobs, Persisted};
 use crate::{
-    check_organic_payload, check_payload_key_set, load_writer_plan, BlockingFailure,
-    BlockingManager, LoadError, MaterializeError, Materializer, PersistWriterPlanError,
-    WriterLoadError, WriterPlanError,
+    check_organic_payload, check_payload_key_set, load_writer_plan, LoadError, MaterializeError,
+    Materializer, PersistError, PersistWriterPlanError, WriterLoadError, WriterPlan,
+    WriterPlanError,
 };
 
 /// Why the worker left a claimed job to Go: the `reason` label of
@@ -163,6 +162,8 @@ enum AbstainReason {
     Conflict,
     /// Any other loader or composer limit.
     Unsupported,
+    /// The filter of blocked torrents, or a torrent to delete, stays locked.
+    Filter,
 }
 
 impl AbstainReason {
@@ -174,6 +175,23 @@ impl AbstainReason {
             Self::Resolver => "resolver",
             Self::Conflict => "conflict",
             Self::Unsupported => "unsupported",
+            Self::Filter => "filter",
+        }
+    }
+
+    /// Whether the process that abstains could never do better. A job is left alone
+    /// for as long as the process runs then, and only for the cool-off otherwise.
+    const fn lasts(self, sole: bool) -> bool {
+        match self {
+            // The queue's only consumer abstains only when TMDB has refused its key,
+            // and it has no other. Beside Go, any failure of a resolver ends here.
+            Self::Resolver => sole,
+            Self::Payload
+            | Self::Hint
+            | Self::Ambiguous
+            | Self::Conflict
+            | Self::Unsupported
+            | Self::Filter => false,
         }
     }
 
@@ -206,9 +224,12 @@ impl AbstainReason {
     const fn sole_class(self) -> &'static str {
         match self {
             Self::Payload => SOLE_UNSUPPORTED,
-            Self::Hint | Self::Ambiguous | Self::Resolver | Self::Conflict | Self::Unsupported => {
-                SOLE_DETERMINISTIC
-            }
+            Self::Hint
+            | Self::Ambiguous
+            | Self::Resolver
+            | Self::Conflict
+            | Self::Unsupported
+            | Self::Filter => SOLE_DETERMINISTIC,
         }
     }
 }
@@ -240,29 +261,13 @@ impl Refusal {
 const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 /// Go's `handler.New` default `CheckInterval`.
 const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-/// How long an abstained job stays excluded from this worker's claims, beside
-/// Go; as the queue's only consumer, for the life of the process.
+/// How long an abstained job stays excluded from this worker's claims, unless its
+/// reason [lasts](AbstainReason::lasts).
 const DEFAULT_ABSTAIN_COOLOFF: Duration = Duration::from_secs(600);
-/// Upper bound on remembered abstentions. Beside Go the oldest is forgotten
-/// first; the queue's only consumer forgets none.
+/// Upper bound on remembered abstentions.
 const DEFAULT_MAX_EXCLUDED: usize = 1_024;
 /// How long an in-flight job may keep running after shutdown is requested.
-///
-/// The deployment's 60-second `terminationGracePeriodSeconds` leaves room
-/// after it for the final blocking-manager flush, which
-/// [`DEFAULT_FLUSH_TIMEOUT`] bounds.
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
-/// How long a timed or shutdown flush of the blocking manager may run before
-/// the worker abandons it; the manager keeps its buffer.
-///
-/// The server bounds each statement of a flush (`lock_timeout` 5 s,
-/// `statement_timeout` 10 s), not the transaction: PostgreSQL 16 has no
-/// `transaction_timeout`, and a flush runs about eight statements after a
-/// pool acquire of up to 5 s, so it could otherwise take over a minute. This
-/// allows one full acquire wait plus one statement stalled to its bound.
-/// Shutdown then takes at most the job's 20-second grace or one timed flush in
-/// flight, then the final flush: 35 of the deployment's 60 seconds.
-const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 /// What the liveness check allows beyond each wait's own bound (see
 /// [`ProcessTorrentWorkerConfig::liveness_slack`]).
 pub const DEFAULT_LIVENESS_SLACK: Duration = Duration::from_secs(60);
@@ -289,6 +294,8 @@ struct JobNotes {
     refused: OnceLock<AbstainReason>,
     /// How many torrents had changed and go into a new job, if there are any.
     put_back: OnceLock<usize>,
+    /// The job's torrents could not be deleted, or their hashes not be blocked.
+    deletion_failed: OnceLock<()>,
 }
 
 /// Runtime knobs for [`ProcessTorrentWorker`].
@@ -316,14 +323,12 @@ pub struct ProcessTorrentWorkerConfig {
     /// a live materializer it is ignored, and beside it
     /// `organic_max_priority` is.
     pub sole: bool,
-    /// How long a timed or shutdown flush may run ([`DEFAULT_FLUSH_TIMEOUT`]).
-    pub flush_timeout: Duration,
     /// What the liveness check allows beyond each wait's own bound: the
     /// claim, settle and rollback statements, which have no client-side
     /// bound, and scheduling. The check goes stale once a wait outlives its
     /// bound by this much: a claim past the pool's acquire timeout, a job past
-    /// the job timeout, an idle sleep past its poll, or a flush past the flush
-    /// timeout ([`DEFAULT_LIVENESS_SLACK`]).
+    /// the job timeout, or an idle sleep past its poll
+    /// ([`DEFAULT_LIVENESS_SLACK`]).
     pub liveness_slack: Duration,
 }
 
@@ -338,7 +343,6 @@ impl Default for ProcessTorrentWorkerConfig {
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             organic_max_priority: None,
             sole: false,
-            flush_timeout: DEFAULT_FLUSH_TIMEOUT,
             liveness_slack: DEFAULT_LIVENESS_SLACK,
         }
     }
@@ -349,18 +353,23 @@ impl Default for ProcessTorrentWorkerConfig {
 pub struct ProcessTorrentWorker {
     store: QueueStore,
     materializer: Arc<Materializer>,
-    blocking_manager: Arc<dyn BlockingManager>,
     config: ProcessTorrentWorkerConfig,
-    excluded: Mutex<VecDeque<(String, Instant)>>,
+    excluded: Mutex<Vec<Exclusion>>,
     /// The queue's only consumer has warned that its exclusion list is full.
     excluded_full: AtomicBool,
     metrics: Option<IntCounterVec>,
     sole: Option<SoleMetrics>,
     put_back: Option<IntCounter>,
-    blocking_failures: Option<IntCounterVec>,
+    already_blocked: Option<IntCounter>,
     progress: Option<ProgressMetrics>,
-    timed_flush: Option<TimedFlush>,
     liveness: Arc<WorkerLiveness>,
+}
+
+/// A job that this worker does not claim.
+struct Exclusion {
+    job_id: String,
+    /// `None` for as long as the process runs.
+    until: Option<Instant>,
 }
 
 /// The worker's progress gauges and job-duration histogram: see
@@ -391,67 +400,25 @@ impl ProgressMetrics {
     }
 }
 
-/// A timed or shutdown flush of the blocking manager that failed or was
-/// abandoned; either way the manager keeps its buffer.
-#[derive(Debug, thiserror::Error)]
-pub enum FlushError {
-    /// The manager's flush failed.
-    #[error(transparent)]
-    Blocking(#[from] bitmagnet_blocking::BlockingError),
-    /// The flush outlived [`ProcessTorrentWorkerConfig::flush_timeout`].
-    #[error("blocking flush timed out after {}", go_duration(*.0))]
-    TimedOut(Duration),
-}
-
-impl FlushError {
-    fn failure(&self) -> BlockingFailure {
-        match self {
-            Self::Blocking(error) => BlockingFailure::of_flush(error),
-            Self::TimedOut(_) => BlockingFailure {
-                op: None,
-                sqlstate: None,
-                error: self.to_string(),
-            },
-        }
-    }
-}
-
-/// The shutdown flush failed: its hashes stay out of the persisted filter.
-/// The binary exits with this error, whose text the rollback runbook searches
-/// for.
-#[derive(Debug, thiserror::Error)]
-#[error("flushing blocked info hashes on shutdown")]
-pub struct ShutdownFlushError(#[source] pub FlushError);
-
-/// The blocking manager's flush on a timer: see
-/// [`ProcessTorrentWorker::with_timed_blocking_flush`].
-struct TimedFlush {
-    finalizer: Arc<dyn BlockingFinalizer>,
-    every: Duration,
-}
-
 impl ProcessTorrentWorker {
     #[must_use]
     pub fn new(
         store: QueueStore,
         materializer: Materializer,
-        blocking_manager: Arc<dyn BlockingManager>,
         config: ProcessTorrentWorkerConfig,
     ) -> Self {
         let liveness = Arc::new(WorkerLiveness::new(config.liveness_slack));
         Self {
             store,
             materializer: Arc::new(materializer),
-            blocking_manager,
             config,
-            excluded: Mutex::new(VecDeque::new()),
+            excluded: Mutex::default(),
             excluded_full: AtomicBool::new(false),
             metrics: None,
             sole: None,
             put_back: None,
-            blocking_failures: None,
+            already_blocked: None,
             progress: None,
-            timed_flush: None,
             liveness,
         }
     }
@@ -462,26 +429,6 @@ impl ProcessTorrentWorker {
     #[must_use]
     pub fn liveness(&self) -> Arc<WorkerLiveness> {
         Arc::clone(&self.liveness)
-    }
-
-    /// Flush `finalizer`, the worker's blocking manager, every `every` (the
-    /// manager's `max_flush_wait`) while [`Self::run_until`] runs.
-    ///
-    /// A job deletes the torrents it blocks itself, but the manager adds
-    /// their hashes to the persisted filter only when an operation finds the
-    /// wait elapsed. This worker's only operation is a job's `block`, so
-    /// without the timer a hash stays out of the filter until the next
-    /// blocking job or shutdown. Meanwhile Go's crawler, which reloads the
-    /// filter, can re-admit the torrent. Go's own crawler bounds that with
-    /// frequent `Filter` calls. A zero period leaves it off.
-    #[must_use]
-    pub fn with_timed_blocking_flush(
-        mut self,
-        finalizer: Arc<dyn BlockingFinalizer>,
-        every: Duration,
-    ) -> Self {
-        self.timed_flush = (!every.is_zero()).then_some(TimedFlush { finalizer, every });
-        self
     }
 
     /// Count settled and abstained jobs by `outcome` label, and abstained ones
@@ -508,11 +455,11 @@ impl ProcessTorrentWorker {
         self
     }
 
-    /// Count whole-torrent blocking failures by `op` and `sqlstate_class`
-    /// (see [`register_blocking_failure_metrics`]).
+    /// Count the missing torrents that were blocked (see
+    /// [`register_already_blocked_metric`]).
     #[must_use]
-    pub fn with_blocking_failure_metrics(mut self, blocking_failures: IntCounterVec) -> Self {
-        self.blocking_failures = Some(blocking_failures);
+    pub fn with_already_blocked_metric(mut self, already_blocked: IntCounter) -> Self {
+        self.already_blocked = Some(already_blocked);
         self
     }
 
@@ -588,7 +535,7 @@ impl ProcessTorrentWorker {
             }
             Err(error) => {
                 tracing::error!(%error, "error handling process_torrent job");
-                self.count("error");
+                self.count("error", "");
                 true
             }
         };
@@ -619,31 +566,15 @@ impl ProcessTorrentWorker {
     /// cancelled on stop; side effects already committed by the writer stay,
     /// and the next run of the job redoes them.
     ///
-    /// With [`Self::with_timed_blocking_flush`], a flush falls due a period
-    /// after the loop starts and after each timed flush, and runs between jobs
-    /// or while idle: never beside a job, so it cannot wait on a `block` that
-    /// job holds, and never cut short by `shutdown`, only by the flush timeout.
-    /// One in flight at shutdown completes or times out, then this returns
-    /// without claiming another job.
-    ///
-    /// The idle sleep arms the liveness check `idle` until its poll, and
-    /// again after each flush it runs, which arms `flushing`.
+    /// The idle sleep arms the liveness check `idle` until its poll.
     pub async fn run_until<S>(&self, shutdown: S)
     where
         S: Future<Output = ()>,
     {
         tokio::pin!(shutdown);
-        let mut flush_at = self
-            .timed_flush
-            .as_ref()
-            .map(|timed| tokio::time::Instant::now() + timed.every);
         let mut rng = fastrand::Rng::new();
         loop {
             if (&mut shutdown).now_or_never().is_some() {
-                return;
-            }
-            // A shutdown during the flush claims nothing more.
-            if self.flush_if_due(&mut flush_at).await && (&mut shutdown).now_or_never().is_some() {
                 return;
             }
             let run = self.poll();
@@ -654,7 +585,6 @@ impl ProcessTorrentWorker {
                 () = &mut shutdown => return self.drain(run).await,
             };
             if sleep {
-                // A timed flush due while idle runs without moving the poll.
                 let poll_at = tokio::time::Instant::now()
                     + jittered(
                         self.config.check_interval,
@@ -662,92 +592,15 @@ impl ProcessTorrentWorker {
                         &mut rng,
                     );
                 self.liveness.arm_until(WorkerPhase::Idle, Some(poll_at));
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = &mut shutdown => return,
-                        () = tokio::time::sleep_until(poll_at) => break,
-                        () = sleep_until_some(flush_at) => {
-                            self.flush_if_due(&mut flush_at).await;
-                            // Back to the sleep, whose end the flush may have
-                            // passed.
-                            self.liveness.arm_until(
-                                WorkerPhase::Idle,
-                                Some(poll_at.max(tokio::time::Instant::now())),
-                            );
-                        }
-                    }
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => return,
+                    () = tokio::time::sleep_until(poll_at) => {}
                 }
             } else {
                 tokio::task::yield_now().await;
             }
         }
-    }
-
-    /// [`Self::run_until`] `shutdown`, then flush `finalizer`, the blocking
-    /// manager, once within the flush timeout: Go flushes it when the
-    /// application stops. A timed flush never outlives the loop, so this one
-    /// never overlaps it in the worker and finds only what is still buffered.
-    ///
-    /// A flush that commits or finds nothing pending logs one info line
-    /// saying which; a failed one logs nothing and returns the error the
-    /// binary exits with. So every graceful shutdown leaves exactly one of the
-    /// three, and a worker that leaves none was killed.
-    ///
-    /// # Errors
-    ///
-    /// The flush failed or timed out; the manager keeps its buffer.
-    pub async fn run_then_flush<S>(
-        &self,
-        shutdown: S,
-        finalizer: &dyn BlockingFinalizer,
-    ) -> Result<BlockingFinalizeOutcome, ShutdownFlushError>
-    where
-        S: Future<Output = ()>,
-    {
-        self.run_until(shutdown).await;
-        let outcome = self
-            .finalize_within_timeout(finalizer)
-            .await
-            .map_err(ShutdownFlushError)?;
-        match outcome {
-            BlockingFinalizeOutcome::NothingPending => {
-                tracing::info!("no buffered whole-torrent blocks to flush on shutdown");
-            }
-            BlockingFinalizeOutcome::Flushed { unique_hash_count } => {
-                tracing::info!(
-                    unique_hash_count,
-                    "flushed buffered whole-torrent blocks on shutdown"
-                );
-            }
-        }
-        Ok(outcome)
-    }
-
-    /// Finalize `finalizer`, abandoning it after the flush timeout.
-    ///
-    /// Abandoning is safe: the manager changes its buffer and filter only
-    /// after the store's `COMMIT` returns. The dropped transaction queues a
-    /// `ROLLBACK`, and its connection rejoins the pool only once the server has
-    /// ended the abandoned statement (within `lock_timeout` or
-    /// `statement_timeout`) and rolled back, which also releases the filter's
-    /// advisory lock. Against a server that never answers, the connection
-    /// stays out of the pool, and the lock stays held, until the socket fails
-    /// or the process exits. If the timeout lands after a `COMMIT` the server
-    /// completes, the next flush adds the same hashes again, which the filter
-    /// absorbs.
-    ///
-    /// Arms the liveness check `flushing` for the flush timeout.
-    async fn finalize_within_timeout(
-        &self,
-        finalizer: &dyn BlockingFinalizer,
-    ) -> Result<BlockingFinalizeOutcome, FlushError> {
-        let limit = self.config.flush_timeout;
-        self.liveness.arm(WorkerPhase::Flushing, limit);
-        tokio::time::timeout(limit, finalizer.finalize())
-            .await
-            .map_err(|_| FlushError::TimedOut(limit))?
-            .map_err(FlushError::from)
     }
 
     /// Let the in-flight `run` settle within `shutdown_grace`, else drop it.
@@ -851,7 +704,7 @@ impl ProcessTorrentWorker {
         } else {
             load_writer_plan(pool, &self.materializer, &params).await
         };
-        let plan = match plan {
+        let mut plan = match plan {
             Ok(plan) => plan,
             Err(error) if is_transient_plan_error(&error) => return Ok(go_handler_failure(&error)),
             Err(WriterPlanError::Materialize(MaterializeError::ResolverFailed(failure))) => {
@@ -880,9 +733,10 @@ impl ProcessTorrentWorker {
                 return Err(Refusal::Abstain(reason, error.to_string()));
             }
         };
-        let blocking_manager = self.blocking_manager.as_ref();
-        let persisted = persist_for_job(pool, &params, job.priority, &plan, blocking_manager);
-        match persisted.await {
+        if let Err(error) = self.finish_blocked(job, &mut plan).await {
+            return Ok(go_handler_failure(&blocking_cause(&error).0));
+        }
+        match persist_for_job(pool, &params, job.priority, &plan).await {
             Ok(Persisted {
                 receipt,
                 put_back,
@@ -903,6 +757,9 @@ impl ProcessTorrentWorker {
                     JobVerdict::Split(jobs)
                 })
             }
+            Err(PersistWriterPlanError::Persist(PersistError::Blocking(error))) => {
+                self.deletion_failure(&job.id, &error, notes)
+            }
             Err(PersistWriterPlanError::Persist(error)) if sole && error.is_about_the_data() => {
                 let reason = AbstainReason::Unsupported;
                 let error = error.to_string();
@@ -915,90 +772,78 @@ impl ProcessTorrentWorker {
                     &error,
                 ))
             }
-            Err(error) => Ok(self.persist_failure(&job.id, &error)),
+            Err(error) => Ok(go_handler_failure(&error)),
         }
     }
 
-    /// Go's handler failure for a persist error. A blocking failure's cause,
-    /// which that text leaves out, is logged and counted first.
-    fn persist_failure(&self, job_id: &str, error: &PersistWriterPlanError) -> JobVerdict {
-        if let PersistWriterPlanError::Persist(source) = error {
-            if let Some(failure) = BlockingFailure::of(source) {
-                let op = self.count_blocking_failure(&failure);
-                tracing::error!(
-                    job_id = %job_id,
-                    op,
-                    sqlstate = failure.sqlstate.as_deref(),
-                    error = %failure.error,
-                    "blocking whole-torrent deletes failed"
-                );
-            }
+    /// Takes the job's missing torrents for done that are blocked. This job, or
+    /// another one, has deleted them, and nobody is to bring them back.
+    ///
+    /// The filter can take a hash for blocked that is not, so this is logged. It is
+    /// harmless: the torrent is missing in any case. It can also forget one. Then the
+    /// torrent counts as missing.
+    async fn finish_blocked(
+        &self,
+        job: &DequeuedJob,
+        plan: &mut WriterPlan,
+    ) -> Result<(), BlockError> {
+        let missing = plan.missing();
+        if missing.is_empty() {
+            return Ok(());
         }
-        go_handler_failure(error)
+        let mut connection = self
+            .store
+            .pool()
+            .acquire()
+            .await
+            .map_err(BlockError::Begin)?;
+        let done = blocked(&mut connection, &missing).await?;
+        if done.is_empty() {
+            return Ok(());
+        }
+        tracing::info!(
+            job_id = %job.id,
+            torrents = done.len(),
+            "torrents of a process_torrent job are missing because they were deleted and blocked"
+        );
+        if let Some(already_blocked) = &self.already_blocked {
+            already_blocked.inc_by(u64::try_from(done.len()).unwrap_or(u64::MAX));
+        }
+        plan.are_done(&done);
+        Ok(())
     }
 
-    /// Count `failure` by step and SQLSTATE class; returns its `op` label.
-    fn count_blocking_failure(&self, failure: &BlockingFailure) -> &'static str {
-        let op = failure.op.map_or(OTHER_LABEL, BlockingStoreOp::label);
-        if let Some(blocking_failures) = &self.blocking_failures {
-            blocking_failures
-                .with_label_values(&[op, sqlstate_class(failure.sqlstate.as_deref())])
-                .inc();
+    /// The verdict after nothing was deleted, blocked or written. Go's text leaves out
+    /// the cause.
+    fn deletion_failure(
+        &self,
+        job_id: &str,
+        error: &BlockError,
+        notes: &JobNotes,
+    ) -> Result<JobVerdict, Refusal> {
+        let (cause, sqlstate) = blocking_cause(error);
+        if matches!(error, BlockError::Locked(_)) {
+            tracing::warn!(
+                job_id = %job_id,
+                error = %cause,
+                "abstaining from a process_torrent job whose deletion has waited too long for a lock"
+            );
+            return Err(Refusal::Abstain(AbstainReason::Filter, cause));
         }
-        op
+        let text = format!("blocking whole-torrent deletes failed: {cause}");
+        tracing::error!(job_id = %job_id, sqlstate = sqlstate.as_deref(), "{text}");
+        let _ = notes.deletion_failed.set(());
+        Ok(go_handler_failure(&text))
     }
 
-    /// Flush the blocking manager's buffer within the flush timeout if the
-    /// timed flush is due, then schedule the next one a period after it ends;
-    /// whether it was due. An empty buffer is not flushed. A failure or
-    /// timeout keeps the buffer, as a failed `block` does, for the next flush,
-    /// and is logged and counted like a job's.
-    async fn flush_if_due(&self, flush_at: &mut Option<tokio::time::Instant>) -> bool {
-        let (Some(timed), Some(at)) = (&self.timed_flush, *flush_at) else {
-            return false;
-        };
-        if tokio::time::Instant::now() < at {
-            return false;
-        }
-        match self.finalize_within_timeout(&*timed.finalizer).await {
-            Ok(BlockingFinalizeOutcome::NothingPending) => {}
-            Ok(BlockingFinalizeOutcome::Flushed { unique_hash_count }) => {
-                tracing::info!(
-                    unique_hash_count,
-                    "flushed buffered whole-torrent blocks on the flush interval"
-                );
-            }
-            Err(error) => {
-                let failure = error.failure();
-                let op = self.count_blocking_failure(&failure);
-                tracing::error!(
-                    op,
-                    sqlstate = failure.sqlstate.as_deref(),
-                    error = %failure.error,
-                    "blocking whole-torrent deletes failed on the flush interval"
-                );
-            }
-        }
-        *flush_at = Some(tokio::time::Instant::now() + timed.every);
-        true
-    }
-
-    /// The ids this worker's next claim skips. Beside Go an exclusion expires
-    /// after the cool-off, so Go can claim the row meanwhile. The queue's only
-    /// consumer abstains only on a 401, which latches for the process, so its
-    /// exclusions never expire.
+    /// The ids this worker's next claim skips.
     fn excluded_ids(&self) -> Vec<String> {
         let mut excluded = self.excluded.lock().expect("exclusion list lock");
-        if !self.is_sole() {
-            let now = Instant::now();
-            while excluded
-                .front()
-                .is_some_and(|(_, at)| now.duration_since(*at) >= self.config.abstain_cooloff)
-            {
-                excluded.pop_front();
-            }
-        }
-        excluded.iter().map(|(id, _)| id.clone()).collect()
+        let now = Instant::now();
+        excluded.retain(|exclusion| exclusion.until.is_none_or(|until| now < until));
+        (excluded.iter())
+            .map(|exclusion| exclusion.job_id.clone())
+            .collect()
     }
 
     /// Exclude the abstained `job` from this worker's claims, and whether it
@@ -1006,11 +851,15 @@ impl ProcessTorrentWorker {
     /// next claim would take, so the claims would cycle over the backlog
     /// without end. It leaves the job unexcluded instead, and warns the first
     /// time it is full.
-    fn exclude(&self, job: &DequeuedJob) -> bool {
+    fn exclude(&self, job: &DequeuedJob, reason: AbstainReason) -> bool {
         let mut excluded = self.excluded.lock().expect("exclusion list lock");
         let recorded = excluded.len() < self.config.max_excluded;
         if recorded {
-            excluded.push_back((job.id.clone(), Instant::now()));
+            excluded.push(Exclusion {
+                job_id: job.id.clone(),
+                until: (!reason.lasts(self.is_sole()))
+                    .then(|| Instant::now() + self.config.abstain_cooloff),
+            });
         }
         if excluded.len() >= self.config.max_excluded
             && !self.excluded_full.swap(true, Ordering::Relaxed)
@@ -1071,14 +920,15 @@ impl ProcessTorrentWorker {
                 "failed"
             }
             AdmittedConsumeOutcome::Abstained { job, .. } => {
-                let excluded = self.exclude(job);
                 // Only the handler abstains, and it always records why.
                 let reason = refused.unwrap_or(AbstainReason::Unsupported);
-                self.count_reason("abstained", reason.label());
+                let excluded = self.exclude(job, reason);
+                self.count("abstained", reason.label());
                 return !excluded;
             }
         };
-        self.count(label);
+        let reason = notes.deletion_failed.get().map_or("", |()| DELETION);
+        self.count(label, reason);
         false
     }
 
@@ -1099,11 +949,7 @@ impl ProcessTorrentWorker {
         }
     }
 
-    fn count(&self, outcome: &str) {
-        self.count_reason(outcome, "");
-    }
-
-    fn count_reason(&self, outcome: &str, reason: &str) {
+    fn count(&self, outcome: &str, reason: &str) {
         if let Some(metrics) = &self.metrics {
             metrics.with_label_values(&[outcome, reason]).inc();
         }
@@ -1117,7 +963,7 @@ pub fn register_worker_metrics(
     let counter = IntCounterVec::new(
         prometheus::Opts::new(
             "bitmagnet_process_torrent_worker_jobs_total",
-            "process_torrent jobs claimed by the Rust worker, by outcome, and abstained ones by reason (payload, hint, ambiguous, resolver, conflict, unsupported); `error` counts attempts that failed with a database error",
+            "process_torrent jobs claimed by the Rust worker, by outcome, and abstained ones by reason (payload, hint, ambiguous, resolver, conflict, unsupported, filter = the filter of blocked torrents stays locked); a retry or a failure has the reason `deletion` if torrents could not be deleted and blocked; `error` counts attempts that failed with a database error",
         ),
         &["outcome", "reason"],
     )?;
@@ -1203,6 +1049,21 @@ pub fn register_sole_metrics(
     Ok(SoleMetrics { failed, split })
 }
 
+/// Register the counter of missing torrents that the worker took for done.
+pub fn register_already_blocked_metric(
+    registry: &prometheus::Registry,
+) -> Result<IntCounter, prometheus::Error> {
+    let counter = IntCounter::new(
+        "bitmagnet_process_torrent_worker_already_blocked_torrents_total",
+        "torrents of process_torrent jobs that were missing because they had been deleted and blocked, for example by an earlier attempt of the job",
+    )?;
+    registry.register(Box::new(counter.clone()))?;
+    Ok(counter)
+}
+
+/// The `reason` of an attempt that failed because it could not delete its torrents
+/// and block their hashes.
+const DELETION: &str = "deletion";
 /// The job-duration `outcome` of an abstained job, whose claim rolls back.
 const ABSTAINED: &str = "abstained";
 /// Every job-duration `outcome`: the three settles, then an abstention.
@@ -1267,60 +1128,6 @@ pub fn register_progress_metrics(
     })
 }
 
-/// The `op` and `sqlstate_class` label of a failure that names neither.
-const OTHER_LABEL: &str = "other";
-/// The `sqlstate_class` of a missing grant (insufficient_privilege), kept
-/// apart from the rest of class `42`, which is schema drift (`42P01`,
-/// `42703`, ...).
-const INSUFFICIENT_PRIVILEGE: &str = "42501";
-/// The SQLSTATE classes the blocking-failure counter names: connection,
-/// transaction rollback, access rule, resources, and operator intervention.
-/// Any other class is `other`.
-const SQLSTATE_CLASSES: [&str; 5] = ["08", "40", "42", "53", "57"];
-/// The `sqlstate_class` of a failure without a SQLSTATE.
-const NO_SQLSTATE_LABEL: &str = "none";
-
-fn sqlstate_class(sqlstate: Option<&str>) -> &'static str {
-    match sqlstate {
-        None => NO_SQLSTATE_LABEL,
-        Some(INSUFFICIENT_PRIVILEGE) => INSUFFICIENT_PRIVILEGE,
-        Some(sqlstate) => SQLSTATE_CLASSES
-            .into_iter()
-            .find(|class| sqlstate.starts_with(class))
-            .unwrap_or(OTHER_LABEL),
-    }
-}
-
-/// Register the worker's whole-torrent blocking-failure counter in
-/// `registry`, with every label pair at zero, so it is scraped before the
-/// first failure.
-pub fn register_blocking_failure_metrics(
-    registry: &prometheus::Registry,
-) -> Result<IntCounterVec, prometheus::Error> {
-    let counter = IntCounterVec::new(
-        prometheus::Opts::new(
-            "bitmagnet_process_torrent_worker_blocking_failures_total",
-            "Whole-torrent blocking failures per failed process_torrent attempt, each failing it with `blocking whole-torrent deletes failed`, and per failed timed flush, by failed step (transaction, delete_torrents, bloom_filter, other) and SQLSTATE class (08, 40, 42501 = missing grant, 42 = rest of class 42, 53, 57, other, none)",
-        ),
-        &["op", "sqlstate_class"],
-    )?;
-    for op in BlockingStoreOp::ALL
-        .map(BlockingStoreOp::label)
-        .into_iter()
-        .chain([OTHER_LABEL])
-    {
-        for class in [INSUFFICIENT_PRIVILEGE]
-            .into_iter()
-            .chain(SQLSTATE_CLASSES)
-            .chain([OTHER_LABEL, NO_SQLSTATE_LABEL])
-        {
-            counter.with_label_values(&[op, class]);
-        }
-    }
-    registry.register(Box::new(counter.clone()))?;
-    Ok(counter)
-}
-
 /// `interval` moved by a uniform draw from `[-jitter, +jitter]`, so the mean
 /// stays `interval`. A jitter above the interval is capped at it, so the
 /// result is never negative.
@@ -1331,14 +1138,6 @@ fn jittered(interval: Duration, jitter: Duration, rng: &mut fastrand::Rng) -> Du
     }
     let nanos = u64::try_from(jitter.as_nanos()).unwrap_or(u64::MAX);
     interval + Duration::from_nanos(rng.u64(0..=nanos.saturating_mul(2))) - jitter
-}
-
-/// Sleep until `at`, or forever without one.
-async fn sleep_until_some(at: Option<tokio::time::Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
 }
 
 fn go_handler_failure(error: &dyn std::fmt::Display) -> JobVerdict {
@@ -1698,17 +1497,6 @@ mod tests {
         );
     }
 
-    struct UnusedBlocker;
-
-    impl BlockingManager for UnusedBlocker {
-        fn block<'a>(
-            &'a self,
-            _targets: &'a [crate::DeleteTarget],
-        ) -> futures::future::BoxFuture<'a, Result<(), crate::BoxError>> {
-            panic!("no job here reaches the writer")
-        }
-    }
-
     /// Every admission checks the keys before serde and before the database: no
     /// server listens on the pool's address, so a job that reached the
     /// database would fail as Go's handler does, not abstain.
@@ -1721,7 +1509,6 @@ mod tests {
         let worker = ProcessTorrentWorker::new(
             QueueStore::new(pool),
             Materializer::from_core().expect("compile embedded classifier"),
-            Arc::new(UnusedBlocker),
             ProcessTorrentWorkerConfig::default(),
         );
         let job = |payload: String| DequeuedJob {
@@ -2186,16 +1973,7 @@ mod tests {
         )
         .with_metrics(jobs.clone())
         .with_sole_metrics(sole.clone());
-        let job = DequeuedJob {
-            id: "job".to_owned(),
-            fingerprint: String::new(),
-            queue: bitmagnet_queue::PROCESS_TORRENT.to_owned(),
-            original_status: bitmagnet_queue::QueueJobStatus::Pending,
-            payload: String::new(),
-            retries: 0,
-            max_retries: 2,
-            priority: 0,
-        };
+        let job = a_job("job");
         for reason in [
             AbstainReason::Conflict,
             AbstainReason::Unsupported,
@@ -2222,23 +2000,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sqlstates_count_by_named_class() {
-        for (sqlstate, class) in [
-            (Some("08006"), "08"),
-            (Some("40001"), "40"),
-            (Some("42501"), "42501"),
-            (Some("42P01"), "42"),
-            (Some("42703"), "42"),
-            (Some("53100"), "53"),
-            (Some("57014"), "57"),
-            (Some("23505"), "other"),
-            (None, "none"),
-        ] {
-            assert_eq!(sqlstate_class(sqlstate), class, "{sqlstate:?}");
-        }
-    }
-
     /// A writer the log capture below appends to.
     struct Capture(Arc<Mutex<Vec<u8>>>);
 
@@ -2256,47 +2017,27 @@ mod tests {
         }
     }
 
-    /// Without PostgreSQL, a store failure with no SQLSTATE: logged and
-    /// counted as `other`/`none` under Go's job text. Another persist error
-    /// keeps its own text and logs nothing here. `worker_pg` covers the
-    /// PostgreSQL store's permission failures.
+    fn a_job(id: &str) -> DequeuedJob {
+        DequeuedJob {
+            id: id.to_owned(),
+            fingerprint: String::new(),
+            queue: bitmagnet_queue::PROCESS_TORRENT.to_owned(),
+            original_status: bitmagnet_queue::QueueJobStatus::Pending,
+            payload: String::new(),
+            retries: 0,
+            max_retries: 2,
+            priority: 0,
+        }
+    }
+
+    /// A filter that stays locked is no failure of the job. Any other cause is, with
+    /// Go's text, and shows in the counter. `worker_pg` has the causes that only
+    /// PostgreSQL gives.
     #[tokio::test]
-    async fn a_blocking_failure_is_logged_and_counted_under_gos_job_text() {
+    async fn only_a_locked_filter_does_not_fail_the_job() {
         let registry = prometheus::Registry::new();
-        let failures = register_blocking_failure_metrics(&registry).unwrap();
-        let exposition = prometheus::TextEncoder::new()
-            .encode_to_string(&registry.gather())
-            .unwrap();
-        let series = |text: &str| {
-            text.lines()
-                .filter(|line| {
-                    line.starts_with("bitmagnet_process_torrent_worker_blocking_failures_total{")
-                })
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(series(&exposition).len(), 4 * 8, "{exposition}");
-        assert!(series(&exposition).iter().all(|line| line.ends_with(" 0")));
-
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://postgres@127.0.0.1:1/unreachable")
-            .expect("lazy pool");
-        let worker = ProcessTorrentWorker::new(
-            QueueStore::new(pool),
-            Materializer::from_core().expect("compile embedded classifier"),
-            Arc::new(UnusedBlocker),
-            ProcessTorrentWorkerConfig::default(),
-        )
-        .with_blocking_failure_metrics(failures.clone());
-        let blocking = PersistWriterPlanError::Persist(crate::PersistError::Blocking(Box::new(
-            bitmagnet_blocking::BlockingError::Store(Box::new(std::io::Error::other(
-                "store unavailable",
-            ))),
-        )));
-        let database = PersistWriterPlanError::Persist(crate::PersistError::Database(
-            sqlx::Error::PoolTimedOut,
-        ));
-
+        let jobs = register_worker_metrics(&registry).unwrap();
+        let worker = idle_worker(Duration::from_secs(1)).with_metrics(jobs.clone());
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&buffer);
         let subscriber = tracing_subscriber::fmt()
@@ -2304,85 +2045,71 @@ mod tests {
             .without_time()
             .with_writer(move || Capture(Arc::clone(&sink)))
             .finish();
-        let (blocked, failed) = tracing::subscriber::with_default(subscriber, || {
+        let notes = JobNotes::default();
+        let (locked, broken) = tracing::subscriber::with_default(subscriber, || {
             // A callsite's interest cached before this subscriber existed, on
             // another test's thread, would hide its lines.
             tracing::callsite::rebuild_interest_cache();
-            (
-                worker.persist_failure("job-1", &blocking),
-                worker.persist_failure("job-2", &database),
-            )
+            let locked = BlockError::Locked(sqlx::Error::PoolTimedOut);
+            let locked = worker.deletion_failure("job-1", &locked, &notes);
+            assert!(notes.deletion_failed.get().is_none());
+            let broken = BlockError::Filter {
+                step: "read",
+                source: sqlx::Error::PoolClosed,
+            };
+            (locked, worker.deletion_failure("job-2", &broken, &notes))
         });
 
-        assert_eq!(
-            blocked,
-            JobVerdict::Fail("job failed to process: blocking whole-torrent deletes failed".into())
+        assert!(
+            matches!(locked, Err(Refusal::Abstain(AbstainReason::Filter, _))),
+            "{locked:?}"
         );
-        assert_eq!(
-            failed,
-            JobVerdict::Fail(format!(
-                "job failed to process: {}",
-                sqlx::Error::PoolTimedOut
-            ))
+        let text = format!(
+            "blocking whole-torrent deletes failed: failed to read the filter of blocked torrents: {}",
+            sqlx::Error::PoolClosed
         );
-        let text = String::from_utf8(buffer.lock().expect("capture lock").clone()).unwrap();
-        assert_eq!(
-            text.lines().map(str::trim_start).collect::<Vec<_>>(),
-            [
-                "ERROR bitmagnet_processor::worker: blocking whole-torrent deletes failed \
-                 job_id=job-1 op=\"other\" error=atomic blocking-store commit failed: \
-                 store unavailable"
-            ]
-        );
-        let exposition = prometheus::TextEncoder::new()
-            .encode_to_string(&registry.gather())
-            .unwrap();
-        assert_eq!(
-            series(&exposition)
-                .into_iter()
-                .filter(|line| !line.ends_with(" 0"))
-                .collect::<Vec<_>>(),
-            ["bitmagnet_process_torrent_worker_blocking_failures_total\
-                 {op=\"other\",sqlstate_class=\"none\"} 1"]
-        );
+        let failure = format!("job failed to process: {text}");
+        assert_eq!(broken.unwrap(), JobVerdict::Fail(failure.clone()));
+        let log = String::from_utf8(buffer.lock().expect("capture lock").clone()).unwrap();
+        let lines: Vec<_> = log.lines().map(str::trim_start).collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines[0].starts_with("WARN ") && lines[0].contains("job_id=job-1"));
+        assert!(lines[1].starts_with("ERROR ") && lines[1].contains(&text));
+
+        let outcome = AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed {
+            job: a_job("job-2"),
+            error: failure,
+        });
+        assert!(!worker.observe(&outcome, &notes));
+        assert_eq!(jobs.with_label_values(&["failed", "deletion"]).get(), 1);
     }
 
-    /// A finalizer that returns scripted outcomes, then `NothingPending`. With
-    /// `hold`, its first call waits for `release` after signalling `entered`.
-    #[derive(Default)]
-    struct ScriptedFinalizer {
-        outcomes:
-            Mutex<VecDeque<Result<BlockingFinalizeOutcome, bitmagnet_blocking::BlockingError>>>,
-        calls: std::sync::atomic::AtomicUsize,
-        hold: bool,
-        entered: tokio::sync::Notify,
-        release: tokio::sync::Notify,
-    }
+    /// The queue's only consumer leaves a job alone for good if TMDB has refused its
+    /// key. A locked filter is free again some time, and then the job is taken again.
+    #[tokio::test]
+    async fn a_job_is_left_alone_for_as_long_as_its_reason_lasts() {
+        let excluded_after_the_cooloff = |sole: bool| {
+            let mut worker = idle_worker_with(ProcessTorrentWorkerConfig {
+                abstain_cooloff: Duration::ZERO,
+                sole,
+                ..ProcessTorrentWorkerConfig::default()
+            });
+            let live = Materializer::from_core_with_resolver(
+                Arc::new(bitmagnet_classifier::NullContentResolver),
+                tokio::runtime::Handle::current(),
+            );
+            worker.materializer = Arc::new(live.expect("a live materializer"));
+            assert_eq!(worker.is_sole(), sole);
+            assert!(worker.exclude(&a_job("refused key"), AbstainReason::Resolver));
+            assert!(worker.exclude(&a_job("locked filter"), AbstainReason::Filter));
+            worker.excluded_ids()
+        };
+        assert_eq!(excluded_after_the_cooloff(true), ["refused key"]);
+        assert!(excluded_after_the_cooloff(false).is_empty());
 
-    impl ScriptedFinalizer {
-        fn calls(&self) -> usize {
-            self.calls.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl BlockingFinalizer for ScriptedFinalizer {
-        async fn finalize(
-            &self,
-        ) -> Result<BlockingFinalizeOutcome, bitmagnet_blocking::BlockingError> {
-            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // On a stopped clock a loop that never sleeps would never end.
-            assert!(call < 1_000, "the loop spins");
-            if self.hold && call == 0 {
-                self.entered.notify_one();
-                self.release.notified().await;
-            }
-            self.outcomes
-                .lock()
-                .expect("outcomes lock")
-                .pop_front()
-                .unwrap_or(Ok(BlockingFinalizeOutcome::NothingPending))
-        }
+        let worker = idle_worker(Duration::from_secs(1));
+        assert!(worker.exclude(&a_job("locked filter"), AbstainReason::Filter));
+        assert_eq!(worker.excluded_ids(), ["locked filter"]);
     }
 
     /// A worker whose every poll fails at once: no server listens on the
@@ -2410,293 +2137,8 @@ mod tests {
         ProcessTorrentWorker::new(
             QueueStore::new(pool),
             Materializer::from_core().expect("compile embedded classifier"),
-            Arc::new(UnusedBlocker),
             config,
         )
-    }
-
-    /// An error and its sources, outermost first, as `anyhow` prints them.
-    fn error_chain(error: &(dyn std::error::Error + 'static)) -> Vec<String> {
-        std::iter::successors(Some(error), |error| error.source())
-            .map(ToString::to_string)
-            .collect()
-    }
-
-    /// Every graceful shutdown leaves exactly one sign of how its flush
-    /// ended: the flushed-hashes line, the nothing-pending line, or the error
-    /// the binary exits with, including when the flush times out.
-    #[tokio::test]
-    async fn the_shutdown_flush_leaves_exactly_one_outcome() {
-        let buffer = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&buffer);
-        let _logs = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_ansi(false)
-                .without_time()
-                .with_writer(move || Capture(Arc::clone(&sink)))
-                .finish(),
-        );
-        // A callsite's interest cached before this subscriber existed, on
-        // another test's thread, would hide its lines.
-        tracing::callsite::rebuild_interest_cache();
-        let worker = idle_worker_with(ProcessTorrentWorkerConfig {
-            check_interval: Duration::from_secs(3_600),
-            flush_timeout: Duration::from_millis(50),
-            ..ProcessTorrentWorkerConfig::default()
-        });
-        let shutdown = |finalizer: ScriptedFinalizer| {
-            let worker = &worker;
-            async move {
-                let started = tokio::time::Instant::now();
-                let result = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    worker.run_then_flush(std::future::ready(()), &finalizer),
-                )
-                .await
-                .expect("the shutdown flush ends");
-                assert_eq!(finalizer.calls(), 1);
-                (result, started.elapsed())
-            }
-        };
-        let lines = || {
-            String::from_utf8(buffer.lock().expect("capture lock").clone())
-                .unwrap()
-                .lines()
-                .map(str::trim_start)
-                .filter(|line| line.contains("on shutdown"))
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        };
-
-        let (flushed, _) = shutdown(ScriptedFinalizer {
-            outcomes: Mutex::new(VecDeque::from([Ok(BlockingFinalizeOutcome::Flushed {
-                unique_hash_count: 3,
-            })])),
-            ..ScriptedFinalizer::default()
-        })
-        .await;
-        assert_eq!(
-            flushed.unwrap(),
-            BlockingFinalizeOutcome::Flushed {
-                unique_hash_count: 3
-            }
-        );
-        let (empty, _) = shutdown(ScriptedFinalizer::default()).await;
-        assert_eq!(empty.unwrap(), BlockingFinalizeOutcome::NothingPending);
-        assert_eq!(
-            lines(),
-            [
-                "INFO bitmagnet_processor::worker: flushed buffered whole-torrent blocks \
-                 on shutdown unique_hash_count=3",
-                "INFO bitmagnet_processor::worker: no buffered whole-torrent blocks to \
-                 flush on shutdown",
-            ]
-        );
-
-        let (failed, _) = shutdown(ScriptedFinalizer {
-            outcomes: Mutex::new(VecDeque::from([Err(
-                bitmagnet_blocking::BlockingError::Store(Box::new(std::io::Error::other(
-                    "store unavailable",
-                ))),
-            )])),
-            ..ScriptedFinalizer::default()
-        })
-        .await;
-        assert_eq!(
-            error_chain(&failed.unwrap_err()),
-            [
-                "flushing blocked info hashes on shutdown",
-                "atomic blocking-store commit failed",
-                "store unavailable",
-            ]
-        );
-        // A flush that never returns is abandoned at the flush timeout.
-        let (stalled, waited) = shutdown(ScriptedFinalizer {
-            hold: true,
-            ..ScriptedFinalizer::default()
-        })
-        .await;
-        assert_eq!(
-            error_chain(&stalled.unwrap_err()),
-            [
-                "flushing blocked info hashes on shutdown",
-                "blocking flush timed out after 50ms",
-            ]
-        );
-        assert!(
-            (Duration::from_millis(50)..Duration::from_secs(1)).contains(&waited),
-            "{waited:?}"
-        );
-        assert_eq!(
-            lines().len(),
-            2,
-            "a failed shutdown flush logs no info line"
-        );
-    }
-
-    /// A timed flush that outlives the flush timeout is abandoned, logged and
-    /// counted without a job or a SQLSTATE, and retried the next period.
-    #[tokio::test]
-    async fn a_timed_flush_past_the_flush_timeout_is_abandoned_counted_and_retried() {
-        let registry = prometheus::Registry::new();
-        let failures = register_blocking_failure_metrics(&registry).unwrap();
-        let finalizer = Arc::new(ScriptedFinalizer {
-            hold: true,
-            ..ScriptedFinalizer::default()
-        });
-        let worker = idle_worker_with(ProcessTorrentWorkerConfig {
-            check_interval: Duration::from_secs(3_600),
-            flush_timeout: Duration::from_millis(50),
-            ..ProcessTorrentWorkerConfig::default()
-        })
-        .with_blocking_failure_metrics(failures.clone())
-        .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(20));
-
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            worker.run_until(async {
-                while finalizer.calls() < 2 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            }),
-        )
-        .await
-        .expect("the abandoned flush is retried");
-        let exposition = prometheus::TextEncoder::new()
-            .encode_to_string(&registry.gather())
-            .unwrap();
-        assert_eq!(
-            exposition
-                .lines()
-                .filter(|line| line
-                    .starts_with("bitmagnet_process_torrent_worker_blocking_failures_total{"))
-                .filter(|line| !line.ends_with(" 0"))
-                .collect::<Vec<_>>(),
-            ["bitmagnet_process_torrent_worker_blocking_failures_total\
-                 {op=\"other\",sqlstate_class=\"none\"} 1"]
-        );
-        assert_eq!(
-            FlushError::TimedOut(Duration::from_millis(50))
-                .failure()
-                .error,
-            "blocking flush timed out after 50ms"
-        );
-    }
-
-    /// While idle the timed flush runs every period without an extra poll; a
-    /// failure is logged and counted without a job, and the next period
-    /// retries; a flush is logged with its hash count; an empty one is silent.
-    #[tokio::test]
-    async fn the_timed_flush_runs_while_idle_logs_counts_and_retries() {
-        let registry = prometheus::Registry::new();
-        let jobs = register_worker_metrics(&registry).unwrap();
-        let failures = register_blocking_failure_metrics(&registry).unwrap();
-        let finalizer = Arc::new(ScriptedFinalizer {
-            outcomes: Mutex::new(VecDeque::from([
-                Err(bitmagnet_blocking::BlockingError::Store(Box::new(
-                    std::io::Error::other("store unavailable"),
-                ))),
-                Ok(BlockingFinalizeOutcome::Flushed {
-                    unique_hash_count: 2,
-                }),
-            ])),
-            ..ScriptedFinalizer::default()
-        });
-        let worker = idle_worker(Duration::from_secs(3_600))
-            .with_metrics(jobs.clone())
-            .with_blocking_failure_metrics(failures)
-            .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(40));
-        assert!(idle_worker(Duration::from_secs(1))
-            .with_timed_blocking_flush(finalizer.clone(), Duration::ZERO)
-            .timed_flush
-            .is_none());
-
-        let buffer = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&buffer);
-        let _logs = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_ansi(false)
-                .without_time()
-                .with_writer(move || Capture(Arc::clone(&sink)))
-                .finish(),
-        );
-        // A callsite's interest cached before this subscriber existed, on
-        // another test's thread, would hide its lines.
-        tracing::callsite::rebuild_interest_cache();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            worker.run_until(async {
-                while finalizer.calls() < 4 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }),
-        )
-        .await
-        .expect("four timed flushes");
-
-        assert_eq!(
-            jobs.with_label_values(&["error", ""]).get(),
-            1,
-            "one poll: the flushes did not move it"
-        );
-        let text = String::from_utf8(buffer.lock().expect("capture lock").clone()).unwrap();
-        let flush_lines = text
-            .lines()
-            .map(str::trim_start)
-            .filter(|line| line.contains("flush interval"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            flush_lines,
-            [
-                "ERROR bitmagnet_processor::worker: blocking whole-torrent deletes failed \
-                 on the flush interval op=\"other\" error=atomic blocking-store commit \
-                 failed: store unavailable",
-                "INFO bitmagnet_processor::worker: flushed buffered whole-torrent blocks \
-                 on the flush interval unique_hash_count=2",
-            ]
-        );
-        let exposition = prometheus::TextEncoder::new()
-            .encode_to_string(&registry.gather())
-            .unwrap();
-        assert_eq!(
-            exposition
-                .lines()
-                .filter(|line| line
-                    .starts_with("bitmagnet_process_torrent_worker_blocking_failures_total{"))
-                .filter(|line| !line.ends_with(" 0"))
-                .collect::<Vec<_>>(),
-            ["bitmagnet_process_torrent_worker_blocking_failures_total\
-                 {op=\"other\",sqlstate_class=\"none\"} 1"]
-        );
-    }
-
-    /// With a period shorter than the check interval, as in production (300 s
-    /// against the canary's 600 s), the flushes neither delay nor add polls,
-    /// and each re-arms the timer rather than spinning.
-    #[tokio::test(start_paused = true)]
-    async fn a_short_period_neither_moves_the_poll_nor_spins() {
-        let registry = prometheus::Registry::new();
-        let jobs = register_worker_metrics(&registry).unwrap();
-        let finalizer = Arc::new(ScriptedFinalizer::default());
-        let worker = idle_worker(Duration::from_millis(200))
-            .with_metrics(jobs.clone())
-            .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(30));
-
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            worker.run_until(tokio::time::sleep(Duration::from_secs(1))),
-        )
-        .await
-        .expect("the loop stops at shutdown");
-
-        // The clock only moves when the loop waits, so the numbers are exact. A
-        // poll takes 20 ms to fail and the next one comes 200 ms later: at 0,
-        // 220, 440, 660 and 880 ms.
-        let polls = jobs.with_label_values(&["error", ""]).get();
-        assert_eq!(polls, 5);
-        // One flush per 30 ms period, and one that waits for a poll is late.
-        let flushes = finalizer.calls();
-        assert!((30..=33).contains(&flushes), "{flushes} flushes");
     }
 
     /// The idle sleep stays within `check_interval ± check_jitter`, reaches
@@ -2743,7 +2185,6 @@ mod tests {
         let worker = ProcessTorrentWorker::new(
             QueueStore::new(pool),
             Materializer::from_core().expect("compile embedded classifier"),
-            Arc::new(UnusedBlocker),
             ProcessTorrentWorkerConfig {
                 check_interval: interval,
                 check_jitter: Duration::from_millis(95),
@@ -2804,44 +2245,6 @@ mod tests {
         // Polls at 0, 201 and 402 ms.
         let errors = jobs.with_label_values(&["error", ""]).get();
         assert_eq!(errors, 3);
-    }
-
-    /// Shutdown does not cut a timed flush short or start another: the loop
-    /// returns once the flush in flight completes, after exactly one call.
-    #[tokio::test]
-    async fn a_timed_flush_in_flight_at_shutdown_completes_once() {
-        let finalizer = Arc::new(ScriptedFinalizer {
-            hold: true,
-            ..ScriptedFinalizer::default()
-        });
-        let worker = idle_worker(Duration::from_secs(3_600))
-            .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(20));
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let run = worker.run_until(async {
-            let _ = stopped.await;
-        });
-        tokio::pin!(run);
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::select! {
-                () = &mut run => panic!("the loop returned before shutdown"),
-                () = finalizer.entered.notified() => {}
-            }
-        })
-        .await
-        .expect("a timed flush starts");
-        stop.send(()).unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut run)
-                .await
-                .is_err(),
-            "shutdown waits for the flush in flight"
-        );
-        finalizer.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), &mut run)
-            .await
-            .expect("the loop returns once the flush completes");
-        assert_eq!(finalizer.calls(), 1);
     }
 
     /// The progress metrics start at zero, with every job outcome's histogram
@@ -3030,11 +2433,10 @@ mod tests {
     }
 
     /// The loop stays live through each wait that keeps to its own bound: a
-    /// claim that waits out the pool's acquire timeout, an idle sleep much
-    /// longer than the slack, and timed flushes during it, each further apart
-    /// than its timeout plus the slack.
+    /// claim that waits out the pool's acquire timeout, and an idle sleep much
+    /// longer than the slack.
     #[tokio::test(start_paused = true)]
-    async fn the_loop_stays_live_through_slow_claims_long_sleeps_and_flushes() {
+    async fn the_loop_stays_live_through_slow_claims_and_long_sleeps() {
         let slack = Duration::from_millis(150);
         // Each failed poll waits out a 600 ms acquire timeout: four times the
         // slack, so only the claim's own bound covers it.
@@ -3062,100 +2464,6 @@ mod tests {
         let checks = liveness_while_running(&sleeper, Duration::from_millis(1_500)).await;
         assert!(stale_checks(&checks).is_empty(), "{checks:?}");
         assert!(saw(&checks, "ok: idle"), "{checks:?}");
-
-        // Flushes 300 ms apart during that sleep: each flush's own deadline
-        // (20 ms plus the slack) lapses long before the next one.
-        let finalizer = Arc::new(ScriptedFinalizer::default());
-        let flusher = unreachable_worker(
-            Duration::from_millis(1),
-            ProcessTorrentWorkerConfig {
-                check_interval: Duration::from_secs(1),
-                flush_timeout: Duration::from_millis(20),
-                liveness_slack: slack,
-                ..ProcessTorrentWorkerConfig::default()
-            },
-        )
-        .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(300));
-        let checks = liveness_while_running(&flusher, Duration::from_millis(1_500)).await;
-        assert!(finalizer.calls() >= 3, "{} flushes", finalizer.calls());
-        assert!(stale_checks(&checks).is_empty(), "{checks:?}");
-        assert!(saw(&checks, "ok: idle"), "{checks:?}");
-    }
-
-    /// A timed flush still waiting within its flush timeout keeps the loop
-    /// live, however long that is beside the slack and the idle sleep.
-    #[tokio::test(start_paused = true)]
-    async fn a_flush_within_its_timeout_stays_live() {
-        let finalizer = Arc::new(ScriptedFinalizer {
-            hold: true,
-            ..ScriptedFinalizer::default()
-        });
-        let worker = unreachable_worker(
-            Duration::from_millis(1),
-            ProcessTorrentWorkerConfig {
-                check_interval: Duration::from_millis(200),
-                flush_timeout: Duration::from_secs(5),
-                liveness_slack: Duration::from_millis(100),
-                ..ProcessTorrentWorkerConfig::default()
-            },
-        )
-        .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(50));
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let sampler = {
-            let liveness = worker.liveness();
-            let finalizer = Arc::clone(&finalizer);
-            tokio::spawn(async move {
-                finalizer.entered.notified().await;
-                // 600 ms held: past the idle poll plus the slack (300 ms).
-                let mut held = Vec::new();
-                for _ in 0..120 {
-                    held.push(liveness.check());
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                finalizer.release.notify_one();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let after = liveness.check();
-                stop.send(()).unwrap();
-                (held, after)
-            })
-        };
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            worker.run_until(async {
-                let _ = stopped.await;
-            }),
-        )
-        .await
-        .expect("the loop stops once the flush is released");
-        let (held, after) = sampler.await.unwrap();
-        assert!(
-            held.iter().all(|check| check
-                .as_ref()
-                .is_ok_and(|text| text.starts_with("ok: flushing"))),
-            "{held:?}"
-        );
-        assert!(after.is_ok(), "{after:?}");
-    }
-
-    /// A finalizer whose first call keeps its thread until `release`, where no
-    /// timeout can cut it short.
-    struct ThreadBlockingFinalizer {
-        blocked: tokio::sync::Notify,
-        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl BlockingFinalizer for ThreadBlockingFinalizer {
-        async fn finalize(
-            &self,
-        ) -> Result<BlockingFinalizeOutcome, bitmagnet_blocking::BlockingError> {
-            let first = self.release.lock().expect("release lock").take();
-            if let Some(release) = first {
-                self.blocked.notify_one();
-                let _ = release.recv();
-            }
-            Ok(BlockingFinalizeOutcome::NothingPending)
-        }
     }
 
     /// The first check that is `wanted`, however long a busy machine takes.
@@ -3176,44 +2484,45 @@ mod tests {
 
     /// A wait that outlives its own bound by the slack turns the check stale,
     /// naming the phase, and the check is live again once the loop moves on.
-    /// Here a flush blocks its thread until the check has turned stale.
+    /// Here something blocks the loop's thread in its idle sleep, until the check has
+    /// turned stale.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wait_past_its_bound_is_stale_until_the_loop_moves_on() {
-        let (release, released) = std::sync::mpsc::channel();
-        let finalizer = Arc::new(ThreadBlockingFinalizer {
-            blocked: tokio::sync::Notify::new(),
-            release: Mutex::new(Some(released)),
-        });
         let worker = unreachable_worker(
             Duration::from_millis(1),
             ProcessTorrentWorkerConfig {
-                check_interval: Duration::from_secs(3_600),
-                flush_timeout: Duration::from_millis(50),
+                check_interval: Duration::from_millis(200),
                 liveness_slack: Duration::from_millis(100),
                 ..ProcessTorrentWorkerConfig::default()
             },
-        )
-        .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(50));
+        );
+        let is_idle = |check: &Result<String, String>| {
+            check
+                .as_ref()
+                .is_ok_and(|text| text.starts_with("ok: idle"))
+        };
+        let (block, blocked) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         // The loop runs on this thread; the sampler on the runtime's workers.
         let sampler = {
             let liveness = worker.liveness();
             tokio::spawn(async move {
-                finalizer.blocked.notified().await;
+                blocked.await.unwrap();
                 let stale = first_check(&liveness, Result::is_err).await;
                 release.send(()).unwrap();
-                let idle = |check: &Result<String, String>| {
-                    check
-                        .as_ref()
-                        .is_ok_and(|text| text.starts_with("ok: idle"))
-                };
-                let _ = first_check(&liveness, idle).await;
+                let _ = first_check(&liveness, is_idle).await;
                 stop.send(()).unwrap();
                 stale
             })
         };
+        let liveness = worker.liveness();
         worker
             .run_until(async {
+                let _ = first_check(&liveness, is_idle).await;
+                block.send(()).unwrap();
+                // Keeps the loop's thread, and not only this future.
+                let _ = released.recv();
                 let _ = stopped.await;
             })
             .await;
@@ -3222,7 +2531,7 @@ mod tests {
         assert!(
             stale
                 .as_ref()
-                .is_err_and(|text| text.starts_with("stale: flushing, progress overdue by ")),
+                .is_err_and(|text| text.starts_with("stale: idle, progress overdue by ")),
             "{stale:?}"
         );
     }

@@ -7,10 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use bitmagnet_blocking::{BlockingFinalizeOutcome, BlockingFinalizer};
 use bitmagnet_db::PgPool;
 use bitmagnet_dht_crawler::{
-    DhtCrawlerPipelineExit, DhtCrawlerPipelineHandles, DhtCrawlerPipelineObservabilityHandle,
+    DhtCrawlerPipelineExit, DhtCrawlerPipelineObservabilityHandle,
     DhtCrawlerPipelineObservabilitySnapshot, DhtCrawlerPipelineSupervisor,
 };
 use hyper::server::conn::http1::Builder as HttpConnectionBuilder;
@@ -63,19 +62,6 @@ pub struct DhtCrawlerWriterTaskExit<T> {
     pub result: Option<Result<T, JoinError>>,
 }
 
-/// Deliberate disposition of the retained external finalizer capability.
-///
-/// No process path retries automatically. A returned store error can represent
-/// an acknowledged or ambiguous commit and the stable Bloom mutation is not
-/// replay-idempotent. Cancellation additionally lacks producer-quiescence proof.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DhtCrawlerWriterFinalizerDisposition {
-    Completed(BlockingFinalizeOutcome),
-    AbandonedAmbiguous,
-    AbandonedUnprovenQuiescence,
-}
-
 /// Terminal evidence for caller-owned PostgreSQL pool closure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -95,7 +81,6 @@ pub struct DhtCrawlerWriterProcessExit {
     pub supervisor: DhtCrawlerWriterTaskExit<DhtCrawlerPipelineExit>,
     pub http: DhtCrawlerWriterTaskExit<io::Result<()>>,
     pub metrics: Option<DhtCrawlerWriterTaskExit<()>>,
-    pub finalizer: DhtCrawlerWriterFinalizerDisposition,
     pub pool_close: DhtCrawlerWriterPoolCloseDisposition,
     pub final_observability: DhtCrawlerPipelineObservabilitySnapshot,
 }
@@ -128,10 +113,6 @@ impl DhtCrawlerWriterProcessExit {
                         Some(Err(error)) if error.is_cancelled()
                     )
             })
-            && matches!(
-                self.finalizer,
-                DhtCrawlerWriterFinalizerDisposition::Completed(_)
-            )
             && self.pool_close == DhtCrawlerWriterPoolCloseDisposition::Closed
     }
 }
@@ -191,18 +172,16 @@ fn signal_stream_closed() -> io::Error {
 }
 
 /// Own the writer graph, HTTP server, signal watcher, optional metrics task,
-/// external finalizer decision, and PostgreSQL pool through one process lifetime.
+/// and PostgreSQL pool through one process lifetime.
 ///
 /// HTTP remains available until the graph drains, allowing readiness to turn
 /// 503 before listener shutdown. The pool remains open until graph and HTTP
-/// owners are joined, the no-retry finalizer disposition is recorded, and the
-/// retained capability is dropped. Metrics stop only after the pool-close gate.
+/// owners are joined. Metrics stop only after the pool-close gate.
 #[allow(clippy::too_many_arguments)]
 pub async fn supervise_writer_process<S>(
     listener: TcpListener,
     pool: PgPool,
     supervisor: DhtCrawlerPipelineSupervisor,
-    handles: DhtCrawlerPipelineHandles,
     observability: DhtCrawlerPipelineObservabilityHandle,
     metrics: Option<JoinHandle<()>>,
     signal: S,
@@ -211,11 +190,6 @@ pub async fn supervise_writer_process<S>(
 where
     S: Future<Output = io::Result<DhtCrawlerWriterProcessSignal>> + Send + 'static,
 {
-    let DhtCrawlerPipelineHandles {
-        blocking_finalizer,
-        downstream_stats: _,
-        lifecycle: _,
-    } = handles;
     let router = writer_http_router(observability.clone(), pool.clone());
     let (supervisor_stop, supervisor_stop_rx) = watch::channel(false);
     let (signal, shutdown_before_start) = gate_supervisor_activation_on_signal(signal).await;
@@ -233,7 +207,6 @@ where
         OwnedHttpServer::spawn(listener, router),
         metrics,
         pool,
-        blocking_finalizer,
         snapshot,
         shutdown_timeout,
     )
@@ -441,7 +414,6 @@ async fn coordinate_tasks<S, G, O>(
     mut http_task: OwnedHttpServer,
     metrics: Option<JoinHandle<()>>,
     pool: PgPool,
-    finalizer: Arc<dyn BlockingFinalizer>,
     observability: O,
     shutdown_timeout: DhtCrawlerWriterProcessTimeout,
 ) -> DhtCrawlerWriterProcessExit
@@ -558,12 +530,6 @@ where
         http_result = join_http_until(&mut http_task, hard_deadline).await;
     }
 
-    let finalizer_disposition = supervisor_result.as_ref().map_or(
-        DhtCrawlerWriterFinalizerDisposition::AbandonedUnprovenQuiescence,
-        classify_finalizer_disposition,
-    );
-    drop(finalizer);
-
     let pool_close = close_pool_until(pool, hard_deadline).await;
 
     if let Some(metrics) = metrics_task.as_mut() {
@@ -595,7 +561,6 @@ where
             forced_stop_requested: metrics_forced_stop,
             result: metrics_result,
         }),
-        finalizer: finalizer_disposition,
         pool_close,
         final_observability: observability(),
     }
@@ -634,22 +599,6 @@ async fn join_metrics_until(
         biased;
         result = metrics.join() => Some(result),
         () = tokio::time::sleep_until(hard_deadline) => None,
-    }
-}
-
-fn classify_finalizer_disposition(
-    supervisor: &Result<DhtCrawlerPipelineExit, JoinError>,
-) -> DhtCrawlerWriterFinalizerDisposition {
-    let Ok(exit) = supervisor else {
-        return DhtCrawlerWriterFinalizerDisposition::AbandonedUnprovenQuiescence;
-    };
-    let blocking = match exit {
-        DhtCrawlerPipelineExit::ShutdownBeforeStart { blocking, .. } => blocking,
-        DhtCrawlerPipelineExit::Completed(exit) => &exit.blocking,
-    };
-    match blocking {
-        Ok(Ok(outcome)) => DhtCrawlerWriterFinalizerDisposition::Completed(*outcome),
-        Ok(Err(_)) | Err(_) => DhtCrawlerWriterFinalizerDisposition::AbandonedAmbiguous,
     }
 }
 
@@ -757,9 +706,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    use async_trait::async_trait;
     use axum::routing::get;
-    use bitmagnet_blocking::{BlockingError, BlockingFinalizer};
     use bitmagnet_dht::DhtRuntimeExit;
     use bitmagnet_dht_crawler::{
         DhtCrawlerPipelineDownstreamObservabilitySnapshot,
@@ -799,26 +746,6 @@ mod tests {
     fn clean_exit() -> DhtCrawlerPipelineExit {
         DhtCrawlerPipelineExit::ShutdownBeforeStart {
             runtime: Ok(DhtRuntimeExit::Shutdown),
-            blocking: Ok(Ok(BlockingFinalizeOutcome::NothingPending)),
-        }
-    }
-
-    fn ambiguous_exit() -> DhtCrawlerPipelineExit {
-        DhtCrawlerPipelineExit::ShutdownBeforeStart {
-            runtime: Ok(DhtRuntimeExit::Shutdown),
-            blocking: Ok(Err(BlockingError::Store(Box::new(io::Error::other(
-                "ambiguous commit",
-            ))))),
-        }
-    }
-
-    struct NeverRetryFinalizer(AtomicUsize);
-
-    #[async_trait]
-    impl BlockingFinalizer for NeverRetryFinalizer {
-        async fn finalize(&self) -> Result<BlockingFinalizeOutcome, BlockingError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            panic!("the process boundary must never retry finalization")
         }
     }
 
@@ -922,10 +849,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signal_drains_graph_closes_http_then_pool_without_retry() {
+    async fn signal_drains_graph_closes_http_then_pool() {
         let pool = lazy_pool();
         let retained_pool = pool.clone();
-        let finalizer = Arc::new(NeverRetryFinalizer(AtomicUsize::new(0)));
         let (http, address) = listener_and_http().await;
         let (stop, stop_rx) = watch::channel(false);
         let supervisor = async move {
@@ -940,14 +866,12 @@ mod tests {
             http,
             Some(tokio::spawn(std::future::pending())),
             pool,
-            finalizer.clone(),
             || snapshot(DhtCrawlerPipelineObservedLifecycle::Stopped),
             timeout(10),
         )
         .await;
 
         assert!(exit.is_success(), "{exit:?}");
-        assert_eq!(finalizer.0.load(Ordering::SeqCst), 0);
         assert!(retained_pool.is_closed());
         drop(
             TcpListener::bind(address)
@@ -956,45 +880,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn ambiguous_finalizer_is_abandoned_once_and_process_fails() {
-        let pool = lazy_pool();
-        let retained_pool = pool.clone();
-        let finalizer = Arc::new(NeverRetryFinalizer(AtomicUsize::new(0)));
-        let (http, _) = listener_and_http().await;
-        let (stop, stop_rx) = watch::channel(false);
-        let supervisor = async move {
-            wait_for_stop(stop_rx).await;
-            ambiguous_exit()
-        };
-
-        let exit = coordinate_tasks(
-            std::future::ready(Ok(DhtCrawlerWriterProcessSignal::Interrupt)),
-            supervisor,
-            stop,
-            http,
-            None,
-            pool,
-            finalizer.clone(),
-            || snapshot(DhtCrawlerPipelineObservedLifecycle::Stopped),
-            timeout(10),
-        )
-        .await;
-
-        assert_eq!(
-            exit.finalizer,
-            DhtCrawlerWriterFinalizerDisposition::AbandonedAmbiguous
-        );
-        assert!(!exit.is_success());
-        assert_eq!(finalizer.0.load(Ordering::SeqCst), 0);
-        assert!(retained_pool.is_closed());
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn shared_deadline_aborts_graph_and_abandons_unproven_finalizer() {
+    async fn shared_deadline_aborts_graph() {
         let pool = lazy_pool();
         let retained_pool = pool.clone();
-        let finalizer = Arc::new(NeverRetryFinalizer(AtomicUsize::new(0)));
         let (http, _) = listener_and_http().await;
         let (stop, _stop_rx) = watch::channel(false);
 
@@ -1005,7 +894,6 @@ mod tests {
             http,
             Some(tokio::spawn(std::future::pending())),
             pool,
-            finalizer.clone(),
             || {
                 snapshot(DhtCrawlerPipelineObservedLifecycle::Cancelled {
                     last: bitmagnet_dht_crawler::DhtCrawlerPipelineLifecycle::Stopping,
@@ -1016,15 +904,10 @@ mod tests {
         .await;
 
         assert!(exit.graceful_shutdown_timed_out);
-        assert_eq!(
-            exit.finalizer,
-            DhtCrawlerWriterFinalizerDisposition::AbandonedUnprovenQuiescence
-        );
         assert!(matches!(
             exit.supervisor.result.as_ref(),
             Some(Err(error)) if error.is_cancelled()
         ));
-        assert_eq!(finalizer.0.load(Ordering::SeqCst), 0);
         assert!(retained_pool.is_closed());
         assert!(!exit.is_success());
     }
@@ -1032,7 +915,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn hard_deadline_does_not_wait_for_noncooperative_metrics_owner() {
         let pool = lazy_pool();
-        let finalizer = Arc::new(NeverRetryFinalizer(AtomicUsize::new(0)));
         let (http, _) = listener_and_http().await;
         let (stop, stop_rx) = watch::channel(false);
         let supervisor = async move {
@@ -1058,7 +940,6 @@ mod tests {
             http,
             Some(metrics),
             pool,
-            finalizer,
             || snapshot(DhtCrawlerPipelineObservedLifecycle::Stopped),
             timeout(10),
         ));
@@ -1081,7 +962,6 @@ mod tests {
     #[tokio::test]
     async fn unexpected_http_completion_drains_graph_but_is_not_success() {
         let pool = lazy_pool();
-        let finalizer = Arc::new(NeverRetryFinalizer(AtomicUsize::new(0)));
         let (mut http, _) = listener_and_http().await;
         http.abort_for_test();
         let (stop, stop_rx) = watch::channel(false);
@@ -1097,7 +977,6 @@ mod tests {
             http,
             None,
             pool,
-            finalizer,
             || snapshot(DhtCrawlerPipelineObservedLifecycle::Stopped),
             timeout(10),
         )
@@ -1118,7 +997,6 @@ mod tests {
     async fn unexpected_supervisor_completion_closes_http_and_pool_but_is_not_success() {
         let pool = lazy_pool();
         let retained_pool = pool.clone();
-        let finalizer = Arc::new(NeverRetryFinalizer(AtomicUsize::new(0)));
         let (http, address) = listener_and_http().await;
         let (stop, _stop_rx) = watch::channel(false);
 
@@ -1129,7 +1007,6 @@ mod tests {
             http,
             None,
             pool,
-            finalizer,
             || snapshot(DhtCrawlerPipelineObservedLifecycle::Stopped),
             timeout(10),
         )
@@ -1161,7 +1038,6 @@ mod tests {
     async fn unexpected_metrics_completion_drains_graph_but_is_not_success() {
         let pool = lazy_pool();
         let retained_pool = pool.clone();
-        let finalizer = Arc::new(NeverRetryFinalizer(AtomicUsize::new(0)));
         let (http, _) = listener_and_http().await;
         let (stop, stop_rx) = watch::channel(false);
         let supervisor = async move {
@@ -1176,7 +1052,6 @@ mod tests {
             http,
             Some(tokio::spawn(async {})),
             pool,
-            finalizer,
             || snapshot(DhtCrawlerPipelineObservedLifecycle::Stopped),
             timeout(10),
         )
@@ -1204,7 +1079,6 @@ mod tests {
     #[tokio::test]
     async fn signal_watcher_failure_drains_graph_but_is_not_success() {
         let pool = lazy_pool();
-        let finalizer = Arc::new(NeverRetryFinalizer(AtomicUsize::new(0)));
         let (http, _) = listener_and_http().await;
         let (stop, stop_rx) = watch::channel(false);
         let supervisor = async move {
@@ -1219,7 +1093,6 @@ mod tests {
             http,
             None,
             pool,
-            finalizer,
             || snapshot(DhtCrawlerPipelineObservedLifecycle::Stopped),
             timeout(10),
         )

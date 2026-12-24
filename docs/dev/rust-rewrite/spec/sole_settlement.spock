@@ -30,6 +30,10 @@ const REFUSED_WRITE_IS_A_SPLIT: Bool;
 // A torrent to delete is work, whatever its neighbours do. Go deletes it only beside one that
 // is persisted.
 const DELETES_ALONE: Bool;
+// The transaction that deletes a torrent also blocks its hash (blocked_hashes.spock), and a job
+// asks for the hashes of its missing torrents. So a later run knows which ones an earlier run has
+// deleted, and does again what is left to do.
+const KNOWS_THE_DELETED: Bool;
 // The write leaves alone a torrent to delete that has changed since it was read, and the
 // transaction that settles the job puts it back into the queue. stale_results.spock has more of
 // that: the torrents to classify, and what changes after the write.
@@ -322,13 +326,13 @@ impl State {
         {t for t in job if self.kind[t] == Flaky}
     }
 
-    // A torrent that is gone is missing when a later run asks for it.
     fn missing(self, job: Set<Torrent>) -> Set<Torrent> {
-        job & self.deleted
+        if KNOWS_THE_DELETED { {} } else { job & self.deleted }
     }
 
+    // To be deleted, or deleted already.
     fn doomed(self, job: Set<Torrent>) -> Set<Torrent> {
-        {t for t in job - self.deleted if self.kind[t] == Doomed}
+        {t for t in job - self.missing(job) if self.kind[t] == Doomed}
     }
 
     // The torrents to delete that are no reason to write anything.
@@ -560,19 +564,17 @@ impl State {
         }
     }
 
-    // A torrent fails for its own reason, never for a neighbour's. One to delete has such a
-    // reason only once it is gone.
+    // A torrent fails for its own reason, never for a neighbour's. One to delete has none.
     fn good_torrents_never_fail(self) -> Bool {
         all t in self.failed {
-            !(self.kind[t] in {Good, Clashing}) && (self.kind[t] != Doomed || t in self.deleted)
+            !(self.kind[t] in {Good, Clashing, Doomed})
         }
     }
 
-    // Beside Go, only a job that has run out of retries fails: its torrents fail each run, or
-    // one was deleted and a later run misses it.
+    // Beside Go, only a job that has run out of retries fails.
     fn only_flaky_ones_fail(self) -> Bool {
         all t in self.failed {
-            self.kind[t] == Flaky || t in self.deleted
+            self.kind[t] == Flaky
         }
     }
 
@@ -647,6 +649,7 @@ model sole_worker {
     const WRITES_FAIL = false;
     const REFUSED_WRITE_IS_A_SPLIT = true;
     const DELETES_ALONE = true;
+    const KNOWS_THE_DELETED = true;
     const RECHECKS = true;
     const CHANGES = 1;
     const ONE_JOB_PER_POLL = false;
@@ -657,6 +660,7 @@ model sole_worker {
     invariants = [
         State::no_torrent_lost,
         State::good_torrents_never_fail,
+        State::deleted_never_fail,
         State::deletes_what_it_read,
     ];
     properties = [
@@ -715,21 +719,16 @@ model bug_deletes_a_changed_torrent {
     expect = invariant(State::deletes_what_it_read);
 }
 
-// CONTRACT.md's known limit: a redo after a failed settle misses the torrent it deleted, and
-// that ends in a failed row.
-model known_limit_deleted_then_missing {
+// The worker before #34: a redo after a failed settle misses the torrent it deleted, and that ends
+// in a failed row.
+model bug_misses_what_it_deleted {
     ..sole_worker;
     const OVERLAP = false;
+    const KNOWS_THE_DELETED = false;
     invariants = [State::deleted_never_fail];
     properties = [];
     fairness = [];
     expect = invariant(State::deleted_never_fail);
-}
-
-model no_redo_misses_nothing {
-    ..known_limit_deleted_then_missing;
-    const CRASHES = 0;
-    expect = ok;
 }
 
 // Go, and the worker before: one torrent that PostgreSQL refuses fails the others too.
@@ -895,10 +894,14 @@ model traces_deletes_a_changed_torrent {
     invariants = [];
 }
 
+model traces_misses_what_it_deleted {
+    ..traces;
+    const KNOWS_THE_DELETED = false;
+    invariants = [];
+}
+
 // The same runs, seen commit by commit (bitmagnet-commit-trace). Each step that writes is a
-// line of its own, and so is a rollback. Only what writes nothing is hidden. A deletion is not
-// covered: the worker can commit it apart from the rest, with the blocking filter, and `persist`
-// is one step. The recorder refuses to record one.
+// line of its own, and so is a rollback. Only what writes nothing is hidden.
 model commits {
     ..traces;
     hidden = [

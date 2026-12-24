@@ -25,7 +25,6 @@ use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-mod blocking_manager_adapter;
 mod compare;
 mod live;
 mod liveness;
@@ -45,7 +44,7 @@ mod writer_load;
 mod writer_plan;
 mod writer_projection;
 
-pub use bitmagnet_blocking::{DeleteTarget, InputVersion};
+pub use bitmagnet_blocking::InputVersion;
 pub use compare::{
     compare_write_set, CompareError, ComparisonVerdict, DriftField, ShadowComparison,
     TorrentComparison,
@@ -55,8 +54,8 @@ pub use liveness::{WorkerLiveness, WorkerPhase};
 pub use load::{load_torrents, LoadError};
 pub use panic_hook::install_redacting_panic_hook;
 pub use persist::{
-    persist_write_set, BlockingFailure, BlockingManager, BoxError, ContentPersistence,
-    ContentPersistenceKey, PersistError, TorrentContentPersistence,
+    persist_write_set, ContentPersistence, ContentPersistenceKey, PersistError,
+    TorrentContentPersistence,
 };
 pub use shadow::{
     read_live_snapshot, LiveSnapshot, LiveTorrentSnapshot, LiveTorrentState, ShadowReadError,
@@ -66,10 +65,9 @@ pub use supported_subset::{
 };
 pub use tmdb_requests::{register_tmdb_request_metrics, CountingTransport};
 pub use worker::{
-    register_blocking_failure_metrics, register_progress_metrics, register_put_back_metric,
-    register_sole_metrics, register_worker_metrics, FlushError, ProcessTorrentWorker,
-    ProcessTorrentWorkerConfig, ProgressMetrics, ShutdownFlushError, SoleMetrics,
-    DEFAULT_LIVENESS_SLACK,
+    register_already_blocked_metric, register_progress_metrics, register_put_back_metric,
+    register_sole_metrics, register_worker_metrics, ProcessTorrentWorker,
+    ProcessTorrentWorkerConfig, ProgressMetrics, SoleMetrics, DEFAULT_LIVENESS_SLACK,
 };
 pub use writer_load::{load_writer_torrents, WriterLoadError, WriterLoadedTorrent};
 pub use writer_plan::{

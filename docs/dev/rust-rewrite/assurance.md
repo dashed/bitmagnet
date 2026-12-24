@@ -43,7 +43,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A result is saved only for the version of the torrent that it was made from, and one row is left](#fresh-classification) | L1, L2, L3 | L3 | P1 |
-| Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1 | L3 | P0 |
+| Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A write to a cell of the filter changes no other cell, a cell never goes below zero, and what was just added is found](#filter-cells) | none | L5 | P0 |
 | Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | L3 | L3 | P2 |
 | Search and storage | [A search index has every change up to its watermark, also after a power cut, and catches up with a backlog of any size](#index-follows) | L1, L2, L3 | L5 | P2 |
@@ -461,9 +461,9 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/pg.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `DELETE FROM (public\.)?torrents\b` only in `bitmagnet-blocking/src/pg.rs`, `bitmagnet-blocking/src/versions.rs`
+- **Choke points:** `DELETE FROM (public\.)?torrents\b` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-blocking/src/versions.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/delete_jobs.spock`
@@ -499,20 +499,20 @@ A result is saved only for the version of the torrent that it was made from, and
 
 The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/pg.rs`
-- **Programs:** `bitmagnet-processor`
-- **Choke points:** `lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters` only in `bitmagnet-blocking/src/pg.rs`
-- **Ways around it:** Go rewrites the whole filter.
-- **Now:** L1. The model shows that it does **not** hold today: a kill loses what is in memory (`known_limit_kill_loses_a_hash`).
-- **Specification:** `docs/dev/rust-rewrite/spec/worker_loop/WorkerLoop.tla`
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Bounds:** The filter forgets on purpose, so a hash can leave it again after some thousand others.
-- **Missing:** The deletion and its entry in the filter in one transaction.
-- **Architecture:** One function that deletes and blocks, and the lock on the filter in one place.
-- **Way to L3:** Spock drives real workers that are killed, beside Go.
-- **Done when:** `known_limit_kill_loses_a_hash` is gone from campaigns.txt.
-- **Depends on:** [#34](https://github.com/dashed/bitmagnet/issues/34), [#94](https://github.com/dashed/bitmagnet/pull/94)
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`, `bitmagnet-rs/crates/bitmagnet-bloom/src/partial.rs`
+- **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`, `bitmagnet-graphql`
+- **Choke points:** `lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters` only in `bitmagnet-blocking/src/filter.rs`
+- **Ways around it:** Go has a buffer of its own, and loses what is in it when it is killed.
+- **Now:** L1, L2, L3. The transaction that deletes a torrent writes its hash to the filter as its last act. Nothing waits in memory.
+- **Specification:** `docs/dev/rust-rewrite/spec/blocked_hashes.spock`, `docs/dev/rust-rewrite/spec/deletion_locks.spock`, `docs/dev/rust-rewrite/spec/shared_filter.spock`, `docs/dev/rust-rewrite/spec/stable_filter.spock`
+- **Evidence:** `model blocked_hashes::*`, `model deletion_locks::*`, `model shared_filter::*`, `driver shared_filter::*`, `generated blocked_histories`
+- **Controls:** in the same campaigns
+- **Bounds:** The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes.
+- **Missing:** For level 4, a deletion that a user asked for and one of the classifier are two statements. Whoever has the filter's lock can only write the filter and commit already.
+- **Architecture:** One statement, whose parameter says who decided, see `deletions`.
+- **Way to L4:** Types for the parameter.
+- **Done when:** `DELETE FROM torrents` is left in one file.
+- **Depends on:** [#34](https://github.com/dashed/bitmagnet/issues/34), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
 ### filter-cells
 
@@ -520,7 +520,7 @@ A write to a cell of the filter changes no other cell, a cell never goes below z
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-bloom/src/lib.rs`
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
-- **Choke points:** `StableBloomFilter::(new|from_bytes|read_from)\(` only in `bitmagnet-blocking/src/pg.rs`, `bitmagnet-dht/src/dht_info_hash_deduper.rs`
+- **Choke points:** `StableBloomFilter::(new|from_bytes|read_from)\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-dht/src/dht_info_hash_deduper.rs`
 - **Ways around it:** none known
 - **Now:** none. Fixed cases, and recorded filters of Go.
 - **Evidence:** none that gives a level

@@ -859,17 +859,13 @@ impl DhtMetaInfoBanningChecker for TestChecker {
 }
 
 struct TestBlocker {
-    block: Arc<dyn Fn(Vec<Id20>, bool) -> BlockFuture + Send + Sync>,
+    block: Arc<dyn Fn(Id20) -> BlockFuture + Send + Sync>,
 }
 
 #[async_trait]
 impl DhtInfoHashBlocker for TestBlocker {
-    async fn block(
-        &self,
-        hashes: &[Id20],
-        flush: bool,
-    ) -> Result<(), RequestMetaInfoCollaboratorError> {
-        (self.block)(hashes.to_vec(), flush).await
+    async fn block(&self, hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+        (self.block)(hash).await
     }
 }
 
@@ -920,7 +916,7 @@ where
 
 fn blocker<F>(block: F) -> Arc<dyn DhtInfoHashBlocker>
 where
-    F: Fn(Vec<Id20>, bool) -> BlockFuture + Send + Sync + 'static,
+    F: Fn(Id20) -> BlockFuture + Send + Sync + 'static,
 {
     Arc::new(TestBlocker {
         block: Arc::new(block),
@@ -936,7 +932,7 @@ fn panic_checker() -> Arc<dyn DhtMetaInfoBanningChecker> {
 }
 
 fn panic_blocker() -> Arc<dyn DhtInfoHashBlocker> {
-    blocker(|_, _| panic!("blocker must not be called"))
+    blocker(|_| panic!("blocker must not be called"))
 }
 
 fn id(value: &str) -> Id20 {
@@ -1502,9 +1498,9 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
     let observed_blocks = Arc::clone(&block_calls);
     let block_events = Arc::clone(&events);
     let block_error = row.input.block_error.clone();
-    let blocker = blocker(move |hashes, flush| {
+    let blocker = blocker(move |hash| {
         block_events.lock().unwrap().push("block:1".to_owned());
-        observed_blocks.lock().unwrap().push((hashes, flush));
+        observed_blocks.lock().unwrap().push(hash);
         Box::pin(ready(Err(fixture_error(0, block_error.clone()))))
     });
 
@@ -1534,12 +1530,10 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
     assert_eq!(*lock(&events), row.expected.events[1..]);
     let actual_blocks = lock(&block_calls)
         .iter()
-        .map(|(hashes, flush)| BlockCall {
-            hashes: hashes
-                .iter()
-                .map(|hash| encode_hex(hash.as_bytes()))
-                .collect(),
-            flush: *flush,
+        .map(|hash| BlockCall {
+            hashes: vec![encode_hex(hash.as_bytes())],
+            // Go keeps the hash for a later flush. Ours is durable at once.
+            flush: false,
         })
         .collect::<Vec<_>>();
     assert_eq!(actual_blocks, row.expected.block_calls);
@@ -1547,7 +1541,6 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
         actual_blocks[0].hashes,
         [encode_hex(request.info_hash.as_bytes())]
     );
-    assert!(!actual_blocks[0].flush);
     let snapshot = stats.snapshot();
     assert_eq!(
         snapshot,
