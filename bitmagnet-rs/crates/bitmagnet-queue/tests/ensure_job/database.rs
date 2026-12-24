@@ -116,12 +116,15 @@ impl Database {
             .execute(&pool)
             .await
             .expect("install the fixture");
-        Self {
+        let database = Self {
             server,
             name,
             options,
             pool,
-        }
+        };
+        // Other tests may have left jobs in the template.
+        database.empty().await;
+        database
     }
 
     pub(super) async fn drop(self) {
