@@ -222,6 +222,29 @@ func TestABadLineClosesTheImport(t *testing.T) {
 	nothingRuns(t)
 }
 
+// Both lines would be the torrent with a hash of zeros, and so would every other line like them. It
+// is enough to name the field wrong.
+func TestALineWithoutAHashIsRefused(t *testing.T) {
+	for name, line := range map[string]string{
+		"no hash":         `{"Source":"s","info_hash":"` + strings.Repeat("ab", 20) + `","Name":"a torrent","Size":42}` + "\n",
+		"a hash of zeros": lines(0, 0, "s"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			address, _ := f.serve(t)
+
+			status, answer := post(t, address, strings.NewReader(lines(1, 2, "s")+line+lines(3, 3, "s")))
+			require.Equal(t, http.StatusBadRequest, status)
+			require.Equal(t, importer.ErrNoInfoHash.Error(), answer)
+			// As with a line that is no JSON, the items before it are saved, and those after it are not read.
+			require.Equal(t, 2, f.count(t, links))
+			require.Equal(t, 2, f.count(t, "torrents"))
+			require.Equal(t, 1, f.count(t, jobs))
+			nothingRuns(t)
+		})
+	}
+}
+
 // The first group is rolled back with its new source.
 func TestAGroupThatFailsDoesNotFailTheNext(t *testing.T) {
 	f := newFixture(t)
