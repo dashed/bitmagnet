@@ -54,8 +54,7 @@ ON public.content TO {runtime};
 GRANT SELECT, INSERT ON
   public.content_attributes,
   public.content_collections,
-  public.content_collections_content,
-  public.torrent_tags
+  public.content_collections_content
 TO {runtime};
 
 -- The filter of deleted torrents. Its large object belongs to the role that made it, so the worker

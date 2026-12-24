@@ -135,7 +135,7 @@ impl Driven {
 /// The persisted filter, read without the blocking manager, which writes it.
 async fn persisted_filter(connection: &mut PgConnection) -> Option<StableBloomFilter> {
     let bytes: Vec<u8> =
-        sqlx::query_scalar("SELECT lo_get(oid) FROM bloom_filters WHERE key = 'blocked_torrents'")
+        sqlx::query_scalar("SELECT lo_get(oid) FROM bloom_filters WHERE oid IS NOT NULL")
             .fetch_optional(connection)
             .await
             .expect("read the persisted filter")?;
@@ -220,6 +220,9 @@ fn purpose(commit: &observer::Commit) -> Commit {
 /// not there, and ends each `commit` with `fate`. Then drops that worker and
 /// lets a second one finish. Returns what the first one said, and what each left.
 ///
+/// The torrent with new content had another classification, which goes. If the
+/// commit is rolled back, `bloom_filters` has had a row without a filter.
+///
 /// The observer's triggers say independently of the proxy which of the first
 /// worker's transactions committed, and whether anything was rolled back.
 async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Polled, Left, Left) {
@@ -233,6 +236,24 @@ async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Poll
          SELECT info_hash, 'by-hand', now(), now() FROM torrents WHERE name LIKE 'Found%'",
     ] {
         sqlx::raw_sql(sql).execute(&pool).await.expect("seed");
+    }
+    sqlx::query(
+        "INSERT INTO torrent_contents (info_hash, content_type, languages, created_at, \
+         updated_at, tsv, published_at, size) \
+         VALUES (decode($1, 'hex'), 'audiobook', '[]', now(), now(), '', now(), 1)",
+    )
+    .bind(HASH_FOUND)
+    .execute(&pool)
+    .await
+    .expect("seed another classification");
+    if fate == Fate::RolledBack {
+        sqlx::raw_sql(
+            "INSERT INTO bloom_filters (key, created_at, updated_at) \
+             VALUES ('blocked_torrents', now(), now())",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed a row without a filter");
     }
     enqueue(
         &QueueStore::new(pool.clone()),
@@ -327,6 +348,8 @@ async fn each_commit_can_fail_or_go_unheard() {
         whole.jobs,
         ["[found,banned,missing] processed 0", "[missing] failed 2"]
     );
+    let is_old = |row: &String| row.contains("audiobook");
+    assert!(!whole.image.iter().any(is_old), "{whole:?}");
     let written = |left: &Left| attached(&left.image, HASH_FOUND, "\"777\"");
     let content = |left: &Left| (left.image.iter()).any(|row| row.contains("\"Found Film\""));
     let tag = format!("tag {HASH_FOUND} by-hand");

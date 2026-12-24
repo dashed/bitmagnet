@@ -27,11 +27,12 @@ file.
 | `torrents_torrent_sources` | `SELECT` | seeders, leechers and the date |
 | `torrent_contents` | `SELECT`, `INSERT`, `DELETE`, and `UPDATE` of all but `id`, `info_hash`, `created_at` and `published_at` | the result |
 | `content` | `SELECT`, `INSERT`, and `UPDATE` of all but `type`, `source`, `id` and `created_at` | the content that it found |
-| `content_attributes`, `content_collections`, `content_collections_content`, `torrent_tags` | `SELECT`, `INSERT` | what belongs to it |
+| `content_attributes`, `content_collections`, `content_collections_content` | `SELECT`, `INSERT` | what belongs to it |
 | `bloom_filters` | `SELECT`, `INSERT`, `UPDATE (oid, updated_at)` | the filter of deleted torrents |
 
 It also needs `USAGE` on the schema `public`. The filter is a large object and belongs to the role
 that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too.
+The built-in classifier adds no tags. One that does would need `INSERT` on `torrent_tags`.
 
 ## Milestone 1: write-set materialization
 
