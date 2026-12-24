@@ -96,7 +96,7 @@ pub(crate) struct Channel {
 /// Newznab paging metadata.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Response {
-    pub(crate) offset: u32,
+    pub(crate) offset: u64,
     pub(crate) total: u32,
 }
 

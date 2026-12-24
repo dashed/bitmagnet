@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/netip"
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/ktable"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/server"
 )
 
 func (c *crawler) runGetPeers(ctx context.Context) {
@@ -48,7 +50,7 @@ func (c *crawler) requestPeersForHash(
 ) (infoHashWithPeers, error) {
 	res, err := c.client.GetPeers(ctx, req.node, req.infoHash)
 	if err != nil {
-		c.kTable.BatchCommand(ktable.DropAddr{
+		c.dropUnanswered(err, ktable.DropAddr{
 			Addr:   req.node.Addr(),
 			Reason: fmt.Errorf("failed to get peers: %w", err),
 		})
@@ -84,6 +86,28 @@ func (c *crawler) requestPeersForHash(
 
 	return infoHashWithPeers{
 		nodeHasPeersForHash: req,
-		peers:               res.Values,
+		peers:               somePeers(res.Values),
 	}, nil
+}
+
+// maxPeersPerHash is how many peers we take from one reply. An ordinary packet of up to 1,500 bytes has
+// fewer: a peer takes 8 of them.
+const maxPeersPerHash = 200
+
+// somePeers returns a random choice of the peers, so that no order of the reply decides which of them
+// we connect to.
+func somePeers(peers []netip.AddrPort) []netip.AddrPort {
+	rand.Shuffle(len(peers), func(i, j int) {
+		peers[i], peers[j] = peers[j], peers[i]
+	})
+
+	return peers[:min(len(peers), maxPeersPerHash)]
+}
+
+// dropUnanswered drops a node that has not answered a query. If the query was never sent, that says
+// nothing about the node, and it stays.
+func (c *crawler) dropUnanswered(err error, command ktable.Command) {
+	if !errors.Is(err, server.ErrAddrBusy) {
+		c.kTable.BatchCommand(command)
+	}
 }

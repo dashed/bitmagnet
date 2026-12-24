@@ -7,11 +7,14 @@ use bitmagnet_queue::{
     ensure_jobs_after_commit, insert_job_idempotent_with_executor, process_torrent_job,
     ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions, QueuePgError,
 };
+use serde_json::json;
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection as _, PgConnection, Postgres, Transaction};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::database::Database;
+use super::go::Go;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -37,6 +40,8 @@ pub(super) enum Insert {
 pub(super) enum Asks {
     /// The real code.
     EnsuresJobs,
+    /// Go's real code, in a program of its own.
+    EnsuresJobsInGo,
     /// An insert that skips active jobs, which was all there was before.
     InsertsJobs,
     /// Not at all.
@@ -74,6 +79,56 @@ async fn insert_all(
     Ok(())
 }
 
+/// `asked` hears when all jobs were asked for. If `may_commit` ends without a
+/// word, the transaction is rolled back.
+async fn run(
+    options: PgConnectOptions,
+    asks: Asks,
+    jobs: Vec<Vec<String>>,
+    asked: oneshot::Sender<Result<(), QueuePgError>>,
+    may_commit: oneshot::Receiver<()>,
+) -> Result<()> {
+    let mut connection = PgConnection::connect_with(&options).await?;
+    let mut transaction = connection.begin().await?;
+    sqlx::query("INSERT INTO test_changes SELECT DISTINCT unnest($1::text[])")
+        .bind(jobs.concat())
+        .execute(&mut *transaction)
+        .await?;
+    let jobs: Vec<_> = jobs.iter().map(|torrents| job(torrents)).collect();
+    let result = match asks {
+        Asks::EnsuresJobs => ensure_jobs_after_commit(&mut transaction, &jobs).await,
+        Asks::InsertsJobs => insert_all(&mut transaction, &jobs).await,
+        Asks::Nothing => Ok(()),
+        Asks::EnsuresJobsInGo => bail!("Go does that"),
+    };
+    let _ = asked.send(result);
+    match may_commit.await {
+        Ok(()) => transaction.commit().await?,
+        Err(_) => transaction.rollback().await?,
+    }
+    connection.close().await?;
+    Ok(())
+}
+
+/// The same in Go: `TestEnsureJobCaller` in `internal/queue`.
+fn run_in_go(
+    url: &str,
+    jobs: &[Vec<String>],
+    asked: oneshot::Sender<Result<(), QueuePgError>>,
+    may_commit: oneshot::Receiver<()>,
+) -> Result<()> {
+    let (program, dsn) = ("SPOCK_DRIVE_GO_CALLER", "ENSURE_JOB_CALLER_DSN");
+    let mut go = Go::start(program, "TestEnsureJobCaller", dsn, url)?;
+    let has_asked = go.ask(&json!(jobs))?;
+    ensure!(has_asked["did"] == "ask", "Go did {has_asked}");
+    let _ = asked.send(Ok(()));
+    if may_commit.blocking_recv().is_ok() {
+        let has_committed = go.ask(&json!("commit"))?;
+        ensure!(has_committed["did"] == "commit", "Go did {has_committed}");
+    }
+    Ok(())
+}
+
 impl Caller {
     /// Starts a transaction that changes every torrent of these jobs.
     pub(super) async fn start(
@@ -89,30 +144,15 @@ impl Caller {
         .bind(&name)
         .execute(&database.pool)
         .await?;
-        let options = database.options.clone().application_name(&name);
         let (has_asked, asked) = oneshot::channel();
         let (commit, may_commit) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            let mut connection = PgConnection::connect_with(&options).await?;
-            let mut transaction = connection.begin().await?;
-            sqlx::query("INSERT INTO test_changes SELECT DISTINCT unnest($1::text[])")
-                .bind(jobs.concat())
-                .execute(&mut *transaction)
-                .await?;
-            let jobs: Vec<_> = jobs.iter().map(|torrents| job(torrents)).collect();
-            let asked = match asks {
-                Asks::EnsuresJobs => ensure_jobs_after_commit(&mut transaction, &jobs).await,
-                Asks::InsertsJobs => insert_all(&mut transaction, &jobs).await,
-                Asks::Nothing => Ok(()),
-            };
-            let _ = has_asked.send(asked);
-            match may_commit.await {
-                Ok(()) => transaction.commit().await?,
-                Err(_) => transaction.rollback().await?,
-            }
-            connection.close().await?;
-            Ok(())
-        });
+        let task = if asks == Asks::EnsuresJobsInGo {
+            let url = database.url(&name);
+            tokio::task::spawn_blocking(move || run_in_go(&url, &jobs, has_asked, may_commit))
+        } else {
+            let options = database.options.clone().application_name(&name);
+            tokio::spawn(run(options, asks, jobs, has_asked, may_commit))
+        };
         Ok(Self {
             name,
             passed: 0,
@@ -205,6 +245,8 @@ impl Caller {
             ensure!(Instant::now() < deadline, "{} does not end", self.name);
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        // Go ends once it hears that nobody lets it commit.
+        drop(self.commit);
         self.task.abort();
         let _ = self.task.await;
         Ok(())

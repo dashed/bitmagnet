@@ -558,6 +558,7 @@ impl Crawler {
                 let over = Arc::clone(&over);
                 let desk: Desk<usize, Result<GetPeersResult, ()>> = Desk::clone(&get_peers_desk);
                 let items = items.clone();
+                let panics = setup.has_bug("get-peers-panics");
                 move |stop| {
                     // As `DhtGetPeersWorker::run`, but for whom it asks.
                     noting(&over, STAGES[1], async move {
@@ -566,7 +567,11 @@ impl Crawler {
                                 wait_for_stop(stop),
                                 move |_, info_hash| {
                                     let (desk, item) = (desk.clone(), items[&info_hash]);
-                                    async move { desk.ask(item).await }
+                                    async move {
+                                        let answer = desk.ask(item).await;
+                                        assert!(!panics, "on purpose");
+                                        answer
+                                    }
                                 },
                                 || tokio::time::Instant::now() + Duration::from_secs(1),
                                 |_, _| std::future::ready(()),
@@ -1262,6 +1267,28 @@ fn a_stop_ends_when_the_time_is_up_and_counts_what_it_drops() {
         crawler.offered.len() as u64,
         sum("dropped") + sum("unsure") + sum("ended")
     );
+}
+
+/// Whatever the others work on is counted, and so is the rest of the stage. Only
+/// the hash that the stage panicked about is in no counter.
+#[test]
+fn a_stage_that_panics_ends_the_crawler() {
+    let mut crawler = Crawler::start(Setup::parse(
+        "items=3 queue=1 back=1 inflight=2 batch=1 peers=1 bug=get-peers-panics",
+    ));
+    for item in 0..3 {
+        crawler.takes("offer", json!([item]));
+        crawler.takes("looked_up", json!([true]));
+    }
+    assert_eq!(crawler.asks("GetPeers"), json!([0, 1]));
+    let stage = DhtCrawlerPipelineDownstreamChild::GetPeers;
+    crawler.trigger = Some(DhtCrawlerPipelineTrigger::Downstream(stage));
+    crawler.takes("no_answer", json!(["GetPeers", 0]));
+    let Some(Ok(DhtCrawlerPipelineExit::Completed(exit))) = &crawler.exit else {
+        panic!("{:?}", crawler.exit);
+    };
+    assert!(matches!(&exit.downstream.get_peers, Err(error) if error.is_panic()));
+    assert_eq!(by_name(&crawler.state()["dropped"], "GetPeers"), 2);
 }
 
 #[test]
