@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use bitmagnet_search_query::Reader;
 pub use bitmagnet_search_query::{
     AggregationGroup, AggregationItem, Aggregations, Criteria, HydrateOptions, SearchBuildConfig,
     SearchOptions, SearchResult, SearchResultItem,
@@ -262,7 +263,8 @@ impl PgSearch {
         options: &SearchOptions,
         hydrate: HydrateOptions,
     ) -> crate::Result<SearchResult> {
-        bitmagnet_search_query::search(&self.pool, options, &self.build_config, hydrate)
+        let reader = Reader::without_limit(&self.pool);
+        bitmagnet_search_query::search(reader, options, &self.build_config, hydrate)
             .await
             .map_err(|error| crate::Error::Pg(error.to_string()))
     }
@@ -279,7 +281,7 @@ impl PgSearchBackend for PgSearch {
         request: SearchRequest,
     ) -> crate::Result<SearchResult> {
         bitmagnet_search_query::search_candidates(
-            &self.pool,
+            Reader::without_limit(&self.pool),
             &request.options,
             &self.build_config,
             request.hydrate,
@@ -443,7 +445,7 @@ impl PgSearchBackend for PgSearch {
 
     async fn refined_aggregations(&self, request: SearchRequest) -> crate::Result<Aggregations> {
         bitmagnet_search_query::fetch_aggregations_grouped_for_candidates(
-            &self.pool,
+            Reader::without_limit(&self.pool),
             &request.options,
             &self.build_config,
             Utc::now(),
