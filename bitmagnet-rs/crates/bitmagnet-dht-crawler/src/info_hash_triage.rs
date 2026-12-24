@@ -1,9 +1,8 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
 use std::error::Error;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,9 +11,9 @@ use bitmagnet_dht::{
     DhtGetPeersInput, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeInput, Id20,
 };
 use bitmagnet_model::FilesStatus;
-use bitmagnet_stage_ledger::Ending;
+use bitmagnet_stage_ledger::HandedOn;
 
-use crate::stage::{as_usize, Batches, Books, Intake};
+use crate::stage::{self, as_usize, handed_on, Batch, Batches, Books, Counter, Ended, Held, Stage};
 
 /// Go production's maximum number of requests in one triage batch.
 pub(crate) const DHT_INFO_HASH_TRIAGE_BATCH_LIMIT: usize = 1_000;
@@ -97,44 +96,66 @@ impl Default for DhtInfoHashTriageConfig {
     }
 }
 
+/// Where triage's work on a hash ends. The Go crawler counts its hashes under the same
+/// four names.
+///
+/// Some hashes leave without a route: a double in the batch, those of a batch whose
+/// filter or lookup fails, and what is left at a stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// To get-peers, for its torrent.
+    New,
+    /// To scrape, for new counts.
+    Scraped,
+    /// The database has all of it.
+    Known,
+    /// Nobody may save it. The database is not asked about it.
+    Blocked,
+}
+
+/// What the books of the stage do not have.
 #[derive(Default)]
-struct DhtInfoHashTriageStatsInner {
-    batches: AtomicU64,
-    input_duplicates_dropped: AtomicU64,
-    filter_calls: AtomicU64,
-    filter_failures: AtomicU64,
-    filter_hashes_returned: AtomicU64,
-    filter_suppressed: AtomicU64,
-    filter_failure_dropped: AtomicU64,
-    filter_contract_dropped: AtomicU64,
-    lookup_calls: AtomicU64,
-    lookup_failures: AtomicU64,
-    lookup_failure_dropped: AtomicU64,
-    unknown_filtered_hashes_dropped: AtomicU64,
-    get_peers_queued: AtomicU64,
-    scrape_queued: AtomicU64,
-    discarded: AtomicU64,
-    route_closures: AtomicU64,
-    shutdown_queued_dropped: AtomicU64,
-    shutdown_batch_dropped: AtomicU64,
-    route_closed_queued_dropped: AtomicU64,
-    route_closed_batch_dropped: AtomicU64,
+struct TriageCounts {
+    batches: Counter,
+    input_duplicates_dropped: Counter,
+    filter_calls: Counter,
+    filter_failures: Counter,
+    filter_hashes_returned: Counter,
+    filter_failure_dropped: Counter,
+    filter_contract_dropped: Counter,
+    lookup_calls: Counter,
+    lookup_failures: Counter,
+    lookup_failure_dropped: Counter,
+    unknown_filtered_hashes_dropped: Counter,
+    new: Counter,
+    scraped: Counter,
+    known: Counter,
+    blocked: Counter,
+}
+
+impl TriageCounts {
+    const fn of(&self, route: Route) -> &Counter {
+        match route {
+            Route::New => &self.new,
+            Route::Scraped => &self.scraped,
+            Route::Known => &self.known,
+            Route::Blocked => &self.blocked,
+        }
+    }
 }
 
 /// Cloneable sender-free counter view.
 #[derive(Clone, Default)]
 pub struct DhtInfoHashTriageStatsHandle {
-    /// What it took from its queue. The rest is about what became of it.
     items: Books,
-    inner: Arc<DhtInfoHashTriageStatsInner>,
+    counts: Arc<TriageCounts>,
 }
 
-/// One independently read snapshot of saturating worker counters.
+/// The counters of triage.
 ///
-/// At a terminal snapshot, `dequeued` is conserved by the sum of input
-/// duplicates, filter suppression/failure/contract drops, lookup-failure drops,
-/// committed routes, policy discards, and shutdown/route-closure batch drops.
-/// Queued drops were never dequeued and are tracked separately.
+/// Once the worker has ended, `dequeued` is the sum of the four routes, the doubles, what
+/// the filter's and the lookup's failures dropped, and what was left at the stop. What was
+/// dropped in the queue is counted beside it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhtInfoHashTriageStats {
     pub dequeued: u64,
@@ -143,51 +164,51 @@ pub struct DhtInfoHashTriageStats {
     pub filter_calls: u64,
     pub filter_failures: u64,
     pub filter_hashes_returned: u64,
-    pub filter_suppressed: u64,
     pub filter_failure_dropped: u64,
     pub filter_contract_dropped: u64,
     pub lookup_calls: u64,
     pub lookup_failures: u64,
     pub lookup_failure_dropped: u64,
     pub unknown_filtered_hashes_dropped: u64,
-    pub get_peers_queued: u64,
-    pub scrape_queued: u64,
-    pub discarded: u64,
-    pub route_closures: u64,
+    /// Sent to get-peers, for its torrent.
+    pub new: u64,
+    /// Sent to scrape, for new counts.
+    pub scraped: u64,
+    /// The database had all of it.
+    pub known: u64,
+    /// Nobody may save it.
+    pub blocked: u64,
+    /// The next stage had ended.
+    pub route_closed_dropped: u64,
     pub shutdown_queued_dropped: u64,
     pub shutdown_batch_dropped: u64,
-    pub route_closed_queued_dropped: u64,
-    pub route_closed_batch_dropped: u64,
 }
 
 impl DhtInfoHashTriageStatsHandle {
     #[must_use]
     pub fn snapshot(&self) -> DhtInfoHashTriageStats {
-        let inner = &self.inner;
+        let (items, counts) = (self.items.counts(), &self.counts);
         DhtInfoHashTriageStats {
-            dequeued: self.items.counts().taken,
-            batches: inner.batches.load(Ordering::Relaxed),
-            input_duplicates_dropped: inner.input_duplicates_dropped.load(Ordering::Relaxed),
-            filter_calls: inner.filter_calls.load(Ordering::Relaxed),
-            filter_failures: inner.filter_failures.load(Ordering::Relaxed),
-            filter_hashes_returned: inner.filter_hashes_returned.load(Ordering::Relaxed),
-            filter_suppressed: inner.filter_suppressed.load(Ordering::Relaxed),
-            filter_failure_dropped: inner.filter_failure_dropped.load(Ordering::Relaxed),
-            filter_contract_dropped: inner.filter_contract_dropped.load(Ordering::Relaxed),
-            lookup_calls: inner.lookup_calls.load(Ordering::Relaxed),
-            lookup_failures: inner.lookup_failures.load(Ordering::Relaxed),
-            lookup_failure_dropped: inner.lookup_failure_dropped.load(Ordering::Relaxed),
-            unknown_filtered_hashes_dropped: inner
-                .unknown_filtered_hashes_dropped
-                .load(Ordering::Relaxed),
-            get_peers_queued: inner.get_peers_queued.load(Ordering::Relaxed),
-            scrape_queued: inner.scrape_queued.load(Ordering::Relaxed),
-            discarded: inner.discarded.load(Ordering::Relaxed),
-            route_closures: inner.route_closures.load(Ordering::Relaxed),
-            shutdown_queued_dropped: inner.shutdown_queued_dropped.load(Ordering::Relaxed),
-            shutdown_batch_dropped: inner.shutdown_batch_dropped.load(Ordering::Relaxed),
-            route_closed_queued_dropped: inner.route_closed_queued_dropped.load(Ordering::Relaxed),
-            route_closed_batch_dropped: inner.route_closed_batch_dropped.load(Ordering::Relaxed),
+            dequeued: items.taken,
+            batches: counts.batches.get(),
+            input_duplicates_dropped: counts.input_duplicates_dropped.get(),
+            filter_calls: counts.filter_calls.get(),
+            filter_failures: counts.filter_failures.get(),
+            filter_hashes_returned: counts.filter_hashes_returned.get(),
+            filter_failure_dropped: counts.filter_failure_dropped.get(),
+            filter_contract_dropped: counts.filter_contract_dropped.get(),
+            lookup_calls: counts.lookup_calls.get(),
+            lookup_failures: counts.lookup_failures.get(),
+            lookup_failure_dropped: counts.lookup_failure_dropped.get(),
+            unknown_filtered_hashes_dropped: counts.unknown_filtered_hashes_dropped.get(),
+            new: counts.new.get(),
+            scraped: counts.scraped.get(),
+            known: counts.known.get(),
+            blocked: counts.blocked.get(),
+            route_closed_dropped: items.refused,
+            shutdown_queued_dropped: items.queue_dropped,
+            // A hash is either not decided yet, or on its way.
+            shutdown_batch_dropped: items.dropped + items.results_dropped,
         }
     }
 }
@@ -197,20 +218,8 @@ impl DhtInfoHashTriageStatsHandle {
 pub enum DhtInfoHashTriageWorkerExit {
     /// Every input clone is gone and the final partial batch was processed.
     InputClosed,
-    /// Caller shutdown stopped intake or a collaborator/downstream wait.
+    /// The time was up.
     Shutdown {
-        queued_dropped: usize,
-        batch_dropped: usize,
-    },
-    /// A required get-peers action could not be queued.
-    GetPeersClosed {
-        request: DhtInfoHashTriageRequest,
-        queued_dropped: usize,
-        batch_dropped: usize,
-    },
-    /// A required scrape action could not be queued.
-    ScrapeClosed {
-        request: DhtInfoHashTriageRequest,
         queued_dropped: usize,
         batch_dropped: usize,
     },
@@ -223,14 +232,18 @@ pub enum DhtInfoHashTriageWorkerExit {
 /// routes the first occurrence of each filtered hash deterministically; Go's
 /// map iteration order is deliberately not reproduced.
 ///
-/// Intentional Go deltas are explicit EOF and typed downstream-closure exits,
-/// first-item-relative batching within this task, no detached batcher or
-/// one-batch output buffer, lower total retention, and deterministic route
-/// order. All dequeued requests receive one terminal accounting outcome.
+/// It is a stage of the crawler like the others (`stage.rs`), and works on one batch
+/// at a time. A batch is sent on in order: a hash that waits for room in one route holds up
+/// those behind it, also the ones for the other. That is meant so, and Go's triage waits in
+/// the same way, in the random order of a map.
+///
+/// Other than in Go, a batch waits from its first hash, none is kept ready beside the one at
+/// work, and the order is that of the filter.
 #[must_use = "the worker must be run to consume info-hash triage requests"]
 pub struct DhtInfoHashTriageWorker {
     input: DhtInfoHashTriageReceiver,
     triage: Triage,
+    items: Books,
 }
 
 /// What it does with a batch.
@@ -241,8 +254,12 @@ struct Triage {
     lookup: Arc<dyn DhtTorrentTriageLookup>,
     clock: Arc<dyn DhtInfoHashTriageClock>,
     config: DhtInfoHashTriageConfig,
-    stats: DhtInfoHashTriageStatsHandle,
+    counts: Arc<TriageCounts>,
+    before_hand_on: Option<BeforeHandOn>,
 }
+
+/// Where the tests see a hash before it is handed on.
+type BeforeHandOn = Box<dyn Fn(Route, &DhtInfoHashTriageRequest) + Send + Sync>;
 
 impl DhtInfoHashTriageWorker {
     #[cfg(test)]
@@ -292,327 +309,175 @@ impl DhtInfoHashTriageWorker {
                     lookup,
                     clock,
                     config,
-                    stats: stats.clone(),
+                    counts: Arc::clone(&stats.counts),
+                    before_hand_on: None,
                 },
+                items: stats.items.clone(),
             },
             stats,
         )
     }
 
-    /// Run until input EOF, caller shutdown, or a required output route closes.
-    ///
-    /// Rust owns its first-item-relative batch delay and starts no detached
-    /// task. Shutdown is biased ahead of intake, collaborator completion, and
-    /// output send commitment.
+    /// Runs until nobody can send it a hash any more, or until `shutdown` resolves: then the
+    /// time is up, and it drops what it has.
     pub async fn run<F>(self, shutdown: F) -> DhtInfoHashTriageWorkerExit
     where
         F: Future<Output = ()>,
     {
-        self.run_with(shutdown, |_, _, _| {}).await
+        let Self {
+            mut input,
+            triage,
+            items,
+        } = self;
+        let batches = Batches {
+            size: triage.config.batch_limit,
+            within: triage.config.batch_interval,
+        };
+        let ended = stage::run(triage, &mut input, batches, &items, shutdown).await;
+        let counts = items.counts();
+        match ended {
+            Ended::Done => DhtInfoHashTriageWorkerExit::InputClosed,
+            Ended::TimeIsUp => DhtInfoHashTriageWorkerExit::Shutdown {
+                queued_dropped: as_usize(counts.queue_dropped),
+                batch_dropped: as_usize(counts.dropped + counts.results_dropped),
+            },
+        }
     }
 
+    /// `before_send` sees each hash that has a route, with its number.
+    #[cfg(test)]
     async fn run_with<F, O>(mut self, shutdown: F, before_send: O) -> DhtInfoHashTriageWorkerExit
     where
         F: Future<Output = ()>,
-        O: Fn(usize, Route, &DhtInfoHashTriageRequest) + Send + Sync,
+        O: Fn(usize, Route, &DhtInfoHashTriageRequest) + Send + Sync + 'static,
     {
-        tokio::pin!(shutdown);
-        let Self { input, triage } = &mut self;
-        let (config, stats) = (triage.config, triage.stats.clone());
-        let batches = Batches {
-            size: config.batch_limit,
-            within: config.batch_interval,
-        };
-        let mut intake = Intake::new(input, batches, &stats.items);
-        let result = loop {
-            let work = tokio::select! {
-                biased;
-                () = &mut shutdown => break BatchResult::Shutdown {
-                    // The batch that fills up.
-                    batch_dropped: as_usize(stats.items.counts().filling),
-                },
-                // It counts by itself what becomes of a batch, so this has no results.
-                work = intake.fill::<Infallible>() => work,
-            };
-            let Some((batch, mut held)) = work else {
-                if intake.is_open() {
-                    continue;
-                }
-                return DhtInfoHashTriageWorkerExit::InputClosed;
-            };
-            match triage
-                .process_batch(&batch, shutdown.as_mut(), &before_send)
-                .await
-            {
-                BatchResult::Complete => held.end(Ending::Worked),
-                result => break result,
-            }
-        };
-        drop(intake);
-        stats.ended(result)
+        let sent = Counter::default();
+        self.triage.before_hand_on = Some(Box::new(move |route, request| {
+            sent.one();
+            before_send(sent.as_usize(), route, request);
+        }));
+        self.run(shutdown).await
     }
 }
 
-impl DhtInfoHashTriageStatsHandle {
-    /// Counts what is left in the queue and of the batch when the worker ends early.
-    fn ended(&self, result: BatchResult) -> DhtInfoHashTriageWorkerExit {
-        let inner = &self.inner;
-        let queued_dropped = as_usize(self.items.counts().queue_dropped);
-        let (batch_dropped, queued, batch) = match &result {
-            BatchResult::Complete => unreachable!("then it goes on"),
-            BatchResult::Shutdown { batch_dropped } => (
-                *batch_dropped,
-                &inner.shutdown_queued_dropped,
-                &inner.shutdown_batch_dropped,
-            ),
-            BatchResult::GetPeersClosed { batch_dropped, .. }
-            | BatchResult::ScrapeClosed { batch_dropped, .. } => {
-                increment_saturating(&inner.route_closures);
-                (
-                    *batch_dropped,
-                    &inner.route_closed_queued_dropped,
-                    &inner.route_closed_batch_dropped,
-                )
-            }
-        };
-        add_saturating(queued, queued_dropped as u64);
-        add_saturating(batch, batch_dropped as u64);
-        match result {
-            BatchResult::GetPeersClosed { request, .. } => {
-                DhtInfoHashTriageWorkerExit::GetPeersClosed {
-                    request,
-                    queued_dropped,
-                    batch_dropped,
-                }
-            }
-            BatchResult::ScrapeClosed { request, .. } => {
-                DhtInfoHashTriageWorkerExit::ScrapeClosed {
-                    request,
-                    queued_dropped,
-                    batch_dropped,
-                }
-            }
-            _ => DhtInfoHashTriageWorkerExit::Shutdown {
-                queued_dropped,
-                batch_dropped,
-            },
-        }
-    }
-}
+impl Stage for Triage {
+    type Input = Batch<DhtInfoHashTriageRequest>;
+    type Found = (Route, DhtInfoHashTriageRequest);
 
-impl Triage {
-    async fn process_batch<F, O>(
-        &self,
-        batch: &[DhtInfoHashTriageRequest],
-        mut shutdown: std::pin::Pin<&mut F>,
-        before_send: &O,
-    ) -> BatchResult
-    where
-        F: Future<Output = ()>,
-        O: Fn(usize, Route, &DhtInfoHashTriageRequest) + Send + Sync,
-    {
-        increment_saturating(&self.stats.inner.batches);
+    async fn work(&self, batch: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+        let counts = &*self.counts;
+        counts.batches.one();
         let mut requests = HashMap::with_capacity(batch.len());
-        let mut unique_hashes = Vec::with_capacity(batch.len());
-        for request in batch {
-            if requests.contains_key(&request.info_hash) {
-                increment_saturating(&self.stats.inner.input_duplicates_dropped);
-                continue;
+        let mut hashes = Vec::with_capacity(batch.len());
+        for request in batch.iter() {
+            if let Entry::Vacant(entry) = requests.entry(request.info_hash) {
+                entry.insert(*request);
+                hashes.push(request.info_hash);
             }
-            unique_hashes.push(request.info_hash);
-            requests.insert(request.info_hash, *request);
         }
+        let doubles = batch.len() - hashes.len();
+        counts.input_duplicates_dropped.add(doubles);
+        held.done(doubles);
 
-        increment_saturating(&self.stats.inner.filter_calls);
-        let filter = self.filter.filter(&unique_hashes);
-        tokio::pin!(filter);
-        let filtered = tokio::select! {
-            biased;
-            () = shutdown.as_mut() => return BatchResult::Shutdown {
-                batch_dropped: unique_hashes.len(),
-            },
-            result = &mut filter => match result {
-                Ok(filtered) => filtered,
-                Err(error) => {
-                    increment_saturating(&self.stats.inner.filter_failures);
-                    add_saturating(&self.stats.inner.filter_failure_dropped, unique_hashes.len() as u64);
-                    tracing::warn!(%error, "DHT info-hash blocking filter failed; dropping batch");
-                    return BatchResult::Complete;
-                }
-            },
+        counts.filter_calls.one();
+        let filtered = match self.filter.filter(&hashes).await {
+            Ok(filtered) => filtered,
+            Err(error) => {
+                counts.filter_failures.one();
+                counts.filter_failure_dropped.add(hashes.len());
+                tracing::warn!(%error, "DHT info-hash blocking filter failed; dropping batch");
+                return Some(());
+            }
         };
-        add_saturating(
-            &self.stats.inner.filter_hashes_returned,
-            filtered.len() as u64,
-        );
-        if filtered.is_empty() {
-            add_saturating(
-                &self.stats.inner.filter_suppressed,
-                unique_hashes.len() as u64,
-            );
-            return BatchResult::Complete;
-        }
-
-        let foreign_hashes = filtered
-            .iter()
+        counts.filter_hashes_returned.add(filtered.len());
+        let foreign_hashes = (filtered.iter())
             .filter(|info_hash| !requests.contains_key(info_hash))
             .count();
         if foreign_hashes > 0 {
-            add_saturating(
-                &self.stats.inner.unknown_filtered_hashes_dropped,
-                foreign_hashes as u64,
-            );
-            add_saturating(
-                &self.stats.inner.filter_contract_dropped,
-                unique_hashes.len() as u64,
-            );
+            counts.unknown_filtered_hashes_dropped.add(foreign_hashes);
+            counts.filter_contract_dropped.add(hashes.len());
             tracing::warn!(
                 foreign_hashes,
                 "DHT info-hash filter returned hashes outside the input batch; dropping batch"
             );
-            return BatchResult::Complete;
+            return Some(());
+        }
+        let mut seen = HashSet::with_capacity(filtered.len());
+        let mut allowed = filtered.clone();
+        allowed.retain(|info_hash| seen.insert(*info_hash));
+        // The others get their route once those before them have left. These have nothing to
+        // wait for, and a stop during the lookup does not change what they are.
+        let blocked = hashes.len() - allowed.len();
+        counts.of(Route::Blocked).add(blocked);
+        held.done(blocked);
+        if allowed.is_empty() {
+            return Some(());
         }
 
-        let mut filtered_seen = HashSet::with_capacity(filtered.len());
-        let mut routing_hashes = Vec::with_capacity(filtered.len());
-        for info_hash in &filtered {
-            if filtered_seen.insert(*info_hash) {
-                routing_hashes.push(*info_hash);
-            }
-        }
-        add_saturating(
-            &self.stats.inner.filter_suppressed,
-            unique_hashes.len().saturating_sub(routing_hashes.len()) as u64,
-        );
-
-        increment_saturating(&self.stats.inner.lookup_calls);
-        let rows = {
-            let lookup = self.lookup.lookup(&filtered);
-            tokio::pin!(lookup);
-            tokio::select! {
-                biased;
-                () = shutdown.as_mut() => return BatchResult::Shutdown {
-                    batch_dropped: routing_hashes.len(),
-                },
-                result = &mut lookup => match result {
-                    Ok(rows) => rows,
-                    Err(error) => {
-                        increment_saturating(&self.stats.inner.lookup_failures);
-                        add_saturating(&self.stats.inner.lookup_failure_dropped, routing_hashes.len() as u64);
-                        tracing::warn!(%error, "DHT torrent triage lookup failed; dropping batch");
-                        return BatchResult::Complete;
-                    }
-                },
+        counts.lookup_calls.one();
+        let rows = match self.lookup.lookup(&filtered).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                counts.lookup_failures.one();
+                counts.lookup_failure_dropped.add(allowed.len());
+                tracing::warn!(%error, "DHT torrent triage lookup failed; dropping batch");
+                return Some(());
             }
         };
-        let mut found = HashMap::with_capacity(rows.len());
-        for row in rows {
-            found.insert(row.info_hash, row);
+        // Of several rows for one hash, the last one counts.
+        let rows: HashMap<_, _> = rows.into_iter().map(|row| (row.info_hash, row)).collect();
+        for info_hash in allowed {
+            let route = self.route(rows.get(&info_hash));
+            held.done(1);
+            held.found((route, requests[&info_hash]));
         }
+        Some(())
+    }
 
-        let routing_count = routing_hashes.len();
-        let rescrape_threshold_micros = duration_micros_i128(self.config.rescrape_threshold);
-        for (index, info_hash) in routing_hashes.into_iter().enumerate() {
-            let request = requests[&info_hash];
-            let route = match found.get(&info_hash) {
-                None => Some(Route::GetPeers),
-                Some(row) => {
-                    let get_peers = row.files_status == FilesStatus::NoInfo
-                        || (row.files_status != FilesStatus::Single && row.files_count.is_none())
-                        || (row.files_status == FilesStatus::OverThreshold
-                            && row
-                                .files_count
-                                .is_some_and(|count| count <= self.config.save_files_threshold));
-                    if get_peers {
-                        Some(Route::GetPeers)
-                    } else if row.dht_seeders.is_none() || row.dht_leechers.is_none() {
-                        Some(Route::Scrape)
-                    } else {
-                        let cutoff =
-                            i128::from(self.clock.now_unix_micros()) - rescrape_threshold_micros;
-                        row.dht_updated_at_unix_micros
-                            .is_none_or(|updated_at| i128::from(updated_at) < cutoff)
-                            .then_some(Route::Scrape)
-                    }
-                }
-            };
-            let Some(route) = route else {
-                increment_saturating(&self.stats.inner.discarded);
-                continue;
-            };
-            let batch_dropped = routing_count - index;
-            before_send(index + 1, route, &request);
-            match route {
-                Route::GetPeers => {
-                    let send = self.get_peers.send(request);
-                    tokio::pin!(send);
-                    let result = tokio::select! {
-                        biased;
-                        () = shutdown.as_mut() => return BatchResult::Shutdown { batch_dropped },
-                        result = &mut send => result,
-                    };
-                    if let Err(error) = result {
-                        return BatchResult::GetPeersClosed {
-                            request: error.into_request(),
-                            batch_dropped,
-                        };
-                    }
-                    increment_saturating(&self.stats.inner.get_peers_queued);
-                }
-                Route::Scrape => {
-                    let send = self.scrape.send(request);
-                    tokio::pin!(send);
-                    let result = tokio::select! {
-                        biased;
-                        () = shutdown.as_mut() => return BatchResult::Shutdown { batch_dropped },
-                        result = &mut send => result,
-                    };
-                    if let Err(error) = result {
-                        return BatchResult::ScrapeClosed {
-                            request: error.into_request(),
-                            batch_dropped,
-                        };
-                    }
-                    increment_saturating(&self.stats.inner.scrape_queued);
-                }
-            }
+    /// The one place where a hash that the database was asked about takes its route, and is
+    /// counted.
+    async fn hand_on(&self, (route, request): Self::Found) -> HandedOn {
+        if let Some(before) = &self.before_hand_on {
+            before(route, &request);
         }
-        BatchResult::Complete
+        let how = match route {
+            Route::New => handed_on(self.get_peers.send(request).await),
+            Route::Scraped => handed_on(self.scrape.send(request).await),
+            // It ends here.
+            Route::Known | Route::Blocked => HandedOn::Taken,
+        };
+        if how == HandedOn::Taken {
+            self.counts.of(route).one();
+        }
+        how
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Route {
-    GetPeers,
-    Scrape,
-}
-
-enum BatchResult {
-    Complete,
-    Shutdown {
-        batch_dropped: usize,
-    },
-    GetPeersClosed {
-        request: DhtInfoHashTriageRequest,
-        batch_dropped: usize,
-    },
-    ScrapeClosed {
-        request: DhtInfoHashTriageRequest,
-        batch_dropped: usize,
-    },
-}
-
-fn increment_saturating(counter: &AtomicU64) {
-    add_saturating(counter, 1);
-}
-
-fn add_saturating(counter: &AtomicU64, value: u64) {
-    let mut current = counter.load(Ordering::Relaxed);
-    loop {
-        let next = current.saturating_add(value);
-        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
-            Err(observed) => current = observed,
+impl Triage {
+    /// What the database is missing of a hash that nobody has blocked.
+    fn route(&self, row: Option<&DhtTorrentTriageRow>) -> Route {
+        let Some(row) = row else {
+            return Route::New;
+        };
+        let is_small_now =
+            (row.files_count).is_some_and(|count| count <= self.config.save_files_threshold);
+        let lacks_files = row.files_status == FilesStatus::NoInfo
+            || (row.files_status != FilesStatus::Single && row.files_count.is_none())
+            || (row.files_status == FilesStatus::OverThreshold && is_small_now);
+        if lacks_files {
+            return Route::New;
+        }
+        if row.dht_seeders.is_none() || row.dht_leechers.is_none() {
+            return Route::Scraped;
+        }
+        let oldest = i128::from(self.clock.now_unix_micros())
+            - duration_micros_i128(self.config.rescrape_threshold);
+        let is_old = (row.dht_updated_at_unix_micros)
+            .is_none_or(|updated_at| i128::from(updated_at) < oldest);
+        if is_old {
+            Route::Scraped
+        } else {
+            Route::Known
         }
     }
 }
@@ -642,7 +507,7 @@ mod tests {
     use std::future::pending;
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-    use std::sync::atomic::{AtomicI64, AtomicUsize};
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     use bitmagnet_dht::{
@@ -863,15 +728,15 @@ mod tests {
         assert_eq!(
             stats.dequeued,
             stats.input_duplicates_dropped
-                + stats.filter_suppressed
+                + stats.blocked
                 + stats.filter_failure_dropped
                 + stats.filter_contract_dropped
                 + stats.lookup_failure_dropped
-                + stats.get_peers_queued
-                + stats.scrape_queued
-                + stats.discarded
+                + stats.new
+                + stats.scraped
+                + stats.known
                 + stats.shutdown_batch_dropped
-                + stats.route_closed_batch_dropped,
+                + stats.route_closed_dropped,
             "every dequeued input occurrence must have exactly one terminal classification: {stats:?}"
         );
     }
@@ -941,7 +806,7 @@ mod tests {
         assert_eq!(snapshot.dequeued, 1_001);
         assert_eq!(snapshot.batches, 2);
         assert_eq!(snapshot.input_duplicates_dropped, 750);
-        assert_eq!(snapshot.filter_suppressed, 251);
+        assert_eq!(snapshot.blocked, 251);
         assert_dequeued_is_conserved(snapshot);
     }
 
@@ -988,7 +853,7 @@ mod tests {
             DhtInfoHashTriageWorkerExit::InputClosed
         );
         let snapshot = stats.snapshot();
-        assert_eq!(snapshot.filter_suppressed, 2);
+        assert_eq!(snapshot.blocked, 2);
         assert_dequeued_is_conserved(snapshot);
     }
 
@@ -1035,7 +900,7 @@ mod tests {
             DhtInfoHashTriageWorkerExit::InputClosed
         );
         assert_eq!(filter.calls(), vec![vec![id(3), id(4)]]);
-        assert_eq!(stats.snapshot().filter_suppressed, 2);
+        assert_eq!(stats.snapshot().blocked, 2);
         assert_dequeued_is_conserved(stats.snapshot());
     }
 
@@ -1151,9 +1016,9 @@ mod tests {
                 filter_calls: 1,
                 filter_hashes_returned: 6,
                 lookup_calls: 1,
-                get_peers_queued: 3,
-                scrape_queued: 2,
-                discarded: 1,
+                new: 3,
+                scraped: 2,
+                known: 1,
                 ..DhtInfoHashTriageStats::default()
             }
         );
@@ -1206,7 +1071,7 @@ mod tests {
                 filter_calls: 3,
                 filter_failures: 1,
                 filter_hashes_returned: 1,
-                filter_suppressed: 1,
+                blocked: 1,
                 filter_failure_dropped: 1,
                 lookup_calls: 1,
                 lookup_failures: 1,
@@ -1250,7 +1115,7 @@ mod tests {
         assert!(drain_get_peers(&mut get_peers_receiver).is_empty());
         assert_eq!(drain_scrape(&mut scrape_receiver), vec![request(31, 31)]);
         assert_eq!(clock.calls.load(Ordering::Relaxed), 2);
-        assert_eq!(stats.snapshot().discarded, 1);
+        assert_eq!(stats.snapshot().known, 1);
         assert_eq!(stats.snapshot().filter_hashes_returned, 3);
         assert_dequeued_is_conserved(stats.snapshot());
     }
@@ -1371,15 +1236,14 @@ mod tests {
         );
         assert_eq!(stats.snapshot().lookup_calls, 1);
         assert_eq!(stats.snapshot().input_duplicates_dropped, 1);
-        assert_eq!(stats.snapshot().filter_suppressed, 1);
+        assert_eq!(stats.snapshot().blocked, 1);
         assert_eq!(stats.snapshot().shutdown_batch_dropped, 1);
         assert_dequeued_is_conserved(stats.snapshot());
     }
 
     #[tokio::test]
-    async fn closed_output_routes_return_exact_unsent_request_and_suffix() {
+    async fn a_route_that_has_closed_refuses_each_hash_and_triage_goes_on() {
         for scrape_case in [false, true] {
-            let target = request(20, 20);
             let filter = ScriptFilter::new([Step::Ok(vec![id(20), id(21), id(22)])]);
             let rows = if scrape_case {
                 vec![
@@ -1409,29 +1273,17 @@ mod tests {
                 clock,
                 config(3),
             );
-            input.send(target).await.unwrap();
+            input.send(request(20, 20)).await.unwrap();
             input.send(request(21, 21)).await.unwrap();
             input.send(request(22, 22)).await.unwrap();
             drop(input);
 
-            let exit = worker.run(pending()).await;
-            let (request, queued_dropped, batch_dropped) = match exit {
-                DhtInfoHashTriageWorkerExit::GetPeersClosed {
-                    request,
-                    queued_dropped,
-                    batch_dropped,
-                }
-                | DhtInfoHashTriageWorkerExit::ScrapeClosed {
-                    request,
-                    queued_dropped,
-                    batch_dropped,
-                } => (request, queued_dropped, batch_dropped),
-                other => panic!("unexpected exit: {other:?}"),
-            };
-            assert_eq!(request, target);
-            assert_eq!((queued_dropped, batch_dropped), (0, 3));
-            assert_eq!(stats.snapshot().route_closures, 1);
-            assert_eq!(stats.snapshot().route_closed_batch_dropped, 3);
+            // Whoever closed the route has ended, and the supervisor stops them all then.
+            assert_eq!(
+                worker.run(pending()).await,
+                DhtInfoHashTriageWorkerExit::InputClosed
+            );
+            assert_eq!(stats.snapshot().route_closed_dropped, 3);
             assert_dequeued_is_conserved(stats.snapshot());
         }
     }
@@ -1471,7 +1323,7 @@ mod tests {
             },
             move |call, route, request| {
                 assert_eq!(call, 1);
-                assert_eq!(route, Route::GetPeers);
+                assert_eq!(route, Route::New);
                 assert_eq!(*request, target);
                 hook_observed.notify_one();
             },
@@ -1492,7 +1344,7 @@ mod tests {
             }
         );
         assert_eq!(drain_get_peers(&mut get_peers_receiver).len(), 100);
-        assert_eq!(stats.snapshot().get_peers_queued, 0);
+        assert_eq!(stats.snapshot().new, 0);
         assert_eq!(stats.snapshot().shutdown_batch_dropped, 1);
         assert_dequeued_is_conserved(stats.snapshot());
     }
@@ -1541,7 +1393,7 @@ mod tests {
             },
             move |call, route, request| {
                 if call == 2 {
-                    assert_eq!(route, Route::GetPeers);
+                    assert_eq!(route, Route::New);
                     assert_eq!(*request, blocked);
                     hook_observed.notify_one();
                 }
@@ -1561,9 +1413,10 @@ mod tests {
         );
         assert_eq!(drain_get_peers(&mut get_peers_receiver).len(), 100);
         let snapshot = stats.snapshot();
-        assert_eq!(snapshot.get_peers_queued, 1);
+        assert_eq!(snapshot.new, 1);
         assert_eq!(snapshot.shutdown_batch_dropped, 2);
-        assert_eq!(clock.calls.load(Ordering::Relaxed), 0);
+        // It decides about the whole batch before it sends the first.
+        assert_eq!(clock.calls.load(Ordering::Relaxed), 1);
         assert_dequeued_is_conserved(snapshot);
     }
 
@@ -1609,7 +1462,7 @@ mod tests {
             },
             move |call, route, request| {
                 assert_eq!(call, 1);
-                assert_eq!(route, Route::Scrape);
+                assert_eq!(route, Route::Scraped);
                 assert_eq!(*request, target);
                 hook_observed.notify_one();
             },
@@ -1627,7 +1480,7 @@ mod tests {
             }
         );
         assert_eq!(drain_scrape(&mut scrape_receiver).len(), 100);
-        assert_eq!(stats.snapshot().scrape_queued, 0);
+        assert_eq!(stats.snapshot().scraped, 0);
         assert_eq!(stats.snapshot().shutdown_batch_dropped, 1);
         assert_dequeued_is_conserved(stats.snapshot());
     }
@@ -1675,7 +1528,7 @@ mod tests {
             }
         );
         let snapshot = stats.snapshot();
-        assert_eq!(snapshot.discarded, 1);
+        assert_eq!(snapshot.known, 1);
         assert_dequeued_is_conserved(snapshot);
     }
 }

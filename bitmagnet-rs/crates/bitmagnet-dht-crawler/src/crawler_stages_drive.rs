@@ -974,16 +974,14 @@ impl Crawler {
             "offered": self.offered,
             "sent": by_stage([
                 json!(self.offered.len()),
-                json!(triage.get_peers_queued),
+                json!(triage.new),
                 json!(get_peers.meta_info_queued),
                 json!(meta_info.persist_queued),
-                json!(triage.scrape_queued + torrent.scrape_sent),
+                json!(triage.scraped + torrent.scrape_sent),
                 json!(scrape.persist_source_queued),
             ]),
             "taken": by_stage([
-                json!(triage.dequeued
-                    + triage.shutdown_queued_dropped
-                    + triage.route_closed_queued_dropped),
+                json!(triage.dequeued + triage.shutdown_queued_dropped),
                 json!(get_peers.dequeued + get_peers.shutdown_queued_dropped),
                 json!(meta_info.dequeued + meta_info.shutdown_queued_dropped),
                 json!(torrent.dequeued + torrent.shutdown_queued_dropped),
@@ -995,8 +993,7 @@ impl Crawler {
             "dropped": by_stage([
                 json!(triage.shutdown_queued_dropped
                     + triage.shutdown_batch_dropped
-                    + triage.route_closed_queued_dropped
-                    + triage.route_closed_batch_dropped),
+                    + triage.route_closed_dropped),
                 json!(get_peers.queries_stopped
                     + get_peers.shutdown_queued_dropped
                     + get_peers.shutdown_tasks_cancelled
@@ -1024,8 +1021,8 @@ impl Crawler {
                 json!(source.shutdown_write_abandoned),
             ]),
             "ended": [
-                ["IsKnown", triage.discarded],
-                ["IsBlocked", triage.filter_suppressed],
+                ["IsKnown", triage.known],
+                ["IsBlocked", triage.blocked],
                 ["NotLookedUp", triage.lookup_failure_dropped],
                 ["NoNode", get_peers.queries_failed],
                 ["NoPeers", get_peers.responses_without_peers],
@@ -1039,10 +1036,10 @@ impl Crawler {
                 ["SourceUnheard", source.writer_outcome_unknown_sources],
             ],
             "routed": [
-                ["New", triage.get_peers_queued],
-                ["Scraped", triage.scrape_queued],
-                ["Known", triage.discarded],
-                ["Blocked", triage.filter_suppressed],
+                ["New", triage.new],
+                ["Scraped", triage.scraped],
+                ["Known", triage.known],
+                ["Blocked", triage.blocked],
             ],
             "saved": torrent.projected_persisted,
             "torrents": *self.database.torrents.lock().unwrap(),
