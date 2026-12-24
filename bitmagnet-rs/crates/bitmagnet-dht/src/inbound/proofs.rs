@@ -211,7 +211,7 @@ fn a_string_is_what_follows_its_length(raw: bool) {
     if let Some(value) = read {
         assert_eq!(value.len(), length);
         assert_eq!(cursor.offset, start + length);
-        let byte = kani::any();
+        let byte: usize = kani::any();
         assert_eq!(
             value.get(byte),
             if byte < length {
