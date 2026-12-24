@@ -155,6 +155,36 @@ fn a_length_is_the_number_that_its_digits_write_or_nothing() {
     );
 }
 
+/// For texts of up to 21 bytes, so for each that can be a number of 64 bits. An `i` stands before it.
+#[kani::proof]
+#[kani::unwind(23)]
+fn the_text_of_a_number_ends_at_the_first_e() {
+    let mut input: [u8; 23] = kani::any();
+    input[0] = b'i';
+    let end = kani::any_where(|&end: &usize| 1 <= end && end < 23);
+    kani::assume(input[end] == b'e');
+    for &byte in &input[1..end] {
+        kani::assume(byte != b'e');
+    }
+    let mut cursor = Cursor {
+        input: &input,
+        offset: 0,
+        values: 0,
+    };
+
+    let read = cursor.parse_integer_raw();
+
+    assert_eq!(cursor.offset, end + 1);
+    if let Ok((offset, text)) = read {
+        assert_eq!((offset, text.len()), (0, end - 1));
+        let place: usize = kani::any();
+        assert!(place >= text.len() || text[place] == input[1 + place]);
+        kani::cover!(text.len() == 4, "a port");
+        kani::cover!(text.len() == 20, "a long number");
+    }
+    kani::cover!(input[1] == b'0' && end == 3, "a leading zero");
+}
+
 /// Stands for `std::str::from_utf8`. What it takes on trust is that ASCII is UTF-8. It fails if the
 /// decoder hands over anything else.
 fn ascii_is_text(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
@@ -176,8 +206,13 @@ fn an_integer_is_the_number_that_is_written(sign: &[u8]) -> Option<i64> {
     }
     let end = first + count;
     kani::assume(input[end] == b'e');
-    let number = i128::try_from(written_by(&input[first..end])).unwrap();
-    let number = if sign.is_empty() { number } else { -number };
+    // Away from zero, digit by digit. 19 digits fit into 128 bits.
+    let mut number: i128 = 0;
+    for &digit in &input[first..end] {
+        kani::assume(digit.is_ascii_digit());
+        let digit = i128::from(digit - b'0');
+        number = 10 * number + if sign.is_empty() { digit } else { -digit };
+    }
     let as_bep_3_writes_it = is_a_number(&input[1..end]);
     let mut cursor = Cursor {
         input: &input,
@@ -189,7 +224,6 @@ fn an_integer_is_the_number_that_is_written(sign: &[u8]) -> Option<i64> {
 
     let expected = i64::try_from(number).ok().filter(|_| as_bep_3_writes_it);
     assert_eq!(read.ok().map(|(_, value)| value), expected);
-    assert_eq!(cursor.offset, end + 1);
     expected
 }
 
@@ -330,4 +364,26 @@ fn a_string_of_20_bytes_is_read_as_an_id() {
         }
         kani::cover!(second == b'1', "a byte too many");
     }
+}
+
+#[kani::proof]
+#[kani::unwind(23)]
+#[kani::solver(kissat)]
+#[kani::stub(std::str::from_utf8, ascii_is_text)]
+fn try_kissat_plus() {
+    kani::cover!(
+        an_integer_is_the_number_that_is_written(b"") == Some(0),
+        "0"
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(23)]
+#[kani::solver(kissat)]
+#[kani::stub(std::str::from_utf8, ascii_is_text)]
+fn try_kissat_minus() {
+    kani::cover!(
+        an_integer_is_the_number_that_is_written(b"-") == Some(-1),
+        "-1"
+    );
 }

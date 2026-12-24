@@ -175,7 +175,7 @@ CONTROLS = {
          ("        && !(raw.starts_with(b\"-\") && digits == b\"0\")\n", "")),
         ("a number loses its sign", "an_integer_with_a_minus_is_the_number_that_is_written", "== expected",
          ("value.parse::<i64>().ok()", "value.parse::<i64>().ok().map(i64::wrapping_abs)")),
-        ("the e of a number is read again", "an_integer_without_a_sign_is_the_number_that_is_written",
+        ("the e of a number is read again", "the_text_of_a_number_ends_at_the_first_e",
          "cursor.offset == end + 1",
          ("let raw = &self.input[start..self.offset];\n        self.offset += 1;", "let raw = &self.input[start..self.offset];")),
         ("a length that does not fit wraps around", "a_length_is_the_number_that_its_digits_write_or_nothing",
