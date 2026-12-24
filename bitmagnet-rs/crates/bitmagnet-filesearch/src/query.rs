@@ -25,10 +25,10 @@ pub struct Filters {
 
 impl Filters {
     /// Evaluate the filter against one in-memory file row (InMemoryEngine).
-    /// Padding classification uses the SAME [`bitmagnet_parquet::decode::is_padding_path`]
+    /// Padding classification uses the SAME [`bitmagnet_parquet::is_padding_path`]
     /// the export materializes, so both engines agree by construction.
     pub fn matches(&self, ext: &Option<String>, size: u64, path: &str) -> bool {
-        if !self.include_padding && bitmagnet_parquet::decode::is_padding_path(path) {
+        if !self.include_padding && bitmagnet_parquet::is_padding_path(path) {
             return false;
         }
         if !self.extensions.is_empty() {

@@ -1,7 +1,7 @@
 //! Whether a job reads what a transaction has changed, on PostgreSQL.
 //!
 //! The transactions ask for their jobs with the real [`ensure_jobs_after_commit`],
-//! and stop after each insert, until the test lets them go on. The jobs are
+//! or with Go's, and stop after each insert, until the test lets them go on. The jobs are
 //! claimed and settled by the real [`QueueStore`], or by Go's real queue server.
 //! Each test works in a copy of the database that `BITMAGNET_QUEUE_TEST_DATABASE_URL`
 //! names, and reads what is left over connections of its own.
@@ -13,4 +13,5 @@ mod caller;
 mod cases;
 mod database;
 mod drive;
+mod go;
 mod worker;

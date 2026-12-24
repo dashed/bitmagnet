@@ -744,7 +744,7 @@ pub fn build_query(_params: &TorznabSearchParams) -> Result<SearchQuery> {
     // LIMIT/OFFSET are rendered as integer literals (not binds): a parameterised
     // LIMIT drives PG to a generic parallel Gather-Merge plan whose worker merge
     // order shuffles ties between identical requests. GORM inlines them as
-    // literals for the same reason. `limit`/`offset` are validated u32s — no
+    // literals for the same reason. `limit`/`offset` are integers — no
     // injection surface. All other values remain bound.
     sql.push_str(&format!("\nLIMIT {}", _params.limit));
     if let Some(offset) = _params.offset {

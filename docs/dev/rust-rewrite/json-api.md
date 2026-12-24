@@ -147,8 +147,6 @@ The Rust GraphQL server uses the same code. It differs from Go in this:
 - Go gives any number of rows, but the path index stops at 200 without a word. Whoever asks for 1,000
   and goes on after them misses 800. Rust has one maximum for both backends, 200, and refuses more. The
   JSON API stops at 100.
-- A `limit` of 0 gives no torrents. In Go, PostgreSQL gives none as well, but the path index gives
-  what it read, up to four on the first page.
 - In Go, a search waits for its turn until the index's part is over, unless
   `SEARCH_PATHSEARCH_SLOT_WAIT` is set.
 - Go checks how far the index is behind only if `SEARCH_PATHSEARCH_MAX_WATERMARK_LAG` is set. Rust

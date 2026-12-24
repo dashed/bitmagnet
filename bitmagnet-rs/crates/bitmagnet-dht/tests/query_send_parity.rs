@@ -127,7 +127,8 @@ where
         destination: SocketAddr,
         datagram: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
-        let message = KrpcMessage::decode(datagram).expect("query sender receives canonical wire");
+        let message =
+            KrpcMessage::decode_inbound(datagram).expect("query sender receives canonical wire");
         let transaction_id = TransactionId::from_slice(message.transaction_id.as_bytes()).unwrap();
         let registered = self.registry.is_pending(transaction_id);
         let mut observations = self.observations.lock().unwrap();
@@ -352,7 +353,7 @@ where
         datagram: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let message = KrpcMessage::decode(datagram).unwrap();
+        let message = KrpcMessage::decode_inbound(datagram).unwrap();
         let transaction_id = TransactionId::from_slice(message.transaction_id.as_bytes()).unwrap();
         assert!(self.registry.is_pending(transaction_id));
         let release = self.release.take().unwrap();
@@ -693,7 +694,7 @@ where
         datagram: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
         assert_eq!(destination, self.exact_destination);
-        let message = KrpcMessage::decode(datagram).unwrap();
+        let message = KrpcMessage::decode_inbound(datagram).unwrap();
         let response = KrpcMessage {
             transaction_id: message.transaction_id,
             message_type: ByteString::new(b"r"),

@@ -1,4 +1,4 @@
-//! Differential replay of Go's pure ping/find-node responder core.
+//! Go's recorded ping and find_node answers, replayed on the DHT responder.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -6,9 +6,9 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
 
 use bitmagnet_dht::{
-    ByteString, CompactAddr, CompactCodecError, CompactNode, Id20, KrpcError, KrpcMessage,
-    MessageArgs, MessageReturn, NodeTable, PingFindNodeError, PingFindNodeResponder, RoutingNode,
-    RoutingPutResult, WireError,
+    ByteString, CompactAddr, CompactCodecError, CompactNode, DhtResponder, DhtResponderError, Id20,
+    KTable, KrpcError, KrpcMessage, MessageArgs, MessageReturn, RoutingNode, RoutingPutResult,
+    WireError,
 };
 use serde::Deserialize;
 
@@ -193,6 +193,14 @@ fn envelope(response: Option<MessageReturn>, error: Option<KrpcError>) -> KrpcMe
     }
 }
 
+fn closest(table: &KTable, id: Id20) -> Vec<RoutingNode> {
+    table
+        .closest_nodes(id)
+        .iter()
+        .map(|node| node.routing_node())
+        .collect()
+}
+
 #[test]
 fn real_go_ping_find_node_responder_matches_rust() {
     let fixtures = fixtures();
@@ -203,24 +211,25 @@ fn real_go_ping_find_node_responder_matches_rust() {
 
     for fixture in fixtures {
         assert_eq!(fixture.subsystem, "dht_ping_find_node");
-        let mut table = NodeTable::new(fixture.input.origin);
+        let table = KTable::new(fixture.input.origin);
         for node in fixture.input.nodes.as_deref().unwrap_or_default() {
             assert_eq!(
-                table.put(routing_node(*node)),
+                table.put_node(routing_node(*node)),
                 RoutingPutResult::Accepted,
                 "{} seed {}",
                 fixture.id,
                 node.id,
             );
         }
-        let before = table.count();
-        let result = PingFindNodeResponder::new(&table)
-            .respond(&request(&fixture.input.request))
-            .expect("fixture contains only owned methods");
-        assert_eq!(table.count(), before, "{} mutated table", fixture.id);
+        let before = table.node_count();
+        let source = "192.0.2.77:6881".parse().unwrap();
+        let result = DhtResponder::with_token_secret(table.clone(), [0x5a; 20], 300)
+            .respond(source, &request(&fixture.input.request));
+        assert_eq!(table.node_count(), before, "{} mutated table", fixture.id);
+        assert_eq!(table.hash_count(), 0, "{} mutated table", fixture.id);
         for node in fixture.input.nodes.as_deref().unwrap_or_default() {
             assert_eq!(
-                table.closest(node.id),
+                closest(&table, node.id),
                 vec![routing_node(*node)],
                 "{} mutated node {}",
                 fixture.id,
@@ -258,7 +267,7 @@ fn real_go_ping_find_node_responder_matches_rust() {
             }
             "protocol" => {
                 let expected = protocol_error(fixture.expected.protocol_error.as_ref().unwrap());
-                assert_eq!(result, Err(PingFindNodeError::Protocol(expected.clone())));
+                assert_eq!(result, Err(DhtResponderError::Protocol(expected.clone())));
                 assert!(fixture.expected.go_response.nodes.is_none());
                 assert_eq!(
                     fixture.expected.go_response.id,
@@ -281,7 +290,7 @@ fn real_go_ping_find_node_responder_matches_rust() {
             }
             "nativeIpv6Node" => {
                 let offender = routing_node(fixture.expected.native_ipv6_node.unwrap());
-                assert_eq!(result, Err(PingFindNodeError::NativeIpv6Node(offender)));
+                assert_eq!(result, Err(DhtResponderError::NativeIpv6Node(offender)));
                 assert!(fixture.expected.go_wire_panicked);
                 assert!(fixture.expected.wire_hex.is_none());
 
@@ -303,28 +312,4 @@ fn real_go_ping_find_node_responder_matches_rust() {
     assert!(saw_full_eight);
     assert!(saw_mapped);
     assert_eq!(native_deltas, 3);
-}
-
-#[test]
-fn method_ownership_is_exact_raw_bytes_and_precedes_arguments() {
-    let table = NodeTable::new(Id20::ZERO);
-    let responder = PingFindNodeResponder::new(&table);
-    for method in [
-        b"".as_slice(),
-        b"PING",
-        b"find-node",
-        b"get_peers",
-        &[0, 255],
-    ] {
-        let mut message = request(&Request {
-            method: String::new(),
-            args_present: false,
-            sender_id: None,
-            target_present: false,
-            target: None,
-            want: Vec::new(),
-        });
-        message.query = ByteString::new(method.to_vec());
-        assert_eq!(responder.respond(&message), None);
-    }
 }

@@ -19,68 +19,133 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// A known limit, shared with the Rust worker: one process_torrent job left over from an earlier
-// batch, such as one that waits for its retry, fails the insert of a whole chunk, so the other
-// pages it selected are not queued. known_limit_a_leftover_drops_the_rest in
-// docs/dev/rust-rewrite/spec/batch_queue.spock is the same history, and queue_pg.rs runs it with
-// the Rust worker.
-func TestKnownLimitALeftoverJobDropsTheRestOfABatch(t *testing.T) {
+// batches runs the real handler over a database with four torrents.
+type batches struct {
+	db      *gorm.DB
+	handler handler.Handler
+	hashes  []string
+}
+
+func newBatches(t *testing.T, database string) batches {
+	t.Helper()
+
 	db, err := gorm.Open(
-		postgres.Open(databasetest.New(t, "bitmagnet_batch_handler_test")),
+		postgres.Open(databasetest.New(t, database)),
 		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)},
 	)
 	require.NoError(t, err)
 
 	query := dao.Use(db)
-	batches, err := New(Params{
+	result := batches{db: db}
+	result.handler, err = New(Params{
 		Dao: lazy.New(func() (*dao.Query, error) { return query, nil }),
 	}).Handler.Handler.Get()
 	require.NoError(t, err)
 
-	var hashes []string
-
 	for i := 1; i <= 4; i++ {
-		hashes = append(hashes, fmt.Sprintf("%040x", i))
+		result.hashes = append(result.hashes, fmt.Sprintf("%040x", i))
 		require.NoError(t, db.Exec(
 			`INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at)
 			VALUES (decode(?, 'hex'), 'a torrent', 42, false, now(), now() - interval '1 day')`,
-			hashes[i-1],
+			result.hashes[i-1],
 		).Error)
 	}
 
-	// A request for every torrent: a page is one torrent, a chunk all four.
-	request := func(cutoff time.Time) error {
-		job, jobErr := batch.NewQueueJob(batch.MessageParams{
-			UpdatedBefore: cutoff,
-			ChunkSize:     4,
-			BatchSize:     1,
-		})
-		require.NoError(t, jobErr)
+	return result
+}
 
-		return handler.Exec(context.Background(), batches, job)
-	}
-	queued := func() (result []string) {
-		require.NoError(t, db.Raw(
-			`SELECT payload->'InfoHashes'->>0 FROM queue_jobs
-			WHERE queue = 'process_torrent' AND status IN ('pending', 'retry') ORDER BY 1`,
-		).Scan(&result).Error)
+// request asks for every torrent. A page is one torrent, a chunk all four.
+func (b batches) request(t *testing.T, cutoff time.Time) {
+	t.Helper()
 
-		return
-	}
+	job, err := batch.NewQueueJob(batch.MessageParams{
+		UpdatedBefore: cutoff,
+		ChunkSize:     4,
+		BatchSize:     1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, handler.Exec(context.Background(), b.handler, job))
+}
 
-	require.NoError(t, request(time.Now()))
-	require.Equal(t, hashes, queued())
-	// All of them are processed, but for one that fails and waits for its retry.
-	require.NoError(t, db.Exec(
-		`UPDATE queue_jobs SET status = CASE WHEN payload->'InfoHashes'->>0 = ?
-		THEN 'retry' ELSE 'processed' END::queue_job_status WHERE queue = 'process_torrent'`,
-		hashes[2],
+// waiting is the torrents of the jobs that wait, without those that a worker has claimed.
+func (b batches) waiting(t *testing.T) (hashes []string) {
+	t.Helper()
+	require.NoError(t, b.db.Raw(
+		`SELECT payload->'InfoHashes'->>0 FROM queue_jobs
+		WHERE queue = 'process_torrent' AND status IN ('pending', 'retry')
+		ORDER BY 1 FOR UPDATE SKIP LOCKED`,
+	).Scan(&hashes).Error)
+
+	return hashes
+}
+
+func (b batches) count(t *testing.T, condition string) (jobs int64) {
+	t.Helper()
+	require.NoError(t, b.db.Raw(`SELECT count(*) FROM queue_jobs WHERE `+condition).Scan(&jobs).Error)
+
+	return jobs
+}
+
+// What a batch does with the page jobs of an earlier one. The histories are those of
+// docs/dev/rust-rewrite/spec/batch_queue.spock, which batch_drive.rs runs with the Rust worker.
+func TestABatchThatMeetsActiveJobs(t *testing.T) {
+	b := newBatches(t, "bitmagnet_batch_handler_test")
+
+	b.request(t, time.Now())
+	require.Equal(t, b.hashes, b.waiting(t))
+
+	var due []string
+	require.NoError(t, b.db.Raw(
+		`SELECT payload->'InfoHashes'->>0 FROM queue_jobs WHERE queue = 'process_torrent' ORDER BY run_after`,
+	).Scan(&due).Error)
+	require.Equal(t, b.hashes, due, "in the order of the plan")
+
+	// Two are processed, one has failed and waits for its retry, and a worker has the last one.
+	require.NoError(t, b.db.Exec(
+		`UPDATE queue_jobs SET status = CASE payload->'InfoHashes'->>0
+		WHEN ? THEN 'retry' WHEN ? THEN 'pending' ELSE 'processed' END::queue_job_status
+		WHERE queue = 'process_torrent'`,
+		b.hashes[2], b.hashes[3],
 	).Error)
 
-	// The queue server runs a failing batch job three times.
-	for range 3 {
-		require.ErrorContains(t, request(time.Now()), "queue_jobs_fingerprint_idx")
+	worker := b.db.Begin()
+	require.NoError(t, worker.Error)
+
+	defer worker.Rollback()
+
+	require.NoError(t, worker.Exec(
+		`SELECT FROM queue_jobs WHERE queue = 'process_torrent' AND status = 'pending' FOR UPDATE`,
+	).Error)
+	require.Equal(t, b.hashes[2:3], b.waiting(t))
+
+	// The next request finds a job for every torrent that starts after it.
+	b.request(t, time.Now())
+	require.Equal(t, b.hashes, b.waiting(t))
+	require.EqualValues(t, 1, b.count(t, `status = 'retry'`), "the job that waits stays as it was")
+
+	// Now a job waits for each of them, so one more request adds none.
+	pages := b.count(t, `queue = 'process_torrent'`)
+
+	b.request(t, time.Now())
+	require.Equal(t, pages, b.count(t, `queue = 'process_torrent'`))
+}
+
+// A batch job that runs again after its insert, because it ended before it was settled.
+func TestABatchThatMeetsItsOwnJobs(t *testing.T) {
+	b := newBatches(t, "bitmagnet_batch_handler_redo_test")
+	cutoff := time.Now()
+
+	for range 2 {
+		b.request(t, cutoff)
+		require.EqualValues(t, 4, b.count(t, `queue = 'process_torrent'`), "the pages")
+		require.EqualValues(t, 1, b.count(t, `queue = 'process_torrent_batch'`), "the next chunk")
 	}
-	// The second request named four torrents, and three of them have no job.
-	require.Equal(t, hashes[2:3], queued())
+}
+
+// The last chunk is often empty, and then the batch ends without another job.
+func TestABatchThatFindsNothing(t *testing.T) {
+	b := newBatches(t, "bitmagnet_batch_handler_empty_test")
+
+	b.request(t, time.Now().AddDate(0, 0, -2))
+	require.Zero(t, b.count(t, `true`))
 }

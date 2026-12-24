@@ -1800,7 +1800,9 @@ mod tests {
                         "offset": offset,
                         "hasNextPage": has_next_page,
                     }));
-                    let case = format!("{torrents} torrents, {input:?}");
+                    let case = format!(
+                        "{torrents} torrents: limit {limit}, page {page}, offset {offset}, {has_next_page}"
+                    );
                     let answer = search_with_runtime(&runtime, input, false).await.unwrap();
                     let start = page.max(1) * limit - limit + offset;
                     let left = torrents.saturating_sub(start);

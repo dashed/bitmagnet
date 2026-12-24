@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::error::Error;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -11,7 +12,9 @@ use bitmagnet_dht::{
     DhtGetPeersInput, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeInput, Id20,
 };
 use bitmagnet_model::FilesStatus;
-use tokio::sync::mpsc::error::TryRecvError;
+use bitmagnet_stage_ledger::Ending;
+
+use crate::stage::{as_usize, Batches, Books, Intake};
 
 /// Go production's maximum number of requests in one triage batch.
 pub const DHT_INFO_HASH_TRIAGE_BATCH_LIMIT: usize = 1_000;
@@ -96,7 +99,6 @@ impl Default for DhtInfoHashTriageConfig {
 
 #[derive(Default)]
 struct DhtInfoHashTriageStatsInner {
-    dequeued: AtomicU64,
     batches: AtomicU64,
     input_duplicates_dropped: AtomicU64,
     filter_calls: AtomicU64,
@@ -122,6 +124,8 @@ struct DhtInfoHashTriageStatsInner {
 /// Cloneable sender-free counter view.
 #[derive(Clone, Default)]
 pub struct DhtInfoHashTriageStatsHandle {
+    /// What it took from its queue. The rest is about what became of it.
+    items: Books,
     inner: Arc<DhtInfoHashTriageStatsInner>,
 }
 
@@ -161,7 +165,7 @@ impl DhtInfoHashTriageStatsHandle {
     pub fn snapshot(&self) -> DhtInfoHashTriageStats {
         let inner = &self.inner;
         DhtInfoHashTriageStats {
-            dequeued: inner.dequeued.load(Ordering::Relaxed),
+            dequeued: self.items.counts().taken,
             batches: inner.batches.load(Ordering::Relaxed),
             input_duplicates_dropped: inner.input_duplicates_dropped.load(Ordering::Relaxed),
             filter_calls: inner.filter_calls.load(Ordering::Relaxed),
@@ -226,6 +230,11 @@ pub enum DhtInfoHashTriageWorkerExit {
 #[must_use = "the worker must be run to consume info-hash triage requests"]
 pub struct DhtInfoHashTriageWorker {
     input: DhtInfoHashTriageReceiver,
+    triage: Triage,
+}
+
+/// What it does with a batch.
+struct Triage {
     get_peers: DhtGetPeersInput,
     scrape: DhtScrapeInput,
     filter: Arc<dyn DhtInfoHashBlockFilter>,
@@ -238,7 +247,7 @@ pub struct DhtInfoHashTriageWorker {
 impl DhtInfoHashTriageWorker {
     #[cfg(test)]
     pub(crate) const fn config_for_test(&self) -> DhtInfoHashTriageConfig {
-        self.config
+        self.triage.config
     }
 
     /// Construct the production-policy worker with an injected filter and
@@ -276,13 +285,15 @@ impl DhtInfoHashTriageWorker {
         (
             Self {
                 input,
-                get_peers,
-                scrape,
-                filter,
-                lookup,
-                clock,
-                config,
-                stats: stats.clone(),
+                triage: Triage {
+                    get_peers,
+                    scrape,
+                    filter,
+                    lookup,
+                    clock,
+                    config,
+                    stats: stats.clone(),
+                },
             },
             stats,
         )
@@ -306,119 +317,90 @@ impl DhtInfoHashTriageWorker {
         O: Fn(usize, Route, &DhtInfoHashTriageRequest) + Send + Sync,
     {
         tokio::pin!(shutdown);
-
-        loop {
-            let first = tokio::select! {
+        let Self { input, triage } = &mut self;
+        let (config, stats) = (triage.config, triage.stats.clone());
+        let batches = Batches {
+            size: config.batch_limit,
+            within: config.batch_interval,
+        };
+        let mut intake = Intake::new(input, batches, &stats.items);
+        let result = loop {
+            let work = tokio::select! {
                 biased;
-                () = &mut shutdown => return self.finish_shutdown(0),
-                request = self.input.recv() => request,
+                () = &mut shutdown => break BatchResult::Shutdown {
+                    // The batch that fills up.
+                    batch_dropped: as_usize(stats.items.counts().filling),
+                },
+                // It counts by itself what becomes of a batch, so this has no results.
+                work = intake.fill::<Infallible>() => work,
             };
-            let Some(first) = first else {
+            let Some((batch, mut held)) = work else {
+                if intake.is_open() {
+                    continue;
+                }
                 return DhtInfoHashTriageWorkerExit::InputClosed;
             };
-            increment_saturating(&self.stats.inner.dequeued);
-
-            let mut batch = Vec::with_capacity(self.config.batch_limit.get().min(64));
-            batch.push(first);
-            let mut input_closed = false;
-            if batch.len() < self.config.batch_limit.get() {
-                let delay = tokio::time::sleep(self.config.batch_interval);
-                tokio::pin!(delay);
-                loop {
-                    while batch.len() < self.config.batch_limit.get() {
-                        match self.input.try_recv() {
-                            Ok(request) => {
-                                increment_saturating(&self.stats.inner.dequeued);
-                                batch.push(request);
-                            }
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => {
-                                input_closed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if batch.len() >= self.config.batch_limit.get() || input_closed {
-                        break;
-                    }
-                    let next = tokio::select! {
-                        biased;
-                        () = &mut shutdown => return self.finish_shutdown(batch.len()),
-                        () = &mut delay => break,
-                        request = self.input.recv() => request,
-                    };
-                    match next {
-                        Some(request) => {
-                            increment_saturating(&self.stats.inner.dequeued);
-                            batch.push(request);
-                        }
-                        None => {
-                            input_closed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            match self
+            match triage
                 .process_batch(&batch, shutdown.as_mut(), &before_send)
                 .await
             {
-                BatchResult::Complete => {}
-                BatchResult::Shutdown { batch_dropped } => {
-                    return self.finish_shutdown(batch_dropped);
-                }
-                BatchResult::GetPeersClosed {
+                BatchResult::Complete => held.end(Ending::Worked),
+                result => break result,
+            }
+        };
+        drop(intake);
+        stats.ended(result)
+    }
+}
+
+impl DhtInfoHashTriageStatsHandle {
+    /// Counts what is left in the queue and of the batch when the worker ends early.
+    fn ended(&self, result: BatchResult) -> DhtInfoHashTriageWorkerExit {
+        let inner = &self.inner;
+        let queued_dropped = as_usize(self.items.counts().queue_dropped);
+        let (batch_dropped, queued, batch) = match &result {
+            BatchResult::Complete => unreachable!("then it goes on"),
+            BatchResult::Shutdown { batch_dropped } => (
+                *batch_dropped,
+                &inner.shutdown_queued_dropped,
+                &inner.shutdown_batch_dropped,
+            ),
+            BatchResult::GetPeersClosed { batch_dropped, .. }
+            | BatchResult::ScrapeClosed { batch_dropped, .. } => {
+                increment_saturating(&inner.route_closures);
+                (
+                    *batch_dropped,
+                    &inner.route_closed_queued_dropped,
+                    &inner.route_closed_batch_dropped,
+                )
+            }
+        };
+        add_saturating(queued, queued_dropped as u64);
+        add_saturating(batch, batch_dropped as u64);
+        match result {
+            BatchResult::GetPeersClosed { request, .. } => {
+                DhtInfoHashTriageWorkerExit::GetPeersClosed {
                     request,
+                    queued_dropped,
                     batch_dropped,
-                } => {
-                    let queued_dropped = self.close_and_drain_input();
-                    increment_saturating(&self.stats.inner.route_closures);
-                    add_saturating(
-                        &self.stats.inner.route_closed_queued_dropped,
-                        queued_dropped as u64,
-                    );
-                    add_saturating(
-                        &self.stats.inner.route_closed_batch_dropped,
-                        batch_dropped as u64,
-                    );
-                    return DhtInfoHashTriageWorkerExit::GetPeersClosed {
-                        request,
-                        queued_dropped,
-                        batch_dropped,
-                    };
-                }
-                BatchResult::ScrapeClosed {
-                    request,
-                    batch_dropped,
-                } => {
-                    let queued_dropped = self.close_and_drain_input();
-                    increment_saturating(&self.stats.inner.route_closures);
-                    add_saturating(
-                        &self.stats.inner.route_closed_queued_dropped,
-                        queued_dropped as u64,
-                    );
-                    add_saturating(
-                        &self.stats.inner.route_closed_batch_dropped,
-                        batch_dropped as u64,
-                    );
-                    return DhtInfoHashTriageWorkerExit::ScrapeClosed {
-                        request,
-                        queued_dropped,
-                        batch_dropped,
-                    };
                 }
             }
-            if input_closed {
-                return tokio::select! {
-                    biased;
-                    () = &mut shutdown => self.finish_shutdown(0),
-                    () = std::future::ready(()) => DhtInfoHashTriageWorkerExit::InputClosed,
-                };
+            BatchResult::ScrapeClosed { request, .. } => {
+                DhtInfoHashTriageWorkerExit::ScrapeClosed {
+                    request,
+                    queued_dropped,
+                    batch_dropped,
+                }
             }
+            _ => DhtInfoHashTriageWorkerExit::Shutdown {
+                queued_dropped,
+                batch_dropped,
+            },
         }
     }
+}
 
+impl Triage {
     async fn process_batch<F, O>(
         &self,
         batch: &[DhtInfoHashTriageRequest],
@@ -596,31 +578,6 @@ impl DhtInfoHashTriageWorker {
             }
         }
         BatchResult::Complete
-    }
-
-    fn finish_shutdown(&mut self, batch_dropped: usize) -> DhtInfoHashTriageWorkerExit {
-        let queued_dropped = self.close_and_drain_input();
-        add_saturating(
-            &self.stats.inner.shutdown_queued_dropped,
-            queued_dropped as u64,
-        );
-        add_saturating(
-            &self.stats.inner.shutdown_batch_dropped,
-            batch_dropped as u64,
-        );
-        DhtInfoHashTriageWorkerExit::Shutdown {
-            queued_dropped,
-            batch_dropped,
-        }
-    }
-
-    fn close_and_drain_input(&mut self) -> usize {
-        self.input.close();
-        let mut drained = 0;
-        while self.input.try_recv().is_ok() {
-            drained += 1;
-        }
-        drained
     }
 }
 

@@ -8,15 +8,12 @@
 //! `Arc` until they finish, so the old Parquet stays readable until the last
 //! reader drops it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use bitmagnet_parquet::generation::{artifact, Kind, Layout};
-use bitmagnet_parquet::manifest::{read_manifest, Manifest};
+use bitmagnet_parquet::generation::{Layer, Layout, Names};
 
 use crate::sql::{LayerPaths, LayerSet};
-
-const MAX_RESOLVE_ATTEMPTS: usize = 5;
 
 /// A resolved, immutable generation layer set plus identifying metadata.
 #[derive(Debug, Clone)]
@@ -37,12 +34,8 @@ pub enum GenError {
     NoBase(String),
     #[error("no delta generation published at {0}")]
     NoDelta(String),
-    #[error("manifest resolve failed: {0}")]
-    Manifest(#[from] anyhow::Error),
-    #[error("manifest segment v{version} is not a directory at {path}")]
-    MissingSegment { version: u64, path: String },
-    #[error("manifest changed during resolve after {attempts} attempts")]
-    TornReadRetryExceeded { attempts: usize },
+    #[error(transparent)]
+    Tree(#[from] anyhow::Error),
 }
 
 fn version_of(dir: &std::path::Path) -> String {
@@ -51,95 +44,40 @@ fn version_of(dir: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
-/// Resolve the current base+delta artifacts into a [`LoadedGeneration`].
+/// The layers that the names in `layout` lead to now.
 pub fn resolve(layout: &Layout) -> Result<LoadedGeneration, GenError> {
-    let mut noop = |_: usize, _: &Layout| Ok(());
-    resolve_with_delta_hook(layout, &mut noop)
-}
-
-fn resolve_with_delta_hook(
-    layout: &Layout,
-    after_delta_read: &mut impl FnMut(usize, &Layout) -> Result<(), GenError>,
-) -> Result<LoadedGeneration, GenError> {
-    // Read manifest -> base -> delta, then re-check the manifest mver. If a
-    // seal or merge-base swaps the manifest while this resolve is torn across
-    // publishes, using the old manifest with a new shrunken delta could
-    // under-cover rows. A changed mver means retry the whole ordered read.
-    for attempt in 1..=MAX_RESOLVE_ATTEMPTS {
-        let manifest = read_manifest(layout)?;
-        let manifest_version = manifest.as_ref().map_or(0, |m| m.mver);
-
-        let base_dir = layout
-            .resolve_current(Kind::Base)
-            .ok_or_else(|| GenError::NoBase(layout.root().display().to_string()))?;
-        let delta_dir = layout
-            .resolve_current(Kind::Delta)
-            .ok_or_else(|| GenError::NoDelta(layout.root().display().to_string()))?;
-
-        after_delta_read(attempt, layout)?;
-
-        let reread_manifest_version = read_manifest(layout)?.as_ref().map_or(0, |m| m.mver);
-        if reread_manifest_version != manifest_version {
-            continue;
-        }
-
-        let layers = build_layer_set(layout, manifest.as_ref(), &base_dir, &delta_dir)?;
-        return Ok(LoadedGeneration {
-            segment_count: layers.segment_count(),
-            layers,
-            base_version: version_of(&base_dir),
-            manifest_version,
-            delta_version: version_of(&delta_dir),
-            delta_watermark: layout.read_delta_mark(),
-        });
-    }
-    Err(GenError::TornReadRetryExceeded {
-        attempts: MAX_RESOLVE_ATTEMPTS,
+    let names = layout.names()?;
+    let root = || layout.root().display().to_string();
+    let base = names
+        .base
+        .as_deref()
+        .ok_or_else(|| GenError::NoBase(root()))?;
+    let delta = names
+        .delta
+        .as_deref()
+        .ok_or_else(|| GenError::NoDelta(root()))?;
+    let layers = layout.layers(&names).into_iter().map(paths_of).collect();
+    Ok(LoadedGeneration {
+        layers: LayerSet::new(layers),
+        base_version: version_of(base),
+        manifest_version: manifest_version_of(&names),
+        segment_count: names.segments().len(),
+        delta_version: version_of(delta),
+        delta_watermark: names.shown,
     })
 }
 
-fn build_layer_set(
-    layout: &Layout,
-    manifest: Option<&Manifest>,
-    base_dir: &Path,
-    delta_dir: &Path,
-) -> Result<LayerSet, GenError> {
-    let s = |d: &Path, f: &str| d.join(f).to_string_lossy().into_owned();
-    let mut layers = Vec::new();
-    layers.push(LayerPaths {
-        fact: s(base_dir, artifact::FACT),
-        agg_torrent_ext: s(base_dir, artifact::AGG_TORRENT_EXT),
-        tombstones: None,
-    });
-
-    if let Some(manifest) = manifest {
-        for segment in &manifest.segments {
-            let dir = segment_dir(layout, segment.version);
-            if !dir.is_dir() {
-                return Err(GenError::MissingSegment {
-                    version: segment.version,
-                    path: dir.display().to_string(),
-                });
-            }
-            layers.push(LayerPaths {
-                fact: s(&dir, artifact::FACT),
-                agg_torrent_ext: s(&dir, artifact::AGG_TORRENT_EXT),
-                tombstones: Some(s(&dir, artifact::TOMBSTONES)),
-            });
-        }
-    }
-
-    layers.push(LayerPaths {
-        fact: s(delta_dir, artifact::FACT),
-        agg_torrent_ext: s(delta_dir, artifact::AGG_TORRENT_EXT),
-        tombstones: Some(s(delta_dir, artifact::TOMBSTONES)),
-    });
-
-    Ok(LayerSet::new(layers))
+fn manifest_version_of(names: &Names) -> u64 {
+    names.manifest.as_ref().map_or(0, |manifest| manifest.mver)
 }
 
-fn segment_dir(layout: &Layout, version: u64) -> PathBuf {
-    layout.segment_version_dir(version)
+fn paths_of(layer: Layer) -> LayerPaths {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    LayerPaths {
+        fact: text(&layer.fact),
+        agg_torrent_ext: text(&layer.agg_torrent_ext),
+        tombstones: layer.tombstones.as_deref().map(text),
+    }
 }
 
 /// Holds the active generation, swappable on reload.
@@ -167,35 +105,14 @@ impl GenerationManager {
             .clone()
     }
 
-    /// Re-resolve `current` symlinks and swap. Returns the new generation (or
-    /// the unchanged one if the symlinks didn't move). `expect_version`, when
-    /// set, short-circuits if the delta version already matches.
-    pub fn reload(
-        &self,
-        expect_version: Option<&str>,
-    ) -> Result<(Arc<LoadedGeneration>, bool), GenError> {
-        if let Some(v) = expect_version {
-            let cur = self.current();
-            if cur.delta_version == v {
-                let manifest_version = read_manifest(&self.layout)?.as_ref().map_or(0, |m| m.mver);
-                let base_version = self
-                    .layout
-                    .resolve_current(Kind::Base)
-                    .map(|dir| version_of(&dir));
-                if manifest_version == cur.manifest_version
-                    && base_version.as_deref() == Some(cur.base_version.as_str())
-                {
-                    return Ok((cur, false));
-                }
-            }
-        }
+    /// Loads what is published now. Returns it, and whether that is something new. If it cannot
+    /// be read, the active generation stays.
+    pub fn reload(&self) -> Result<(Arc<LoadedGeneration>, bool), GenError> {
         let next = Arc::new(resolve(&self.layout)?);
-        let changed = {
-            let cur = self.current();
-            cur.base_version != next.base_version
-                || cur.manifest_version != next.manifest_version
-                || cur.delta_version != next.delta_version
-        };
+        let current = self.current();
+        let changed = current.base_version != next.base_version
+            || current.manifest_version != next.manifest_version
+            || current.delta_version != next.delta_version;
         if changed {
             *self.current.write().expect("generation lock poisoned") = next.clone();
         }
@@ -204,213 +121,137 @@ impl GenerationManager {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use bitmagnet_parquet::generation::Layout;
-    use bitmagnet_parquet::manifest::{write_manifest_cas, BaseEntry, Manifest, SegmentEntry};
+    use bitmagnet_parquet::export::Sinks;
+    use bitmagnet_parquet::generation::{Damaged, Kind};
+    use bitmagnet_parquet::publish::{Change, Finished};
+    use bitmagnet_parquet::SortMode;
 
-    fn tmp(tag: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("bmfs-gen-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
+    /// A tree that is deleted at the end of its test.
+    pub(crate) struct Tree {
+        layout: Layout,
+        _dir: tempfile::TempDir,
     }
 
-    /// Publish a (mostly empty) generation pair under `root` at the given
-    /// versions so the manager has something to resolve.
-    fn seed(layout: &Layout, base_v: &str, delta_v: &str) {
-        layout.ensure_dirs().unwrap();
-        for (kind, v, files) in [
-            (
-                Kind::Base,
-                base_v,
-                vec![artifact::FACT, artifact::AGG_TORRENT_EXT, artifact::AGG_EXT],
-            ),
-            (
-                Kind::Delta,
-                delta_v,
-                vec![
-                    artifact::FACT,
-                    artifact::AGG_TORRENT_EXT,
-                    artifact::AGG_EXT,
-                    artifact::TOMBSTONES,
-                ],
-            ),
-        ] {
-            let dir = layout.new_version_dir(kind, v).unwrap();
-            for f in files {
-                std::fs::write(dir.join(f), b"").unwrap();
-            }
-            layout.publish(kind, &dir).unwrap();
+    impl std::ops::Deref for Tree {
+        type Target = Layout;
+
+        fn deref(&self) -> &Layout {
+            &self.layout
         }
     }
 
-    fn manifest(mver: u64, segments: Vec<SegmentEntry>) -> Manifest {
-        Manifest::new(
-            mver,
-            BaseEntry {
-                version: 100,
-                cut: 100,
-            },
-            segments,
-        )
-        .unwrap()
+    /// It has a base and an empty delta, both without torrents.
+    pub(crate) fn tree() -> Tree {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Tree {
+            layout: Layout::new(dir.path()),
+            _dir: dir,
+        };
+        let base = files(&layout, Kind::Base);
+        layout.publish(Change::Rebuild { base, until: 1 }).unwrap();
+        layout
     }
 
-    fn segment(version: u64, from: i64, to: i64) -> SegmentEntry {
-        SegmentEntry {
-            version,
-            from,
-            to,
-            tier: 0,
-        }
+    fn files(layout: &Layout, kind: Kind) -> Finished {
+        let draft = layout.draft(kind).unwrap();
+        let sinks = Sinks::create(draft.dir(), SortMode::None, kind != Kind::Base).unwrap();
+        sinks.finish(draft.dir()).unwrap();
+        draft.finish().unwrap()
     }
 
-    fn publish_segment(layout: &Layout, version: &str) {
-        let dir = layout.new_version_dir(Kind::Segment, version).unwrap();
-        for f in [
-            artifact::FACT,
-            artifact::AGG_TORRENT_EXT,
-            artifact::TOMBSTONES,
-        ] {
-            std::fs::write(dir.join(f), b"").unwrap();
-        }
-        layout.publish_segment_dir(&dir).unwrap();
+    fn seal(layout: &Layout, from: i64, to: i64) {
+        let segment = files(layout, Kind::Segment);
+        layout.publish(Change::Seal { segment, from, to }).unwrap();
     }
 
     #[test]
-    fn resolve_builds_all_paths() {
-        let layout = Layout::new(tmp("resolve"));
-        seed(&layout, "100", "100");
-        let g = resolve(&layout).unwrap();
-        assert!(g.layers.layers[0].fact.ends_with("base/v100/fact.parquet"));
-        assert!(g.layers.layers[1]
-            .tombstones
-            .as_deref()
-            .unwrap()
-            .ends_with("delta/v100/tombstones.parquet"));
-        assert_eq!(g.base_version, "v100");
-        assert_eq!(g.manifest_version, 0);
-        assert_eq!(g.segment_count, 0);
+    fn the_layers_are_in_order() {
+        let layout = tree();
+        seal(&layout, 1, 150);
+        let found = resolve(&layout).unwrap();
+        let facts: Vec<&str> = found
+            .layers
+            .layers
+            .iter()
+            .map(|layer| &*layer.fact)
+            .collect();
+        let root = layout.root().display();
+        let expected = ["base/v1", "seg/v150", "delta/v150"];
+        assert_eq!(
+            facts,
+            expected.map(|dir| format!("{root}/{dir}/fact.parquet"))
+        );
+        let hidden = found
+            .layers
+            .layers
+            .iter()
+            .map(|layer| layer.tombstones.is_some());
+        assert_eq!(hidden.collect::<Vec<_>>(), [false, true, true]);
+        assert_eq!(
+            (found.base_version.as_str(), found.segment_count),
+            ("v1", 1)
+        );
+        assert_eq!(
+            (found.delta_version.as_str(), found.delta_watermark),
+            ("v150", 150)
+        );
     }
 
     #[test]
-    fn reload_swaps_to_new_delta() {
-        let layout = Layout::new(tmp("reload"));
-        seed(&layout, "100", "100");
-        let mgr = GenerationManager::open(layout.clone()).unwrap();
-        assert_eq!(mgr.current().delta_version, "v100");
-
-        // publish a newer delta
-        let dir = layout.new_version_dir(Kind::Delta, "200").unwrap();
-        for f in [
-            artifact::FACT,
-            artifact::AGG_TORRENT_EXT,
-            artifact::TOMBSTONES,
-        ] {
-            std::fs::write(dir.join(f), b"").unwrap();
-        }
-        layout.publish(Kind::Delta, &dir).unwrap();
-
-        let (next, changed) = mgr.reload(None).unwrap();
+    fn reload_finds_whatever_has_changed() {
+        let layout = tree();
+        let manager = GenerationManager::open(layout.clone()).unwrap();
+        assert!(!manager.reload().unwrap().1);
+        let delta = files(&layout, Kind::Delta);
+        layout.publish(Change::Delta { delta, until: 200 }).unwrap();
+        let (next, changed) = manager.reload().unwrap();
         assert!(changed);
-        assert_eq!(next.delta_version, "v200");
-        assert_eq!(mgr.current().delta_version, "v200");
-    }
-
-    #[test]
-    fn torn_read_manifest_mver_change_retries() {
-        let layout = Layout::new(tmp("torn"));
-        seed(&layout, "100", "200");
-        let initial = manifest(1, Vec::new());
-        write_manifest_cas(&layout, None, &initial).unwrap();
-        publish_segment(&layout, "150");
-
-        let mut calls = 0;
-        let g = resolve_with_delta_hook(&layout, &mut |attempt, layout| {
-            calls += 1;
-            if attempt == 1 {
-                write_manifest_cas(layout, Some(1), &manifest(2, vec![segment(150, 100, 150)]))?;
-            }
-            Ok(())
-        })
-        .unwrap();
-
-        assert_eq!(calls, 2);
-        assert_eq!(g.manifest_version, 2);
-        assert_eq!(g.segment_count, 1);
-        assert!(g.layers.layers[1].fact.ends_with("seg/v150/fact.parquet"));
-        assert_eq!(g.delta_version, "v200");
-    }
-
-    #[test]
-    fn reload_detects_manifest_only_change() {
-        let layout = Layout::new(tmp("manifest-reload"));
-        seed(&layout, "100", "100");
-        write_manifest_cas(&layout, None, &manifest(1, Vec::new())).unwrap();
-        let mgr = GenerationManager::open(layout.clone()).unwrap();
-        assert_eq!(mgr.current().manifest_version, 1);
-        assert_eq!(mgr.current().segment_count, 0);
-
-        publish_segment(&layout, "150");
-        write_manifest_cas(&layout, Some(1), &manifest(2, vec![segment(150, 100, 150)])).unwrap();
-
-        let (next, changed) = mgr.reload(None).unwrap();
+        assert_eq!(
+            (next.delta_version.as_str(), next.segment_count),
+            ("v200", 0)
+        );
+        // The delta is newer than this segment, so only the manifest changes.
+        seal(&layout, 1, 150);
+        let (next, changed) = manager.reload().unwrap();
         assert!(changed);
-        assert_eq!(next.delta_version, "v100");
-        assert_eq!(next.manifest_version, 2);
-        assert_eq!(next.segment_count, 1);
-        assert_eq!(mgr.current().manifest_version, 2);
+        assert_eq!(
+            (next.delta_version.as_str(), next.segment_count),
+            ("v200", 1)
+        );
+        assert_eq!(manager.current().segment_count, 1);
+        assert!(!manager.reload().unwrap().1);
     }
 
     #[test]
-    fn missing_manifest_segment_errors_and_manager_keeps_current() {
-        let layout = Layout::new(tmp("missing-segment"));
-        seed(&layout, "100", "100");
-        write_manifest_cas(&layout, None, &manifest(1, Vec::new())).unwrap();
-        let mgr = GenerationManager::open(layout.clone()).unwrap();
-
-        write_manifest_cas(&layout, Some(1), &manifest(2, vec![segment(150, 100, 150)])).unwrap();
-
-        let err = mgr.reload(None).unwrap_err();
-        assert!(matches!(err, GenError::MissingSegment { version: 150, .. }));
-        assert_eq!(mgr.current().manifest_version, 1);
-        assert_eq!(mgr.current().segment_count, 0);
+    fn a_missing_or_damaged_segment_is_not_loaded() {
+        let layout = tree();
+        let manager = GenerationManager::open(layout.clone()).unwrap();
+        seal(&layout, 1, 150);
+        let segment = layout.root().join("seg/v150");
+        let spoils: [fn(&Path) -> std::io::Result<()>; 2] = [
+            |segment| std::fs::write(segment.join("fact.parquet"), ""),
+            |segment| std::fs::remove_dir_all(segment),
+        ];
+        for spoil in spoils {
+            spoil(&segment).unwrap();
+            let error = manager.reload().unwrap_err();
+            assert!(matches!(&error, GenError::Tree(error) if error.is::<Damaged>()));
+            let message = error.to_string();
+            assert!(message.contains("bitmagnet-parquet compact"), "{message}");
+            // Queries go on with what was loaded before.
+            assert_eq!(manager.current().segment_count, 0);
+            assert!(GenerationManager::open(layout.clone()).is_err());
+        }
     }
 
     #[test]
-    fn reload_expect_version_short_circuits() {
-        let layout = Layout::new(tmp("expect"));
-        seed(&layout, "100", "100");
-        let mgr = GenerationManager::open(layout).unwrap();
-        let (_, changed) = mgr.reload(Some("v100")).unwrap();
-        assert!(!changed);
-    }
-
-    #[test]
-    fn reload_expect_version_reloads_when_manifest_mver_changed() {
-        let layout = Layout::new(tmp("expect-manifest-change"));
-        seed(&layout, "100", "100");
-        write_manifest_cas(&layout, None, &manifest(1, Vec::new())).unwrap();
-        let mgr = GenerationManager::open(layout.clone()).unwrap();
-        assert_eq!(mgr.current().delta_version, "v100");
-        assert_eq!(mgr.current().manifest_version, 1);
-
-        publish_segment(&layout, "150");
-        write_manifest_cas(&layout, Some(1), &manifest(2, vec![segment(150, 100, 150)])).unwrap();
-
-        let (next, changed) = mgr.reload(Some("v100")).unwrap();
-
-        assert!(changed);
-        assert_eq!(next.delta_version, "v100");
-        assert_eq!(next.manifest_version, 2);
-        assert_eq!(mgr.current().manifest_version, 2);
-    }
-
-    #[test]
-    fn open_fails_without_published_generation() {
-        let layout = Layout::new(tmp("empty"));
-        layout.ensure_dirs().unwrap();
-        assert!(GenerationManager::open(layout).is_err());
+    fn nothing_is_loaded_before_the_first_base() {
+        let layout = Layout::new(std::env::temp_dir().join("filesearch-no-such-tree"));
+        assert!(matches!(
+            GenerationManager::open(layout),
+            Err(GenError::NoBase(_))
+        ));
     }
 }

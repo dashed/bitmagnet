@@ -616,10 +616,10 @@ func TestPaginate_OffsetPastEnd(t *testing.T) {
 	}
 }
 
-func TestPaginate_ZeroLimitReturnsAllFromOffset(t *testing.T) {
+func TestPaginate_ZeroLimitGivesNoRows(t *testing.T) {
 	rows := []prow{{id: "A"}, {id: "B"}, {id: "C"}}
-	if got := pageIDs(paginate(rows, 1, 0)); !reflect.DeepEqual(got, []string{"B", "C"}) {
-		t.Fatalf("zero limit from offset 1 = %v, want [B C]", got)
+	if got := pageIDs(paginate(rows, 1, 0)); len(got) != 0 {
+		t.Fatalf("zero limit from offset 1 = %v, want none", got)
 	}
 }
 

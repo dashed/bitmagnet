@@ -215,6 +215,23 @@ async fn compare(sides: &Sides, search: &Search) -> Result<Differences> {
             return Ok([("first page refused by Go".to_owned(), both)].into());
         }
     };
+    // Only GraphQL has pages of no torrents. They say how many there are, and whether there are any.
+    let none = match servers.go(&search.graphql(1, 0)).await? {
+        Ok(none) => as_json(&none),
+        Err(errors) => json!({ "errors": errors }),
+    };
+    let expected = json!({ "items": [], "hasNextPage": !items(&all).is_empty() });
+    for part in ["items", "hasNextPage"] {
+        let name = format!("no torrents, {part}");
+        differences(&name, &none[part], &expected[part], &mut found);
+    }
+    differences(
+        "no torrents, total",
+        &none["total"],
+        &rust["total"],
+        &mut found,
+    );
+
     let expected: BTreeMap<_, _> = items(&all).iter().map(|item| (id(item), item)).collect();
     let mut seen = Vec::new();
     for page in 1.. {
