@@ -40,12 +40,12 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
 | Queue | [Each queue worker does its work with the rights that are listed for it, and no others](#worker-rights) | L3 | L3 | P1 |
 | Queue | [A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
-| Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | none | L5 | P2 |
+| Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A result is saved only for the version of the torrent that it was made from, and one row is left](#fresh-classification) | L1, L2, L3 | L3 | P1 |
 | Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1 | L3 | P0 |
-| Classification and deletion | [A write to a cell of the filter changes no other cell, a cell never goes below zero, and what was just added is found](#filter-cells) | none | L5 | P0 |
+| Classification and deletion | [A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found](#filter-cells) | L5 | L5 | P0 |
 | Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | L3 | L3 | P2 |
 | Search and storage | [A search index has every change up to its watermark, also after a power cut, and catches up with a backlog of any size](#index-follows) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | none | L5 | P2 |
@@ -445,11 +445,12 @@ The wait before a retry stays within its limits for every number of retries.
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/backoff.rs`
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
-- **Now:** none. Fixed cases.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Missing:** All other numbers.
-- **Architecture:** None.
+- **Now:** L5. Proven for every number of retries and every draw: the formula of Go up to the longest wait of 292 years, and no overflow. The seconds of a few numbers are compared with recorded ones of Go.
+- **Evidence:** `harness bitmagnet_queue::backoff::proofs::*`
+- **Controls:** 5 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-queue`
+- **Bounds:** None for the number of retries. The clock and what the database does with the wait are outside. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5.
+- **Architecture:** Done: the wait has a limit. It differs from Go from 310 retries on, where Go's overflows. No job gets there with today's limit of two retries.
 - **Way to L5:** Kani, for every value.
 - **Done when:** The harness runs in CI, and an overflow planted in the code is refused.
 
@@ -533,17 +534,18 @@ The hash of a deleted torrent is in the filter once the deletion is reported, wh
 
 ### filter-cells
 
-A write to a cell of the filter changes no other cell, a cell never goes below zero, and what was just added is found.
+A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-bloom/src/lib.rs`
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
 - **Choke points:** `StableBloomFilter::(new|from_bytes|read_from)\(` only in `bitmagnet-blocking/src/pg.rs`, `bitmagnet-dht/src/dht_info_hash_deduper.rs`
 - **Ways around it:** none known
-- **Now:** none. Fixed cases, and recorded filters of Go.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Missing:** All other values.
-- **Architecture:** None. The filter has no I/O already.
+- **Now:** L5. Proven for every content and every size that the constructor accepts, so also for both filters of production. What was just added is found directly afterwards. **It is not found forever**: the filter forgets on purpose, and an entry can be gone after three more. Recorded filters of Go are compared as well.
+- **Evidence:** `harness bitmagnet_bloom::proofs::*`
+- **Controls:** 21 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-bloom`
+- **Bounds:** Whole entries and the bytes of a stream are for five hash functions, as in production. That the hash is the one of Go is for recorded cases only. Proofs about entries replace the functions about cells by what is proven about them, and that step is by hand. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5.
+- **Architecture:** Done: the loop of a decrement has no division.
 - **Way to L5:** Kani, for every value of a byte, an index and a start.
 - **Done when:** The harnesses run in CI, and a wrong mask, a wrong shift and a decrement below zero are each refused.
 
