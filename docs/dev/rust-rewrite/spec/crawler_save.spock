@@ -1,0 +1,659 @@
+// What the crawler leaves behind when it saves a batch of torrents.
+//
+// One transaction writes the torrents and the process_torrent jobs that classify them, one job for up
+// to 100 torrents. The queue takes no second active row for the same torrents, whether the first one
+// waits or a worker runs it.
+// A running job may have read the torrents before this save. So what to do about an active row is a
+// decision, and ON_ACTIVE is the one that is checked.
+//
+// `spock test` picks the steps, and the real worker and writer take them on PostgreSQL
+// (drive-crawler-save.sh, bitmagnet-dht-crawler/tests/save_pg/drive.rs).
+//
+// Code: bitmagnet-dht-crawler persist_torrent_worker.rs, pg_torrent_batch_writer.rs, bitmagnet-queue
+// producer_pg.rs, and in Go internal/dhtcrawler/persist.go.
+
+type Torrent;
+
+type Crawler;
+
+// How many batches the crawlers get, and how many jobs someone else asks for.
+const SAVES: Nat;
+const REQUESTS: Nat;
+// Statements and commits that fail, replies that are lost, and crawlers that are killed.
+const FAULTS: Nat;
+// Jobs that fail and are tried again.
+const FAILURES: Nat;
+
+// What a save does if the queue has an active row for its torrents.
+type OnActive =
+// The insert fails, and the transaction with it. Go does this, and Rust did.
+    | FailsTheBatch
+    // The insert is skipped: somebody has a job for them.
+    | IsEnough
+    // The same, but in a transaction of its own after the save.
+    | IsEnoughAfterTheCommit
+    // If the job waits, no worker can claim it until the save has ended. If it runs, there is one more.
+    | IsHeldOrFollowed
+
+const ON_ACTIVE: OnActive;
+// Whether each torrent of a batch gets a job of its own, or all of them share one. Then a Torrent
+// stands for 100 of them.
+const SPLITS: Bool;
+// Whether a worker looks at the torrents of its job once more when the job ends, and puts those that
+// have changed into a new one (#48).
+const LAST_LOOK: Bool;
+// A crawler that rejects every batch.
+const REJECTS_ALL: Bool;
+
+// What the crawler counts for its last batch.
+type Answer =
+    | Nothing
+    | Saved
+    | Rejected
+    | Unknown
+
+// What it counts if it gets no reply to its COMMIT.
+const SILENCE_IS: Answer;
+
+// The torrents that a job names, and how many other jobs were active for them when it was added.
+type Job = (Set<Torrent>, Nat);
+
+type JobState =
+    | Waiting
+    // It has read these versions.
+    | Running { read: Map<Torrent, Nat> }
+
+type Phase =
+    | Idle
+    // Another crawler's open transaction has written one of its torrents.
+    | Waits { batch: Set<Torrent> }
+    // Its statements have run, and it is about to commit. Its jobs are new, or jobs that wait.
+    | Commits { batch: Set<Torrent>, adds: Set<Job>, holds: Set<Job> }
+    // Only with IsEnoughAfterTheCommit: the torrents are saved, and their jobs are not there yet.
+    | Owes { batch: Set<Torrent> }
+
+struct State {
+    // How often each torrent was saved. 0: the database hasn't got it.
+    version: Map<Torrent, Nat>,
+    // The newest version that a job has read that ended well.
+    read: Map<Torrent, Nat>,
+    // The active jobs.
+    jobs: Map<Job, JobState>,
+    crawler: Map<Crawler, Phase>,
+    answer: Map<Crawler, Answer>,
+    saves: 0..=SAVES,
+    requests: 0..=REQUESTS,
+    faults: 0..=FAULTS,
+    failures: 0..=FAILURES,
+    // Only rules read these. A batch was rejected although nothing had gone wrong:
+    #let_down: Bool,
+    // and a crawler counted a batch as saved that was not, or as rejected that was.
+    #lied: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            version: {t -> 0 for t: Torrent},
+            read: {t -> 0 for t: Torrent},
+            jobs: {},
+            crawler: {c -> Idle for c: Crawler},
+            answer: {c -> Nothing for c: Crawler},
+            saves: 0,
+            requests: 0,
+            faults: 0,
+            failures: 0,
+            #let_down: false,
+            #lied: false,
+        }
+    }
+
+    // The torrents that this crawler has written and not committed.
+    fn wrote(self, c: Crawler) -> Set<Torrent> {
+        match self.crawler[c] {
+            Commits { batch,.. } => batch,
+            _ => ({}),
+        }
+    }
+
+    fn is_held(self, job: Job) -> Bool {
+        exists c: Crawler {
+            match self.crawler[c] {
+                Commits { holds,.. } => job in holds,
+                _ => false,
+            }
+        }
+    }
+
+    fn is_added(self, job: Job) -> Bool {
+        exists c: Crawler {
+            match self.crawler[c] {
+                Commits { adds,.. } => job in adds,
+                _ => false,
+            }
+        }
+    }
+
+    fn becomes(self, c: Crawler, phase: Phase) -> State {
+        Self {
+            ..self,
+            crawler: self.crawler.update(c, phase),
+        }
+    }
+
+    fn answers(self, c: Crawler, answer: Answer) -> State {
+        Self {
+            ..self.becomes(c, Idle),
+            answer: self.answer.update(c, answer),
+        }
+    }
+
+    // The first job for these torrents that is not running. It may not exist yet.
+    fn free_job(self, torrents: Set<Torrent>) -> Job {
+        let free = {
+            n for n in 0..=self.jobs.keys().len() if !((torrents, n) in self.jobs.keys())
+            || self.jobs[(torrents, n)] == Waiting
+        };
+        (torrents, free.min())
+    }
+
+    // The jobs that a crawler asks for.
+    fn jobs_of(batch: Set<Torrent>) -> Set<Job> {
+        if SPLITS { {({t}, 0) for t in batch} } else { {(batch, 0)} }
+    }
+
+    // The crawler runs its statements, up to its commit.
+    fn runs(self, c: Crawler, batch: Set<Torrent>) -> State {
+        let wanted = State::jobs_of(batch);
+        let active = wanted & self.jobs.keys();
+        if REJECTS_ALL || (ON_ACTIVE == FailsTheBatch && active != {}) {
+            Self {
+                ..self.answers(c, Rejected),
+                #let_down: true,
+            }
+        } else if ON_ACTIVE == IsHeldOrFollowed {
+            let jobs = {self.free_job(job.0) for job in wanted};
+            let waiting = jobs & self.jobs.keys();
+            self.becomes(c, Commits { batch, adds: jobs - waiting, holds: waiting })
+        } else {
+            let later = ON_ACTIVE == IsEnoughAfterTheCommit;
+            let adds = if later { {} } else { wanted - active };
+            self.becomes(c, Commits { batch, adds, holds: {} })
+        }
+    }
+
+    // Adds the jobs that are not active yet.
+    fn with_jobs(self, wanted: Set<Job>) -> Map<Job, JobState> {
+        {
+            job -> if job in self.jobs.keys() {
+                self.jobs[job]
+            } else {
+                Waiting
+            } for job in self.jobs.keys() | wanted
+        }
+    }
+
+    // Those that waited for a transaction that has ended go on. Two crawlers: at most one waits.
+    fn let_others_go_on(self) -> State {
+        let waiting = {c for c: Crawler if self.waits(c)};
+        if waiting == {} {
+            self
+        } else {
+            let c = choose c in waiting {
+                true
+            };
+            match self.crawler[c] {
+                Waits { batch } => self.runs(c, batch),
+                _ => self,
+            }
+        }
+    }
+
+    fn waits(self, c: Crawler) -> Bool {
+        match self.crawler[c] {
+            Waits { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn can_save(self, c: Crawler, batch: Set<Torrent>) -> Bool {
+        self.crawler[c] == Idle && self.saves < SAVES && batch != {}
+    }
+
+    action save(self, c: Crawler, batch: Set<Torrent>) -> State {
+        require self.can_save(c, batch);
+        let s = Self {
+            ..self,
+            saves: self.saves + 1,
+            answer: self.answer.update(c, Nothing),
+        };
+        if exists other: Crawler {
+            self.wrote(other) & batch != {}
+        } {
+            s.becomes(c, Waits { batch })
+        } else {
+            s.runs(c, batch)
+        }
+    }
+
+    // One of its statements fails, so it rolls back.
+    action save_fails(self, c: Crawler, batch: Set<Torrent>) -> State {
+        require self.can_save(c, batch) && self.faults < FAULTS;
+        require all other: Crawler {
+            self.wrote(other) & batch == {}
+        };
+        Self {
+            ..self.answers(c, Rejected),
+            saves: self.saves + 1,
+            faults: self.faults + 1,
+        }
+    }
+
+    fn may_commit(self, c: Crawler) -> Bool {
+        match self.crawler[c] {
+            Commits { .. } => true,
+            _ => false,
+        }
+    }
+
+    // The database has all of it now. Nobody has heard of it yet.
+    fn committed(self, c: Crawler) -> State {
+        match self.crawler[c] {
+            Commits { batch, adds,.. } => Self {
+                ..self,
+                version:
+                    {
+                        t -> if t in batch {
+                            self.version[t] + 1
+                        } else {
+                            self.version[t]
+                        } for t: Torrent
+                    },
+                jobs: self.with_jobs(adds),
+            },
+            _ => self,
+        }
+    }
+
+    fn silence(self, c: Crawler) -> State {
+        Self {
+            ..self.answers(c, SILENCE_IS),
+            faults: self.faults + 1,
+        }
+    }
+
+    action commit(self, c: Crawler) -> State {
+        require self.may_commit(c);
+        let s = self.committed(c).answers(c, Saved);
+        let s = if ON_ACTIVE == IsEnoughAfterTheCommit {
+            s.becomes(c, Owes { batch: self.wrote(c) })
+        } else {
+            s
+        };
+        s.let_others_go_on()
+    }
+
+    // The connection breaks before the server gets the COMMIT.
+    action commit_fails(self, c: Crawler) -> State {
+        require self.may_commit(c) && self.faults < FAULTS;
+        Self {
+            ..self.silence(c).let_others_go_on(),
+            #lied: self.#lied || SILENCE_IS == Saved,
+        }
+    }
+
+    // The server commits, and the connection breaks before the reply arrives.
+    action commit_goes_unheard(self, c: Crawler) -> State {
+        require self.may_commit(c) && self.faults < FAULTS;
+        Self {
+            ..self.committed(c).silence(c).let_others_go_on(),
+            #lied: self.#lied || SILENCE_IS == Rejected,
+        }
+    }
+
+    action pay(self, c: Crawler) -> State {
+        require let Owes { batch } = self.crawler[c];
+        Self {
+            ..self.becomes(c, Idle),
+            jobs: self.with_jobs(State::jobs_of(batch)),
+        }
+    }
+
+    // The crawler is killed before its transaction ends, and another one starts.
+    action crash(self, c: Crawler) -> State {
+        require self.faults < FAULTS;
+        require self.crawler[c] != Idle && !self.waits(c);
+        let s = Self {
+            ..self.answers(c, Nothing),
+            faults: self.faults + 1,
+        };
+        s.let_others_go_on()
+    }
+
+    // Someone else asks for a job, as a reprocess does. An active one is enough for them. If a
+    // crawler has just added the same job, they wait for its commit, which this leaves out.
+    action ask(self, torrents: Set<Torrent>) -> State {
+        require self.requests < REQUESTS && torrents != {};
+        let job = (torrents, 0);
+        require !self.is_added(job);
+        Self {
+            ..self,
+            requests: self.requests + 1,
+            jobs: self.with_jobs({job}),
+        }
+    }
+
+    // A worker claims a job and reads its torrents. It passes over rows that are locked.
+    action claim(self, job: Job) -> State {
+        require job in self.jobs.keys() && self.jobs[job] == Waiting && !self.is_held(job);
+        Self {
+            ..self,
+            jobs: self.jobs.update(job, Running { read: {t -> self.version[t] for t in job.0} }),
+        }
+    }
+
+    action finish(self, job: Job) -> State {
+        require job in self.jobs.keys();
+        require let Running { read } = self.jobs[job];
+        let left = if LAST_LOOK { {t for t in job.0 if read[t] != self.version[t]} } else { {} };
+        let next = (left, 0);
+        require !self.is_added(next);
+        let jobs = self.jobs.remove(job);
+        Self {
+            ..self,
+            read:
+                {
+                    t -> if t in job.0 && self.read[t] < read[t] {
+                        read[t]
+                    } else {
+                        self.read[t]
+                    } for t: Torrent
+                },
+            jobs: if left == {} || next in jobs.keys() { jobs } else { jobs.update(next, Waiting) },
+        }
+    }
+
+    // The job goes back to the queue, and reads everything again later.
+    action fail(self, job: Job) -> State {
+        require self.failures < FAILURES && job in self.jobs.keys();
+        require self.jobs[job] != Waiting;
+        Self {
+            ..self,
+            failures: self.failures + 1,
+            jobs: self.jobs.update(job, Waiting),
+        }
+    }
+
+    // What goes on by itself.
+    action work(self) -> State {
+        any {
+            any c: Crawler {
+                self.commit(c)
+            },
+            any job in self.jobs.keys() { self.claim(job), self.finish(job), },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.work(),
+            any c: Crawler {
+                any batch in {t for t: Torrent}.subsets() {
+                    self.save(c, batch),
+                    self.save_fails(c, batch),
+                },
+                self.commit_fails(c),
+                self.commit_goes_unheard(c),
+                self.crash(c),
+            },
+            any torrents in {t for t: Torrent}.subsets() {
+                self.ask(torrents)
+            },
+            any job in self.jobs.keys() {
+                self.fail(job)
+            },
+        }
+    }
+
+    // Only IsEnoughAfterTheCommit has this step.
+    action next_and_pay(self) -> State {
+        any {
+            self.next(),
+            any c: Crawler {
+                self.pay(c)
+            },
+        }
+    }
+
+    // Its crawler is about to add the job.
+    fn owes(self, c: Crawler, t: Torrent) -> Bool {
+        match self.crawler[c] {
+            Owes { batch } => t in batch,
+            _ => false,
+        }
+    }
+
+    // A torrent that is new or has changed has a job that reads it as it is now, or has read it. If
+    // workers look again, that goes for every job that is still active once the change is committed.
+    fn every_change_is_read(self) -> Bool {
+        all t: Torrent {
+            self.read[t] == self.version[t]
+            || exists c: Crawler {
+                self.owes(c, t)
+            }
+            || exists job in self.jobs.keys() {
+                t in job.0
+                && match self.jobs[job] {
+                    Waiting => true,
+                    Running { read } => read[t] == self.version[t] || LAST_LOOK,
+                }
+            }
+        }
+    }
+
+    // A batch is rejected only if one of its own statements fails.
+    fn no_batch_is_lost_for_nothing(self) -> Bool {
+        !self.#let_down
+    }
+
+    fn answers_are_true(self) -> Bool {
+        !self.#lied
+    }
+
+    // A batch is saved whole, with a job, or nothing of it is.
+    fn all_or_nothing(self, next: State) -> Bool {
+        let changed = {t for t: Torrent if self.version[t] != next.version[t]};
+        changed == {}
+        || exists c: Crawler {
+            self.wrote(c) == changed
+        }
+    }
+
+    // Once the crawlers have saved all they get, everything is read.
+    fn everything_is_read_in_the_end() -> Temporal {
+        eventually(
+            always(
+                fn(s: State) {
+                    all t: Torrent {
+                        s.read[t] == s.version[t]
+                    }
+                }
+            )
+        )
+    }
+}
+
+model crawler_save {
+    type Torrent = {a, b};
+    type Crawler = {one, two};
+    const SAVES = 3;
+    const REQUESTS = 1;
+    const FAULTS = 1;
+    const FAILURES = 1;
+    const ON_ACTIVE = IsHeldOrFollowed;
+    const SPLITS = false;
+    const LAST_LOOK = false;
+    const REJECTS_ALL = false;
+    const SILENCE_IS = Unknown;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::every_change_is_read,
+        State::no_batch_is_lost_for_nothing,
+        State::answers_are_true,
+    ];
+    step_properties = [State::all_or_nothing];
+    symmetry = [
+        Torrent,
+        Crawler,
+    ];
+    deadlock = false;
+}
+
+model everything_is_read_once_the_crawlers_stop {
+    ..crawler_save;
+    const SAVES = 2;
+    invariants = [];
+    step_properties = [];
+    properties = [State::everything_is_read_in_the_end];
+    fairness = [weakly_fair(fn(s: State) { s.work() })];
+    symmetry = [];
+}
+
+// It makes no difference to the crawler whether the workers look again.
+model beside_workers_that_look_again {
+    ..crawler_save;
+    const LAST_LOOK = true;
+}
+
+model a_job_for_each_torrent {
+    ..crawler_save;
+    const SPLITS = true;
+}
+
+// One job that is still active costs a crawler its whole batch.
+model as_before {
+    ..crawler_save;
+    const ON_ACTIVE = FailsTheBatch;
+    expect = invariant(State::no_batch_is_lost_for_nothing);
+}
+
+// The running job has read the torrents already, and nobody reads the change.
+model bug_an_active_job_is_enough {
+    ..crawler_save;
+    const ON_ACTIVE = IsEnough;
+    expect = invariant(State::every_change_is_read);
+}
+
+// The last look does not help. The insert is refused while the save is still open, so the job can end,
+// and its worker look again, before anyone can see the change.
+model bug_an_active_job_is_enough_beside_a_last_look {
+    ..bug_an_active_job_is_enough;
+    const LAST_LOOK = true;
+}
+
+// With a last look, a job that is refused after the commit is covered ..
+model a_job_after_the_commit {
+    ..crawler_save;
+    const ON_ACTIVE = IsEnoughAfterTheCommit;
+    next = State::next_and_pay;
+    const LAST_LOOK = true;
+    const FAULTS = 0;
+}
+
+// .. but if the crawler is killed in between, or hears nothing, the torrents have no job.
+model bug_a_job_after_the_commit {
+    ..a_job_after_the_commit;
+    const FAULTS = 1;
+    expect = invariant(State::every_change_is_read);
+}
+
+// And Go's worker does not look again.
+model bug_a_job_after_the_commit_beside_go {
+    ..a_job_after_the_commit;
+    const LAST_LOOK = false;
+    expect = invariant(State::every_change_is_read);
+}
+
+// A crawler that saves nothing leaves nothing unread.
+model bug_saves_nothing {
+    ..crawler_save;
+    const REJECTS_ALL = true;
+    expect = invariant(State::no_batch_is_lost_for_nothing);
+}
+
+model bug_takes_silence_for_success {
+    ..crawler_save;
+    const SILENCE_IS = Saved;
+    expect = invariant(State::answers_are_true);
+}
+
+model bug_takes_silence_for_failure {
+    ..crawler_save;
+    const SILENCE_IS = Rejected;
+    expect = invariant(State::answers_are_true);
+}
+
+// The real crawler takes the steps, in the order that a seed gives.
+test real_crawler {
+    model = crawler_save;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-crawler-save.sh";
+    args = ["saves=3", "requests=1", "faults=1", "failures=1"];
+    seeds = 60;
+    steps = 40;
+    strategy = random;
+    disabled_every = 8;
+}
+
+// The same with 100 torrents for each of the model's, so a batch has several jobs.
+test real_crawler_with_several_jobs {
+    ..real_crawler;
+    model = a_job_for_each_torrent;
+    args = ["saves=3", "requests=1", "faults=1", "failures=1", "splits"];
+    seeds = 20;
+}
+
+// What the real crawler did before, with a trigger in its place that fails the insert:
+model as_before_driven {
+    ..as_before;
+    invariants = [
+        State::every_change_is_read,
+        State::answers_are_true,
+    ];
+    expect = ok;
+}
+
+test the_crawler_as_before {
+    ..real_crawler;
+    model = as_before_driven;
+    args = ["saves=3", "requests=1", "faults=1", "failures=1", "fails-the-batch"];
+}
+
+test bug_real_crawler_fails_the_batch {
+    ..real_crawler;
+    args = ["saves=3", "requests=1", "faults=1", "failures=1", "fails-the-batch"];
+    expect = diverges;
+}
+
+// Broken on purpose, so the tests must fail. A crawler that saves nothing, and says so:
+test bug_real_crawler_saves_nothing {
+    ..real_crawler;
+    args = ["saves=3", "requests=1", "faults=1", "failures=1", "saves-nothing"];
+    expect = diverges;
+}
+
+// One that takes a commit whose reply is missing for done:
+test bug_real_crawler_takes_silence_for_success {
+    ..real_crawler;
+    args = ["saves=3", "requests=1", "faults=1", "failures=1", "takes-silence-for-success"];
+    expect = diverges;
+}
+
+// One that takes no reply for an answer:
+test bug_real_crawler_takes_success_for_silence {
+    ..real_crawler;
+    args = ["saves=3", "requests=1", "faults=1", "failures=1", "takes-success-for-silence"];
+    expect = diverges;
+}
