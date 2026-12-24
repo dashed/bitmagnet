@@ -1,3 +1,3 @@
-# CRATE of bitmagnet-rs     FOLDER here with its translation and its proofs
+# CRATE of bitmagnet-rs     FOLDER here with its translation and its proofs, and what else Charon has to know
 bitmagnet-routing-tree      RoutingTree
-bitmagnet-stage-ledger      StageLedger
+bitmagnet-stage-ledger      StageLedger --exclude bitmagnet_stage_ledger::_::new --start-from bitmagnet_stage_ledger::_::with_limit
