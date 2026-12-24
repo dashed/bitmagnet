@@ -758,6 +758,16 @@ theorem apisDisabled_iff (message : BatchMessage) :
 
 end
 
+/-- The handler refuses a size of 0 before it asks anything. The constructor of a batch job never
+writes one. -/
+theorem handle_refuses_sizes_of_zero (ask : Database) (asked : Nat) (message : BatchMessage)
+    (zero : message.batchSize = 0 ∨ message.chunkSize = 0) :
+    ∃ error, handle ask asked message = .error error := by
+  unfold handle
+  split
+  · exact ⟨_, rfl⟩
+  · exact ⟨.chunkSizeZero, by simp_all⟩
+
 /-! ### A whole batch -/
 
 /-- The table of torrents, as a batch sees it: for each filter the torrents that match, ascending,
@@ -953,7 +963,7 @@ theorem batch_ascends {ask : Database} {chunks asked : Nat} {message : BatchMess
       simp only [chunk_cursor_is_its_last_torrent made] at second
       exact pairwise_append_of_getLast first second
 
-/-- A batch takes no torrent that did not match when it asked. -/
+/-- A batch takes no torrent that matched at none of its questions. -/
 theorem batch_takes_only_matches {tables : Nat → Table} {chunks asked : Nat}
     {message : BatchMessage} {plans : List Plan}
     (ended : run (tablesOver tables) chunks asked message = .ok plans) :
@@ -1148,16 +1158,6 @@ theorem batch_of_an_unchanging_table (table : Table) (asked : Nat) (message : Ba
 /-! ### What is not true
 
 How far the promises above go, each with an example or a general proof. -/
-
-/-- The handler refuses a size of 0 before it asks anything. The constructor of a batch job never
-writes one. -/
-theorem handle_refuses_sizes_of_zero (ask : Database) (asked : Nat) (message : BatchMessage)
-    (zero : message.batchSize = 0 ∨ message.chunkSize = 0) :
-    ∃ error, handle ask asked message = .error error := by
-  unfold handle
-  split
-  · exact ⟨_, rfl⟩
-  · exact ⟨.chunkSizeZero, by simp_all⟩
 
 /-- The planner alone would lose the whole selection with a page size of 0: the page is empty, which
 means that nothing is left. -/

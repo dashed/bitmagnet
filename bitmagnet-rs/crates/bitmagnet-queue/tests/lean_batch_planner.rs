@@ -193,11 +193,8 @@ fn seen_after(message: &ProcessTorrentBatchParams, calls: &[Call]) -> Value {
 fn above(g: &mut Source, previous: ProtocolId) -> Option<ProtocolId> {
     let mut bytes = *previous.as_bytes();
     let room: Vec<usize> = (0..20).filter(|at| bytes[*at] < u8::MAX).collect();
-    let at = if g.bool() {
-        *room.last()?
-    } else {
-        *g.pick(room.get(..)?.split_first().map(|_| room.as_slice())?)
-    };
+    let last = *room.last()?;
+    let at = if g.bool() { last } else { *g.pick(&room) };
     bytes[at] = g.int(bytes[at] + 1..=bytes[at].saturating_add(3));
     for byte in &mut bytes[at + 1..] {
         *byte = *g.pick(&[0, 0, 1, 0x7f, 0x80, 0xff]);
@@ -225,15 +222,13 @@ fn message(g: &mut Source) -> ProcessTorrentBatchParams {
     };
     let mut named = BTreeMap::new();
     if g.bool_with(0.7) {
-        let value = g.pick(&[
-            json!(false),
-            json!(false),
-            json!(true),
-            json!("false"),
-            json!(0),
-            json!(null),
-        ]);
-        named.insert("apis_enabled".to_string(), value.clone());
+        let values = [json!(true), json!("false"), json!(0), json!(null)];
+        let value = if g.bool() {
+            json!(false)
+        } else {
+            g.pick(&values).clone()
+        };
+        named.insert("apis_enabled".to_string(), value);
     }
     if g.bool() {
         named.insert("local_search_enabled".to_string(), json!(g.bool()));
@@ -602,6 +597,10 @@ fn run(batch: &Batch, chunks: usize) -> Value {
     while plans.len() < chunks {
         let mut planner = BatchPlanner::new(message);
         while planner.should_query() {
+            // An answer has a torrent, or it is the last of its chunk.
+            if asked > 2 * chunks {
+                return json!({ "error": "it asks without an end" });
+            }
             let table = batch.tables.get(asked).or(batch.tables.last());
             asked += 1;
             let answer = page(table.expect("a table"), &planner.selection());
