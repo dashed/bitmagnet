@@ -471,9 +471,11 @@ model bug_is_too_sure {
     expect = step_property(State::is_not_too_sure);
 }
 
-// What the real ledger is checked against below. `spock check` stops at the first state.
+// What the real ledger is checked against below. `spock check` stops at the first state. There is one
+// batch more than may be at work, so that the ledger has to refuse the last one because of the limit.
 model driven {
     ..small;
+    type Batch = {A, B, C};
     constraints = [];
     symmetry = [];
     view = State::is_only_for_tests;
@@ -518,9 +520,16 @@ test bug_forgets_a_batch {
     expect = diverges;
 }
 
-// The ledger has another limit than its stage.
-test bug_has_another_limit {
+// The ledger lets one batch more go to work than its stage may have.
+test bug_has_a_higher_limit {
     ..real_ledger;
     args = ["limit=3"];
     expect = diverges;
+}
+
+// And one less.
+test bug_has_a_lower_limit {
+    ..real_ledger;
+    args = ["limit=1"];
+    expect = refused_enabled;
 }
