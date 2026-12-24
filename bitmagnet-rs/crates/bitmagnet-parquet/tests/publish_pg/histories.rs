@@ -67,33 +67,58 @@ fn history(g: &mut Source) -> Vec<Op> {
     };
     let contents = gens::pick_from(vec![Contents::Empty, Contents::CutShort, Contents::Zeros]);
     let power_cut = || (gens::int(0..=15_u8), contents.clone());
-    let trouble = gens::frequency(vec![
-        (4, BoxGen::new(gens::constant(Trouble::None))),
-        (2, BoxGen::new(gens::constant(Trouble::Fails))),
-        (2, BoxGen::new(gens::constant(Trouble::Killed))),
+    let trouble = || {
+        gens::frequency(vec![
+            (5, BoxGen::new(gens::constant(Trouble::None))),
+            (2, BoxGen::new(gens::constant(Trouble::Fails))),
+            (2, BoxGen::new(gens::constant(Trouble::Killed))),
+            (
+                1,
+                BoxGen::new(power_cut().map(|(kept, contents)| Trouble::PowerCut(kept, contents))),
+            ),
+            (
+                4,
+                BoxGen::new(
+                    power_cut()
+                        .map(|(kept, contents)| Trouble::PowerCutAfterARename(kept, contents)),
+                ),
+            ),
+        ])
+    };
+    // Most commands end after 10 to 30 of these calls.
+    let after = || gens::int(0..=15_usize);
+    let run = (job(), after(), trouble());
+    // Two segments that a fold can merge, and a fold.
+    let backlog = (torrent(), torrent(), gens::int(FOLDS), after(), trouble());
+    let both = (job(), job(), gens::vec(gens::bool()).len(0..=40));
+    let step = gens::frequency(vec![
         (
-            1,
-            BoxGen::new(power_cut().map(|(kept, contents)| Trouble::PowerCut(kept, contents))),
+            6,
+            BoxGen::new(torrent().map(|torrent| vec![Op::Put(torrent)])),
         ),
         (
             2,
-            BoxGen::new(
-                power_cut().map(|(kept, contents)| Trouble::PowerCutAfterARename(kept, contents)),
-            ),
+            BoxGen::new(torrent().map(|torrent| vec![Op::Delete(torrent)])),
         ),
-    ]);
-    let run = (job(), gens::int(0..=30_usize), trouble);
-    let both = (job(), job(), gens::vec(gens::bool()).len(0..=40));
-    let op = gens::frequency(vec![
-        (6, BoxGen::new(torrent().map(Op::Put))),
-        (2, BoxGen::new(torrent().map(Op::Delete))),
         (
             8,
-            BoxGen::new(run.map(|(job, after, trouble)| Op::Run(job, after, trouble))),
+            BoxGen::new(run.map(|(job, after, trouble)| vec![Op::Run(job, after, trouble)])),
         ),
         (
             2,
-            BoxGen::new(both.map(|(one, other, turns)| Op::RunBoth(one, other, turns))),
+            BoxGen::new(backlog.map(|(one, other, fold, after, trouble)| {
+                vec![
+                    Op::Put(one),
+                    Op::Run(0, 0, Trouble::None),
+                    Op::Put(other),
+                    Op::Run(0, 0, Trouble::None),
+                    Op::Run(fold, after, trouble),
+                ]
+            })),
+        ),
+        (
+            2,
+            BoxGen::new(both.map(|(one, other, turns)| vec![Op::RunBoth(one, other, turns)])),
         ),
     ]);
     let mut ops = Vec::new();
@@ -101,7 +126,7 @@ fn history(g: &mut Source) -> Vec<Op> {
     for torrent in 1..=g.draw(&gens::int(0..=TORRENTS)) {
         ops.extend([Op::Put(torrent), Op::Run(0, 0, Trouble::None)]);
     }
-    ops.extend(g.draw(&gens::vec(op).len(4..=14)));
+    ops.extend(g.draw(&gens::vec(step).len(4..=14)).concat());
     ops
 }
 
@@ -327,12 +352,12 @@ async fn run(database: &PgConnectOptions, ops: &[Op], seen: &mut Seen) -> Result
 #[ignore = "requires BITMAGNET_PARQUET_TEST_DATABASE_URL, a migrated database"]
 fn every_history_ends_with_what_postgresql_has() {
     let histories = std::env::var("BITMAGNET_PARQUET_HISTORIES")
-        .map_or(60, |number| number.parse().expect("a number of histories"));
+        .map_or(100, |number| number.parse().expect("a number of histories"));
     let config = Config::default()
         .name("parquet_publish_histories")
         .seed(20_261_224)
         .tests(histories)
-        .timeout(Duration::from_secs(600))
+        .timeout(Duration::from_secs(10 * histories))
         .no_regressions();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
