@@ -607,7 +607,8 @@ fn a_job_that_changes_during_a_sweep_is_looked_at_again() {
             let sweep = scope.spawn(sweep);
             block_on(
                 "DO $$ BEGIN \
-                   WHILE NOT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted) LOOP \
+                   WHILE NOT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) LOOP \
                      PERFORM pg_sleep(0.001); \
                    END LOOP; \
                  END $$; \
