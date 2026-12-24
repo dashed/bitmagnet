@@ -848,10 +848,14 @@ dependencies = [
 name = "bitmagnet-blocking"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "bitmagnet-bloom",
  "bitmagnet-model",
  "chrono",
+ "futures",
+ "reqwest",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
@@ -861,6 +865,7 @@ dependencies = [
 name = "bitmagnet-bloom"
 version = "0.1.0"
 dependencies = [
+ "ephyra",
  "fastrand",
  "serde",
  "serde_json",
