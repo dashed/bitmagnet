@@ -29,7 +29,7 @@ impl<T: Send + 'static> Task<T> {
         reason: Reason,
         future: impl Future<Output = T> + Send + 'static,
     ) -> Self {
-        let end = SaysThatItEnded(stop.clone(), reason);
+        let end = SaysThatItEnded::new(stop, reason);
         Self::spawn(async move {
             let _end = end;
             future.await
@@ -81,7 +81,15 @@ impl<T> Drop for Task<T> {
     }
 }
 
-struct SaysThatItEnded(Stop, Reason);
+/// For a part that has to last until the program stops. Its end is a reason to stop, and this says
+/// so when it is dropped.
+pub(crate) struct SaysThatItEnded(Stop, Reason);
+
+impl SaysThatItEnded {
+    pub(crate) fn new(stop: &Stop, reason: Reason) -> Self {
+        Self(stop.clone(), reason)
+    }
+}
 
 impl Drop for SaysThatItEnded {
     fn drop(&mut self) {

@@ -258,8 +258,12 @@ impl Frame {
         {
             Box::new(|count| count >= 2)
         } else if setup.has_bug("misses-a-signal-during-the-start") {
+            // Only once something is open. Until then the frame has to follow the model.
             let shared = shared.clone();
-            Box::new(move |_| shared.see().work == WorkSeen::NotYet)
+            Box::new(move |_| {
+                let seen = shared.see();
+                seen.work == WorkSeen::NotYet && !seen.closers.is_empty()
+            })
         } else {
             Box::new(|_| false)
         };
@@ -469,6 +473,10 @@ impl Frame {
                 self.runtime
                     .block_on(self.tasks.run_until(tokio::time::advance(TICK)));
                 self.now += 1;
+                let start_within = self.setup.times.start.as_secs() / TICK.as_secs();
+                if work == WorkSeen::NotYet && self.now >= start_within {
+                    self.since.get_or_insert(self.now);
+                }
                 true
             }
             "signal" => {

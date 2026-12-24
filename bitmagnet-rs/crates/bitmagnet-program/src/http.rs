@@ -13,6 +13,8 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 
+use crate::task::SaysThatItEnded;
+
 /// A client has this long for the head of a request, and a connection may stay idle for as long
 /// between two requests. Then it is closed without a byte. hyper has one limit for both.
 ///
@@ -21,32 +23,48 @@ use tokio::time::Instant;
 /// the closing, so this is no interval that people choose for a scraper, such as 5 or 10 seconds.
 const HEAD_WITHIN: Duration = Duration::from_secs(8);
 
-/// How the server ended after it was told to.
+/// How the server ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HttpEnd {
     /// Every client had its answer.
     Closed,
     /// The time was over, and the last clients were dropped.
     Cut,
+    /// A handler has panicked, and the other clients were dropped. That is a bug in the program,
+    /// which has to stop then.
+    Broken,
+    /// It was not over in time, so a handler may still run. [`serve`] never says this itself.
+    StillThere,
 }
 
-/// Serves until `told` says when the last client has to be done.
-///
-/// # Errors
-///
-/// If a handler panics. That is a bug in the program, which has to stop then.
+impl HttpEnd {
+    /// Whether a handler may still use what the program closes at its end.
+    pub(crate) fn may_still_run(self) -> bool {
+        match self {
+            Self::StillThere => true,
+            Self::Closed | Self::Cut | Self::Broken => false,
+        }
+    }
+}
+
+/// Serves until `told` says when the last client has to be done, or until a handler panics. No
+/// handler runs any more when this returns.
 pub(crate) async fn serve(
     connections: Connections,
     router: Router,
     told: oneshot::Receiver<Instant>,
-) -> Result<HttpEnd, JoinError> {
+    says: SaysThatItEnded,
+) -> HttpEnd {
     let mut open = JoinSet::new();
     let end = serve_into(&mut open, connections, router, told).await;
+    // Before the wait: a handler that nobody can interrupt must not hold up the stop.
+    drop(says);
     // No handler may run when this server is over: what it uses is closed next.
     open.shutdown().await;
-    end
+    end.unwrap_or(HttpEnd::Broken)
 }
 
+/// Fails if a handler panics.
 async fn serve_into(
     open: &mut JoinSet<()>,
     mut connections: Connections,

@@ -88,6 +88,7 @@ state = "The DHT crawler and the DHT observer run in it. All others wait for a s
 next = "The programs of the queue. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame."
 instead_of = 'shutdown_signal\('
 left = [
+  "bitmagnet-api/src/main.rs",
   "bitmagnet-common/src/serve.rs",
   "bitmagnet-filesearch/src/main.rs",
   "bitmagnet-graphql/src/main.rs",
@@ -107,7 +108,7 @@ rules_out = "A client that keeps a connection by sending nothing, or keeps a pro
 state = "The frame makes it, so the two DHT programs have it. The others call `axum::serve`, which sets no limit for a request's head."
 next = "The JSON API, see [#84](https://github.com/dashed/bitmagnet/pull/84), then Torznab. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44)."
 instead_of = 'axum::serve\('
-left = ["bitmagnet-graphql/src/main.rs", "bitmagnet-torznab/src/main.rs"]
+left = ["bitmagnet-api/src/main.rs", "bitmagnet-graphql/src/main.rs", "bitmagnet-torznab/src/main.rs"]
 guarantees = ["program-end"]
 
 [[abstraction]]
@@ -238,7 +239,7 @@ needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 '\bEntry \{' = ["bitmagnet-stage-ledger/src/lib.rs"]
 '\bOption<Entry>' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
-'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-dht-crawler-app/src/process.rs", "bitmagnet-dht-observe/src/process.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
+'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
 [[guarantee]]
 id = "crawler-stop"

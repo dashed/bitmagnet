@@ -1,8 +1,11 @@
 //! What the model leaves out: a real runtime with threads, panics, and the numbers of the limit.
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+use axum::routing::get;
 
 use super::*;
 use crate::frame::{Ears, WorkEnd};
@@ -70,9 +73,27 @@ fn run_with<F>(signal_after: Duration, stop_within: Duration, start: F) -> Repor
 where
     F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work>,
 {
+    run_on(an_address(), signal_after, stop_within, start)
+}
+
+fn an_address() -> std::net::TcpListener {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
+fn run_on<F>(
+    listener: std::net::TcpListener,
+    signal_after: Duration,
+    stop_within: Duration,
+    start: F,
+) -> Report
+where
+    F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work>,
+{
     let runtime = ImpatientRuntime::new().unwrap();
     runtime.get().block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::from_std(listener).unwrap();
         let outside = Outside {
             name: "a program",
             signals: Once(Some(signal_after)),
@@ -171,8 +192,81 @@ fn a_panic_of_the_work_ends_the_program_and_closes_the_rest() {
     });
     assert!(matches!(report.work, WorkEnd::Panicked), "{report:?}");
     assert_eq!(report.reason, Reason::WorkEnded);
-    assert_eq!(report.http, Some(HttpEnd::Closed));
+    assert_eq!(report.http, HttpEnd::Closed);
     assert!(closed.load(Ordering::Relaxed));
+    assert!(!report.is_clean());
+}
+
+/// The connection stays open for as long as the result lives.
+fn asks_for(address: SocketAddr, path: &str) -> std::net::TcpStream {
+    let mut client = std::net::TcpStream::connect(address).unwrap();
+    write!(client, "GET {path} HTTP/1.1\r\nhost: a program\r\n\r\n").unwrap();
+    client
+}
+
+async fn panics() {
+    panic!("on purpose")
+}
+
+/// No handler is left then, so nobody uses what the closers close.
+#[test]
+fn a_panic_of_a_handler_ends_the_program_and_closes_the_rest() {
+    let listener = an_address();
+    let address = listener.local_addr().unwrap();
+    let closed = Arc::new(AtomicBool::new(false));
+    let closes = Arc::clone(&closed);
+    let report = run_on(listener, LONG, LONG, async move |start| {
+        start.close_at_the_end("the rest", async move {
+            closes.store(true, Ordering::Relaxed);
+        });
+        Ok(Work::new(
+            Router::new().route("/panics", get(panics)),
+            move |stop| async move {
+                let _client = asks_for(address, "/panics");
+                stop.asked().await;
+            },
+            |_| Ok(()),
+        ))
+    });
+    assert_eq!(report.reason, Reason::HttpEnded);
+    assert!(closed.load(Ordering::Relaxed), "{report:?}");
+    assert!(report.not_closed.is_empty(), "{report:?}");
+    assert_eq!(report.http, HttpEnd::Broken);
+    assert!(!report.is_clean());
+}
+
+/// Another handler has panicked, which is the reason to stop. This one may still use what the
+/// closers would close.
+#[test]
+fn a_handler_that_blocks_its_thread_does_not_keep_the_program() {
+    let listener = an_address();
+    let address = listener.local_addr().unwrap();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Arc::new(Mutex::new(released));
+    let (blocks, blocked) = mpsc::channel();
+    let report = run_on(listener, LONG, Duration::from_secs(1), async move |start| {
+        start.close_at_the_end("the rest", async {});
+        let block = move || {
+            blocks.send(()).unwrap();
+            let _ = released.lock().unwrap().recv();
+        };
+        Ok(Work::new(
+            Router::new()
+                .route("/blocks", get(move || async move { block() }))
+                .route("/panics", get(panics)),
+            move |stop| async move {
+                let _client = asks_for(address, "/blocks");
+                blocked.recv().unwrap();
+                let _other = asks_for(address, "/panics");
+                stop.asked().await;
+            },
+            |_| Ok(()),
+        ))
+    });
+    drop(release);
+    assert_eq!(report.reason, Reason::HttpEnded);
+    assert_eq!(report.not_closed, ["the rest"]);
+    assert_eq!(report.http, HttpEnd::StillThere);
     assert!(!report.is_clean());
 }
 

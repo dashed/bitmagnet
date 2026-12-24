@@ -180,6 +180,7 @@ model program_frame::bug_stops_metrics_first                              invari
 model program_frame::bug_waits_for_metrics                                invariant State::ends_in_time
 model program_frame::bug_says_clean_whatever_was_dropped                  invariant State::a_clean_report_is_true
 model program_frame::bug_fails_for_a_client                               invariant State::a_good_end_is_reported_as_clean
+model program_frame::bug_closes_nothing_after_http_broke                  invariant State::nothing_is_left_while_there_is_time
 
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
