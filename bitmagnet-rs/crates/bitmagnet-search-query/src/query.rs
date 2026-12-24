@@ -17,7 +17,7 @@ use crate::criteria::{
     VideoResolution,
 };
 use crate::facets::natural_cmp;
-use crate::order::{OrderDirection, TorrentContentOrderField};
+use crate::order::{total_order, TorrentContentOrderField};
 use crate::params::TorznabSearchParams;
 use crate::result::{derive_title, dht_seen_stats, SearchResultItem, TorrentSourceInfo};
 use bitmagnet_db::{ReadError, Reader};
@@ -741,40 +741,26 @@ pub fn build_query(_params: &TorznabSearchParams) -> Result<SearchQuery> {
         sql.push_str(&where_conditions.join("\n  AND "));
     }
 
-    sql.push_str("\nORDER BY ");
-    match _params.order {
-        None => sql.push_str("torrent_contents.published_at DESC"),
-        Some(order) => {
-            let direction = direction_sql(order.direction);
-            match order.field {
-                TorrentContentOrderField::Relevance => {
-                    // Go projects this expression as `_order_0`; ordering by the
-                    // expression directly is result-equivalent and avoids widening
-                    // the parity SELECT list.
-                    if let Some(placeholder) = &tsquery_placeholder {
-                        sql.push_str(&format!(
-                            "ts_rank_cd(torrent_contents.tsv, {placeholder}::tsquery) {direction}"
-                        ));
-                    } else {
-                        // A cast keeps PostgreSQL from interpreting bare `0` as an
-                        // invalid positional ORDER BY reference.
-                        sql.push_str(&format!("0::bigint {direction}"));
-                    }
-                }
-                TorrentContentOrderField::PublishedAt => {
-                    sql.push_str(&format!(
-                        "torrent_contents.published_at {direction}, torrent_contents.info_hash {direction}"
-                    ));
-                }
-                _ => {
-                    return Err(SearchQueryError::InvalidParams(format!(
-                        "order field not yet supported by build_query: {:?} (Lane S S4)",
-                        order.field
-                    )));
-                }
-            }
+    if let Some(order) = _params.order {
+        if !matches!(
+            order.field,
+            TorrentContentOrderField::Relevance | TorrentContentOrderField::PublishedAt
+        ) {
+            return Err(SearchQueryError::InvalidParams(format!(
+                "order field not yet supported by build_query: {:?} (Lane S S4)",
+                order.field
+            )));
         }
     }
+    // Go projects each expression as `_order_<i>`. Ordering by the expression
+    // directly is result-equivalent and avoids widening the parity SELECT list.
+    let columns: Vec<String> =
+        total_order(_params.order.as_slice(), tsquery_placeholder.as_deref())
+            .iter()
+            .map(|column| format!("{} {}", column.expression, column.direction_sql()))
+            .collect();
+    sql.push_str("\nORDER BY ");
+    sql.push_str(&columns.join(", "));
 
     // LIMIT/OFFSET are rendered as integer literals (not binds): a parameterised
     // LIMIT drives PG to a generic parallel Gather-Merge plan whose worker merge
@@ -1706,13 +1692,6 @@ fn or_branches(branches: Vec<String>) -> String {
     }
 }
 
-const fn direction_sql(direction: OrderDirection) -> &'static str {
-    match direction {
-        OrderDirection::Ascending => "ASC",
-        OrderDirection::Descending => "DESC",
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(transparent)]
 struct DbEpisodes(BTreeMap<i32, BTreeMap<i32, serde::de::IgnoredAny>>);
@@ -1889,7 +1868,7 @@ mod tests {
 
         assert_query(
             params,
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE torrent_contents.content_type IN ($1)\nORDER BY torrent_contents.published_at DESC\nLIMIT 100",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE torrent_contents.content_type IN ($1)\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC\nLIMIT 100",
             &[Bind::Text("movie".to_owned())],
         );
     }
@@ -1902,7 +1881,7 @@ mod tests {
 
         assert_query(
             params,
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE torrent_contents.tsv @@ $1::tsquery\nORDER BY ts_rank_cd(torrent_contents.tsv, $1::tsquery) DESC\nLIMIT 50",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE torrent_contents.tsv @@ $1::tsquery\nORDER BY ts_rank_cd(torrent_contents.tsv, $1::tsquery) DESC, torrent_contents.id DESC\nLIMIT 50",
             &[Bind::Tsquery("foo".to_owned())],
         );
     }
@@ -1915,7 +1894,7 @@ mod tests {
 
         assert_query(
             params,
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nLEFT JOIN content ON torrent_contents.content_type = content.type AND torrent_contents.content_source = content.source AND torrent_contents.content_id = content.id\nWHERE content.type = $1 AND content.source = $2 AND content.id IN ($3)\nORDER BY torrent_contents.published_at DESC\nLIMIT 25",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nLEFT JOIN content ON torrent_contents.content_type = content.type AND torrent_contents.content_source = content.source AND torrent_contents.content_id = content.id\nWHERE content.type = $1 AND content.source = $2 AND content.id IN ($3)\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC\nLIMIT 25",
             &[
                 Bind::Text("movie".to_owned()),
                 Bind::Text("tmdb".to_owned()),
@@ -1933,7 +1912,7 @@ mod tests {
 
         assert_query(
             params,
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nLEFT JOIN content ON torrent_contents.content_type = content.type AND torrent_contents.content_source = content.source AND torrent_contents.content_id = content.id\nWHERE EXISTS (SELECT 1 FROM content_attributes WHERE content_attributes.content_type = content.type AND content_attributes.content_source = content.source AND content_attributes.content_id = content.id AND content_attributes.source = $1 AND content_attributes.value IN ($2) AND content_attributes.content_type = $3)\nORDER BY torrent_contents.published_at DESC\nLIMIT 25",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nLEFT JOIN content ON torrent_contents.content_type = content.type AND torrent_contents.content_source = content.source AND torrent_contents.content_id = content.id\nWHERE EXISTS (SELECT 1 FROM content_attributes WHERE content_attributes.content_type = content.type AND content_attributes.content_source = content.source AND content_attributes.content_id = content.id AND content_attributes.source = $1 AND content_attributes.value IN ($2) AND content_attributes.content_type = $3)\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC\nLIMIT 25",
             &[
                 Bind::Text("imdb".to_owned()),
                 Bind::Text("tt0133093".to_owned()),
@@ -1955,7 +1934,7 @@ mod tests {
 
         assert_query(
             params,
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE (torrent_contents.content_type IN ($1) OR torrent_contents.content_type IS NULL)\nORDER BY torrent_contents.published_at DESC\nLIMIT 100",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE (torrent_contents.content_type IN ($1) OR torrent_contents.content_type IS NULL)\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC\nLIMIT 100",
             &[Bind::Text("movie".to_owned())],
         );
     }
@@ -1972,7 +1951,7 @@ mod tests {
 
         assert_query(
             params,
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nLEFT JOIN content ON torrent_contents.content_type = content.type AND torrent_contents.content_source = content.source AND torrent_contents.content_id = content.id\nWHERE EXISTS (SELECT 1 FROM content_attributes WHERE content_attributes.content_type = content.type AND content_attributes.content_source = content.source AND content_attributes.content_id = content.id AND content_attributes.source = $1 AND content_attributes.value IN ($2))\nORDER BY torrent_contents.published_at DESC\nLIMIT 25",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nLEFT JOIN content ON torrent_contents.content_type = content.type AND torrent_contents.content_source = content.source AND torrent_contents.content_id = content.id\nWHERE EXISTS (SELECT 1 FROM content_attributes WHERE content_attributes.content_type = content.type AND content_attributes.content_source = content.source AND content_attributes.content_id = content.id AND content_attributes.source = $1 AND content_attributes.value IN ($2))\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC\nLIMIT 25",
             &[
                 Bind::Text("imdb".to_owned()),
                 Bind::Text("tt0133093".to_owned()),
@@ -1987,7 +1966,7 @@ mod tests {
 
         assert_query(
             params,
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nINNER JOIN torrents ON torrent_contents.info_hash = torrents.info_hash\nWHERE EXISTS (SELECT 1 FROM torrent_tags WHERE torrent_tags.info_hash = torrents.info_hash AND torrent_tags.name IN ($1))\nORDER BY torrent_contents.published_at DESC\nLIMIT 10",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nINNER JOIN torrents ON torrent_contents.info_hash = torrents.info_hash\nWHERE EXISTS (SELECT 1 FROM torrent_tags WHERE torrent_tags.info_hash = torrents.info_hash AND torrent_tags.name IN ($1))\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC\nLIMIT 10",
             &[Bind::Text("x".to_owned())],
         );
     }
@@ -1999,7 +1978,7 @@ mod tests {
 
         assert_query(
             params,
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE torrent_contents.episodes #> '{1}' = '{}'::jsonb\nORDER BY torrent_contents.published_at DESC\nLIMIT 10",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE torrent_contents.episodes #> '{1}' = '{}'::jsonb\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC\nLIMIT 10",
             &[],
         );
     }
@@ -2012,7 +1991,7 @@ mod tests {
 
         assert_query(
             params,
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE torrent_contents.episodes #> '{2}' @> '{\"3\":{},\"4\":{}}'::jsonb\nORDER BY torrent_contents.published_at DESC\nLIMIT 10",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE torrent_contents.episodes #> '{2}' @> '{\"3\":{},\"4\":{}}'::jsonb\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC\nLIMIT 10",
             &[],
         );
     }
@@ -2023,7 +2002,7 @@ mod tests {
 
         assert_query(
             params,
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nORDER BY torrent_contents.published_at DESC\nLIMIT 0\nOFFSET 0",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC\nLIMIT 0\nOFFSET 0",
             &[],
         );
     }
@@ -2032,12 +2011,12 @@ mod tests {
     fn empty_and_is_true_and_empty_or_is_false() {
         assert_query(
             TorznabSearchParams::new(1).with_filter(Criteria::And(Vec::new())),
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE TRUE\nORDER BY torrent_contents.published_at DESC\nLIMIT 1",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE TRUE\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC\nLIMIT 1",
             &[],
         );
         assert_query(
             TorznabSearchParams::new(1).with_filter(Criteria::Or(Vec::new())),
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE FALSE\nORDER BY torrent_contents.published_at DESC\nLIMIT 1",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE FALSE\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC\nLIMIT 1",
             &[],
         );
     }
@@ -2048,7 +2027,7 @@ mod tests {
 
         assert_query(
             params,
-            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nORDER BY 0::bigint DESC\nLIMIT 5",
+            "SELECT torrent_contents.info_hash\nFROM torrent_contents\nORDER BY 0::bigint DESC, torrent_contents.id DESC\nLIMIT 5",
             &[],
         );
     }
@@ -2135,7 +2114,7 @@ mod tests {
 
     #[test]
     fn candidate_hydration_is_one_bounded_statement() {
-        let membership = "SELECT torrent_contents.id AS id,\n       torrent_contents.info_hash AS info_hash,\n       torrent_contents.size AS size,\n       torrent_contents.content_type AS content_type,\n       (EXTRACT(EPOCH FROM torrent_contents.published_at) * 1000000)::bigint AS published_at,\n       torrent_contents.files_count::bigint AS files_count,\n       torrent_contents.video_resolution AS video_resolution,\n       torrent_contents.video_3d AS video_3d,\n       torrent_contents.video_codec AS video_codec,\n       torrent_contents.release_group AS release_group,\n       COALESCE(torrent_contents.episodes, '{}'::jsonb) AS episodes\nFROM torrent_contents\nWHERE torrent_contents.info_hash = $1\nORDER BY torrent_contents.published_at DESC";
+        let membership = "SELECT torrent_contents.id AS id,\n       torrent_contents.info_hash AS info_hash,\n       torrent_contents.size AS size,\n       torrent_contents.content_type AS content_type,\n       (EXTRACT(EPOCH FROM torrent_contents.published_at) * 1000000)::bigint AS published_at,\n       torrent_contents.files_count::bigint AS files_count,\n       torrent_contents.video_resolution AS video_resolution,\n       torrent_contents.video_3d AS video_3d,\n       torrent_contents.video_codec AS video_codec,\n       torrent_contents.release_group AS release_group,\n       COALESCE(torrent_contents.episodes, '{}'::jsonb) AS episodes\nFROM torrent_contents\nWHERE torrent_contents.info_hash = $1\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC";
         let sql = candidate_hydration_sql(
             membership,
             HydrateOptions {

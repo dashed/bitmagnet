@@ -465,7 +465,7 @@ test follow_pg::loop_pg::deleted_added_again_and_deleted                        
 test follow_pg::loop_pg::classified_long_after_the_torrent_was_added                  ok
 test follow_pg::loop_pg::a_deleted_v2_torrent                                         ok
 
-[search-pg]
+[search-service-pg]
 
 tool spock  0.18.0
 

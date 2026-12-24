@@ -17,6 +17,7 @@ import (
 
 	"github.com/bitmagnet-io/bitmagnet/internal/blobmigration"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+	"github.com/bitmagnet-io/bitmagnet/internal/database/databasetest"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/search"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
@@ -29,9 +30,7 @@ import (
 	"github.com/gin-gonic/gin"
 	goose "github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/require"
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // TestMain pins the process timezone to UTC so RSSDate rendering
@@ -52,10 +51,7 @@ func setupV2TestDB(t *testing.T, cleanup bool) *gorm.DB {
 		t.Skip("POSTGRES_DSN not set, skipping integration test")
 	}
 
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	require.NoError(t, err)
+	db := databasetest.Open(t, dsn)
 
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
@@ -76,6 +72,29 @@ func setupV2TestDB(t *testing.T, cleanup bool) *gorm.DB {
 	return db
 }
 
+// newTorznabEngine serves the feed of a database the way the app does.
+func newTorznabEngine(t *testing.T, db *gorm.DB, config torznab.Config) *gin.Engine {
+	t.Helper()
+
+	searchClient, err := search.New(search.Params{
+		Query: lazy.New(func() (*dao.Query, error) {
+			return dao.Use(db), nil
+		}),
+	}).Search.Get()
+	require.NoError(t, err)
+
+	engine := gin.New()
+	engine.Use(gin.Recovery())
+	require.NoError(t, httpserver.New(
+		lazy.New[torznab.Client](func() (torznab.Client, error) {
+			return adapter.New(searchClient), nil
+		}),
+		config.MergeDefaults(),
+	).Apply(engine))
+
+	return engine
+}
+
 func cleanupV2Schema(t *testing.T, sqlDB *sql.DB) {
 	t.Helper()
 
@@ -91,22 +110,7 @@ func TestTorznabSearchGoldens(t *testing.T) {
 	corpus, err := parity.LoadTorznabCorpus(corpusPath)
 	require.NoError(t, err)
 
-	searchClient, err := search.New(search.Params{
-		Query: lazy.New(func() (*dao.Query, error) {
-			return dao.Use(db), nil
-		}),
-	}).Search.Get()
-	require.NoError(t, err)
-
-	client := adapter.New(searchClient)
-	engine := gin.New()
-	err = httpserver.New(
-		lazy.New[torznab.Client](func() (torznab.Client, error) {
-			return client, nil
-		}),
-		torznab.Config{}.MergeDefaults(),
-	).Apply(engine)
-	require.NoError(t, err)
+	engine := newTorznabEngine(t, db, torznab.Config{})
 
 	for _, corpusQuery := range corpus {
 		if corpusQuery.Kind == "caps" {

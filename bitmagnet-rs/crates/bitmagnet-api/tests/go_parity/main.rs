@@ -67,7 +67,7 @@ impl Sides {
         };
         // The address as it was given. sqlx would add settings of its own, which Go doesn't know.
         let mut address = reqwest::Url::parse(&url)?;
-        address.set_path(&sides.copy);
+        address.set_path(&format!("/{}", sides.copy));
         let servers = sides.runtime.block_on(Servers::start(address.as_str()))?;
         sides.servers = Some(servers);
         Ok(sides)

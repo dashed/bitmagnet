@@ -72,13 +72,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[test]
 #[ignore = "requires Go-seeded live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
 fn search_query_parity_via_live_postgres() {
-    let dsn = match std::env::var("BITMAGNET_POSTGRES_DSN") {
-        Ok(dsn) if !dsn.is_empty() => dsn,
-        _ => {
-            eprintln!("BITMAGNET_POSTGRES_DSN not set; skipping live search-query parity test");
-            return;
-        }
-    };
+    let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("BITMAGNET_POSTGRES_DSN");
 
     let fixtures = load_file(concat!(
         env!("CARGO_MANIFEST_DIR"),

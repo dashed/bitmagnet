@@ -305,6 +305,55 @@ esac
         ])
 
 
+class Everywhere(unittest.TestCase):
+    """The check that no ignored test is left out of CI."""
+
+    LISTED = "test persist_pg::saves\ntest backfill::tests::indexes\n"
+    RAN = {"test-pg/persist_pg": "test saves ... ok\ntest other ... ok\n",
+           "test-search/backfill": "test tests::indexes ... ok\n",
+           # A plain run of the same binary says that it ignored the test.
+           "live/persist_pg": "test saves ... ignored, needs PostgreSQL\n"}
+
+    def judge(self, listed, ran):
+        with tempfile.TemporaryDirectory() as scratch:
+            for name, text in {"test/ignored": listed, **ran}.items():
+                if text is not None:
+                    file = Path(scratch) / f"{name}.txt"
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text(text)
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                return campaigns.everywhere(Path(scratch)), printed.getvalue()
+
+    def test_each_ran(self):
+        self.assertEqual(self.judge(self.LISTED, self.RAN),
+                         (0, "Each of the 2 ignored tests passed in a job.\n"))
+
+    def test_one_is_left_out(self):
+        for what, changed in (
+            ("its job is gone", {"test-search/backfill": None}),
+            ("the filter misses it", {"test-search/backfill": "test tests::other ... ok\n"}),
+            ("it failed", {"test-search/backfill": "test tests::indexes ... FAILED\n"}),
+            ("it was ignored there", {"test-search/backfill": "test tests::indexes ... ignored\n"}),
+            ("a test of that name ran in another binary",
+             {"test-search/backfill": None, "test-search/other": "test tests::indexes ... ok\n"}),
+        ):
+            with self.subTest(what):
+                code, printed = self.judge(self.LISTED, self.RAN | changed)
+                self.assertEqual(code, 2)
+                self.assertIn("RAN NOWHERE test backfill::tests::indexes:", printed)
+                self.assertNotIn("persist_pg", printed)
+
+    def test_nothing_to_compare_with(self):
+        for listed in (None, ""):
+            with self.subTest(listed=listed):
+                self.assertEqual(self.judge(listed, self.RAN)[0], 2)
+
+    def test_two_tests_of_one_name(self):
+        code, printed = self.judge(self.LISTED + "test persist_pg::saves\n", self.RAN)
+        self.assertEqual(code, 2)
+        self.assertIn("TWO TESTS   test persist_pg::saves:", printed)
+
+
 class TestBinaries(unittest.TestCase):
     """ran.sh, on stand-ins that print what a test binary of Cargo or Go prints."""
 

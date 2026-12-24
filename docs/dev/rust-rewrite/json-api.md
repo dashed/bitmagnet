@@ -146,18 +146,18 @@ The Rust GraphQL server uses the same code. It differs from Go in this:
 - Go checks how far the index is behind only if `SEARCH_PATHSEARCH_MAX_WATERMARK_LAG` is set. Rust
   checks by default, and an index that does not say how far it is counts as too far behind.
 
-## Torrents with an equal value have no fixed order yet
+## Torrents with an equal value are in the order of their `id`
 
 Many torrents share a value: no seeders, the same date, the same name. PostgreSQL may give equal rows
-in another order each time, so a torrent can be on two pages or on none. A last key `id` fixes that.
-Orders by date, size, files, seeders and leechers already end with `info_hash`, which is not enough:
-a torrent can have several rows, one for each content.
+in another order each time, so a torrent could be on two pages or on none. Therefore `id` is the last
+key of every order, in Go too. Orders by date, size, files, seeders and leechers already ended with
+`info_hash`, which is not enough: a torrent can have several rows, one for each content.
 
 What the key costs, in milliseconds on PostgreSQL 16, with 1.5 million rows of which 1.1 million are
 equal. These are single runs on a busy machine with made-up rows, so only large differences mean
 something. Each order is shown in its slower direction:
 
-| Order | Page | Today | With `id` |
+| Order | Page | Without `id` | With it |
 | --- | --- | ---: | ---: |
 | fewest seeders first, one of the six orders with `info_hash` | first | 732 | 524 |
 | | row 500,000 | 1852 | 2060 |
@@ -171,9 +171,9 @@ something. Each order is shown in its slower direction:
 | | row 500,000 | 392 | 847 |
 | relevance, for a word in 1,500 rows | first | 1.7 | 1.6 |
 
-So the key costs nothing that shows where the order already sorts equal rows: date, update, size,
+So the key costs nothing that shows where the order sorts equal rows anyway: date, update, size,
 files, seeders and leechers. Where the order comes straight from an index, PostgreSQL first has to
 read and sort the whole group of equal rows.
 
-Every order gets the key, in its own direction. The expensive cases need a very large group of equal
-rows before the page, and such groups are small in practice.
+The key has the direction of its order. The expensive cases need a very large group of equal rows
+before the page, and such groups are small in practice.
