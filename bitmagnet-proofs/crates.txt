@@ -1,2 +1,3 @@
 # CRATE of bitmagnet-rs     FOLDER here with its translation and its proofs
 bitmagnet-routing-tree      RoutingTree
+bitmagnet-stage-ledger      StageLedger
