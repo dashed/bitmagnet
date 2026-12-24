@@ -27,7 +27,7 @@ pub struct PathGroup {
 }
 
 /// A resolver-requested file-row ordering from Go's `pathsearch.FileRowSort`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRowSort {
     /// File or hydrated torrent-content field to order by.
     pub field: String,

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::error::Error;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -11,8 +12,9 @@ use bitmagnet_dht::{
     DhtGetPeersInput, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeInput, Id20,
 };
 use bitmagnet_model::FilesStatus;
+use bitmagnet_stage_ledger::Ending;
 
-use crate::stage::{Batches, Intake, StageCounts};
+use crate::stage::{as_usize, Batches, Books, Intake};
 
 /// Go production's maximum number of requests in one triage batch.
 pub const DHT_INFO_HASH_TRIAGE_BATCH_LIMIT: usize = 1_000;
@@ -123,7 +125,7 @@ struct DhtInfoHashTriageStatsInner {
 #[derive(Clone, Default)]
 pub struct DhtInfoHashTriageStatsHandle {
     /// What it took from its queue. The rest is about what became of it.
-    items: Arc<StageCounts>,
+    items: Books,
     inner: Arc<DhtInfoHashTriageStatsInner>,
 }
 
@@ -163,7 +165,7 @@ impl DhtInfoHashTriageStatsHandle {
     pub fn snapshot(&self) -> DhtInfoHashTriageStats {
         let inner = &self.inner;
         DhtInfoHashTriageStats {
-            dequeued: self.items.taken.get(),
+            dequeued: self.items.counts().taken,
             batches: inner.batches.load(Ordering::Relaxed),
             input_duplicates_dropped: inner.input_duplicates_dropped.load(Ordering::Relaxed),
             filter_calls: inner.filter_calls.load(Ordering::Relaxed),
@@ -323,12 +325,16 @@ impl DhtInfoHashTriageWorker {
         };
         let mut intake = Intake::new(input, batches, &stats.items);
         let result = loop {
-            let batch = tokio::select! {
+            let work = tokio::select! {
                 biased;
-                () = &mut shutdown => break BatchResult::Shutdown { batch_dropped: 0 },
-                batch = intake.fill() => batch,
+                () = &mut shutdown => break BatchResult::Shutdown {
+                    // The batch that fills up.
+                    batch_dropped: as_usize(stats.items.counts().filling),
+                },
+                // It counts by itself what becomes of a batch, so this has no results.
+                work = intake.fill::<Infallible>() => work,
             };
-            let Some(batch) = batch else {
+            let Some((batch, mut held)) = work else {
                 if intake.is_open() {
                     continue;
                 }
@@ -338,7 +344,7 @@ impl DhtInfoHashTriageWorker {
                 .process_batch(&batch, shutdown.as_mut(), &before_send)
                 .await
             {
-                BatchResult::Complete => {}
+                BatchResult::Complete => held.end(Ending::Worked),
                 result => break result,
             }
         };
@@ -351,12 +357,11 @@ impl DhtInfoHashTriageStatsHandle {
     /// Counts what is left in the queue and of the batch when the worker ends early.
     fn ended(&self, result: BatchResult) -> DhtInfoHashTriageWorkerExit {
         let inner = &self.inner;
-        let queued_dropped = self.items.queue_dropped.as_usize();
+        let queued_dropped = as_usize(self.items.counts().queue_dropped);
         let (batch_dropped, queued, batch) = match &result {
             BatchResult::Complete => unreachable!("then it goes on"),
             BatchResult::Shutdown { batch_dropped } => (
-                // One of these is zero: it collects a batch, or works on one.
-                batch_dropped + self.items.dropped.as_usize(),
+                *batch_dropped,
                 &inner.shutdown_queued_dropped,
                 &inner.shutdown_batch_dropped,
             ),
