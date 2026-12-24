@@ -1128,7 +1128,7 @@ mod tests {
     use std::panic::panic_any;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::task::{Wake, Waker};
+    use std::task::{Context, Wake, Waker};
     use std::time::Duration;
 
     use tokio::sync::oneshot;
@@ -2364,7 +2364,11 @@ mod tests {
             end.send(()).expect("the child waits");
             // It fails when the child has dropped the sender. Its end is known a little later.
             let gone = self.gone.lock().unwrap();
-            assert!(gone.recv_timeout(Duration::from_secs(5)).is_err());
+            let its_end = gone.recv_timeout(Duration::from_secs(5));
+            assert_eq!(
+                its_end,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -2383,8 +2387,8 @@ mod tests {
                 gone: Mutex::new(gone),
             }));
             let mut told = Box::pin(stop.changed());
-            let mut context = std::task::Context::from_waker(&waker);
-            assert!(told.as_mut().poll(&mut context).is_pending());
+            let heard = told.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(heard.is_pending());
             listens.send(()).unwrap();
             ends.await.unwrap();
             drop(is_here);
