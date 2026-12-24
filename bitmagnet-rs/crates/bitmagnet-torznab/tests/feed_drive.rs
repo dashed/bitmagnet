@@ -53,13 +53,15 @@ fn main() -> Result<()> {
         .block_on(drive(&setup))
 }
 
-/// What a test block passes in `args`: the model's constants, the server's time limit, how
-/// PostgreSQL sorts, and a bug.
+/// What a test block passes in `args`: the model's constants, when there are changes, the server's
+/// time limit, how PostgreSQL sorts, and a bug.
 #[derive(Debug, Clone)]
 struct Setup {
     torrents: i64,
     page: usize,
     changes: i64,
+    /// Changes come only while a request waits.
+    under_way: bool,
     /// If the limit can pass during a run.
     limit: Option<Duration>,
     /// PostgreSQL reads the feed from its index on the date, as it does in a large table.
@@ -79,6 +81,7 @@ impl Setup {
             torrents: take("torrents")?.parse()?,
             page: take("page")?.parse()?,
             changes: take("changes")?.parse()?,
+            under_way: take("change").is_ok_and(|when| when == "under-way"),
             limit: match take("limit_ms") {
                 Ok(limit) => Some(Duration::from_millis(limit.parse()?)),
                 Err(_) => None,
@@ -706,7 +709,9 @@ impl Drive {
     // --- Changes. The model's rules on them are rules on the world, so the driver keeps them.
 
     fn can_change(&self) -> bool {
-        self.changes < self.setup.changes && self.database != "Frozen"
+        self.changes < self.setup.changes
+            && self.database != "Frozen"
+            && (self.request.is_some() || !self.setup.under_way)
     }
 
     async fn has_changed(&mut self) -> Result<()> {

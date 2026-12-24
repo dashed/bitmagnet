@@ -500,14 +500,22 @@ impl State {
         any { self.read(), self.change(), }
     }
 
-    // A torrent goes away between the two queries that find a page and read its rows.
+    // A torrent goes away between the two queries that find a page and read its rows. It does so only
+    // then: a run has few changes, and with others to choose from it hardly ever comes to this one.
     action read_slowly_and_change(self) -> State {
         any {
             self.ask(),
             self.slow_down(false),
             self.speed_up(),
-            any t: Torrent { self.delete(t), self.reclassify(t), },
+            any t: Torrent {
+                self.change_under_way(t)
+            },
         }
+    }
+
+    action change_under_way(self, t: Torrent) -> State {
+        require self.phase == Waiting;
+        any { self.delete(t), self.reclassify(t), }
     }
 
     // PostgreSQL refuses to read a table, or has a value that makes no sense, or ends the connection
@@ -863,6 +871,7 @@ model driven_with_a_client_that_waits {
 test a_page_is_of_one_moment {
     ..the_feed;
     model = driven_slowly;
+    args = ["torrents=4", "page=2", "changes=3", "change=under-way"];
 }
 
 test a_query_ends_with_its_client {
