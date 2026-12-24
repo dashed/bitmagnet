@@ -5,12 +5,8 @@
 # materialized Rust write-set against the settled live rows. It never writes to
 # the database and never touches the queue.
 #
-# Deliberately a separate image from Dockerfile.ingest-shadow: that one builds
-# only `--bin bitmagnet-ingest-shadow`, and the shadow mirror/consumer
-# Deployments must not be disturbed to run this.
-#
-# Like the shadow image, this copies both bitmagnet-rs and the Go classifier
-# core, so it needs the repository-root archive and build context.
+# This copies both bitmagnet-rs and the Go classifier core, so it needs the
+# repository-root archive and build context.
 #
 # It carries a SECOND gate runner, `bitmagnet-localsearch-replay`, which
 # re-issues a recorded tape's local-search requests against live PostgreSQL and

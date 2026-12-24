@@ -251,7 +251,7 @@ pub enum ProcessTorrentAdmission {
 impl ProcessTorrentAdmission {
     /// The claim statement for this admission.
     #[must_use]
-    pub const fn claim_sql(self) -> &'static str {
+    pub(crate) const fn claim_sql(self) -> &'static str {
         match self {
             Self::FlagsOff => ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
             Self::FlagsOffOrOn => ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL,
@@ -262,7 +262,7 @@ impl ProcessTorrentAdmission {
 
     /// The claim's priority bound, `$2`. Only the organic claim has one.
     #[must_use]
-    pub const fn max_priority(self) -> Option<i32> {
+    pub(crate) const fn max_priority(self) -> Option<i32> {
         match self {
             Self::FlagsOff | Self::FlagsOffOrOn | Self::Sole => None,
             Self::Organic { max_priority } => Some(max_priority),
