@@ -11,9 +11,8 @@ use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
-use tokio::time::Instant;
 
-use crate::task::SaysThatItEnded;
+use crate::task::{BoxFuture, SaysThatItEnded};
 
 /// A client has this long for the head of a request, and a connection may stay idle for as long
 /// between two requests. Then it is closed without a byte. hyper has one limit for both.
@@ -47,12 +46,12 @@ impl HttpEnd {
     }
 }
 
-/// Serves until `told` says when the last client has to be done, or until a handler panics. No
-/// handler runs any more when this returns.
+/// Serves until `told` comes with the end of the time that the last clients have, or until a handler
+/// panics. No handler runs any more when this returns.
 pub(crate) async fn serve(
     connections: Connections,
     router: Router,
-    told: oneshot::Receiver<Instant>,
+    told: oneshot::Receiver<BoxFuture<()>>,
     says: SaysThatItEnded,
 ) -> HttpEnd {
     let mut open = JoinSet::new();
@@ -69,14 +68,14 @@ async fn serve_into(
     open: &mut JoinSet<()>,
     mut connections: Connections,
     router: Router,
-    mut told: oneshot::Receiver<Instant>,
+    mut told: oneshot::Receiver<BoxFuture<()>>,
 ) -> Result<HttpEnd, JoinError> {
     let (stop, _) = watch::channel(false);
     let until = loop {
         tokio::select! {
             biased;
             // It fails if the program is gone. Then there is no time left.
-            until = &mut told => break until.unwrap_or_else(|_| Instant::now()),
+            until = &mut told => break until.unwrap_or_else(|_| Box::pin(std::future::ready(()))),
             Some(ended) = open.join_next() => ended?,
             (stream, _) = connections.next() => {
                 open.spawn(serve_one(stream, router.clone(), stop.subscribe()));
@@ -91,9 +90,11 @@ async fn serve_into(
         }
         Ok(HttpEnd::Closed)
     };
-    tokio::time::timeout_at(until, the_rest)
-        .await
-        .unwrap_or(Ok(HttpEnd::Cut))
+    tokio::select! {
+        biased;
+        end = the_rest => end,
+        () = until => Ok(HttpEnd::Cut),
+    }
 }
 
 async fn serve_one(stream: TcpStream, router: Router, mut stop: watch::Receiver<bool>) {
@@ -128,7 +129,7 @@ mod tests {
     use axum::routing::get;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
-    use tokio::time::{sleep, timeout};
+    use tokio::time::{sleep, timeout, Instant};
 
     use super::*;
     use crate::stop::{Reason, Stop, Times};
@@ -137,7 +138,7 @@ mod tests {
     const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: program\r\n\r\n";
 
     /// It serves until the sender is dropped.
-    async fn server() -> (SocketAddr, oneshot::Sender<Instant>) {
+    async fn server() -> (SocketAddr, oneshot::Sender<BoxFuture<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let slow = || async {

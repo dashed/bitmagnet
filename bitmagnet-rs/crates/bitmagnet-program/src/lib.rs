@@ -74,11 +74,31 @@ pub struct Program {
 #[must_use]
 pub struct Work {
     http: Router,
+    clients: Clients,
     begin: Box<dyn FnOnce(Stop) -> Task<()> + Send>,
     judge: Box<dyn FnOnce() -> anyhow::Result<()> + Send>,
 }
 
+/// What the clients of the HTTP server are to the program.
+#[derive(Clone, Copy, Debug)]
+enum Clients {
+    /// They ask how the work is. They have a small part of the limit once that is over.
+    AfterTheWork,
+    /// There is no other work, so they have its time to finish.
+    AreTheWork,
+}
+
 impl Work {
+    /// For a program that does nothing but answer its clients. After a stop it takes no new request,
+    /// and those that are under way have the time to finish that other work has.
+    pub fn http_only(router: Router) -> Self {
+        let waits = |stop: Stop| async move { stop.asked().await };
+        Self {
+            clients: Clients::AreTheWork,
+            ..Self::new(router, waits, |_| Ok(()))
+        }
+    }
+
     /// `http` answers while the work runs, also during its stop.
     ///
     /// `run` has to end soon after [`Stop::asked`]. If it doesn't, it is dropped a little after
@@ -100,6 +120,7 @@ impl Work {
         let returned = Arc::clone(&exit);
         Self {
             http,
+            clients: Clients::AfterTheWork,
             begin: Box::new(|stop| {
                 Task::spawn(async move {
                     let exit = run(stop).await;

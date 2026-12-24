@@ -41,6 +41,7 @@ struct Setup {
     closers: usize,
     signals: u64,
     asks: u64,
+    clients_are_the_work: bool,
     bug: Option<String>,
 }
 
@@ -58,6 +59,7 @@ impl Setup {
             closers: 0,
             signals: 0,
             asks: 0,
+            clients_are_the_work: false,
             bug: None,
         };
         for word in words.split_whitespace() {
@@ -73,6 +75,7 @@ impl Setup {
                 "closers" => setup.closers = number() as usize,
                 "signals" => setup.signals = number().into(),
                 "asks" => setup.asks = number().into(),
+                "clients-are-the-work" => setup.clients_are_the_work = number() == 1,
                 "bug" => setup.bug = Some(value.to_owned()),
                 _ => panic!("{name} is no setting"),
             }
@@ -290,6 +293,7 @@ impl Frame {
             closer_ends,
             work_steps,
             Arc::clone(&work_goes),
+            setup.clients_are_the_work,
         );
         let task = tasks.spawn_local(frame::run(stop.clone(), outside, start_of_the_program));
 
@@ -511,7 +515,10 @@ impl Frame {
                 true
             }
             "work_asks_for_a_stop" => {
-                if work != WorkSeen::Runs || self.asks == self.setup.asks {
+                if work != WorkSeen::Runs
+                    || self.asks == self.setup.asks
+                    || self.setup.clients_are_the_work
+                {
                     return false;
                 }
                 self.asks += 1;
@@ -519,7 +526,7 @@ impl Frame {
                 self.work.send(WorkStep::Asks).is_ok()
             }
             "work_ends" => {
-                if work != WorkSeen::Runs {
+                if work != WorkSeen::Runs || self.setup.clients_are_the_work {
                     return false;
                 }
                 let ok = args[0].as_bool().unwrap();
@@ -594,6 +601,7 @@ fn the_start(
     closer_ends: Vec<oneshot::Receiver<()>>,
     work_steps: mpsc::UnboundedReceiver<WorkStep>,
     work_goes: Arc<Notify>,
+    clients_are_the_work: bool,
 ) -> impl AsyncFnOnce(&mut Start) -> anyhow::Result<Work> {
     async move |start: &mut Start| {
         let given_up = shared.clone();
@@ -616,10 +624,28 @@ fn the_start(
                 StartStep::Fails => anyhow::bail!("on purpose"),
                 StartStep::Works => {
                     shared.see().has_work = true;
+                    if clients_are_the_work {
+                        return Ok(the_clients(shared));
+                    }
                     return Ok(the_work(shared, work_steps, work_goes));
                 }
             }
         }
+    }
+}
+
+/// The work of `Work::http_only`, and what this sees of its beginning and its end.
+fn the_clients(shared: Shared) -> Work {
+    let work = Work::http_only(router(shared.clone()));
+    let begin = work.begin;
+    Work {
+        begin: Box::new(|stop| {
+            shared.see().work = WorkSeen::Runs;
+            begin(stop).that_lingers(async move {
+                shared.see().work = WorkSeen::Ended { ok: true };
+            })
+        }),
+        ..work
     }
 }
 
