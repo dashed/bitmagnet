@@ -11,6 +11,9 @@ webui/.angular
 bitmagnet-rs/**/*.md
 bitmagnet-rs/**/fixtures/**/*.json
 
+# A Rust test compares it with what the program prints.
+bitmagnet-rs/crates/bitmagnet-api/openapi.json
+
 # Evidence, parity corpora, and operator handoffs are provenance-sensitive.
 bench/graphql-rss/
 docs/dev/rust-rewrite/
