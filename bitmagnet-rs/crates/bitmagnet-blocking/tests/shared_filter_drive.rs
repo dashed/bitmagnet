@@ -205,10 +205,9 @@ impl Drive for SharedFilter {
     async fn reset(&mut self) -> Result<()> {
         sqlx::raw_sql("ROLLBACK").execute(&mut self.writer).await?;
         let names: Vec<&str> = self.processes.keys().copied().collect();
+        // Also one that is idle. It may remember something, as Go's manager does.
         for name in names {
-            if self.processes[name].asked.is_some() {
-                self.cut_off(name).await?;
-            }
+            self.cut_off(name).await?;
         }
         for sql in [
             "SELECT lo_unlink(oid) FROM bloom_filters WHERE oid IS NOT NULL",
@@ -221,9 +220,6 @@ impl Drive for SharedFilter {
         }
         for torrent in 0..TORRENTS {
             self.insert(torrent).await?;
-        }
-        for process in self.processes.values_mut() {
-            process.failed.clear();
         }
         (self.written, self.refused) = (None, None);
         (self.faults, self.returned) = (0, 0);
