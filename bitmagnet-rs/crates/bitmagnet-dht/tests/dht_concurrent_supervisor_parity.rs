@@ -221,19 +221,34 @@ struct QueueReceiver {
     observations: Arc<Mutex<Observations>>,
 }
 
-struct ReceiveGuard {
+/// Belongs to the future of one call, and counts how that call ended.
+struct Call {
     observations: Arc<Mutex<Observations>>,
-    done: bool,
+    has_ended: bool,
+    count: fn(&mut Observations, has_ended: bool),
 }
 
-impl Drop for ReceiveGuard {
-    fn drop(&mut self) {
-        let mut observations = self.observations.lock().unwrap();
-        if self.done {
-            observations.taken += 1;
-        } else {
-            observations.receive_cancellations += 1;
+impl Call {
+    fn begin(
+        observations: &Arc<Mutex<Observations>>,
+        count: fn(&mut Observations, has_ended: bool),
+    ) -> Self {
+        Self {
+            observations: Arc::clone(observations),
+            has_ended: false,
+            count,
         }
+    }
+
+    /// Takes all of it, as a future that only sets a field would leave the rest behind.
+    fn end(mut self) {
+        self.has_ended = true;
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        (self.count)(&mut self.observations.lock().unwrap(), self.has_ended);
     }
 }
 
@@ -245,17 +260,20 @@ impl DatagramReceiver for QueueReceiver {
         buffer: &'a mut [u8],
     ) -> Pin<Box<dyn Future<Output = Result<ReceivedDatagram, Self::Error>> + Send + 'a>> {
         self.observations.lock().unwrap().receive_calls += 1;
-        let mut guard = ReceiveGuard {
-            observations: Arc::clone(&self.observations),
-            done: false,
-        };
+        let call = Call::begin(&self.observations, |observations, has_ended| {
+            if has_ended {
+                observations.taken += 1;
+            } else {
+                observations.receive_cancellations += 1;
+            }
+        });
         Box::pin(async move {
             let packet = self
                 .packets
                 .recv()
                 .await
                 .expect("the test keeps its end of the socket");
-            guard.done = true;
+            call.end();
             let packet = packet?;
             let copied = packet.wire.len().min(buffer.len());
             buffer[..copied].copy_from_slice(&packet.wire[..copied]);
@@ -283,22 +301,6 @@ struct QueueSender {
     bridge_table: Option<Arc<Mutex<BridgeObserved>>>,
 }
 
-struct SendGuard {
-    observations: Arc<Mutex<Observations>>,
-    done: bool,
-}
-
-impl Drop for SendGuard {
-    fn drop(&mut self) {
-        let mut observations = self.observations.lock().unwrap();
-        if self.done {
-            observations.send_completions += 1;
-        } else {
-            observations.send_cancellations += 1;
-        }
-    }
-}
-
 impl DatagramSender for QueueSender {
     type Error = Sentinel;
 
@@ -321,10 +323,13 @@ impl DatagramSender for QueueSender {
         if let Some(SendAction::PanicConstruction(message)) = action {
             panic!("{message}");
         }
-        let mut guard = SendGuard {
-            observations: Arc::clone(&self.observations),
-            done: false,
-        };
+        let call = Call::begin(&self.observations, |observations, has_ended| {
+            if has_ended {
+                observations.send_completions += 1;
+            } else {
+                observations.send_cancellations += 1;
+            }
+        });
         Box::pin(async move {
             let result = match action {
                 None => Ok(()),
@@ -339,7 +344,7 @@ impl DatagramSender for QueueSender {
                     unreachable!("a panic at construction has no future")
                 }
             };
-            guard.done = true;
+            call.end();
             result
         })
     }
