@@ -1,4 +1,23 @@
-use crate::{DatagramSender, DhtReply, WireError};
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+
+use crate::{DhtReply, WireError};
+
+/// A fakeable single-datagram send seam.
+///
+/// The caller owns all retry, timeout, queueing, and socket-lifecycle policy.
+/// Implementations must not retain the borrowed datagram after the returned
+/// future completes.
+pub trait DatagramSender {
+    type Error: 'static;
+
+    fn send<'a>(
+        &'a mut self,
+        destination: SocketAddr,
+        datagram: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>>;
+}
 
 /// The two failure boundaries for one prepared DHT reply send.
 #[derive(Debug, thiserror::Error)]
@@ -32,10 +51,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
-    use std::net::SocketAddr;
-    use std::pin::Pin;
-
     use super::*;
     use crate::{ByteString, CompactAddr, CompactNode, Id20, KrpcMessage, MessageReturn};
 

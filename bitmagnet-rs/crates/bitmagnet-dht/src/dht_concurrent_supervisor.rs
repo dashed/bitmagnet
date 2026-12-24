@@ -1,3 +1,5 @@
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -9,8 +11,8 @@ use tokio::task::JoinSet;
 
 use crate::{
     send_dht_reply, DatagramReceiver, DatagramSender, DhtDispatchOutcome, DhtDispatcher,
-    DhtDriverError, DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtInboundStats, DhtReply,
-    DhtResponderTable, DhtSendError, KTable, ReceiveDispatchOutcome, ReceiveDispatcher,
+    DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtInboundStats, DhtReply, DhtResponderTable,
+    DhtSendError, KTable, ReceiveDispatchError, ReceiveDispatchOutcome, ReceiveDispatcher,
     TransactionIdIssuer, TransactionRegistry,
 };
 
@@ -27,6 +29,45 @@ pub trait DhtInboundAdmissionPolicy: Send + Sync + 'static {
 impl DhtInboundAdmissionPolicy for DhtInboundRateLimiter {
     fn admit(&self, source: SocketAddr) -> Result<(), DhtInboundRateLimitDenial> {
         DhtInboundRateLimiter::admit(self, source)
+    }
+}
+
+/// The two boundaries at which the supervisor can fail.
+#[derive(Debug)]
+pub enum DhtDriverError<R, S> {
+    /// One receive attempt failed before dispatch.
+    Receive(ReceiveDispatchError<R>),
+    /// A fully composed reply could not be encoded or sent. The owned reply
+    /// and any local responder cause remain structurally inseparable.
+    Send {
+        prepared: Box<DhtDispatchOutcome>,
+        error: DhtSendError<S>,
+    },
+}
+
+impl<R, S> Display for DhtDriverError<R, S>
+where
+    R: Display,
+    S: Display,
+{
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Receive(error) => write!(formatter, "DHT receive failed: {error}"),
+            Self::Send { error, .. } => write!(formatter, "DHT send failed: {error}"),
+        }
+    }
+}
+
+impl<R, S> Error for DhtDriverError<R, S>
+where
+    R: Error + 'static,
+    S: Error + 'static,
+{
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Receive(error) => Some(error),
+            Self::Send { error, .. } => Some(error),
+        }
     }
 }
 
@@ -49,11 +90,6 @@ struct RejectionWork {
     _outstanding: OwnedSemaphorePermit,
 }
 
-struct InboundMode {
-    policy: Arc<dyn DhtInboundAdmissionPolicy>,
-    max_outstanding_rejections: NonZeroUsize,
-}
-
 enum QueueRejectionOutcome {
     Queued,
     Full,
@@ -63,11 +99,10 @@ enum QueueRejectionOutcome {
 /// A continuous receive supervisor with bounded concurrent query handlers.
 ///
 /// Responses and errors are delivered inline by [`ReceiveDispatcher`] and do
-/// not consume query capacity. [`Self::from_dispatcher`] retains the legacy
-/// silent drop at capacity. [`Self::with_inbound_policy`] instead applies a
-/// capacity-first gate, then a synchronous receive-order policy, and queues
-/// exact 201 rejections through one owned bounded FIFO worker. Capacity denial
-/// deliberately preserves the peer's next rate-policy admission.
+/// not consume query capacity. Each query passes a capacity-first gate, then a
+/// synchronous receive-order policy. Exact 201 rejections go through one owned
+/// bounded FIFO worker. Capacity denial deliberately preserves the peer's next
+/// rate-policy admission.
 pub struct DhtConcurrentSupervisor<R, S, I, T = KTable>
 where
     S: DatagramSender,
@@ -76,7 +111,8 @@ where
     sender: S,
     dispatcher: Arc<DhtDispatcher<T>>,
     handler_permits: Arc<Semaphore>,
-    inbound: Option<InboundMode>,
+    policy: Arc<dyn DhtInboundAdmissionPolicy>,
+    max_outstanding_rejections: NonZeroUsize,
     inbound_stats: DhtInboundStats,
     handlers: JoinSet<Result<(), HandlerFailure<S::Error>>>,
 }
@@ -85,27 +121,7 @@ impl<R, S, I, T> DhtConcurrentSupervisor<R, S, I, T>
 where
     S: DatagramSender,
 {
-    /// Construct a bounded supervisor around one production-shaped dispatcher.
-    #[must_use]
-    pub fn from_dispatcher(
-        receiver: R,
-        registry: TransactionRegistry<I>,
-        sender: S,
-        dispatcher: DhtDispatcher<T>,
-        max_inflight_queries: NonZeroUsize,
-    ) -> Self {
-        Self {
-            receiver: ReceiveDispatcher::new(receiver, registry),
-            sender,
-            dispatcher: Arc::new(dispatcher),
-            handler_permits: Arc::new(Semaphore::new(max_inflight_queries.get())),
-            inbound: None,
-            inbound_stats: DhtInboundStats::new(),
-            handlers: JoinSet::new(),
-        }
-    }
-
-    /// Construct the production-shaped inbound policy and rejection lane.
+    /// Construct a bounded supervisor around one dispatcher.
     ///
     /// `max_outstanding_rejections` counts both the rejection currently being
     /// sent and every queued rejection. Once that total is reached, the newest
@@ -113,7 +129,7 @@ where
     /// capacity is checked before `policy`, so local saturation consumes no
     /// per-peer or global policy token.
     #[must_use]
-    pub fn with_inbound_policy<P>(
+    pub fn new<P>(
         receiver: R,
         registry: TransactionRegistry<I>,
         sender: S,
@@ -130,10 +146,8 @@ where
             sender,
             dispatcher: Arc::new(dispatcher),
             handler_permits: Arc::new(Semaphore::new(max_inflight_queries.get())),
-            inbound: Some(InboundMode {
-                policy: Arc::new(policy),
-                max_outstanding_rejections,
-            }),
+            policy: Arc::new(policy),
+            max_outstanding_rejections,
             inbound_stats: DhtInboundStats::new(),
             handlers: JoinSet::new(),
         }
@@ -221,28 +235,18 @@ where
     {
         tokio::pin!(shutdown);
 
-        let inbound_policy = self
-            .inbound
-            .as_ref()
-            .map(|inbound| Arc::clone(&inbound.policy));
         let mut rejection_workers = JoinSet::new();
-        let rejection_lane = if let Some(inbound) = self.inbound.as_ref() {
-            let capacity = inbound.max_outstanding_rejections.get();
-            let (tx, rx) = mpsc::channel(capacity);
-            let outstanding = Arc::new(Semaphore::new(capacity));
-            let sender = match catch_unwind(AssertUnwindSafe(|| self.sender.clone())) {
-                Ok(sender) => sender,
-                Err(payload) => {
-                    self.abort_and_drain_all(&mut rejection_workers).await;
-                    resume_unwind(payload);
-                }
-            };
-            let stats = self.inbound_stats.clone();
-            rejection_workers.spawn(rejection_worker(sender, rx, stats));
-            Some((tx, outstanding))
-        } else {
-            None
+        let capacity = self.max_outstanding_rejections.get();
+        let (tx, rx) = mpsc::channel(capacity);
+        let rejection_lane = (tx, Arc::new(Semaphore::new(capacity)));
+        let sender = match catch_unwind(AssertUnwindSafe(|| self.sender.clone())) {
+            Ok(sender) => sender,
+            Err(payload) => {
+                self.abort_and_drain_all(&mut rejection_workers).await;
+                resume_unwind(payload);
+            }
         };
+        rejection_workers.spawn(rejection_worker(sender, rx, self.inbound_stats.clone()));
 
         loop {
             enum Next<R, H, W> {
@@ -299,13 +303,10 @@ where
                 Next::Received(Ok(ReceiveDispatchOutcome::Query { source, message })) => {
                     let permit = match Arc::clone(&self.handler_permits).try_acquire_owned() {
                         Ok(permit) => permit,
-                        Err(_) if inbound_policy.is_none() => continue,
                         Err(_) => {
                             self.inbound_stats.record_denied_handler_capacity();
                             let outcome = queue_rejection(
-                                rejection_lane
-                                    .as_ref()
-                                    .expect("inbound policy owns a rejection lane"),
+                                &rejection_lane,
                                 source,
                                 message.transaction_id.clone(),
                                 &self.inbound_stats,
@@ -323,9 +324,8 @@ where
                         }
                     };
 
-                    if let Some(policy) = inbound_policy.as_ref() {
-                        let admission = catch_unwind(AssertUnwindSafe(|| policy.admit(source)));
-                        let admission = match admission {
+                    let admission =
+                        match catch_unwind(AssertUnwindSafe(|| self.policy.admit(source))) {
                             Ok(admission) => admission,
                             Err(payload) => {
                                 drop(permit);
@@ -333,37 +333,34 @@ where
                                 resume_unwind(payload);
                             }
                         };
-                        if let Err(denial) = admission {
-                            drop(permit);
-                            match denial {
-                                DhtInboundRateLimitDenial::PerIp => {
-                                    self.inbound_stats.record_denied_per_ip();
-                                }
-                                DhtInboundRateLimitDenial::Global => {
-                                    self.inbound_stats.record_denied_global();
-                                }
+                    if let Err(denial) = admission {
+                        drop(permit);
+                        match denial {
+                            DhtInboundRateLimitDenial::PerIp => {
+                                self.inbound_stats.record_denied_per_ip();
                             }
-                            let outcome = queue_rejection(
-                                rejection_lane
-                                    .as_ref()
-                                    .expect("inbound policy owns a rejection lane"),
-                                source,
-                                message.transaction_id.clone(),
-                                &self.inbound_stats,
-                            );
-                            if matches!(outcome, QueueRejectionOutcome::WorkerClosed) {
-                                let joined = rejection_workers
-                                    .join_next()
-                                    .await
-                                    .expect("closed rejection queue retains its worker result");
-                                return self
-                                    .finish_rejection_worker(&mut rejection_workers, joined)
-                                    .await;
+                            DhtInboundRateLimitDenial::Global => {
+                                self.inbound_stats.record_denied_global();
                             }
-                            continue;
                         }
-                        self.inbound_stats.record_admitted();
+                        let outcome = queue_rejection(
+                            &rejection_lane,
+                            source,
+                            message.transaction_id.clone(),
+                            &self.inbound_stats,
+                        );
+                        if matches!(outcome, QueueRejectionOutcome::WorkerClosed) {
+                            let joined = rejection_workers
+                                .join_next()
+                                .await
+                                .expect("closed rejection queue retains its worker result");
+                            return self
+                                .finish_rejection_worker(&mut rejection_workers, joined)
+                                .await;
+                        }
+                        continue;
                     }
+                    self.inbound_stats.record_admitted();
 
                     let dispatcher = Arc::clone(&self.dispatcher);
                     let mut sender = match catch_unwind(AssertUnwindSafe(|| self.sender.clone())) {
@@ -493,7 +490,6 @@ mod tests {
 
     struct ChannelReceiver {
         datagrams: mpsc::UnboundedReceiver<Result<Datagram, TestReceiveError>>,
-        received: mpsc::UnboundedSender<()>,
     }
 
     impl DatagramReceiver for ChannelReceiver {
@@ -511,7 +507,6 @@ mod tests {
                     .await
                     .ok_or(TestReceiveError("input closed"))??;
                 buffer[..datagram.wire.len()].copy_from_slice(&datagram.wire);
-                let _ = self.received.send(());
                 Ok(ReceivedDatagram {
                     length: datagram.wire.len(),
                     source: datagram.source,
@@ -522,17 +517,13 @@ mod tests {
 
     fn channel_receiver() -> (
         mpsc::UnboundedSender<Result<Datagram, TestReceiveError>>,
-        mpsc::UnboundedReceiver<()>,
         ChannelReceiver,
     ) {
         let (datagram_tx, datagram_rx) = mpsc::unbounded_channel();
-        let (received_tx, received_rx) = mpsc::unbounded_channel();
         (
             datagram_tx,
-            received_rx,
             ChannelReceiver {
                 datagrams: datagram_rx,
-                received: received_tx,
             },
         )
     }
@@ -552,7 +543,6 @@ mod tests {
     struct SendState {
         actions: Mutex<VecDeque<SendAction>>,
         started: mpsc::UnboundedSender<usize>,
-        finished: mpsc::UnboundedSender<usize>,
         calls: AtomicUsize,
         records: Mutex<Vec<(SocketAddr, Vec<u8>)>>,
     }
@@ -563,23 +553,16 @@ mod tests {
     impl ScriptedSender {
         fn new(
             actions: impl IntoIterator<Item = SendAction>,
-        ) -> (
-            Self,
-            mpsc::UnboundedReceiver<usize>,
-            mpsc::UnboundedReceiver<usize>,
-        ) {
+        ) -> (Self, mpsc::UnboundedReceiver<usize>) {
             let (started_tx, started_rx) = mpsc::unbounded_channel();
-            let (finished_tx, finished_rx) = mpsc::unbounded_channel();
             (
                 Self(Arc::new(SendState {
                     actions: Mutex::new(actions.into_iter().collect()),
                     started: started_tx,
-                    finished: finished_tx,
                     calls: AtomicUsize::new(0),
                     records: Mutex::new(Vec::new()),
                 })),
                 started_rx,
-                finished_rx,
             )
         }
 
@@ -618,9 +601,8 @@ mod tests {
                 .pop_front()
                 .unwrap_or(SendAction::Return(Ok(())));
             let _ = self.0.started.send(call);
-            let finished = self.0.finished.clone();
             Box::pin(async move {
-                let result = match action {
+                match action {
                     SendAction::Wait { release, dropped } => {
                         let _drop_flag = DropFlag(dropped);
                         release.await.expect("scripted release remains live")
@@ -631,9 +613,7 @@ mod tests {
                     }
                     SendAction::Return(result) => result,
                     SendAction::Panic(payload) => panic_any(payload),
-                };
-                let _ = finished.send(call);
-                result
+                }
             })
         }
     }
@@ -726,14 +706,14 @@ mod tests {
     #[tokio::test]
     async fn inbound_policy_denials_are_typed_and_evaluated_in_receive_order() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let policy = ScriptedPolicy::new([
             Err(DhtInboundRateLimitDenial::PerIp),
             Err(DhtInboundRateLimitDenial::Global),
             Ok(()),
         ]);
         let policy_observer = policy.clone();
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Return(Ok(())),
             SendAction::Return(Ok(())),
             SendAction::Return(Ok(())),
@@ -790,12 +770,12 @@ mod tests {
     #[tokio::test]
     async fn capacity_denial_precedes_policy_and_preserves_its_next_admission() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let policy = ScriptedPolicy::new([Ok(()), Ok(())]);
         let policy_observer = policy.clone();
         let (release_tx, release_rx) = oneshot::channel();
         let blocked_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Wait {
                 release: release_rx,
                 dropped: Arc::clone(&blocked_dropped),
@@ -809,7 +789,7 @@ mod tests {
         let responder =
             DhtResponder::with_token_secret(TestTable::new(), *b"0123456789abcdefghij", 10);
         let dispatcher = DhtDispatcher::from_responder(responder).with_discovery(discovery.clone());
-        let mut supervisor = DhtConcurrentSupervisor::with_inbound_policy(
+        let mut supervisor = DhtConcurrentSupervisor::new(
             receiver,
             registry,
             sender,
@@ -886,10 +866,10 @@ mod tests {
     #[tokio::test]
     async fn rate_denied_announce_sends_exact_go_201_without_mutation() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let source: SocketAddr = "203.0.113.9:6999".parse().unwrap();
         let policy = ScriptedPolicy::new([Err(DhtInboundRateLimitDenial::PerIp)]);
-        let (sender, mut started, _finished) = ScriptedSender::new([SendAction::Return(Ok(()))]);
+        let (sender, mut started) = ScriptedSender::new([SendAction::Return(Ok(()))]);
         let sender_observer = sender.clone();
         let table = TestTable::new();
         let batch_calls = Arc::clone(&table.batch_calls);
@@ -941,10 +921,10 @@ mod tests {
             .unwrap();
         let transaction_id = *registered.transaction_id().as_bytes();
         let pending_query = registered.mark_sent();
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let policy = ScriptedPolicy::new([Err(DhtInboundRateLimitDenial::PerIp), Ok(())]);
         let rejection_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Pending {
                 dropped: Arc::clone(&rejection_dropped),
             },
@@ -993,13 +973,13 @@ mod tests {
     #[tokio::test]
     async fn bound_one_rejection_lane_drops_newest_then_recovers_with_exact_counters() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let policy = ScriptedPolicy::new([Ok(())]);
         let policy_observer = policy.clone();
         let admitted_dropped = Arc::new(AtomicBool::new(false));
         let rejection_dropped = Arc::new(AtomicBool::new(false));
         let (rejection_release_tx, rejection_release_rx) = oneshot::channel();
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Pending {
                 dropped: Arc::clone(&admitted_dropped),
             },
@@ -1065,10 +1045,10 @@ mod tests {
     #[tokio::test]
     async fn rejection_send_failure_is_terminal_and_drains_admitted_sibling() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let policy = ScriptedPolicy::new([Ok(()), Err(DhtInboundRateLimitDenial::PerIp)]);
         let admitted_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Pending {
                 dropped: Arc::clone(&admitted_dropped),
             },
@@ -1111,10 +1091,10 @@ mod tests {
     #[tokio::test]
     async fn rejection_sender_panic_preserves_payload_and_drains_admitted_sibling() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let policy = ScriptedPolicy::new([Ok(()), Err(DhtInboundRateLimitDenial::Global)]);
         let admitted_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Pending {
                 dropped: Arc::clone(&admitted_dropped),
             },
@@ -1154,9 +1134,9 @@ mod tests {
             .unwrap();
         let transaction_id = *registered.transaction_id().as_bytes();
         let pending_query = registered.mark_sent();
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let send_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([SendAction::Pending {
+        let (sender, mut started) = ScriptedSender::new([SendAction::Pending {
             dropped: Arc::clone(&send_dropped),
         }]);
         let mut supervisor = supervisor(receiver, registry, sender, TestTable::new(), 1);
@@ -1192,21 +1172,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capacity_drops_newest_before_mutation_then_allows_later_query() {
+    async fn capacity_refuses_newest_before_mutation_then_allows_later_query() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, mut received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let (release_tx, release_rx) = oneshot::channel();
         let first_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, mut finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Wait {
                 release: release_rx,
                 dropped: Arc::clone(&first_dropped),
             },
             SendAction::Return(Ok(())),
+            SendAction::Return(Ok(())),
         ]);
+        let sender_observer = sender.clone();
         let table = TestTable::new();
         let batch_calls = Arc::clone(&table.batch_calls);
         let mut supervisor = supervisor(receiver, registry, sender, table, 1);
+        let handler_permits = Arc::clone(&supervisor.handler_permits);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
             supervisor
@@ -1221,19 +1204,14 @@ mod tests {
         assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
 
         feed(&input, QUERY_SOURCE, announce_query(b"A2"));
-        received.recv().await.unwrap();
-        received.recv().await.unwrap();
-        tokio::task::yield_now().await;
+        assert_eq!(started.recv().await, Some(2));
+        assert_rejection_for_tid(&sender_observer.records(), b"A2");
         assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            started.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
 
         release_tx.send(Ok(())).unwrap();
-        assert_eq!(finished.recv().await, Some(1));
+        wait_for_permit(&handler_permits).await;
         feed(&input, QUERY_SOURCE, announce_query(b"A3"));
-        assert_eq!(started.recv().await, Some(2));
+        assert_eq!(started.recv().await, Some(3));
         assert_eq!(batch_calls.load(Ordering::SeqCst), 2);
 
         shutdown_tx.send(()).unwrap();
@@ -1247,9 +1225,9 @@ mod tests {
     #[tokio::test]
     async fn send_failure_aborts_and_drains_blocked_sibling() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let sibling_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([
+        let (sender, mut started) = ScriptedSender::new([
             SendAction::Pending {
                 dropped: Arc::clone(&sibling_dropped),
             },
@@ -1278,9 +1256,8 @@ mod tests {
     #[tokio::test]
     async fn handler_panic_resumes_the_original_payload_after_cleanup() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
-        let (sender, _started, _finished) =
-            ScriptedSender::new([SendAction::Panic("exact handler panic")]);
+        let (input, receiver) = channel_receiver();
+        let (sender, _started) = ScriptedSender::new([SendAction::Panic("exact handler panic")]);
         let mut supervisor = supervisor(receiver, registry, sender, TestTable::new(), 1);
         let task = tokio::spawn(async move { supervisor.run(pending()).await });
 
@@ -1297,9 +1274,9 @@ mod tests {
     #[tokio::test]
     async fn shutdown_aborts_and_fully_drains_blocked_handler() {
         let registry = TransactionRegistry::new(TestIssuer(1));
-        let (input, _received, receiver) = channel_receiver();
+        let (input, receiver) = channel_receiver();
         let handler_dropped = Arc::new(AtomicBool::new(false));
-        let (sender, mut started, _finished) = ScriptedSender::new([SendAction::Pending {
+        let (sender, mut started) = ScriptedSender::new([SendAction::Pending {
             dropped: Arc::clone(&handler_dropped),
         }]);
         let mut supervisor = supervisor(receiver, registry, sender, TestTable::new(), 1);
@@ -1332,7 +1309,7 @@ mod tests {
         max_outstanding_rejections: usize,
     ) -> DhtConcurrentSupervisor<ChannelReceiver, ScriptedSender, TestIssuer, TestTable> {
         let responder = DhtResponder::with_token_secret(table, *b"0123456789abcdefghij", 10);
-        DhtConcurrentSupervisor::with_inbound_policy(
+        DhtConcurrentSupervisor::new(
             receiver,
             registry,
             sender,
@@ -1398,13 +1375,15 @@ mod tests {
         table: TestTable,
         max_inflight_queries: usize,
     ) -> DhtConcurrentSupervisor<ChannelReceiver, ScriptedSender, TestIssuer, TestTable> {
-        let responder = DhtResponder::with_token_secret(table, *b"0123456789abcdefghij", 10);
-        DhtConcurrentSupervisor::from_dispatcher(
+        let admit_all = ScriptedPolicy::new(std::iter::repeat_n(Ok(()), 16));
+        supervisor_with_policy(
             receiver,
             registry,
             sender,
-            DhtDispatcher::from_responder(responder),
-            NonZeroUsize::new(max_inflight_queries).unwrap(),
+            table,
+            admit_all,
+            max_inflight_queries,
+            1,
         )
     }
 
