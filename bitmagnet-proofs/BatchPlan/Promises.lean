@@ -33,8 +33,8 @@ exactly one array. So what holds for every array here holds for every hash, and 
 theorem each_hash_has_its_bytes : Function.Bijective hashOf :=
   ⟨fun _ _ => hashOf_injective, fun h => ⟨rawOf h, hashOf_rawOf h⟩⟩
 
-/-- The code compares two hashes as PostgreSQL's documentation describes it for `bytea`: the first byte that
-differs decides, and a byte is a number from 0 to 255. -/
+/-- How the code compares two hashes: the first byte that differs decides, and a byte is a number from 0 to 255.
+That PostgreSQL does the same is not proven, `tests/batch_selection_pg.rs` tests it. -/
 theorem the_first_different_byte_decides (a b : RawHash) :
     is_below a b ⦃ below => below = true ↔ ∃ i, ∃ hi : i < 20,
       (∀ j, ∀ hj : j < i, a.val[j]'(by simp; omega) = b.val[j]'(by simp; omega)) ∧
