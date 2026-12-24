@@ -92,7 +92,7 @@ fn history(g: &mut Source) -> History {
             .draw(&gens::vec(gens::int(0..=ITEMS - 1)).len(0..=2))
             .into_iter()
             .collect(),
-        moves: g.draw(&moves.len(5..=50)),
+        moves: g.draw(&moves.clone().len(5..=50)),
     };
     if g.bool_with(0.8) {
         let trigger = g.draw(&gens::int(0..=TRIGGERS.len() - 1));
@@ -170,6 +170,19 @@ impl Question {
             (_, How::Otherwise) => ("wrote", json!([stage, "Unheard"])),
             (_, _) => ("wrote", json!([stage, "Saved"])),
         }
+    }
+}
+
+impl Crawler {
+    /// How many torrents SaveTorrent has taken, and has not sent to the database yet.
+    fn torrents_in_a_batch_that_fills(&self) -> u64 {
+        let torrents = self.stats.persist_torrent.snapshot();
+        let being_saved = self.asks("SaveTorrent").as_array().unwrap().len() as u64;
+        torrents.dequeued
+            - torrents.projected_persisted
+            - torrents.writer_rejected_projected
+            - torrents.writer_outcome_unknown_projected
+            - being_saved
     }
 }
 
@@ -282,9 +295,8 @@ impl Run {
                     questions.iter().any(|q| !q.is_for_the_database()),
                     "a stop while a node or a peer is asked",
                 );
-                let torrents = self.crawler.stats.persist_torrent.snapshot();
                 self.note(
-                    torrents.dequeued > torrents.planner_inputs,
+                    self.crawler.torrents_in_a_batch_that_fills() > 0,
                     "a stop while a torrent waits for its timer",
                 );
                 self.note(trigger != 0, "a stop from inside");
