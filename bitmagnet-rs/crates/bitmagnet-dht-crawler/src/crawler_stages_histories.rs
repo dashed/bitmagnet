@@ -100,7 +100,8 @@ fn history(g: &mut Source) -> History {
         history.moves.push(Move::Stop(trigger));
         // What is still open then. The rest is up to `Run::finish`.
         history.moves.extend(g.draw(&moves.len(0..=6)));
-        if g.bool_with(0.4) {
+        // Most of them have ended before, so this is seldom as it is.
+        if g.bool_with(0.6) {
             history.moves.push(Move::Cut);
         }
     }
@@ -483,8 +484,9 @@ fn config(name: &str, histories: u64) -> Config {
 
 #[test]
 fn every_history_of_the_crawler_is_one_of_the_model() {
-    let histories = std::env::var("BITMAGNET_CRAWLER_HISTORIES")
-        .map_or(400, |number| number.parse().expect("a number of histories"));
+    let histories = std::env::var("BITMAGNET_CRAWLER_HISTORIES").map_or(1_000, |number| {
+        number.parse().expect("a number of histories")
+    });
     let models = Models::open();
     let report = check(
         &config("crawler_histories", histories),
