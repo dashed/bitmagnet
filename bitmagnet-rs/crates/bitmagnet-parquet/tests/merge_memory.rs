@@ -1,6 +1,7 @@
-//! `fold` and `merge-base` with the real DuckDB, in a container that may use little memory.
+//! `fold` and `merge-base` with the real DuckDB, in a container that may use little memory. And the
+//! search server, which reads with DuckDB.
 //!
-//! The image has the program with the `duckdb-sort` feature, which takes long to compile:
+//! The image has both programs with DuckDB, which takes long to compile:
 //!
 //! ```sh
 //! BITMAGNET_FILESEARCH_IMAGE=bitmagnet-filesearch:ci \
@@ -242,4 +243,77 @@ fn a_backlog_is_merged_in_little_memory() {
     assert!(merge("2g", &[]).status.success());
     assert_eq!(segments(), []);
     assert_eq!(found(&layout), expected);
+}
+
+fn output_of(command: &mut Command) -> Vec<u8> {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{command:?}: {output:?}");
+    output.stdout
+}
+
+fn docker(arguments: &[&str]) -> String {
+    let output = output_of(Command::new("docker").args(arguments));
+    String::from_utf8(output).unwrap().trim().to_owned()
+}
+
+/// A container that ends with this value.
+struct Container(String);
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        println!(
+            "{:?}",
+            Command::new("docker").args(["logs", &self.0]).output()
+        );
+        let _ = Command::new("docker")
+            .args(["rm", "--force", &self.0])
+            .output();
+    }
+}
+
+#[test]
+#[ignore = "requires docker and BITMAGNET_FILESEARCH_IMAGE, an image with bitmagnet-filesearch"]
+fn the_search_server_counts_the_files_of_a_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("tree"));
+    let base = files(&layout, Kind::Base, (0..10).map(|torrent| (torrent, 0)));
+    layout
+        .publish(Change::Rebuild { base, until: 100 })
+        .unwrap();
+
+    let image = std::env::var("BITMAGNET_FILESEARCH_IMAGE").expect("the name of an image");
+    let user = std::fs::metadata(layout.root()).unwrap();
+    let server = Container(docker(&[
+        "run",
+        "--detach",
+        "--publish=127.0.0.1::50052",
+        &format!("--user={}:{}", user.uid(), user.gid()),
+        &format!("--volume={}:/tree:ro", layout.root().display()),
+        "--env=BITMAGNET_PARQUET_ROOT=/tree",
+        &image,
+    ]));
+    let address = docker(&["port", &server.0, "50052/tcp"]);
+
+    // A message of gRPC is one byte for "not compressed", its length in four, and itself. This one
+    // has no field, so it asks for all files.
+    let request = dir.path().join("request");
+    std::fs::write(&request, [0; 5]).unwrap();
+    let ask = |method: &str| {
+        let service = format!("http://{address}/bitmagnet.v1.FileSearchService");
+        output_of(
+            Command::new("curl")
+                .args(["--silent", "--show-error", "--http2-prior-knowledge"])
+                .args(["--retry", "30", "--retry-delay", "1", "--retry-all-errors"])
+                .args(["--header", "content-type: application/grpc"])
+                .args(["--header", "te: trailers"])
+                .args(["--data-binary", &format!("@{}", request.display())])
+                .arg(format!("{service}/{method}")),
+        )
+    };
+    // The first field is the status, and 1 is "serving".
+    let health = ask("HealthCheck");
+    assert_eq!(health.get(5..7), Some(&[8, 1][..]), "{health:?}");
+    // The only field is the number of files: 800, in two bytes with 7 bits each.
+    assert_eq!(10 * FILES, 800);
+    assert_eq!(ask("CountFiles"), [0, 0, 0, 0, 3, 8, 0x80 | 32, 6]);
 }

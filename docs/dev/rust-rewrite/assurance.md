@@ -26,7 +26,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true](#program-end) | L1, L2, L3 | L4 | P1 |
-| DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | none | L3 | P0 |
+| DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | none | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
@@ -75,15 +75,15 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 
 The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/routing_tree.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-routing-tree/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `RoutingTree::new\(` only in `bitmagnet-dht/src/ktable_core.rs`, `bitmagnet-dht/src/node_table.rs`
+- **Choke points:** `RoutingTree::new\(` only in `bitmagnet-dht/src/routing_tree.rs`, `bitmagnet-dht/src/ktable_core.rs`, `bitmagnet-dht/src/node_table.rs`
 - **Ways around it:** none known
-- **Now:** none. Fixed cases, and recorded answers of Go.
+- **Now:** none. Theorems about the translated code, for every history, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They don't count until bugs that are planted in the Rust code have each broken one.
 - **Evidence:** none that gives a level
 - **Controls:** none yet
-- **Missing:** A statement of the rules apart from Go, and anything that holds for every history.
-- **Architecture:** A crate of its own without dependencies, with the few functions that the node table needs.
+- **Missing:** The planted bugs.
+- **Architecture:** Done: a crate of its own without dependencies. `bitmagnet-dht` only converts its type for an ID.
 - **Way to L5:** Aeneas translates the real code into Lean, and the theorems are about that translation: membership, counts, no panic, at most 160 levels, `closest`, and the rule of admission.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and eight planted bugs in the Rust code each break a proof.
 - **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38), [#101](https://github.com/dashed/bitmagnet/issues/101)
@@ -187,15 +187,17 @@ A batch of torrents is saved together with jobs that will read it, or not at all
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `INSERT INTO (public\.)?torrents\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`
-- **Ways around it:** The crawler inserts jobs with SQL of its own. If an equal job is waiting, the insert fails, and with it the whole batch.
-- **Now:** none.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Missing:** The fix, and a driver of the real writer.
-- **Architecture:** The crawler calls the queue's function for this, like everybody else, and its own `INSERT` goes away.
+- **Ways around it:** none known
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/crawler_save.spock`
+- **Evidence:** `model crawler_save::*`, `driver crawler_save::*`, `generated crawler_saves`, `generated crawler_rows`
+- **Controls:** in the same campaigns
+- **Bounds:** Two torrents and up to three batches in the model. The generated runs have batches of up to 180 torrents.
+- **Missing:** Nothing for level 3. A connection that is dead but not closed holds up a save, which no run tries.
+- **Architecture:** None.
 - **Way to L3:** Spock drives the real writer beside jobs that wait and run. Ephyra compares it with Go.
 - **Done when:** `INSERT INTO queue_jobs` is left in one file of the workspace, and the old writer is refused by the driver.
-- **Depends on:** queue-covers-change, [#39](https://github.com/dashed/bitmagnet/issues/39), [#89](https://github.com/dashed/bitmagnet/pull/89)
+- **Depends on:** queue-covers-change, [#39](https://github.com/dashed/bitmagnet/issues/39)
 
 ### crawler-metadata
 
@@ -256,10 +258,10 @@ Each job settles once, whoever fails, disconnects or dies, with Go beside it, th
 After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it.
 
 - **Owner:** `migrations/00038_ensure_process_torrent_jobs.sql`, `bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs`
-- **Programs:** `bitmagnet-processor`
+- **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
 - **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. The `process_torrent` worker calls it when it splits a job, and so do the batch job, and Go's crawler and importer when they save torrents. That every program does is `every-change-asks`.
+- **Now:** L1, L2, L3. The `process_torrent` worker calls it when it splits a job, and so do the batch job, Go's importer, and the crawlers of Go and Rust when they save torrents. That every program does is `every-change-asks`.
 - **Specification:** `docs/dev/rust-rewrite/spec/ensure_job.spock`, `bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean`
 - **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `theorem Bitmagnet.Queue.EnsureJob.*`, `generated ensure_job`
 - **Controls:** in the same campaigns
@@ -275,16 +277,16 @@ Every program that changes a torrent calls `ensure_process_torrent_jobs` in the 
 
 - **Owner:** `migrations/00038_ensure_process_torrent_jobs.sql`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-queue/src/producer_pg.rs`; `(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b` only in `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`
-- **Ways around it:** Rust's crawler inserts its jobs itself, until [#89](https://github.com/dashed/bitmagnet/pull/89). Go's blob migration and its `extfix` write `files_data` without a job, and both can change what the classifier sees: the one gives a torrent the list of files that stood only in `torrent_files`, the other fills in missing extensions. The switch to Rust ends both. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself.
-- **Now:** none. Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)). Only the Rust programs are searched for new writers. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them.
+- **Choke points:** `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-queue/src/producer_pg.rs`; `(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b` only in `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`
+- **Ways around it:** Go's blob migration and its `extfix` write `files_data` without a job, and both can change what the classifier sees: the one gives a torrent the list of files that stood only in `torrent_files`, the other fills in missing extensions. The switch to Rust ends both. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself.
+- **Now:** none. Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so does Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)). Only the Rust programs are searched for new writers. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them.
 - **Evidence:** none that gives a level
 - **Controls:** none yet
-- **Missing:** The change of Rust's crawler. Then roles that can't insert into `queue_jobs`: `ensure_process_torrent_jobs` runs with the rights of its caller, so that takes a function around it that runs with those of its owner, as the batch job has one.
+- **Missing:** Roles that can't insert into `queue_jobs`: `ensure_process_torrent_jobs` runs with the rights of its caller, so that takes a function around it that runs with those of its owner, as the batch job has one.
 - **Architecture:** Each writer calls the function in the transaction that makes its change, and none inserts jobs by itself.
 - **Way to L4:** A test for each writer that fails if the call is left out. Then rights in the database, so that there is no other way.
 - **Done when:** `INSERT INTO queue_jobs` is left in one file of the workspace, and each writer is refused if it leaves the call out.
-- **Depends on:** queue-covers-change, [#89](https://github.com/dashed/bitmagnet/pull/89)
+- **Depends on:** queue-covers-change
 
 ### worker-keeps-torrents
 
@@ -400,13 +402,13 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `\bpool\.begin(_with)?\(|transaction = self\.pool\.begin\(` only in `bitmagnet-content-search/src/pg.rs`, `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-graphql/src/schema/metrics.rs`, `bitmagnet-graphql/src/schema/queue_jobs.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/persist.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`
+- **Choke points:** `\bpool\.begin(_with)?\(|transaction = self\.pool\.begin\(` only in `bitmagnet-content-search/src/pg.rs`, `bitmagnet-dht-crawler/src/pg_save.rs`, `bitmagnet-graphql/src/schema/metrics.rs`, `bitmagnet-graphql/src/schema/queue_jobs.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/persist.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
-- **Evidence:** `model lost_replies::*`, `driver lost_replies::*`, `test worker_pg::lost_replies::*`
+- **Evidence:** `model lost_replies::*`, `driver lost_replies::*`, `test worker_pg::lost_replies::*`, `driver crawler_save::*`
 - **Controls:** in the same campaigns
-- **Bounds:** Up to three faults in a history of the worker. The crawler's writers are not driven.
+- **Bounds:** Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources is not driven.
 - **Missing:** The other writers.
 - **Architecture:** Each write goes through `BoundedTransaction`, whose commit has three answers and a time limit.
 - **Way to L4:** The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing.
@@ -626,10 +628,10 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 
 | Abstraction | Rules out | Now | Next |
 | --- | --- | --- | --- |
-| **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a statement that hangs, a limit that somebody forgot | In use for reads and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move. | The crawler's writers after [#89](https://github.com/dashed/bitmagnet/pull/89), then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
+| **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a statement that hangs, a limit that somebody forgot | In use for reads and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move. | The writers of the crawler that save sources, then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | Every writer moves to it, and roles lose the right to insert jobs in any other way. |
 | **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the shadow use it. The cleanup is a step of it. | The `process_torrent` worker moves to it, see [#53](https://github.com/dashed/bitmagnet/issues/53). |
-| **One stage of the crawler**<br>`bitmagnet-dht-crawler/src/stage.rs` | A hash lost without a trace, a stage that misses the stop, a limit that one stage counts differently | Get-peers, scrape, request-meta-info and save-source say only what they do with a hash and where the result goes. Triage shares the queue's end and the books, and has a loop of its own. Save-torrent is a copy. Found in:<br>`bitmagnet-dht-crawler/src/persist_torrent_worker.rs` | Save-torrent, after [#89](https://github.com/dashed/bitmagnet/pull/89). |
+| **One stage of the crawler**<br>`bitmagnet-dht-crawler/src/stage.rs` | A hash lost without a trace, a stage that misses the stop, a limit that one stage counts differently | Get-peers, scrape, request-meta-info and save-source say only what they do with a hash and where the result goes. Triage shares the queue's end and the books, and has a loop of its own. Save-torrent is a copy. Found in:<br>`bitmagnet-dht-crawler/src/persist_torrent_worker.rs` | Save-torrent. |
 | **A write for the version that was read**<br>`bitmagnet-blocking/src/versions.rs` | An old result over a new one, a deletion of what came back | The classifier's deletions use it. | The save of classifications, see [#85](https://github.com/dashed/bitmagnet/pull/85). |
 | **Proof that a file is on disk**<br>`bitmagnet-common/src/on_disk.rs` | A watermark or a manifest that names what a power cut can take back | The Parquet tool uses it for all files, and the search index for its watermark. The writer of the search index has an `OnDisk` of its own, for what Tantivy has written. | None. |
 | **The wait after a failure**<br>`bitmagnet-common/src/backoff.rs` | A loop without a pause, an overflow after many failures | One function for the followers of the search index and of Parquet, and for the check of the TMDB key. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves. Found in:<br>`bitmagnet-queue/src/backoff.rs`<br>`bitmagnet-tmdb/src/transport.rs` | A proof for every interval and every number of failures. |

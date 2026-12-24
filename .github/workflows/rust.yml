@@ -383,6 +383,13 @@ jobs:
           tags: bitmagnet-filesearch:ci
           cache-from: type=gha,scope=filesearch
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=filesearch' || '' }}
+      - name: Start each program of the image
+        run: |
+          for program in bitmagnet-filesearch bitmagnet-parquet bitmagnet-parity; do
+            docker run --rm --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges --entrypoint "/usr/local/bin/$program" \
+              bitmagnet-filesearch:ci --help | grep -F "Usage: $program"
+          done
       # Only this image has a bitmagnet-parquet that merges with DuckDB.
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: arduino/setup-protoc@v3
@@ -394,7 +401,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - name: Start the record of what runs
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      - name: Fold and merge segments in small containers
+      - name: Fold and merge segments in small containers, and ask the search server
         env:
           RUSTUP_TOOLCHAIN: "1.99.1"
           BITMAGNET_FILESEARCH_IMAGE: bitmagnet-filesearch:ci
@@ -980,6 +987,7 @@ jobs:
       BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PARQUET_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
@@ -1276,6 +1284,14 @@ jobs:
           cargo test -p bitmagnet-processor --test batch_cleanup_pg -- --ignored
           cargo test --no-fail-fast -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded -- --include-ignored --test-threads=1
           exit "${failed:-0}"
+      - name: Save batches with the Rust crawler, and compare their rows with those of Go's
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/crawlerrows" ./internal/dhtcrawler)
+          BITMAGNET_CRAWLER_ROWS_GO="$RUNNER_TEMP/crawlerrows" \
+            cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored --test-threads=1
       - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         env:
@@ -1292,6 +1308,7 @@ jobs:
           BITMAGNET_CLEANUP_ORACLE="$RUNNER_TEMP/cleanuporacle" \
             cargo test -p bitmagnet-live-parity --test cleanup_parity -- --ignored --nocapture
       - name: Send generated requests to the Torznab feeds of Go and Rust, and compare the answers
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         env:
           CGO_ENABLED: "0"
         run: |

@@ -831,9 +831,12 @@ test frame {
     disabled_every = 8;
 }
 
+// It looks for new states. In 75 runs it never took `dropped_work_goes`. The runs above have to take every
+// step.
 test frame_to_every_corner {
     ..frame;
     strategy = coverage;
+    coverage = partial;
     seeds = 50;
 }
 

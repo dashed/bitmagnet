@@ -80,6 +80,27 @@ model ensure_job::bug_no_lock_on_the_job_that_waits                       invari
 model ensure_job::bug_the_own_job_is_not_marked_first                     invariant State::every_change_is_read
 model ensure_job::bug_no_fixed_order                                      invariant State::no_deadlock
 
+model crawler_save::crawler_save                                         ok
+model crawler_save::a_batch_that_keeps_failing                           ok
+model crawler_save::everything_is_read_once_the_crawlers_stop            ok
+model crawler_save::beside_workers_that_look_again                       ok
+model crawler_save::a_job_for_each_torrent                               ok
+model crawler_save::as_before                                            invariant State::no_batch_is_lost_for_nothing
+model crawler_save::as_before_keeps_the_other_rules                      ok
+model crawler_save::bug_an_active_job_is_enough                          invariant State::every_change_is_read
+model crawler_save::bug_an_active_job_is_enough_beside_a_last_look       invariant State::every_change_is_read
+model crawler_save::a_job_after_the_commit                               ok
+model crawler_save::bug_a_job_after_the_commit                           invariant State::every_change_is_read
+model crawler_save::bug_a_job_after_the_commit_beside_go                 invariant State::every_change_is_read
+model crawler_save::bug_saves_nothing                                    invariant State::no_batch_is_lost_for_nothing
+model crawler_save::bug_takes_silence_for_success                        invariant State::answers_are_true
+model crawler_save::bug_takes_silence_for_failure                        invariant State::answers_are_true
+model crawler_save::bug_forgets_that_it_heard_nothing                    invariant State::answers_are_true
+model crawler_save::bug_gives_up_at_once                                 invariant State::no_batch_is_lost_for_nothing
+model crawler_save::driven                                               ok in only 1 states
+model crawler_save::driven_as_before                                     ok in only 1 states
+model crawler_save::driven_with_several_jobs                             ok in only 1 states
+
 model crawler_stages::room_for_one                               ok
 model crawler_stages::room_for_two                               ok
 model crawler_stages::one_move_at_a_time                         ok
@@ -401,6 +422,14 @@ driver batch_queue::bug_skips_running             diverges
 driver batch_queue::bug_resets_active             refused_enabled
 driver batch_queue::bug_queues_nothing            diverges
 
+driver crawler_save::real_crawler                              ok in 60 runs
+driver crawler_save::real_crawler_with_several_jobs            ok in 20 runs
+driver crawler_save::the_crawler_as_before                     ok in 60 runs
+driver crawler_save::bug_real_crawler_fails_the_batch          diverges
+driver crawler_save::bug_real_crawler_saves_nothing            diverges
+driver crawler_save::bug_real_crawler_takes_silence_for_success  diverges
+driver crawler_save::bug_real_crawler_takes_success_for_silence  diverges
+
 driver crawler_stages::real_crawler                                     ok in 60 runs
 driver crawler_stages::real_crawler_with_room_for_two                   ok in 60 runs
 driver crawler_stages::busy_crawler                                     ok in 60 runs
@@ -578,6 +607,8 @@ trace sole_settlement/generated_beside_go-left-to-go::generated              div
 # Ephyra, against the real code
 generated worker_loop             passed 60 tests
 generated deletes                 passed 80 tests
+generated crawler_saves           passed 60 tests
+generated crawler_rows            passed 200 tests
 generated job_parity              passed 1500 tests
 generated cleanup_parity          passed 600 tests
 generated feed_parity             passed 5000 tests
@@ -791,3 +822,23 @@ theorem Bitmagnet.Queue.EnsureJob.without_the_lock_until_the_end_a_change_is_los
 generated batch_planner  passed 10000 tests
 generated batch_runs     passed 10000 tests
 generated ensure_job     passed 3000 tests
+
+[proofs]
+
+tool lean  4.36.0
+
+# Each promise of bitmagnet-proofs, whose theorems are about Rust code that Aeneas translated.
+proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.branch_counts_are_true       Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.bucket_counts_are_true       Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.closest_is_distinct_members  Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.closest_is_the_first         Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.contains_is_membership       Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.count_is_true                Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.drop_removes_exactly         Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.each_id_has_its_bytes        Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.every_history                Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
