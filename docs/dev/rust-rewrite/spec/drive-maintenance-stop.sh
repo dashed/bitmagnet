@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Takes the steps `spock test` picks from maintenance_stop.spock with the real supervisor of the
+# crawler's maintenance. Its nine children do what a step says.
+#
+#   drive-maintenance-stop.sh [bug=NAME]    # breaks it on purpose. The tests at the end of the spec
+#                                           # have the names.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../../../../bitmagnet-rs"
+
+# Cargo builds what has changed, so this is never an old supervisor.
+driver="$(cargo test -p bitmagnet-dht --lib --no-run \
+  --message-format=json-render-diagnostics |
+  jq -er 'select(.target.name == "bitmagnet_dht") | .executable // empty')"
+
+# The test harness prints to stdout too, which spock reads.
+exec 3>&1 1>&2
+SPOCK_DRIVE_REPLIES=/dev/fd/3 SPOCK_DRIVE_MAINTENANCE_STOP="$*" \
+  exec "$driver" --exact dht_crawler_maintenance_supervisor::drive::drive --nocapture

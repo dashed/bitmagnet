@@ -14,15 +14,11 @@ use std::net::SocketAddrV4;
 use std::num::NonZeroUsize;
 
 use bitmagnet_dht::{
-    dht_info_hash_triage_channel, DhtBootstrapPingProducerExit, DhtCrawlerMaintenanceConfig,
-    DhtCrawlerMaintenanceConfigError, DhtCrawlerMaintenanceStatsHandle,
-    DhtCrawlerMaintenanceSupervisor, DhtCrawlerMaintenanceSupervisorExit,
-    DhtCrawlerMaintenanceWithConfigError, DhtDiscoveredNodeFindWorkerExit,
-    DhtDiscoveredNodePingWorkerExit, DhtDiscoveredNodeSchedulerExit, DhtInboundStats,
-    DhtOldestNodeFindProducerExit, DhtOldestNodePingProducerExit, DhtRuntime, DhtRuntimeConfig,
-    DhtRuntimeConfigError, DhtRuntimeExit, DhtRuntimeHealthHandle, DhtRuntimeHealthStatus,
-    DhtRuntimeStartError, DhtSampleInfoHashesProducerExit, DhtSampleInfoHashesWorkerExit,
-    DHT_CHANNEL_MAX_CAPACITY,
+    dht_info_hash_triage_channel, DhtCrawlerMaintenanceConfig, DhtCrawlerMaintenanceConfigError,
+    DhtCrawlerMaintenanceStatsHandle, DhtCrawlerMaintenanceSupervisor,
+    DhtCrawlerMaintenanceSupervisorExit, DhtCrawlerMaintenanceWithConfigError, DhtInboundStats,
+    DhtRuntime, DhtRuntimeConfig, DhtRuntimeConfigError, DhtRuntimeExit, DhtRuntimeHealthHandle,
+    DhtRuntimeHealthStatus, DhtRuntimeStartError, DHT_CHANNEL_MAX_CAPACITY,
 };
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
@@ -154,51 +150,14 @@ pub struct DhtCrawlerObserveOnlyExit {
 impl DhtCrawlerObserveOnlyExit {
     /// Whether an external request produced the complete canonical drain.
     ///
-    /// The outer maintenance `Shutdown` classification is insufficient by
-    /// itself because it deliberately retains any child result already ready
-    /// at that boundary. Every nested result is therefore checked explicitly.
+    /// The maintenance itself says whether one of its children had ended before
+    /// the request, which its outer `Shutdown` classification does not show.
     #[must_use]
     pub fn is_clean_external_shutdown(&self) -> bool {
         self.first_trigger == DhtCrawlerObserveOnlyTrigger::External
-            && maintenance_shutdown_is_clean(&self.maintenance)
+            && matches!(&self.maintenance, Ok(exit) if exit.is_clean_shutdown())
             && self.observation == DhtInfoHashObservationWorkerExit::InputClosed
             && matches!(&self.runtime, Ok(DhtRuntimeExit::Shutdown))
-    }
-}
-
-pub(crate) fn maintenance_shutdown_is_clean(
-    result: &Result<DhtCrawlerMaintenanceSupervisorExit, JoinError>,
-) -> bool {
-    match result {
-        Ok(DhtCrawlerMaintenanceSupervisorExit::ShutdownBeforeStart) => true,
-        Ok(DhtCrawlerMaintenanceSupervisorExit::Shutdown { children }) => {
-            matches!(
-                children.scheduler,
-                DhtDiscoveredNodeSchedulerExit::Shutdown { .. }
-            ) && matches!(
-                children.ping,
-                DhtDiscoveredNodePingWorkerExit::Shutdown { .. }
-            ) && matches!(
-                children.find_node,
-                DhtDiscoveredNodeFindWorkerExit::Shutdown { .. }
-            ) && matches!(
-                children.sample_infohashes_worker,
-                DhtSampleInfoHashesWorkerExit::Shutdown { .. }
-            ) && matches!(
-                children.oldest_find,
-                DhtOldestNodeFindProducerExit::Shutdown { .. }
-            ) && matches!(
-                children.oldest_ping,
-                DhtOldestNodePingProducerExit::Shutdown { .. }
-            ) && matches!(
-                children.bootstrap_ping,
-                DhtBootstrapPingProducerExit::Shutdown { .. }
-            ) && matches!(
-                children.sample_infohashes_producer,
-                DhtSampleInfoHashesProducerExit::Shutdown { .. }
-            ) && matches!(&children.target, Ok(()))
-        }
-        Ok(DhtCrawlerMaintenanceSupervisorExit::Failed { .. }) | Err(_) => false,
     }
 }
 
@@ -596,8 +555,8 @@ mod tests {
     use std::time::Duration;
 
     use bitmagnet_dht::{
-        DhtBootstrapPingProducerConfig, DhtCrawlerMaintenanceSupervisorExit, DhtRuntimeConfig,
-        DhtRuntimeExit,
+        DhtBootstrapPingProducerConfig, DhtCrawlerMaintenanceChild,
+        DhtCrawlerMaintenanceSupervisorExit, DhtRuntimeConfig, DhtRuntimeExit,
     };
     use tokio::net::UdpSocket;
     use tokio::time::timeout;
@@ -789,10 +748,12 @@ mod tests {
         else {
             unreachable!("ready external shutdown retains child evidence")
         };
-        children.scheduler = DhtDiscoveredNodeSchedulerExit::InputClosed;
+        children
+            .ended_early
+            .push(DhtCrawlerMaintenanceChild::Scheduler);
         assert!(
             !exit.is_clean_external_shutdown(),
-            "an outer shutdown must not hide a non-shutdown child exit"
+            "an outer shutdown must not hide a child that ended by itself"
         );
 
         let stopped = observability.snapshot();
