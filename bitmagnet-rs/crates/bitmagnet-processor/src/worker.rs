@@ -312,6 +312,7 @@ impl JobNotes {
             claimed: OnceLock::new(),
             refused: OnceLock::new(),
             carved: OnceLock::new(),
+            put_back: OnceLock::new(),
         })
     }
 }
