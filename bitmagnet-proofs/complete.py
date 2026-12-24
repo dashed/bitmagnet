@@ -5,7 +5,8 @@
     complete.py controls                            plants one thing of each kind, and has to find it
 
 Aeneas writes above each definition where its source begins, so each `fn` in the crate has to be there with
-its line. What a macro makes is not seen, and neither is what only tests are built with.
+its line. What a macro or a `derive` makes has no `fn` in the source, so it is not seen, and neither is what
+only tests are built with.
 """
 
 import re
