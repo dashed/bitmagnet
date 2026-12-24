@@ -714,10 +714,19 @@ async fn a_deletion_is_not_covered_and_a_skipped_one_is_refused() {
             let mut stage = Stage::set(&run, pool, torrents(), vec![]).await;
             stage.enqueue(job).await;
             if !deletes {
-                // A trigger that returns no row drops the statement's effect.
-                stage
-                    .fault("BEFORE DELETE", "torrents", "true", "RETURN NULL;")
-                    .await;
+                // The worker looks whether the torrent is gone, so it comes back as that commits.
+                let back = "INSERT INTO torrents (info_hash, name, size, private, files_status, \
+                            created_at, updated_at) VALUES (OLD.info_hash, OLD.name, OLD.size, \
+                            OLD.private, OLD.files_status, OLD.created_at, OLD.updated_at);";
+                stage.fault("AFTER DELETE", "torrents", "true", back).await;
+                stage.worker = tmdb_worker_blocking_with(
+                    &stage.worker_pool,
+                    &FakeTmdb::new(vec![]),
+                    1,
+                    sole_config(),
+                    None,
+                    Arc::new(deletes::Blocked::default()),
+                );
                 stage.poll().await.0.expect("the worker sees no error");
                 stage.repair().await;
                 let run = stage.end().await;

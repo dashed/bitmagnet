@@ -1648,7 +1648,7 @@ mod tests {
     impl BlockingManager for UnusedBlocker {
         fn block<'a>(
             &'a self,
-            _info_hashes: &'a [String],
+            _targets: &'a [crate::DeleteTarget],
         ) -> futures::future::BoxFuture<'a, Result<(), crate::BoxError>> {
             panic!("no job here reaches the writer")
         }

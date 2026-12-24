@@ -13,7 +13,8 @@
 //! in-memory state, but this is not a claim that the server could not have
 //! committed.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -29,6 +30,9 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 mod pg;
+mod versions;
+
+pub use versions::{delete_unchanged, input_versions, still_there, DeleteTarget, InputVersion};
 
 /// Validate one persisted Go-production `blocked_torrents` stable Bloom filter.
 ///
@@ -91,7 +95,10 @@ impl BlockingError {
 pub enum BlockingStoreOp {
     /// Beginning or committing the transaction.
     Transaction,
-    /// `DELETE FROM torrents`, including its `deleted_torrents` audit trigger.
+    /// `DELETE FROM torrents`, including its `deleted_torrents` audit trigger,
+    /// and for a classified torrent the row locks before it, which need
+    /// `UPDATE` on at least one column of `torrents`, `torrent_hints` and
+    /// `torrent_contents`.
     DeleteTorrents,
     /// Locking, reading, or rewriting the `blocked_torrents` filter: its
     /// `bloom_filters` row and its large object.
@@ -120,7 +127,8 @@ pub enum BlockingFinalizeOutcome {
     NothingPending,
     /// One non-empty atomic store commit succeeded.
     Flushed {
-        /// Number of unique hashes in the committed in-memory buffer.
+        /// Number of unique hashes in the committed in-memory buffer,
+        /// including those of torrents that it left alone.
         unique_hash_count: usize,
     },
 }
@@ -145,15 +153,28 @@ struct CommittedFilter {
     flushed_at: Instant,
 }
 
+/// What the next flush may do with the torrent that has a waiting hash by then.
+#[derive(Debug, PartialEq, Eq)]
+enum Waiting {
+    /// Delete it whatever it is: someone asked for the hash to be blocked.
+    Blocked,
+    /// Delete it only if it is still this version, which was classified.
+    Classified(InputVersion),
+}
+
 /// Atomic store boundary for delete, load/create, mutation, persistence, and
 /// commit. `Ok` may be returned only after the store observes a successful
 /// commit. Error, cancellation, or an ambiguous commit outcome never permits
 /// the manager to publish new in-memory state.
 #[async_trait]
 trait AtomicBlockingStore: Send {
+    /// Deletes the torrents of `blocked` and those of `classified` that are
+    /// still the version named there, and adds to the filter every hash whose
+    /// torrent is gone.
     async fn commit(
         &mut self,
         blocked: &[InfoHash],
+        classified: &[DeleteTarget],
         decrement_starts: &mut (dyn DecrementStartSource + Send),
     ) -> Result<CommittedFilter, BoxError>;
 }
@@ -183,7 +204,7 @@ impl BlockingClock for SystemBlockingClock {
 struct Inner {
     store: Box<dyn AtomicBlockingStore>,
     clock: Arc<dyn BlockingClock>,
-    buffer: HashSet<InfoHash>,
+    buffer: HashMap<InfoHash, Waiting>,
     filter: Option<StableBloomFilter>,
     last_flushed_at: Option<Instant>,
     decrement_starts: Box<dyn DecrementStartSource + Send>,
@@ -229,7 +250,7 @@ impl BlockingManager {
             inner: Arc::new(Mutex::new(Inner {
                 store: Box::new(pg::PostgresAtomicBlockingStore::new(pool, clock.clone())),
                 clock,
-                buffer: HashSet::with_capacity(config.max_buffer_size.get()),
+                buffer: HashMap::with_capacity(config.max_buffer_size.get()),
                 filter: None,
                 last_flushed_at: None,
                 decrement_starts: Box::new(RandomDecrementStartSource::new()),
@@ -255,16 +276,46 @@ impl BlockingManager {
             .iter()
             .copied()
             .filter(|info_hash| {
-                !inner.buffer.contains(info_hash) && !filter.test(info_hash.as_slice())
+                !inner.buffer.contains_key(info_hash) && !filter.test(info_hash.as_slice())
             })
             .collect())
     }
 
     /// Buffer hashes and optionally force their atomic persistence.
+    ///
+    /// The flush deletes whatever torrents have these hashes by then. To delete
+    /// torrents for what they were when they were read, use [`Self::delete`].
     pub async fn block(&self, info_hashes: &[InfoHash], flush: bool) -> Result<(), BlockingError> {
         let mut inner = self.inner.lock().await;
-        inner.buffer.extend(info_hashes.iter().copied());
+        inner
+            .buffer
+            .extend(info_hashes.iter().map(|hash| (*hash, Waiting::Blocked)));
         if flush || should_flush(&inner, self.config) {
+            flush_locked(&mut inner).await?;
+        }
+        Ok(())
+    }
+
+    /// Buffer torrents to delete, and persist the buffer if that is due.
+    ///
+    /// The flush deletes and blocks each one only if it is still the version
+    /// that was classified. One that is gone by then is blocked. One that was
+    /// written since, or came back, is neither, and the manager forgets it: it
+    /// is up to whoever classifies it next.
+    pub async fn delete(&self, targets: &[DeleteTarget]) -> Result<(), BlockingError> {
+        let mut inner = self.inner.lock().await;
+        for DeleteTarget { info_hash, version } in targets {
+            let classified = Waiting::Classified(version.clone());
+            match inner.buffer.entry(*info_hash) {
+                Entry::Vacant(entry) => drop(entry.insert(classified)),
+                Entry::Occupied(mut entry) => {
+                    if let Waiting::Classified(_) = entry.get() {
+                        entry.insert(classified);
+                    }
+                }
+            }
+        }
+        if should_flush(&inner, self.config) {
             flush_locked(&mut inner).await?;
         }
         Ok(())
@@ -298,7 +349,7 @@ impl BlockingManager {
             inner: Arc::new(Mutex::new(Inner {
                 store,
                 clock,
-                buffer: HashSet::with_capacity(config.max_buffer_size.get()),
+                buffer: HashMap::with_capacity(config.max_buffer_size.get()),
                 filter: None,
                 last_flushed_at: None,
                 decrement_starts,
@@ -338,11 +389,20 @@ fn should_flush(inner: &Inner, config: BlockingConfig) -> bool {
 }
 
 async fn flush_locked(inner: &mut Inner) -> Result<(), BlockingError> {
-    // HashSet iteration order is intentionally unspecified, matching Go's map.
-    let blocked = inner.buffer.iter().copied().collect::<Vec<_>>();
+    // HashMap iteration order is intentionally unspecified, matching Go's map.
+    let (mut blocked, mut classified) = (Vec::new(), Vec::new());
+    for (&info_hash, waiting) in &inner.buffer {
+        match waiting {
+            Waiting::Blocked => blocked.push(info_hash),
+            Waiting::Classified(version) => classified.push(DeleteTarget {
+                info_hash,
+                version: version.clone(),
+            }),
+        }
+    }
     let committed = inner
         .store
-        .commit(&blocked, inner.decrement_starts.as_mut())
+        .commit(&blocked, &classified, inner.decrement_starts.as_mut())
         .await
         .map_err(BlockingError::Store)?;
     inner.buffer.clear();

@@ -21,8 +21,8 @@ use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_processor::{
     load_writer_plan, persist_writer_plan, BlockingManager as ProcessorBlockingManager, BoxError,
-    MaterializeError, Materializer, PersistWriterPlanError, RetryPublishReceipt, RetryPublisher,
-    WriterPlanError,
+    DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError, RetryPublishReceipt,
+    RetryPublisher, WriterPlanError,
 };
 use bitmagnet_queue::{
     process_torrent_job, JobError, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
@@ -358,7 +358,7 @@ impl RetryPublisher for GoRetryPublisher<'_> {
 struct RefusingBlockingManager;
 
 impl ProcessorBlockingManager for RefusingBlockingManager {
-    fn block<'a>(&'a self, _info_hashes: &'a [String]) -> BoxFuture<'a, Result<(), BoxError>> {
+    fn block<'a>(&'a self, _targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
         Box::pin(async {
             Err("torrent reprocess does not delete torrents in this Rust runtime".into())
         })
