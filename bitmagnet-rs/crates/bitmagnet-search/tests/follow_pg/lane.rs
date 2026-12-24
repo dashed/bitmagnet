@@ -17,6 +17,7 @@ use sqlx::{PgPool, Row};
 use tokio::sync::Notify;
 use tonic::Request;
 
+use super::disk::{self, Commits, Disk};
 use super::fixture::*;
 
 /// The lag of every follower here, in seconds.
@@ -27,6 +28,10 @@ pub(crate) const LAG: i64 = 1;
 pub(crate) enum Failure {
     /// The commit cannot write to the disk.
     BeforeCommit,
+    /// The commit has written its files, and fails in its last step.
+    AtTheRename,
+    /// The commit is made, and the sync after it fails.
+    SyncFails,
     /// The commit is on disk, and the follower gets an error.
     AnswerLost,
     /// The commit is on disk, and the process ends before the follower goes on.
@@ -79,7 +84,7 @@ pub(crate) trait Subject: FollowedIndex + Clone {
     const NAME: &'static str;
     /// The binary that builds it from nothing.
     const BACKFILL: &'static str;
-    fn open(dir: &Path) -> Self;
+    fn open(disk: Disk) -> Self;
     /// What a search finds, per torrent.
     fn finds(&self, torrents: &Truth) -> impl Future<Output = BTreeMap<Vec<u8>, String>>;
     /// What it should find.
@@ -90,8 +95,8 @@ impl Subject for SearchServer {
     const NAME: &'static str = "main";
     const BACKFILL: &'static str = env!("CARGO_BIN_EXE_backfill");
 
-    fn open(dir: &Path) -> Self {
-        SearchServer::open(dir).expect("open the main index")
+    fn open(disk: Disk) -> Self {
+        disk::main_index(disk).expect("open the main index")
     }
 
     async fn finds(&self, _: &Truth) -> BTreeMap<Vec<u8>, String> {
@@ -126,8 +131,8 @@ impl Subject for PathSearchServer {
     const NAME: &'static str = "path";
     const BACKFILL: &'static str = env!("CARGO_BIN_EXE_bitmagnet-pathsearch-backfill");
 
-    fn open(dir: &Path) -> Self {
-        PathSearchServer::open(dir, 64 << 20, 1, None).expect("open the path index")
+    fn open(disk: Disk) -> Self {
+        disk::path_index(disk).expect("open the path index")
     }
 
     /// A candidate is only a hash, so look each torrent up by its current name.
@@ -183,6 +188,7 @@ fn set_mode(dir: &Path, mode: u32) {
 #[derive(Clone)]
 struct Flaky<I> {
     index: I,
+    disk: Disk,
     /// Where the index is.
     dir: PathBuf,
     failure: Arc<Mutex<Option<(u32, Failure)>>>,
@@ -220,6 +226,21 @@ impl<I: Subject> FollowedIndex for Flaky<I> {
             set_mode(&self.dir, 0o755);
             self.saw(Event::PageFailed);
             return Err(failed.expect_err("the index is written without a disk"));
+        }
+        let planned = match due {
+            Some(Failure::AtTheRename) => Some((Commits::FailAtTheRename, Event::PageFailed)),
+            Some(Failure::SyncFails) => {
+                let page = Event::PageUnanswered(info_hashes.to_vec());
+                Some((Commits::FailAtTheSync, page))
+            }
+            _ => None,
+        };
+        if let Some((commits, event)) = planned {
+            self.disk.set_commits(commits);
+            let failed = self.index.refresh(pool, info_hashes).await;
+            self.disk.set_commits(Commits::Work);
+            self.saw(event);
+            return Err(failed.expect_err("the index reports the failure"));
         }
         let done = match self.index.refresh(pool, info_hashes).await {
             Ok(done) => done,
@@ -289,10 +310,11 @@ impl<I: Subject> Lane<I> {
     /// End the process, if it runs, and start it again.
     pub(crate) fn start(&mut self) {
         self.stop();
-        let dir = self.dir.path().join("index");
+        let disk = Disk::open(self.dir.path()).expect("a directory for the index");
         let flaky = Flaky {
-            index: I::open(&dir),
-            dir,
+            index: I::open(disk.clone()),
+            disk,
+            dir: self.dir.path().join("index"),
             failure: Arc::default(),
             killed: Arc::default(),
             events: Arc::default(),
@@ -311,6 +333,34 @@ impl<I: Subject> Lane<I> {
 
     pub(crate) fn stop(&mut self) {
         self.running = None;
+    }
+
+    /// Until the next start.
+    pub(crate) fn set_commits(&self, commits: Commits) {
+        self.running
+            .as_ref()
+            .expect("running")
+            .0
+            .disk
+            .set_commits(commits);
+    }
+
+    /// End the process and lose what was not synced, except the watermark. Then start again.
+    pub(crate) fn cut_power(&mut self, forgets_the_last_list: bool) {
+        self.lose_power(forgets_the_last_list);
+        self.start();
+    }
+
+    /// The same without the start.
+    pub(crate) fn lose_power(&mut self, forgets_the_last_list: bool) {
+        self.stop();
+        if forgets_the_last_list {
+            disk::forget_the_last_list(self.dir.path()).expect("the list of the sync before");
+        }
+        let dir = tempfile::tempdir().expect("a directory for what is left");
+        disk::after_a_power_cut(self.dir.path(), dir.path()).expect("an index that was synced");
+        self.config.watermark_file = dir.path().join("watermark");
+        self.dir = dir;
     }
 
     pub(crate) fn index(&self) -> &I {

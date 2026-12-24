@@ -45,6 +45,7 @@ struct Schedule {
 fn schedule(g: &mut Source) -> Schedule {
     let failure = gens::pick_from(vec![
         Failure::BeforeCommit,
+        Failure::AtTheRename,
         Failure::AnswerLost,
         Failure::Killed,
     ]);
@@ -236,6 +237,7 @@ fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
     );
     let config = "INIT TraceInit\nNEXT TraceNext\nCONSTANTS\n Pages <- Backlog\n PageLimit = 0\n \
                   SavesFirst = FALSE\n GoesOn = FALSE\n SkipsSpoiled = FALSE\n\
+                  NeverCleansUp = FALSE\n\
                   INVARIANTS TypeOK WatermarkIsTrue SavedIsNotBehind\n";
     let lines: String = run.iter().map(|line| format!("{line}\n")).collect();
     std::fs::write(dir.join("Run.tla"), module).expect("write the run's module");

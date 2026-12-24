@@ -8,6 +8,8 @@
 //! `loop_model` also needs `everystate` 0.4.6, or its path in `EVERYSTATE`.
 
 mod cases;
+#[path = "../support/disk.rs"]
+mod disk;
 mod fixture;
 mod histories;
 mod lane;
