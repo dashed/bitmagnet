@@ -11,6 +11,7 @@
 
 Each compares the lines of its own kind. In CI, `start DIR` comes first and prints the variables
 that make a job keep in DIR what it ran. `verdict` comes last and compares the job's whole section.
+There, `drivers` leaves out what the list gives to another job.
 
     campaigns.py ignored         lists the tests that a plain `cargo test` leaves out
     campaigns.py everywhere DIR [BINARY...]
@@ -330,6 +331,9 @@ def drivers():
     yield from version(SPOCK)
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
     started = {Path(test["entry"]).name for test in tests}
+    others = expected("driver").keys() - expected("driver", job=this_job()).keys()
+    tests = [test for test in tests
+             if f"driver {Path(test['spec']).stem}::{test['name']}" not in others]
     broken = [f"no `test` block starts {script.name}"
               for script in sorted(SPEC.glob("drive-*.sh")) if script.name not in started]
 
@@ -394,8 +398,16 @@ def sections(text):
     return jobs
 
 
-def expected(*kinds):
-    lines = [line for job in sections(LIST.read_text()).values() for line in job.items()]
+def this_job():
+    """The CI job that this runs in, if the list has it."""
+    job = os.environ.get("GITHUB_JOB")
+    return job if job in sections(LIST.read_text()) else None
+
+
+def expected(*kinds, job=None):
+    """The lines of these kinds, of one job or of all."""
+    lines = [line for name, listed in sections(LIST.read_text()).items() if job in (None, name)
+             for line in listed.items()]
     return {campaign: ended for campaign, ended in lines if campaign.split()[0] in kinds}
 
 
@@ -589,10 +601,12 @@ def main():
             with open(Path(kept) / f"{command}.json", "x") as file:
                 json.dump({"results": results, "broken": broken}, file)
         tools = [name for name, *_ in results if name.startswith("tool ")]
-        wanted = expected(*kinds) | {name: ended for name, ended in expected("tool").items()
-                                   if name in tools}
-        job = next(job for job, lines in sections(LIST.read_text()).items()
-                   if any(line.startswith(f"{kinds[0]} ") for line in lines))
+        # Only drivers are in more than one job. The other kinds run whole, wherever they do.
+        job = this_job() if "driver" in kinds else None
+        wanted = expected(*kinds, job=job) | {
+            name: ended for name, ended in expected("tool").items() if name in tools}
+        job = job or next(job for job, lines in sections(LIST.read_text()).items()
+                          if any(line.startswith(f"{kinds[0]} ") for line in lines))
         return compare(job, wanted, results, broken)
     else:
         sys.exit(__doc__)
