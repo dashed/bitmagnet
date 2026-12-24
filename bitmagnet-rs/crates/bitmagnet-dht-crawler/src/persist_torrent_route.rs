@@ -12,7 +12,7 @@ use bitmagnet_metainfo::ParsedInfo;
 use tokio::sync::mpsc;
 
 /// Fixed capacity of the production torrent-persistence route.
-pub const DHT_PERSIST_TORRENT_ROUTE_CAPACITY: usize = 1_000;
+pub(crate) const DHT_PERSIST_TORRENT_ROUTE_CAPACITY: usize = 1_000;
 
 /// One requested info hash, its supplying DHT node, and verified metainfo.
 #[derive(Clone, Debug, PartialEq, Eq)]

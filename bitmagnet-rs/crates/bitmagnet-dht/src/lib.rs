@@ -24,6 +24,7 @@ mod dht_runtime_health;
 mod dht_sample_infohashes_producer;
 mod dht_sample_infohashes_worker;
 mod dht_send;
+mod failed_receive;
 mod inbound;
 mod krpc;
 mod ktable;
@@ -65,7 +66,7 @@ pub use dht_client::{
     SampleInfoHashesResult,
 };
 pub use dht_concurrent_supervisor::{
-    DhtConcurrentSupervisor, DhtConcurrentSupervisorExit, DhtDriverError, DhtInboundAdmissionPolicy,
+    DhtConcurrentSupervisor, DhtConcurrentSupervisorExit, DhtInboundAdmissionPolicy,
 };
 pub use dht_crawler_maintenance_supervisor::{
     DhtCrawlerMaintenanceChild, DhtCrawlerMaintenanceChildExits, DhtCrawlerMaintenanceConfig,
@@ -122,7 +123,7 @@ pub use dht_responder::{
 };
 pub use dht_runtime::{
     DhtRuntime, DhtRuntimeClient, DhtRuntimeClientError, DhtRuntimeConfig, DhtRuntimeConfigError,
-    DhtRuntimeControlledQueryError, DhtRuntimeDriverError, DhtRuntimeExit, DhtRuntimeStartError,
+    DhtRuntimeControlledQueryError, DhtRuntimeExit, DhtRuntimeStartError,
     DHT_DISCOVERY_QUEUE_CAPACITY,
 };
 pub use dht_runtime_health::{

@@ -18,14 +18,14 @@ use crate::{
 };
 
 /// Maximum raw requests in one production torrent-persistence batch.
-pub const DHT_PERSIST_TORRENT_BATCH_LIMIT: usize = 1_000;
+pub(crate) const DHT_PERSIST_TORRENT_BATCH_LIMIT: usize = 1_000;
 /// First-item-relative production flush interval.
-pub const DHT_PERSIST_TORRENT_BATCH_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const DHT_PERSIST_TORRENT_BATCH_INTERVAL: Duration = Duration::from_secs(60);
 /// Maximum sorted unique full-v2 keys in one lookup call.
-pub const DHT_PERSIST_TORRENT_LOOKUP_CHUNK_LIMIT: usize = 1_000;
+pub(crate) const DHT_PERSIST_TORRENT_LOOKUP_CHUNK_LIMIT: usize = 1_000;
 
 /// Boxed error returned by an injected torrent-persistence collaborator.
-pub type PersistTorrentCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
+pub(crate) type PersistTorrentCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
 
 /// One full-v2 identity already represented by a stored primary hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
