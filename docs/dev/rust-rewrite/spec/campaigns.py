@@ -28,6 +28,7 @@ SPOCK, EVERYSTATE, LAKE and CARGO name the binaries.
 import json
 import os
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -431,11 +432,13 @@ def harnesses():
     with tempfile.TemporaryDirectory() as scratch:
         report = Path(scratch) / "kani.json"
         packages = [option for crate in crates for option in ("--package", crate)]
-        # It exits with 1 if a proof fails, and then the report says which one.
+        # It exits with 1 if a proof fails, and then the report says which one. The limits are for each
+        # harness: without them, one that needs all memory ends the machine, and nothing says which.
         subprocess.run([CARGO, "kani", *packages, "--output-format", "terse",
                         "--jobs", os.environ.get("KANI_JOBS", "2"),
-                        "-Z", "unstable-options", "--harness-timeout", "10m",
-                        "-Z", "export-json", "--export-json", report], cwd=RUST)
+                        "-Z", "unstable-options", "--harness-timeout", "4m",
+                        "-Z", "export-json", "--export-json", report], cwd=RUST,
+                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30)))
         if not report.exists():
             raise NoVerdict("`cargo kani` gave no report")
         yield from from_kani(report.read_text())

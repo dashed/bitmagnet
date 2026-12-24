@@ -89,7 +89,7 @@ jobs:
   kani:
     name: Kani proofs about the Rust code
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       KANI_VERSION: "0.69.0"

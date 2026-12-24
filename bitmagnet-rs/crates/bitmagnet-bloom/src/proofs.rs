@@ -20,9 +20,16 @@ fn any_geometry() -> StableBloomGeometry {
 }
 
 fn any_geometry_of(bits_per_cell: u8) -> StableBloomGeometry {
-    // No legal number is above 2^32.
-    let any_number = || kani::any::<u32>() as usize + 1;
-    let (cell_count, hash_functions) = (any_number(), any_number());
+    any_geometry_with(bits_per_cell, any_number())
+}
+
+/// A number from 1 to 2^32. No legal one is higher.
+fn any_number() -> usize {
+    kani::any::<u32>() as usize + 1
+}
+
+fn any_geometry_with(bits_per_cell: u8, hash_functions: usize) -> StableBloomGeometry {
+    let cell_count = any_number();
     let decrement_cells = any_number() - usize::from(kani::any::<bool>());
     kani::assume(cell_count * usize::from(bits_per_cell) <= 1 << 32);
     kani::assume(hash_functions <= cell_count && decrement_cells <= cell_count);
@@ -60,9 +67,13 @@ fn any_index(geometry: StableBloomGeometry) -> usize {
     kani::any_where(|&index| index < geometry.cell_count())
 }
 
+/// For the proofs about whole entries and the stream.
+fn any_geometry_with_five_hashes() -> StableBloomGeometry {
+    any_geometry_with(kani::any_where(|bits| 1 <= *bits && *bits <= 8), HASHES)
+}
+
 fn any_filter() -> StableBloomFilter {
-    let geometry = any_geometry();
-    kani::assume(geometry.hash_functions() == HASHES);
+    let geometry = any_geometry_with_five_hashes();
     let index_buffer: [usize; HASHES] = kani::any();
     StableBloomFilter {
         geometry,
@@ -544,8 +555,7 @@ fn an_entry_outlives_two_more_but_not_always_three() {
 #[kani::proof]
 #[kani::unwind(6)]
 fn a_new_filter_finds_nothing() {
-    let geometry = any_geometry();
-    kani::assume(geometry.hash_functions() == HASHES);
+    let geometry = any_geometry_with_five_hashes();
     let entry: [u8; 1] = kani::any();
 
     assert!(!StableBloomFilter::new(geometry).test(&entry));
@@ -633,8 +643,7 @@ fn a_filter_is_written_as_go_writes_it_and_read_back_unchanged() {
 #[kani::proof]
 #[kani::unwind(9)]
 fn a_stream_is_accepted_if_and_only_if_its_header_is_right() {
-    let expected = any_geometry();
-    kani::assume(expected.hash_functions() == HASHES);
+    let expected = any_geometry_with_five_hashes();
     let bytes = kani::arbitrary::any_slice_ref_unbounded::<u8>();
     kani::assume(bytes.len() == expected.encoded_bytes());
     let indexes: [usize; HASHES] = kani::any();
