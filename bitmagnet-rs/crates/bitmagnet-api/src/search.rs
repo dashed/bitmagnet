@@ -1,7 +1,7 @@
 //! Torrent search.
 
 use bitmagnet_model::FilesStatus;
-use bitmagnet_service::present::{by_label, magnet_uri, rfc3339_micros};
+use bitmagnet_service::present::{by_label, file_extensions, magnet_uri, rfc3339_micros};
 use bitmagnet_service::query::{
     Aggregations, Criteria, FacetRequest, OrderDirection, SearchResultItem, TorrentContentFacet,
     TorrentContentOrder, TorrentContentOrderField,
@@ -466,7 +466,7 @@ impl From<SearchResultItem> for TorrentItem {
                 size: item.torrent.size,
                 single_file: item.torrent.files_status == FilesStatus::Single,
                 files_count: item.torrent.files_count,
-                file_extensions: item.torrent.file_extensions,
+                file_extensions: file_extensions(&item.torrent),
                 name: item.torrent.name,
             },
             id: item.torrent_content.id,

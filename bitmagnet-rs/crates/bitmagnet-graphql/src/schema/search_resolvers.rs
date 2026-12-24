@@ -8,7 +8,9 @@ use bitmagnet_service::files::{
     FileFacetsRequest, FilePathTypeaheadRequest, FileRowSort, FileRowsResult, FileSearchRequest,
     Filters, SearchRuntime,
 };
-use bitmagnet_service::present::{by_label, bytes_hex, episodes_label, magnet_uri, rfc3339_micros};
+use bitmagnet_service::present::{
+    by_label, bytes_hex, episodes_label, file_extensions, magnet_uri, rfc3339_micros,
+};
 use bitmagnet_service::query::{
     AggregationItem, Aggregations, Criteria, FacetLogic, FacetRequest, OrderDirection,
     SearchResult, SearchResultItem, TorrentContentFacet, TorrentContentOrder,
@@ -876,7 +878,8 @@ fn map_torrent(item: &mut SearchResultItem, include_files: bool) -> Result<Torre
             })
             .collect()
     });
-    let file_types = unique_file_types(&item.torrent.file_extensions);
+    let file_extensions = file_extensions(&item.torrent);
+    let file_types = unique_file_types(&file_extensions);
 
     Ok(Torrent {
         info_hash: Hash20(item.info_hash.to_string()),
@@ -898,7 +901,7 @@ fn map_torrent(item: &mut SearchResultItem, include_files: bool) -> Result<Torre
             .as_deref()
             .and_then(parse_file_type_from_extension),
         file_types: Some(file_types),
-        file_extensions: item.torrent.file_extensions.clone(),
+        file_extensions,
         files,
         sources,
         seeders: seeders.map(i64::from),
@@ -1836,6 +1839,17 @@ mod tests {
         assert_eq!(source.seen_count, 8);
         assert_eq!(source.first_seen_at.0, at(1_620_000_000));
         assert_eq!(source.last_seen_at.0, at(1_720_000_001));
+    }
+
+    #[test]
+    fn a_torrent_that_is_a_file_has_the_extension_of_its_name() {
+        let mut item = sample_item();
+        item.torrent.files_status = ModelFilesStatus::Single;
+        item.torrent.name = "A film.MKV".into();
+        item.torrent.file_extensions.clear();
+        let torrent = map_search_item(item, false).unwrap().torrent;
+        assert_eq!(torrent.file_extensions, ["mkv"]);
+        assert!(torrent.file_types.unwrap() == [FileType::Video]);
     }
 
     #[test]

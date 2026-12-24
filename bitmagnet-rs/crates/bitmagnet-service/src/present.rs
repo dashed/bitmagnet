@@ -2,12 +2,24 @@
 
 use std::cmp::Ordering;
 
-use bitmagnet_model::UnixMicros;
+use bitmagnet_model::{file_extension_from_path, FilesStatus, Torrent, UnixMicros};
 use chrono::{DateTime, SecondsFormat, Utc};
 
 use bitmagnet_search_query::{
     AggregationItem, Aggregations, Episodes, SearchResultItem, TorrentContentFacet,
 };
+
+/// The extensions of a torrent's files, each once. A torrent that is a file has no list of files,
+/// so its name says which one it is.
+#[must_use]
+pub fn file_extensions(torrent: &Torrent) -> Vec<String> {
+    match torrent.files_status {
+        FilesStatus::Single => file_extension_from_path(&torrent.name)
+            .into_iter()
+            .collect(),
+        _ => torrent.file_extensions.clone(),
+    }
+}
 
 /// Compares labels as Go's `natsort` does: runs of digits by their value.
 #[must_use]
