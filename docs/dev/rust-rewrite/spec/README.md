@@ -84,6 +84,11 @@ docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind;
 docs/dev/rust-rewrite/spec/campaigns_test.py      # the verdict on real reports with one thing wrong
 ```
 
+`NO VERDICT … Out of available memory` says nothing about a model, only that all of them together need
+more memory than Spock may use. Check that file alone: with a limit of 4 GB,
+`delete_jobs::driven_without_a_flush` ends like that in `campaigns.py models`, and passes in
+`spock check delete_jobs.spock`. CI has enough for all of them.
+
 Both the command for a kind and the last step of the job print the lines that are missing, ready to
 paste, with the section they go in. First check that each ended as you meant it to. One line has to be
 written by hand: a recorded run against a broken model, `trace SPEC/RUN::MODEL  END`. If the end is a
