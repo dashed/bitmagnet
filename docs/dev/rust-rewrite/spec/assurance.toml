@@ -216,15 +216,18 @@ id = "crawler-save"
 part = "DHT crawler"
 promise = "A batch of torrents is saved together with jobs that will read it, or not at all"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
+spec = ["docs/dev/rust-rewrite/spec/crawler_save.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
-bypasses = "The crawler inserts jobs with SQL of its own. If an equal job is waiting, the insert fails, and with it the whole batch."
-missing = "The fix, and a driver of the real writer."
-change = "The crawler calls the queue's function for this, like everybody else, and its own `INSERT` goes away."
+levels = [1, 2, 3]
+evidence = ["model crawler_save::*", "driver crawler_save::*", "generated crawler_saves", "generated crawler_rows"]
+bounds = "Two torrents and up to three batches in the model. The generated runs have batches of up to 180 torrents."
+missing = "Nothing for level 3. A connection that is dead but not closed holds up a save, which no run tries."
+change = "None."
 technique = "Spock drives the real writer beside jobs that wait and run. Ephyra compares it with Go."
 accept = "`INSERT INTO queue_jobs` is left in one file of the workspace, and the old writer is refused by the driver."
 priority = "P0"
 target = 3
-needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issues/39)", "[#89](https://github.com/dashed/bitmagnet/pull/89)"]
+needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issues/39)"]
 [guarantee.only_in]
 'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
 
@@ -289,7 +292,7 @@ part = "Queue"
 promise = "After each committed change of a torrent, a job reads it"
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
 programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app"]
-bypasses = "The crawler's own `INSERT`, Go's importer and Go's crawler."
+bypasses = "Two of Go's inserts: a batch fails on an equal job that is active, and a worker that puts torrents back takes one that runs for enough."
 missing = "The function that all writers share."
 change = "One function in the database that adds a job or holds one that waits, called in the transaction that makes the change."
 technique = "Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function."
@@ -298,7 +301,7 @@ priority = "P0"
 target = 3
 needs = ["[#99](https://github.com/dashed/bitmagnet/pull/99)", "[#118](https://github.com/dashed/bitmagnet/pull/118)"]
 [guarantee.only_in]
-'INSERT INTO (public\.)?queue_jobs' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-queue/src/producer_pg.rs"]
+'INSERT INTO (public\.)?queue_jobs' = ["bitmagnet-queue/src/producer_pg.rs"]
 
 [[guarantee]]
 id = "worker-keeps-torrents"
@@ -416,9 +419,9 @@ owner = ["bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"]
 spec = ["docs/dev/rust-rewrite/spec/lost_replies.spock"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
-evidence = ["model lost_replies::*", "driver lost_replies::*", "test worker_pg::lost_replies::*"]
+evidence = ["model lost_replies::*", "driver lost_replies::*", "test worker_pg::lost_replies::*", "driver crawler_save::*"]
 bypasses = "Everybody who begins a transaction with sqlx: the files under `only_in`."
-bounds = "Up to three faults in a history of the worker. The crawler's writers are not driven."
+bounds = "Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources is not driven."
 missing = "The other writers."
 change = "Each write goes through `BoundedTransaction`, whose commit has three answers and a time limit."
 technique = "The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing."
@@ -429,8 +432,7 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 [guarantee.only_in]
 '\bpool\.begin(_with)?\(|transaction = self\.pool\.begin\(' = [
   "bitmagnet-content-search/src/pg.rs",
-  "bitmagnet-dht-crawler/src/pg_source_batch_writer.rs",
-  "bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs",
+  "bitmagnet-dht-crawler/src/pg_save.rs",
   "bitmagnet-graphql/src/schema/metrics.rs",
   "bitmagnet-graphql/src/schema/queue_jobs.rs",
   "bitmagnet-graphql/src/schema/queue_mutations.rs",
