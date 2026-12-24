@@ -2528,19 +2528,23 @@ fn metric(metrics: &str, name: &str) -> f64 {
     line.parse().unwrap()
 }
 
-/// The worker's role needs `EXECUTE` and nothing else, and has it only if it was
-/// given. The roles go with the transaction.
+/// The batch worker's role can delete overdue jobs with the function and in no
+/// other way, and only as long as it may call it. The roles go with the transaction.
 #[tokio::test]
 #[ignore = "requires the disposable migrated PostgreSQL database"]
 async fn a_cleanup_needs_no_right_on_the_table() {
     async fn refused(transaction: &mut sqlx::PgConnection, statement: &'static str) {
+        sqlx::raw_sql("SAVEPOINT refused")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
         let error = sqlx::query(statement)
             .execute(&mut *transaction)
             .await
             .expect_err(statement);
         let code = error.as_database_error().and_then(|error| error.code());
         assert_eq!(code.as_deref(), Some("42501"), "{statement}: {error}");
-        sqlx::raw_sql("ROLLBACK TO refused; SAVEPOINT refused")
+        sqlx::raw_sql("ROLLBACK TO refused")
             .execute(transaction)
             .await
             .unwrap();
@@ -2550,27 +2554,19 @@ async fn a_cleanup_needs_no_right_on_the_table() {
     let pool = connect().await;
     reset(&pool).await;
     seed_overdue_jobs(&pool, 3).await;
+    let rights = include_str!("../../../../testdata/roles/process_torrent_batch.sql")
+        .replace("{owner}", "cleanup_test_owner")
+        .replace("{runtime}", "cleanup_test_worker");
     let mut transaction = pool.begin().await.unwrap();
-    sqlx::raw_sql(
-        "CREATE ROLE cleanup_test_owner NOLOGIN; CREATE ROLE cleanup_test_worker NOLOGIN; \
-         GRANT USAGE ON SCHEMA public TO cleanup_test_owner, cleanup_test_worker; \
-         GRANT SELECT, UPDATE, DELETE ON public.queue_jobs TO cleanup_test_owner; \
-         ALTER FUNCTION public.queue_delete_overdue_jobs() OWNER TO cleanup_test_owner; \
-         SET LOCAL ROLE cleanup_test_worker; SAVEPOINT refused",
-    )
-    .execute(&mut *transaction)
-    .await
-    .unwrap();
-    refused(&mut transaction, SWEEP).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(rights))
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
 
-    sqlx::raw_sql(
-        "RESET ROLE; \
-         GRANT EXECUTE ON FUNCTION public.queue_delete_overdue_jobs() TO cleanup_test_worker; \
-         SET LOCAL ROLE cleanup_test_worker; SAVEPOINT refused",
-    )
-    .execute(&mut *transaction)
-    .await
-    .unwrap();
+    sqlx::raw_sql("SET LOCAL ROLE cleanup_test_worker")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
     refused(&mut transaction, "DELETE FROM public.queue_jobs").await;
     refused(&mut transaction, "SELECT id FROM public.queue_jobs").await;
     let batch = sqlx::query(SWEEP)
@@ -2578,6 +2574,16 @@ async fn a_cleanup_needs_no_right_on_the_table() {
         .await
         .unwrap();
     assert_eq!(batch.get::<i64, _>("deleted"), 3);
+
+    sqlx::raw_sql(
+        "RESET ROLE; \
+         REVOKE EXECUTE ON FUNCTION public.queue_delete_overdue_jobs() FROM cleanup_test_worker; \
+         SET LOCAL ROLE cleanup_test_worker",
+    )
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    refused(&mut transaction, SWEEP).await;
     transaction.rollback().await.unwrap();
 }
 

@@ -48,6 +48,8 @@ const (
 	cleanupPrompt = 3 * time.Second
 	// How long a side may take to say that a sweep has succeeded, if it says so at all.
 	cleanupSays = 2 * time.Second
+	// drive-queue-cleanup.sh runs the driver at the top of the repository.
+	cleanupRoles = "testdata/roles/process_torrent_batch.sql"
 	// Both sides have this metric. It is 0 before their first sweep.
 	cleanupMetric = "bitmagnet_queue_cleanup_last_success_timestamp_seconds"
 	// The connections of a cleaner that have a sweep open. Other tests have a Go and a Rust on the same
@@ -89,15 +91,24 @@ func TestSpockDriveCleanup(t *testing.T) {
 		t.Fatalf("unknown mistake %q", mistake)
 	}
 
+	var name string
+	// The roles can only go once the database is gone, which the next line sees to.
+	t.Cleanup(func() { dropCleanupRoles(t, name) })
+
 	query := newIntegrationQuery(t)
 	db := query.QueueJob.UnderlyingDB()
 
-	var name string
 	if err := db.Raw("SELECT current_database()").Scan(&name).Error; err != nil {
 		t.Fatalf("read the database's name: %v", err)
 	}
 
-	if err := db.Exec(cleanupStage).Error; err != nil {
+	roles, err := os.ReadFile(cleanupRoles)
+	if err != nil {
+		t.Fatalf("read the rights of the worker: %v", err)
+	}
+
+	rights := strings.NewReplacer("{owner}", name+"_owner", "{runtime}", name+"_runtime").Replace(string(roles))
+	if err := db.Exec(rights + cleanupStage).Error; err != nil {
 		t.Fatalf("set the stage: %v", err)
 	}
 
@@ -123,8 +134,12 @@ func TestSpockDriveCleanup(t *testing.T) {
 		sides:      map[string]*cleanupSide{},
 	}
 
-	for _, side := range []string{cleanupGo, cleanupRust} {
-		proxy, dsn := newCleanupProxy(t, cleanerDSN(t, name, side))
+	for side, options := range map[string]string{
+		cleanupGo: "",
+		// The batch worker's role, which can call functions and nothing else.
+		cleanupRust: "%20-c%20role%3D" + name + "_runtime",
+	} {
+		proxy, dsn := newCleanupProxy(t, cleanerDSN(t, name, side, options))
 
 		var real cleaner = &goCleaner{t: t, dsn: dsn}
 		if side == cleanupRust {
@@ -143,8 +158,25 @@ func TestSpockDriveCleanup(t *testing.T) {
 	spockdrive.Serve(t, d.answer)
 }
 
+func dropCleanupRoles(t *testing.T, database string) {
+	t.Helper()
+
+	server, err := sql.Open("pgx", os.Getenv("POSTGRES_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = server.Close() }()
+
+	if _, err := server.Exec(
+		"DROP ROLE IF EXISTS " + database + "_owner, " + database + "_runtime",
+	); err != nil {
+		t.Errorf("drop the roles: %v", err)
+	}
+}
+
 // cleanerDSN has a cleaner find what the stage puts in front of PostgreSQL's own.
-func cleanerDSN(t *testing.T, database, application string) string {
+func cleanerDSN(t *testing.T, database, application, options string) string {
 	t.Helper()
 
 	dsn, err := url.Parse(driveDSN(t, database, application))
@@ -153,7 +185,7 @@ func cleanerDSN(t *testing.T, database, application string) string {
 	}
 
 	// Not url.Values, which writes a space as a plus: neither side reads that.
-	dsn.RawQuery += "&options=-c%20search_path%3Ddrive,public,pg_catalog"
+	dsn.RawQuery += "&options=-c%20search_path%3Ddrive,public,pg_catalog" + options
 
 	return dsn.String()
 }
