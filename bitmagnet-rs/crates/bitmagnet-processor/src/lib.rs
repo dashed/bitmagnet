@@ -1,19 +1,16 @@
-//! Phase-3 Lane P — processor orchestration + write-shadow.
+//! Phase-3 Lane P — processor orchestration.
 //!
 //! This crate implements the pure boundary at the centre of the processor:
 //! consume a `process_torrent` payload plus already-loaded torrents, run Lane
 //! C's classifier, and materialize the canonical write-set that Go constructs
 //! before opening its persistence transaction. The persistence kernel supports
 //! both unattached and complete attached-content images in one PostgreSQL
-//! transaction, while the production shadow path remains flags-off and reads
-//! stable and volatile-writer comparison images under the frozen restricted
-//! role.
-//! The durable supported-subset dark shadow runtime is included. Disconnected
-//! writer planning can reuse a completely hydrated existing source-backed
-//! association, while the production shadow still rejects that input under its
-//! frozen ACL. Post-commit Tantivy dual-write and production-safe row-scoped
-//! queue privileges remain later milestones. Contract:
-//! `docs/dev/rust-rewrite/phase3-contracts.md` §5.
+//! transaction. Disconnected writer planning can reuse a completely hydrated
+//! existing source-backed association. The write-set comparison and the
+//! read-only live image behind it serve the offline replay
+//! (`bitmagnet-writeset-replay`). Post-commit Tantivy dual-write and
+//! production-safe row-scoped queue privileges remain later milestones.
+//! Contract: `docs/dev/rust-rewrite/phase3-contracts.md` §5.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -40,7 +37,6 @@ mod liveness;
 pub mod load;
 mod panic_hook;
 mod persist;
-mod runtime;
 mod shadow;
 mod supported_subset;
 mod tmdb_requests;
@@ -61,9 +57,6 @@ pub use panic_hook::install_redacting_panic_hook;
 pub use persist::{
     persist_write_set, BlockingFailure, BlockingManager, BoxError, ContentPersistence,
     ContentPersistenceKey, PersistError, TorrentContentPersistence,
-};
-pub use runtime::{
-    CausalShadowComparison, MirrorMetrics, ShadowMetrics, ShadowRuntime, ShadowRuntimeError,
 };
 pub use shadow::{
     read_live_snapshot, LiveSnapshot, LiveTorrentSnapshot, LiveTorrentState, ShadowReadError,
@@ -116,9 +109,7 @@ pub struct LoadedTorrent {
     /// `torrent_contents` association.
     ///
     /// This is separate from [`Self::hint_admission`]: disconnected writer
-    /// planning can hydrate and admit the selected existing association, while
-    /// the production shadow runtime keeps its independent categorical
-    /// `SourceBackedContentPresent` rejection and frozen ACL.
+    /// planning can hydrate and admit the selected existing association.
     pub source_backed_content_present: bool,
 }
 
@@ -648,7 +639,7 @@ fn classifier_flags(raw: Option<&BTreeMap<String, Value>>) -> Result<Flags, Mate
 
 /// The `content` row an attached result implies.
 ///
-/// The live-shadow path deliberately leaves `identifiers` empty because its
+/// The live comparison deliberately leaves `identifiers` empty because its
 /// frozen role cannot read `content_attributes`. The same-input tape rerun has
 /// the exact recorded content object and opts in so it can compare Go's full
 /// classification-derived image without changing that production ACL contract.

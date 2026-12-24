@@ -5,8 +5,7 @@
 //! module joins the first three into the exact input image expected by
 //! [`crate::persist_write_set`]. [`persist_writer_plan`] is the deliberately
 //! dormant mutation seam: it publishes partial-failure retry intent before
-//! delegating to that transaction kernel. No queue consumer or application
-//! runtime calls it yet; the ingest-shadow runtime remains comparison-only.
+//! delegating to that transaction kernel.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

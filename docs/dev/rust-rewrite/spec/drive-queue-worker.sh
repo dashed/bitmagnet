@@ -5,7 +5,7 @@
 #
 #   drive-queue-worker.sh PROGRAM stops=N kills=N polls=N errors=N stalls=N [commits-hang] [BUG]
 #
-# PROGRAM is batch, ingest-shadow or process-torrent. N is the model's STOPS, KILLS, BAD_POLLS,
+# PROGRAM is batch or process-torrent. N is the model's STOPS, KILLS, BAD_POLLS,
 # ERRORS or STALLS, and commits-hang is its COMMITS_HANG. BUG is restarted-at-once, waits-for-its-job
 # or refuses-everything.
 set -euo pipefail

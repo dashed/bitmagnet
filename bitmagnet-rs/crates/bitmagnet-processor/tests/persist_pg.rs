@@ -10,15 +10,12 @@ use std::sync::{Arc, Mutex};
 
 use bitmagnet_model::{Content, ContentAttribute, ContentCollection, ContentType};
 use bitmagnet_processor::{
-    load_torrents, load_writer_plan, load_writer_torrents, persist_write_set, read_live_snapshot,
-    BlockingManager, BoxError, ContentPersistence, ContentPersistenceKey, ContentWrite,
-    LiveTorrentState, Materializer, ShadowRuntime, TorrentContentPersistence, TorrentContentWrite,
-    WriteSet, WriterDriftField,
+    compare_write_set, load_torrents, load_writer_plan, load_writer_torrents, persist_write_set,
+    read_live_snapshot, BlockingManager, BoxError, ContentPersistence, ContentPersistenceKey,
+    ContentWrite, DriftField, LiveTorrentState, Materializer, TorrentContentPersistence,
+    TorrentContentWrite, WriteSet,
 };
-use bitmagnet_queue::{
-    DequeuedJob, ProcessTorrentParams, ProtocolId, QueueJobStatus, ShadowJobEnvelopeV1,
-    PROCESS_TORRENT_SHADOW,
-};
+use bitmagnet_queue::{ProcessTorrentParams, ProtocolId};
 use futures::future::BoxFuture;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
@@ -585,6 +582,16 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         "conflicts preserve the existing published_at like Go/GORM UpdateAll"
     );
 
+    // What the offline replay does, through the role it uses: the writer's rows
+    // match their own write set, and a row it did not write is reported.
+    let compared = [HASH_A.to_owned()];
+    let live = read_live_snapshot(&shadow_pool, &compared)
+        .await
+        .expect("read the rows the writer saved");
+    let comparison = compare_write_set(runtime_plan.write_set(), &live)
+        .expect("compare the write set with its own rows");
+    assert_eq!(comparison.torrents.len(), 1);
+    assert!(comparison.is_match(), "{comparison:?}");
     let stale_write_set = WriteSet {
         torrent_contents: vec![rows[0].clone()],
         ..WriteSet::default()
@@ -598,52 +605,18 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         &runtime_blocker,
     )
     .await
-    .expect("restore one stale stable row outside writer-comparison ownership");
-
-    let digest =
-        bitmagnet_classifier::core_config_digest().expect("digest embedded classifier config");
-    let source_payload = serde_json::to_value(&params).expect("encode source payload");
-    let source_ran_at: String = sqlx::query_scalar(
-        "INSERT INTO queue_jobs \
-           (id, fingerprint, queue, status, payload, retries, max_retries, run_after, \
-            ran_at, archival_duration, created_at, priority) \
-         VALUES \
-           ('shadow-runtime-source', 'shadow-runtime-source', 'process_torrent', \
-            'processed', $1::jsonb, 0, 2, clock_timestamp(), clock_timestamp(), \
-            interval '1 hour', clock_timestamp(), 0) \
-         RETURNING ran_at::text",
-    )
-    .bind(serde_json::to_string(&source_payload).expect("serialize source payload"))
-    .fetch_one(&pool)
-    .await
-    .expect("seed exact runtime source job");
-    let envelope = ShadowJobEnvelopeV1::new(
-        "shadow-runtime-source".to_owned(),
-        source_ran_at.clone(),
-        source_payload,
-    );
-    let runtime = ShadowRuntime::from_core(shadow_pool.clone(), Some(&digest))
-        .expect("compile shadow runtime");
-    let shadow_job = DequeuedJob {
-        id: "shadow-runtime-test".into(),
-        fingerprint: "shadow-runtime-test".into(),
-        queue: PROCESS_TORRENT_SHADOW.into(),
-        original_status: QueueJobStatus::Pending,
-        payload: serde_json::to_string(&envelope).unwrap(),
-        retries: 0,
-        max_retries: 2,
-        priority: 0,
-    };
-    let comparison = runtime
-        .process_job(&shadow_job)
+    .expect("add a row that the write set does not have");
+    let live = read_live_snapshot(&shadow_pool, &compared)
         .await
-        .expect("run the read-only shadow pipeline end to end");
-    assert_eq!(comparison.source_job_id, envelope.source_job_id);
-    assert_eq!(comparison.source_ran_at, source_ran_at);
-    assert_eq!(comparison.stable.torrents.len(), 1);
-    assert_eq!(comparison.stable.mismatch_count(), 1);
-    assert!(comparison.writer.is_match());
-    assert_eq!(comparison.writer.rows[0].id, writer_id);
+        .expect("read the rows with the stale one");
+    let comparison = compare_write_set(runtime_plan.write_set(), &live)
+        .expect("compare the write set with one row too many");
+    assert_eq!(comparison.mismatch_count(), 1);
+    assert_eq!(
+        comparison.torrents[0].drift_fields,
+        vec![DriftField::TorrentContentRows]
+    );
+
     assert!(writer_metadata.seeders.is_none());
     assert!(writer_metadata.leechers.is_none());
     let exact_writer_row = sqlx::query(
@@ -680,324 +653,6 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
             .unwrap()
     );
     assert!(exact_writer_row.try_get::<bool, _>("tsv_matches").unwrap());
-
-    sqlx::query(
-        "UPDATE torrent_contents \
-         SET seeders = coalesce(seeders, 0) + 1, \
-             leechers = coalesce(leechers, 0) + 1, \
-             published_at = published_at + interval '1 microsecond', \
-             tsv = ''::tsvector, updated_at = $2::timestamptz \
-         WHERE id = $1",
-    )
-    .bind(&writer_id)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("drift comparable writer fields and published_at within the causal timestamp");
-    let writer_drift = runtime
-        .process_job(&shadow_job)
-        .await
-        .expect("writer-field drift remains comparable");
-    assert_eq!(
-        writer_drift.writer.rows[0].drift_fields,
-        vec![
-            WriterDriftField::Seeders,
-            WriterDriftField::Leechers,
-            WriterDriftField::Tsv,
-        ]
-    );
-    sqlx::query(
-        "UPDATE torrent_contents \
-         SET seeders = $2, leechers = $3, \
-             tsv = $4::tsvector, updated_at = $5::timestamptz \
-         WHERE id = $1",
-    )
-    .bind(&writer_id)
-    .bind(
-        writer_metadata
-            .seeders
-            .map(|value| i32::try_from(value).expect("validated seeders fit i32")),
-    )
-    .bind(
-        writer_metadata
-            .leechers
-            .map(|value| i32::try_from(value).expect("validated leechers fit i32")),
-    )
-    .bind(&writer_metadata.tsv)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("restore exact writer fields through the persistence cast contract");
-    sqlx::query("DELETE FROM torrent_contents WHERE id = $1")
-        .bind(&writer_id)
-        .execute(&pool)
-        .await
-        .expect("remove the expected writer row");
-    let missing_writer = runtime
-        .process_job(&shadow_job)
-        .await
-        .expect("a deleted expected row remains comparable live-state evidence");
-    assert_eq!(
-        missing_writer.writer.rows[0].drift_fields,
-        vec![WriterDriftField::RowPresence]
-    );
-
-    let mut missing_source = envelope.clone();
-    missing_source.source_job_id = "missing-source".to_owned();
-    let mut missing_job = shadow_job.clone();
-    missing_job.payload = serde_json::to_string(&missing_source).unwrap();
-    let missing_error = runtime
-        .process_job(&missing_job)
-        .await
-        .expect_err("an envelope without its exact source row is non-comparable");
-    assert!(matches!(
-        missing_error,
-        bitmagnet_processor::ShadowRuntimeError::SourceJobChangedOrMissing
-    ));
-
-    sqlx::query(
-        "UPDATE torrents SET updated_at = $2::timestamptz + interval '1 microsecond' \
-         WHERE info_hash = decode($1, 'hex')",
-    )
-    .bind(HASH_A)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("make the source torrent newer than its captured run");
-    let changed_error = runtime
-        .process_job(&shadow_job)
-        .await
-        .expect_err("post-run torrent changes are non-comparable");
-    assert!(matches!(
-        changed_error,
-        bitmagnet_processor::ShadowRuntimeError::SourceTorrentUpdatedAfterRun
-    ));
-    sqlx::query(
-        "UPDATE torrents SET updated_at = $2::timestamptz \
-         WHERE info_hash = decode($1, 'hex')",
-    )
-    .bind(HASH_A)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("restore the captured source boundary");
-
-    let hinted_content_type = "xxx";
-    sqlx::query(
-        "INSERT INTO torrent_hints \
-           (info_hash, content_type, created_at, updated_at) \
-         VALUES (decode($1, 'hex'), $2, \
-                 $3::timestamptz - interval '1 microsecond', \
-                 $3::timestamptz - interval '1 microsecond')",
-    )
-    .bind(HASH_A)
-    .bind(hinted_content_type)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("seed unchanged bare type-only hint");
-    let hinted_comparison = runtime
-        .process_job(&shadow_job)
-        .await
-        .expect("an unchanged bare type-only hint is comparable end to end");
-    assert_eq!(
-        hinted_comparison.writer.rows[0].id,
-        format!("{HASH_A}:xxx:?:?"),
-        "the explicit bare hint must override the fixture's inferred movie type"
-    );
-    assert_eq!(
-        hinted_comparison.writer.rows[0].drift_fields,
-        vec![WriterDriftField::RowPresence],
-        "the hint-derived writer ID is intentionally absent from the live fixture"
-    );
-    sqlx::query(
-        "UPDATE torrent_hints \
-         SET updated_at=$2::timestamptz + interval '1 microsecond' \
-         WHERE info_hash=decode($1, 'hex')",
-    )
-    .bind(HASH_A)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("move the bare hint past source settlement");
-    let changed_hint_error = runtime
-        .process_job(&shadow_job)
-        .await
-        .expect_err("a post-source bare hint is non-comparable");
-    assert!(matches!(
-        changed_hint_error,
-        bitmagnet_processor::ShadowRuntimeError::SourceHintUpdatedAfterRun
-    ));
-    sqlx::query(
-        "UPDATE torrent_hints \
-         SET release_group='ENRICHED', updated_at=$2::timestamptz \
-         WHERE info_hash=decode($1, 'hex')",
-    )
-    .bind(HASH_A)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("enrich the explicit hint within the causal timestamp");
-    let enriched_hint_error = runtime
-        .process_job(&shadow_job)
-        .await
-        .expect_err("an enriched hint remains outside the supported subset");
-    assert!(matches!(
-        enriched_hint_error,
-        bitmagnet_processor::ShadowRuntimeError::SourceHintUnsupported
-    ));
-    sqlx::query(
-        "UPDATE torrent_hints \
-         SET release_group=NULL, content_source='tmdb', content_id='603', \
-             updated_at=$2::timestamptz \
-         WHERE info_hash=decode($1, 'hex')",
-    )
-    .bind(HASH_A)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("source the explicit hint within the causal timestamp");
-    let sourced_hint_error = runtime
-        .process_job(&shadow_job)
-        .await
-        .expect_err("a sourced hint remains outside the supported subset");
-    assert!(matches!(
-        sourced_hint_error,
-        bitmagnet_processor::ShadowRuntimeError::SourceHintUnsupported
-    ));
-    sqlx::query("DELETE FROM torrent_hints WHERE info_hash=decode($1, 'hex')")
-        .bind(HASH_A)
-        .execute(&pool)
-        .await
-        .expect("remove explicit-hint causal fixtures");
-
-    sqlx::query(
-        "INSERT INTO torrents_torrent_sources \
-           (source, info_hash, seeders, leechers, created_at, updated_at) \
-         VALUES \
-           ('dht', decode($1, 'hex'), 1, 2, $2::timestamptz, \
-            $2::timestamptz + interval '1 microsecond')",
-    )
-    .bind(HASH_A)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("seed a source row newer than the captured run");
-    let source_changed_error = runtime
-        .process_job(&shadow_job)
-        .await
-        .expect_err("post-run source-row changes are non-comparable");
-    assert!(matches!(
-        source_changed_error,
-        bitmagnet_processor::ShadowRuntimeError::SourceRowsUpdatedAfterRun
-    ));
-    sqlx::query(
-        "DELETE FROM torrents_torrent_sources \
-         WHERE info_hash = decode($1, 'hex') AND source = 'dht'",
-    )
-    .bind(HASH_A)
-    .execute(&pool)
-    .await
-    .expect("remove the post-run source-row fixture");
-
-    sqlx::query(
-        "UPDATE torrent_contents \
-         SET updated_at = $2::timestamptz + interval '1 microsecond' \
-         WHERE info_hash = decode($1, 'hex')",
-    )
-    .bind(HASH_A)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("make the content row newer than its captured run");
-    let content_changed_error = runtime
-        .process_job(&shadow_job)
-        .await
-        .expect_err("post-run content-row changes are non-comparable");
-    assert!(matches!(
-        content_changed_error,
-        bitmagnet_processor::ShadowRuntimeError::TorrentContentUpdatedAfterRun
-    ));
-    sqlx::query(
-        "UPDATE torrent_contents SET updated_at = $2::timestamptz \
-         WHERE info_hash = decode($1, 'hex')",
-    )
-    .bind(HASH_A)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("restore the captured content-row boundary");
-
-    sqlx::query(
-        "UPDATE torrent_tags \
-         SET updated_at = $2::timestamptz + interval '1 microsecond' \
-         WHERE info_hash = decode($1, 'hex')",
-    )
-    .bind(HASH_A)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("make the tag row newer than its captured run");
-    let tag_changed_error = runtime
-        .process_job(&shadow_job)
-        .await
-        .expect_err("post-run tag-row changes are non-comparable");
-    assert!(matches!(
-        tag_changed_error,
-        bitmagnet_processor::ShadowRuntimeError::TorrentTagUpdatedAfterRun
-    ));
-    sqlx::query(
-        "UPDATE torrent_tags SET updated_at = $2::timestamptz \
-         WHERE info_hash = decode($1, 'hex')",
-    )
-    .bind(HASH_A)
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("restore the captured tag-row boundary");
-
-    sqlx::query(
-        "INSERT INTO queue_jobs \
-           (id, fingerprint, queue, status, payload, retries, max_retries, run_after, \
-            ran_at, archival_duration, created_at, priority) \
-         VALUES \
-           ('shadow-runtime-later', 'shadow-runtime-later', 'process_torrent', \
-            'failed', $1::jsonb, 0, 2, clock_timestamp(), $2::timestamptz, \
-            interval '1 hour', clock_timestamp(), 0)",
-    )
-    .bind(serde_json::to_string(&envelope.source_payload).unwrap())
-    .bind(&source_ran_at)
-    .execute(&pool)
-    .await
-    .expect("seed a same-timestamp overlapping source attempt");
-    let overlap_error = runtime
-        .process_job(&shadow_job)
-        .await
-        .expect_err("a same-timestamp overlapping attempt is non-comparable");
-    assert!(matches!(
-        overlap_error,
-        bitmagnet_processor::ShadowRuntimeError::LaterOverlappingSourceAttempt
-    ));
-    for status in ["pending", "retry"] {
-        sqlx::query(
-            "UPDATE queue_jobs \
-             SET status = $1::queue_job_status, ran_at = NULL, \
-                 run_after = clock_timestamp() + interval '1 year' \
-             WHERE id = 'shadow-runtime-later'",
-        )
-        .bind(status)
-        .execute(&pool)
-        .await
-        .expect("make the overlapping attempt nonterminal and not yet due");
-        let active_overlap_error = runtime
-            .process_job(&shadow_job)
-            .await
-            .expect_err("an overlapping nonterminal attempt is non-comparable");
-        assert!(matches!(
-            active_overlap_error,
-            bitmagnet_processor::ShadowRuntimeError::LaterOverlappingSourceAttempt
-        ));
-    }
 
     let live_write_error =
         sqlx::query("UPDATE torrents SET name = name WHERE info_hash = decode($1, 'hex')")
