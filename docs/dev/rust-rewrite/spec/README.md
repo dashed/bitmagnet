@@ -28,6 +28,8 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
+| `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
+| `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
@@ -108,6 +110,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, `parquet_fold.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/`, `merge_memory.rs` | `campaigns.py drivers`, `cargo test --test publish_pg`, and `--test merge_memory` in the job `docker-filesearch` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
 A change to any of these files, or to a migration, starts both jobs whole. There is no selection
@@ -920,6 +923,110 @@ watermark. A backlog drains by itself. To apply changes again, stop the server a
 time into the watermark file: that costs a read and a commit per page. If deletions since then have
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
+
+## The files of the Parquet store
+
+`bitmagnet-parquet` writes the files that the file search reads. Four names lead to them:
+`base/current`, `delta/current`, the `manifest` with its segments, and the `watermark`, up to which
+the base and the segments have every change. A power cut can take back a rename that was not synced,
+and what was written to a file that was not synced. So after each command every name must lead to
+files that are whole, and the watermark must be true, whatever a power cut takes back.
+
+None of that held. No command synced its files. A sync of a directory that failed was ignored. After a
+power cut the names led to empty files, and the next command went on from them.
+
+`bitmagnet-parquet/src/publish.rs` is now the only code that names or deletes a file, and
+`clippy.toml` forbids the calls that do so everywhere else in the crate. A command writes to a
+`Draft`. `finish` checks that its files are whole and syncs them, and only a `Finished` draft can go
+into a `Change`. `publish` takes that, and decides the order. It writes the watermark itself, from
+the manifest. Commands take turns while they publish or prune, and not while they write, so a long
+merge does not stop the others. `bitmagnet-common/src/on_disk.rs` has the syncs, and the search
+servers write their watermark with it too.
+
+The `test` blocks in `parquet_publish.spock` have Spock pick the steps, and the real program take
+them, on PostgreSQL. The program is not changed for that. The driver runs it under `ptrace`, and stops
+it before each sync, rename, link and deletion. There it can go on, be killed, or be told that the
+call failed. The driver keeps what each sync has put on disk, and makes the tree that a power cut
+would leave out of that: a file that was not synced is empty, cut short or full of zeros. After each
+step a reader of its own compares all of it with the model.
+
+Not shown: a disk that says it has synced and has not, a power cut in the middle of a sync, renames
+that reach the disk in another order than one directory after another, and damage to a file later.
+
+| Test | The program | Must |
+| --- | --- | --- |
+| `one_after_another`, `sealed_folded_and_merged` | As it is, with two failures or power cuts in a run | Agree at every step |
+| `two_at_the_same_time` | As it is, two commands at once | Agree at every step |
+| `bug_syncs_no_files`, `bug_syncs_no_directories` | Its syncs do nothing | Be caught |
+| `bug_ignores_failures` | Is told that a sync went well when it failed | Be caught |
+| `bug_names_nothing` | Its renames do nothing | Be caught |
+
+`bitmagnet-parquet/tests/publish_pg` runs the same program without the model:
+
+- `cases` has each bug that was found, one by one.
+- `histories` has Ephyra pick changes, commands, two at once, failures, kills and power cuts. In the
+  end one seal and one delta must be enough for the files to have what PostgreSQL has.
+- `versions` has Ephyra pick which commands the version before this one runs, on the same tree. See
+  [below](#the-version-before-this-one).
+
+```sh
+export BITMAGNET_PARQUET_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/a_migrated_database?sslmode=disable'
+spock test docs/dev/rust-rewrite/spec/parquet_publish.spock
+cargo test -p bitmagnet-parquet --test publish_pg -- --ignored --test-threads=1 --show-output
+```
+
+`histories` and `versions` print how often each kind of trouble and each change of version happened,
+and fail if one of them never did. `BITMAGNET_PARQUET_HISTORIES` sets how many `histories` there are.
+
+`fold` and `merge-base` use DuckDB, which was told to take 8 GB whatever the process may use, and a
+fold took every segment there was. Where that is too much the kernel kills it, and the next fold has
+even more to do.
+
+- **DuckDB's memory** is what `BITMAGNET_SORT_MEMORY` says, but at most half of what the process may
+  use: the limit of its container, or the machine's memory. Without the setting it is that half.
+- **Its threads** are what `BITMAGNET_SORT_THREADS` says, or as many as there are processors, but at
+  most one for each GB of that memory. If a setting is lowered, the log says so.
+- **A fold** takes the oldest segments that fit in a quarter of that memory, one group after another.
+  A segment that is too large to be merged with the next one gets the next tier as it is.
+  `parquet_fold.spock` says why that is enough.
+- **A command that has too little** fails and says what to change. The tree stays as it was, and the
+  next `prune` deletes what it has written, DuckDB's own files too.
+
+DuckDB takes long to compile, so the tests above merge without it. The job `docker-filesearch` runs
+the real one: a `fold` in a container with 1 GB, and a `merge-base` in one with 2 GB. For that
+`merge-base` 1 GB was not enough.
+
+### Damaged files
+
+Every command and the file search check, before they use the store, that each file with a name has a
+whole Parquet footer. They stop with the name of the file if not. The file search goes on with what
+it had loaded. Damage between the first and the last bytes of a file is not noticed.
+
+- **A delta or the watermark:** the next command makes it again, from PostgreSQL and the manifest.
+- **A base, a segment or the manifest:** `bitmagnet-parquet compact` builds everything again. An older
+  copy of the base is no way back once `merge-base` has pruned deletions that it does not have: it
+  would keep those torrents for ever.
+
+### The version before this one
+
+The files and the names have kept their format. After an upgrade a command or the file search finds
+a tree of the version before, and after going back, that version finds a tree of this one. In
+`publish_pg/versions.rs`, both versions run commands on one tree, in turns and at the same time.
+
+- **An upgrade needs nothing.** The first command repairs what a power cut or a kill has left.
+- **Going back needs nothing** for `seal`, `fold`, `merge-base`, `delta`, `follow` and `prune`. The
+  version before refuses to fold if a newer segment has a higher tier than an older one, so no
+  command makes such a manifest.
+- **Its `compact` does not know the manifest.** It would leave the old segments on top of the new
+  base, and its next `seal` refuses to go on. Stop everything and delete `manifest` before it. This
+  version's `compact` always writes a manifest.
+- **What it writes is not synced**, by anyone.
+- **At the same time:** `seal`, `fold`, `merge-base`, `delta` and `follow` can run beside commands of
+  this version. A `delta` that began before a `seal` can end after it, and then hide what the segment
+  has, until the next `delta`. That was so between two commands of the version before, too.
+- **Not at the same time:** `prune`. That of the version before can delete a segment in the moment
+  between its rename and the new manifest. That of this version can delete what the version before is
+  writing, if `--gc-grace-secs` is shorter than that takes.
 
 ## The Torznab feed
 

@@ -7,6 +7,7 @@ pub mod backoff;
 pub mod config;
 pub mod go;
 pub mod metrics;
+pub mod on_disk;
 pub mod seldom;
 pub mod serve;
 pub mod strcase;
