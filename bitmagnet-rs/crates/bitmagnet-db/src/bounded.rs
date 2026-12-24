@@ -80,14 +80,24 @@ impl BoundedTransaction {
     ///
     /// [`BoundedError::TimedOut`] at the limit, and otherwise what PostgreSQL reports.
     pub async fn begin(pool: &PgPool, until: Instant) -> Result<Self, BoundedError> {
+        Self::begin_as("BEGIN", pool, until).await
+    }
+
+    /// As [`Self::begin`], with the statement that begins it.
+    pub(crate) async fn begin_as(
+        begin: &str,
+        pool: &PgPool,
+        until: Instant,
+    ) -> Result<Self, BoundedError> {
         let mut connection = ClosedIfDropped(Some(in_time(until, pool.acquire()).await?));
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             connection.give_back();
             return Err(BoundedError::TimedOut);
         }
-        let begin = begin(left, connection.server_version_num());
-        run(&mut connection, until, sqlx::AssertSqlSafe(begin)).await?;
+        let settings = settings(left, connection.server_version_num());
+        let begin = sqlx::AssertSqlSafe(format!("{begin}; {settings}"));
+        run(&mut connection, until, begin).await?;
         Ok(Self {
             connection,
             until,
@@ -156,6 +166,16 @@ impl<T> BoundedTransaction<T> {
         }
     }
 
+    /// The rows of the last query, and the transaction without them.
+    pub(crate) fn split(self) -> (T, BoundedTransaction) {
+        let transaction = BoundedTransaction {
+            connection: self.connection,
+            until: self.until,
+            returned: (),
+        };
+        (self.returned, transaction)
+    }
+
     /// As [`Self::commit`], for a transaction that has written nothing.
     ///
     /// Its rows are here, and no COMMIT makes them better. So if that fails, it only says that the
@@ -200,14 +220,14 @@ async fn run(
     Ok(())
 }
 
-/// Starts a transaction whose settings end with it.
-fn begin(left: Duration, server_version: Option<u32>) -> String {
+/// Settings that end with the transaction.
+fn settings(left: Duration, server_version: Option<u32>) -> String {
     // Rounded up, as 0 is no limit at all.
     let millis = left
         .as_nanos()
         .div_ceil(1_000_000)
         .min(i32::MAX.unsigned_abs().into());
-    let mut sql = format!("BEGIN; SET LOCAL statement_timeout = {millis}");
+    let mut sql = format!("SET LOCAL statement_timeout = {millis}");
     if server_version.is_some_and(|version| version >= CHECKS_THE_CONNECTION) {
         sql.push_str(&format!(
             "; SET LOCAL client_connection_check_interval = {CONNECTION_CHECK_MILLIS}"
@@ -255,16 +275,16 @@ mod tests {
     #[test]
     fn a_limit_is_never_sent_as_none() {
         assert_eq!(
-            begin(Duration::from_nanos(1), None),
-            "BEGIN; SET LOCAL statement_timeout = 1"
+            settings(Duration::from_nanos(1), None),
+            "SET LOCAL statement_timeout = 1"
         );
         assert_eq!(
-            begin(Duration::MAX, Some(130_011)),
-            "BEGIN; SET LOCAL statement_timeout = 2147483647"
+            settings(Duration::MAX, Some(130_011)),
+            "SET LOCAL statement_timeout = 2147483647"
         );
         assert_eq!(
-            begin(Duration::from_millis(20_000), Some(160_009)),
-            "BEGIN; SET LOCAL statement_timeout = 20000; \
+            settings(Duration::from_millis(20_000), Some(160_009)),
+            "SET LOCAL statement_timeout = 20000; \
              SET LOCAL client_connection_check_interval = 1000"
         );
     }

@@ -8,7 +8,7 @@ use bitmagnet_db::{
     assert_goose_applied_head, read_goose_applied_head, DbError, GooseAppliedHead,
     GooseHeadMismatch, PgPool, Reader,
 };
-use bitmagnet_search_query::{SearchResultItem, TorznabSearchParams};
+use bitmagnet_search_query::{SearchQueryError, SearchResultItem, TorznabSearchParams};
 use thiserror::Error;
 
 use crate::config::Config;
@@ -25,7 +25,11 @@ impl SearchClient for PgSearchClient {
         params: TorznabSearchParams,
     ) -> Result<Vec<SearchResultItem>, SearchError> {
         let query = bitmagnet_search_query::build_query(&params)?;
-        Ok(query.fetch(Reader::without_limit(&self.pool)).await?)
+        let snapshot = Reader::without_limit(&self.pool)
+            .snapshot()
+            .await
+            .map_err(SearchQueryError::from)?;
+        Ok(query.fetch(snapshot).await?)
     }
 }
 
