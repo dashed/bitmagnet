@@ -25,6 +25,7 @@ mod persist_source_route;
 mod persist_torrent;
 mod persist_torrent_route;
 mod persist_torrent_worker;
+mod pg_save;
 mod pg_source_batch_writer;
 mod pg_torrent_batch_writer;
 mod pg_torrent_triage_lookup;
@@ -107,12 +108,12 @@ pub use persist_source_route::{
     DhtPersistSourceReceiver, DhtPersistSourceRequest, DHT_PERSIST_SOURCE_ROUTE_CAPACITY,
 };
 pub use persist_torrent::{
-    plan_dht_torrent_batch, DhtCrawlerClassifierQueue, DhtResolvedExistingV2,
-    DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPersistPlan, DhtTorrentPiecesWrite,
-    DhtTorrentPlanConfig, DhtTorrentPlanCounts, DhtTorrentPlanDiagnostic, DhtTorrentPlanner,
-    DhtTorrentProjectionError, DhtTorrentProjectionFailure, DhtTorrentSourceLinkWrite,
-    DhtTorrentTransactionPlan, DhtTorrentWrite, DHT_TORRENT_CLASSIFIER_BATCH_LIMIT,
-    DHT_TORRENT_CLASSIFIER_DELAY, DHT_TORRENT_DEFAULT_SAVE_FILES_THRESHOLD, DHT_TORRENT_SOURCE,
+    plan_dht_torrent_batch, DhtResolvedExistingV2, DhtTorrentFileSummaryWrite, DhtTorrentFileWrite,
+    DhtTorrentPersistPlan, DhtTorrentPiecesWrite, DhtTorrentPlanConfig, DhtTorrentPlanCounts,
+    DhtTorrentPlanDiagnostic, DhtTorrentPlanner, DhtTorrentProjectionError,
+    DhtTorrentProjectionFailure, DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan,
+    DhtTorrentWrite, DHT_TORRENT_CLASSIFIER_BATCH_LIMIT, DHT_TORRENT_CLASSIFIER_DELAY,
+    DHT_TORRENT_DEFAULT_SAVE_FILES_THRESHOLD, DHT_TORRENT_SOURCE,
 };
 pub use persist_torrent_route::{
     dht_persist_torrent_channel, DhtPersistTorrentInput, DhtPersistTorrentInputClosed,
@@ -125,12 +126,13 @@ pub use persist_torrent_worker::{
     PersistTorrentCollaboratorError, DHT_PERSIST_TORRENT_BATCH_INTERVAL,
     DHT_PERSIST_TORRENT_BATCH_LIMIT, DHT_PERSIST_TORRENT_LOOKUP_CHUNK_LIMIT,
 };
+pub use pg_save::PgSaveError;
 pub use pg_source_batch_writer::{
     PgDhtSourceBatchWriter, PgDhtSourceBatchWriterError, PG_DHT_SOURCE_WRITE_CHUNK_LIMIT,
 };
 pub use pg_torrent_batch_writer::{
-    PgDhtTorrentBatchWriteStage, PgDhtTorrentBatchWriter, PgDhtTorrentBatchWriterError,
-    PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT, PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
+    PgDhtTorrentBatchWriter, PgDhtTorrentBatchWriterError, PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT,
+    PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
 };
 pub use pg_torrent_triage_lookup::PgDhtTorrentTriageLookup;
 pub use pg_torrent_v2_lookup::PgDhtTorrentV2Lookup;

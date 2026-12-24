@@ -54,7 +54,6 @@ pub use process_torrent_pg::{
 };
 pub use producer_pg::{
     ensure_jobs_after_commit, insert_job_idempotent_with_executor,
-    insert_jobs_strict_with_executor, prepare_pg_queue_job_values, ActiveJobInsertReceipt,
-    PgQueueJobValues, PreparedQueueJob,
+    insert_jobs_strict_with_executor, ActiveJobInsertReceipt, PreparedQueueJob,
 };
 pub use status_pg::ProcessTorrentBatchStatusCount;

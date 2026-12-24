@@ -996,6 +996,7 @@ dependencies = [
 name = "bitmagnet-dht-crawler"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "bendy",
  "bitmagnet-blocking",
@@ -1006,6 +1007,8 @@ dependencies = [
  "bitmagnet-queue",
  "bitmagnet-stage-ledger",
  "clap",
+ "ephyra",
+ "futures",
  "getrandom 0.3.4",
  "serde",
  "serde_json",
