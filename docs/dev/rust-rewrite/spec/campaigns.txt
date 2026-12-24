@@ -697,6 +697,7 @@ trace sole_settlement/generated-put-off::generated                           mat
 trace sole_settlement/generated-split-at-the-second-attempt::generated       matches all 16 lines
 trace sole_settlement/generated-split-beside-a-child-that-waits-already::generated  matches all 15 lines
 trace sole_settlement/generated-split-in-two::generated                      matches all 10 lines
+trace sole_settlement/generated-split-in-two-with-a-torrent-named-twice::generated  matches all 11 lines
 trace sole_settlement/generated-split-twice::generated                       matches all 15 lines
 trace sole_settlement/generated-split-with-a-missing-torrent::generated      matches all 16 lines
 trace sole_settlement/generated-split::generated                             matches all 14 lines
