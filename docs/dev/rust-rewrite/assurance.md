@@ -69,7 +69,7 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 - **Ways around it:** none known
 - **Now:** none. Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends.
 - **Evidence:** `harness bitmagnet_dht::inbound::proofs::*`
-- **Controls:** 19 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
+- **Controls:** 21 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
 - **Missing:** A proof about whole messages, so this has no level 5 yet.
 - **Architecture:** None before the proof: `decode_inbound` is the only way in.
 - **Way to L5:** Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length.

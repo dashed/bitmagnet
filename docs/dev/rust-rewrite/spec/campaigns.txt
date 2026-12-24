@@ -1018,13 +1018,13 @@ harness bitmagnet_dht::inbound::proofs::a_container_starts_with_its_letter_down_
 harness bitmagnet_dht::inbound::proofs::a_key_needs_a_value_before_the_dictionary_ends                  3 covers
 harness bitmagnet_dht::inbound::proofs::a_length_is_the_number_that_its_digits_write_or_nothing         3 covers
 harness bitmagnet_dht::inbound::proofs::a_look_ahead_is_the_next_byte                                   2 covers
+harness bitmagnet_dht::inbound::proofs::a_number_is_what_the_standard_library_reads_between_i_and_e     4 covers, the_length_and_a_byte for from_str_radix, ascii_is_text for from_utf8
+harness bitmagnet_dht::inbound::proofs::a_number_of_up_to_5_digits_comes_out_as_it_is_written           3 covers, ascii_is_text for from_utf8
 harness bitmagnet_dht::inbound::proofs::a_raw_string_is_what_follows_its_length_or_an_error             3 covers
 harness bitmagnet_dht::inbound::proofs::a_raw_string_with_a_long_length_is_an_error_unless_it_is_there  3 covers
 harness bitmagnet_dht::inbound::proofs::a_string_is_what_follows_its_length_or_an_error                 3 covers
 harness bitmagnet_dht::inbound::proofs::a_string_of_20_bytes_is_read_as_an_id                           2 covers
 harness bitmagnet_dht::inbound::proofs::a_string_with_a_long_length_is_an_error_unless_it_is_there      3 covers
-harness bitmagnet_dht::inbound::proofs::an_integer_with_a_minus_is_the_number_that_is_written           2 covers, ascii_is_text for from_utf8
-harness bitmagnet_dht::inbound::proofs::an_integer_without_a_sign_is_the_number_that_is_written         2 covers, ascii_is_text for from_utf8
 harness bitmagnet_dht::inbound::proofs::only_numbers_as_bep_3_writes_them_are_numbers                   5 covers
 harness bitmagnet_dht::inbound::proofs::the_text_of_a_number_ends_at_the_first_e                        3 covers
 
