@@ -232,6 +232,35 @@ class Verdict(unittest.TestCase):
         self.assertEqual((results, len(broken)), ([], 1))
         self.assertIn("did not start", broken[0])
 
+    def test_a_job_does_not_start_without_its_tools(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            campaigns_txt = Path(scratch) / "campaigns.txt"
+            campaigns_txt.write_text(LIST)
+            for name in ("spock", "everystate", "jq"):
+                (Path(scratch) / name).write_text("#!/bin/sh\n")
+                (Path(scratch) / name).chmod(0o755)
+            with (mock.patch.object(campaigns, "LIST", campaigns_txt),
+                  mock.patch.dict(os.environ, {"PATH": scratch, "GITHUB_JOB": "job"})):
+                self.assertEqual(
+                    campaigns.absent("job"),
+                    ["z3 is missing, which the `inductive` lines of job need"])
+                with self.assertRaises(SystemExit) as ended, contextlib.redirect_stderr(io.StringIO()):
+                    campaigns.start(Path(scratch) / "kept")
+                self.assertEqual(ended.exception.code, 2)
+                self.assertFalse((Path(scratch) / "kept").exists())
+                self.assertEqual(campaigns.absent("another job"), [])
+                (Path(scratch) / "z3").symlink_to("spock")
+                self.assertEqual(campaigns.absent("job"), [])
+                (Path(scratch) / "everystate").unlink()
+                self.assertIn("everystate is missing", campaigns.absent("job")[0])
+
+    def test_the_version_of_a_tool(self):
+        for said, line in (("spock 0.18.0", ("tool spock", "0.18.0", "")),
+                           ("Z3 version 4.8.12 - 64 bit", ("tool z3", "4.8.12", ""))):
+            with spock_that_says(said, 0):
+                self.assertEqual(list(campaigns.version(campaigns.SPOCK)), [line])
+        with spock_that_says("no idea", 0), self.assertRaises(campaigns.NoVerdict):
+            list(campaigns.version(campaigns.SPOCK))
 
     def test_an_altered_recording_is_one_field_away(self):
         lines = ['{"state":{"a":1,"b":1}}', '{"action":"x","state":{"a":1,"b":2}}']

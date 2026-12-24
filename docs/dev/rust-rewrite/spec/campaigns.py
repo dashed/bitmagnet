@@ -16,12 +16,14 @@ that make a job keep in DIR what it ran. `verdict` comes last and compares the j
                                  records are in DIR/JOB
 
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
-has no line, ran twice or gave no verdict. SPOCK, EVERYSTATE and LAKE name the binaries.
+has no line, ran twice or gave no verdict. `start` does so if a tool is missing that the job needs.
+SPOCK, EVERYSTATE and LAKE name the binaries.
 """
 
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,17 @@ SPOCK = os.environ.get("SPOCK", "spock")
 EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
 LEAN = SPEC.parents[3] / "bitmagnet-lean"
 LAKE = os.environ.get("LAKE", "lake")
+# `spock prove` starts it by this name.
+SOLVER = "z3"
+# What the lines of each kind need. A driver reads with jq which binary Cargo has built.
+TOOLS = {
+    "model": (SPOCK,),
+    "inductive": (SPOCK, SOLVER),
+    "trace": (SPOCK,),
+    "driver": (SPOCK, "jq"),
+    "chart": (EVERYSTATE,),
+    "theorem": (LAKE,),
+}
 
 
 class NoVerdict(Exception):
@@ -174,12 +187,17 @@ def run(*command, cwd=SPEC, verdicts=()):
 
 
 def version(tool):
-    name, _, number = run(tool, "--version").strip().partition(" ")
-    yield f"tool {name}", number, ""
+    # `spock 0.18.0`, and `Z3 version 4.8.12 - 64 bit`
+    said = run(tool, "--version")
+    if not (words := re.match(r"(\w+)\D+([\d.]+)", said)):
+        raise NoVerdict(f"{tool} does not say which version it is: {said.strip()}")
+    yield f"tool {words[1].lower()}", words[2], ""
 
 
 def models():
     yield from version(SPOCK)
+    if expected("inductive"):
+        yield from version(SOLVER)
     report = run(SPOCK, "check", "--json", "--no-cache", str(SPEC), verdicts=(1, 15, 150))
     yield from from_spock_check("\n".join(map(answered, report.splitlines())))
     # `spock check` accepts no model whose proof has to fail, so these are not in the specs.
@@ -417,7 +435,18 @@ def collect(campaigns):
     return results, []
 
 
+def absent(job):
+    """The tools that the lines of the job need, and that are not here."""
+    kinds = {line.split()[0] for line in sections(LIST.read_text()).get(job, ())}
+    needed = {tool: kind for kind in sorted(kinds) for tool in TOOLS.get(kind, ())}
+    return [f"{tool} is missing, which the `{kind}` lines of {job} need"
+            for tool, kind in sorted(needed.items()) if not shutil.which(tool)]
+
+
 def start(directory):
+    if missing := absent(os.environ.get("GITHUB_JOB")):
+        print(*missing, sep="\n", file=sys.stderr)
+        sys.exit(2)
     directory = Path(directory).resolve()
     if directory.exists():
         sys.exit(f"{directory} exists: it may hold the results of another run")

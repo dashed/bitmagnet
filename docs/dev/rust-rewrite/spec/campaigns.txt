@@ -9,6 +9,7 @@
 
 tool spock       0.18.0
 tool everystate  0.4.6
+tool z3          4.8.12
 
 # spock check. A good model that ends after fewer than 100 states says so here.
 model batch_queue::batch_queue                                            ok
