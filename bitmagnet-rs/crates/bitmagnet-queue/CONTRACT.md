@@ -159,12 +159,13 @@ byte-identical. A handler may return
 then rolls back and the row is left byte-identical and unlocked. A panic is
 always a failure, never an abstention.
 
-Every claim is made and settled in one place, `claim.rs`: the generic consumer,
-`process_torrent_batch`, whose role only has functions, and each
-`process_torrent` admission. The order of the steps is in the types. `Claimed` owns the open transaction, running the handler
-turns it into `Ran`, and settling, splitting or releasing the job takes `Ran` by
-value, so a job cannot be settled twice, before its handler ran, or after it was
-given back. Dropping either value rolls back.
+Every claim is made and settled in one place, `claim.rs`, whatever claims it: a
+queue by its name, `process_torrent_batch`, whose role only has functions, and
+each `process_torrent` admission. The order of the steps is in the types.
+`Claimed` owns the open transaction, running the handler turns it into `Ran`, and
+settling, splitting or releasing the job takes `Ran` by value, so a job cannot be
+settled twice, before its handler ran, or after it was given back. Dropping either
+value rolls back.
 
 The transaction starts with `SET LOCAL lock_timeout = '30s'`, as a statement of
 its own, so the claim SQL is unchanged. A claim or settle that waits on a lock

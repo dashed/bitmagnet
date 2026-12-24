@@ -297,7 +297,7 @@ pub enum JobVerdict {
 /// Result of one admitted claim attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmittedConsumeOutcome {
-    /// The job was settled exactly as the generic consumer settles it.
+    /// The job was settled as a job of any other queue is.
     Settled(ConsumeOutcome),
     /// The handler abstained; the row was left untouched and unlocked.
     Abstained { job: DequeuedJob, reason: String },
