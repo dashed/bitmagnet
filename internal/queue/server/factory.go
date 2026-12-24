@@ -23,13 +23,15 @@ type Params struct {
 
 type Result struct {
 	fx.Out
-	Worker           worker.Worker        `group:"workers"`
-	JobsClaimedTotal prometheus.Collector `group:"prometheus_collectors"`
+	Worker             worker.Worker        `group:"workers"`
+	JobsClaimedTotal   prometheus.Collector `group:"prometheus_collectors"`
+	CleanupLastSuccess prometheus.Collector `group:"prometheus_collectors"`
 }
 
 func New(p Params) Result {
 	stopped := make(chan struct{})
 	jobsClaimed := newJobsClaimedTotal()
+	cleanupLastSuccess := newCleanupLastSuccess()
 
 	return Result{
 		Worker: worker.NewWorker(
@@ -71,12 +73,13 @@ func New(p Params) Result {
 						stopped: stopped,
 						query:   query,
 						// pool:       pool,
-						handlers:      handlers,
-						standbyQueues: standby,
-						standbyLag:    p.Config.StandbyLag,
-						jobsClaimed:   jobsClaimed,
-						gcInterval:    time.Minute * 10,
-						logger:        logger,
+						handlers:           handlers,
+						standbyQueues:      standby,
+						standbyLag:         p.Config.StandbyLag,
+						jobsClaimed:        jobsClaimed,
+						gcInterval:         time.Minute * 10,
+						cleanupLastSuccess: cleanupLastSuccess,
+						logger:             logger,
 					}
 					// todo: Fix!
 					//nolint:contextcheck
@@ -88,6 +91,7 @@ func New(p Params) Result {
 				},
 			},
 		),
-		JobsClaimedTotal: jobsClaimed,
+		JobsClaimedTotal:   jobsClaimed,
+		CleanupLastSuccess: cleanupLastSuccess,
 	}
 }

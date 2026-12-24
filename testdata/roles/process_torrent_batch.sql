@@ -14,6 +14,8 @@ GRANT USAGE ON SCHEMA public TO {owner};
 GRANT USAGE ON TYPE public.queue_job_status TO {owner};
 GRANT SELECT ON public.torrents, public.torrent_contents TO {owner};
 GRANT SELECT, INSERT, UPDATE ON public.queue_jobs TO {owner};
+-- Migration 40, the cleanup. Only queue_delete_overdue_jobs() deletes jobs.
+GRANT DELETE ON public.queue_jobs TO {owner};
 
 ALTER FUNCTION public.process_torrent_batch_claim_job() OWNER TO {owner};
 ALTER FUNCTION public.process_torrent_batch_settle_processed(text, bigint) OWNER TO {owner};
@@ -27,6 +29,7 @@ ALTER FUNCTION public.process_torrent_batch_enqueue_plan(
   text[], timestamptz[], integer[], text, timestamptz, timestamptz
 ) OWNER TO {owner};
 ALTER FUNCTION public.process_torrent_batch_status_counts() OWNER TO {owner};
+ALTER FUNCTION public.queue_delete_overdue_jobs() OWNER TO {owner};
 
 -- The program itself reads and writes no table.
 CREATE ROLE {runtime} LOGIN PASSWORD 'test' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
@@ -43,5 +46,6 @@ GRANT EXECUTE ON FUNCTION
   public.process_torrent_batch_enqueue_plan(
     text[], timestamptz[], integer[], text, timestamptz, timestamptz
   ),
-  public.process_torrent_batch_status_counts()
+  public.process_torrent_batch_status_counts(),
+  public.queue_delete_overdue_jobs()
 TO {runtime};

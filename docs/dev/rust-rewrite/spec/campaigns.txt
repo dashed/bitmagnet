@@ -39,6 +39,31 @@ model both_workers::bug_unguarded_handoff                                 invari
 model both_workers::driven_alone                                          ok
 model both_workers::driven_handoff                                        ok
 
+model queue_cleanup::cleanup                                              ok
+model queue_cleanup::cleanup_of_two_asks                                  ok
+model queue_cleanup::every_overdue_job_goes                               ok
+model queue_cleanup::every_stop_ends                                      ok
+model queue_cleanup::before_one_statement_deletes_everything              property State::every_overdue_job_goes
+model queue_cleanup::before_a_cleaner_waits_for_the_other                 invariant State::no_cleaner_waits
+model queue_cleanup::before_a_job_without_a_time_stays                    step_property State::a_sweep_leaves_nothing_overdue
+model queue_cleanup::before_a_stop_waits_for_the_sweep                    property State::a_stop_ends
+model queue_cleanup::before_a_cleaner_says_nothing                        step_property State::it_says_what_it_did
+model queue_cleanup::before_no_program_cleans_up                          invariant State::someone_is_in_charge
+model queue_cleanup::an_image_that_ignores_the_setting                    ok
+model queue_cleanup::bug_ignores_the_status                               step_property State::only_overdue_jobs_go
+model queue_cleanup::bug_deletes_nothing                                  step_property State::a_sweep_leaves_nothing_overdue
+model queue_cleanup::bug_deletes_at_the_cutoff                            step_property State::only_overdue_jobs_go
+model queue_cleanup::bug_says_so_before_it_commits                        step_property State::it_says_what_it_did
+model queue_cleanup::bug_a_switch_leaves_nobody                           invariant State::someone_is_in_charge
+model queue_cleanup::driven                                               ok
+model queue_cleanup::driven_interrupted                                   ok in only 1 states
+
+model cleanup_owner::owner                                                ok in only 63 states
+model cleanup_owner::bug_sweeps_only_after_a_job                          property Owner::every_due_batch_goes
+model cleanup_owner::bug_sweeps_only_in_a_pause                           property Owner::every_due_batch_goes
+model cleanup_owner::bug_deletes_everything_first                         property Owner::every_job_is_taken
+model cleanup_owner::bug_tries_again_at_once                              invariant Owner::waits_after_an_error
+
 model ensure_job::ensure_job                                              ok
 model ensure_job::a_job_for_each_torrent                                  ok
 model ensure_job::everything_is_read_once_the_calls_stop                  ok
@@ -349,6 +374,14 @@ driver queue_worker::process_torrent_worker_with_stops              ok in 4 runs
 driver queue_worker::known_bug_process_torrent_claims_after_a_stop  invariant(State::takes_nothing_after_a_stop)
 driver queue_worker::bug_process_torrent_refuses_everything         refused_enabled
 
+driver queue_cleanup::cleaners                                    ok in 40 runs
+driver queue_cleanup::cleaners_beside_jobs                        ok in 40 runs
+driver queue_cleanup::cleaners_interrupted                        ok in 40 runs
+driver queue_cleanup::bug_real_cleaners_ignore_the_status         diverges
+driver queue_cleanup::bug_real_cleaners_delete_nothing            diverges
+driver queue_cleanup::bug_real_cleaners_delete_at_the_cutoff      diverges
+driver queue_cleanup::bug_nobody_runs_the_rust_cleaner            diverges
+
 driver import_stream::go_importer                                 ok in 200 runs
 driver import_stream::go_importer_while_open                      ok in 60 runs
 driver import_stream::bug_notes_before_the_commit                 diverges
@@ -466,6 +499,7 @@ trace sole_settlement/generated_beside_go-left-to-go::generated              div
 generated worker_loop             passed 60 tests
 generated deletes                 passed 80 tests
 generated job_parity              passed 1500 tests
+generated cleanup_parity          passed 600 tests
 generated feed_parity             passed 5000 tests
 generated feed_text               passed 5000 tests
 

@@ -433,8 +433,7 @@ func pathSearchFilters(input TorrentContentSearchQueryInput) pathsearch.Filters 
 // PostgreSQL path falls back to when GraphQL `limit` is omitted. The L3 route must
 // size its candidate budget AND paginate from the SAME default — otherwise an
 // omitted limit makes searchPageLimit return 0, collapsing candidateBudget to
-// ~OversampleFactor and serving that tiny set (with paginate(limit=0) returning
-// everything) as a falsely-complete result (P0-5).
+// ~OversampleFactor and serving no rows (P0-5).
 const defaultPageSize uint = 10
 
 // defaultAggregationBudget mirrors the aggregation budget set by q.DefaultOption
