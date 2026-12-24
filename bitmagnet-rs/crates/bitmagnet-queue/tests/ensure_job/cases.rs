@@ -571,6 +571,34 @@ async fn a_transaction_that_asks_twice_adds_one_job() {
     database.drop().await;
 }
 
+/// New jobs are due in the order in which the caller names them, though they are
+/// added in another one. The order here is that of a worker's claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
+async fn new_jobs_are_due_in_the_order_of_the_call() {
+    let database = Database::copy("order").await;
+    let jobs: Vec<QueueJob> = (0..50).map(|n| job(&[format!("{n:040x}")])).collect();
+    let named: Vec<String> = jobs.iter().map(|job| job.fingerprint.clone()).collect();
+    assert!(!named.is_sorted(), "both orders are the same");
+    QueueStore::new(database.pool.clone())
+        .ensure_jobs(&jobs)
+        .await
+        .unwrap();
+    let due: Vec<String> = sqlx::query_scalar(
+        "SELECT fingerprint FROM queue_jobs ORDER BY (status = 'retry'), priority, run_after",
+    )
+    .fetch_all(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(due, named);
+    let times: i64 = sqlx::query_scalar("SELECT count(DISTINCT run_after) FROM queue_jobs")
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+    assert_eq!(times, 50, "two are due at the same time");
+    database.drop().await;
+}
+
 /// What the documentation says about a stricter isolation level: the transaction
 /// fails, and does not go by what it saw before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
