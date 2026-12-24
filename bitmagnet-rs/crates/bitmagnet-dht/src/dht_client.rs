@@ -97,46 +97,6 @@ pub enum DhtClientError<E> {
     RegistryClosed,
 }
 
-/// Backward-compatible failures from the original `ping`/`find_node` client.
-///
-/// This deliberately remains a separate, closed enum so legacy exhaustive
-/// matches and error text are unaffected by methods added to [`DhtClient`].
-#[derive(Debug, thiserror::Error)]
-pub enum PingFindNodeClientError<E> {
-    /// Registration, encoding, or the exact underlying transport failure.
-    #[error("ping/find-node query failed: {0}")]
-    QuerySend(
-        #[from]
-        #[source]
-        QuerySendError<E>,
-    ),
-    /// An address-verified KRPC error envelope from the queried node.
-    #[error("remote KRPC error {error:?}")]
-    RemoteError {
-        response_source: SocketAddr,
-        message: Box<KrpcMessage>,
-        error: KrpcError,
-    },
-    /// An address-verified `y=r` envelope omitted its return dictionary.
-    #[error("return data missing from response")]
-    MissingReturnBody {
-        response_source: SocketAddr,
-        message: Box<KrpcMessage>,
-    },
-    /// An address-verified `y=e` envelope omitted its error body.
-    #[error("error missing from response")]
-    MissingErrorBody {
-        response_source: SocketAddr,
-        message: Box<KrpcMessage>,
-    },
-    /// The configured query timeout elapsed after the datagram send succeeded.
-    #[error("query timed out")]
-    Timeout,
-    /// The shared transaction registry closed while the query was pending.
-    #[error("transaction registry closed")]
-    RegistryClosed,
-}
-
 struct AcceptedQueryResponse {
     response_source: SocketAddr,
     message: Box<KrpcMessage>,
@@ -387,104 +347,6 @@ where
     }
 }
 
-/// The original borrowed two-method client surface.
-///
-/// This wrapper preserves the legacy lifetime, generic shape, `const` constructor,
-/// and borrowed registry ownership. Each operation delegates through a fresh
-/// owned [`DhtClient`] handle whose registry clone shares the same state.
-pub struct PingFindNodeClient<'a, I> {
-    local_id: Id20,
-    registry: &'a TransactionRegistry<I>,
-    query_timeout: Duration,
-}
-
-impl<'a, I> PingFindNodeClient<'a, I>
-where
-    I: TransactionIdIssuer,
-{
-    #[must_use]
-    pub const fn new(
-        local_id: Id20,
-        registry: &'a TransactionRegistry<I>,
-        query_timeout: Duration,
-    ) -> Self {
-        Self {
-            local_id,
-            registry,
-            query_timeout,
-        }
-    }
-
-    /// Send one `ping` through the generalized client core.
-    pub async fn ping<S>(
-        &self,
-        sender: &mut S,
-        remote: SocketAddr,
-    ) -> Result<PingResult, PingFindNodeClientError<S::Error>>
-    where
-        S: DatagramSender,
-    {
-        self.owned_client()
-            .ping(sender, remote)
-            .await
-            .map_err(map_legacy_client_error)
-    }
-
-    /// Send one `find_node` through the generalized client core.
-    pub async fn find_node<S>(
-        &self,
-        sender: &mut S,
-        remote: SocketAddr,
-        target: Id20,
-    ) -> Result<FindNodeResult, PingFindNodeClientError<S::Error>>
-    where
-        S: DatagramSender,
-    {
-        self.owned_client()
-            .find_node(sender, remote, target)
-            .await
-            .map_err(map_legacy_client_error)
-    }
-
-    fn owned_client(&self) -> DhtClient<I> {
-        DhtClient::new(self.local_id, self.registry, self.query_timeout)
-    }
-}
-
-fn map_legacy_client_error<E>(error: DhtClientError<E>) -> PingFindNodeClientError<E> {
-    match error {
-        DhtClientError::QuerySend(error) => PingFindNodeClientError::QuerySend(error),
-        DhtClientError::RemoteError {
-            response_source,
-            message,
-            error,
-        } => PingFindNodeClientError::RemoteError {
-            response_source,
-            message,
-            error,
-        },
-        DhtClientError::MissingReturnBody {
-            response_source,
-            message,
-        } => PingFindNodeClientError::MissingReturnBody {
-            response_source,
-            message,
-        },
-        DhtClientError::MissingErrorBody {
-            response_source,
-            message,
-        } => PingFindNodeClientError::MissingErrorBody {
-            response_source,
-            message,
-        },
-        DhtClientError::Timeout => PingFindNodeClientError::Timeout,
-        DhtClientError::RegistryClosed => PingFindNodeClientError::RegistryClosed,
-        DhtClientError::MissingScrapeBloomFilters { .. } => {
-            unreachable!("ping/find-node methods cannot validate scrape bloom filters")
-        }
-    }
-}
-
 fn project_nodes(nodes: Option<Vec<CompactNode>>) -> Vec<RoutingNode> {
     nodes
         .unwrap_or_default()
@@ -525,23 +387,6 @@ mod tests {
         }
     }
 
-    const fn legacy_const_client<'a>(
-        registry: &'a TransactionRegistry<NonCloneIssuer>,
-    ) -> PingFindNodeClient<'a, NonCloneIssuer> {
-        PingFindNodeClient::new(Id20::ZERO, registry, Duration::ZERO)
-    }
-
-    fn legacy_error_variant<E>(error: &PingFindNodeClientError<E>) -> &'static str {
-        match error {
-            PingFindNodeClientError::QuerySend(_) => "query_send",
-            PingFindNodeClientError::RemoteError { .. } => "remote_error",
-            PingFindNodeClientError::MissingReturnBody { .. } => "missing_return_body",
-            PingFindNodeClientError::MissingErrorBody { .. } => "missing_error_body",
-            PingFindNodeClientError::Timeout => "timeout",
-            PingFindNodeClientError::RegistryClosed => "registry_closed",
-        }
-    }
-
     struct RespondingSender<I> {
         registry: TransactionRegistry<I>,
         source: SocketAddr,
@@ -560,7 +405,7 @@ mod tests {
             _destination: SocketAddr,
             datagram: &'a [u8],
         ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
-            let query = KrpcMessage::decode(datagram).expect("typed client query decodes");
+            let query = KrpcMessage::decode_inbound(datagram).expect("typed client query decodes");
             let response = KrpcMessage {
                 transaction_id: query.transaction_id.clone(),
                 message_type: ByteString::new(b"r"),
@@ -633,41 +478,6 @@ mod tests {
             PingResult { id: id(2) }
         );
         assert_eq!(sender.queries.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn legacy_wrapper_retains_its_lifetime_const_constructor_and_error_contract() {
-        let registry = TransactionRegistry::new(NonCloneIssuer(1));
-        let remote = "192.0.2.1:6881".parse().expect("test address");
-        let mut sender = RespondingSender {
-            registry: registry.clone(),
-            source: remote,
-            response: response(id(2)),
-            queries: Vec::new(),
-        };
-        let client: PingFindNodeClient<'_, NonCloneIssuer> = legacy_const_client(&registry);
-        assert_eq!(
-            client
-                .ping(&mut sender, remote)
-                .await
-                .expect("ping response"),
-            PingResult { id: id(2) }
-        );
-
-        let error = PingFindNodeClientError::<Infallible>::QuerySend(QuerySendError::Register(
-            RegisterError::RegistryClosed,
-        ));
-        assert_eq!(legacy_error_variant(&error), "query_send");
-        assert_eq!(
-            error.to_string(),
-            "ping/find-node query failed: could not register KRPC query: transaction registry is closed"
-        );
-        assert_eq!(
-            Error::source(&error)
-                .expect("legacy query-send source")
-                .to_string(),
-            "could not register KRPC query: transaction registry is closed"
-        );
     }
 
     #[tokio::test]

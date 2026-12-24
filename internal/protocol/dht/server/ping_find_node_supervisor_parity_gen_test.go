@@ -28,7 +28,7 @@ import (
 var updateDHTPingFindNodeSupervisorParity = flag.Bool(
 	"update-dht-ping-find-node-supervisor-parity",
 	false,
-	"rewrite the Rust DHT ping/find-node finite supervisor fixture",
+	"rewrite the Rust DHT ping/find-node supervisor fixture",
 )
 
 type pingFindNodeSupervisorFixture struct {
@@ -149,8 +149,8 @@ func TestGenerateDHTPingFindNodeSupervisorParity(t *testing.T) {
 	sentinel := errors.New("supervisor transport sentinel")
 	scenarios := []pingFindNodeSupervisorScenario{
 		{
-			id: "unowned_go_204_rust_pause", goTerminal: "method_unknown_reply_sent",
-			rustTerminal: "unowned_query", wire: query("U1", dht.QGetPeers), source: remote,
+			id: "unknown_method_204", goTerminal: "method_unknown_reply_sent",
+			rustTerminal: "reply_sent", wire: query("U1", dht.QGetPeers), source: remote,
 			responseErr: dhtresponder.ErrMethodUnknown,
 		},
 		{

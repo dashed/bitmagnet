@@ -58,17 +58,16 @@ type pingFindNodeDriverNode struct {
 }
 
 type pingFindNodeDriverExpected struct {
-	GoOutcome          string                  `json:"goOutcome"`
-	RustOutcome        string                  `json:"rustOutcome"`
-	Events             []string                `json:"events"`
-	RustEvents         []string                `json:"rustEvents"`
-	Destination        *pingFindNodeDriverAddr `json:"destination,omitempty"`
-	WireHex            string                  `json:"wireHex,omitempty"`
-	SendCalls          int                     `json:"sendCalls"`
-	ReceiveCalls       int                     `json:"receiveCalls"`
-	PendingAfter       bool                    `json:"pendingAfter,omitempty"`
-	IntentionalPartial bool                    `json:"intentionalPartial,omitempty"`
-	SendFailureLogged  bool                    `json:"sendFailureLogged,omitempty"`
+	GoOutcome         string                  `json:"goOutcome"`
+	RustOutcome       string                  `json:"rustOutcome"`
+	Events            []string                `json:"events"`
+	RustEvents        []string                `json:"rustEvents"`
+	Destination       *pingFindNodeDriverAddr `json:"destination,omitempty"`
+	WireHex           string                  `json:"wireHex,omitempty"`
+	SendCalls         int                     `json:"sendCalls"`
+	ReceiveCalls      int                     `json:"receiveCalls"`
+	PendingAfter      bool                    `json:"pendingAfter,omitempty"`
+	SendFailureLogged bool                    `json:"sendFailureLogged,omitempty"`
 }
 
 type pingFindNodeDriverScenario struct {
@@ -191,7 +190,7 @@ func TestGenerateDHTPingFindNodeDriverParity(t *testing.T) {
 		{id: "ping_missing_arguments_one_byte_tid", rustOutcome: "reply_sent", wire: message("P", dht.YQuery, dht.QPing, nil), source: scoped, origin: origin, responseErr: dht.Error{Code: dht.ErrorCodeProtocolError, Msg: "missing arguments"}},
 		{id: "find_node_three_byte_tid_mapped_source", rustOutcome: "reply_sent", wire: message("FN1", dht.YQuery, dht.QFindNode, args(node.ID)), source: mapped, origin: origin, nodes: []dht.NodeInfo{node}, response: dht.Return{ID: origin, Nodes: dht.CompactIPv4NodeInfo{node}}},
 		{id: "mixed_request_fields_cleared", rustOutcome: "reply_sent", wire: mustPingFindNodeDriverBencode(t, mixed), source: remote, origin: origin, response: dht.Return{ID: origin}},
-		{id: "unowned_query_is_partial_no_reply", rustOutcome: "unowned_query", wire: message("U1", dht.YQuery, dht.QGetPeers, args(protocol.ID{})), source: remote, origin: origin, responseErr: dht.Error{Code: dht.ErrorCodeMethodUnknown, Msg: "method Unknown"}},
+		{id: "unknown_method_204", rustOutcome: "reply_sent", wire: message("U1", dht.YQuery, dht.QGetPeers, args(protocol.ID{})), source: remote, origin: origin, responseErr: dht.Error{Code: dht.ErrorCodeMethodUnknown, Msg: "method Unknown"}},
 		{id: "send_failure_is_typed", rustOutcome: "send_error", wire: message("S1", dht.YQuery, dht.QPing, args(protocol.ID{})), source: remote, origin: origin, response: dht.Return{ID: origin}, sendFails: true},
 	}
 
@@ -262,10 +261,6 @@ func runPingFindNodeDriverScenario(t *testing.T, scenario pingFindNodeDriverScen
 		}
 		expected.GoOutcome = "reply_sent"
 		expected.RustEvents = []string{"receive", "send"}
-		if scenario.id == "unowned_query_is_partial_no_reply" {
-			expected.IntentionalPartial = true
-			expected.RustEvents = []string{"receive"}
-		}
 		if scenario.sendFails {
 			expected.GoOutcome = "send_error_swallowed"
 		}
