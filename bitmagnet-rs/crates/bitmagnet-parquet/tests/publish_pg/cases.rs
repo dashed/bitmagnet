@@ -203,35 +203,36 @@ fn a_seal_goes_on_from_a_manifest_that_is_on_disk() {
     }));
 }
 
-/// A seal is killed after it renamed the manifest, while another command makes a delta. That
-/// command writes the watermark for the seal, and the manifest has to be on disk before. It catches
-/// a command that puts on disk what others have named only when it begins.
+/// Two commands make the same delta, and the late one has nothing to name any more. It still writes
+/// the watermark for a seal that was killed after it renamed the manifest, which has to be on disk
+/// before. It catches a command that puts on disk what others have named only when it begins.
 #[test]
 #[ignore = "requires BITMAGNET_PARQUET_TEST_DATABASE_URL, a migrated database"]
-fn a_delta_goes_on_from_a_seal_that_was_killed_meanwhile() {
+fn a_late_delta_goes_on_from_a_seal_that_was_killed() {
     block_on(World::with_database(async |database| {
         let mut world = World::new(&database).await?;
         with_a_base(&mut world).await?;
         world.put(2, 2).await?;
         let root = world.root().to_owned();
         let draft = root.join("delta").join("draft-0");
-        let (delta, stop) = world.start(DELTA, 2)?;
+        let (late, stop) = world.start(DELTA, 2)?;
         go_to(
-            &delta,
+            &late,
             stop,
             |op| matches!(op, Op::Sync(path) if path.starts_with(&draft)),
         )?
         .context("no delta")?;
+        run(&world, DELTA, 2)?;
 
         let (seal, stop) = world.start(SEAL, 2)?;
         go_to(&seal, stop, renames_to(&root.join(tree::MANIFEST)))?.context("no manifest")?;
         go_to(&seal, seal.run()?, syncs(&root))?.context("no sync of it")?;
         seal.kill()?;
 
-        let mut stop = delta.run()?;
+        let mut stop = late.run()?;
         while let Stop::At(_) = stop {
             world.check().await?;
-            stop = delta.run()?;
+            stop = late.run()?;
         }
         ensure!(
             matches!(stop, Stop::Ended(status) if status.success()),
