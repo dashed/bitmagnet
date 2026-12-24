@@ -27,6 +27,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
+| `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 
 ## What is established, and what isn't
@@ -989,6 +990,38 @@ real crawler.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
+```
+
+## The loop that takes every datagram
+
+All that the DHT hears comes through one loop, `DhtConcurrentSupervisor::run`. Until now any reply that
+could not be sent ended it, and with it the program. Who asks has a say in where the reply goes and how
+long it gets: a query from port 0 was enough.
+
+`dht_loop.spock` is the model of that loop. A step is something that happens to it: a query arrives, a
+receive fails or the socket goes, a send ends, time passes, somebody asks for the stop. These hold in all
+of the 149,351 states of `dht`, with 5 queries, room for 2 replies and 2 refusals, and 3 receives that fail
+although the socket is fine:
+
+- Only a socket that is gone ends the loop by itself, and it always does, in a time that is known.
+- After a failed receive the loop waits before it tries again, whatever else happens. It never tries twice
+  in a tick, and never later than it should.
+- A stop ends it at once, also in such a wait.
+- Each query is answered, refused or dropped, and each of these is counted. A reply that fails takes no
+  other with it, and its place is free again.
+- No send goes on after the end.
+
+The first three `bug_` models are what the loop did: it ended at a failed reply, at a failed refusal and at
+one failed receive. The others break one of these rules each. `real_limit` has the numbers of the code, for
+fewer queries: five failures in a row, after waits of 1, 2, 4 and 8 ticks of 100 ms.
+
+The `test` blocks run the real loop (`bitmagnet-dht/src/dht_loop_drive.rs`) with a scripted socket and a
+clock that only a step moves. The driver reads the state from what the loop asks of the socket, from its
+counters and from its free places. The real socket is not in here; the tests in
+`bitmagnet-dht/tests/no_peer_ends_the_loop.rs` have that.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
 ```
 
 ## Comparing whole jobs with Go
