@@ -63,14 +63,14 @@ Planning the returned ordered hashes into child and continuation queue jobs is
 byte/fingerprint-gated against Go. Callers materialize each logical job's
 absolute `run_after` when the job is planned; one application-clock
 `created_at` is shared by the atomic multi-row insert, matching GORM
-slice-create behavior. The capability issues one INSERT. Since migration 37 it
-skips a planned job whose fingerprint is already active, pending or retry, leaves
-that row as it is, inserts the siblings, and returns how many rows it inserted.
-This differs from Go on purpose: there, and up to migration 36 here, one active
-job fails the whole INSERT with SQLSTATE 23505, which can keep the rest of a
-batch out of the queue (`docs/dev/rust-rewrite/spec/batch_queue.spock`). A
-processed or failed row does not block the same fingerprint from being queued
-again. The general strict producer still fails on a collision. It remains
+slice-create behavior. Since migration 39 the capability passes all pages to
+`ensure_process_torrent_jobs` in one call. A page that has a waiting job gets
+none, and that row stays as it is. A page whose jobs all run gets one more, since
+a running job may have read its torrents before this batch asked. The job for the
+next chunk is skipped if it is active. The return value is the number of rows
+added. Go's batch handler does the same with the same function
+(`docs/dev/rust-rewrite/spec/batch_queue.spock`). A processed or failed row does
+not block the same fingerprint from being queued again. The general strict producer still fails on a collision. It remains
 available for non-batch callers and tests, but the batch handler uses only the
 fixed capability.
 

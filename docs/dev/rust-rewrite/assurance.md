@@ -33,7 +33,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Queue | [Splitting, a retry, a crash or a lost reply never loses a torrent of a job](#worker-keeps-torrents) | L1, L2, L3 | L5 | P1 |
 | Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3 | L4 | P1 |
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L2, L3 | L5 | P1 |
-| Queue | [Every torrent that a batch selected gets a job, also if equal jobs are waiting](#batch-jobs) | L1, L2, L3 | L3 | P1 |
+| Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
 | Queue | [A finished job is deleted once its time is up, no other job ever is, and one program does it](#queue-cleanup) | none | L3 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | none | L5 | P2 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
@@ -299,7 +299,7 @@ A batch plans each torrent that it selects exactly once, and ends.
 
 ### batch-jobs
 
-Every torrent that a batch selected gets a job, also if equal jobs are waiting.
+After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/batch_pg.rs`
 - **Programs:** `bitmagnet-processor`
@@ -309,10 +309,10 @@ Every torrent that a batch selected gets a job, also if equal jobs are waiting.
 - **Evidence:** `model batch_queue::*`, `driver batch_queue::*`
 - **Controls:** in the same campaigns
 - **Bounds:** Two batches of a few pages. 12 histories for each setup.
-- **Missing:** A torrent whose job runs already is not read again until the next request.
-- **Architecture:** The batch uses the queue's shared function.
-- **Way to L3:** The same driver, with the known limits turned into rules.
-- **Done when:** `known_limit_a_running_job_is_enough` is gone from campaigns.txt.
+- **Missing:** A batch job that fails on each of its tries drops its chunk and the later ones. It ends as failed, where the metrics show it.
+- **Architecture:** None. The batch uses the queue's shared function, in Go too.
+- **Way to L3:** It is there. The driver runs the real worker with the rights of its own role.
+- **Done when:** `known_limit_a_running_job_is_enough` is gone from campaigns.txt, which it is.
 - **Depends on:** queue-covers-change, [#32](https://github.com/dashed/bitmagnet/issues/32)
 
 ### queue-cleanup
