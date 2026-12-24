@@ -307,7 +307,11 @@ def page(guarantees, abstractions, spare):
 def controls(file, lines, sources):
     """Yields what a planted fault should have been called and was not."""
     def first(at):
-        return next(one for one in at["guarantee"] if one["id"] == "dht-decoder")
+        one = next(one for one in at["guarantee"] if one["id"] == "dht-decoder")
+        # What the entry says today must not hide a fault.
+        for claim in ("levels", "evidence", "controls"):
+            one.pop(claim, None)
+        return one
 
     def claims(level):
         return lambda at: first(at).update(levels=[level])

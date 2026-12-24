@@ -1018,6 +1018,21 @@ harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specif
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
 
+harness bitmagnet_dht::inbound::proofs::a_container_ends_at_its_e_and_nowhere_else                      3 covers
+harness bitmagnet_dht::inbound::proofs::a_container_starts_with_its_letter_down_to_the_deepest_level    3 covers
+harness bitmagnet_dht::inbound::proofs::a_key_needs_a_value_before_the_dictionary_ends                  3 covers
+harness bitmagnet_dht::inbound::proofs::a_length_is_the_number_that_its_digits_write_or_nothing         3 covers
+harness bitmagnet_dht::inbound::proofs::a_look_ahead_is_the_next_byte                                   2 covers
+harness bitmagnet_dht::inbound::proofs::a_number_is_what_the_standard_library_reads_between_i_and_e     4 covers, the_length_and_a_byte for from_str_radix, ascii_is_text for from_utf8
+harness bitmagnet_dht::inbound::proofs::a_number_of_up_to_5_digits_comes_out_as_it_is_written           3 covers, ascii_is_text for from_utf8
+harness bitmagnet_dht::inbound::proofs::a_raw_string_is_what_follows_its_length_or_an_error             3 covers
+harness bitmagnet_dht::inbound::proofs::a_raw_string_with_a_long_length_is_an_error_unless_it_is_there  3 covers
+harness bitmagnet_dht::inbound::proofs::a_string_is_what_follows_its_length_or_an_error                 3 covers
+harness bitmagnet_dht::inbound::proofs::a_string_of_20_bytes_is_read_as_an_id                           2 covers
+harness bitmagnet_dht::inbound::proofs::a_string_with_a_long_length_is_an_error_unless_it_is_there      3 covers
+harness bitmagnet_dht::inbound::proofs::only_numbers_as_bep_3_writes_them_are_numbers                   5 covers
+harness bitmagnet_dht::inbound::proofs::the_text_of_a_number_ends_at_the_first_e                        3 covers
+
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
 
