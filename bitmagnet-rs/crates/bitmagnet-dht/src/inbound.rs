@@ -798,6 +798,9 @@ fn valid_generic_integer(raw: &[u8]) -> bool {
         && !(raw.starts_with(b"-") && digits == b"0")
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
