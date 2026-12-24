@@ -4,23 +4,23 @@
 //! says how the job ends.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_queue::{
     AdmittedConsumeOutcome, ConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueuePgError,
     QueueStore,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::caller::job;
 use super::database::Database;
+use super::go::Go;
 
 pub(super) enum Worker {
     Rust(BTreeMap<String, Running>),
+    /// Go's queue server, which `TestEnsureJobWorker` runs.
     Go(Go),
 }
 
@@ -44,11 +44,17 @@ impl Worker {
         Self::Rust(BTreeMap::new())
     }
 
+    pub(super) fn go(database: &Database) -> Result<Self> {
+        let (program, url) = ("SPOCK_DRIVE_GO_WORKER", "ENSURE_JOB_WORKER_DSN");
+        let go = Go::start(program, "TestEnsureJobWorker", url, &database.url("worker"))?;
+        Ok(Self::Go(go))
+    }
+
     /// Has it claim this job. `false` if the queue does not give it out.
     pub(super) async fn claim(&mut self, database: &Database, id: &str) -> Result<bool> {
         make_due(database, id).await?;
         match self {
-            Self::Go(go) => go.ask(&json!({ "claim": id })),
+            Self::Go(go) => Ok(go.ask(&json!({ "claim": id }))?["took"] == true),
             Self::Rust(jobs) => {
                 let (claimed, was_claimed) = oneshot::channel();
                 let (end, ended) = oneshot::channel();
@@ -98,7 +104,7 @@ impl Worker {
                     End::Failed => "the test says so",
                 };
                 let has_ended = go.ask(&json!({ "end": id, "error": error }))?;
-                ensure!(has_ended, "Go does not run {id}");
+                ensure!(has_ended["took"] == true, "Go does not run {id}");
                 Ok(())
             }
             Self::Rust(jobs) => {
@@ -134,54 +140,6 @@ impl Worker {
             }
         }
         Ok(())
-    }
-}
-
-/// Go's queue server, in a process of its own: `TestEnsureJobWorker` in
-/// `internal/queue/server`.
-pub(super) struct Go {
-    process: Child,
-    requests: Option<ChildStdin>,
-    replies: BufReader<ChildStdout>,
-}
-
-impl Go {
-    pub(super) fn start(program: &str, database: &Database) -> Result<Self> {
-        let mut process = Command::new(program)
-            .args(["-test.run", "^TestEnsureJobWorker$"])
-            .env("ENSURE_JOB_WORKER_DSN", database.url())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("start Go's worker")?;
-        let requests = process.stdin.take();
-        let replies = BufReader::new(process.stdout.take().context("its stdout")?);
-        Ok(Self {
-            process,
-            requests,
-            replies,
-        })
-    }
-
-    fn ask(&mut self, request: &Value) -> Result<bool> {
-        let requests = self.requests.as_mut().context("Go's worker has ended")?;
-        writeln!(requests, "{request}")?;
-        let mut reply = String::new();
-        self.replies.read_line(&mut reply)?;
-        let reply: Value =
-            serde_json::from_str(&reply).with_context(|| format!("Go says {reply:?}"))?;
-        if let Some(error) = reply["error"].as_str() {
-            bail!("Go's worker: {error}");
-        }
-        reply["took"].as_bool().context("whether it took the step")
-    }
-}
-
-impl Drop for Go {
-    fn drop(&mut self) {
-        // It ends at the end of its input.
-        self.requests = None;
-        let _ = self.process.wait();
     }
 }
 

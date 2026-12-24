@@ -193,11 +193,15 @@ impl Database {
 
     /// The URL of the template with the name of the copy. sqlx can write one, but
     /// adds options of its own, which Go's client hands on to the server.
-    pub(super) fn url(&self) -> String {
+    pub(super) fn url(&self, application_name: &str) -> String {
         let template = std::env::var(TEMPLATE_URL).expect("read before");
         let (address, options) = template.split_once('?').unwrap_or((&template, ""));
         let (server, _) = address.rsplit_once('/').expect("a database");
-        format!("{server}/{}?{options}", self.name)
+        let application = application_name.replace(' ', "%20");
+        format!(
+            "{server}/{}?{options}&application_name={application}",
+            self.name
+        )
     }
 
     pub(super) async fn empty(&self) {

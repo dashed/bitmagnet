@@ -49,7 +49,7 @@ pub struct TorznabSearchParams {
 
     /// Row offset (Go `query.Offset`). `None`/`0` means no offset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offset: Option<u32>,
+    pub offset: Option<u64>,
 }
 
 impl TorznabSearchParams {
@@ -84,7 +84,7 @@ impl TorznabSearchParams {
     }
 
     /// Set the row offset.
-    pub fn with_offset(mut self, offset: u32) -> Self {
+    pub fn with_offset(mut self, offset: u64) -> Self {
         self.offset = Some(offset);
         self
     }

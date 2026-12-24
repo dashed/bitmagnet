@@ -87,14 +87,14 @@ The owned scrape-worker checkpoint is
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`e2e9812c56f7bd2e8b698687bd6584212e8fdc496b64f56ca0fa6a09e4e4f40f`.
+`c2f8b9c6b6b1ae50399002de9690847faac82a7c663fa8206e9b63bdf69f85ea`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
 `e3b966631fcd035b721a6e505b2c368eb8c5c52f2e206c4465872f3d09ea0507`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`5e65ea9c0e10c0f40173728795ac48dc6aa0c5ac9b3f38c105a963cd4f7244d2`.
+`384b56f97b94806af9313e9f7c2fde0a5014436c166970673345816d05ade21c`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -419,7 +419,7 @@ at most 100 rows per dynamic non-persistent statement; pieces and queue jobs use
 at most 10. Every stage preserves planner order and each chunk restarts its bind
 numbers. A statement result's affected-row count is deliberately ignored.
 
-The SQL conflict policy is source-derived from Go:
+The SQL conflict policy is source-derived from Go, except for the last point:
 
 - `torrents` conflicts on `info_hash` and updates only `name`, `files_status`,
   `files_count`, `updated_at`, `files_data`, and `file_extensions`;
@@ -430,7 +430,9 @@ The SQL conflict policy is source-derived from Go:
   `has_subtitle`, `has_audio`, `compressed_bytes`, and `updated_at`, preserving
   `created_at`; and
 - `queue_jobs` is a plain insert with no conflict suppression, so an active
-  fingerprint conflict fails and rolls back the whole transaction.
+  fingerprint conflict fails and rolls back the whole transaction. Go did that
+  too. It now calls `ensure_process_torrent_jobs`, and saves a batch again after
+  an error that may pass. This writer does neither yet.
 
 That collision behavior is an activation blocker for direct Shadow routing. This
 atomic writer has no limit on the queue's depth and does not suppress the conflict,
@@ -617,7 +619,7 @@ state rather than across an arbitrary concurrent snapshot.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`5e65ea9c0e10c0f40173728795ac48dc6aa0c5ac9b3f38c105a963cd4f7244d2`,
+`384b56f97b94806af9313e9f7c2fde0a5014436c166970673345816d05ade21c`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -965,7 +967,9 @@ block_calls_started = banned + shutdown_block_calls_cancelled
 
 Completed tasks, completed block calls, and completed persistence sends retain
 their normal classification equations. Queued shutdown drops were never
-dequeued and remain separate. Every counter is saturating and monotonic;
+dequeued and remain separate. The peers of a request count from when the work on
+it begins. If a stop drops the request before that, it counts as cancelled, and
+its peers are in no counter. Every counter is saturating and monotonic;
 snapshots read fields independently with relaxed ordering, so conservation is
 promised only after exit.
 
@@ -1306,6 +1310,33 @@ again when it comes across their hashes again.
 For a single stage, that is the `run(shutdown)` which the rest of this section is
 about. The supervisor also uses it when another stage has failed.
 
+### The loop of a stage
+
+Get-peers, scrape, request-metainfo and source persistence do not receive, collect
+batches, limit, stop or count by themselves. That is `stage.rs`, whose
+documentation has the rules. A stage says what to do with a request or a batch and
+where the results go.
+
+- **The limit** covers a request until its result is in the next route. So the
+  results that wait for room there are no more than `max_inflight`.
+- **The counts** are kept where a request or a result leaves the stage, whichever
+  way that is. So a request is counted once by construction. A dropped call that
+  blocks a hash or writes a batch is counted as such: it may have taken effect.
+- **A panic** in a task closes the route, drops the other tasks as if the stage had
+  been told to end, counts them, and goes on in the caller. The supervisor sees
+  it and tells the other stages to end. Before, a panic counted nothing. Only the
+  request that the task worked on is in no public counter: the exit has the panic.
+
+**Triage** takes its batches from the module too (`Intake`), so it shares when a
+batch goes to work, that the queue is taken until all senders are gone, and what
+happens to the queue and to a batch that fills up when the stage ends. It has a
+loop of its own, because it ends when a next route is closed, and gives back the
+request that it could not hand on. So it still has to see to these by itself:
+
+- It works on one batch at a time, and takes nothing meanwhile.
+- When it ends within a batch, it counts what is left of it, each request once.
+- It hands requests on one after the other and in order, and waits for room.
+
 ### How a stage ends early
 
 For `DhtInfoHashTriageWorker`, shutdown is biased before first input,
@@ -1541,7 +1572,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`5e65ea9c0e10c0f40173728795ac48dc6aa0c5ac9b3f38c105a963cd4f7244d2`.
+`384b56f97b94806af9313e9f7c2fde0a5014436c166970673345816d05ade21c`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1640,7 +1671,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`e2e9812c56f7bd2e8b698687bd6584212e8fdc496b64f56ca0fa6a09e4e4f40f`.
+`c2f8b9c6b6b1ae50399002de9690847faac82a7c663fa8206e9b63bdf69f85ea`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
