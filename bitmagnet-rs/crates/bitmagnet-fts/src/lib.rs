@@ -15,10 +15,34 @@ pub use self::tsvector::{Tsvector, TsvectorWeight, MAX_LEXEME_BYTES, MAX_TSVECTO
 /// Port of Go `fts.AppQueryToTsquery`: turn a user-facing app query into the
 /// Postgres `tsquery` string Postgres would match against. Pure and
 /// deterministic, so it is asserted byte-for-byte against the Go test vectors.
+///
+/// The result is empty if there is no word. PostgreSQL takes a [`Tsquery`], which can't be.
 #[must_use]
 pub fn app_query_to_tsquery(raw: &str) -> String {
     tokens_to_tsquery(&lex_app_query(raw))
 }
+
+/// What a text asks PostgreSQL for: at least one word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tsquery(String);
+
+impl Tsquery {
+    /// `None` for a text without a word, such as `*`. It asks for nothing, so a search with it
+    /// finds what it finds without it, as in Go. PostgreSQL finds nothing for an empty `tsquery`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(app_query_to_tsquery(text))
+            .filter(|tsquery| !tsquery.is_empty())
+            .map(Self)
+    }
+
+    /// The text to cast to `tsquery`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Lexed app-query tokens, mirroring Go `queryLexer.readQueryToken`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum QToken {
@@ -289,7 +313,24 @@ fn collect_parens(tokens: &[QToken], open: usize) -> Vec<QToken> {
 
 #[cfg(test)]
 mod tests {
-    use super::app_query_to_tsquery;
+    use super::{app_query_to_tsquery, Tsquery};
+
+    #[test]
+    fn a_text_without_a_word_asks_for_nothing() {
+        for text in [
+            "", " ", "*", "\"", "\"\"", "-", "!", "()", "(!\"*\")", "|", ".", "&", "??", "\0",
+            "\u{fffd}",
+        ] {
+            assert_eq!(Tsquery::parse(text), None, "{text:?}");
+        }
+        for (text, tsquery) in [
+            ("* nebula", "nebula"),
+            ("!nebula", "! nebula"),
+            ("a*", "a:*"),
+        ] {
+            assert_eq!(Tsquery::parse(text).unwrap().as_str(), tsquery);
+        }
+    }
 
     #[test]
     fn app_query_to_tsquery_matches_full_go_vector_table() {
