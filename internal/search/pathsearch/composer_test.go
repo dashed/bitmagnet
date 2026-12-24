@@ -170,6 +170,36 @@ func TestComposer_TorrentContent_RefinesAndPaginates(t *testing.T) {
 	}
 }
 
+// GraphQL's `limit: 0` asks only for the count. PostgreSQL gives no rows for it.
+func TestComposer_TorrentContent_ZeroLimitGivesOnlyTheCount(t *testing.T) {
+	l3 := &fakeL3{resp: &pb.PathCandidatesResponse{
+		Candidates:     []*pb.PathCandidate{candidate(1), candidate(2)},
+		CandidateTotal: 2,
+		Estimated:      true,
+	}}
+	pg := &fakePG{result: search.TorrentContentResult{Items: []search.TorrentContentResultItem{
+		item(1, tf("Inception.2010.1080p.mkv", "mkv", 1)),
+		item(2, tf("Inception.2010.2160p.mkv", "mkv", 2)),
+	}}}
+
+	res, served, err := newTestComposer(l3, pg).TorrentContent(
+		context.Background(),
+		Filters{Query: "inception"},
+		QueryOptions{},
+		0,
+		0,
+		nil,
+	)
+	if err != nil || !served {
+		t.Fatalf("expected served result, got served=%v err=%v", served, err)
+	}
+
+	if len(res.Items) != 0 || res.TotalCount != 2 || !res.HasNextPage {
+		t.Fatalf("got %d items, TotalCount=%d, HasNextPage=%v, want 0, 2 and true",
+			len(res.Items), res.TotalCount, res.HasNextPage)
+	}
+}
+
 // TestComposer_TorrentContent_TotalCountUsesCandidateTotalWhenTruncated is the
 // #10 follow-up: when the candidate window is budget-truncated, TotalCount must
 // serve the sidecar's full candidate_total (upper-bound estimate) instead of the
@@ -785,9 +815,7 @@ func TestComposer_TorrentContent_ServesInL3RecallOrder(t *testing.T) {
 }
 
 // #10 — HasNextPage must be computed from rows actually consumed by THIS page, not
-// from offset+limit. With limit==0 paginate returns ALL remaining rows, so there
-// is no next page even though offset+0 < len(refined). Pre-fix HasNextPage was
-// offset+limit < len(refined) → true for limit==0 (advertises a non-existent page).
+// from offset+limit. For limit==0 see TestComposer_TorrentContent_ZeroLimitGivesOnlyTheCount.
 func TestComposer_TorrentContent_HasNextPage(t *testing.T) {
 	l3 := &fakeL3{resp: &pb.PathCandidatesResponse{Candidates: []*pb.PathCandidate{
 		candidate(1), candidate(2), candidate(3),
@@ -800,12 +828,12 @@ func TestComposer_TorrentContent_HasNextPage(t *testing.T) {
 
 	c := newTestComposer(l3, pg)
 
-	// limit==0 → paginate returns all 3 refined rows; there is NO next page.
+	// limit==3 → the page has all 3 refined rows; there is NO next page.
 	res, served, err := c.TorrentContent(
 		context.Background(),
 		Filters{Query: "inception"},
 		QueryOptions{},
-		0,
+		3,
 		0,
 		nil,
 	)
@@ -814,11 +842,11 @@ func TestComposer_TorrentContent_HasNextPage(t *testing.T) {
 	}
 
 	if len(res.Items) != 3 {
-		t.Fatalf("limit==0 must return all refined rows, got %d", len(res.Items))
+		t.Fatalf("limit==3 must return all refined rows, got %d", len(res.Items))
 	}
 
 	if res.HasNextPage {
-		t.Fatal("limit==0 returns every remaining row → HasNextPage must be false (#10)")
+		t.Fatal("limit==3 returns every row → HasNextPage must be false (#10)")
 	}
 
 	// limit==2 over 3 refined rows → a real next page.

@@ -14,7 +14,6 @@
 "bitmagnet-common/src/config.rs" = "Settings in layers, from the first days of the port. Each program reads its environment by itself. To be used by the one program of [#41](https://github.com/dashed/bitmagnet/issues/41) and [#59](https://github.com/dashed/bitmagnet/issues/59), or deleted there."
 "bitmagnet-common/src/strcase.rs" = "Goes with `config.rs`."
 "bitmagnet-graphql/src/normalize.rs" = "For one test. Goes with GraphQL, see [#44](https://github.com/dashed/bitmagnet/issues/44)."
-"bitmagnet-queue/src/gc_pg.rs" = "Not wired up yet, see `queue-cleanup`."
 
 # ---- One abstraction for each class of defects ----
 # `instead_of` is a pattern for the way around it, `left` are the files that still go that way.
@@ -32,15 +31,15 @@ name = "A job for a change"
 owner = "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"
 rules_out = "A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is"
 state = "One function in the database, so that Go and Rust share it, and rights can enforce it."
-next = "[#99](https://github.com/dashed/bitmagnet/pull/99), then every writer moves to it, and roles lose the right to insert jobs in any other way."
-guarantees = ["queue-covers-change", "crawler-save", "batch-jobs"]
+next = "Every writer moves to it, and roles lose the right to insert jobs in any other way."
+guarantees = ["queue-covers-change", "every-change-asks", "crawler-save", "batch-jobs"]
 
 [[abstraction]]
 name = "One loop for all queues"
 owner = "bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs"
 rules_out = "A claim after a stop, a retry without a pause, a worker that ends on its first error"
-state = "The batch worker and the shadow use it."
-next = "The `process_torrent` worker moves to it, see [#53](https://github.com/dashed/bitmagnet/issues/53). The cleanup becomes a step of it."
+state = "The batch worker and the shadow use it. The cleanup is a step of it."
+next = "The `process_torrent` worker moves to it, see [#53](https://github.com/dashed/bitmagnet/issues/53)."
 guarantees = ["worker-loop", "queue-cleanup", "queue-one-owner"]
 
 [[abstraction]]
@@ -63,12 +62,12 @@ guarantees = ["deletions", "fresh-classification"]
 
 [[abstraction]]
 name = "Proof that a file is on disk"
-owner = "bitmagnet-rs/crates/bitmagnet-search/src/writer.rs"
+owner = "bitmagnet-rs/crates/bitmagnet-common/src/on_disk.rs"
 rules_out = "A watermark or a manifest that names what a power cut can take back"
-state = "`OnDisk` in the search index. The Parquet tool ignores a sync that failed (`sync_all().ok()`)."
-next = "The same idea in the Parquet tool, see [#91](https://github.com/dashed/bitmagnet/pull/91)."
+state = "The Parquet tool uses it for all files, and the search index for its watermark. The writer of the search index has an `OnDisk` of its own, for what Tantivy has written."
+next = "None."
 instead_of = 'sync_all\(\)\.ok\(\)'
-left = ["bitmagnet-parquet/src/generation.rs", "bitmagnet-parquet/src/manifest.rs"]
+left = []
 guarantees = ["index-follows", "parquet-publish"]
 
 [[abstraction]]
@@ -297,19 +296,43 @@ needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 [[guarantee]]
 id = "queue-covers-change"
 part = "Queue"
-promise = "After each committed change of a torrent, a job reads it"
-owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
-programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app"]
-bypasses = "The crawler's own `INSERT`, Go's importer and Go's crawler."
-missing = "The function that all writers share."
-change = "One function in the database that adds a job or holds one that waits, called in the transaction that makes the change."
+promise = "After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it"
+owner = ["migrations/00038_ensure_process_torrent_jobs.sql", "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
+spec = ["docs/dev/rust-rewrite/spec/ensure_job.spock", "bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean"]
+programs = ["bitmagnet-processor"]
+levels = [1, 2, 3]
+evidence = ["model ensure_job::*", "driver ensure_job::*", "theorem Bitmagnet.Queue.EnsureJob.*", "generated ensure_job"]
+bounds = "None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs."
+state = "The `process_torrent` worker calls it when it splits a job, and so do the batch job, and Go's crawler and importer when they save torrents. That every program does is `every-change-asks`."
+missing = "A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean."
+change = "None. One function in the database adds a job, or holds one that waits."
 technique = "Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function."
-accept = "`INSERT INTO queue_jobs` is left in one file of the workspace, and each writer is refused if it leaves the call out."
+accept = "Each planted bug in the function is refused by the driver, the comparison or a test."
 priority = "P0"
 target = 3
-needs = ["[#99](https://github.com/dashed/bitmagnet/pull/99)", "[#118](https://github.com/dashed/bitmagnet/pull/118)"]
+[guarantee.only_in]
+'ensure_process_torrent_jobs\(' = ["bitmagnet-queue/src/producer_pg.rs"]
+
+[[guarantee]]
+id = "every-change-asks"
+part = "Queue"
+promise = "Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction"
+owner = ["migrations/00038_ensure_process_torrent_jobs.sql"]
+programs = ["bitmagnet-dht-crawler-app"]
+state = "Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)). Only the Rust programs are searched for new writers. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them."
+bypasses = "Rust's crawler inserts its jobs itself, until [#89](https://github.com/dashed/bitmagnet/pull/89). Go's blob migration and its `extfix` write `files_data` without a job, and both can change what the classifier sees: the one gives a torrent the list of files that stood only in `torrent_files`, the other fills in missing extensions. The switch to Rust ends both. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself."
+missing = "The change of Rust's crawler. Then roles that can't insert into `queue_jobs`: `ensure_process_torrent_jobs` runs with the rights of its caller, so that takes a function around it that runs with those of its owner, as the batch job has one."
+change = "Each writer calls the function in the transaction that makes its change, and none inserts jobs by itself."
+technique = "A test for each writer that fails if the call is left out. Then rights in the database, so that there is no other way."
+accept = "`INSERT INTO queue_jobs` is left in one file of the workspace, and each writer is refused if it leaves the call out."
+priority = "P0"
+target = 4
+needs = ["queue-covers-change", "[#89](https://github.com/dashed/bitmagnet/pull/89)"]
 [guarantee.only_in]
 'INSERT INTO (public\.)?queue_jobs' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-queue/src/producer_pg.rs"]
+'(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
+# The seeders and leechers, which ask for no job on purpose.
+'(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b' = ["bitmagnet-dht-crawler/src/pg_source_batch_writer.rs", "bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
 
 [[guarantee]]
 id = "worker-keeps-torrents"
@@ -355,7 +378,7 @@ owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs"]
 spec = ["bitmagnet-lean/Bitmagnet/Queue/BatchPlanner.lean"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
-evidence = ["theorem Bitmagnet.Queue.*", "generated batch_planner", "generated batch_runs"]
+evidence = ["theorem Bitmagnet.Queue.batch_*", "theorem Bitmagnet.Queue.chunk_*", "generated batch_planner", "generated batch_runs"]
 controls = "Bugs planted by hand in the Rust planner, listed in [#102](https://github.com/dashed/bitmagnet/pull/102)"
 bounds = "The theorems have none. The comparison runs 20,000 generated cases."
 missing = "The theorems are about a definition in Lean, not about the Rust code."
@@ -377,7 +400,7 @@ spec = ["docs/dev/rust-rewrite/spec/batch_queue.spock"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model batch_queue::*", "driver batch_queue::*"]
-bounds = "Two batches of a few pages. 12 histories for each setup."
+bounds = "Two batches of a few pages. 12 histories for each setup. No check would notice if a next chunk that already runs got a second job: one batch worker can't get there, and with two it would cost extra work, at worst the rest of the batch once more, and lose nothing."
 missing = "A batch job that fails on each of its tries drops its chunk and the later ones. It ends as failed, where the metrics show it."
 change = "None. The batch uses the queue's shared function, in Go too."
 technique = "It is there. The driver runs the real worker with the rights of its own role."
@@ -389,19 +412,25 @@ needs = ["queue-covers-change", "[#32](https://github.com/dashed/bitmagnet/issue
 [[guarantee]]
 id = "queue-cleanup"
 part = "Queue"
-promise = "A finished job is deleted once its time is up, no other job ever is, and one program does it"
-owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/gc_pg.rs"]
+promise = "A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/cleanup.rs"]
+spec = ["docs/dev/rust-rewrite/spec/queue_cleanup.spock", "docs/dev/rust-rewrite/spec/cleanup_owner.spock"]
 programs = ["bitmagnet-processor"]
-bypasses = "No Rust program calls it yet, so Go has to. A user can delete jobs over GraphQL."
-missing = "It is not wired up. Without Go, nobody would clean up."
-change = "A step of the shared loop, and one function in the database that chooses the jobs."
+levels = [1, 2, 3]
+state = "The batch worker does it if `--cleanup` is on, which it is not by default. The database chooses the jobs."
+evidence = ["model queue_cleanup::*", "model cleanup_owner::*", "driver queue_cleanup::*", "generated cleanup_parity"]
+bounds = "Two jobs, and in the model four switches, a kill and an error. The drivers take 120 runs of 40 steps, the comparison 600 generated tables."
+bypasses = "A user can delete jobs over GraphQL."
+missing = "Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off."
+change = "None."
 technique = "Spock drives both real cleaners through the switch. Ephyra compares them."
-accept = "A program calls it, its role can't delete anything else, and a metric tells a cleaner with nothing to do from none."
+accept = "Go's queue server is off, and the metric shows a sweep every ten minutes."
 priority = "P1"
 target = 3
-needs = ["[#93](https://github.com/dashed/bitmagnet/pull/93)", "[#33](https://github.com/dashed/bitmagnet/issues/33)"]
+needs = ["[#33](https://github.com/dashed/bitmagnet/issues/33)"]
 [guarantee.only_in]
-'DELETE FROM (public\.)?queue_jobs' = ["bitmagnet-graphql/src/schema/queue_mutations.rs", "bitmagnet-queue/src/gc_pg.rs"]
+'DELETE FROM (public\.)?queue_jobs' = ["bitmagnet-graphql/src/schema/queue_mutations.rs"]
+'FROM public\.queue_delete_overdue_jobs' = ["bitmagnet-queue/src/cleanup.rs"]
 
 [[guarantee]]
 id = "backoff"
@@ -586,15 +615,25 @@ target = 5
 id = "parquet-publish"
 part = "Search and storage"
 promise = "What the manifest names is complete and on disk, whenever the power fails"
-owner = ["bitmagnet-rs/crates/bitmagnet-parquet/src/manifest.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-parquet/src/publish.rs", "bitmagnet-rs/crates/bitmagnet-common/src/on_disk.rs"]
+spec = ["docs/dev/rust-rewrite/spec/parquet_publish.spock"]
 programs = ["bitmagnet-parquet"]
-missing = "The fix, a model and a driver."
-change = "One type for a file that is on disk. Only that type can be published."
-technique = "Spock drives the real tool through simulated power cuts."
-accept = "A file that was not synced can't be named in a manifest, because that does not compile."
+levels = [1, 2, 3, 4]
+evidence = ["model parquet_publish::*", "driver parquet_publish::*", "generated parquet_publish_histories", "generated parquet_versions", "test publish_pg::*"]
+by_construction = "Only a `Finished` draft fits into a `Change`, and only `finish` makes one, after the sync. `publish` decides the order, and clippy refuses every other call in this crate that renames, deletes or syncs a file."
+bounds = "The disk keeps what it says it has synced, and renames reach it one directory after another. A small merge takes the place of DuckDB's. CI runs clippy without the feature `duckdb-sort`, so in the code of that feature only the searches in the text apply, and `export.rs` may rename a file in a draft."
+missing = "Damage between the first and the last bytes of a file is not noticed."
+change = "None."
+technique = "None beyond this."
+accept = "It holds now: a file that was not synced can't be named, because that does not compile."
 priority = "P1"
 target = 4
 needs = ["[#82](https://github.com/dashed/bitmagnet/issues/82)", "[#91](https://github.com/dashed/bitmagnet/pull/91)"]
+[guarantee.only_in]
+'fs::rename\(' = ["bitmagnet-common/src/on_disk.rs", "bitmagnet-parquet/src/export.rs", "bitmagnet-search/src/pathsearch/prefix.rs"]
+'Synced::sync\(' = ["bitmagnet-parquet/src/publish.rs"]
+'on_disk::replace_link\(' = ["bitmagnet-parquet/src/publish.rs"]
+'on_disk::replace\(' = ["bitmagnet-parquet/src/publish.rs", "bitmagnet-search/src/pathsearch/watermark.rs"]
 
 [[guarantee]]
 id = "parquet-layers"
@@ -602,7 +641,7 @@ part = "Search and storage"
 promise = "Folding layers of the file search never changes an answer, and a deleted torrent never comes back"
 owner = ["bitmagnet-rs/crates/bitmagnet-parquet/src/lib.rs"]
 programs = ["bitmagnet-parquet"]
-state = "Fixed cases."
+state = "Fixed cases. The histories of `parquet-publish` compare folded files with PostgreSQL too, but a small merge does the work of DuckDB there."
 missing = "The algebra of layers, and generated histories against it."
 change = "The rule for which layer wins stands in one place, for the tool and for the search."
 technique = "Lean: laying layers over each other is associative, and folding any run of them changes nothing. The definition also runs, beside the real SQL."

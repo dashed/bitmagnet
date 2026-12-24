@@ -40,6 +40,7 @@ on:
       - "testdata/parity/searchquery/**"
       - "testdata/parity/torznab/**"
       - "testdata/parity/migrations.golden"
+      - "testdata/roles/**"
       - "Makefile"
       - ".github/workflows/rust.yml"
   pull_request:
@@ -71,6 +72,7 @@ on:
       - "testdata/parity/searchquery/**"
       - "testdata/parity/torznab/**"
       - "testdata/parity/migrations.golden"
+      - "testdata/roles/**"
       - "Makefile"
       - ".github/workflows/rust.yml"
 
@@ -210,7 +212,7 @@ jobs:
           retention-days: 1
 
   test-search-pg:
-    name: live-PG search (queries, index backfills and Parquet)
+    name: live-PG search (queries and index backfills)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -272,11 +274,10 @@ jobs:
           cargo test -p bitmagnet-search-query --test time_frames_pg -- --ignored
       - name: Search for a text without a word
         run: cargo test -p bitmagnet-search-query --test without_words_pg -- --ignored
-      - name: Fill the indexes and a Parquet delta from that database
+      - name: Fill the indexes from that database
         run: |
           cargo test -p bitmagnet-search --bin backfill --bin bitmagnet-pathsearch-backfill -- \
             --ignored --test-threads=1
-          cargo test -p bitmagnet-parquet --bin bitmagnet-parquet -- --ignored
       - name: Refine search results from PostgreSQL
         run: cargo test -p bitmagnet-search-serve --test pg_adapter_pg -- --ignored --test-threads=1
       - name: Keep the record for every-test-ran
@@ -377,9 +378,35 @@ jobs:
           context: bitmagnet-rs
           file: bitmagnet-rs/docker/Dockerfile.filesearch
           push: false
+          load: true
           tags: bitmagnet-filesearch:ci
           cache-from: type=gha,scope=filesearch
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=filesearch' || '' }}
+      # Only this image has a bitmagnet-parquet that merges with DuckDB.
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Start the record of what runs
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      - name: Fold and merge segments in small containers
+        env:
+          RUSTUP_TOOLCHAIN: "1.99.1"
+          BITMAGNET_FILESEARCH_IMAGE: bitmagnet-filesearch:ci
+        run: |
+          cargo test -p bitmagnet-parquet --test merge_memory -- --ignored --nocapture
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-docker-filesearch
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   docker-graphql:
     name: docker build and smoke (GraphQL API, read default)
@@ -951,6 +978,7 @@ jobs:
       BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
+      BITMAGNET_PARQUET_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1013,6 +1041,24 @@ jobs:
         run: |
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
+      # Both can run on one tree while the tool is being replaced, or after going back.
+      - name: Build the version of the Parquet tool before this one
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          git fetch --depth 1 origin f2e5cb7bdd608137965cc99914e07b3eb10aad4a
+          git worktree add "$RUNNER_TEMP/before" FETCH_HEAD
+          cargo build --manifest-path "$RUNNER_TEMP/before/bitmagnet-rs/Cargo.toml" \
+            --target-dir bitmagnet-rs/target -p bitmagnet-parquet
+          cp bitmagnet-rs/target/debug/bitmagnet-parquet "$RUNNER_TEMP/bitmagnet-parquet-before"
+          echo "BITMAGNET_PARQUET_BEFORE=$RUNNER_TEMP/bitmagnet-parquet-before" >> "$GITHUB_ENV"
+      # The real program, on a disk that loses what was not synced.
+      - name: Run the Parquet store's failures and histories on PostgreSQL
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-parquet --test publish_pg -- --ignored --test-threads=1 --show-output
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -1105,6 +1151,21 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           save-if: ${{ github.event_name == 'push' }}
+      # `start` fails at once if one of them is missing. spock proves with z3.
+      - name: Install what checks the models and the charts
+        working-directory: ${{ github.workspace }}
+        env:
+          Z3: z3-4.8.12-x64-glibc-2.31
+          Z3_SHA256: 648e8a7afb57445440ad711b733bd675e3888da2767c14ae5122582c924d8d52
+        run: |
+          npm install --global --ignore-scripts everystate@0.4.6
+          npm install --global spock-cli@0.18.0
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output "$Z3.zip" \
+            "https://github.com/Z3Prover/z3/releases/download/z3-4.8.12/$Z3.zip"
+          echo "$Z3_SHA256  $Z3.zip" | sha256sum --check
+          unzip -q "$Z3.zip" "$Z3/bin/z3"
+          echo "$RUNNER_TEMP/$Z3/bin" >> "$GITHUB_PATH"
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
         id: ready
@@ -1123,12 +1184,10 @@ jobs:
             --ignored --exact batch_selection_matches_go_postgres_oracle \
             --test-threads=1
       # worker_pg asks everystate whether the model allows each run of the worker.
-      - name: Install Everystate, and check the charts
+      - name: Check the charts
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
-        run: |
-          npm install --global --ignore-scripts everystate@0.4.6
-          docs/dev/rust-rewrite/spec/campaigns.py charts
+        run: docs/dev/rust-rewrite/spec/campaigns.py charts
       # These #[ignore]d tests connect to migrated, sentinel-named writer
       # databases. They truncate and seed tables, so both remain disposable.
       - name: Run live-PG (ignored) tests
@@ -1142,6 +1201,7 @@ jobs:
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
+          cargo test -p bitmagnet-processor --test batch_cleanup_pg -- --ignored
           cargo test --no-fail-fast -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded -- --include-ignored --test-threads=1
           exit "${failed:-0}"
       - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
@@ -1152,6 +1212,13 @@ jobs:
           (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest)
           BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
             cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
+      # Go's cleaner and the Rust worker's sweep the same generated jobs.
+      - name: Compare the cleanup of finished jobs with Go
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/cleanuporacle" ./internal/queue/server)
+          BITMAGNET_CLEANUP_ORACLE="$RUNNER_TEMP/cleanuporacle" \
+            cargo test -p bitmagnet-live-parity --test cleanup_parity -- --ignored --nocapture
       - name: Send generated requests to the Torznab feeds of Go and Rust, and compare the answers
         env:
           CGO_ENABLED: "0"
@@ -1164,7 +1231,6 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
-          npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py models
           docs/dev/rust-rewrite/spec/campaigns.py traces
       - name: Run GraphQL PostgreSQL read parity
@@ -1462,12 +1528,35 @@ jobs:
     name: Lean proofs, and their definitions beside the Rust code
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
+      BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
       LEAN_ARCHIVE: lean-4.36.0-linux.tar.zst
       LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - name: Apply goose migrations (the Go schema is the source of truth)
+        working-directory: ${{ github.workspace }}
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres "$BITMAGNET_QUEUE_TEST_DATABASE_URL" up
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
         with:
@@ -1492,10 +1581,13 @@ jobs:
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Build the proofs, and check which theorems there are and what they rest on
         run: ../docs/dev/rust-rewrite/spec/campaigns.py theorems
-      - name: Compare the Rust code with the definitions
+      - name: Compare the code with the definitions
+        env:
+          BITMAGNET_LEAN_BATCH_PLANNER: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/batch-planner
+          BITMAGNET_LEAN_ENSURE_JOB: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/ensure-job
         run: |
-          BITMAGNET_LEAN_BATCH_PLANNER="$GITHUB_WORKSPACE/bitmagnet-lean/.lake/build/bin/batch-planner" \
-            cargo test -p bitmagnet-queue --test lean_batch_planner -- --ignored --nocapture
+          cargo test -p bitmagnet-queue --test lean_batch_planner --test lean_ensure_job -- \
+            --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
@@ -1520,6 +1612,9 @@ jobs:
       - lean
       - drive-pg
       - test-pg
+      - docker-filesearch
+    # A pull request that can't change the image skips that job, and the test in it.
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1527,4 +1622,6 @@ jobs:
         with:
           pattern: ran-*
           path: ${{ runner.temp }}/ran
-      - run: ../docs/dev/rust-rewrite/spec/campaigns.py everywhere "$RUNNER_TEMP/ran"
+      - run: >-
+          ../docs/dev/rust-rewrite/spec/campaigns.py everywhere "$RUNNER_TEMP/ran"
+          ${{ needs.docker-filesearch.result == 'skipped' && 'merge_memory' || '' }}

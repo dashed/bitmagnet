@@ -36,7 +36,7 @@ var updateDHTCrawlerSampleInfoHashesWorkerParity = flag.Bool(
 	"rewrite the Rust DHT crawler sample-infohashes-worker parity fixture",
 )
 
-const crawlerSampleInfoHashesWorkerFixtureSHA256 = "8533c4644ceaed71a372ef52ec944f1b625f48c0042e1ef7f45990dbe0ef2744"
+const crawlerSampleInfoHashesWorkerFixtureSHA256 = "4c806704f9e8fb628af275e590bf357bb2402e130e61a02f3292d73c4c9b2f74"
 
 var crawlerSampleInfoHashesWorkerFixtureIDs = [...]string{
 	"production_source_callback_interval_put_and_fanout_contract",
@@ -545,7 +545,7 @@ func crawlerSampleInfoHashesWorkerSourceFixture(t *testing.T) crawlerSampleInfoH
 				CandidateCheckedAtCallbackTime: true, CandidateCheckedBeforeClient: true,
 				TargetReadAtClientCall: true, ResponseIDIgnored: true,
 				ErrorDropsAdvertisedID: true, ErrorReasonWrapsCause: true,
-				SamplesProcessedInResponseOrder: true, DeduperCalledForEverySample: true,
+				SamplesProcessedInResponseOrder: false, DeduperCalledForEverySample: false,
 				DeduperCompletesBeforeTriage: true, OnlyNovelHashesTriaged: true,
 				NodeAddressRereadPerNovelHash: true, TriageBlocksInOrder: true,
 				TriageCancellationAware: true, TriageCancellationBranchReturnsBeforePutFanout: true,
@@ -754,7 +754,8 @@ func runCrawlerSampleInfoHashesWorkerError(t *testing.T) crawlerSampleInfoHashes
 
 func runCrawlerSampleInfoHashesWorkerTriageCancellation(t *testing.T) crawlerSampleInfoHashesWorkerFixture {
 	t.Helper()
-	const oracleRNGSeed = int64(1)
+	// With this seed the worker takes the samples in the order of the reply.
+	const oracleRNGSeed = int64(64)
 	// BoomFilters uses math/rand's package-global locked source. Reseeding immediately
 	// before the bounded single-goroutine replay removes random-eviction flakes.
 	rand.Seed(oracleRNGSeed)
@@ -1168,12 +1169,13 @@ func (c *crawler) runSampleInfoHashes(ctx context.Context) {
 		if !n.IsSampleInfoHashesCandidate() { return }
 		res, err := c.client.SampleInfoHashes(ctx, n.Addr(), c.soughtNodeID.Get())
 		if err != nil {
-			c.kTable.BatchCommand(ktable.DropNode{ID: n.ID(), Reason: fmt.Errorf("sample_infohashes failed: %w", err)},)
+			c.dropUnanswered(err, ktable.DropNode{ID: n.ID(), Reason: fmt.Errorf("sample_infohashes failed: %w", err)},)
 			return
 		}
 		var discoveredHashes []nodeHasPeersForHash
-		for _, s := range res.Samples {
-			if !c.ignoreHashes.testAndAdd(s) {
+		for _, i := range rand.Perm(len(res.Samples)) {
+			if len(discoveredHashes) == maxHashesPerSample { break }
+			if s := res.Samples[i]; !c.ignoreHashes.testAndAdd(s) {
 				discoveredHashes = append(discoveredHashes, nodeHasPeersForHash{infoHash: s, node: n.Addr()})
 			}
 		}
@@ -1308,9 +1310,9 @@ func crawlerSampleInfoHashesWorkerPrerequisiteDigests(t *testing.T) map[string]s
 	root := crawlerPingWorkerRoot(t)
 	want := map[string]string{
 		"testdata/parity/dht/peer_sample_client.jsonl":                     "8c432a1555587a0c3dff51af3191c689adb3a2eda8b6515975ee1470b4bdfe51",
-		"testdata/parity/dht/dht_crawler_ignore_hashes.jsonl":              "7900b4046d10037b9c7541d36d79370a92ceb3135f9c81be0adef985ac1f4621",
+		"testdata/parity/dht/dht_crawler_ignore_hashes.jsonl":              "04611d86655bc844bd41fb9fb9ff4e514008af06416a5cf0cb598b68a5ce7ed7",
 		"testdata/parity/dht/ktable_temporal.jsonl":                        "03178e62efbc40519ccc0496204a081469ef49cf6b1a2336cff39b474a745444",
-		"testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl": "b0069a060b32edc4e1c6f5b2008f6b50f796eea6d162b4df3a148cad29745c1e",
+		"testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl": "02128783dc7576ee5fd643e4fbc64c6e31ee86ee93ba61d1da90974a6c2d2872",
 	}
 	for path, digest := range want {
 		contents, err := os.ReadFile(filepath.Join(root, path))

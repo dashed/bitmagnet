@@ -12,16 +12,20 @@ Each compares the lines of its own kind. In CI, `start DIR` comes first and prin
 that make a job keep in DIR what it ran. `verdict` comes last and compares the job's whole section.
 
     campaigns.py ignored         lists the tests that a plain `cargo test` leaves out
-    campaigns.py everywhere DIR  each of them has to have passed in one of the jobs, whose list and
-                                 records are in DIR/JOB
+    campaigns.py everywhere DIR [BINARY...]
+                                 each of them has to have passed in one of the jobs, whose list and
+                                 records are in DIR/JOB, but for those of a BINARY, whose job was
+                                 skipped
 
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
-has no line, ran twice or gave no verdict. SPOCK, EVERYSTATE and LAKE name the binaries.
+has no line, ran twice or gave no verdict. `start` does so if a tool is missing that the job needs.
+SPOCK, EVERYSTATE and LAKE name the binaries.
 """
 
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,6 +38,17 @@ SPOCK = os.environ.get("SPOCK", "spock")
 EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
 LEAN = SPEC.parents[3] / "bitmagnet-lean"
 LAKE = os.environ.get("LAKE", "lake")
+# `spock prove` starts it by this name.
+SOLVER = "z3"
+# What the lines of each kind need. A driver reads with jq which binary Cargo has built.
+TOOLS = {
+    "model": (SPOCK,),
+    "inductive": (SPOCK, SOLVER),
+    "trace": (SPOCK,),
+    "driver": (SPOCK, "jq"),
+    "chart": (EVERYSTATE,),
+    "theorem": (LAKE,),
+}
 
 
 class NoVerdict(Exception):
@@ -174,12 +189,17 @@ def run(*command, cwd=SPEC, verdicts=()):
 
 
 def version(tool):
-    name, _, number = run(tool, "--version").strip().partition(" ")
-    yield f"tool {name}", number, ""
+    # `spock 0.18.0`, and `Z3 version 4.8.12 - 64 bit`
+    said = run(tool, "--version")
+    if not (words := re.match(r"(\w+)\D+([\d.]+)", said)):
+        raise NoVerdict(f"{tool} does not say which version it is: {said.strip()}")
+    yield f"tool {words[1].lower()}", words[2], ""
 
 
 def models():
     yield from version(SPOCK)
+    if expected("inductive"):
+        yield from version(SOLVER)
     report = run(SPOCK, "check", "--json", "--no-cache", str(SPEC), verdicts=(1, 15, 150))
     yield from from_spock_check("\n".join(map(answered, report.splitlines())))
     # `spock check` accepts no model whose proof has to fail, so these are not in the specs.
@@ -417,7 +437,18 @@ def collect(campaigns):
     return results, []
 
 
+def absent(job):
+    """The tools that the lines of the job need, and that are not here."""
+    kinds = {line.split()[0] for line in sections(LIST.read_text()).get(job, ())}
+    needed = {tool: kind for kind in sorted(kinds) for tool in TOOLS.get(kind, ())}
+    return [f"{tool} is missing, which the `{kind}` lines of {job} need"
+            for tool, kind in sorted(needed.items()) if not shutil.which(tool)]
+
+
 def start(directory):
+    if missing := absent(os.environ.get("GITHUB_JOB")):
+        print(*missing, sep="\n", file=sys.stderr)
+        sys.exit(2)
     directory = Path(directory).resolve()
     if directory.exists():
         sys.exit(f"{directory} exists: it may hold the results of another run")
@@ -447,12 +478,19 @@ def ignored(workspace=SPEC.parents[3] / "bitmagnet-rs"):
             yield f"test {name}::{test}"
 
 
-def everywhere(directory):
+def everywhere(directory, skipped=()):
     """Prints the ignored tests that no job ran. Returns the exit code."""
     lists = list(directory.glob("*/ignored.txt"))
     if len(lists) != 1 or not (wanted := lists[0].read_text().splitlines()):
         print(f"NO VERDICT  {len(lists)} lists of ignored tests, or an empty one, in {directory}")
         return 2
+    for name in skipped:
+        tests = [test for test in wanted if test.startswith(f"test {name}::")]
+        print(f"SKIPPED     {name}: {len(tests)} tests, as nothing that they test has changed")
+        if not tests:
+            print(f"NO VERDICT  no ignored test is in {name}")
+            return 2
+        wanted = [test for test in wanted if test not in tests]
     twice = sorted({test for test in wanted if wanted.count(test) > 1})
     ended = {}
     for file in sorted(set(directory.glob("*/*.txt")) - set(lists)):
@@ -507,8 +545,8 @@ def main():
         start(sys.argv[2])
     elif command == "ignored" and len(sys.argv) == 2:
         print(*ignored(), sep="\n")
-    elif command == "everywhere" and len(sys.argv) == 3:
-        return everywhere(Path(sys.argv[2]))
+    elif command == "everywhere" and len(sys.argv) >= 3:
+        return everywhere(Path(sys.argv[2]), sys.argv[3:])
     elif command == "verdict" and kept:
         code = verdict(os.environ["GITHUB_JOB"], Path(kept))
         no_longer_expected()
