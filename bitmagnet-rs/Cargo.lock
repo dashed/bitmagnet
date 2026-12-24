@@ -1054,9 +1054,8 @@ dependencies = [
  "bitmagnet-common",
  "bitmagnet-dht",
  "bitmagnet-dht-crawler",
+ "bitmagnet-program",
  "clap",
- "hyper",
- "hyper-util",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -1255,6 +1254,20 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "bitmagnet-program"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bitmagnet-common",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
