@@ -21,30 +21,24 @@
 //!   time were up. Then it goes on in the caller. The supervisor sees that and
 //!   tells the other stages that the time is up.
 //! - **The counts.** Every item and every result is counted once, whichever way it
-//!   leaves, also if the future of [`run`] is dropped. At the end
-//!
-//!   ```text
-//!   items:    taken = worked + gave_up + dropped + unsure + failed
-//!   results:  found = handed_on + refused + results_dropped
-//!   ```
-//!
-//!   and what was still in the queue is `queue_dropped`. `unsure` is what a side
-//!   effect was about that was dropped ([`Held::act`]): nobody knows whether it
-//!   took place. Before the end, the difference is what the stage works on.
+//!   leaves, also if the future of [`run`] is dropped. The sums are the business of
+//!   [`Ledger`], which has their rules. This module only tells it what happens: an
+//!   item can only leave the queue through [`Intake`], and only work as [`Held`].
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Deref;
 use std::panic::resume_unwind;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bitmagnet_dht::{
     DhtGetPeersReceiver, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeReceiver,
 };
+use bitmagnet_stage_ledger::{Counts, Ending, Entry, HandedOn, Ledger};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
@@ -143,21 +137,11 @@ impl<T> IntoIterator for Batch<T> {
     }
 }
 
-/// Whether the next stage took a result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HandedOn {
-    Taken,
-    /// Its queue is closed. The result is lost, and the stage goes on.
-    Refused,
-}
-
-impl<E> From<Result<(), E>> for HandedOn {
-    /// A route refuses a request only when its receiver has closed it.
-    fn from(sent: Result<(), E>) -> Self {
-        match sent {
-            Ok(()) => Self::Taken,
-            Err(_) => Self::Refused,
-        }
+/// A route refuses a request only when its receiver has closed it.
+pub(crate) fn handed_on<E>(sent: Result<(), E>) -> HandedOn {
+    match sent {
+        Ok(()) => HandedOn::Taken,
+        Err(_) => HandedOn::Refused,
     }
 }
 
@@ -229,67 +213,73 @@ impl Counter {
 
     /// The same for a caller that has no use for more than a `usize` holds.
     pub(crate) fn as_usize(&self) -> usize {
-        usize::try_from(self.get()).unwrap_or(usize::MAX)
+        as_usize(self.get())
     }
 }
 
-/// What became of the items and results of a stage. Only this module writes it.
-#[derive(Default)]
-pub(crate) struct StageCounts {
-    pub(crate) taken: Counter,
-    /// Worked on, and every result handed on or refused.
-    pub(crate) worked: Counter,
-    /// Given up by the stage itself, as the crawler stops.
-    pub(crate) gave_up: Counter,
-    /// Dropped with their task: the time was up, or another task panicked.
-    pub(crate) dropped: Counter,
-    /// What a dropped side effect was about, and how many of those there were.
-    pub(crate) unsure: Counter,
-    pub(crate) acts_dropped: Counter,
-    /// Their task panicked.
-    pub(crate) failed: Counter,
-    /// Never taken: still in the queue at the end.
-    pub(crate) queue_dropped: Counter,
-    pub(crate) found: Counter,
-    pub(crate) handed_on: Counter,
-    pub(crate) refused: Counter,
-    pub(crate) results_dropped: Counter,
+pub(crate) fn as_usize(count: u64) -> usize {
+    usize::try_from(count).unwrap_or(usize::MAX)
 }
 
-/// A batch that a stage works on, by what it found. It is counted when this is
-/// dropped.
+/// The books of a stage. Its loop and its tasks write them, and anybody may read them.
+///
+/// The lock is held for one step of the [`Ledger`], and never while anything waits. So
+/// whoever reads the counts sees them between two steps, where the sums are right.
+#[derive(Clone)]
+pub(crate) struct Books(Arc<Mutex<Ledger>>);
+
+impl Default for Books {
+    /// For a stage that works on one item or batch at a time.
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Ledger::new(NonZeroU64::MIN))))
+    }
+}
+
+impl Books {
+    /// Begins new books, for a stage that works on so many `at_once`. This is for whoever
+    /// makes the stage.
+    pub(crate) fn begin(&self, at_once: NonZeroUsize) {
+        let limit = NonZeroU64::try_from(at_once).unwrap_or(NonZeroU64::MAX);
+        *self.ledger() = Ledger::new(limit);
+    }
+
+    pub(crate) fn counts(&self) -> Counts {
+        self.ledger().counts()
+    }
+
+    fn ledger(&self) -> MutexGuard<'_, Ledger> {
+        // Nothing can panic in between, so the books are right whatever the lock says.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A batch at work, by what it found. Only [`Intake::fill`] makes one, and it goes back
+/// into the books when it is dropped, if not before.
 pub(crate) struct Held<F> {
-    counts: Arc<StageCounts>,
-    items: usize,
-    /// How many of them a side effect is about that runs now.
-    acting: Option<usize>,
+    books: Books,
+    /// From these books, and `None` once it is back in them.
+    entry: Option<Entry>,
     waiting: VecDeque<F>,
-    /// The results that wait, and the one that is being handed on.
-    left: usize,
-    outcome: Option<Outcome>,
-}
-
-#[derive(Clone, Copy)]
-enum Outcome {
-    Worked,
-    GaveUp,
 }
 
 impl<F> Held<F> {
-    fn new(items: usize, counts: &Arc<StageCounts>) -> Self {
-        Self {
-            counts: Arc::clone(counts),
-            items,
-            acting: None,
+    fn start(books: &Books) -> Option<Self> {
+        let entry = books.ledger().start()?;
+        Some(Self {
+            books: books.clone(),
+            entry: Some(entry),
             waiting: VecDeque::new(),
-            left: 0,
-            outcome: None,
+        })
+    }
+
+    fn step(&mut self, step: impl FnOnce(&mut Ledger, &mut Entry)) {
+        if let Some(entry) = &mut self.entry {
+            step(&mut self.books.ledger(), entry);
         }
     }
 
     pub(crate) fn found(&mut self, result: F) {
-        self.counts.found.one();
-        self.left += 1;
+        self.step(Ledger::find);
         self.waiting.push_back(result);
     }
 
@@ -297,53 +287,37 @@ impl<F> Held<F> {
     /// it ends, they are counted as `unsure`: it may have taken place or not. The other
     /// items count as worked then. So there must be nothing left to do for them.
     pub(crate) async fn act<T>(&mut self, items: usize, effect: impl Future<Output = T>) -> T {
-        self.acting = Some(items);
+        self.step(|_, entry| entry.act(items as u64));
         let result = effect.await;
-        self.acting = None;
+        self.step(|_, entry| entry.has_acted());
         result
     }
 
-    fn handed_on(&mut self, how: HandedOn) {
-        self.left -= 1;
-        match how {
-            HandedOn::Taken => self.counts.handed_on.one(),
-            HandedOn::Refused => self.counts.refused.one(),
+    /// Takes it out of the stage. Its place is free then.
+    pub(crate) fn end(&mut self, how: Ending) {
+        if let Some(entry) = self.entry.take() {
+            self.books.ledger().end(entry, how);
         }
     }
 }
 
 impl<F> Drop for Held<F> {
     fn drop(&mut self) {
-        let counts = &self.counts;
-        counts.results_dropped.add(self.left);
-        let unsure = match self.acting {
-            Some(items) if !std::thread::panicking() => {
-                counts.unsure.add(items);
-                counts.acts_dropped.one();
-                items
-            }
-            _ => 0,
-        };
-        let rest = match self.outcome {
-            Some(Outcome::Worked) => &counts.worked,
-            Some(Outcome::GaveUp) => &counts.gave_up,
-            None if std::thread::panicking() => &counts.failed,
-            // See `act`.
-            None if unsure > 0 => &counts.worked,
-            None => &counts.dropped,
-        };
-        rest.add(self.items - unsure);
+        self.end(if std::thread::panicking() {
+            Ending::Panicked
+        } else {
+            Ending::Dropped
+        });
     }
 }
 
 /// Runs a stage until its queue closes or `time_is_up` resolves, as the module's
-/// documentation says. It works on so many inputs `at_once`.
+/// documentation says. How much it works on at once is up to its `books`.
 pub(crate) async fn run<S, Q, T>(
     stage: S,
     queue: &mut Q,
     takes: T,
-    at_once: NonZeroUsize,
-    counts: &Arc<StageCounts>,
+    books: &Books,
     time_is_up: impl Future<Output = ()>,
 ) -> Ended
 where
@@ -353,7 +327,7 @@ where
 {
     let stage = Arc::new(stage);
     let mut time_is_up = pin!(time_is_up);
-    let mut intake = Intake::new(queue, takes.batches(), counts);
+    let mut intake = Intake::new(queue, takes.batches(), books);
     let mut tasks = JoinSet::new();
     while intake.is_open() || !tasks.is_empty() {
         tokio::select! {
@@ -368,9 +342,8 @@ where
                     unreachable!("a panic goes on");
                 }
             }
-            batch = intake.fill(), if intake.is_open() && tasks.len() < at_once.get() => {
-                if let Some(batch) = batch {
-                    let held = Held::new(batch.len(), counts);
+            work = intake.fill(), if intake.is_open() && intake.has_room() => {
+                if let Some((batch, held)) = work {
                     tasks.spawn(see_through(Arc::clone(&stage), T::input(batch), held));
                 }
             }
@@ -384,11 +357,11 @@ async fn see_through<S: Stage>(stage: Arc<S>, input: S::Input, mut held: Held<S:
     let worked = stage.work(input, &mut held).await;
     while let Some(result) = held.waiting.pop_front() {
         let how = stage.hand_on(result).await;
-        held.handed_on(how);
+        held.step(|ledger, entry| ledger.hand_on(entry, how));
     }
-    held.outcome = Some(match worked {
-        Some(()) => Outcome::Worked,
-        None => Outcome::GaveUp,
+    held.end(match worked {
+        Some(()) => Ending::Worked,
+        None => Ending::GaveUp,
     });
 }
 
@@ -399,7 +372,7 @@ async fn see_through<S: Stage>(stage: Arc<S>, input: S::Input, mut held: Held<S:
 pub(crate) struct Intake<'a, Q: Queue> {
     queue: &'a mut Q,
     takes: Batches,
-    counts: &'a StageCounts,
+    books: &'a Books,
     batch: Vec<Q::Item>,
     /// When the batch goes to work, even if it is not full.
     due: Instant,
@@ -407,11 +380,11 @@ pub(crate) struct Intake<'a, Q: Queue> {
 }
 
 impl<'a, Q: Queue> Intake<'a, Q> {
-    pub(crate) fn new(queue: &'a mut Q, takes: Batches, counts: &'a StageCounts) -> Self {
+    pub(crate) fn new(queue: &'a mut Q, takes: Batches, books: &'a Books) -> Self {
         Self {
             queue,
             takes,
-            counts,
+            books,
             batch: Vec::new(),
             due: Instant::now(),
             is_open: true,
@@ -423,10 +396,17 @@ impl<'a, Q: Queue> Intake<'a, Q> {
         self.is_open
     }
 
+    /// Whether one more batch may go to work.
+    fn has_room(&self) -> bool {
+        self.books.ledger().has_room()
+    }
+
     /// Takes one more item, or waits until the batch is due. Gives the batch when it
     /// is ready to go to work. So a caller can look at its stop before each item. It
     /// loses nothing if it is dropped before it ends.
-    pub(crate) async fn fill(&mut self) -> Option<Batch<Q::Item>> {
+    ///
+    /// The caller first makes sure that there is room for one more batch.
+    pub(crate) async fn fill<F>(&mut self) -> Option<(Batch<Q::Item>, Held<F>)> {
         if !self.is_open {
             return None;
         }
@@ -435,11 +415,10 @@ impl<'a, Q: Queue> Intake<'a, Q> {
             () = sleep_until(self.due), if !self.batch.is_empty() => {}
             item = self.queue.recv() => match item {
                 Some(item) => {
-                    self.counts.taken.one();
                     if self.batch.is_empty() {
                         self.due = Instant::now() + self.takes.within;
                     }
-                    self.batch.push(item);
+                    self.take(item);
                     if self.batch.len() < self.takes.size.get() {
                         return None;
                     }
@@ -447,18 +426,34 @@ impl<'a, Q: Queue> Intake<'a, Q> {
                 None => self.is_open = false,
             }
         }
-        let batch = std::mem::take(&mut self.batch);
-        (!batch.is_empty()).then_some(Batch(batch))
+        if self.batch.is_empty() {
+            return None;
+        }
+        let held = Held::start(self.books)?;
+        Some((Batch(std::mem::take(&mut self.batch)), held))
+    }
+
+    /// The one way from the queue into a batch. Once the stage has ended, it only
+    /// counts the item and drops it.
+    fn take(&mut self, item: Q::Item) {
+        if self.books.ledger().take() {
+            self.batch.push(item);
+        }
+    }
+
+    fn close(&mut self) {
+        self.queue.close();
+        self.books.ledger().close();
     }
 
     /// Ends the stage at once: empties the queue, drops the tasks, and waits until
     /// they are gone. A panic goes on, the first one if there are several.
-    async fn finish(self, mut tasks: JoinSet<()>, mut panic: Option<JoinError>) {
-        self.queue.close();
+    async fn finish(mut self, mut tasks: JoinSet<()>, mut panic: Option<JoinError>) {
+        self.close();
         tasks.abort_all();
         // This also waits for a sender that has its place in the queue already.
-        while self.queue.recv().await.is_some() {
-            self.counts.queue_dropped.one();
+        while let Some(item) = self.queue.recv().await {
+            self.take(item);
         }
         while let Some(ended) = tasks.join_next().await {
             match ended {
@@ -476,11 +471,10 @@ impl<'a, Q: Queue> Intake<'a, Q> {
 
 impl<Q: Queue> Drop for Intake<'_, Q> {
     fn drop(&mut self) {
-        self.queue.close();
-        while self.queue.try_recv().is_ok() {
-            self.counts.queue_dropped.one();
+        self.close();
+        while let Ok(item) = self.queue.try_recv() {
+            self.take(item);
         }
-        self.counts.dropped.add(self.batch.len());
     }
 }
 
@@ -573,7 +567,7 @@ mod tests {
     struct Running {
         input: Option<mpsc::Sender<Item>>,
         output: mpsc::Receiver<()>,
-        counts: Arc<StageCounts>,
+        books: Books,
         time_is_up: Option<oneshot::Sender<()>>,
         run: JoinHandle<Ended>,
     }
@@ -607,25 +601,25 @@ mod tests {
             let (input, mut queue) = mpsc::channel(10);
             let (next, output) = mpsc::channel(1);
             let (time_is_up, ends) = oneshot::channel();
-            let counts = Arc::<StageCounts>::default();
+            let books = Books::default();
+            books.begin(NonZeroUsize::new(at_once).unwrap());
             for item in items {
                 input.try_send(*item).unwrap();
             }
             let run = tokio::spawn({
-                let counts = Arc::clone(&counts);
+                let books = books.clone();
                 let stage = stage(next);
-                let at_once = NonZeroUsize::new(at_once).unwrap();
                 async move {
                     let ends = async {
                         let _ = ends.await;
                     };
-                    run(stage, &mut queue, takes, at_once, &counts, ends).await
+                    run(stage, &mut queue, takes, &books, ends).await
                 }
             });
             let running = Self {
                 input: Some(input),
                 output,
-                counts,
+                books,
                 time_is_up: Some(time_is_up),
                 run,
             };
@@ -643,28 +637,26 @@ mod tests {
         /// whose task panicked, and that never left the queue. Every test looks at
         /// `unsure` by itself.
         fn items(&self) -> [u64; 6] {
-            let counts = &self.counts;
+            let counts = self.books.counts();
             [
-                &counts.taken,
-                &counts.worked,
-                &counts.gave_up,
-                &counts.dropped,
-                &counts.failed,
-                &counts.queue_dropped,
+                counts.taken,
+                counts.worked,
+                counts.gave_up,
+                counts.dropped,
+                counts.failed,
+                counts.queue_dropped,
             ]
-            .map(Counter::get)
         }
 
         /// The results that were found, handed on, refused and dropped.
         fn results(&self) -> [u64; 4] {
-            let counts = &self.counts;
+            let counts = self.books.counts();
             [
-                &counts.found,
-                &counts.handed_on,
-                &counts.refused,
-                &counts.results_dropped,
+                counts.found,
+                counts.handed_on,
+                counts.refused,
+                counts.results_dropped,
             ]
-            .map(Counter::get)
         }
     }
 
@@ -782,8 +774,8 @@ mod tests {
         assert_eq!((&mut stage.run).await.unwrap(), Ended::TimeIsUp);
         // It was about one of the three.
         assert_eq!(stage.items(), [3, 2, 0, 0, 0, 0]);
-        assert_eq!(stage.counts.unsure.get(), 1);
-        assert_eq!(stage.counts.acts_dropped.get(), 1);
+        let counts = stage.books.counts();
+        assert_eq!((counts.unsure, counts.acts_dropped), (1, 1));
     }
 
     #[tokio::test(start_paused = true)]
@@ -830,7 +822,7 @@ mod tests {
             within: Duration::from_secs(1),
         };
         let stage = InBatches(Scripted(mpsc::channel(1).0));
-        let counts = Arc::<StageCounts>::default();
+        let books = Books::default();
         let mut polls = 0;
         let after_one_item = poll_fn(|_| {
             polls += 1;
@@ -840,12 +832,12 @@ mod tests {
                 Poll::Pending
             }
         });
-        let at_once = NonZeroUsize::MIN;
-        let ended = run(stage, &mut queue, batches, at_once, &counts, after_one_item).await;
+        let ended = run(stage, &mut queue, batches, &books, after_one_item).await;
         assert_eq!(ended, Ended::TimeIsUp);
-        assert_eq!(counts.taken.get(), 1);
-        assert_eq!(counts.dropped.get(), 1);
-        assert_eq!(counts.queue_dropped.get(), 2);
+        let counts = books.counts();
+        assert_eq!(counts.taken, 1);
+        assert_eq!(counts.dropped, 1);
+        assert_eq!(counts.queue_dropped, 2);
     }
 
     #[tokio::test]

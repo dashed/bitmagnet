@@ -64,6 +64,24 @@ model crawler_stages::driven_with_room_for_two                   ok in only 1 st
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 
+model stage_ledger::small                                         ok
+model stage_ledger::small_one_at_a_time                           ok
+model stage_ledger::a_closed_stage_ends                           ok
+model stage_ledger::bug_drops_uncounted                           invariant State::no_hash_is_lost
+model stage_ledger::bug_forgets_results                           invariant State::no_result_is_lost
+model stage_ledger::bug_ends_twice                                invariant State::sums_are_right
+model stage_ledger::bug_ignores_the_limit                         invariant State::the_limit_holds
+model stage_ledger::bug_takes_when_closed                         step_property State::nothing_starts_once_closed
+model stage_ledger::bug_starts_when_closed                        step_property State::nothing_starts_once_closed
+model stage_ledger::bug_is_too_sure                               step_property State::is_not_too_sure
+model stage_ledger::driven                                        ok in only 1 states
+model stage_ledger::driven_one_at_a_time                          ok in only 1 states
+# spock prove, for every size. `~FLAW` puts that flaw into the model, and its proof has to fail.
+inductive stage_ledger::any_size                                  proved 154 obligations
+inductive stage_ledger::any_size~DropsUncounted                   refused State::end preserves State::no_hash_is_lost
+inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::the_limit_holds
+inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
+
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
 model queue_ownership::bug_wrong_order_strands_a_job                      property State::every_job_settles
@@ -254,6 +272,12 @@ driver crawler_stages::before_the_real_crawler_asked_on_after_a_stop    diverges
 driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  diverges
 driver crawler_stages::before_the_real_crawler_was_dropped              diverges
 driver crawler_stages::before_the_real_crawler_waited_for_a_signal      diverges
+
+driver stage_ledger::real_ledger                                  ok in 200 runs
+driver stage_ledger::real_ledger_one_at_a_time                    ok in 200 runs
+driver stage_ledger::bug_refuses_everything                       refused_enabled before its first step
+driver stage_ledger::bug_forgets_a_batch                          diverges
+driver stage_ledger::bug_has_another_limit                        diverges
 
 driver batch_queue::batch_worker                                  ok in 12 runs
 driver batch_queue::batch_worker_alone                            ok in 12 runs

@@ -1,0 +1,186 @@
+//! Takes the steps that `spock test` picks from
+//! `docs/dev/rust-rewrite/spec/stage_ledger.spock` with a real ledger.
+//! `drive-stage-ledger.sh` starts it.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead as _, Write as _};
+
+use serde_json::{json, Value};
+
+use super::*;
+
+const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
+const SETUP: &str = "SPOCK_DRIVE_STAGE_LEDGER";
+
+struct Stage {
+    ledger: Ledger,
+    batches: BTreeMap<String, Entry>,
+    /// Breaks it on purpose.
+    bug: Option<String>,
+}
+
+impl Stage {
+    fn new(setup: &str) -> Self {
+        let words = setup.split_whitespace();
+        let mut words: BTreeMap<_, _> = words.filter_map(|word| word.split_once('=')).collect();
+        let limit = words.remove("limit").expect("limit=N");
+        Self {
+            ledger: Ledger::new(limit.parse().expect("a limit")),
+            batches: BTreeMap::new(),
+            bug: words.remove("bug").map(str::to_owned),
+        }
+    }
+
+    fn has_bug(&self, name: &str) -> bool {
+        self.bug.as_deref() == Some(name)
+    }
+
+    /// Takes a step. `false` if the ledger refuses it, or if there is no batch to take
+    /// it with.
+    fn step(&mut self, action: &str, args: &[Value]) -> bool {
+        if self.has_bug("refuses-everything") {
+            return false;
+        }
+        match action {
+            "take" => {
+                // What it says is the caller's business. The books have it either way.
+                let _ = self.ledger.take();
+                return true;
+            }
+            "close" => {
+                self.ledger.close();
+                return true;
+            }
+            _ => {}
+        }
+        let name = args[0].as_str().expect("a batch").to_owned();
+        if action == "start" {
+            if self.batches.contains_key(&name) {
+                return false;
+            }
+            let entry = self.ledger.start();
+            let started = entry.is_some();
+            self.batches.extend(entry.map(|entry| (name, entry)));
+            return started;
+        }
+        let forgets = self.has_bug("forgets-a-batch");
+        let Some(entry) = self.batches.get_mut(&name) else {
+            return false;
+        };
+        match action {
+            "find" => self.ledger.find(entry),
+            "hand_on" => {
+                let how = if args[1].as_bool().expect("whether it is taken") {
+                    HandedOn::Taken
+                } else {
+                    HandedOn::Refused
+                };
+                let before = entry.waiting;
+                self.ledger.hand_on(entry, how);
+                return before > 0;
+            }
+            "act" => entry.act(args[1].as_u64().expect("a number of hashes")),
+            "has_acted" => entry.has_acted(),
+            "end" => {
+                let entry = self.batches.remove(&name).expect("it is there");
+                if forgets {
+                    return true;
+                }
+                let how = match args[1].as_str().expect("how it ended") {
+                    "Worked" => Ending::Worked,
+                    "GaveUp" => Ending::GaveUp,
+                    "Dropped" => Ending::Dropped,
+                    "Panicked" => Ending::Panicked,
+                    other => panic!("{other} is no ending"),
+                };
+                self.ledger.end(entry, how);
+            }
+            other => panic!("{other} is no action"),
+        }
+        true
+    }
+
+    /// The state of the model, in its words.
+    fn state(&self) -> Value {
+        let each = |number: fn(&Entry) -> u64| {
+            ["A", "B"]
+                .map(|name| json!([name, self.batches.get(name).map_or(0, number)]))
+                .to_vec()
+        };
+        // Named one by one, so that a new number has to be thought of here.
+        let Counts {
+            taken,
+            filling,
+            at_work,
+            worked,
+            gave_up,
+            dropped,
+            unsure,
+            failed,
+            queue_dropped,
+            found,
+            waiting,
+            handed_on,
+            refused,
+            results_dropped,
+            acts_dropped,
+        } = self.ledger.counts();
+        json!({
+            "batches": self.batches.keys().collect::<Vec<_>>(),
+            "items": each(|entry| entry.items),
+            "waits": each(|entry| entry.waiting),
+            "acting": each(|entry| entry.acting),
+            "is_closed": self.ledger.is_closed,
+            "places": self.ledger.batches,
+            "taken": taken,
+            "filling": filling,
+            "at_work": at_work,
+            "worked": worked,
+            "gave_up": gave_up,
+            "dropped": dropped,
+            "unsure": unsure,
+            "failed": failed,
+            "queue_dropped": queue_dropped,
+            "found": found,
+            "waiting": waiting,
+            "handed_on": handed_on,
+            "refused": refused,
+            "results_dropped": results_dropped,
+            "acts_dropped": acts_dropped,
+        })
+    }
+}
+
+/// Answers `spock test`. Without it there is nothing to do here.
+#[test]
+fn drive() {
+    let Some(replies) = std::env::var_os(REPLIES) else {
+        println!("{REPLIES} is not set, run by spock test");
+        return;
+    };
+    let mut replies = std::fs::OpenOptions::new()
+        .write(true)
+        .open(replies)
+        .expect("open the way back to spock");
+    let setup = std::env::var(SETUP).expect("the model's constants");
+    let mut stage = Stage::new(&setup);
+    for line in std::io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).expect("a request");
+        let reply = match request["op"].as_str().unwrap() {
+            "reset" => {
+                stage = Stage::new(&setup);
+                json!({ "state": stage.state() })
+            }
+            "step" => {
+                let action = request["action"].as_str().unwrap();
+                let action = action.rsplit("::").next().unwrap();
+                let took = stage.step(action, request["args"].as_array().unwrap());
+                let outcome = if took { "took" } else { "refused" };
+                json!({ "outcome": outcome, "state": stage.state() })
+            }
+            "quit" => break,
+            op => panic!("{op} is no request"),
+        };
+        writeln!(replies, "{reply}").unwrap();
+    }
+}

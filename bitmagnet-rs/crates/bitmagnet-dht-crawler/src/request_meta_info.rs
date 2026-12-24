@@ -10,9 +10,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bitmagnet_dht::Id20;
 use bitmagnet_metainfo::{check_default_banning, Info, ParsedInfo};
+use bitmagnet_stage_ledger::HandedOn;
 
 use crate::search::Search;
-use crate::stage::{self, Counter, Ended, HandedOn, Held, Singles, Stage, StageCounts};
+use crate::stage::{self, as_usize, handed_on, Books, Counter, Ended, Held, Singles, Stage};
 use crate::{
     DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtRequestMetaInfoReceiver,
@@ -162,11 +163,11 @@ struct PeerCounts {
 /// Cloneable, sender-free view of metainfo-request worker counters.
 #[derive(Clone, Default)]
 pub struct DhtRequestMetaInfoWorkerStatsHandle {
-    items: Arc<StageCounts>,
+    items: Books,
     peers: Arc<PeerCounts>,
 }
 
-/// One independently read snapshot of saturating metainfo-request counters.
+/// One snapshot of the metainfo-request counters.
 ///
 /// After normal EOF:
 /// `dequeued = tasks_completed`,
@@ -232,13 +233,16 @@ pub struct DhtRequestMetaInfoWorkerStats {
 }
 
 impl DhtRequestMetaInfoWorkerStatsHandle {
-    /// Read each counter independently. Conservation is terminal-only.
+    /// The counts of requests and results are of one moment, so their sums are right
+    /// then. The others are read one by one, and theirs are right once the worker has
+    /// ended.
     #[must_use]
     pub fn snapshot(&self) -> DhtRequestMetaInfoWorkerStats {
         let Self { items, peers } = self;
+        let items = items.counts();
         DhtRequestMetaInfoWorkerStats {
-            dequeued: items.taken.get(),
-            tasks_completed: items.worked.get(),
+            dequeued: items.taken,
+            tasks_completed: items.worked,
             peer_occurrences: peers.peers.get(),
             request_attempts_started: peers.attempts.get(),
             request_attempts_failed: peers.failed.get(),
@@ -246,22 +250,22 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
             peer_occurrences_skipped: peers.skipped.get(),
             empty_peers_dropped: peers.empty.get(),
             all_peers_failed: peers.all_failed.get(),
-            stopped: items.gave_up.get(),
+            stopped: items.gave_up,
             stopped_peer_occurrences: peers.stopped.get(),
             stopped_request_attempts: peers.stopped_attempts.get(),
-            allowed: items.handed_on.get().saturating_add(items.refused.get()),
+            allowed: items.handed_on + items.refused,
             banned: peers.banned.get(),
             block_calls_started: peers.blocks.get(),
             block_succeeded: peers.blocked.get(),
             block_failed_ignored: peers.not_blocked.get(),
-            persist_queued: items.handed_on.get(),
-            persist_closed_dropped: items.refused.get(),
-            shutdown_queued_dropped: items.queue_dropped.get(),
-            shutdown_tasks_cancelled: items.dropped.get().saturating_add(items.unsure.get()),
+            persist_queued: items.handed_on,
+            persist_closed_dropped: items.refused,
+            shutdown_queued_dropped: items.queue_dropped,
+            shutdown_tasks_cancelled: items.dropped + items.unsure,
             shutdown_peer_occurrences_dropped: peers.dropped.get(),
             shutdown_request_attempts_cancelled: peers.dropped_attempts.get(),
-            shutdown_block_calls_cancelled: items.acts_dropped.get(),
-            shutdown_persist_requests_dropped: items.results_dropped.get(),
+            shutdown_block_calls_cancelled: items.acts_dropped,
+            shutdown_persist_requests_dropped: items.results_dropped,
         }
     }
 }
@@ -330,6 +334,7 @@ impl DhtRequestMetaInfoWorker {
         config: DhtRequestMetaInfoWorkerConfig,
     ) -> (Self, DhtRequestMetaInfoWorkerStatsHandle) {
         let stats = DhtRequestMetaInfoWorkerStatsHandle::default();
+        stats.items.begin(config.max_inflight);
         (
             Self {
                 input,
@@ -368,20 +373,18 @@ impl DhtRequestMetaInfoWorker {
             search: self.search.clone(),
             peers: Arc::clone(&self.stats.peers),
         };
-        let at_once = self.config.max_inflight;
-        let (items, peers) = (&self.stats.items, &self.stats.peers);
-        match stage::run(stage, &mut self.input, Singles, at_once, items, shutdown).await {
+        let books = &self.stats.items;
+        let ended = stage::run(stage, &mut self.input, Singles, books, shutdown).await;
+        let (items, peers) = (books.counts(), &self.stats.peers);
+        match ended {
             Ended::Done => DhtRequestMetaInfoWorkerExit::InputClosed,
             Ended::TimeIsUp => DhtRequestMetaInfoWorkerExit::Shutdown {
-                queued_dropped: items.queue_dropped.as_usize(),
-                tasks_cancelled: items
-                    .dropped
-                    .as_usize()
-                    .saturating_add(items.unsure.as_usize()),
+                queued_dropped: as_usize(items.queue_dropped),
+                tasks_cancelled: as_usize(items.dropped + items.unsure),
                 peer_occurrences_dropped: peers.dropped.as_usize(),
                 request_attempts_cancelled: peers.dropped_attempts.as_usize(),
-                block_calls_cancelled: items.acts_dropped.as_usize(),
-                persist_requests_dropped: items.results_dropped.as_usize(),
+                block_calls_cancelled: as_usize(items.acts_dropped),
+                persist_requests_dropped: as_usize(items.results_dropped),
             },
         }
     }
@@ -445,7 +448,7 @@ impl Stage for MetaInfoStage {
     }
 
     async fn hand_on(&self, torrent: Self::Found) -> HandedOn {
-        self.persist_torrent.send(torrent).await.into()
+        handed_on(self.persist_torrent.send(torrent).await)
     }
 }
 

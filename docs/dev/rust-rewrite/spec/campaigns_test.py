@@ -21,6 +21,8 @@ LIST = """
 model queue_standby::standby  ok
 model queue_standby::bug_standby_ignores_the_lag  invariant State::standby_waits_for_the_lag
 model sole_settlement::traces  ok in only 0 states
+inductive stage_ledger::any_size  proved 154 obligations
+inductive stage_ledger::any_size~DropsUncounted  refused State::end preserves State::no_hash_is_lost
 chart worker_loop/WorkerLoop  ok
 chart worker_loop/known_limit_full_list_blocks_the_queue  liveness GoodJobsSettle
 driver queue_standby::go_queue_server  ok in 300 runs
@@ -39,6 +41,12 @@ SPOCK_CHECK = """\
 {"spec":"spec/queue_standby.spock","model":"standby","outcome":{"kind":"ok"},"distinct":35019,"seconds":3.4,"expected":"ok","passed":true}
 {"spec":"spec/queue_standby.spock","model":"bug_standby_ignores_the_lag","outcome":{"kind":"invariant","name":"State::standby_waits_for_the_lag"},"distinct":21,"seconds":0.1,"expected":"invariant(State::standby_waits_for_the_lag)","passed":true}
 {"spec":"spec/sole_settlement.spock","model":"traces","outcome":{"kind":"ok"},"distinct":0,"seconds":0.1,"expected":"ok","passed":true}
+"""
+SPOCK_PROVE = """\
+{"spec":"spec/stage_ledger.spock","model":"any_size","outcome":{"kind":"proved"},"obligations":154,"proved":154,"failed":0,"unknown":0,"seconds":68.3,"expected":"ok","passed":true}
+"""
+SPOCK_PROVE_FLAWED = """\
+{"spec":"/tmp/x/stage_ledger.spock","model":"any_size","outcome":{"kind":"failed"},"obligations":154,"proved":153,"failed":1,"unknown":0,"seconds":54.0,"failures":[{"label":"State::end preserves State::no_hash_is_lost"}]}
 """
 SPOCK_TEST = """[
 {"spec":"spec/queue_standby.spock","name":"go_queue_server","entry":"spec/drive-go-queue.sh","passed":true,"expected":"ok","actual":"ok","seeds_run":300,"failed_seed":null,"seconds":20.1,"actions_covered":7,"actions_total":7},
@@ -63,6 +71,8 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 def reports():
     return {
         "check": SPOCK_CHECK,
+        "prove": SPOCK_PROVE,
+        "prove flawed": SPOCK_PROVE_FLAWED,
         "test": SPOCK_TEST,
         "chart": EVERYSTATE,
         "chart liveness": EVERYSTATE_LIVENESS,
@@ -78,7 +88,8 @@ def verdict(reports, wanted=LIST):
     """The exit code and the output of `campaigns.py verdict` for a job that got these reports."""
 
     def results():
-        yield from campaigns.from_spock_check(reports["check"])
+        yield from campaigns.from_spock_check(reports["check"] + reports["prove"])
+        yield campaigns.from_spock_prove(json.loads(reports["prove flawed"]), "DropsUncounted")
         yield from campaigns.from_everystate("worker_loop/WorkerLoop", ["A", "B"], reports["chart"])
         limit = "worker_loop/known_limit_full_list_blocks_the_queue"
         yield from campaigns.from_everystate(limit, ["GoodJobsSettle"], reports["chart liveness"])
@@ -136,6 +147,19 @@ CASES = [
     ("a model does not compile", "check", '{"kind":"ok"},"distinct":0,"seconds":0.1,"expected":"ok","passed":true',
      '{"kind":"error","message":"no such field"},"distinct":0,"seconds":0.1,"expected":null,"passed":false', 2,
      "NO VERDICT  model sole_settlement::traces: error no such field"),
+    ("a proof has less to show", "prove", '"obligations":154,"proved":154', '"obligations":2,"proved":2', 1,
+     "inductive stage_ledger::any_size: `proved 2 obligations`, not `proved 154 obligations`"),
+    ("a proof has nothing to show", "prove", '"obligations":154,"proved":154', '"obligations":0,"proved":0', 2,
+     "NO VERDICT  inductive stage_ledger::any_size: error proved, 0 of 0 obligations have no answer"),
+    ("a proof fails", "prove", SPOCK_PROVE, SPOCK_PROVE_FLAWED.replace('"seconds"', '"passed":false,"expected":"ok","seconds"'), 1,
+     "`refused State::end preserves State::no_hash_is_lost, but its `expect` is ok`, not `proved 154"),
+    ("a proof ran out of time", "prove", '{"kind":"proved"},"obligations":154,"proved":154,"failed":0,"unknown":0',
+     '{"kind":"unknown"},"obligations":154,"proved":150,"failed":0,"unknown":4', 2,
+     "NO VERDICT  inductive stage_ledger::any_size: error unknown, 4 of 154 obligations have no answer"),
+    ("a flaw does not break its proof", "prove flawed", SPOCK_PROVE_FLAWED, SPOCK_PROVE, 1,
+     "inductive stage_ledger::any_size~DropsUncounted: `proved 154 obligations`, not `refused State::end"),
+    ("a flaw breaks another rule", "prove flawed", "State::no_hash_is_lost", "State::the_limit_holds", 1,
+     "`refused State::end preserves State::the_limit_holds`, not `refused State::end preserves State::no_hash"),
     ("a chart breaks another property", "chart liveness", '"liveness"', '"liveness","name":"StopsWhenTold"', 1,
      "`liveness StopsWhenTold`, not `liveness GoodJobsSettle`"),
     ("a recording was cut short", "trace", '"matched":6', '"matched":1', 1,
@@ -173,8 +197,8 @@ class Verdict(unittest.TestCase):
     def test_the_reports_as_they_are(self):
         code, printed = verdict(reports())
         self.assertEqual(code, 0, printed)
-        self.assertIn("Holds: 7\n", printed)
-        self.assertIn("Refused, as it must be: 4\n", printed)
+        self.assertIn("Holds: 8\n", printed)
+        self.assertIn("Refused, as it must be: 5\n", printed)
         self.assertIn("Known limits: 1\n  chart worker_loop/known_limit_", printed)
         self.assertNotIn("a_sole_worker_splits", printed)
 
@@ -208,6 +232,22 @@ class Verdict(unittest.TestCase):
             self.assertEqual([json.loads(line)["state"]["b"] for line in altered], [1, 1])
             with self.assertRaises(campaigns.NoVerdict):
                 campaigns.undone(recorded, "a")
+
+    def test_a_flaw_goes_into_its_own_model_only(self):
+        spec = "model a {\n    x;\n    const FLAWS = {};\n}\n\nmodel b {\n    const FLAWS = {};\n}\n"
+        self.assertEqual(campaigns.flawed(spec, "b", "Bad"),
+                         spec.replace("model b {\n    const FLAWS = {}", "model b {\n    const FLAWS = {Bad}"))
+        for missing in "c", "x":
+            with self.assertRaises(campaigns.NoVerdict):
+                campaigns.flawed(spec, missing, "Bad")
+        with self.assertRaises(campaigns.NoVerdict):
+            campaigns.flawed("model a {\n    ..b;\n}\n\n" + spec.partition("\n\n")[2], "a", "Bad")
+
+    def test_every_proof_is_tried_with_a_flaw(self):
+        lines = {line for line in campaigns.expected("inductive")}
+        for line in lines:
+            if "~" not in line:
+                self.assertTrue(any(other.startswith(f"{line}~") for other in lines), line)
 
     def test_every_model_for_recorded_runs_needs_a_line(self):
         names = [line.removeprefix("trace ") for line in campaigns.expected("trace")]

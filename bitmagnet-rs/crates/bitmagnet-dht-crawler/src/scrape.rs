@@ -12,12 +12,13 @@ use bitmagnet_dht::{
 };
 #[cfg(test)]
 use bitmagnet_dht::{KTableCommand, RoutingNode};
+use bitmagnet_stage_ledger::HandedOn;
 
 use crate::node_query::{
     Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
-use crate::stage::{self, Counter, Ended, HandedOn, Held, Singles, Stage, StageCounts};
+use crate::stage::{self, as_usize, handed_on, Books, Counter, Ended, Held, Singles, Stage};
 use crate::{DhtPersistSourceInput, DhtPersistSourceRequest};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -57,7 +58,7 @@ pub enum DhtScrapeWorkerExit {
 /// Cloneable, sender-free view of BEP-33 scrape worker counters.
 #[derive(Clone, Default)]
 pub struct DhtScrapeWorkerStatsHandle {
-    items: Arc<StageCounts>,
+    items: Books,
     nodes: Arc<NodeQueryCounts>,
     peer_values_ignored: Arc<Counter>,
 }
@@ -116,9 +117,9 @@ pub struct DhtScrapeWorkerStats {
 }
 
 impl DhtScrapeWorkerStatsHandle {
-    /// Read each saturating counter independently with relaxed ordering.
-    ///
-    /// Cross-field conservation is guaranteed only after worker exit.
+    /// The counts of requests and results are of one moment, so their sums are right
+    /// then. The others are read one by one, and theirs are right once the worker has
+    /// ended.
     #[must_use]
     pub fn snapshot(&self) -> DhtScrapeWorkerStats {
         let Self {
@@ -126,10 +127,11 @@ impl DhtScrapeWorkerStatsHandle {
             nodes,
             peer_values_ignored,
         } = self;
+        let items = items.counts();
         DhtScrapeWorkerStats {
-            dequeued: items.taken.get(),
+            dequeued: items.taken,
             queries_started: nodes.started.get(),
-            tasks_completed: items.worked.get(),
+            tasks_completed: items.worked,
             queries_succeeded: nodes.succeeded.get(),
             queries_failed: nodes.failed.get(),
             queries_stopped: nodes.stopped.get(),
@@ -140,12 +142,12 @@ impl DhtScrapeWorkerStatsHandle {
             recursive_nodes_queued: nodes.nodes_queued.get(),
             recursive_nodes_closed_dropped: nodes.nodes_closed_dropped.get(),
             recursive_nodes_timed_out_dropped: nodes.nodes_timed_out.get(),
-            persist_source_queued: items.handed_on.get(),
-            persist_source_closed_dropped: items.refused.get(),
-            shutdown_queued_dropped: items.queue_dropped.get(),
-            shutdown_tasks_cancelled: items.dropped.get(),
+            persist_source_queued: items.handed_on,
+            persist_source_closed_dropped: items.refused,
+            shutdown_queued_dropped: items.queue_dropped,
+            shutdown_tasks_cancelled: items.dropped,
             shutdown_recursive_nodes_dropped: nodes.nodes_task_dropped.get(),
-            shutdown_persist_source_dropped: items.results_dropped.get(),
+            shutdown_persist_source_dropped: items.results_dropped,
         }
     }
 }
@@ -253,7 +255,6 @@ pub(super) struct DhtScrapeWorkerCore {
     table: KTable,
     persist_source: DhtPersistSourceInput,
     discovery: DhtDiscoverySender,
-    max_inflight: NonZeroUsize,
     search: Search,
     stats: DhtScrapeWorkerStatsHandle,
 }
@@ -270,12 +271,12 @@ impl DhtScrapeWorkerCore {
         max_inflight: NonZeroUsize,
         stats: DhtScrapeWorkerStatsHandle,
     ) -> Self {
+        stats.items.begin(max_inflight);
         Self {
             input,
             table,
             persist_source,
             discovery,
-            max_inflight,
             search: Search::without_end(),
             stats,
         }
@@ -347,24 +348,23 @@ impl DhtScrapeWorkerCore {
             before_hand_on,
             peer_values_ignored: Arc::clone(&self.stats.peer_values_ignored),
         };
-        let counts = &self.stats.items;
-        let nodes = &self.stats.nodes;
-        match stage::run(
+        let ended = stage::run(
             stage,
             &mut self.input,
             Singles,
-            self.max_inflight,
-            counts,
+            &self.stats.items,
             time_is_up,
         )
-        .await
-        {
+        .await;
+        let counts = self.stats.items.counts();
+        let nodes = &self.stats.nodes;
+        match ended {
             Ended::Done => DhtScrapeWorkerExit::InputClosed,
             Ended::TimeIsUp => DhtScrapeWorkerExit::Shutdown {
-                queued_dropped: counts.queue_dropped.as_usize(),
-                tasks_cancelled: counts.dropped.as_usize(),
+                queued_dropped: as_usize(counts.queue_dropped),
+                tasks_cancelled: as_usize(counts.dropped),
                 recursive_nodes_dropped: nodes.nodes_task_dropped.as_usize(),
-                persist_source_requests_dropped: counts.results_dropped.as_usize(),
+                persist_source_requests_dropped: as_usize(counts.results_dropped),
             },
         }
     }
@@ -402,7 +402,7 @@ impl Stage for ScrapeStage {
         if let Some(before) = &self.before_hand_on {
             before(request.clone()).await;
         }
-        self.persist_source.send(request).await.into()
+        handed_on(self.persist_source.send(request).await)
     }
 }
 

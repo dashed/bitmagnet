@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs what checks the models here, and compares what ran, and how it ended, with campaigns.txt.
 
-    campaigns.py models          spock check, on every model
+    campaigns.py models          spock check, on every model, and spock prove, on the models without
+                                 a size
     campaigns.py charts          everystate, on every configuration of every chart
     campaigns.py traces [DIR]    spock trace, on the runs that worker_pg recorded in SPOCK_TRACE_DIR
     campaigns.py drivers         spock test, which drives the real workers (needs POSTGRES_DSN)
@@ -56,6 +57,9 @@ def holds(states):
 
 def from_spock_check(text):
     for report in map(json.loads, text.splitlines()):
+        if "obligations" in report:
+            yield from_spock_prove(report)
+            continue
         ended, states = ending(report["outcome"]), report.get("distinct", 0)
         if ended == "ok":
             ended = holds(states)
@@ -63,6 +67,21 @@ def from_spock_check(text):
             ended += f"{UNLIKE_SPEC} {report['expected']}"
         name = f"model {Path(report['spec']).stem}::{report['model']}"
         yield name, ended, f"{states} states, {report['seconds']:.1f} s"
+
+
+def from_spock_prove(report, flaw=None):
+    """A model whose rules hold for every size, by induction, or the steps that break one."""
+    ended, count = ending(report["outcome"]), report["obligations"]
+    if ended == "proved" and report["proved"] == count > 0:
+        ended = f"proved {count} obligations"
+    elif ended == "failed" and not report["unknown"]:
+        ended = f"refused {', '.join(sorted(failure['label'] for failure in report['failures']))}"
+    else:
+        ended = f"error {ended}, {report['unknown']} of {count} obligations have no answer"
+    if flaw is None and not report["passed"]:
+        ended += f"{UNLIKE_SPEC} {report['expected']}"
+    name = f"inductive {Path(report['spec']).stem}::{report['model']}" + (f"~{flaw}" if flaw else "")
+    return name, ended, f"{report['seconds']:.1f} s"
 
 
 def from_everystate(name, rules, text):
@@ -163,6 +182,34 @@ def models():
     yield from version(SPOCK)
     report = run(SPOCK, "check", "--json", "--no-cache", str(SPEC), verdicts=(1, 15, 150))
     yield from from_spock_check(report)
+    # `spock check` accepts no model whose proof has to fail, so these are not in the specs.
+    proven = {line for line in expected("inductive") if "~" not in line}
+    tried = {line for line in expected("inductive") if "~" in line}
+    for line in sorted(tried):
+        yield flawed_proof(line.removeprefix("inductive "))
+    if without := proven - {line.partition("~")[0] for line in tried}:
+        raise NoVerdict(f"no line in {LIST.name} tries a flaw on the proof of "
+                        + ", ".join(sorted(without)))
+
+
+def flawed_proof(name):
+    """`SPEC::MODEL~FLAW` is the proof of a model again, but with that flaw in its FLAWS."""
+    spec, model, flaw = re.fullmatch(r"(\w+)::(\w+)~(\w+)", name).groups()
+    with tempfile.TemporaryDirectory() as scratch:
+        file = Path(scratch) / f"{spec}.spock"
+        file.write_text(flawed((SPEC / file.name).read_text(), model, flaw))
+        command = (SPOCK, "prove", "--json", "--no-cache", "--ignore-expect", "--triage-depth", "0")
+        report = run(*command, file, "--model", model, verdicts=(12, 15, 150))
+    return from_spock_prove(json.loads(report), flaw)
+
+
+def flawed(text, model, flaw):
+    """The spec, but this one model has the flaw."""
+    flaws = rf"(^model {model} \{{\n(?:    .*\n)*?    const FLAWS = \{{)\}};"
+    text, changed = re.subn(flaws, rf"\g<1>{flaw}}};", text, flags=re.M)
+    if changed != 1:
+        raise NoVerdict(f"the model {model} has no `const FLAWS = {{}};` for {flaw}")
+    return text
 
 
 def charts():
@@ -303,7 +350,8 @@ def compare(job, wanted, results, broken=()):
         elif ended != wanted[campaign]:
             other.append(f"WRONG END   {campaign}: `{ended}`, not `{wanted[campaign]}`")
         else:
-            good = campaign.startswith("theorem ") or re.match(r"ok|matches|passed|\d", ended)
+            good = campaign.startswith("theorem ") or re.match(
+                r"ok|matches|passed|proved|\d", ended)
             group = "Known limits" if "known_limit_" in campaign else (
                 "Holds" if good else "Refused, as it must be")
             table[group].append(f"  {campaign}  {ended}" + (f"  ({details})" if details else ""))
@@ -428,7 +476,7 @@ def verdict(job, directory):
 
 
 KINDS = {
-    "models": (models, "model"),
+    "models": (models, "model", "inductive"),
     "charts": (charts, "chart"),
     "traces": (traces, "trace"),
     "drivers": (drivers, "driver"),
@@ -450,16 +498,16 @@ def main():
         no_longer_expected()
         return code
     elif command in KINDS:
-        campaigns, kind = KINDS[command]
+        campaigns, *kinds = KINDS[command]
         results, broken = collect(campaigns())
         if kept:
             with open(Path(kept) / f"{command}.json", "x") as file:
                 json.dump({"results": results, "broken": broken}, file)
         tools = [name for name, *_ in results if name.startswith("tool ")]
-        wanted = expected(kind) | {name: ended for name, ended in expected("tool").items()
+        wanted = expected(*kinds) | {name: ended for name, ended in expected("tool").items()
                                    if name in tools}
         job = next(job for job, lines in sections(LIST.read_text()).items()
-                   if any(line.startswith(f"{kind} ") for line in lines))
+                   if any(line.startswith(f"{kinds[0]} ") for line in lines))
         return compare(job, wanted, results, broken)
     else:
         sys.exit(__doc__)
