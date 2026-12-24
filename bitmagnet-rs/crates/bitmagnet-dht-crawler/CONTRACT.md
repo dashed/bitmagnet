@@ -83,14 +83,14 @@ The owned scrape-worker checkpoint is
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`1811c6f69eef93f6719d57f52609bab0079ccfc32ba2916a6ba08c73e271bee9`.
+`f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
 `6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc`.
+`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -302,22 +302,9 @@ a 60-second delay. Blob encoding failure retains the relational projection and
 classifier group while leaving blob, file extensions, and compressed byte
 count null.
 
-`DhtCrawlerClassifierQueue` makes the classifier destination explicit. The
-low-level planner and worker default to `Live`, retaining the exact Go
-`process_torrent` payload, retry limit two, priority zero, seven-day archival,
-and 60-second delay. An explicit `Shadow` target preserves all of those bytes
-and policies while changing only the queue to `process_torrent_shadow` and
-recomputing the fingerprint over that queue plus the same payload. The full
-application config deliberately has no target default: it requires
-`--classifier-queue shadow|live` or
-`BITMAGNET_DHT_CRAWLER_CLASSIFIER_QUEUE` so a writer-capable process cannot
-silently choose a classifier destination.
-
-Shadow is only a routing-isolation seam at this checkpoint. It is not
-observe-only: torrent, file, summary, source, pieces, and queue rows remain one
-shared canonical PostgreSQL transaction. No program takes jobs from
-`process_torrent_shadow` since the ingest shadow is gone, so whatever the crawler
-puts there stays pending.
+The classifier jobs go to `process_torrent`, as Go's do. There was a second queue
+for a comparison with Go. The program that took its jobs is gone, and so is the
+option that chose between the two.
 
 The planner performs no lookup, route receive, clock read, database transaction,
 queue insertion, scrape send, retry, metric, logging, lifecycle, or shutdown
@@ -350,8 +337,9 @@ Every completed nonempty raw batch reaches exactly one writer call, including
 an empty transaction plan after all projections fail. `Ok(())` is the only
 outcome that permits deterministic input-order scrape fanout. `Rejected`
 proves that no writer-eligible effect committed; `OutcomeUnknown` preserves a
-none-or-whole atomicity claim without choosing which occurred. Neither error is
-retried or fanned out, and both remain local to their batch. A closed scrape
+none-or-whole atomicity claim without choosing which occurred. The worker neither
+calls again nor fans out after either error, and both remain local to their batch.
+Whether a plan is tried more than once is up to the writer. A closed scrape
 route returns and counts each exact unsent request while later candidates and
 batches continue.
 
@@ -401,21 +389,40 @@ been completed.
 
 ### Atomic PostgreSQL torrent persistence
 
-`PgDhtTorrentBatchWriter` wraps a cheap clone of an application-owned `PgPool`
-and implements `DhtTorrentBatchWriter`. Before acquiring a connection it
-validates the complete six-collection `DhtTorrentTransactionPlan`. It then
-always executes `BEGIN` and `COMMIT`, including for an empty plan. It neither
-owns nor closes the pool, retries a call, uses `QueueStore`, nor opens an
-independent queue transaction.
+`PgDhtTorrentBatchWriter` saves a plan on an application-owned `PgPool`. Before
+it takes a connection it checks what PostgreSQL would refuse, and an error there is
+`Rejected`. An empty plan is a transaction too.
 
-One transaction executes these stages in exact order: `torrents`,
-`torrent_files`, `torrent_file_summary`, `torrents_torrent_sources`,
-`torrent_pieces`, then `queue_jobs`. Torrents, files, summaries, and sources use
-at most 100 rows per dynamic non-persistent statement; pieces and queue jobs use
-at most 10. Every stage preserves planner order and each chunk restarts its bind
-numbers. A statement result's affected-row count is deliberately ignored.
+One transaction writes, in this order, `torrents`, `torrent_files`,
+`torrent_file_summary`, `torrents_torrent_sources` and `torrent_pieces`, with at
+most 100 rows in a statement, or 10 of pieces. Then it calls
+`ensure_jobs_after_commit` of `bitmagnet-queue` for the plan's jobs. Affected-row
+counts are ignored.
 
-The SQL conflict policy is source-derived from Go, except for the last point:
+**An active job costs no torrent.** The queue takes no second active job with the
+same fingerprint. The writer used to insert its jobs without regard to that, and one
+such job rolled back up to 1,000 torrents, as in Go. Now a job that waits is held
+until the commit, and one that runs gets a copy.
+
+**It tries again.** After a broken connection, a deadlock or another error that has
+nothing to do with the plan, it saves the same plan up to twice more, with a second
+in between. That changes nothing if the plan was saved: the inserts meet their own
+rows. Go's crawler does the same.
+
+- `Rejected`: no attempt has sent a `COMMIT` that was not answered, so nothing is
+  saved.
+- `OutcomeUnknown`: one has, and no later one succeeded. All of the plan is saved, or
+  nothing.
+
+**Torrents and sources are written in the order of their info hashes.** Two crawlers
+with the same torrents then wait for each other, where in the order of the batches
+they could deadlock. The other tables follow the planner: only who has written the
+torrent writes there.
+
+`docs/dev/rust-rewrite/spec/crawler_save.spock` is the model. It drives the real
+worker and this writer.
+
+The SQL conflict policy is source-derived from Go:
 
 - `torrents` conflicts on `info_hash` and updates only `name`, `files_status`,
   `files_count`, `updated_at`, `files_data`, and `file_extensions`;
@@ -424,30 +431,15 @@ The SQL conflict policy is source-derived from Go, except for the last point:
 - `torrent_file_summary` conflicts on `info_hash` and updates exactly
   `file_count`, `total_size`, `largest_file_size`, `extensions`, `has_video`,
   `has_subtitle`, `has_audio`, `compressed_bytes`, and `updated_at`, preserving
-  `created_at`; and
-- `queue_jobs` is a plain insert with no conflict suppression, so an active
-  fingerprint conflict fails and rolls back the whole transaction. Go did that
-  too. It now calls `ensure_process_torrent_jobs`, and saves a batch again after
-  an error that may pass. This writer does neither yet.
-
-That collision behavior is an activation blocker for direct Shadow routing. This
-atomic writer has no limit on the queue's depth and does not suppress the conflict,
-so an undrained Shadow job with the same queue-plus-payload fingerprint can roll back
-the whole six-collection DHT transaction. Shadow must remain inactive until one
-producer owns the queue and its admission, consumer compatibility, capacity, and
-collision policy are explicitly proven.
+  `created_at`.
 
 Hashes are bound directly as 20- or 32-byte `bytea`. `files_data = None` binds
 SQL `NULL`. Blob and extension presence must agree: `None`/`None` is the
 blob-unavailable state, and `Some`/`Some` is the blob-available state. Both a
 missing and a present-empty `file_extensions` vector encode as JSON `[]`, while
 nonempty values encode as a JSON array and never JSON null.
-Queue jobs reuse `prepare_pg_queue_job_values` for generic JSON, NUL,
-fingerprint, status, seven-day archival, retry, and exact-microsecond duration
-validation. The writer binds pending status and zero retries, computes
-`run_after = CURRENT_TIMESTAMP + delay`, and inserts the checked archival
-interval and priority. It does not impose a classifier queue name, priority,
-delay, payload/group, or source provenance policy.
+The jobs have to be plain `process_torrent` jobs as the planner makes them, which
+`bitmagnet-queue` checks when it is asked for them.
 
 Prevalidation additionally checks PostgreSQL signed integer bounds, rejects
 negative summary sizes and piece lengths, rejects NUL in writer-owned text and
@@ -457,43 +449,33 @@ meta version 1 or 2 with a primary matching either the v1 identity or truncated
 v2 identity as appropriate, and rejects duplicate torrent and summary primary
 keys. It deliberately does not require child rows
 to have a parent in this plan, require the source key to be `dht`, or eliminate
-duplicate files, source links, pieces, or queue jobs; PostgreSQL constraints and
-the queue's plain insert remain authoritative.
+duplicate files, source links or pieces; PostgreSQL's constraints remain
+authoritative.
 
-All row timestamps and queue eligibility arithmetic use PostgreSQL's
-transaction-stable `CURRENT_TIMESTAMP`. Go samples its application clock before
+All row timestamps use PostgreSQL's transaction-stable `CURRENT_TIMESTAMP`. Go samples its application clock before
 the transaction and lets GORM materialize timestamps and queue `RunAfter`.
 Database clock authority and capture instant are therefore an intentional Rust
 delta; the offline SQL shape does not claim exact Go timestamp equality.
 
-Validation and `BEGIN` failure are `Rejected`. On statement failure, an explicit
-successful rollback is `Rejected`; rollback failure preserves both errors and
-is `OutcomeUnknown`. A commit error is also `OutcomeUnknown`. Execute errors
-retain the exact stage, zero-based chunk index, row offset, and row count. The
-worker separately owns dropped-future abandonment and scrape-fanout policy.
+The error names the table and the rows of the statement that failed.
 
-Unit tests freeze all six SQL shapes, bind counts and PostgreSQL types,
-non-persistent dynamic statements, stage and chunk order, conflict/update
-lists, nullable blob and JSON-array normalization, queue defaults, validation
-and deliberate nonvalidation boundaries, error context, type traits, and
-closed-pool `BEGIN` behavior for both empty and nonempty valid plans.
+Unit tests freeze the SQL shapes, bind counts and PostgreSQL types, non-persistent
+dynamic statements, the limits, conflict and update lists, nullable blob and
+JSON-array normalization, validation and its deliberate gaps, and `BEGIN` on a closed
+pool for an empty and a valid plan. `save_pg` has the outcomes on PostgreSQL: jobs
+that wait or run, lost replies, and two crawlers with the same torrents.
 
 The ignored migration-backed `pipeline_pg` gate additionally executes one
-successful six-stage plan against a disposable Goose-36 PostgreSQL database. It
+successful plan with rows for all six tables against a disposable Goose-36 PostgreSQL database. It
 asserts one keyed row for the torrent, file, summary, source, and pieces stages,
-plus the Shadow queue row's queue, pending status, payload, retry policy,
-priority, and transaction-stable 60-second delay. A second gate seeds the same
-active Shadow fingerprint, proves the queue stage returns typed
-`ExecuteRolledBack` with the expected PostgreSQL uniqueness error and
-constraint, and asserts that all five preceding table stages leave zero keyed
-rows while the preexisting queue row remains. Both gates require the exact
-`bitmagnet_writer_gate` disposable-database sentinel and use run-unique keyed
-fixtures. They establish live encoding for the submitted plan, decoding for the
-asserted queue fields, enum and foreign-key compatibility, acknowledgement, and
-transaction rollback for those exact plans. They do not establish round-trip
+plus the job's queue, pending status, payload, retry policy, priority, and
+60-second delay. It requires the exact `bitmagnet_writer_gate` disposable-database
+sentinel and uses run-unique keyed fixtures.
+It establishes live encoding for the submitted plan, decoding for the
+asserted queue fields, enum and foreign-key compatibility, and acknowledgement
+for that exact plan. It does not establish round-trip
 values for the other written columns, other constraint failures, trigger
-notifications, query plans, lock behavior, cancellation, ambiguous commit
-handling, crash durability, production data compatibility, or affected-row
+notifications, query plans, cancellation, crash durability, production data compatibility, or affected-row
 accounting.
 
 ### Scraped-source handoff route
@@ -609,13 +591,13 @@ batches = writer_calls
 ```
 
 `shutdown_queued_dropped` is excluded because those occurrences never left the
-route. Counters are saturating and monotonic. A snapshot reads each atomic
-independently with relaxed ordering, so conservation is promised at terminal
-state rather than across an arbitrary concurrent snapshot.
+route. Counters never go down. A snapshot has the counts of requests of one moment,
+and reads the others one by one, so their equations are promised only at terminal
+state.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc`,
+`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -661,18 +643,18 @@ The statement inserts only where the parent torrent exists. Conflict target
 logical no-op. The adapter ignores `rows_affected`, so a successful call
 confirms the atomic transaction rather than one affected row per input.
 
-Validation and `BEGIN` errors return `Rejected`. After a chunk execute error,
-the adapter explicitly rolls back: a successful rollback returns `Rejected`,
-while a rollback error returns `OutcomeUnknown` and preserves both the original
-execute error and rollback error with chunk index, input offset, and count.
-Every `COMMIT` error is `OutcomeUnknown`. One transaction prevents a later
+Every error before the `COMMIT` returns `Rejected`: without a `COMMIT` nothing is
+saved, whether the rollback arrives or not. Every `COMMIT` error is
+`OutcomeUnknown`. The rows are written in the order of their info hashes, so two
+writers don't deadlock. The adapter doesn't try again, since each time counts
+`seen_count` up, and the next scrape brings the numbers anyway. One transaction prevents a later
 chunk failure from committing Go's earlier proper prefix.
 
 The adapter tests freeze exact SQL, placeholders, four-bind layout and
-PostgreSQL type selection, prepared input order, non-persistent dynamic
+PostgreSQL type selection, the order of the rows, non-persistent dynamic
 statements, 100/100/1 chunking with bind-number reset, duplicate and
-integer-bound validation, public traits and pool access, empty closed-pool
-short circuit, validation-before-acquire, typed begin error, and stage context.
+integer-bound validation, public traits, empty closed-pool
+short circuit, validation-before-acquire, and typed begin error.
 They use a closed lazy pool and do not execute PostgreSQL.
 They therefore do not prove live codecs, schema or migration compatibility,
 constraints, plans, locking, affected-row counts, transaction or rollback
@@ -834,9 +816,10 @@ has no equality to the number of successful queries. Once the crawler has stoppe
 equation. The exit's four fields correspond respectively to
 `shutdown_queued_dropped`, `shutdown_tasks_cancelled`,
 `shutdown_recursive_nodes_dropped`, and
-`shutdown_persist_source_dropped`. Every counter is saturating and monotonic;
-`DhtScrapeWorkerStatsHandle::snapshot` reads fields independently with relaxed
-ordering, so cross-field conservation is promised only after worker exit.
+`shutdown_persist_source_dropped`. No counter ever goes down.
+`DhtScrapeWorkerStatsHandle::snapshot` has the counts of requests and results of one
+moment, and reads the others one by one, so their equations are promised only after
+worker exit.
 
 The strict consumer records these deliberate Rust deltas from the frozen Go
 oracle: Rust owns and joins bounded tasks; input EOF is typed; shutdown closes
@@ -965,9 +948,9 @@ Completed tasks, completed block calls, and completed persistence sends retain
 their normal classification equations. Queued shutdown drops were never
 dequeued and remain separate. The peers of a request count from when the work on
 it begins. If a stop drops the request before that, it counts as cancelled, and
-its peers are in no counter. Every counter is saturating and monotonic;
-snapshots read fields independently with relaxed ordering, so conservation is
-promised only after exit.
+its peers are in no counter. No counter ever goes down. The counts of requests,
+results and blocking calls are of one moment in a snapshot. The others are read one
+by one, so their equations are promised only after exit.
 
 Fifteen focused worker tests freeze defaults, type and default-checker shape,
 saturation, empty/all-failed behavior, ordered duplicates and first success,
@@ -1325,6 +1308,10 @@ batches, limit, stop or count by themselves. That is `stage.rs`, whose
 documentation has the rules. A stage says what to do with a request or a batch and
 where the results go.
 
+The numbers are in a crate of their own, `bitmagnet-stage-ledger`, which has no I/O,
+no tasks and no clock. `stage.rs` tells it what happens and can't write a number
+itself. Its model `stage_ledger.spock` is proven for every number of requests.
+
 - **The limit** covers a request until its result is in the next route. So the
   results that wait for room there are no more than `max_inflight`.
 - **The counts** are kept where a request or a result leaves the stage, whichever
@@ -1580,7 +1567,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc`.
+`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1679,7 +1666,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`1811c6f69eef93f6719d57f52609bab0079ccfc32ba2916a6ba08c73e271bee9`.
+`f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
@@ -1974,11 +1961,14 @@ above. No gate alone establishes production composition or readiness.
 The following remain deliberately outside this checkpoint:
 
 - broader disposable-Goose-schema integration for the complete graph. Exact
-  Goose-36 admission, one wrong requested head, one six-stage commit, and the
-  active-Shadow-fingerprint rollback path are covered. Missing and reapplied
-  head admission; every remaining adapter; further constraints and triggers;
-  query plans, statement auditing, ambiguous acknowledgement, and durability
-  remain unproven;
+  Goose-36 admission, one wrong requested head, and the torrent writer are
+  covered. Missing and reapplied head admission; every remaining adapter; further
+  constraints and triggers; query plans, statement auditing, and durability remain
+  unproven;
+- a time limit for a save whose connection is dead but not closed. The worker waits
+  for it;
+- a torrent that was rejected stays in the filter of known hashes until the program
+  restarts, so it isn't asked for again before;
 - live process validation for the source executable's environment-only database
   loading, eager pool creation, signal and bounded-timeout policy, HTTP
   liveness/readiness/diagnostics, metrics, pool-close ownership, and abnormal
@@ -1989,9 +1979,6 @@ The following remain deliberately outside this checkpoint:
   commit can be ambiguous and stable Bloom replay is not idempotent;
 - live peer-wire, DNS, UDP, throughput, backpressure, and shutdown-soak
   validation of the complete constructed graph;
-- activation of direct `process_torrent_shadow` routing, including exclusive
-  producer ownership, bounded admission, a consumer, and active-fingerprint
-  collision policy;
 - a producer-side `closed()` waiter on the typed triage input route;
 - image and deployment admission, dedicated network identity and policy,
   replicas-zero rollback rehearsal, fresh backup and isolated restore proof,

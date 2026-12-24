@@ -388,6 +388,12 @@ impl Dht {
         }
     }
 
+    /// By the clock that the steps move. Outside of the runtime tokio gives the real time.
+    fn now(&self) -> Instant {
+        let _inside = self.runtime.enter();
+        Instant::now()
+    }
+
     fn state(&self) -> Value {
         let counted = self.socket.counted();
         let mut seen = self.socket.see();
@@ -407,7 +413,7 @@ impl Dht {
             .collect();
         let quiet = (!is_over && !seen.receives).then(|| {
             let since = seen.last_failure.expect("it waits after a failure");
-            ticks(Instant::now() - since)
+            ticks(self.now() - since)
         });
         let refusals = if is_over {
             refusals_being_sent
