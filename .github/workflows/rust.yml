@@ -936,6 +936,9 @@ jobs:
       - name: Run the Go importer's PostgreSQL tests
         working-directory: ${{ github.workspace }}
         run: go test -race -tags integration -count=1 ./internal/importer/...
+      - name: Run the Go blocking manager's PostgreSQL tests
+        working-directory: ${{ github.workspace }}
+        run: go test -tags integration -count=1 -run FailedDeletion ./internal/blocking
       - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
         working-directory: ${{ github.workspace }}
         run: |

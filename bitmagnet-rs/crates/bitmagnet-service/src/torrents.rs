@@ -49,6 +49,9 @@ pub enum Error {
     /// so only one that asks for less can help.
     #[error("the search reached its time limit")]
     TimedOut,
+    /// A row that belongs to a result is missing, and will be the next time too.
+    #[error("the database is damaged")]
+    Damaged,
 }
 
 impl Error {
@@ -57,7 +60,7 @@ impl Error {
     pub const fn is_temporary(&self) -> bool {
         match self {
             Self::Busy | Self::Unavailable(_) => true,
-            Self::NotConfigured(_) | Self::Refused(_) | Self::TimedOut => false,
+            Self::NotConfigured(_) | Self::Refused(_) | Self::TimedOut | Self::Damaged => false,
         }
     }
 }

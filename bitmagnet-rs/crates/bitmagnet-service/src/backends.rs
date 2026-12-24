@@ -75,6 +75,7 @@ impl From<SearchQueryError> for Error {
     fn from(error: SearchQueryError) -> Self {
         match error {
             SearchQueryError::TimedOut => Self::TimedOut,
+            SearchQueryError::Incomplete => Self::Damaged,
             SearchQueryError::InvalidParams(_) => {
                 Self::Refused(format!("Lane-S search failed: {error}"))
             }
@@ -113,6 +114,11 @@ mod tests {
             (
                 SearchQueryError::TimedOut.into(),
                 "the search reached its time limit",
+                false,
+            ),
+            (
+                SearchQueryError::Incomplete.into(),
+                "the database is damaged",
                 false,
             ),
             (

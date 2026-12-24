@@ -35,9 +35,10 @@ impl Driver for SearchQueryDriver {
     fn run(&self, input: &Value) -> Result<Value> {
         let params: TorznabSearchParams = serde_json::from_value(input.clone())?;
         let query = bitmagnet_search_query::build_query(&params)?;
-        let items = self
-            .handle
-            .block_on(query.fetch(Reader::without_limit(&self.pool)))?;
+        let items = self.handle.block_on(async {
+            let snapshot = Reader::without_limit(&self.pool).snapshot().await?;
+            query.fetch(snapshot).await
+        })?;
 
         Ok(Value::Array(
             items
