@@ -467,6 +467,8 @@ generated deletes                 passed 80 tests
 generated crawler_saves           passed 60 tests
 generated crawler_rows            passed 200 tests
 generated job_parity              passed 1500 tests
+generated feed_parity             passed 5000 tests
+generated feed_text               passed 5000 tests
 
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
@@ -527,6 +529,9 @@ test job_parity::controls::each_outcome_is_a_run_of_the_model                   
 test job_parity::controls::a_deletion_does_not_depend_on_its_neighbours               ok
 test job_parity::controls::broken_workers_are_rejected_for_what_they_do               ok
 
+test bitmagnet_torznab::xml::writer::tests::a_parser_reads_back_every_character       ok
+test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it          ok
+
 [drive-pg]
 
 generated index_follow_histories  passed 80 tests
@@ -549,6 +554,8 @@ test httpserver.test::TestABadLineClosesTheImport                               
 test httpserver.test::TestALineWithoutAHashIsRefused                                  ok
 test httpserver.test::TestAGroupThatFailsDoesNotFailTheNext                           ok
 test httpserver.test::TestADisconnectEndsTheImport                                    ok
+test httpserver.test::TestNoLineOfALongImportIsLost                                   ok
+test httpserver.test::TestAnImportThatIsCutOffIsNotComplete                           ok
 
 test follow_pg::cases::the_path_index_passes_as_many_deletions_as_its_limit_and_more  ok
 test follow_pg::cases::a_commit_later_than_the_lag_is_missed_until_a_rewind           ok

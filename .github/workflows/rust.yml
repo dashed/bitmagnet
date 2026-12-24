@@ -1099,6 +1099,14 @@ jobs:
           (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest)
           BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
             cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
+      - name: Send generated requests to the Torznab feeds of Go and Rust, and compare the answers
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/feedoracle" ./internal/torznab)
+          BITMAGNET_FEED_ORACLE="$RUNNER_TEMP/feedoracle" \
+            cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored --nocapture
+          cargo test -p bitmagnet-torznab --lib xml:: -- --nocapture
       - name: Check the Spock models, and the worker's recorded runs against them
         working-directory: ${{ github.workspace }}
         run: |
