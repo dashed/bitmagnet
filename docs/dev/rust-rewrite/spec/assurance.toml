@@ -35,7 +35,7 @@ name = "A job for a change"
 owner = "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"
 rules_out = "A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is"
 state = "One function in the database, so that Go and Rust share it, and rights can enforce it."
-next = "[#99](https://github.com/dashed/bitmagnet/pull/99), then every writer moves to it, and roles lose the right to insert jobs in any other way."
+next = "Every writer moves to it, and roles lose the right to insert jobs in any other way."
 guarantees = ["queue-covers-change", "crawler-save", "batch-jobs"]
 
 [[abstraction]]
@@ -288,15 +288,20 @@ id = "queue-covers-change"
 part = "Queue"
 promise = "After each committed change of a torrent, a job reads it"
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
+spec = ["docs/dev/rust-rewrite/spec/ensure_job.spock", "bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean"]
 programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3]
+evidence = ["model ensure_job::*", "driver ensure_job::*", "theorem Bitmagnet.Queue.EnsureJob.*", "generated ensure_job"]
+bounds = "None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs."
+state = "It holds for a change whose transaction calls the function. So far only the `process_torrent` worker calls it, when it splits a job."
 bypasses = "The crawler's own `INSERT`, Go's importer and Go's crawler."
-missing = "The function that all writers share."
-change = "One function in the database that adds a job or holds one that waits, called in the transaction that makes the change."
+missing = "The calls of all other writers."
+change = "Each writer calls the function in the transaction that makes its change."
 technique = "Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function."
 accept = "`INSERT INTO queue_jobs` is left in one file of the workspace, and each writer is refused if it leaves the call out."
 priority = "P0"
 target = 3
-needs = ["[#99](https://github.com/dashed/bitmagnet/pull/99)", "[#118](https://github.com/dashed/bitmagnet/pull/118)"]
+needs = ["[#85](https://github.com/dashed/bitmagnet/pull/85)"]
 [guarantee.only_in]
 'INSERT INTO (public\.)?queue_jobs' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-queue/src/producer_pg.rs"]
 
@@ -344,7 +349,7 @@ owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs"]
 spec = ["bitmagnet-lean/Bitmagnet/Queue/BatchPlanner.lean"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
-evidence = ["theorem Bitmagnet.Queue.*", "generated batch_planner", "generated batch_runs"]
+evidence = ["theorem Bitmagnet.Queue.batch_*", "theorem Bitmagnet.Queue.chunk_*", "generated batch_planner", "generated batch_runs"]
 controls = "Bugs planted by hand in the Rust planner, listed in [#102](https://github.com/dashed/bitmagnet/pull/102)"
 bounds = "The theorems have none. The comparison runs 20,000 generated cases."
 missing = "The theorems are about a definition in Lean, not about the Rust code."
