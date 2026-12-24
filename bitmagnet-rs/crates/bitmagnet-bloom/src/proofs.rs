@@ -1,0 +1,532 @@
+//! Proofs about the code of this crate, run by Kani: `cargo kani -p bitmagnet-bloom`.
+//!
+//! Each holds for every content of the cells, and unless it says otherwise for every geometry that
+//! the constructor accepts, so also for the two filters in production (10 and 100 million cells).
+//! What they rest on, and what they leave out, is in docs/dev/rust-rewrite/spec/README.md.
+//!
+//! "Once added, always found" is not among them, because it is false: this filter forgets. See
+//! [`an_entry_outlives_two_more_but_not_always_three`].
+
+use super::*;
+
+/// The hash functions of both filters in production. The proofs about whole entries are for five.
+const HASHES: usize = 5;
+
+fn any_geometry() -> StableBloomGeometry {
+    let geometry = StableBloomGeometry::new(kani::any(), kani::any(), kani::any(), kani::any());
+    kani::assume(geometry.is_ok());
+    // SAFETY: just assumed. `unwrap` would add the code that prints the error to every proof.
+    unsafe { geometry.unwrap_unchecked() }
+}
+
+/// The packed cells of a filter of this geometry, with any content.
+fn any_cells(geometry: StableBloomGeometry) -> &'static mut [u8] {
+    let cells = kani::arbitrary::any_slice_mut_unbounded::<u8>();
+    kani::assume(cells.len() == geometry.packed_bytes());
+    cells
+}
+
+fn any_index(geometry: StableBloomGeometry) -> usize {
+    kani::any_where(|&index| index < geometry.cell_count())
+}
+
+fn any_filter() -> StableBloomFilter {
+    let geometry = any_geometry();
+    kani::assume(geometry.hash_functions() == HASHES);
+    let index_buffer: [usize; HASHES] = kani::any();
+    StableBloomFilter {
+        geometry,
+        // SAFETY: a fresh allocation of its own, made as `Box<[u8]>` makes one of this length.
+        cells: unsafe { Box::from_raw(any_cells(geometry)) },
+        index_buffer: Box::new(index_buffer),
+    }
+}
+
+/// The decrements may start at any cell.
+struct AnyStart;
+
+impl DecrementStartSource for AnyStart {
+    fn next_start(&mut self, cell_count: NonZeroUsize) -> usize {
+        kani::any_where(|&start| start < cell_count.get())
+    }
+}
+
+/// The start that the proof has chosen.
+struct Start(usize);
+
+impl DecrementStartSource for Start {
+    fn next_start(&mut self, _: NonZeroUsize) -> usize {
+        self.0
+    }
+}
+
+/// Entries for a proof. Each has any five cells, instead of those that its hash gives it.
+///
+/// This leaves out no entry: its cells depend on nothing but its bytes and the geometry, and
+/// [`every_index_is_the_index_of_a_cell`]. An entry is named by its only byte.
+static mut CELLS_OF: [[usize; HASHES]; 4] = [[0; HASHES]; 4];
+
+fn any_entries(geometry: StableBloomGeometry) -> [[usize; HASHES]; 4] {
+    let cells: [[usize; HASHES]; 4] = kani::any();
+    for entry in &cells {
+        for &index in entry {
+            kani::assume(index < geometry.cell_count());
+        }
+    }
+    unsafe { CELLS_OF = cells };
+    cells
+}
+
+/// Stands for `hash_kernel`.
+fn name_of(data: &[u8]) -> (u64, u64) {
+    (u64::from(data[0]), 0)
+}
+
+/// Stands for `bloom_index`.
+fn any_cell_of(name: u64, _: u64, ordinal: usize, _: usize) -> usize {
+    unsafe { CELLS_OF[name as usize][ordinal] }
+}
+
+/// Cells that a proof follows through `decrement_adjacent`, each with what it held before. They can
+/// be any cells, so what holds for them holds for all.
+static mut FOLLOWED: [Option<(usize, u8)>; HASHES] = [None; HASHES];
+
+fn follow(filter: &StableBloomFilter, indexes: &[usize]) {
+    let mut followed = [None; HASHES];
+    for (slot, &index) in followed.iter_mut().zip(indexes) {
+        let before = get_cell(&filter.cells, filter.geometry.bits_per_cell(), index);
+        *slot = Some((index, before));
+    }
+    unsafe { FOLLOWED = followed };
+}
+
+/// Whether `index` is one of the `count` cells from `start` on. The first cell follows the last.
+fn in_run(index: usize, start: usize, count: usize, cell_count: usize) -> bool {
+    let steps = if index >= start {
+        index - start
+    } else {
+        index + cell_count - start
+    };
+    steps < count
+}
+
+/// The reference for `decrement_adjacent`, and the invariant of its loop: of the followed cells,
+/// those in the run so far hold one less than before, but not less than zero. The others are as
+/// they were.
+pub(super) fn run_is_decremented(
+    cells: &[u8],
+    bits_per_cell: u8,
+    start: usize,
+    count: usize,
+    cell_count: usize,
+) -> bool {
+    let followed = unsafe { FOLLOWED };
+    followed.iter().flatten().all(|&(index, before)| {
+        let less = u8::from(before != 0 && in_run(index, start, count, cell_count));
+        get_cell(cells, bits_per_cell, index) == before - less
+    })
+}
+
+/// The reference for the packing: cell `i` of `b` bits is made of the bits `i * b` to
+/// `i * b + b - 1`, the lowest first, and bit `n` of the filter is bit `n % 8` of byte `n / 8`.
+fn bit(cells: &[u8], position: usize) -> bool {
+    cells[position / 8] >> (position % 8) & 1 == 1
+}
+
+#[kani::proof]
+fn a_geometry_is_accepted_if_and_only_if_it_keeps_the_documented_limits() {
+    let cell_count: usize = kani::any();
+    let bits_per_cell: u8 = kani::any();
+    let hash_functions: usize = kani::any();
+    let decrement_cells: usize = kani::any();
+
+    let geometry =
+        StableBloomGeometry::new(cell_count, bits_per_cell, hash_functions, decrement_cells);
+
+    let bits = cell_count as u128 * u128::from(bits_per_cell);
+    let within_limits = cell_count != 0
+        && 1 <= bits_per_cell
+        && bits_per_cell <= 8
+        && 1 <= hash_functions
+        && hash_functions <= cell_count
+        && decrement_cells <= cell_count
+        && bits <= 1 << 32;
+    assert_eq!(geometry.is_ok(), within_limits);
+    if let Ok(geometry) = geometry {
+        // All cells fit, and less than a byte is left over.
+        let room = geometry.packed_bytes() as u128 * 8;
+        assert!(bits <= room && room < bits + 8);
+    }
+    kani::cover!(within_limits && bits == 1 << 32, "the largest filter");
+    kani::cover!(!within_limits && bits == (1 << 32) + 1, "one bit too many");
+}
+
+#[kani::proof]
+fn every_index_is_the_index_of_a_cell() {
+    let cell_count = kani::any_where(|&count: &usize| count != 0);
+
+    let index = bloom_index(kani::any(), kani::any(), kani::any(), cell_count);
+
+    assert!(index < cell_count);
+    kani::cover!(
+        index == 99_999_999 && cell_count == 100_000_000,
+        "the last cell"
+    );
+}
+
+fn reading_gives_the_bits_of_the_cell<const BITS: u8>() {
+    let geometry = StableBloomGeometry::new(kani::any(), BITS, kani::any(), kani::any());
+    kani::assume(geometry.is_ok());
+    // SAFETY: just assumed.
+    let geometry = unsafe { geometry.unwrap_unchecked() };
+    let cells = any_cells(geometry);
+    let index = any_index(geometry);
+    let width = usize::from(BITS);
+
+    let value = get_cell(cells, BITS, index);
+
+    let place = kani::any_where(|&place: &usize| place < 8);
+    let expected = place < width && bit(cells, index * width + place);
+    assert_eq!(value >> place & 1 == 1, expected);
+    let first = index * width % 8;
+    kani::cover!(
+        expected && first + place == if 8 % width == 0 { 7 } else { 8 },
+        "the last bit of a byte, or the first of the next one"
+    );
+    kani::cover!(geometry.cell_count() == 100_000_000, "the production size");
+}
+
+/// A proof for each width that a cell can have. One for all of them takes much longer.
+macro_rules! reading {
+    ($($name:ident $bits:literal)*) => {$(
+        #[kani::proof]
+        #[kani::unwind(3)]
+        fn $name() {
+            reading_gives_the_bits_of_the_cell::<$bits>();
+        }
+    )*};
+}
+
+reading! {
+    reading_a_cell_of_1_bit_gives_it 1
+    reading_a_cell_of_2_bits_gives_them 2
+    reading_a_cell_of_3_bits_gives_them 3
+    reading_a_cell_of_4_bits_gives_them 4
+    reading_a_cell_of_5_bits_gives_them 5
+    reading_a_cell_of_6_bits_gives_them 6
+    reading_a_cell_of_7_bits_gives_them 7
+    reading_a_cell_of_8_bits_gives_them 8
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn writing_a_cell_changes_its_bits_and_no_others() {
+    let geometry = any_geometry();
+    let cells = any_cells(geometry);
+    let index = any_index(geometry);
+    let width = usize::from(geometry.bits_per_cell());
+    let value = kani::any_where(|&value: &u8| value <= geometry.max_cell_value());
+    let position = kani::any_where(|&position: &usize| position / 8 < cells.len());
+    let before = bit(cells, position);
+
+    set_cell(cells, geometry.bits_per_cell(), index, value);
+
+    let first = index * width;
+    let own = first <= position && position < first + width;
+    let expected = if own {
+        value >> (position - first) & 1 == 1
+    } else {
+        before
+    };
+    assert_eq!(bit(cells, position), expected);
+    kani::cover!(own && first % 8 + width > 8, "a cell in two bytes");
+    kani::cover!(
+        !own && before && position / 8 == first / 8,
+        "a neighbour in the same byte"
+    );
+    kani::cover!(
+        geometry.cell_count() == 100_000_000 && width == 2,
+        "the production size"
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero() {
+    let geometry = any_geometry();
+    let cells = any_cells(geometry);
+    let (start, index) = (any_index(geometry), any_index(geometry));
+    let width = geometry.bits_per_cell();
+    let count = geometry.decrement_cells();
+    let before = get_cell(cells, width, index);
+    unsafe { FOLLOWED[0] = Some((index, before)) };
+
+    decrement_adjacent(cells, width, start, count, geometry.cell_count());
+
+    let hit = in_run(index, start, count, geometry.cell_count());
+    let expected = if hit && before != 0 {
+        before - 1
+    } else {
+        before
+    };
+    assert_eq!(get_cell(cells, width, index), expected);
+    kani::cover!(hit && before == 0, "a cell that is zero already");
+    kani::cover!(
+        hit && index < start && before > 1,
+        "a run that goes on at the first cell"
+    );
+    kani::cover!(!hit && before != 0, "a cell beside the run");
+    kani::cover!(
+        geometry.cell_count() == 100_000_000 && count == 49 && hit,
+        "the filter of the blocked torrents"
+    );
+}
+
+/// What `add` must leave in a cell that held `before`.
+fn after_an_add(
+    filter: &StableBloomFilter,
+    entry: &[usize; HASHES],
+    start: usize,
+    index: usize,
+    before: u8,
+) -> u8 {
+    let geometry = filter.geometry;
+    let run = in_run(
+        index,
+        start,
+        geometry.decrement_cells(),
+        geometry.cell_count(),
+    );
+    if entry.contains(&index) {
+        geometry.max_cell_value()
+    } else if run && before != 0 {
+        before - 1
+    } else {
+        before
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(hash_kernel, name_of)]
+#[kani::stub(bloom_index, any_cell_of)]
+fn add_fills_the_cells_of_the_entry_and_decrements_one_run() {
+    let mut filter = any_filter();
+    let geometry = filter.geometry;
+    let entry = any_entries(geometry)[0];
+    let (start, index) = (any_index(geometry), any_index(geometry));
+    let before = get_cell(&filter.cells, geometry.bits_per_cell(), index);
+    follow(&filter, &[index]);
+
+    filter.add(&[0], &mut Start(start));
+
+    let after = get_cell(&filter.cells, geometry.bits_per_cell(), index);
+    assert_eq!(after, after_an_add(&filter, &entry, start, index, before));
+    kani::cover!(after == before && before != 0, "a cell that stays");
+    kani::cover!(after < before, "a cell of the run");
+    kani::cover!(after > before, "a cell of the entry");
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(hash_kernel, name_of)]
+#[kani::stub(bloom_index, any_cell_of)]
+fn test_and_add_answers_like_test_and_leaves_what_add_leaves() {
+    let mut filter = any_filter();
+    let geometry = filter.geometry;
+    let entry = any_entries(geometry)[0];
+    let (start, index) = (any_index(geometry), any_index(geometry));
+    let before = get_cell(&filter.cells, geometry.bits_per_cell(), index);
+    let found = filter.test(&[0]);
+    follow(&filter, &[index]);
+
+    let answer = filter.test_and_add(&[0], &mut Start(start));
+
+    assert_eq!(answer, found);
+    let after = get_cell(&filter.cells, geometry.bits_per_cell(), index);
+    assert_eq!(after, after_an_add(&filter, &entry, start, index, before));
+    kani::cover!(answer, "an entry that is found");
+    kani::cover!(!answer, "an entry that is not");
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(hash_kernel, name_of)]
+#[kani::stub(bloom_index, any_cell_of)]
+fn test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero() {
+    let filter = any_filter();
+    let entry = any_entries(filter.geometry)[0];
+
+    let found = filter.test(&[0]);
+
+    let width = filter.geometry.bits_per_cell();
+    let zeros = entry
+        .iter()
+        .filter(|&&index| get_cell(&filter.cells, width, index) == 0)
+        .count();
+    assert_eq!(found, zeros == 0);
+    kani::cover!(found, "found");
+    kani::cover!(zeros == 1, "only one cell is zero");
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(hash_kernel, name_of)]
+#[kani::stub(bloom_index, any_cell_of)]
+fn right_after_add_an_entry_is_found() {
+    let mut filter = any_filter();
+    any_entries(filter.geometry);
+    let found_before = filter.test(&[0]);
+
+    filter.add(&[0], &mut AnyStart);
+
+    assert!(filter.test(&[0]));
+    kani::cover!(!found_before, "a new entry");
+    kani::cover!(
+        filter.geometry.cell_count() == 100_000_000 && filter.geometry.decrement_cells() == 49,
+        "the filter of the blocked torrents"
+    );
+}
+
+/// With the two bits a cell that production has. The last cover is the way in which this filter
+/// forgets: `the_production_filter_can_forget_an_entry_after_three_more` runs it.
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(hash_kernel, name_of)]
+#[kani::stub(bloom_index, any_cell_of)]
+fn an_entry_outlives_two_more_but_not_always_three() {
+    let mut filter = any_filter();
+    kani::assume(filter.geometry.bits_per_cell() == 2);
+    let entry = any_entries(filter.geometry)[0];
+    filter.add(&[0], &mut AnyStart);
+
+    for other in 1..3 {
+        follow(&filter, &entry);
+        filter.add(&[other], &mut AnyStart);
+        assert!(filter.test(&[0]));
+    }
+
+    follow(&filter, &entry);
+    filter.add(&[3], &mut AnyStart);
+    kani::cover!(filter.test(&[0]), "still found after three more");
+    kani::cover!(
+        !filter.test(&[0]) && filter.geometry.decrement_cells() == 49,
+        "forgotten after three more"
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn a_new_filter_finds_nothing() {
+    let geometry = any_geometry();
+    kani::assume(geometry.hash_functions() == HASHES);
+    let entry: [u8; 1] = kani::any();
+
+    assert!(!StableBloomFilter::new(geometry).test(&entry));
+    kani::cover!(geometry.cell_count() == 100_000_000, "the production size");
+}
+
+#[kani::proof]
+#[kani::unwind(9)]
+fn a_stream_of_a_wrong_length_is_an_error() {
+    let expected = any_geometry();
+    let bytes = kani::arbitrary::any_slice_ref_unbounded::<u8>();
+    kani::assume(bytes.len() != expected.encoded_bytes());
+
+    let decoded = StableBloomFilter::from_bytes(bytes, expected);
+
+    assert!(if bytes.len() < expected.encoded_bytes() {
+        matches!(decoded, Err(StableBloomCodecError::Truncated { .. }))
+    } else {
+        matches!(decoded, Err(StableBloomCodecError::TrailingBytes { .. }))
+    });
+    kani::cover!(bytes.is_empty(), "nothing at all");
+    kani::cover!(
+        bytes.len() == expected.encoded_bytes() + 1 && expected.cell_count() == 100_000_000,
+        "one byte too many for the production size"
+    );
+}
+
+/// The reference for the stream: what Go's `(*StableBloomFilter).WriteTo` writes before the cells,
+/// all numbers with the highest byte first.
+fn is_header(bytes: &[u8], geometry: StableBloomGeometry, indexes: &[usize; HASHES]) -> bool {
+    let word = |at: usize| {
+        let mut word = 0;
+        for byte in &bytes[at..at + 8] {
+            word = word << 8 | u64::from(*byte);
+        }
+        word
+    };
+    let max = (1_u16 << geometry.bits_per_cell()) - 1;
+    word(0) == geometry.cell_count() as u64
+        && word(8) == geometry.decrement_cells() as u64
+        && word(16) == HASHES as u64
+        && u16::from(bytes[24]) == max
+        && word(25) == HASHES as u64
+        && (0..HASHES).all(|ordinal| word(33 + 8 * ordinal) == indexes[ordinal] as u64)
+        && bytes[73] == geometry.bits_per_cell()
+        && u16::from(bytes[74]) == max
+        && word(75) == geometry.cell_count() as u64
+        && word(83) == geometry.packed_bytes() as u64
+}
+
+/// The length of the header with five hash functions.
+const HEADER: usize = 91;
+
+/// Writing into a slice leaves out the growth of a `Vec`. The bytes are the same.
+#[kani::proof]
+#[kani::unwind(9)]
+fn a_filter_is_written_as_go_writes_it_and_read_back_unchanged() {
+    let mut filter = any_filter();
+    let geometry = filter.geometry;
+    let indexes: [usize; HASHES] = kani::any();
+    for index in indexes {
+        kani::assume(index < geometry.cell_count());
+    }
+    filter.index_buffer = Box::new(indexes);
+    let bytes = kani::arbitrary::any_slice_mut_unbounded::<u8>();
+    kani::assume(bytes.len() == geometry.encoded_bytes());
+
+    let written = filter.write_to(&mut *bytes);
+
+    assert!(matches!(written, Ok(count) if count == bytes.len()));
+    assert!(is_header(bytes, geometry, &indexes));
+    let at = kani::any_where(|&at: &usize| at < geometry.packed_bytes());
+    assert_eq!(bytes[HEADER + at], filter.cells[at]);
+
+    let Ok(read) = StableBloomFilter::from_bytes(bytes, geometry) else {
+        panic!("what was written is refused");
+    };
+    assert_eq!(read.geometry, geometry);
+    assert_eq!(read.cells.len(), filter.cells.len());
+    assert_eq!(read.cells[at], filter.cells[at]);
+    assert!((0..HASHES).all(|ordinal| read.index_buffer[ordinal] == indexes[ordinal]));
+    kani::cover!(geometry.cell_count() == 100_000_000, "the production size");
+}
+
+#[kani::proof]
+#[kani::unwind(9)]
+fn a_stream_is_accepted_if_and_only_if_its_header_is_right() {
+    let expected = any_geometry();
+    kani::assume(expected.hash_functions() == HASHES);
+    let bytes = kani::arbitrary::any_slice_ref_unbounded::<u8>();
+    kani::assume(bytes.len() == expected.encoded_bytes());
+    let indexes: [usize; HASHES] = kani::any();
+    let right = is_header(bytes, expected, &indexes);
+    let in_range = indexes.iter().all(|&index| index < expected.cell_count());
+
+    let decoded = StableBloomFilter::from_bytes(bytes, expected);
+
+    if right {
+        assert_eq!(decoded.is_ok(), in_range);
+    }
+    if let Ok(filter) = &decoded {
+        let read = [0, 1, 2, 3, 4].map(|ordinal| filter.index_buffer[ordinal]);
+        assert!(is_header(bytes, expected, &read));
+        let at = kani::any_where(|&at: &usize| at < expected.packed_bytes());
+        assert_eq!(filter.cells[at], bytes[HEADER + at]);
+    }
+    kani::cover!(right && in_range, "a stream that is accepted");
+    kani::cover!(right && !in_range, "an index outside of the filter");
+    kani::cover!(decoded.is_err() && bytes[74] == 0, "a wrong header");
+}

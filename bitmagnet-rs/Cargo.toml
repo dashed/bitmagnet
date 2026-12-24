@@ -182,6 +182,14 @@ fastrand = "2.4.1"
 [workspace.lints.rust]
 rust_2018_idioms = "warn"
 unreachable_pub = "warn"
+# `cargo kani` sets `kani`, for the proofs in `proofs.rs` of a crate.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
 all = "warn"
+
+# What the proofs use of `cargo kani` beyond its stable part. It reads this from the folder that it is
+# started in, so start it here.
+[workspace.metadata.kani.unstable]
+loop-contracts = true
+stubbing = true

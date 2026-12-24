@@ -314,7 +314,9 @@ def proofs():
         report = Path(scratch) / "kani.json"
         packages = [option for crate in crates for option in ("--package", crate)]
         # It exits with 1 if a proof fails, and then the report says which one.
-        subprocess.run([CARGO, "kani", *packages, "--output-format", "terse", "--jobs", "2",
+        subprocess.run([CARGO, "kani", *packages, "--output-format", "terse",
+                        "--jobs", os.environ.get("KANI_JOBS", "2"),
+                        "-Z", "unstable-options", "--harness-timeout", "10m",
                         "-Z", "export-json", "--export-json", report], cwd=RUST)
         if not report.exists():
             raise NoVerdict("`cargo kani` gave no report")

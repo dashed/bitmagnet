@@ -12,6 +12,8 @@
 //! geometry, and rejects mismatched headers, invalid cached indexes, truncated
 //! input, and trailing bytes before publishing a filter.
 
+#![cfg_attr(kani, feature(proc_macro_hygiene, stmt_expr_attributes))]
+
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
@@ -551,6 +553,17 @@ fn decrement_adjacent(
     count: usize,
     cell_count: usize,
 ) {
+    #[cfg_attr(
+        kani,
+        kani::loop_invariant(proofs::run_is_decremented(
+            cells,
+            bits_per_cell,
+            start,
+            kani::index,
+            cell_count
+        ))
+    )]
+    #[cfg_attr(kani, kani::loop_modifies(&*cells))]
     for offset in 0..count {
         let ahead = start + offset;
         // The cell after the last one is the first.
@@ -637,6 +650,9 @@ impl<'a> SliceCursor<'a> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 #[path = "block_filter_parity.rs"]
 mod block_filter_parity;
@@ -669,6 +685,25 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
     fn assert_send<T: Send>() {}
+
+    /// The filter forgets, also in production: "once added, always found" is false. Three decrements
+    /// that hit the same cell of an entry are enough, with the 10 million cells of the DHT crawler.
+    #[test]
+    fn the_production_filter_can_forget_an_entry_after_three_more() {
+        let geometry = geometry(10_000_000, 2, 5, 49);
+        let (low, high) = hash_kernel(b"entry");
+        let hit = bloom_index(low, high, 0, geometry.cell_count());
+        let mut filter = StableBloomFilter::new(geometry);
+        let mut starts = ScriptedStarts::new([0, hit, hit, hit]);
+        filter.add(b"entry", &mut starts);
+
+        let found = [b"one", b"two", b"six"].map(|other| {
+            filter.add(other, &mut starts);
+            filter.test(b"entry")
+        });
+
+        assert_eq!(found, [true, true, false]);
+    }
 
     #[test]
     fn geometry_is_validated_and_lengths_are_bounded() {

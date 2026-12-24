@@ -55,13 +55,13 @@ def campaigns():
 
 
 def production():
-    """The text of the Rust programs and libraries, without tests and comments."""
+    """The text of the Rust programs and libraries, without tests, proofs and comments."""
     only_in_tests = set()
     sources = {}
     for file in CRATES.glob("*/src/**/*.rs"):
         text = file.read_text()
         sources[file] = text
-        for more, name in re.findall(r"#\[cfg\((?:all\()?test\b[^\n]*\]\n((?:#\[[^\n]*\n)*)"
+        for more, name in re.findall(r"#\[cfg\((?:all\()?(?:test|kani)\b[^\n]*\]\n((?:#\[[^\n]*\n)*)"
                                      r"(?:pub(?:\([a-z]+\))? )?mod (\w+);", text):
             path = re.search(r'path = "([^"]+)"', more)
             for folder in (file.parent, file.with_suffix("")):
@@ -71,7 +71,7 @@ def production():
     for file, text in sources.items():
         if file in only_in_tests:
             continue
-        text = re.split(r"\n#\[cfg\((?:all\()?test\b[^\n]*\]\n(?:#\[[^\n]*\n)*mod \w+ \{", text)[0]
+        text = re.split(r"\n#\[cfg\((?:all\()?(?:test|kani)\b[^\n]*\]\n(?:#\[[^\n]*\n)*mod \w+ \{", text)[0]
         lines[str(file.relative_to(CRATES))] = "\n".join(
             line for line in text.splitlines() if not line.lstrip().startswith("//"))
     return lines
