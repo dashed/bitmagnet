@@ -66,6 +66,7 @@ func New(p Params) Result {
 				},
 			},
 			queryLimiter: concurrency.NewKeyedLimiter(rate.Every(time.Second), 4, 1000, time.Second*20),
+			maxWait:      time.Second * 20,
 		}
 		if err := s.start(); err != nil {
 			return nil, fmt.Errorf("could not start server: %w", err)

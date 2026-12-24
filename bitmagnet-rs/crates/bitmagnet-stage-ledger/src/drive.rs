@@ -105,7 +105,7 @@ impl Stage {
     /// The state of the model, in its words.
     fn state(&self) -> Value {
         let each = |none: Value, value: fn(&Entry) -> Value| {
-            ["A", "B"]
+            ["A", "B", "C"]
                 .map(|name| json!([name, self.batches.get(name).map_or(none.clone(), value)]))
                 .to_vec()
         };

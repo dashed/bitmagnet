@@ -34,7 +34,7 @@ var updateDHTCrawlerPingWorkerParity = flag.Bool(
 	"rewrite the Rust DHT crawler ping-worker parity fixture",
 )
 
-const crawlerPingWorkerFixtureSHA256 = "26d403becff0caeb0a27ec9027a366d51e19cdb7129ff05715cf24a6d2e1b040"
+const crawlerPingWorkerFixtureSHA256 = "8f845fd1384fd2c5ace51a3731186aacbe51f8633546c3d526b413fb3fb96fb8"
 
 var crawlerPingWorkerFixtureIDs = [...]string{
 	"production_factory_and_source_contract",
@@ -580,11 +580,11 @@ func assertCrawlerPingWorkerSourceShapes(t *testing.T) {
 	}
 	crawlerPingWorkerAssertExpr(t, pingSet, commandBranch.Cond, "err != nil")
 	dropCall := crawlerPingWorkerOnlyExprCall(t, commandBranch.Body.List[0])
-	if crawlerPingWorkerASTText(t, pingSet, dropCall.Fun) != "c.kTable.BatchCommand" ||
-		len(dropCall.Args) != 1 {
-		t.Fatal("runPing error branch no longer issues exactly one BatchCommand")
+	if crawlerPingWorkerASTText(t, pingSet, dropCall.Fun) != "c.dropUnanswered" ||
+		len(dropCall.Args) != 2 || crawlerPingWorkerASTText(t, pingSet, dropCall.Args[0]) != "err" {
+		t.Fatal("runPing error branch no longer drops exactly one node")
 	}
-	crawlerPingWorkerAssertExpr(t, pingSet, dropCall.Args[0], `ktable.DropNode{
+	crawlerPingWorkerAssertExpr(t, pingSet, dropCall.Args[1], `ktable.DropNode{
 		ID:     nodeID,
 		Reason: fmt.Errorf("failed to respond to ping: %w", err),
 	}`)

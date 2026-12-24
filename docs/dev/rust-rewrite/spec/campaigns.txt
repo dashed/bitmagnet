@@ -323,7 +323,8 @@ driver stage_ledger::real_ledger                                  ok in 200 runs
 driver stage_ledger::real_ledger_one_at_a_time                    ok in 200 runs
 driver stage_ledger::bug_refuses_everything                       refused_enabled before its first step
 driver stage_ledger::bug_forgets_a_batch                          diverges
-driver stage_ledger::bug_has_another_limit                        diverges
+driver stage_ledger::bug_has_a_higher_limit                       diverges
+driver stage_ledger::bug_has_a_lower_limit                        refused_enabled
 
 driver ensure_job::real_ensure_job                             ok in 60 runs
 driver ensure_job::real_ensure_job_for_each_torrent            ok in 60 runs

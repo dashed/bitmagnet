@@ -20,6 +20,8 @@ const (
 //
 // A broken connection is one, and leaves open whether the transaction was committed. So save must
 // change nothing when it meets its own rows.
+//
+// If PostgreSQL refuses a value, that is only returned and not logged.
 func Transaction(
 	ctx context.Context,
 	logger *zap.SugaredLogger,
@@ -27,7 +29,7 @@ func Transaction(
 	save func(tx *dao.Query) error,
 ) error {
 	for attempt := 1; ; attempt++ {
-		err := query.Transaction(save)
+		err := withoutRefusedValues(query).Transaction(save)
 		if err == nil || ctx.Err() != nil || attempt == attempts || !mayPass(err) {
 			return err
 		}
