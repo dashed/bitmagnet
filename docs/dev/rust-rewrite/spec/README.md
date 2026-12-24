@@ -95,6 +95,8 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | A sole worker, after each poll and commit by commit | `bitmagnet-processor` | `sole_settlement.spock` | `SpecTrace` in `worker_pg.rs`, `worker_pg/committed_effects.rs`, `bitmagnet-commit-trace` | `cargo test --test worker_pg`, then `campaigns.py traces` and `cargo test -p bitmagnet-commit-trace` |
 | The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
+| The Torznab feed, read page by page | `bitmagnet-torznab`, `bitmagnet-search-query`, `Snapshot` in `bitmagnet-db` | `torznab_feed.spock` | `drive-torznab-feed.sh`, `feed_drive.rs` | `campaigns.py drivers` |
+| Torznab requests | `internal/torznab`, `bitmagnet-torznab` | `feed_parity/request.rs`, `feed_parity/store.rs` | `feed_parity/main.rs`, `feed_oracle_test.go` | `cargo test --test feed_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
@@ -912,6 +914,44 @@ Three more have little else to do than what the server once did wrong:
 - `a_request_ends_at_its_limit`: a slow search had no end. `SEARCH_TIME_LIMIT` is 20 seconds unless it
   is set, and at most an hour. Waiting for a connection counts too. The client then gets an error, and
   never a shorter feed.
+
+### Comparing the feed with Go
+
+The model says what a client can rely on. What a request means, Go decides: which parameters count,
+what an odd number is, which category a torrent has, and each byte of the XML.
+`bitmagnet-live-parity/tests/feed_parity` starts the real Go server and the real Rust router on one
+database, sends both the same 5000 requests over HTTP, and compares status, content type and body.
+
+- `store.rs` fills the database with 700 torrents from a fixed seed. Among them are names with all
+  that XML escapes or refuses, dates that differ in a microsecond or not at all, torrents with two
+  rows or no file list, and IMDb ids of a wrong form.
+- `request.rs` generates the requests: each search function, profiles that exist or don't, several
+  categories, seasons and episodes in odd forms, limits and offsets out of range, parameters that
+  come twice, broken escapes, and bytes that are no UTF-8. Ephyra shrinks a request that fails.
+- The smallest requests on which the two once differed are always sent (`DIFFERED` in `main.rs`).
+
+Go is right here by definition, with two exceptions (`Answer::allows`):
+
+- If both fail because of the database, the words after `failed to search:` may differ. They come from
+  each language's driver.
+- For an `imdbid` that is no UTF-8, Rust answers that there is nothing. Go hands the bytes to
+  PostgreSQL, which refuses them, and answers with status 500. No torrent has such an id.
+
+A request to Go with a broken escape in its path never reaches the feed: Go's HTTP server answers with
+status 400, and Rust with 404. No such path is generated.
+
+The characters are compared once more without Go. A strict XML parser reads back every character that
+Rust has, and 5000 generated feeds with a text in each place that can have one (`bitmagnet-torznab`,
+`xml.rs` and `xml/writer.rs`). No other module can reach the output of the writer, so that a text gets
+into a feed only through its `escape`.
+
+```sh
+go test -tags integration -c -o /tmp/feedoracle ./internal/torznab
+cd bitmagnet-rs
+BITMAGNET_FEED_ORACLE=/tmp/feedoracle \
+  POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' \
+  cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored --nocapture
+```
 
 ## The stages of the crawler
 

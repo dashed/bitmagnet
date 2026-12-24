@@ -460,6 +460,8 @@ trace sole_settlement/generated_beside_go-left-to-go::generated              div
 generated worker_loop             passed 60 tests
 generated deletes                 passed 80 tests
 generated job_parity              passed 1500 tests
+generated feed_parity             passed 5000 tests
+generated feed_text               passed 5000 tests
 
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
@@ -519,6 +521,9 @@ test observer_pg::a_restart_waits_for_an_open_transaction                       
 test job_parity::controls::each_outcome_is_a_run_of_the_model                         ok
 test job_parity::controls::a_deletion_does_not_depend_on_its_neighbours               ok
 test job_parity::controls::broken_workers_are_rejected_for_what_they_do               ok
+
+test bitmagnet_torznab::xml::writer::tests::a_parser_reads_back_every_character       ok
+test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it          ok
 
 [drive-pg]
 
