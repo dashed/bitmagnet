@@ -1306,7 +1306,8 @@ The crawler also stops by itself, if its network, its maintenance or a stage end
 others are told to end at once: they drop their queues and what they work on, and count it. The same
 happens if a stop is not over after 15 of the 20 seconds that the process has, or at a second signal. The
 crawler starts that clock itself, whoever has stopped it. A batch that the database is writing then is
-counted apart, as nobody knows whether it was saved.
+counted apart, as nobody knows whether it was saved. A torrent that is saved and still waits for room at
+scrape counts as saved, and only its scrape as dropped.
 
 The way back makes the pipeline a loop: the maintenance gives the stages hashes, and they give it nodes.
 A stop opens the loop there, as the maintenance does not wait for the stages. All that comes after the
