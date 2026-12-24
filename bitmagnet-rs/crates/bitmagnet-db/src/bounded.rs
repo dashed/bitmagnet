@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use sqlx::pool::PoolConnection;
-use sqlx::postgres::{PgArguments, PgRow};
+use sqlx::postgres::{PgArguments, PgDatabaseError, PgRow, PgSeverity};
 use sqlx::query::Query;
 use sqlx::{PgConnection, PgPool, Postgres};
 use tokio::time::{timeout_at, Instant};
@@ -17,15 +17,26 @@ const CHECKS_THE_CONNECTION: u32 = 140_000;
 /// PostgreSQL's code for a statement that it ended early.
 const QUERY_CANCELED: &str = "57014";
 
-/// Why a transaction did not get done.
+/// Why a query has no answer. Nothing was saved.
 #[derive(Debug, thiserror::Error)]
 pub enum BoundedError {
-    /// The time limit was reached.
-    #[error("the time limit was reached")]
+    /// The time limit was reached, or an administrator canceled the query.
+    #[error("the time limit was reached, or the query was canceled")]
     TimedOut,
     /// PostgreSQL, or the way to it, failed.
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+}
+
+/// Why a commit gives out nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum CommitError {
+    /// PostgreSQL refused, such as for a deferred constraint. Nothing was saved.
+    #[error("PostgreSQL rolled back instead of committing: {0}")]
+    RolledBack(#[source] sqlx::Error),
+    /// The answer did not arrive. Everything was saved, or nothing.
+    #[error("unknown whether PostgreSQL committed: {0}")]
+    Unknown(#[source] BoundedError),
 }
 
 /// A transaction that ends at a time limit, and keeps what it returns until it is committed.
@@ -39,7 +50,7 @@ pub enum BoundedError {
 /// but the commit gives out rows:
 ///
 /// ```no_run
-/// # async fn delete(pool: &sqlx::PgPool) -> Result<usize, bitmagnet_db::BoundedError> {
+/// # async fn delete(pool: &sqlx::PgPool) -> Result<usize, Box<dyn std::error::Error>> {
 /// use bitmagnet_db::BoundedTransaction;
 /// use tokio::time::{Duration, Instant};
 ///
@@ -125,11 +136,19 @@ impl<T> BoundedTransaction<T> {
     ///
     /// # Errors
     ///
-    /// As [`BoundedTransaction::begin`]. If PostgreSQL did not answer, it may have committed.
-    pub async fn commit(mut self) -> Result<T, BoundedError> {
-        run(&mut self.connection, self.until, "COMMIT").await?;
-        self.connection.give_back();
-        Ok(self.returned)
+    /// [`CommitError::Unknown`] unless PostgreSQL said that it rolled back. The limit is one reason.
+    pub async fn commit(mut self) -> Result<T, CommitError> {
+        match run(&mut self.connection, self.until, "COMMIT").await {
+            Ok(()) => {
+                self.connection.give_back();
+                Ok(self.returned)
+            }
+            Err(BoundedError::Database(error)) if refuses(&error) => {
+                self.connection.give_back();
+                Err(CommitError::RolledBack(error))
+            }
+            Err(error) => Err(CommitError::Unknown(error)),
+        }
     }
 
     /// As [`Self::commit`], for a transaction that has written nothing.
@@ -144,6 +163,17 @@ impl<T> BoundedTransaction<T> {
         }
         Ok(self.returned)
     }
+}
+
+/// Whether this answer to a `COMMIT` says that there was none.
+///
+/// A session that ends says so with a worse severity than `ERROR`. It may have committed before: a
+/// `COMMIT` that waits for a standby is durable here already.
+fn refuses(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.try_downcast_ref::<PgDatabaseError>())
+        .is_some_and(|error| matches!(error.severity(), PgSeverity::Error))
 }
 
 async fn in_time<T>(

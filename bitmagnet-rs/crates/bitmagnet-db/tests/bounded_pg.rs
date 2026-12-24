@@ -5,11 +5,15 @@
 //! BITMAGNET_POSTGRES_DSN=postgres://... cargo test -p bitmagnet-db --test bounded_pg -- --ignored
 //! ```
 
+mod support;
+
+use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_db::{BoundedError, BoundedTransaction};
-use sqlx::postgres::PgPoolOptions;
+use bitmagnet_db::{BoundedError, BoundedTransaction, CommitError};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
+use support::Proxy;
 use tokio::time::Instant;
 
 /// How long PostgreSQL may take to notice, on a busy machine.
@@ -20,17 +24,26 @@ struct Table {
     name: &'static str,
     /// One connection, so that a transaction that keeps it stops the next one.
     pool: PgPool,
+    /// Between that connection and PostgreSQL.
+    proxy: Arc<Proxy>,
     admin: PgPool,
 }
 
 impl Table {
     async fn new(name: &'static str) -> Self {
         let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("set BITMAGNET_POSTGRES_DSN");
-        let connect = || PgPoolOptions::new().max_connections(1).connect(&dsn);
+        let options: PgConnectOptions = dsn.parse().expect("a DSN");
+        let (proxy, proxied) = Proxy::start(options.clone().application_name(name)).await;
+        let connect = |options| {
+            PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+        };
         let table = Self {
             name,
-            pool: connect().await.expect("connect"),
-            admin: connect().await.expect("connect"),
+            pool: connect(proxied).await.expect("connect through the proxy"),
+            proxy,
+            admin: connect(options).await.expect("connect"),
         };
         for sql in [
             "DROP TABLE IF EXISTS NAME",
@@ -110,7 +123,7 @@ async fn a_commit_that_fails_gives_out_the_error() {
         .expect("the insert itself works")
         .commit()
         .await;
-    let Err(BoundedError::Database(sqlx::Error::Database(error))) = committed else {
+    let Err(CommitError::RolledBack(sqlx::Error::Database(error))) = committed else {
         panic!("{committed:?}")
     };
     assert_eq!(error.code().as_deref(), Some("23505"));
@@ -142,7 +155,10 @@ async fn without_a_commit_nothing_is_written() {
     let written = table.begin(limit).await.fetch_all(insert()).await;
     tokio::time::sleep(limit).await;
     let committed = written.expect("insert").commit().await;
-    assert!(matches!(committed, Err(BoundedError::TimedOut)));
+    assert!(matches!(
+        committed,
+        Err(CommitError::Unknown(BoundedError::TimedOut))
+    ));
 
     // Each of these would still hold a lock on the table.
     let lock = "SET lock_timeout = '10s'; LOCK TABLE NAME IN ACCESS EXCLUSIVE MODE";
@@ -151,5 +167,54 @@ async fn without_a_commit_nothing_is_written() {
         .await
         .expect("no transaction is left");
     assert!(table.numbers().await.is_empty());
+    table.drop().await;
+}
+
+/// The caller cannot tell these two apart, and must hear that.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_commit_without_an_answer_is_unknown() {
+    let table = Table::new("bounded_unknown").await;
+
+    // PostgreSQL commits, and its answer does not arrive.
+    let written = table
+        .begin(Duration::from_secs(2))
+        .await
+        .fetch_all(sqlx::query(table.sql("INSERT INTO NAME VALUES (1)")))
+        .await
+        .expect("insert");
+    table.proxy.hold_after(0);
+    let committed = written.commit().await;
+    table.proxy.open();
+    assert!(
+        matches!(committed, Err(CommitError::Unknown(BoundedError::TimedOut))),
+        "{committed:?}"
+    );
+    assert_eq!(table.numbers().await, [1]);
+
+    // The session ends before the commit.
+    let written = table
+        .begin(SOON)
+        .await
+        .fetch_all(sqlx::query(table.sql("INSERT INTO NAME VALUES (2)")))
+        .await
+        .expect("insert");
+    let ended: Vec<bool> = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity WHERE application_name = $1",
+    )
+    .bind(table.name)
+    .fetch_all(&table.admin)
+    .await
+    .expect("end the session");
+    assert_eq!(ended, [true]);
+    let committed = written.commit().await;
+    assert!(
+        matches!(
+            committed,
+            Err(CommitError::Unknown(BoundedError::Database(_)))
+        ),
+        "{committed:?}"
+    );
+    assert_eq!(table.numbers().await, [1]);
     table.drop().await;
 }
