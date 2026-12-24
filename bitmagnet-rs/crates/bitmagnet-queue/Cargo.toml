@@ -27,5 +27,11 @@ anyhow = { workspace = true }
 bitmagnet-db = { path = "../bitmagnet-db" }
 tokio = { workspace = true, features = ["test-util"] }
 
+# A program that the driver of queue_cleanup.spock starts.
+[[test]]
+name = "cleanup_drive"
+path = "tests/cleanup_drive.rs"
+harness = false
+
 [lints]
 workspace = true

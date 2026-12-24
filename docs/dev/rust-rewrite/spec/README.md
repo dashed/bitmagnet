@@ -24,6 +24,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes in the design. **Not every part today.** See [below](#cleaning-up-finished-jobs) |
+| `cleanup_owner.spock` | Does the worker that is to clean up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. No program does it yet. See [below](#cleaning-up-finished-jobs) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 
@@ -70,6 +71,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its three programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
+| The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue` | `queue_cleanup.spock`, `cleanup_owner.spock` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs` | `campaigns.py drivers` |
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
@@ -411,6 +413,24 @@ The `before_` models are how today's cleaners differ from that, one thing at a t
 | `before_a_stop_waits_for_the_sweep` | Rust's loop waits for its sweep, however long that takes |
 | `before_a_cleaner_says_nothing` | A sweep that deletes nothing and no sweep look the same |
 | `before_no_program_cleans_up` | With Go turned off, nobody cleans up |
+
+`cleanup_owner.spock` is the loop of the worker that is to clean up: a batch of jobs to delete is a step
+between two polls, or in a pause. Its `bug_` models sweep only after a job, only in a pause, delete
+everything before the next poll, or try again at once after an error.
+
+`drive-queue-cleanup.sh` has both real cleaners take the steps that `spock test` picks, on one
+PostgreSQL. Go's runs in the driver, and Rust's in a process of its own. The driver sets the clock that
+both ask, and nothing else in them is changed. It holds a sweep in the middle of its statement, cancels
+one, cuts a connection once PostgreSQL has committed, and kills either side. After every step it reads
+the jobs, their locks and the committed sweeps from PostgreSQL.
+
+```sh
+POSTGRES_DSN=postgres://... spock test docs/dev/rust-rewrite/spec/queue_cleanup.spock
+```
+
+`before` must match `driven_before`, which has everything that the `before_` models have. The four other
+tests must fail: both cleaners ignore the status, delete nothing, or delete a job at the moment it is
+due, or the Rust cleaner never starts.
 
 ## Driving the real worker through deletions
 

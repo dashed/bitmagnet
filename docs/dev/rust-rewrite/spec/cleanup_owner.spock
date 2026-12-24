@@ -1,0 +1,223 @@
+// When the program that cleans up queue_jobs gets to it.
+//
+// Rust's cleaner has no process and no task of its own. A sweep is a step of the loop of a queue worker
+// (worker::work, bitmagnet-queue), which does one thing at a time. A step deletes one batch. If that
+// was a full one, there may be more, and the next batch is due at once.
+//
+// A batch that fails, or takes longer than it may, waits as long as one that had nothing to delete.
+//
+// What a batch deletes, who cleans up, and what a stop does is in queue_cleanup.spock.
+
+// So many jobs wait at most. Others may come for ever.
+const JOBS: Nat;
+const SWEEPS_BEFORE_A_POLL: Bool;
+const SWEEPS_IN_A_PAUSE: Bool;
+// It polls between two batches.
+const POLLS_BETWEEN_BATCHES: Bool;
+// This is wrong: only a job that has ended makes it look whether a sweep is due.
+const ONLY_AFTER_A_JOB: Bool;
+// So is this.
+const TRIES_AGAIN_AT_ONCE: Bool;
+
+type Step =
+// It is about to look for a job.
+    | Polls
+    | Works
+    // It has found none, and waits for a while.
+    | Pauses
+
+struct Owner {
+    step: Step,
+    jobs: 0..=JOBS,
+    // It is time for a batch.
+    due: Bool,
+    // It has deleted a batch since it last polled.
+    swept: Bool,
+    // It has done a job since it last polled.
+    worked: Bool,
+    // The last batch failed, and the time for the next one has not come yet.
+    failed: Bool,
+}
+
+impl Owner {
+    // The first batch is due at the start.
+    action init() -> Owner {
+        Owner { step: Polls, jobs: 0, due: true, swept: false, worked: false, failed: false }
+    }
+
+    action arrive(self) -> Owner {
+        require self.jobs < JOBS;
+        Self {
+            ..self,
+            jobs: self.jobs + 1,
+        }
+    }
+
+    action falls_due(self) -> Owner {
+        require !self.due;
+        Self {
+            ..self,
+            due: true,
+            failed: false,
+        }
+    }
+
+    fn may_sweep(self) -> Bool {
+        self.due
+        && match self.step {
+            Polls => SWEEPS_BEFORE_A_POLL
+            && !(POLLS_BETWEEN_BATCHES && self.swept)
+            && (ONLY_AFTER_A_JOB ==> self.worked),
+            Works => false,
+            Pauses => SWEEPS_IN_A_PAUSE,
+        }
+    }
+
+    action sweep(self) -> Owner {
+        require self.may_sweep();
+        any full: Bool {
+            Self {
+                ..self,
+                due: full,
+                swept: true,
+            }
+        }
+    }
+
+    // `swept` as well: it has had its turn, and polls next.
+    action sweep_fails(self) -> Owner {
+        require self.may_sweep();
+        Self {
+            ..self,
+            due: TRIES_AGAIN_AT_ONCE,
+            swept: true,
+            failed: true,
+        }
+    }
+
+    action poll(self) -> Owner {
+        require self.step == Polls && !self.may_sweep();
+        let polled = Self {
+            ..self,
+            swept: false,
+            worked: false,
+        };
+        if self.jobs > 0 {
+            Self {
+                ..polled,
+                step: Works,
+                jobs: self.jobs - 1,
+            }
+        } else {
+            Self {
+                ..polled,
+                step: Pauses,
+            }
+        }
+    }
+
+    action finish(self) -> Owner {
+        require self.step == Works;
+        Self {
+            ..self,
+            step: Polls,
+            worked: true,
+        }
+    }
+
+    // The pause is over, even if there is more to delete. But a batch that is due does not wait for that.
+    action wake(self) -> Owner {
+        require self.step == Pauses && (self.may_sweep() ==> self.swept);
+        Self {
+            ..self,
+            step: Polls,
+            swept: false,
+        }
+    }
+
+    action sweeps(self) -> Owner {
+        any { self.sweep(), self.sweep_fails(), }
+    }
+
+    action next(self) -> Owner {
+        any {
+            self.arrive(),
+            self.falls_due(),
+            self.sweep(),
+            self.sweep_fails(),
+            self.poll(),
+            self.finish(),
+            self.wake(),
+        }
+    }
+
+    // ---- Rules
+
+    // Otherwise a batch that always takes too long keeps the database busy for ever.
+    fn waits_after_an_error(self) -> Bool {
+        !(self.failed && self.due)
+    }
+
+    // Whether the worker has no job at all, or always another one.
+    fn every_due_batch_goes() -> Temporal {
+        always(eventually(fn(o: Owner) { o.swept || !o.due }))
+    }
+
+    // However much there is to delete.
+    fn every_job_is_taken() -> Temporal {
+        leads_to(fn(o: Owner) { o.jobs > 0 }, fn(o: Owner) { o.step == Works })
+    }
+}
+
+model owner {
+    const JOBS = 2;
+    const SWEEPS_BEFORE_A_POLL = true;
+    const SWEEPS_IN_A_PAUSE = true;
+    const POLLS_BETWEEN_BATCHES = true;
+    const ONLY_AFTER_A_JOB = false;
+    const TRIES_AGAIN_AT_ONCE = false;
+    init = Owner::init;
+    next = Owner::next;
+    invariants = [Owner::waits_after_an_error];
+    properties = [
+        Owner::every_due_batch_goes,
+        Owner::every_job_is_taken,
+    ];
+    fairness = [
+        weakly_fair(fn(o: Owner) { o.sweeps() }),
+        weakly_fair(fn(o: Owner) { o.poll() }),
+        weakly_fair(fn(o: Owner) { o.finish() }),
+        weakly_fair(fn(o: Owner) { o.wake() }),
+    ];
+    deadlock = false;
+}
+
+// A worker without jobs never sweeps.
+model bug_sweeps_only_after_a_job {
+    ..owner;
+    const SWEEPS_IN_A_PAUSE = false;
+    const ONLY_AFTER_A_JOB = true;
+    expect = property(Owner::every_due_batch_goes);
+}
+
+// A worker that always has another job never pauses.
+model bug_sweeps_only_in_a_pause {
+    ..owner;
+    const SWEEPS_BEFORE_A_POLL = false;
+    expect = property(Owner::every_due_batch_goes);
+}
+
+// There is always more to delete, and no job is ever taken.
+model bug_deletes_everything_first {
+    ..owner;
+    const POLLS_BETWEEN_BATCHES = false;
+    expect = property(Owner::every_job_is_taken);
+}
+
+model bug_tries_again_at_once {
+    ..owner;
+    const TRIES_AGAIN_AT_ONCE = true;
+    properties = [];
+    fairness = [];
+    expect = invariant(Owner::waits_after_an_error);
+}

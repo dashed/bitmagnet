@@ -3,7 +3,9 @@
 //
 // Code: runGarbageCollection (internal/queue/server/server.go) and gc_pg.rs (bitmagnet-queue). Go's
 // cleaner runs as long as its queue server does, whatever queues that has. `cleanup` is what both
-// have to do. The `_today` models are the two as they are.
+// have to do. The `before_` models are how the two differed from that before #33.
+//
+// When the program that owns the cleanup gets to a sweep is in cleanup_owner.spock.
 //
 // A sweep is one step here, unless it is held in the middle of its statement. Time passes in ticks,
 // and a job's time is up, or not yet, or exactly now. When a claim takes a job is in
@@ -33,8 +35,8 @@ const FITS: Nat;
 const TAKES_SEVERAL: Bool;
 // A sweep leaves a row that somebody has locked. Without this it waits.
 const SKIPS_LOCKED: Bool;
-// A sweep that runs when its cleaner is told to stop ends, whatever the database does.
-const STOPS_IN_TIME: Bool;
+// A cleaner that is told to stop drops the sweep that it has open. Without this Rust's waits for it.
+const STOPS_AT_ONCE: Bool;
 // A job without a time counts from when it could have run first.
 const DATES_THE_UNDATED: Bool;
 // A cleaner says when a sweep succeeded, also if there was nothing to delete.
@@ -49,6 +51,7 @@ const GUARDED: Bool;
 const IGNORES_THE_STATUS: Bool;
 const DELETES_NOTHING: Bool;
 const DELETES_AT_THE_CUTOFF: Bool;
+const SAYS_SO_BEFORE_IT_COMMITS: Bool;
 
 type Side =
     | Go
@@ -73,14 +76,16 @@ type Cleaner =
     | Resting
     // Its statement has deleted these, and has not committed.
     | Sweeping { jobs: Set<Job>, stopping: Bool }
-    // Its statement has found these, and waits for a row that the other cleaner has.
-    | Stuck { jobs: Set<Job>, stopping: Bool }
+    // Its statement waits for a row that the other cleaner has.
+    | Stuck { stopping: Bool }
 
 struct State {
     rows: Map<Job, Row>,
     // What the deployment asks for.
     asked: Set<Side>,
     cleaner: Map<Side, Cleaner>,
+    // What a stuck statement has found. It is not to be seen from outside.
+    wanted: Map<Side, Set<Job>>,
     // How many sweeps of the running process succeeded, as far as it says. After MOST_SWEEPS comes 1.
     swept: Map<Side, Nat>,
     switches: 0..=SWITCHES,
@@ -104,6 +109,7 @@ impl State {
             rows: {},
             asked: {Go},
             cleaner: {Go -> Resting, Rust -> Off},
+            wanted: {Go -> {}, Rust -> {}},
             swept: {Go -> 0, Rust -> 0},
             switches: 0,
             kills: 0,
@@ -182,6 +188,7 @@ impl State {
         Self {
             ..self,
             cleaner: self.cleaner.update(side, if stopping { Off } else { Resting }),
+            wanted: self.wanted.update(side, {}),
         }
     }
 
@@ -192,7 +199,8 @@ impl State {
         } else if self.waits_for(side) {
             Self {
                 ..self,
-                cleaner: self.cleaner.update(side, Stuck { jobs: self.found(), stopping: false }),
+                cleaner: self.cleaner.update(side, Stuck { stopping: false }),
+                wanted: self.wanted.update(side, self.found()),
             }
         } else {
             self.delete(side, self.found() - self.held_by(other(side))).after(side, false)
@@ -202,10 +210,10 @@ impl State {
     // The other cleaner had to wait for the statement that has just ended, and now goes on.
     fn lets_go(self, side: Side) -> State {
         match self.cleaner[other(side)] {
-            Stuck { jobs, stopping } => self.delete(other(side), jobs & self.rows.keys()).after(
+            Stuck { stopping } => self.delete(
                 other(side),
-                stopping
-            ),
+                self.wanted[other(side)] & self.rows.keys()
+            ).after(other(side), stopping),
             _ => self,
         }
     }
@@ -296,9 +304,27 @@ impl State {
         require self.errors < ERRORS;
         let failed = Self {
             ..self,
+            swept:
+                if SAYS_SO_BEFORE_IT_COMMITS {
+                    self.swept.update(side, self.count(self.swept[side]))
+                } else {
+                    self.swept
+                },
             errors: self.errors + 1,
         };
         failed.after(side, stopping).lets_go(side)
+    }
+
+    // The statement commits, and the cleaner does not hear of it. It goes on, and says nothing.
+    action lose_answer(self, side: Side) -> State {
+        require let Sweeping { jobs, stopping } = self.cleaner[side];
+        require self.errors < ERRORS;
+        let lost = Self {
+            ..self.delete(side, jobs),
+            swept: self.swept,
+            errors: self.errors + 1,
+        };
+        lost.after(side, stopping).lets_go(side)
     }
 
     // ---- Who cleans up
@@ -340,8 +366,8 @@ impl State {
             switches: self.switches + 1,
         };
         match self.cleaner[side] {
-            // Go ends its statement at once.
-            Sweeping { jobs,.. } => if side == Go {
+            // Its statement rolls back.
+            Sweeping { jobs,.. } => if side == Go || STOPS_AT_ONCE {
                 told.after(side, true).lets_go(side)
             } else {
                 Self {
@@ -349,23 +375,16 @@ impl State {
                     cleaner: self.cleaner.update(side, Sweeping { jobs, stopping: true }),
                 }
             },
-            Stuck { jobs,.. } => if side == Go {
+            Stuck { .. } => if side == Go || STOPS_AT_ONCE {
                 told.after(side, true)
             } else {
                 Self {
                     ..told,
-                    cleaner: self.cleaner.update(side, Stuck { jobs, stopping: true }),
+                    cleaner: self.cleaner.update(side, Stuck { stopping: true }),
                 }
             },
             _ => told.after(side, true),
         }
-    }
-
-    // The time that a stop gives is over, and the statement rolls back.
-    action give_up(self, side: Side) -> State {
-        require let Sweeping { stopping: true,.. } = self.cleaner[side];
-        require STOPS_IN_TIME;
-        self.after(side, true).lets_go(side)
     }
 
     // A cleaner that waits for the other, or that has been told to stop, isn't killed here as well.
@@ -406,12 +425,7 @@ impl State {
     // ---- What happens next
 
     action cleans(self) -> State {
-        any side in {Go, Rust} {
-            self.sweep(side),
-            self.let_go(side),
-            self.give_up(side),
-            self.start_again(side),
-        }
+        any side in {Go, Rust} { self.sweep(side), self.let_go(side), self.start_again(side), }
     }
 
     action next(self) -> State {
@@ -425,6 +439,7 @@ impl State {
             any side in {Go, Rust} {
                 self.hold(side),
                 self.fail(side),
+                self.lose_answer(side),
                 self.turn_on(side),
                 self.turn_off(side),
                 any commits: Bool {
@@ -446,7 +461,7 @@ impl State {
     fn has_to_delete(self, side: Side) -> Set<Job> {
         match self.cleaner[side] {
             Sweeping { jobs,.. } => jobs,
-            Stuck { jobs,.. } => jobs,
+            Stuck { .. } => self.wanted[side],
             _ => ({job for job in self.rows.keys() if self.time_is_up(job)}) - self.held_by(
                 other(side)
             ),
@@ -476,9 +491,14 @@ impl State {
         }
     }
 
-    // So that no sweep and nothing to delete look different.
-    fn it_says_what_it_did(self) -> Bool {
-        self.swept == self.committed
+    // So that no sweep and nothing to delete look different. It never says more than it did, and only an
+    // answer that is lost makes it say less.
+    fn it_says_what_it_did(self, next: State) -> Bool {
+        all side in {Go, Rust} {
+            let did = next.committed[side] != self.committed[side] && next.committed[side] > 0;
+            let said = next.swept[side] != self.swept[side] && next.swept[side] > 0;
+            (said ==> did) && (did && next.errors == self.errors ==> said)
+        }
     }
 
     fn every_overdue_job_goes() -> Temporal {
@@ -521,7 +541,7 @@ model cleanup {
     const FITS = 1;
     const TAKES_SEVERAL = true;
     const SKIPS_LOCKED = true;
-    const STOPS_IN_TIME = true;
+    const STOPS_AT_ONCE = true;
     const DATES_THE_UNDATED = true;
     const SAYS_SO = true;
     const WAITS_FOR_THE_OTHER = true;
@@ -530,14 +550,15 @@ model cleanup {
     const IGNORES_THE_STATUS = false;
     const DELETES_NOTHING = false;
     const DELETES_AT_THE_CUTOFF = false;
+    const SAYS_SO_BEFORE_IT_COMMITS = false;
     init = State::init;
     next = State::next;
     invariants = [
         State::someone_is_in_charge,
         State::no_cleaner_waits,
-        State::it_says_what_it_did,
     ];
     step_properties = [
+        State::it_says_what_it_did,
         State::only_overdue_jobs_go,
         State::a_sweep_leaves_nothing_overdue,
     ];
@@ -575,11 +596,7 @@ model every_overdue_job_goes {
 model every_stop_ends {
     ..every_overdue_job_goes;
     properties = [State::a_stop_ends];
-    fairness = [
-        all side in {Go, Rust} {
-            weakly_fair(fn(s: State) { s.give_up(side) })
-        },
-    ];
+    fairness = [];
 }
 
 // ---- The two cleaners before #33, one difference at a time
@@ -606,14 +623,14 @@ model before_a_job_without_a_time_stays {
 // Only Rust's loop: it waits for its sweep, however long that takes.
 model before_a_stop_waits_for_the_sweep {
     ..every_stop_ends;
-    const STOPS_IN_TIME = false;
+    const STOPS_AT_ONCE = false;
     expect = property(State::a_stop_ends);
 }
 
 model before_a_cleaner_says_nothing {
     ..cleanup;
     const SAYS_SO = false;
-    expect = invariant(State::it_says_what_it_did);
+    expect = step_property(State::it_says_what_it_did);
 }
 
 // An operator who looks only at the setting turns Go off, and no program cleans up.
@@ -650,9 +667,77 @@ model bug_deletes_at_the_cutoff {
     expect = step_property(State::only_overdue_jobs_go);
 }
 
+// It counts what the statement returned, and does not look whether the commit worked.
+model bug_says_so_before_it_commits {
+    ..cleanup;
+    const SAYS_SO_BEFORE_IT_COMMITS = true;
+    expect = step_property(State::it_says_what_it_did);
+}
+
 model bug_a_switch_leaves_nobody {
     ..cleanup;
     const GUARDED = false;
     const WAITS_FOR_THE_OTHER = false;
     expect = invariant(State::someone_is_in_charge);
+}
+
+// ---- The real cleaners
+
+// What the driver takes the real cleaners through, as they were before #33. Rust's loop runs in a
+// process of its own here, as no program has it.
+model driven_before {
+    ..cleanup;
+    const COPIES = 2;
+    const SWITCHES = 4;
+    const KILLS = 1;
+    const ERRORS = 1;
+    const MOST_SWEEPS = 2;
+    const FITS = 100;
+    const TAKES_SEVERAL = false;
+    const SKIPS_LOCKED = false;
+    const STOPS_AT_ONCE = false;
+    const DATES_THE_UNDATED = false;
+    const SAYS_SO = false;
+    const WAITS_FOR_THE_OTHER = false;
+    invariants = [State::someone_is_in_charge];
+    step_properties = [State::only_overdue_jobs_go];
+}
+
+test before {
+    model = driven_before;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-queue-cleanup.sh";
+    args = ["sweeps=2"];
+    seeds = 60;
+    steps = 40;
+    strategy = random;
+}
+
+// Broken on purpose, in both cleaners, so the test must fail. One that ignores the status:
+test bug_real_cleaners_ignore_the_status {
+    ..before;
+    args = ["sweeps=2", "ignores-the-status"];
+    expect = diverges;
+}
+
+// .. one that never deletes anything:
+test bug_real_cleaners_delete_nothing {
+    ..before;
+    args = ["sweeps=2", "deletes-nothing"];
+    expect = diverges;
+}
+
+// .. one that deletes a job at the moment it is due, and not after:
+test bug_real_cleaners_delete_at_the_cutoff {
+    ..before;
+    args = ["sweeps=2", "deletes-at-the-cutoff"];
+    expect = diverges;
+}
+
+// .. and a switch to a Rust cleaner that never starts:
+test bug_nobody_runs_the_rust_cleaner {
+    ..before;
+    args = ["sweeps=2", "nobody-runs-rust"];
+    expect = diverges;
 }
