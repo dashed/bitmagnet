@@ -408,7 +408,8 @@ impl TorrentReprocessMutationsRuntimeData {
 ///
 /// The writer must be a plain non-inheriting login role with no membership,
 /// no object-creation authority, and exactly [`WRITER_TABLE_GRANTS`] plus
-/// [`WRITER_COLUMN_GRANTS`] (directly or through `PUBLIC`).
+/// [`WRITER_COLUMN_GRANTS`] (directly or through `PUBLIC`). The crate's
+/// CONTRACT.md has the list for a deployment.
 ///
 /// # Errors
 /// Returns an error describing the first authority mismatch.
@@ -713,6 +714,27 @@ mod tests {
                 .map(|(name, value)| ((*name).to_owned(), Value::Bool(*value)))
                 .collect(),
         )
+    }
+
+    /// Deployments are written from the contract, and one right more or less keeps the
+    /// API from starting.
+    #[test]
+    fn the_contract_lists_the_rights_that_are_checked() {
+        let listed: BTreeSet<(String, String)> = include_str!("../../CONTRACT.md")
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
+            .flat_map(|(name, rights)| {
+                let rights = rights
+                    .split([',', '|', ' '])
+                    .filter(|right| !right.is_empty());
+                rights.map(move |right| (name.to_owned(), right.to_owned()))
+            })
+            .collect();
+        let tables = WRITER_TABLE_GRANTS.map(|(table, right)| (table.to_owned(), right.to_owned()));
+        let columns = WRITER_COLUMN_GRANTS
+            .map(|(table, column, right)| (format!("{table}.{column}"), right.to_owned()));
+        let checked: BTreeSet<_> = tables.into_iter().chain(columns).collect();
+        assert_eq!(listed, checked);
     }
 
     #[tokio::test]

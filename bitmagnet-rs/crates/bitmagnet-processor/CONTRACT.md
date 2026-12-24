@@ -1974,9 +1974,8 @@ Whoever queues a job with `ensure_process_torrent_jobs` (migration 38) needs `IN
 `queue_jobs`, `SELECT` on its `fingerprint`, `run_after` and `status`, and `UPDATE` on one of
 its columns. The worker has these rights already, as it claims and settles jobs.
 
-The role for the GraphQL mutation `torrent.reprocess` needs both: `UPDATE (updated_at)` on
-`torrents`, and `SELECT` and `UPDATE` of `run_after` on `queue_jobs`. It no longer needs `SELECT`
-on the column `id`. It must have exactly these rights, or the mutation refuses to start.
+The role for the GraphQL mutation `torrent.reprocess` needs both. The API checks its rights when it
+starts, and `bitmagnet-graphql`'s CONTRACT.md has the exact list.
 
 **`torrent.reprocess`** has no job of its own. It saves what is unchanged, and
 `persist_writer_plan` queues a job for the rest before it reports success. If that job can't be
