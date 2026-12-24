@@ -411,10 +411,10 @@ Each queue worker does its work with the rights that are listed for it, and no o
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
 - **Now:** L3.
-- **Evidence:** `driver batch_queue::batch_worker*`, `driver queue_worker::*_worker*`, `driver both_workers::*`, `driver lost_replies::real_worker*`, `test queue_pg::rights::*`
-- **Controls:** Each right taken from its role, one at a time. `queue_pg::rights` fails without any one of the batch worker's. Of the `process_torrent` worker's, three have not been seen to be missed yet: `SELECT` on `goose_db_version`, `DELETE` on `torrent_contents` and `UPDATE` on `bloom_filters`.
+- **Evidence:** `driver batch_queue::batch_worker*`, `driver queue_worker::*_worker*`, `driver both_workers::*`, `driver same_torrent::both_workers_on_one_torrent`, `driver stale_results::two_rust_workers*`, `driver lost_replies::real_worker*`, `test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard`, `test queue_pg::rights::*`
+- **Controls:** Each right taken from its role, one at a time. `queue_pg::rights` fails without any one of the batch worker's. The drivers and `worker_pg` fail without any one of the `process_torrent` worker's, but for the two under Missing.
 - **Bounds:** What the runs of these drivers execute.
-- **Missing:** The driver of the deletions, `delete_drive`, still connects as a superuser. Nothing compares the files with the roles of a deployment.
+- **Missing:** Two rights of the `process_torrent` worker that no test has been seen to miss: `DELETE` on `torrent_contents`, with which it replaces a classification, and `UPDATE` on `bloom_filters`, with which it blocks the hash of a deleted torrent. The driver of the deletions, `delete_drive`, still connects as a superuser. Nothing compares the files with the roles of a deployment.
 - **Architecture:** None.
 - **Way to L3:** The drivers of the real workers connect with a role made from the file.
 - **Done when:** Every driver of a Rust program that writes connects with that program's role.
