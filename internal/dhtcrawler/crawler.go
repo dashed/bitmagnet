@@ -56,6 +56,8 @@ type crawler struct {
 	stopped         chan struct{}
 	persistedTotal  *prometheus.CounterVec
 	torrentsDropped *prometheus.CounterVec
+	peersAsked      *prometheus.HistogramVec
+	maxTimePerHash  time.Duration
 	logger          *zap.SugaredLogger
 }
 

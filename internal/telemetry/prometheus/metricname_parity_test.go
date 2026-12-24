@@ -25,6 +25,7 @@ package prometheus_test
 //     - meta_info_requester_*                          (metainforequester.New — Config+nop logger)
 //     - dht_server_*                                   (server.New — Config+nil responder+nop logger)
 //     - queue_jobs_claimed_total                       (queue/server.New — Config+nop logger)
+//     - queue_cleanup_last_success_timestamp_seconds   (the same)
 //
 //   NOT YET COVERED (owned by fx factories that need injected runtime deps or
 //   have unexported collector constructors; enumerated + guarded by
@@ -106,13 +107,13 @@ func coveredCollectors(t *testing.T) []prometheus.Collector {
 		sv.QueryConcurrency, sv.ResponseDroppedTotal,
 	)
 
-	// queue server: the claims counter is built eagerly; the query and the
+	// queue server: both collectors are built eagerly; the query and the
 	// handlers are only touched when the worker starts.
 	qs := queueserver.New(queueserver.Params{
 		Config: queueserver.NewDefaultConfig(),
 		Logger: nop,
 	})
-	cs = append(cs, qs.JobsClaimedTotal)
+	cs = append(cs, qs.JobsClaimedTotal, qs.CleanupLastSuccess)
 
 	return cs
 }
