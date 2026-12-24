@@ -822,6 +822,7 @@ model as_before {
     ..crawler_save;
     const ON_ACTIVE = FailsTheBatch;
     const DIVIDES = false;
+    invariants = [State::no_torrent_is_lost_for_nothing];
     expect = invariant(State::no_torrent_is_lost_for_nothing);
 }
 
@@ -940,9 +941,11 @@ model driven {
     view = State::is_only_for_tests;
 }
 
+// The real crawler would halve the 100 torrents that stand for one, so there is no reason to.
 model driven_with_several_jobs {
     ..driven;
     const SPLITS = true;
+    const CAUSES = {IsBusy};
 }
 
 // It breaks the one rule that `as_before` names, and only that one.
