@@ -66,6 +66,12 @@ impl Times {
             http: last / 2,
         }
     }
+
+    /// How long after the reason to stop the time to finish is up. `hurried` is how long after it
+    /// the second signal came.
+    pub(crate) fn finish_ends_after(&self, hurried: Option<Duration>) -> Duration {
+        hurried.map_or(self.finish, |hurried| hurried.min(self.finish))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -189,8 +195,8 @@ impl Stop {
 
     fn time_to_finish_ends(&self, asked: &Asked) -> Option<Instant> {
         let (_, began) = asked.first?;
-        let limit = began + self.times.finish;
-        Some(asked.hurried.map_or(limit, |hurried| hurried.min(limit)))
+        let hurried = asked.hurried.map(|hurried| hurried.duration_since(began));
+        Some(began + self.times.finish_ends_after(hurried))
     }
 }
 

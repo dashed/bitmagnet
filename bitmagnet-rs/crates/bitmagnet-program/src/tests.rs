@@ -15,23 +15,41 @@ const LONG: Duration = Duration::from_secs(60);
 
 #[test]
 fn a_stop_shares_out_its_whole_limit() {
-    let millis = |limit| {
+    let seconds = |limit| {
         let times = Times::new(Duration::ZERO, limit);
         [times.finish, times.count, times.last, times.http].map(|time| time.as_secs_f64())
     };
     assert_eq!(
-        millis(Duration::from_secs(20)),
+        seconds(Duration::from_secs(20)),
         [15.0, 2.5, 2.5, 1.25],
         "the limit of both DHT programs, unless somebody sets another"
     );
-    assert_eq!(millis(Duration::from_secs(300)), [295.0, 2.5, 2.5, 1.25]);
-    assert_eq!(millis(Duration::from_secs(10)), [7.5, 1.25, 1.25, 0.625]);
-    assert_eq!(millis(Duration::from_secs(1)), [0.75, 0.125, 0.125, 0.0625]);
-    assert_eq!(millis(Duration::ZERO), [0.0; 4]);
+    assert_eq!(seconds(Duration::from_secs(300)), [295.0, 2.5, 2.5, 1.25]);
+    assert_eq!(seconds(Duration::from_secs(10)), [7.5, 1.25, 1.25, 0.625]);
+    assert_eq!(
+        seconds(Duration::from_secs(1)),
+        [0.75, 0.125, 0.125, 0.0625]
+    );
+    assert_eq!(seconds(Duration::ZERO), [0.0; 4]);
 
     let most = Times::new(Duration::MAX, Duration::MAX);
     let now = tokio::time::Instant::now();
     let _none_of_this_overflows = now + most.start + most.finish + most.count + most.last;
+}
+
+#[test]
+fn a_second_signal_can_only_shorten_the_time_to_finish() {
+    let times = Times::new(Duration::ZERO, Duration::from_secs(20));
+    let after = |hurried: Option<u64>| {
+        times
+            .finish_ends_after(hurried.map(Duration::from_secs))
+            .as_secs()
+    };
+    assert_eq!(after(None), 15);
+    assert_eq!(after(Some(0)), 0);
+    assert_eq!(after(Some(14)), 14);
+    assert_eq!(after(Some(15)), 15);
+    assert_eq!(after(Some(16)), 15);
 }
 
 /// Hears one signal once `at` is over, and then nothing.
