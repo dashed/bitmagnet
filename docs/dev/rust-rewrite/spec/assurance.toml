@@ -56,8 +56,8 @@ guarantees = ["crawler-stages", "crawler-stop"]
 name = "A write for the version that was read"
 owner = "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs"
 rules_out = "An old result over a new one, a deletion of what came back"
-state = "The classifier's deletions use it."
-next = "The save of classifications, see [#85](https://github.com/dashed/bitmagnet/pull/85)."
+state = "The classifier's deletions and the save of classifications use it."
+next = "A deletion says who decided it, so that the classifier's cannot go without a version."
 guarantees = ["deletions", "fresh-classification"]
 
 [[abstraction]]
@@ -122,18 +122,18 @@ needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 id = "dht-routing-tree"
 part = "DHT messages"
 promise = "The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true"
-owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/routing_tree.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-routing-tree/src/lib.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Fixed cases, and recorded answers of Go."
-missing = "A statement of the rules apart from Go, and anything that holds for every history."
-change = "A crate of its own without dependencies, with the few functions that the node table needs."
+state = "Theorems about the translated code, for every history, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They don't count until bugs that are planted in the Rust code have each broken one."
+missing = "The planted bugs."
+change = "Done: a crate of its own without dependencies. `bitmagnet-dht` only converts its type for an ID."
 technique = "Aeneas translates the real code into Lean, and the theorems are about that translation: membership, counts, no panic, at most 160 levels, `closest`, and the rule of admission."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and eight planted bugs in the Rust code each break a proof."
 priority = "P0"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
 [guarantee.only_in]
-'RoutingTree::new\(' = ["bitmagnet-dht/src/ktable_core.rs", "bitmagnet-dht/src/node_table.rs"]
+'RoutingTree::new\(' = ["bitmagnet-dht/src/routing_tree.rs", "bitmagnet-dht/src/ktable_core.rs", "bitmagnet-dht/src/node_table.rs"]
 
 [[guarantee]]
 id = "dht-table"
@@ -288,12 +288,12 @@ bounds = "Up to three jobs in the model, 100 histories with both real programs."
 missing = "Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet."
 change = "All claims go through one function. `process_torrent_pg.rs` still brings four statements of its own."
 technique = "One statement with the admission as its parameter. `Held` is used up by the settle."
-accept = "`SKIP LOCKED` is left in one file, and a second settle does not compile."
+accept = "`SKIP LOCKED` on jobs is left in one file, and a second settle does not compile."
 priority = "P1"
 target = 4
 needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 [guarantee.only_in]
-'SKIP LOCKED' = ["bitmagnet-queue/src/claim.rs", "bitmagnet-queue/src/process_torrent_pg.rs"]
+'(?s)queue_jobs\b.*SKIP LOCKED|SKIP LOCKED.*queue_jobs\b' = ["bitmagnet-queue/src/claim.rs", "bitmagnet-queue/src/process_torrent_pg.rs"]
 'UPDATE (public\.)?queue_jobs' = ["bitmagnet-queue/src/claim.rs"]
 
 [[guarantee]]
@@ -471,6 +471,7 @@ target = 4
 needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 [guarantee.only_in]
 '\bpool\.begin(_with)?\(|transaction = self\.pool\.begin\(' = [
+  "bitmagnet-blocking/src/versions.rs",
   "bitmagnet-content-search/src/pg.rs",
   "bitmagnet-dht-crawler/src/pg_save.rs",
   "bitmagnet-graphql/src/schema/metrics.rs",
@@ -478,7 +479,6 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
   "bitmagnet-graphql/src/schema/queue_mutations.rs",
   "bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
   "bitmagnet-processor/src/load.rs",
-  "bitmagnet-processor/src/persist.rs",
   "bitmagnet-processor/src/shadow.rs",
   "bitmagnet-processor/src/writer_load.rs",
   "bitmagnet-queue/src/claim.rs",
@@ -493,7 +493,7 @@ spec = ["docs/dev/rust-rewrite/spec/delete_jobs.spock"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model delete_jobs::*", "driver delete_jobs::*", "generated deletes", "test worker_pg::deletes::*"]
-bounds = "Two torrents in the model, 27 histories for each setup, 80 generated ones."
+bounds = "Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones."
 missing = "Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version)."
 change = "One statement, whose parameter says who decided."
 technique = "Lean for the rule of versions, for any number of writers. Types for the parameter."
@@ -508,17 +508,18 @@ needs = ["[#47](https://github.com/dashed/bitmagnet/issues/47)", "[#101](https:/
 id = "fresh-classification"
 part = "Classification and deletion"
 promise = "A result is saved only for the version of the torrent that it was made from, and one row is left"
-owner = ["bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs"]
-spec = ["docs/dev/rust-rewrite/spec/same_torrent.spock"]
+owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs"]
+spec = ["docs/dev/rust-rewrite/spec/stale_results.spock", "docs/dev/rust-rewrite/spec/same_torrent.spock"]
 programs = ["bitmagnet-processor"]
-levels = [1]
-bypasses = "Go's worker, for as long as it runs."
-state = "The model and both real workers show that it does **not** hold today."
-missing = "The fix."
-change = "The save compares versions in its transaction, as the deletion does."
-technique = "Spock drives two real workers on one torrent. Lean for the rule of versions, for any number of writers."
-accept = "`known_limit_the_real_workers_leave_two_rows` is gone from campaigns.txt for two Rust workers."
-priority = "P0"
+levels = [1, 2, 3]
+evidence = ["model stale_results::*", "driver stale_results::*", "test worker_pg::stale::*", "model same_torrent::*", "driver same_torrent::*"]
+bounds = "Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL."
+bypasses = "Go's worker, for as long as it runs: `known_limit_go_leaves_two_rows`. Two Rust workers leave one row."
+missing = "Anything that holds for more writers, and a save without a comparison that does not compile."
+change = "None for this level. The save and the deletion share one comparison, `UnchangedTorrents`."
+technique = "Lean for the rule of versions, for any number of writers."
+accept = "`known_limit_go_leaves_two_rows` is gone from campaigns.txt, together with Go's worker."
+priority = "P1"
 target = 3
 needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issues/48)", "[#85](https://github.com/dashed/bitmagnet/pull/85)"]
 [guarantee.only_in]

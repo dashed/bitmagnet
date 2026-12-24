@@ -18,7 +18,8 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `sole_settlement.spock` | Can carving, splitting, a retry or a crash lose a torrent, fail a good one, skip a deletion or delete a torrent that changed? | No, with 3 torrents, up to 2 crashes and 1 change |
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
-| `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
+| `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? And with both in Rust? | **No,** as long as Go runs. With both in Rust, yes. See [below](#two-jobs-for-one-torrent) |
+| `stale_results.spock` | Two Rust workers have jobs that share torrents. Does each torrent end with the row for what it is now, without running the others again? | Yes, with 2 torrents, up to 3 jobs from outside and a crash. See [below](#two-jobs-for-one-torrent). |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, or counted as lost, whatever happens to the save? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
@@ -99,6 +100,7 @@ In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails
 | --- | --- | --- | --- | --- |
 | Go on standby | `internal/queue/server` | `queue_standby.spock` | `drive-go-queue.sh`, `spock_drive_integration_test.go` | `campaigns.py drivers` |
 | Both workers, the worker alone, the handoff, and one torrent | `internal/queue/server`, `internal/processor`, `bitmagnet-queue`, `bitmagnet-processor` | `both_workers.spock`, `same_torrent.spock` | `drive-both-workers.sh`, `spock_both_drive_integration_test.go`, `worker_pg/beside_go.rs` | `campaigns.py drivers` |
+| Torrents that change while a job runs | `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `stale_results.spock` | `drive-two-rust-workers.sh`, `stale_drive.rs`, `worker_pg/stale.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | A sole worker, after each poll and commit by commit | `bitmagnet-processor` | `sole_settlement.spock` | `SpecTrace` in `worker_pg.rs`, `worker_pg/committed_effects.rs`, `bitmagnet-commit-trace` | `cargo test --test worker_pg`, then `campaigns.py traces` and `cargo test -p bitmagnet-commit-trace` |
 | The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
@@ -113,6 +115,7 @@ In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails
 | A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
+| The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
@@ -299,14 +302,48 @@ worker cannot tell which one Go would reuse, and can refuse that job.
 
 `drive-both-workers.sh same-torrent` takes the steps of `same_torrent.spock` with the real workers,
 which stop at their first request to TMDB, between the read and the write. They match the model, two
-rows included, and `known_limit_the_real_workers_leave_two_rows` keeps that on record. The model
-also says what a fix needs:
+rows included, and `known_limit_go_leaves_two_rows` keeps that on record. It happens
+when Go is the one that writes an old answer, and ends when Go is turned off.
 
-- **Both workers have to change.** With one of them, there are still two rows.
-- **To keep one row,** a write has to lock the torrent and delete all its other rows, not only those
-  it saw. The older answer can still win.
-- **To keep the newer answer too,** a worker has to lock the torrent before it reads, until it has
-  written.
+#### Two Rust workers
+
+A Rust worker compares before it writes ([#48](https://github.com/dashed/bitmagnet/issues/48)). It
+saves or deletes a torrent only if nobody has written it since the worker read it. The others go into
+a new job, which takes the old one's place in the transaction that settles it. That is not a failure,
+and the job's other torrents are not run again. In `same_torrent.spock` this is
+`a_changed_torrent_runs_again`: the torrent keeps one row, the current one. If the job counted such a
+run as a failure, it could fail for good. If it just ended, the torrent could be left without its row.
+
+`stale_results.spock` has this for jobs of several torrents. Comparing before the write is not enough
+there, because the queue refuses a job if an identical one is active:
+
+1. The first worker has a job for one torrent. It has compared the torrent, and is about to write.
+2. An import changes this torrent and another one, and queues a job for both.
+3. The second worker runs that job. It can't save the first torrent, and puts it back. The queue
+   refuses the new job, because the first worker's is identical and still active.
+4. The first worker writes what it read, and its job ends. Nobody classifies the torrent again.
+
+So whoever queues a job makes sure that one will run after the change is visible
+(`ensure_jobs_after_commit`, see [below](#a-job-for-a-change)). If an identical job waits, that one
+does the work. If a worker has it, the queue gets a copy with another fingerprint. In step 3 that is the job for the
+first torrent, so it is classified again. Nobody has to look for changes when a job ends, and it does
+not matter how the job ends.
+
+This holds because each change of a torrent comes with a job of its own. If an importer can't queue
+its job, its transaction fails, and nothing has changed.
+
+`drive-two-rust-workers.sh` takes the steps of that model with two real workers. PostgreSQL stops them
+in the middle of their own statements and commits, so imports, new sources and the other worker have
+to get past the locks that they hold there. Spock compares every state with the model.
+`a_job_beside_a_running_one` goes straight to the history above, and `is_not_refused_in_silence` must
+fail: in its model the queue refuses the job of step 3. `a_worker_that_is_stopped_before_it_ends` ends
+the connection that holds the job, after the worker has written and before the job is done. In
+`a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run.
+
+```sh
+export BITMAGNET_PROCESSOR_TEST_DATABASE_URL=...   # migrated, and used by nothing else
+spock test docs/dev/rust-rewrite/spec/stale_results.spock
+```
 
 ## A batch that meets an active job
 
@@ -1422,10 +1459,14 @@ longer needed. The model has two limits to keep in mind:
   modelled.
 - In `both_workers.spock` a move is one step, and Go moves only between its jobs. The guards are the
   model's: no run asks the real installs to refuse a move.
-- `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` a persist
-  fails only when a torrent to delete has changed. The check and the deletion are one step there; in
-  the code the deletion locks the torrent and compares once more. There is one worker and no Go
+- `queue_ownership.spock` treats each switch as one step. In `sole_settlement.spock` only a torrent to
+  delete can change, and only before the persist, which never fails. There is one worker and no Go
   beside it.
+- `stale_results.spock` has two torrents, two workers, and at most three jobs from outside, one write
+  by something else, one new source, one failure of TMDB, one timeout, one split and one crash, not
+  all of them in one model. It has no pause before a new job, no priorities and no flags, and each
+  commit is one step. `worker_pg/stale.rs` has the pause, the priority and the flags. The driver leaves
+  the blocking filter out, and never splits a job.
 - `delete_jobs.spock` has three torrents and one job at a time. A write and a flush are one step each,
   so it can't see what another writer commits while one of them runs. `worker_pg` has tests for that:
   `a_flush_looks_at_what_was_committed_while_it_ran` and
@@ -1437,8 +1478,8 @@ longer needed. The model has two limits to keep in mind:
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
 - `lost_replies.spock` has one worker, and one job that a producer queued. Its connections break at a
   commit, and the server notices at once. If the network fails without closing them, PostgreSQL keeps
-  the locks until it notices, which isn't tested. No torrent changes while a job runs, so the second
-  look before a deletion never refuses one here. `delete_jobs.spock` has that.
+  the locks until it notices, which isn't tested. No torrent changes while a job runs, so the
+  comparison before a write never finds a difference here. `delete_jobs.spock` has that.
 - `import_stream.spock` has two sources with two torrents each and groups of two, and one fault, which
   strikes after the sources are written. It leaves out a commit whose answer is lost
   ([#52](https://github.com/dashed/bitmagnet/issues/52)): such a group is reported as failed and may be
