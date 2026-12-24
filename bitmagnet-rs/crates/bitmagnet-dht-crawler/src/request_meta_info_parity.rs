@@ -33,7 +33,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"
 ));
-const FIXTURE_SHA256: &str = "c2f8b9c6b6b1ae50399002de9690847faac82a7c663fa8206e9b63bdf69f85ea";
+const FIXTURE_SHA256: &str = "1811c6f69eef93f6719d57f52609bab0079ccfc32ba2916a6ba08c73e271bee9";
 
 const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
@@ -45,7 +45,7 @@ const FIXTURE_IDS: [&str; 8] = [
     "ordered_duplicate_peers_fail_through_to_first_allowed_hybrid_success",
     "all_peer_failures_join_in_attempt_order_and_preserve_causes",
     "banned_success_invokes_block_hash_false_ignores_block_error_stops_and_emits_none",
-    "cancellation_during_first_request_error_continues_remaining_peers_with_same_cancelled_context",
+    "cancellation_during_first_request_asks_no_other_peer",
     "cancelled_before_scripted_success_still_checks_ban_and_eagerly_evaluates_unavailable_persist_in",
     "lane_error_is_swallowed",
 ];
@@ -186,7 +186,7 @@ const NORMALIZED_AST: [(&str, &str); 20] = [
     ),
     (
         "factory.New",
-        "0204a00fd63b275339d63d622865858571c153bc81fc738784a78e1c150fec80",
+        "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
     ),
     (
         "metainfo.ParsedInfo",
@@ -202,7 +202,7 @@ const NORMALIZED_AST: [(&str, &str); 20] = [
     ),
     (
         "requestmeta.doRequestMetaInfo",
-        "f8ea6b497cfe359c313660b37c251a6396a83a186e8f83a42f0571ca0a901ca5",
+        "0248bfcc9e0bf4837f4ccd2655453931eaed7110968b5cd98a550d15fd619d58",
     ),
     (
         "requestmeta.runRequestMetaInfo",
@@ -234,22 +234,22 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6",
+        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
     ),
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6",
+        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
     ),
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "3b4f419b7156df18385e1ea2695e04c46a2dad8ed51b5f1eb61494c4ead99891",
+        "2e7795597b1554baf5cbc124f76d0d1f716470db80ff2fc1af5385b3d545601a",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
         include_bytes!("../../../../internal/dhtcrawler/request_meta_info.go"),
-        "d20fc943aee947055dd5521235a55fd19c5fdd41a4203b8c09523b443c6ea0a6",
+        "2bff25d795f7716e3c10e96c22dffe69266607ab0ce4b677f6e9872e3b5d8d62",
     ),
     (
         "internal/protocol/id.go",
@@ -274,7 +274,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/protocol/metainfo/banning/utf8.go",
         include_bytes!("../../../../internal/protocol/metainfo/banning/utf8.go"),
-        "4b683a1e4a9b02ce6b11adb6d49b99794dee25a8f5a4345b2de62b3d50772f51",
+        "f82d0e56cbb00f5897a2adf1cd9a5b74d75ad554566895617b233be1956250fa",
     ),
     (
         "internal/protocol/metainfo/metainfo.go",
@@ -289,7 +289,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/protocol/metainfo/parse.go",
         include_bytes!("../../../../internal/protocol/metainfo/parse.go"),
-        "7a8820b7549f3115ce6e9ce34f6f7e7ff94e9332ea168af2d1237dde7fde2b9c",
+        "63f15d9d856b1dea15957e36b2d90921fc951f45ec1134831981bac516905c21",
     ),
 ];
 
@@ -302,12 +302,12 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"),
-        "e01e22ed70a87da3eef35b0a6ab6b09993c912f4c647f22f34bc953c4cf316bd",
+        "e034b1eb6ddcc03dca492a04ae8106f69bd72440bf1c34b524735192f756963f",
     ),
     (
         "testdata/parity/dht/dht_crawler_info_hash_triage.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"),
-        "69e6028cd0fca93787173b1c79a294a08479004bc0cd5843e0a199906dd3d4c9",
+        "1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1",
     ),
     (
         "testdata/parity/dht/dht_info_hash_block_filter.jsonl",
@@ -1613,7 +1613,7 @@ async fn replay_pending_request_shutdown(row: Fixture) {
     );
     assert!(output.try_recv().is_err());
     assert_eq!(*lock(&calls), vec![(request.info_hash, request.peers[0])]);
-    assert_eq!(row.expected.requester_calls.len(), 2);
+    assert_eq!(row.expected.requester_calls.len(), 1);
     assert!(row.expected.context_cancelled);
     let snapshot = stats.snapshot();
     assert_eq!(
@@ -1640,8 +1640,9 @@ async fn pending_request_shutdown_replays_owned_lifecycle_delta() {
 async fn row7_conceptually_replays_owned_blocked_persist_cancellation() {
     let row = fixture(FIXTURE_IDS[6]);
     let request = worker_request(row.input.request.as_ref().unwrap());
-    assert_eq!(row.input.outcomes[0].kind, "pending_until_cancel");
-    assert_eq!(row.input.outcomes[1].kind, "success");
+    assert_eq!(row.input.cancel_requester_at_call, 1);
+    assert_eq!(row.input.outcomes[0].kind, "success");
+    assert_eq!(row.expected.requester_calls.len(), 1);
     assert_eq!(row.expected.banning_calls, ["allowed.after.cancel"]);
     assert_eq!(row.expected.handoff_in_calls, 1);
     assert!(row.expected.handoff_deliveries.is_empty());
