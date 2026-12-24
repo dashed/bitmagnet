@@ -27,11 +27,12 @@ use crate::supported_subset::{
     has_explicit_attach_flags_off, has_explicit_attach_flags_on, has_explicit_default_workflow,
     has_only_boolean_attach_flags, has_organic_workflow,
 };
+use crate::writer_load::load_writer_torrents_observed;
 use crate::{
-    load_writer_torrents, project_torrent_persistence, resolved_workflow, BlockingManager,
-    BoxError, ContentPersistence, ContentPersistenceKey, InputVersion, MaterializeError,
-    Materializer, PersistError, TorrentContentPersistence, WriteSet, WriterLoadError,
-    WriterLoadedTorrent, WriterProjectionError,
+    project_torrent_persistence, resolved_workflow, BlockingManager, BoxError, ContentPersistence,
+    ContentPersistenceKey, InputVersion, MaterializeError, Materializer, PersistError,
+    TorrentContentPersistence, WriteSet, WriterLoadError, WriterLoadedTorrent,
+    WriterProjectionError,
 };
 
 pub use bitmagnet_queue::ActiveJobInsertReceipt as RetryPublishReceipt;
@@ -464,20 +465,19 @@ pub async fn load_writer_plan(
     load_writer_plan_observed(pool, materializer, params, |_| {}).await
 }
 
-/// [`load_writer_plan`], which shows `has_read` what it has loaded before it
-/// goes on.
+/// [`load_writer_plan`], which tells `has_read` the version of each torrent that
+/// it finds before it does anything else.
 pub(crate) async fn load_writer_plan_observed(
     pool: &PgPool,
     materializer: &Materializer,
     params: &ProcessTorrentParams,
-    has_read: impl FnOnce(&[WriterLoadedTorrent]) + Send,
+    has_read: impl FnOnce(&BTreeMap<InfoHash, InputVersion>) + Send,
 ) -> Result<WriterPlan, WriterPlanError> {
     if materializer.is_live() {
         return Err(WriterPlanError::LiveCompositionOnRuntimeThread);
     }
     validate_supported_params(params, ProcessTorrentAdmission::FlagsOff)?;
-    let loaded = load_writer_torrents(pool, params).await?;
-    has_read(&loaded);
+    let loaded = load_writer_torrents_observed(pool, params, has_read).await?;
     compose_writer_plan(materializer, params, &loaded)
 }
 
@@ -494,12 +494,11 @@ pub(crate) async fn load_live_writer_plan(
     materializer: &Arc<Materializer>,
     params: &ProcessTorrentParams,
     admission: ProcessTorrentAdmission,
-    has_read: impl FnOnce(&[WriterLoadedTorrent]) + Send,
+    has_read: impl FnOnce(&BTreeMap<InfoHash, InputVersion>) + Send,
 ) -> Result<WriterPlan, WriterPlanError> {
     let admission = served_admission(materializer, admission);
     validate_supported_params(params, admission)?;
-    let loaded = load_writer_torrents(pool, params).await?;
-    has_read(&loaded);
+    let loaded = load_writer_torrents_observed(pool, params, has_read).await?;
     let scope = Arc::new(match admission {
         ProcessTorrentAdmission::Sole => ResolveScope::sole(),
         _ => ResolveScope::default(),

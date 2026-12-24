@@ -264,26 +264,32 @@ impl State {
         }
     }
 
-    action reads(self, w: Worker) -> State {
-        self.claims(w, false)
+    fn free_jobs(self, w: Worker) -> Set<Job> {
+        if w in self.claimed.keys() {
+            {}
+        } else {
+            self.jobs.keys() - {self.claimed[v] for v in self.claimed.keys()}
+        }
     }
 
+    action reads(self, w: Worker) -> State {
+        let job = one_of(self.free_jobs(w));
+        self.has_read(w, job, false)
+    }
+
+    // The time for the job will be up before TMDB answers. It is asked about some torrent: one that
+    // is there and not banned.
     action reads_and_is_slow(self, w: Worker) -> State {
+        let job = one_of(self.free_jobs(w));
         require self.timeouts < TIMEOUTS;
-        let s = self.claims(w, true);
-        // It asks TMDB about none of the torrents that are gone or banned.
-        require {t for t in s.work[w].read.keys() if s.work[w].read[t] != Banned} != {};
+        require {t for t in job.torrents - self.gone if self.kind[t] != Banned} != {};
         Self {
-            ..s,
+            ..self.has_read(w, job, true),
             timeouts: self.timeouts + 1,
         }
     }
 
-    action claims(self, w: Worker, slow: Bool) -> State {
-        require !(w in self.claimed.keys());
-        let free = self.jobs.keys() - {self.claimed[v] for v in self.claimed.keys()};
-        require free != {};
-        let job = one_of(free);
+    fn has_read(self, w: Worker, job: Job, slow: Bool) -> State {
         let found = job.torrents - self.gone;
         Self {
             ..self,

@@ -320,8 +320,10 @@ impl QueueStore {
     /// [`QueueStore::consume_one`]. The handler's error text is stored verbatim,
     /// so callers own Go's `job failed to process: ` wrapping. A panic is
     /// recorded as a failure, never as an abstention, because the handler may
-    /// already have caused side effects. A failed replacement insert is a
-    /// database error: the claim rolls back with whatever was inserted.
+    /// already have caused side effects.
+    ///
+    /// If a replacement job is refused for good, the job is `failed` with the
+    /// reason, and none of its replacements is queued.
     ///
     /// The claim transaction's statements wait at most 30 s for a lock: a
     /// longer wait is a database error, and the claim rolls back.
@@ -337,7 +339,7 @@ impl QueueStore {
         self.consume_admitted_process_torrent_with(
             ProcessTorrentAdmission::FlagsOff,
             excluded_ids,
-            &(),
+            None,
             handler,
         )
         .await
@@ -349,7 +351,7 @@ impl QueueStore {
         &self,
         admission: ProcessTorrentAdmission,
         excluded_ids: &[String],
-        last_look: &dyn LastLook,
+        last_look: Option<&dyn LastLook>,
         handler: H,
     ) -> Result<AdmittedConsumeOutcome, QueuePgError>
     where
@@ -370,8 +372,13 @@ impl QueueStore {
             JobVerdict::Fail(error) => End::Failed(error),
             JobVerdict::FailNow(error) => End::FailedForGood(error),
             JobVerdict::Split(jobs) => {
-                let (job, children) = ran.split(&jobs).await?;
-                return Ok(AdmittedConsumeOutcome::Split { job, children });
+                let (ended, children) = ran.split(&jobs).await?;
+                return Ok(match ended {
+                    ConsumeOutcome::Processed { job } => {
+                        AdmittedConsumeOutcome::Split { job, children }
+                    }
+                    ended => AdmittedConsumeOutcome::Settled(ended),
+                });
             }
             JobVerdict::Abstain(reason) => {
                 let job = ran.release().await?;

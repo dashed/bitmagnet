@@ -676,14 +676,12 @@ impl PreparedWriteSet {
 }
 
 impl WriteSet {
-    /// The torrents that are kept, and something is written for.
+    /// The torrents that are kept, and something is written for. A row in
+    /// `delete_ids` only makes way for its torrent's new one, so it adds none.
     fn saved_info_hashes(&self) -> Result<BTreeSet<InfoHash>, PersistError> {
-        // A stale row's ID starts with its torrent's hash.
-        let stale = (self.delete_ids.iter()).map(|id| id.split(':').next().unwrap_or(id));
         (self.torrent_contents.iter())
             .map(|row| row.info_hash.as_str())
             .chain(self.add_tags.keys().map(String::as_str))
-            .chain(stale)
             .map(parse_info_hash)
             .collect()
     }
@@ -1255,13 +1253,7 @@ mod tests {
                 add_tags: tags.collect(),
                 ..WriteSet::default()
             };
-            let stale_rows = WriteSet {
-                delete_ids: (named.iter())
-                    .map(|info_hash| crate::infer_id(info_hash, Some("movie"), None, None))
-                    .collect(),
-                ..WriteSet::default()
-            };
-            for write_set in [deletes, tags, stale_rows] {
+            for write_set in [deletes, tags] {
                 let prepared = PreparedWriteSet::new(
                     &write_set,
                     &BTreeMap::new(),

@@ -287,6 +287,10 @@ model. `a_job_that_is_refused` goes straight to the history above, and `looks_ag
 model has a worker that does not look. `a_worker_that_is_stopped_before_it_ends` ends the connection
 that holds the job, after the worker has written and before the job is done.
 
+In `a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run, with all that the
+run knew. The job has no retry left, so only the last look can put back what changed.
+`looks_after_a_timeout` must fail: its model has a worker that does not look then.
+
 ```sh
 export BITMAGNET_PROCESSOR_TEST_DATABASE_URL=...   # migrated, and used by nothing else
 spock test docs/dev/rust-rewrite/spec/stale_results.spock
@@ -819,10 +823,11 @@ longer needed. The model has two limits to keep in mind:
   delete can change, and only before the persist, which never fails. There is one worker and no Go
   beside it.
 - `stale_results.spock` has two torrents, two workers, and at most three jobs from outside, one write
-  by something else, one new source, one failure of TMDB and one crash, not all of them in one model.
-  One model has three torrents. It has no pause before a new job, no priorities and no flags, and each
-  commit is one step. `worker_pg/stale.rs` has the pause, the priority and the flags. Its driver leaves
-  the blocking filter out.
+  by something else, one new source, one failure of TMDB, one timeout and one crash, not all of them
+  in one model. One model has three torrents. It has no pause before a new job, no priorities and no
+  flags, and each commit is one step. A run is out of time only while it asks TMDB. `worker_pg/stale.rs`
+  has the pause, the priority, the flags, a worker that panics, and a job that ends before it has read
+  anything. The driver leaves the blocking filter out.
 - `delete_jobs.spock` has three torrents and one job at a time. A write and a flush are one step each,
   so it can't see what another writer commits while one of them runs. `worker_pg` has tests for that:
   `a_flush_looks_at_what_was_committed_while_it_ran` and

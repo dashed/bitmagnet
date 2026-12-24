@@ -240,7 +240,21 @@ longer, as behind `queue_jobs` held `ACCESS EXCLUSIVE`, fails as a database erro
 held. Go's claim sets no lock timeout. The setting ends with the transaction, so
 the handler's own statements, on other connections, are unaffected.
 
-The consumers still differ in what follows such an error. The `process_torrent`
+**What takes a job's place** is inserted in the same transaction, after the job is marked:
+the jobs of a split, and the one that a `LastLook` finds. A `process_torrent` consumer can
+pass a `LastLook`, which sees what others have committed up to then. It is asked each time a
+job leaves the queue, whether its handler has returned, panicked, run out of time or not
+run at all. It is not asked when the job is retried or released. The queue refuses a job if
+an identical one is active, also if a worker is about to end that one, and this is where such a
+change is noticed. For that the transaction is `READ COMMITTED`, whatever the server's default.
+The other queues pass none, and nothing more happens there.
+
+Each statement after the mark has 30 seconds. An error that can pass, by its SQLSTATE class or
+because the connection is lost, rolls the claim back. After any other the job is `failed` and
+says that the jobs that take its place could not be queued, because it would only come back to
+the same error as the first job of each claim. Go has none of this.
+
+The consumers still differ in what follows an error that rolls the claim back. The `process_torrent`
 worker counts it and polls again. `Consumer::run_until` returns it, which ends the
 batch and shadow programs.
 
@@ -252,11 +266,11 @@ may return `JobVerdict::FailNow`, which settles the row `failed` with its
 text whatever retries it has left; the claim's retry increment still applies.
 It may also return `JobVerdict::Split(jobs)`: each job is inserted with
 `insert_job_idempotent`'s statement (`insert_job_idempotent_with_executor`),
-an active-fingerprint conflict accepted, on the claim transaction, which then
-settles the row `processed` (`AdmittedConsumeOutcome::Split`, one receipt per
-job). The inserts and the settle commit together, so a crash between them
-leaves the row to be claimed again and no job behind; a failed insert is a
-database error and rolls the claim back. Go has neither verdict, and no other
+an active-fingerprint conflict accepted, on the claim transaction, which has
+settled the row `processed` just before (`AdmittedConsumeOutcome::Split`, one
+receipt per job). The settle and the inserts commit together, so a crash between
+them leaves the row to be claimed again and no job behind. What a failed insert
+does is said above. Go has neither verdict, and no other
 admission's worker returns them. The processor's Milestone 14 says when the
 worker uses them.
 

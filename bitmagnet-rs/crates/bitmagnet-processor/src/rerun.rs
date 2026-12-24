@@ -21,8 +21,6 @@ use bitmagnet_queue::{
 use futures::future::BoxFuture;
 use sqlx::PgConnection;
 
-use crate::WriterLoadedTorrent;
-
 /// How long a torrent that was put back is left alone. Whoever is writing it is
 /// done by then, so it is not put back time and again meanwhile.
 pub const RERUN_PAUSE: Duration = Duration::from_secs(5);
@@ -70,16 +68,15 @@ struct Run {
 }
 
 impl Rerun {
-    /// The job has read `loaded`, and found none of its other torrents.
-    pub(crate) fn has_read(&self, params: &ProcessTorrentParams, loaded: &[WriterLoadedTorrent]) {
+    /// The job has read `versions`, and found none of its other torrents.
+    pub(crate) fn has_read(
+        &self,
+        params: &ProcessTorrentParams,
+        versions: &BTreeMap<InfoHash, InputVersion>,
+    ) {
         let mut run = self.0.lock().expect("rerun lock");
         run.params = Some(params.clone());
-        run.read = (loaded.iter())
-            .filter_map(|torrent| {
-                let info_hash = torrent.loaded.info_hash.parse().ok()?;
-                Some((info_hash, torrent.input_version.clone()))
-            })
-            .collect();
+        run.read.clone_from(versions);
     }
 
     /// The job has not written these torrents, because they had changed.
@@ -88,9 +85,11 @@ impl Rerun {
         run.put_back.extend(torrents);
     }
 
-    /// How many torrents the job has left for another one.
-    pub(crate) fn again(&self) -> usize {
-        self.0.lock().expect("rerun lock").again
+    /// How many torrents the job has left for another one, or `None` if it has
+    /// not read any, so that nobody can tell.
+    pub(crate) fn again(&self) -> Option<usize> {
+        let run = self.0.lock().expect("rerun lock");
+        run.params.as_ref().map(|_| run.again)
     }
 }
 
@@ -100,8 +99,8 @@ impl LastLook for Rerun {
     /// that failed may have a retry job as well: Go's, which names the workflow
     /// even if the job left it out. It is then classified twice.
     ///
-    /// A job that has not read its torrents leaves nothing: there is nothing to
-    /// compare, and its error says what happened.
+    /// A job that has not read its torrents leaves nothing. Its error says what
+    /// happened, and a job that always ends like that would be replaced for ever.
     fn left_over<'a>(
         &'a self,
         connection: &'a mut PgConnection,

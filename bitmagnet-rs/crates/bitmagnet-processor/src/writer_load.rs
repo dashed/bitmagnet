@@ -99,11 +99,21 @@ pub async fn load_writer_torrents(
     pool: &PgPool,
     params: &ProcessTorrentParams,
 ) -> Result<Vec<WriterLoadedTorrent>, WriterLoadError> {
+    load_writer_torrents_observed(pool, params, |_| {}).await
+}
+
+/// [`load_writer_torrents`], which tells `has_read` the version of each torrent
+/// that it finds before it reads anything else.
+pub(crate) async fn load_writer_torrents_observed(
+    pool: &PgPool,
+    params: &ProcessTorrentParams,
+    has_read: impl FnOnce(&BTreeMap<InfoHash, InputVersion>) + Send,
+) -> Result<Vec<WriterLoadedTorrent>, WriterLoadError> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let result = load_writer_torrents_in(&mut tx, params).await?;
+    let result = load_writer_torrents_in(&mut tx, params, has_read).await?;
     tx.commit().await?;
     Ok(result)
 }
@@ -113,6 +123,7 @@ pub async fn load_writer_torrents(
 pub(crate) async fn load_writer_torrents_in(
     connection: &mut PgConnection,
     params: &ProcessTorrentParams,
+    has_read: impl FnOnce(&BTreeMap<InfoHash, InputVersion>) + Send,
 ) -> Result<Vec<WriterLoadedTorrent>, WriterLoadError> {
     validate_request_cardinality(params.info_hashes.len())?;
 
@@ -126,10 +137,15 @@ pub(crate) async fn load_writer_torrents_in(
     let mut deduplicated_params = params.clone();
     deduplicated_params.info_hashes.clone_from(&info_hashes);
 
+    let hashes: Vec<_> = (info_hashes.iter())
+        .map(|id| InfoHash::new(*id.as_bytes()))
+        .collect();
+    let versions = input_versions(&mut *connection, &hashes).await?;
+    has_read(&versions);
     let mut loaded = load_torrents_in(&mut *connection, &deduplicated_params).await?;
     let hydrated_reusable =
         hydrate_reusable_content_associations(&mut *connection, &mut loaded).await?;
-    let snapshots = load_writer_snapshots_in(&mut *connection, &info_hashes).await?;
+    let snapshots = load_writer_snapshots_in(&mut *connection, &info_hashes, versions).await?;
     associate_loaded_torrents(loaded, snapshots, &hydrated_reusable)
 }
 
@@ -543,6 +559,7 @@ fn validate_content_association_cardinality(
 async fn load_writer_snapshots_in(
     connection: &mut PgConnection,
     info_hashes: &[ProtocolId],
+    versions: BTreeMap<InfoHash, InputVersion>,
 ) -> Result<BTreeMap<String, WriterPersistenceSnapshots>, WriterLoadError> {
     if info_hashes.is_empty() {
         return Ok(BTreeMap::new());
@@ -556,12 +573,7 @@ async fn load_writer_snapshots_in(
         .bind(&requested)
         .fetch_all(&mut *connection)
         .await?;
-    let hashes: Vec<_> = (info_hashes.iter())
-        .map(|id| InfoHash::new(*id.as_bytes()))
-        .collect();
-    let mut versions = input_versions(&mut *connection, &hashes)
-        .await?
-        .into_iter()
+    let mut versions = (versions.into_iter())
         .map(|(info_hash, version)| (info_hash.to_string(), version))
         .collect::<BTreeMap<_, _>>();
     let mut snapshots = BTreeMap::new();

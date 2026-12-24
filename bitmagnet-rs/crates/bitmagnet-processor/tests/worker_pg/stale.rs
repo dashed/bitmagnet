@@ -4,8 +4,11 @@
 //! The rest of the job does not wait for that. `drive-two-rust-workers.sh` has
 //! two workers and many steps; here is one worker, and every kind of change.
 
+use std::time::Instant;
+
 use bitmagnet_blocking::{hold_unchanged, input_versions, Hold};
 use sqlx::PgConnection;
+use tokio::sync::oneshot;
 
 use super::deletes::{changes, half_broken_tmdb, left, seed_before, Change, HASH_DOOMED};
 use super::*;
@@ -179,6 +182,32 @@ async fn touch(connection: &mut PgConnection, info_hashes: &[&str]) {
     }
 }
 
+/// Keeps what this thread logs until the guard is dropped.
+fn captured() -> (Capture, tracing::subscriber::DefaultGuard) {
+    let capture = Capture::default();
+    let sink = capture.clone();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || sink.clone())
+            .finish(),
+    );
+    tracing::callsite::rebuild_interest_cache();
+    (capture, guard)
+}
+
+impl Capture {
+    fn lines_with(&self, part: &str) -> Vec<String> {
+        let text = self.0.lock().expect("capture lock").clone();
+        let text = String::from_utf8(text).expect("text");
+        (text.lines().map(str::trim_start))
+            .filter(|line| line.contains(part))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
 /// The new job asks for what the old one asked for, and says so to whoever
 /// watches the worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -199,16 +228,7 @@ async fn the_new_job_keeps_the_request() {
     let put_back = bitmagnet_processor::register_put_back_metric(&registry).expect("the counter");
     let worker =
         sole_worker(&pool, &FakeTmdb::new(found_answers())).with_put_back_metric(put_back.clone());
-    let capture = Capture::default();
-    let sink = capture.clone();
-    let _logs = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .without_time()
-            .with_writer(move || sink.clone())
-            .finish(),
-    );
-    tracing::callsite::rebuild_interest_cache();
+    let (capture, _logs) = captured();
 
     run_and_change(&worker, &outside, async |hold| {
         touch(hold, &[HASH_FOUND, HASH_UNKNOWN]).await;
@@ -233,15 +253,11 @@ async fn the_new_job_keeps_the_request() {
     assert_eq!(again, [expected]);
 
     assert_eq!(put_back.get(), 2);
-    let text = String::from_utf8(capture.0.lock().expect("capture lock").clone()).expect("text");
-    let lines: Vec<_> = (text.lines().map(str::trim_start))
-        .filter(|line| line.contains("putting them back"))
-        .collect();
     assert_eq!(
-        lines,
+        capture.lines_with("they have to be classified again"),
         [format!(
             "INFO bitmagnet_processor::worker: torrents changed while their process_torrent job \
-             was running; putting them back into the queue job_id={id} torrents=2"
+             was running; they have to be classified again job_id={id} torrents=2"
         )]
     );
 
@@ -253,33 +269,146 @@ async fn the_new_job_keeps_the_request() {
     assert_eq!(put_back.get(), 2);
 }
 
+/// TMDB that takes longer to answer than the job may.
+struct SlowTmdb;
+
+const TOO_LONG: Duration = Duration::from_millis(1_500);
+
+#[async_trait]
+impl Transport for SlowTmdb {
+    async fn execute(&self, _: &Url) -> Result<HttpResponse, String> {
+        tokio::time::sleep(TOO_LONG * 2).await;
+        answer(200, None, "{}")
+    }
+}
+
 /// A run that failed is repeated with all its torrents. Only when the job gives
-/// up, a torrent that changed meanwhile needs a job of its own.
+/// up, a torrent that changed meanwhile needs a job of its own, however the run
+/// has ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn a_job_that_fails_for_good_leaves_what_changed_to_a_new_job() {
     let pool = connect().await;
     let outside = connect().await;
-    seed_tmdb_fixture(&pool).await;
     let down = FakeTmdb::new(vec![("query=", answer(500, None, "{}"))]);
-    let worker = sole_worker(&pool, &down);
-    let id = enqueue_raw_at(&pool, &payload_of(&[HASH_FOUND, HASH_UNKNOWN]), 10).await;
-    for status in ["retry", "retry", "failed"] {
-        make_ready(&pool, &id).await;
-        run_and_change(&worker, &outside, async |hold| {
-            touch(hold, &[HASH_UNKNOWN]).await;
-        })
-        .await;
-        assert_eq!(job_status(&pool, &id).await, status);
-        let again = queued_besides(&pool, &[&id]).await;
-        if status == "retry" {
-            assert_eq!(again, []);
-        } else {
-            assert_eq!(again.len(), 1, "{again:?}");
-            assert_eq!(again[0].torrents(), [HASH_UNKNOWN]);
-            assert_eq!((again[0].status.as_str(), again[0].retries), ("pending", 0));
+    let slow = ProcessTorrentWorkerConfig {
+        job_timeout: TOO_LONG,
+        ..sole_config()
+    };
+    let ways = [
+        ("TMDB request failed", sole_worker(&pool, &down)),
+        (
+            "panicked",
+            tmdb_worker_retrying(&pool, &Arc::new(PanickingTmdb), 1, sole_config(), None),
+        ),
+        (
+            "1.5s timeout",
+            tmdb_worker_retrying(&pool, &Arc::new(SlowTmdb), 1, slow, None),
+        ),
+    ];
+    for (way, worker) in ways {
+        seed_tmdb_fixture(&pool).await;
+        let id = enqueue_raw_at(&pool, &payload_of(&[HASH_FOUND, HASH_UNKNOWN]), 10).await;
+        for status in ["retry", "retry", "failed"] {
+            make_ready(&pool, &id).await;
+            run_and_change(&worker, &outside, async |hold| {
+                touch(hold, &[HASH_UNKNOWN]).await;
+            })
+            .await;
+            let row = job_row(&pool, &id).await;
+            assert_eq!(row.status, status, "{way}");
+            let error = row.error.expect("an error");
+            assert!(error.contains(way), "{way}: {error}");
+            let again = queued_besides(&pool, &[&id]).await;
+            if status == "retry" {
+                assert_eq!(again, [], "{way}");
+            } else {
+                assert_eq!(again.len(), 1, "{way}: {again:?}");
+                assert_eq!(again[0].torrents(), [HASH_UNKNOWN], "{way}");
+                assert_eq!((again[0].status.as_str(), again[0].retries), ("pending", 0));
+            }
         }
     }
+}
+
+/// A job that ends before it has read its torrents can't tell whether one has
+/// changed. It leaves no new job, which would end the same way, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_job_that_has_read_nothing_leaves_nothing() {
+    let pool = connect().await;
+    seed_tmdb_fixture(&pool).await;
+    let worker = sole_worker(&pool, &FakeTmdb::new(found_answers()));
+    let id = enqueue_raw_at(&pool, &payload_of(&[HASH_FOUND]), 10).await;
+    sqlx::query(
+        "UPDATE queue_jobs SET max_retries = 0, \
+         deadline = clock_timestamp() - interval '1 second' WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .expect("let its deadline pass");
+    let (capture, _logs) = captured();
+
+    worker.run_once().await.expect("run the job");
+
+    let row = job_row(&pool, &id).await;
+    assert_eq!(row.status, "failed");
+    let error = row.error.expect("an error");
+    assert_eq!(error, "the job did not complete before its deadline");
+    assert_eq!(queue_job_count(&pool).await, 1);
+    let told = capture.lines_with("before it read its torrents");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].ends_with(&format!("job_id={id}")), "{told:?}");
+}
+
+/// Someone writes a torrent and takes a while to commit. The worker does not ask
+/// TMDB about it again and again meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_busy_torrent_is_left_alone_for_a_while() {
+    let pool = connect().await;
+    let outside = connect().await;
+    let active = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM queue_jobs WHERE status IN ('pending', 'retry')")
+            .fetch_one(&outside)
+            .await
+            .expect("count the active jobs")
+    };
+    let mut asked = Vec::new();
+    for is_busy in [false, true] {
+        seed_tmdb_fixture(&pool).await;
+        let tmdb = FakeTmdb::new(found_answers());
+        let worker = sole_worker(&pool, &tmdb);
+        enqueue_raw_at(&pool, &payload_of(&[HASH_FOUND]), 10).await;
+        let mut hold = outside.begin().await.expect("begin a write");
+        if is_busy {
+            touch(&mut hold, &[HASH_FOUND]).await;
+        }
+        let (stop, stopped) = oneshot::channel::<()>();
+        let run = worker.run_until(async {
+            let _ = stopped.await;
+        });
+        let write = async {
+            if is_busy {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            hold.commit().await.expect("commit the write");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while active().await > 0 {
+                assert!(Instant::now() < deadline, "the torrent does not settle");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            stop.send(()).expect("the worker still runs");
+        };
+        tokio::join!(run, write);
+        assert_eq!(left(HASH_FOUND).await.associations, 1);
+        assert_eq!(queue_job_count(&pool).await, 1 + i64::from(is_busy));
+        asked.push(tmdb.count("query="));
+    }
+    // One run while the torrent is written, and one after the pause.
+    assert!(asked[0] > 0);
+    assert_eq!(asked[1], 2 * asked[0]);
 }
 
 /// A torrent that comes after the job has looked for it needs a job too: its

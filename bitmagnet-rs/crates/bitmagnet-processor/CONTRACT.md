@@ -2007,6 +2007,7 @@ others are saved as usual:
 - It is inserted in the transaction that settles the old one. If that fails, the old job runs
   again as a whole.
 - It is due after `RERUN_PAUSE`, 5 seconds, so that whoever is writing the torrent is done.
+  Without the pause, the worker would claim it again at once and ask TMDB time and again.
 - That is no failure. It uses up no retry, and the new job starts with all of its own.
 - If an identical job is already waiting, that one does the work.
 
@@ -2025,7 +2026,18 @@ once more, after it has marked the job, in a statement of its own (`LastLook` in
 
 The look covers every torrent that the job named: saved, deleted, failed, missing at first,
 or nothing to do. One that is gone needs nothing. It happens at every way out of the queue:
-`processed`, a split, and `failed` for good. A job that is retried reads everything anew.
+`processed`, a split, and `failed` for good, also if the handler panicked or its time was up. So
+the versions are the first thing that a job reads, and they are kept outside the handler. A
+job that is retried reads everything anew.
+
+If the look or the insert fails, one of two things happens:
+
+- **The error can pass** (a lost connection, a deadlock, a lock or statement timeout, a
+  server that stops or is full): the claim rolls back, and the job stays as it was. Each
+  statement after the mark has 30 seconds, because the job's own timeout is over by then.
+- **It would be the same the next time:** the job is `failed` and names the error. If it
+  stayed, it would be the first job of each claim, and nothing else would be done. The same
+  goes for the jobs of a split.
 
 The look compares the torrent's row and its hint, not its associations, because the job has
 just written those. If another worker wrote them last, it read the torrent as it is, or its own
@@ -2055,6 +2067,10 @@ steady rise means that something writes the same torrents all the time.
 
 **Limits.**
 
+- A job that fails for good before it has read its torrents puts nothing back, because it
+  can't tell what changed. That is a job past its deadline, one whose first query fails each
+  time, or one whose payload is refused. A new job in its place could end the same way for
+  ever. It stays visible as `failed`, and the worker logs a warning.
 - Go neither compares nor looks. While Go runs the same queue, a torrent can still end with
   two rows, or with the older one.
 - A change of the torrent's files alone does not count, unless its row is written as well.

@@ -51,6 +51,8 @@ const TORRENTS: [(&str, &str); 2] = [("a", "Synthetic Story"), ("b", "Unknown Pi
 const HINTS: [(&str, &str); 2] = [("Movie", "movie"), ("Show", "tv_show")];
 /// The classifier deletes a torrent for this in its name.
 const BANNED: &str = "paedo";
+/// How long a job may take in a run that is to be too slow. TMDB does not answer it.
+const SLOW_JOB_TIMEOUT: Duration = Duration::from_millis(1_500);
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 fn main() -> Result<()> {
@@ -178,19 +180,29 @@ async fn stop_at_asking(pool: &PgPool) -> Result<(), sqlx::Error> {
         .map(drop)
 }
 
-/// TMDB and the local search know nothing. TMDB fails for some titles.
+/// TMDB and the local search know nothing.
 struct Tmdb {
     pool: PgPool,
-    fails: Arc<Mutex<BTreeSet<&'static str>>>,
+    failures: Arc<Mutex<Failures>>,
+}
+
+/// What TMDB fails to answer.
+#[derive(Default)]
+struct Failures {
+    titles: BTreeSet<&'static str>,
+    /// The worker has given up the run, and what is left of it is to end.
+    all: bool,
 }
 
 impl Tmdb {
     async fn answer<T: Default>(&self, query: &str) -> Result<T, ResolveError> {
-        stop_at_asking(&self.pool)
-            .await
-            .map_err(|error| ResolveError::Tmdb(error.to_string()))?;
-        let fails = self.fails.lock().expect("the titles");
-        if fails.iter().any(|title| query.contains(title)) {
+        if !self.failures.lock().expect("the failures").all {
+            stop_at_asking(&self.pool)
+                .await
+                .map_err(|error| ResolveError::Tmdb(error.to_string()))?;
+        }
+        let failures = self.failures.lock().expect("the failures");
+        if failures.all || failures.titles.iter().any(|title| query.contains(title)) {
             return Err(ResolveError::Tmdb("operation timed out".to_owned()));
         }
         Ok(T::default())
@@ -279,8 +291,11 @@ struct Side {
     name: &'static str,
     /// The first key of its locks.
     key: i32,
+    pool: PgPool,
     worker: Arc<ProcessTorrentWorker>,
-    fails: Arc<Mutex<BTreeSet<&'static str>>>,
+    failures: Arc<Mutex<Failures>>,
+    /// What TMDB fails in the run that the worker has now, if it is too slow.
+    slow: Option<Arc<Mutex<Failures>>>,
     poll: Option<JoinHandle<Result<AdmittedConsumeOutcome, String>>>,
     has: Option<Job>,
 }
@@ -292,31 +307,42 @@ impl Side {
             .max_connections(4)
             .connect_with(options.clone().application_name(&format!("drive-{name}")))
             .await?;
-        let fails = Arc::default();
-        let worker = ProcessTorrentWorker::new(
-            QueueStore::new(pool.clone()),
-            Materializer::from_core_with_resolver(
-                Arc::new(Tmdb {
-                    pool: pool.clone(),
-                    fails: Arc::clone(&fails),
-                }),
-                tokio::runtime::Handle::current(),
-            )?,
-            Arc::new(NoFilter(pool)),
-            ProcessTorrentWorkerConfig {
-                sole: true,
-                ..ProcessTorrentWorkerConfig::default()
-            },
-        );
+        let (worker, failures) = worker(&pool, ProcessTorrentWorkerConfig::default().job_timeout)?;
         Ok(Self {
             name,
             key: i32::try_from(index)? + 1,
-            worker: Arc::new(worker),
-            fails,
+            pool,
+            worker,
+            failures,
+            slow: None,
             poll: None,
             has: None,
         })
     }
+}
+
+fn worker(
+    pool: &PgPool,
+    job_timeout: Duration,
+) -> Result<(Arc<ProcessTorrentWorker>, Arc<Mutex<Failures>>)> {
+    let failures = Arc::default();
+    let worker = ProcessTorrentWorker::new(
+        QueueStore::new(pool.clone()),
+        Materializer::from_core_with_resolver(
+            Arc::new(Tmdb {
+                pool: pool.clone(),
+                failures: Arc::clone(&failures),
+            }),
+            tokio::runtime::Handle::current(),
+        )?,
+        Arc::new(NoFilter(pool.clone())),
+        ProcessTorrentWorkerConfig {
+            sole: true,
+            job_timeout,
+            ..ProcessTorrentWorkerConfig::default()
+        },
+    );
+    Ok((Arc::new(worker), failures))
 }
 
 struct Drive {
@@ -339,7 +365,14 @@ struct Drive {
 }
 
 /// What the model counts.
-const COUNTS: [&str; 5] = ["asked", "touches", "sources_added", "failures", "crashes"];
+const COUNTS: [&str; 6] = [
+    "asked",
+    "touches",
+    "sources_added",
+    "failures",
+    "crashes",
+    "timeouts",
+];
 
 impl Drive {
     /// `variant` is the model's MAX_RETRIES, and perhaps `busy`.
@@ -385,6 +418,9 @@ impl Drive {
             execute(&mut source, "ROLLBACK").await?;
         }
         for index in 0..self.sides.len() {
+            if self.sides[index].slow.is_some() {
+                self.runs_out_of_time(index).await?;
+            }
             while let Some(step) = self.stopped(index).await? {
                 self.pass(index, step).await?;
             }
@@ -456,7 +492,15 @@ impl Drive {
                 None
             }
             "reads" => {
-                self.reads(worker()?).await?;
+                self.reads(worker()?, false).await?;
+                None
+            }
+            "reads_and_is_slow" => {
+                self.reads(worker()?, true).await?;
+                Some("timeouts")
+            }
+            "runs_out_of_time" => {
+                self.runs_out_of_time(worker()?).await?;
                 None
             }
             "compares" => {
@@ -580,24 +624,37 @@ impl Drive {
         Ok(())
     }
 
-    /// Lets the worker claim whatever job comes first, and read its torrents.
-    async fn reads(&mut self, index: usize) -> Result<()> {
+    /// Lets the worker claim whatever job comes first, and read its torrents. In a
+    /// slow run it has to ask TMDB about one of them.
+    async fn reads(&mut self, index: usize, is_slow: bool) -> Result<()> {
         // In any order. A job that a worker has is locked.
         sqlx::query(
             "UPDATE queue_jobs SET max_retries = $1, \
-             run_after = clock_timestamp() - (1 + random()) * interval '1 minute' \
+             run_after = clock_timestamp() - (1 + random()) * interval '1 minute' + \
+               CASE WHEN $2 AND NOT EXISTS ( \
+                 SELECT FROM torrents WHERE name NOT LIKE '%' || $3 || '%' \
+                 AND payload -> 'InfoHashes' ? encode(info_hash, 'hex')) \
+               THEN interval '1 day' ELSE interval '0' END \
              WHERE id IN (SELECT id FROM queue_jobs WHERE status IN ('pending', 'retry') \
                           FOR UPDATE SKIP LOCKED)",
         )
         .bind(self.max_retries)
+        .bind(is_slow)
+        .bind(BANNED)
         .execute(&self.pool)
         .await?;
         let free = self.free_jobs().await?;
         let side = &mut self.sides[index];
         ensure!(side.poll.is_none(), "{} has a job", side.name);
-        side.fails.lock().expect("the titles").clear();
+        side.failures.lock().expect("the failures").titles.clear();
         gate(&mut self.gates, "lock", side.key, Step::Asking).await?;
-        let worker = Arc::clone(&side.worker);
+        let worker = if is_slow {
+            let (worker, failures) = worker(&side.pool, SLOW_JOB_TIMEOUT)?;
+            side.slow = Some(failures);
+            worker
+        } else {
+            Arc::clone(&side.worker)
+        };
         side.poll = Some(tokio::spawn(async move {
             worker.run_once().await.map_err(|error| error.to_string())
         }));
@@ -622,6 +679,25 @@ impl Drive {
         Ok(())
     }
 
+    /// Waits until the worker has given up the run, and ends what is left of it.
+    async fn runs_out_of_time(&mut self, index: usize) -> Result<()> {
+        let reached = self.run_to_a_stop(index, Some(Step::Asking)).await?;
+        ensure!(
+            reached == Some(Step::AllFailed),
+            "the worker is at {reached:?}, and its time is up"
+        );
+        let side = &mut self.sides[index];
+        let failures = side.slow.take().context("a slow run")?;
+        failures.lock().expect("the failures").all = true;
+        gate(&mut self.gates, "unlock", side.key, Step::Asking).await?;
+        let deadline = Instant::now() + TIMEOUT;
+        while self.waits_at(index).await?.contains(&Step::Asking) {
+            ensure!(Instant::now() < deadline, "a request to TMDB does not end");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
+    }
+
     async fn compares(&mut self, index: usize, failed: &BTreeSet<&'static str>) -> Result<()> {
         let side = &self.sides[index];
         if self.is_busy {
@@ -638,7 +714,8 @@ impl Drive {
         let titles = TORRENTS
             .into_iter()
             .filter(|(name, _)| failed.contains(name));
-        *side.fails.lock().expect("the titles") = titles.map(|(_, title)| title).collect();
+        side.failures.lock().expect("the failures").titles =
+            titles.map(|(_, title)| title).collect();
         self.pass_from(index, &[Step::Asking]).await
     }
 
@@ -718,13 +795,21 @@ impl Drive {
         }
     }
 
+    /// Where the worker is stopped. If it has given up a run, that one can still
+    /// wait for TMDB.
     async fn stopped(&self, index: usize) -> Result<Option<Step>> {
-        let step: Option<i32> = sqlx::query_scalar(waiting("objid::int"))
+        let steps = self.waits_at(index).await?;
+        Ok(steps.into_iter().max_by_key(|step| *step as i32))
+    }
+
+    async fn waits_at(&self, index: usize) -> Result<Vec<Step>> {
+        let steps: Vec<i32> = sqlx::query_scalar(waiting("objid::int"))
             .bind(self.sides[index].key)
-            .fetch_optional(&self.pool)
+            .fetch_all(&self.pool)
             .await?;
         let at = |step| STEPS.into_iter().find(|at| *at as i32 == step);
-        step.map(|step| at(step).context("a step")).transpose()
+        let steps = steps.into_iter().map(|step| at(step).context("a step"));
+        steps.collect()
     }
 
     /// The jobs that no worker has, by ID.
@@ -802,7 +887,12 @@ impl Drive {
         for (index, side) in self.sides.iter().enumerate() {
             if let Some(job) = &side.has {
                 claimed.push(json!([side.name, job.json()]));
-                let step = self.stopped(index).await?.context("a step")?;
+                // Nobody can tell when the time is up, and nothing comes of it before the
+                // next stop.
+                let step = match side.slow {
+                    Some(_) => Step::Asking,
+                    None => self.stopped(index).await?.context("a step")?,
+                };
                 steps.push(json!([side.name, format!("{step:?}")]));
             }
         }

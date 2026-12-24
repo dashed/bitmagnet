@@ -572,17 +572,22 @@ impl ProcessTorrentWorker {
         let claimed = OnceLock::new();
         let outcome = self
             .store
-            .consume_admitted_process_torrent_with(admission, &excluded, &notes.rerun, |job| {
-                let _ = claimed.set(Instant::now());
-                self.liveness.arm_job(&job.id, self.config.job_timeout);
-                tracing::info!(
-                    job_id = %job.id,
-                    priority = job.priority,
-                    retries = job.retries,
-                    "claimed process_torrent job"
-                );
-                self.handle(job, admission, &notes)
-            })
+            .consume_admitted_process_torrent_with(
+                admission,
+                &excluded,
+                Some(&notes.rerun),
+                |job| {
+                    let _ = claimed.set(Instant::now());
+                    self.liveness.arm_job(&job.id, self.config.job_timeout);
+                    tracing::info!(
+                        job_id = %job.id,
+                        priority = job.priority,
+                        retries = job.retries,
+                        "claimed process_torrent job"
+                    );
+                    self.handle(job, admission, &notes)
+                },
+            )
             .await;
         let sleep = match &outcome {
             Ok(outcome) => {
@@ -854,7 +859,7 @@ impl ProcessTorrentWorker {
             }
         };
         let pool = self.store.pool();
-        let has_read = |loaded: &[_]| notes.rerun.has_read(&params, loaded);
+        let has_read = |versions: &_| notes.rerun.has_read(&params, versions);
         let plan = if self.materializer.is_live() {
             load_live_writer_plan(pool, &self.materializer, &params, admission, has_read).await
         } else {
@@ -1090,12 +1095,21 @@ impl ProcessTorrentWorker {
 
     /// Count and log the `torrents` that the job has left for another one. A
     /// torrent that is written all the time, and so never settles, shows here.
-    fn observe_rerun(&self, outcome: &AdmittedConsumeOutcome, torrents: usize) {
+    fn observe_rerun(&self, outcome: &AdmittedConsumeOutcome, torrents: Option<usize>) {
         let (AdmittedConsumeOutcome::Settled(
             ConsumeOutcome::Processed { job } | ConsumeOutcome::Failed { job, .. },
         )
         | AdmittedConsumeOutcome::Split { job, .. }) = outcome
         else {
+            return;
+        };
+        let Some(torrents) = torrents else {
+            if let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, .. }) = outcome {
+                tracing::warn!(
+                    job_id = %job.id,
+                    "a process_torrent job has failed for good before it read its torrents; if one of them has changed meanwhile, no other job classifies it"
+                );
+            }
             return;
         };
         if torrents == 0 {
@@ -1104,7 +1118,7 @@ impl ProcessTorrentWorker {
         tracing::info!(
             job_id = %job.id,
             torrents,
-            "torrents changed while their process_torrent job was running; putting them back into the queue"
+            "torrents changed while their process_torrent job was running; they have to be classified again"
         );
         if let Some(put_back) = &self.put_back {
             put_back.inc_by(u64::try_from(torrents).unwrap_or(u64::MAX));

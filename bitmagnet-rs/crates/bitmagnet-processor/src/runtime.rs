@@ -105,7 +105,7 @@ impl ShadowRuntime {
             .execute(&mut *tx)
             .await?;
         validate_causal_source_in(&mut tx, &envelope, &params).await?;
-        let loaded = load_writer_torrents_in(&mut tx, &params).await?;
+        let loaded = load_writer_torrents_in(&mut tx, &params, |_| {}).await?;
         let writer_plan = compose_writer_plan(&self.materializer, &params, &loaded)?;
         let info_hashes = unique_hashes(&params.info_hashes);
         let live = read_live_snapshot_in(&mut tx, &info_hashes).await?;

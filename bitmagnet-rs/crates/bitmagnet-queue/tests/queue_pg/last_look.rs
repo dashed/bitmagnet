@@ -135,7 +135,7 @@ async fn an_identical_job_waits_for_the_one_that_is_being_settled() {
         let run = store.consume_admitted_process_torrent_with(
             ProcessTorrentAdmission::Sole,
             &[],
-            &look,
+            Some(&look),
             handler,
         );
         let insert = async {
@@ -255,7 +255,7 @@ async fn every_way_out_of_the_queue_has_a_last_look() {
             .consume_admitted_process_torrent_with(
                 ProcessTorrentAdmission::Sole,
                 &[],
-                &look,
+                Some(&look),
                 |_| async {
                     seed_torrent(&pool, "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3").await;
                     verdict
@@ -290,5 +290,129 @@ async fn every_way_out_of_the_queue_has_a_last_look() {
         .await
         .expect("read what waits");
         assert_eq!(fingerprints, waiting, "{name}");
+    }
+}
+
+/// Refuses each insert into the queue with this SQLSTATE.
+async fn refuse_inserts(pool: &PgPool, code: &str) {
+    let sql = format!(
+        "CREATE FUNCTION refuse_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           RAISE EXCEPTION 'a limit of %', current_setting('statement_timeout') \
+             USING ERRCODE = '{code}'; END $$; \
+         CREATE TRIGGER refuse_insert BEFORE INSERT ON queue_jobs \
+         FOR EACH ROW EXECUTE FUNCTION refuse_insert()"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await
+        .expect("refuse the inserts");
+}
+
+async fn allow_inserts(pool: &PgPool) {
+    sqlx::raw_sql("DROP FUNCTION IF EXISTS refuse_insert CASCADE")
+        .execute(pool)
+        .await
+        .expect("allow the inserts");
+}
+
+/// Leaves a job that no table takes.
+#[derive(Debug)]
+struct Invalid;
+
+impl LastLook for Invalid {
+    fn left_over<'a>(
+        &'a self,
+        _connection: &'a mut PgConnection,
+        _job: &'a DequeuedJob,
+    ) -> BoxFuture<'a, Result<Option<QueueJob>, QueuePgError>> {
+        Box::pin(async {
+            Ok(Some(QueueJob {
+                max_retries: u32::MAX,
+                ..job(PAYLOAD)
+            }))
+        })
+    }
+}
+
+/// If nothing can take a job's place, the job is `failed` and says why. It is not
+/// the first job of each claim from then on. After an error that can pass, it
+/// stays as it was. Each statement after the mark has a limit of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_job_whose_successor_is_refused_does_not_block_the_queue() {
+    const REASON: &str = "the jobs that take its place could not be queued: ";
+    let pool = connect().await;
+    let store = QueueStore::new(pool.clone());
+    allow_inserts(&pool).await;
+    let other = r#"{"InfoHashes":["b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"]}"#;
+    let verdicts = [
+        (JobVerdict::Complete, ""),
+        (JobVerdict::Split(vec![job(other)]), ""),
+        (JobVerdict::FailNow("synthetic".to_owned()), "synthetic; "),
+    ];
+    // A lost connection, a deadlock, a lock timeout and a statement timeout can pass.
+    let codes = [
+        (Some("P0001"), false),
+        (Some("23514"), false),
+        (Some("42501"), false),
+        (Some("08006"), true),
+        (Some("40P01"), true),
+        (Some("55P03"), true),
+        (Some("57014"), true),
+        (None, false),
+    ];
+    for (code, may_pass) in codes {
+        for (verdict, before) in &verdicts {
+            let name = format!("{verdict:?} with {code:?}");
+            let id = only_job(&pool, &store, None).await;
+            let (watching, invalid) = (Watching::default(), Invalid);
+            let look: &dyn LastLook = if code.is_some() { &watching } else { &invalid };
+            if let Some(code) = code {
+                refuse_inserts(&pool, code).await;
+            }
+            let ran = store
+                .consume_admitted_process_torrent_with(
+                    ProcessTorrentAdmission::Sole,
+                    &[],
+                    Some(look),
+                    |_| async { verdict.clone() },
+                )
+                .await;
+            allow_inserts(&pool).await;
+
+            let row = sqlx::query(
+                "SELECT status::text AS status, retries, error, \
+                 (SELECT count(*) FROM queue_jobs) AS jobs FROM queue_jobs WHERE id = $1",
+            )
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the job");
+            let error: Option<String> = row.get("error");
+            assert_eq!(row.get::<i64, _>("jobs"), 1, "{name}");
+            assert_eq!(row.get::<i32, _>("retries"), 0, "{name}");
+            if may_pass {
+                let ran = ran.expect_err("the claim rolls back").to_string();
+                assert!(ran.contains("a limit of 30s"), "{name}: {ran}");
+                assert_eq!(row.get::<&str, _>("status"), "pending", "{name}");
+                assert_eq!(error, None, "{name}");
+                continue;
+            }
+            let Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { error: told, .. })) =
+                ran
+            else {
+                panic!("{name}: {ran:?}");
+            };
+            assert_eq!(row.get::<&str, _>("status"), "failed", "{name}");
+            assert_eq!(error.as_ref(), Some(&told), "{name}");
+            let why = told.strip_prefix(&format!("{before}{REASON}"));
+            let why = why.unwrap_or_else(|| panic!("{name}: {told}"));
+            let expected = if code.is_some() {
+                "a limit of 30s"
+            } else {
+                "max_retries"
+            };
+            assert!(why.contains(expected), "{name}: {told}");
+        }
     }
 }
