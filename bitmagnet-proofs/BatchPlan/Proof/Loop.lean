@@ -1,48 +1,11 @@
 module
+public import BatchPlan.Spec
 public import Bitmagnet.Queue.BatchPlanner
-/-! The loops around a chunk, and that the planner of `bitmagnet-lean` does the same as they do. -/
+/-! The loops of `Spec.lean` come to an end, and the planner of `bitmagnet-lean` does the same as they do. -/
 
 @[expose] public section
 
 namespace Bitmagnet.Queue.BatchPlan
-
-/-- What the database answers when it is asked for the page after a torrent. The questions of a batch are
-counted, because a table can change. Nothing is assumed about the answers here. -/
-abbrev Answers := Nat → InfoHash → List InfoHash
-
-inductive Unfinished where
-  | refused
-  /-- There was still a page or a chunk to come after the given number of them. -/
-  | wantsMore
-  deriving DecidableEq
-
-/-- Gives a chunk one page after the other for as long as it wants one, but at most `pages`. -/
-def Chunk.fill (ask : Answers) : (pages asked : Nat) → Chunk → Except Unfinished (List Plan × Nat × Chunk)
-  | 0, asked, c => if c.wantsAPage then .error .wantsMore else .ok ([], asked, c)
-  | pages + 1, asked, c =>
-    if c.wantsAPage then
-      match c.page (ask asked c.after) with
-      | none => .error .refused
-      | some (plan, next) =>
-        match next.fill ask pages (asked + 1) with
-        | .error why => .error why
-        | .ok (plans, last) => .ok (plan.toList ++ plans, last)
-    else .ok ([], asked, c)
-
-/-- No chunk takes more pages than this, whatever the database answers. -/
-def Request.pages (r : Request) : Nat := max 1 r.chunkSize.toNat
-
-/-- A chunk after the other, each from the last torrent of the one before it. -/
-def batch (ask : Answers) : (chunks asked : Nat) → Request → Except Unfinished (List (List Plan))
-  | 0, _, _ => .error .wantsMore
-  | chunks + 1, asked, r =>
-    match (Chunk.new r).fill ask r.pages asked with
-    | .error why => .error why
-    | .ok (plans, asked, last) =>
-      if last.ended then .ok [plans]
-      else match batch ask chunks asked { r with after := last.after } with
-        | .error why => .error why
-        | .ok rest => .ok (plans :: rest)
 
 /-! ## Progress -/
 
@@ -195,6 +158,56 @@ theorem fill_plannerOf (db : Database) {m : BatchMessage} (pages asked : Nat) (j
         | ok last => simp only [List.map_append, List.append_assoc]
       · simp at added
 
+/-- Some message that asks for this. -/
+def messageOf (r : Request) : BatchMessage where
+  infoHashGreaterThan := r.after
+  batchSize := r.pageSize
+  chunkSize := r.chunkSize
+  classifierFlags := if r.apisDisabled then some [("apis_enabled", .bool false)] else none
+
+theorem requestOf_messageOf (r : Request) : requestOf (messageOf r) = r := by
+  obtain ⟨after, pageSize, chunkSize, apis⟩ := r
+  cases apis <;> rfl
+
+theorem Chunk.page_takes_iff (c : Chunk) (page : List InfoHash) :
+    (c.page page).isSome = true ↔
+      (0 < c.request.pageSize.toNat → page.length ≤ c.request.pageSize.toNat) ∧
+      (c.after :: page).Pairwise (· < ·) := by
+  have same : (plannerOf (messageOf c.request) [] c).chunk = c :=
+    chunk_plannerOf (requestOf_messageOf _).symm
+  have size : (messageOf c.request).batchSize = c.request.pageSize := rfl
+  have takes := addPage_takes_iff (plannerOf (messageOf c.request) [] c) page
+  simp only [plannerOf, true_and, size] at takes
+  rw [← takes]
+  change _ ↔ ((plannerOf (messageOf c.request) [] c).addPage page).1 = _
+  unfold Planner.addPage
+  rw [ite_eq_right (by simp [plannerOf]), same]
+  cases c.page page <;> simp
+
+/-- What a page that is taken changes. -/
+theorem Chunk.page_gives {c next : Chunk} {hashes : List InfoHash} {plan : Option Plan}
+    (taken : c.page hashes = some (plan, next)) :
+    next.request = c.request ∧
+    next.after = (c.after :: hashes).getLast (List.cons_ne_nil _ _) ∧
+    (next.ended = true ↔
+      c.ended = true ∨ hashes = [] ∨ hashes.length < c.request.pageSize.toNat) ∧
+    plan = if hashes = [] then none else
+      some { hashes, priority := if c.request.apisDisabled then 4 else 10 } := by
+  unfold Chunk.page at taken
+  split at taken
+  · rename_i empty
+    simp only [Option.some.injEq, Prod.mk.injEq] at taken
+    obtain ⟨rfl, rfl⟩ := taken
+    simp [empty]
+  rename_i some_
+  split at taken
+  · simp at taken
+  split at taken
+  · simp at taken
+  · simp only [Option.some.injEq, Prod.mk.injEq] at taken
+    obtain ⟨rfl, rfl⟩ := taken
+    simp [some_, List.getLast_cons some_]
+
 /-- The plan that `finalize` makes. -/
 def planOf (m : BatchMessage) (plans : List Plan) (last : Chunk) : Queue.Plan where
   jobs := plans.map (jobFor m) ++
@@ -232,17 +245,6 @@ theorem infoHashes_planOf (m : BatchMessage) (plans : List Plan) (last : Chunk) 
   simp only [planOf, infoHashes, List.flatMap_append] at torrents ⊢
   rw [torrents]
   cases last.ended <;> simp [Job.infoHashes, batchJob]
-
-/-- Some message that asks for this. -/
-def messageOf (r : Request) : BatchMessage where
-  infoHashGreaterThan := r.after
-  batchSize := r.pageSize
-  chunkSize := r.chunkSize
-  classifierFlags := if r.apisDisabled then some [("apis_enabled", .bool false)] else none
-
-theorem requestOf_messageOf (r : Request) : requestOf (messageOf r) = r := by
-  obtain ⟨after, pageSize, chunkSize, apis⟩ := r
-  cases apis <;> rfl
 
 /-- A database that looks at nothing but the torrent. -/
 def databaseOf (ask : Answers) : Database := fun asked selection => ask asked selection.afterExclusive

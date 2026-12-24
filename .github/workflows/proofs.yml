@@ -46,7 +46,8 @@ jobs:
           }
           crates="$(awk '!/^#/ && NF { print "bitmagnet-rs/crates/" $1 }' bitmagnet-proofs/crates.txt)"
           if git diff --quiet "$base" HEAD -- $crates bitmagnet-rs/Cargo.toml bitmagnet-proofs \
-            bitmagnet-lean/Theorems.lean docs/dev/rust-rewrite/spec/campaigns.py \
+            bitmagnet-lean/Theorems.lean bitmagnet-lean/Bitmagnet bitmagnet-lean/lakefile.toml \
+            docs/dev/rust-rewrite/spec/campaigns.py \
             .github/workflows/proofs.yml && [ "$(lines "$base")" = "$(lines HEAD)" ]; then
             echo "Nothing that the proofs are about has changed."
           else
