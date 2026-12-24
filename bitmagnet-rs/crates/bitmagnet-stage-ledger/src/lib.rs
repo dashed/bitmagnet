@@ -30,7 +30,7 @@
 //! ```compile_fail,E0451
 //! # use bitmagnet_stage_ledger::{Ending, Entry, Ledger};
 //! # let mut ledger = Ledger::new(core::num::NonZeroU64::MIN);
-//! ledger.end(Entry { items: 1, waiting: 0, acting: 0 }, Ending::Worked);
+//! ledger.end(Entry { items: 1, waiting: 0, acts: false }, Ending::Worked);
 //! ```
 //!
 //! After every step, for any number of items and in any order:
@@ -106,9 +106,11 @@ pub struct Ledger {
 #[derive(Debug)]
 #[must_use]
 pub struct Entry {
+    /// Those that are not done yet.
     items: u64,
     waiting: u64,
-    acting: u64,
+    /// A side effect about all of them runs.
+    acts: bool,
 }
 
 /// Whether the next stage took a result.
@@ -174,7 +176,7 @@ impl Ledger {
         Some(Entry {
             items,
             waiting: 0,
-            acting: 0,
+            acts: false,
         })
     }
 
@@ -198,24 +200,35 @@ impl Ledger {
         }
     }
 
+    /// The batch is through with so many of its items, and the others stay at work. It
+    /// is never through with more than it has.
+    pub fn done(&mut self, entry: &mut Entry, items: u64) {
+        let items = if items < entry.items {
+            items
+        } else {
+            entry.items
+        };
+        entry.items -= items;
+        self.counts.at_work -= items;
+        self.counts.worked += items;
+    }
+
     /// The work on a batch has ended, and its place is free. The results that still
     /// wait are dropped with it.
     ///
-    /// A side effect that still runs is dropped too. What it is about is `unsure`,
-    /// whatever `how` says, unless the batch panicked. The batch was through with its
-    /// other items.
+    /// A side effect that still runs is dropped too. The items are `unsure` then,
+    /// whatever `how` says, unless the batch panicked.
     pub fn end(&mut self, entry: Entry, how: Ending) {
         self.batches -= 1;
         self.counts.at_work -= entry.items;
         self.counts.waiting -= entry.waiting;
         self.counts.results_dropped += entry.waiting;
-        let is_unsure = entry.acting > 0;
         match how {
             Ending::Panicked => self.counts.failed += entry.items,
-            _ if is_unsure => {
-                self.counts.acts_dropped += 1;
-                self.counts.unsure += entry.acting;
-                self.counts.worked += entry.items - entry.acting;
+            _ if entry.acts => {
+                self.counts.unsure += entry.items;
+                // One without items was about nothing.
+                self.counts.acts_dropped += if entry.items > 0 { 1 } else { 0 };
             }
             Ending::Worked => self.counts.worked += entry.items,
             Ending::GaveUp => self.counts.gave_up += entry.items,
@@ -233,18 +246,14 @@ impl Ledger {
 }
 
 impl Entry {
-    /// A side effect about so many of the items begins. There is no more to do for the
-    /// others. It is never about more items than the batch has.
-    pub fn act(&mut self, items: u64) {
-        self.acting = if items < self.items {
-            items
-        } else {
-            self.items
-        };
+    /// A side effect about all items that are left begins. The others have to be
+    /// [`Ledger::done`] before.
+    pub fn act(&mut self) {
+        self.acts = true;
     }
 
     /// The side effect has ended.
     pub fn has_acted(&mut self) {
-        self.acting = 0;
+        self.acts = false;
     }
 }

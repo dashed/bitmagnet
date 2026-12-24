@@ -79,7 +79,11 @@ impl Stage {
                 self.ledger.hand_on(entry, how);
                 return before > 0;
             }
-            "act" => entry.act(args[1].as_u64().expect("a number of hashes")),
+            "done" => {
+                let items = args[1].as_u64().expect("a number of hashes");
+                self.ledger.done(entry, items);
+            }
+            "act" => entry.act(),
             "has_acted" => entry.has_acted(),
             "end" => {
                 let entry = self.batches.remove(&name).expect("it is there");
@@ -102,9 +106,9 @@ impl Stage {
 
     /// The state of the model, in its words.
     fn state(&self) -> Value {
-        let each = |number: fn(&Entry) -> u64| {
+        let each = |none: Value, value: fn(&Entry) -> Value| {
             ["A", "B"]
-                .map(|name| json!([name, self.batches.get(name).map_or(0, number)]))
+                .map(|name| json!([name, self.batches.get(name).map_or(none.clone(), value)]))
                 .to_vec()
         };
         // Named one by one, so that a new number has to be thought of here.
@@ -127,9 +131,9 @@ impl Stage {
         } = self.ledger.counts();
         json!({
             "batches": self.batches.keys().collect::<Vec<_>>(),
-            "items": each(|entry| entry.items),
-            "waits": each(|entry| entry.waiting),
-            "acting": each(|entry| entry.acting),
+            "items": each(json!(0), |entry| json!(entry.items)),
+            "waits": each(json!(0), |entry| json!(entry.waiting)),
+            "acts": each(json!(false), |entry| json!(entry.acts)),
             "is_closed": self.ledger.is_closed,
             "places": self.ledger.batches,
             "taken": taken,

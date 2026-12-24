@@ -1008,7 +1008,7 @@ these hold for any number of hashes, results and batches and for every limit:
 - No counter goes down.
 - What a dropped side effect was about, such as a write, is never counted as done or as undone.
 
-**What the proof leaves out**, and `spock check` shows only for two batches and up to three hashes:
+**What the proof leaves out**, and `spock check` shows only for two batches with two or three hashes:
 
 - that the numbers for what is at work are the sums over the batches that are
 - that a closed stage ends

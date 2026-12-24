@@ -431,7 +431,7 @@ impl Stage for MetaInfoStage {
         if self.checker.check(meta_info.info()).is_err() {
             self.peers.blocks.one();
             let hash = [request.info_hash];
-            let blocked = held.act(1, self.blocker.block(&hash, false)).await;
+            let blocked = held.act(self.blocker.block(&hash, false)).await;
             match blocked {
                 Ok(()) => self.peers.blocked.one(),
                 Err(_) => self.peers.not_blocked.one(),

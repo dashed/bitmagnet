@@ -355,6 +355,7 @@ impl Stage for SaveSourceStage {
         for request in batch {
             if !seen.insert(request.info_hash) {
                 self.writes.duplicates.one();
+                held.done(1);
                 continue;
             }
             sources.push(DhtSourceWrite {
@@ -365,8 +366,7 @@ impl Stage for SaveSourceStage {
         }
 
         self.writes.submitted.add(sources.len());
-        let write = self.writer.write_batch(&sources);
-        match held.act(sources.len(), write).await {
+        match held.act(self.writer.write_batch(&sources)).await {
             Ok(()) => {
                 self.writes.successes.one();
                 self.writes.persisted.add(sources.len());

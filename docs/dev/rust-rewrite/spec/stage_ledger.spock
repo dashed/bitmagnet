@@ -16,8 +16,8 @@ type Batch;
 
 // How many may be at work at once.
 const LIMIT: Int;
-// About how many hashes a side effect may say that it is.
-const ACTS: Set<Int>;
+// With how many hashes a batch may say that it is through at once.
+const DONE: Set<Int>;
 
 type Flaw =
 // The hashes of a batch that is dropped are in no counter.
@@ -44,12 +44,12 @@ type Ending =
     | Panicked
 
 struct State {
-    // The batches at work. For each its hashes, its results that wait for the next stage, and how many
-    // hashes a side effect is about that runs now, such as a write.
+    // The batches at work. For each its hashes that are not done yet, its results that wait for the
+    // next stage, and whether a side effect about these hashes runs now, such as a write.
     batches: Set<Batch>,
     items: Map<Batch, Int>,
     waits: Map<Batch, Int>,
-    acting: Map<Batch, Int>,
+    acts: Map<Batch, Bool>,
     is_closed: Bool,
 
     // The books. `places`: how many batches are at work.
@@ -82,7 +82,7 @@ impl State {
             batches: {},
             items: {b -> 0 for b: Batch},
             waits: {b -> 0 for b: Batch},
-            acting: {b -> 0 for b: Batch},
+            acts: {b -> false for b: Batch},
             is_closed: false,
             places: 0,
             taken: 0,
@@ -130,7 +130,7 @@ impl State {
             batches: self.batches | {b},
             items: self.items.update(b, self.filling),
             waits: self.waits.update(b, 0),
-            acting: self.acting.update(b, 0),
+            acts: self.acts.update(b, false),
             places: self.places + 1,
             at_work: self.at_work + self.filling,
             filling: 0,
@@ -160,13 +160,24 @@ impl State {
         }
     }
 
-    // A side effect begins. It is never about more hashes than the batch has.
-    action act(self, b: Batch, hashes: Int) -> State {
+    // The batch is through with some hashes, but never with more than it has.
+    action done(self, b: Batch, hashes: Int) -> State {
         require b in self.batches && hashes >= 0;
+        let items = if hashes < self.items[b] { hashes } else { self.items[b] };
         Self {
             ..self,
-            acting:
-                self.acting.update(b, if hashes < self.items[b] { hashes } else { self.items[b] }),
+            items: self.items.update(b, self.items[b] - items),
+            at_work: self.at_work - items,
+            worked: self.worked + items,
+        }
+    }
+
+    // A side effect begins, about all hashes that are left.
+    action act(self, b: Batch) -> State {
+        require b in self.batches;
+        Self {
+            ..self,
+            acts: self.acts.update(b, true),
         }
     }
 
@@ -174,17 +185,16 @@ impl State {
         require b in self.batches;
         Self {
             ..self,
-            acting: self.acting.update(b, 0),
+            acts: self.acts.update(b, false),
         }
     }
 
     // The batch ends. The results that still wait are dropped, and so is a side effect that still
-    // runs, whatever `how` says. The batch was through with its other hashes then.
+    // runs, whatever `how` says.
     action end(self, b: Batch, how: Ending) -> State {
         require b in self.batches;
         let items = self.items[b];
-        let is_unsure = self.acting[b] > 0 && how != Panicked && !(IsTooSure in FLAWS);
-        let unsure = if is_unsure { self.acting[b] } else { 0 };
+        let is_unsure = self.acts[b] && how != Panicked && !(IsTooSure in FLAWS);
         let is_lost = how == Dropped && DropsUncounted in FLAWS;
         let stays = EndsTwice in FLAWS;
         Self {
@@ -192,15 +202,15 @@ impl State {
             batches: if stays { self.batches } else { self.batches - {b} },
             items: self.items.update(b, if stays { items } else { 0 }),
             waits: self.waits.update(b, 0),
-            acting: self.acting.update(b, 0),
+            acts: self.acts.update(b, false),
             places: self.places - 1,
             at_work: self.at_work - items,
             waiting: self.waiting - self.waits[b],
             results_dropped:
                 self.results_dropped + if ForgetsResults in FLAWS { 0 } else { self.waits[b] },
-            unsure: self.unsure + unsure,
-            acts_dropped: self.acts_dropped + if is_unsure { 1 } else { 0 },
-            worked: self.worked + if is_unsure || how == Worked { items - unsure } else { 0 },
+            unsure: self.unsure + if is_unsure { items } else { 0 },
+            acts_dropped: self.acts_dropped + if is_unsure && items > 0 { 1 } else { 0 },
+            worked: self.worked + if !is_unsure && how == Worked { items } else { 0 },
             gave_up: self.gave_up + if !is_unsure && how == GaveUp { items } else { 0 },
             dropped:
                 self.dropped + if !is_unsure && how == Dropped && !is_lost { items } else { 0 },
@@ -232,8 +242,11 @@ impl State {
                 self.hand_on(b, is_taken)
             },
             any b: Batch,
-            hashes in ACTS {
-                self.act(b, hashes)
+            hashes in DONE {
+                self.done(b, hashes)
+            },
+            any b: Batch {
+                self.act(b)
             },
             any b: Batch {
                 self.has_acted(b)
@@ -261,7 +274,7 @@ impl State {
     fn no_batch_is_negative(self) -> Bool {
         self.filling >= 0
         && all b: Batch {
-            0 <= self.acting[b] && self.acting[b] <= self.items[b] && self.waits[b] >= 0
+            self.items[b] >= 0 && self.waits[b] >= 0
         }
     }
 
@@ -295,8 +308,8 @@ impl State {
         all b: Batch {
             b in self.batches
             && !(b in next.batches)
-            && self.acting[b] > 0
-            ==> next.unsure == self.unsure + self.acting[b]
+            && self.acts[b]
+            ==> next.unsure == self.unsure + self.items[b]
             || next.failed == self.failed + self.items[b]
         }
     }
@@ -380,7 +393,7 @@ model any_size {
 model small {
     type Batch = {A, B};
     const LIMIT = 2;
-    const ACTS = {1, 3};
+    const DONE = {1, 3};
     const FLAWS = {};
     init = State::init;
     next = State::next;
@@ -408,7 +421,7 @@ model small_one_at_a_time {
 
 model a_closed_stage_ends {
     ..small;
-    const ACTS = {1};
+    const DONE = {1};
     constraints = [State::is_tiny];
     invariants = [];
     step_properties = [];

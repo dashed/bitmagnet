@@ -146,6 +146,11 @@ pub(crate) fn handed_on<E>(sent: Result<(), E>) -> HandedOn {
 }
 
 /// The queue of a stage.
+///
+/// Whoever sends to it takes a place and fills it in one step. The inputs of the routes
+/// have only `send`, so nobody can keep a place while waiting for something else. That
+/// matters: a stage that ends waits for each place that is taken already, and a sender
+/// that keeps one would hold up the stop until the time is up.
 pub(crate) trait Queue {
     type Item;
 
@@ -283,11 +288,16 @@ impl<F> Held<F> {
         self.waiting.push_back(result);
     }
 
-    /// Runs a side effect that is about so many of the items. If it is dropped before
-    /// it ends, they are counted as `unsure`: it may have taken place or not. The other
-    /// items count as worked then. So there must be nothing left to do for them.
-    pub(crate) async fn act<T>(&mut self, items: usize, effect: impl Future<Output = T>) -> T {
-        self.step(|_, entry| entry.act(items as u64));
+    /// There is nothing more to do for so many of the items.
+    pub(crate) fn done(&mut self, items: usize) {
+        self.step(|ledger, entry| ledger.done(entry, items as u64));
+    }
+
+    /// Runs a side effect that is about all items that are not [`Self::done`]. If it is
+    /// dropped before it ends, they are counted as `unsure`: it may have taken place or
+    /// not.
+    pub(crate) async fn act<T>(&mut self, effect: impl Future<Output = T>) -> T {
+        self.step(|_, entry| entry.act());
         let result = effect.await;
         self.step(|_, entry| entry.has_acted());
         result
@@ -504,8 +514,8 @@ mod tests {
         Finds(usize),
         FindsAndGivesUp(usize),
         FindsAndNeverEnds(usize),
-        /// Its side effect never ends.
-        ActsForEver,
+        /// It is done with so many items. Its side effect, about the others, never ends.
+        ActsForEver(usize),
         Panics,
     }
     use Item::{ActsForEver, Finds, FindsAndGivesUp, FindsAndNeverEnds, Panics};
@@ -518,8 +528,9 @@ mod tests {
         type Found = ();
 
         async fn work(&self, item: Item, held: &mut Held<()>) -> Option<()> {
-            if matches!(item, ActsForEver) {
-                held.act(1, pending::<()>()).await;
+            if let ActsForEver(done) = item {
+                held.done(done);
+                held.act(pending::<()>()).await;
             }
             let (Finds(results) | FindsAndGivesUp(results) | FindsAndNeverEnds(results)) = item
             else {
@@ -769,10 +780,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_dropped_side_effect_may_have_taken_place() {
-        let mut stage = Running::start_in_batches(&[ActsForEver, Finds(0), Finds(0)]).await;
+        let mut stage = Running::start_in_batches(&[ActsForEver(2), Finds(0), Finds(0)]).await;
         stage.time_is_up.take().unwrap().send(()).unwrap();
         assert_eq!((&mut stage.run).await.unwrap(), Ended::TimeIsUp);
-        // It was about one of the three.
+        // It was about the one of the three that was left.
         assert_eq!(stage.items(), [3, 2, 0, 0, 0, 0]);
         let counts = stage.books.counts();
         assert_eq!((counts.unsure, counts.acts_dropped), (1, 1));
