@@ -840,12 +840,21 @@ cargo test -p bitmagnet-parquet --test publish_pg -- --ignored --test-threads=1
 
 `fold` and `merge-base` use DuckDB, which was told to take 8 GB whatever the process may use, and a
 fold took every segment there was. Where that is too much the kernel kills it, and the next fold has
-even more to do. Now DuckDB gets half of what the process may use, and a fold takes the oldest
-segments that fit in a quarter of that, one group after another. A segment that is too large to be
-merged with the next one gets the next tier as it is. `parquet_fold.spock` says why that is enough.
+even more to do.
+
+- **DuckDB's memory** is what `BITMAGNET_SORT_MEMORY` says, but at most half of what the process may
+  use: the limit of its container, or the machine's memory. Without the setting it is that half.
+- **Its threads** are what `BITMAGNET_SORT_THREADS` says, or as many as there are processors, but at
+  most one for each GB of that memory. If a setting is lowered, the log says so.
+- **A fold** takes the oldest segments that fit in a quarter of that memory, one group after another.
+  A segment that is too large to be merged with the next one gets the next tier as it is.
+  `parquet_fold.spock` says why that is enough.
+- **A command that has too little** fails and says what to change. The tree stays as it was, and the
+  next `prune` deletes what it has written, DuckDB's own files too.
+
 DuckDB takes long to compile, so the tests above merge without it. The job `docker-filesearch` runs
-the real one: a `fold` in a container with 1 GB, and a `merge-base` in one with 2 GB. With less than
-it needs, DuckDB says so, and the command fails and changes nothing.
+the real one: a `fold` in a container with 1 GB, and a `merge-base` in one with 2 GB. For that
+`merge-base` 1 GB was not enough.
 
 ### Damaged files
 

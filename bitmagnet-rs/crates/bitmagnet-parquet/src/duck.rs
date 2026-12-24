@@ -8,18 +8,21 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 
-/// It uses at least this much for each thread.
-const PER_THREAD: u64 = 1 << 30;
+/// It needs this much for each thread: with half of it, a merge ended with an error.
+const PER_THREAD: u64 = 1_000_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Limits {
     /// For DuckDB, in bytes.
     pub(crate) memory: u64,
     pub(crate) threads: u64,
+    /// The settings that are more than that.
+    lowered: Vec<String>,
 }
 
 impl Limits {
-    /// `BITMAGNET_SORT_MEMORY`, such as `4GB`, and `BITMAGNET_SORT_THREADS` can lower them.
+    /// What `BITMAGNET_SORT_MEMORY`, such as `4GB`, and `BITMAGNET_SORT_THREADS` say, unless it is
+    /// more than this process can bear.
     pub(crate) fn find() -> Result<Self> {
         let variable = |name: &str| std::env::var(name).ok().filter(|text| !text.is_empty());
         let memory = variable("BITMAGNET_SORT_MEMORY");
@@ -38,30 +41,58 @@ impl Limits {
         most_memory: Option<&str>,
         most_threads: Option<&str>,
     ) -> Result<Self> {
+        let mut lowered = Vec::new();
         // The other half is for what its limit does not cover: the buffers of the Parquet writer
         // and the allocator's own.
-        let mut memory = memory / 2;
+        let half = memory / 2;
+        let mut memory = half;
         if let Some(text) = most_memory {
-            let most = bytes_in(text)
+            let set = bytes_in(text)
                 .with_context(|| format!("BITMAGNET_SORT_MEMORY has no size: {text:?}"))?;
-            memory = memory.min(most);
+            memory = half.min(set);
+            if set > half {
+                lowered.push(format!(
+                    "BITMAGNET_SORT_MEMORY is {text}, but this process may only use {}",
+                    megabytes(half.saturating_mul(2))
+                ));
+            }
         }
-        let mut threads = processors.min(memory / PER_THREAD);
+        let enough = (memory / PER_THREAD).max(1);
+        let mut threads = processors.clamp(1, enough);
         if let Some(text) = most_threads {
-            let most = text.trim().parse();
-            threads = threads.min(
-                most.with_context(|| format!("BITMAGNET_SORT_THREADS has no number: {text:?}"))?,
-            );
+            let set: u64 = text
+                .trim()
+                .parse()
+                .with_context(|| format!("BITMAGNET_SORT_THREADS has no number: {text:?}"))?;
+            threads = set.clamp(1, enough);
+            if set > enough {
+                lowered.push(format!(
+                    "BITMAGNET_SORT_THREADS is {text}, but each thread needs {}",
+                    megabytes(PER_THREAD)
+                ));
+            }
         }
         Ok(Self {
             memory,
-            threads: threads.max(1),
+            threads,
+            lowered,
         })
     }
 
     /// How large the inputs of one fold may be together, compressed as they are.
-    pub(crate) fn fold_inputs(self) -> u64 {
+    pub(crate) fn fold_inputs(&self) -> u64 {
         self.memory / 4
+    }
+
+    /// For whoever finds that this was too little.
+    fn advice(&self) -> String {
+        format!(
+            "DuckDB had {} of memory for {} threads. If that was too little: it gets half of what \
+             this process may use, or BITMAGNET_SORT_MEMORY if that is less. BITMAGNET_SORT_THREADS \
+             can give each thread more",
+            megabytes(self.memory),
+            self.threads
+        )
     }
 }
 
@@ -103,6 +134,10 @@ fn memory_of(root: &Path) -> Result<u64> {
     Ok(memory)
 }
 
+fn megabytes(bytes: u64) -> String {
+    format!("{} MB", bytes / 1_000_000)
+}
+
 /// A size as DuckDB takes it: `8GB`, `1.5 GiB`.
 fn bytes_in(text: &str) -> Option<u64> {
     let text = text.trim();
@@ -137,8 +172,11 @@ pub(crate) fn with_duckdb(
     work: impl FnOnce(&duckdb::Connection) -> Result<()>,
 ) -> Result<()> {
     let limits = Limits::find()?;
+    for setting in &limits.lowered {
+        tracing::warn!("{setting}");
+    }
     tracing::info!(
-        memory = limits.memory,
+        memory = megabytes(limits.memory),
         threads = limits.threads,
         "starting DuckDB"
     );
@@ -154,7 +192,7 @@ pub(crate) fn with_duckdb(
             text_of(&spill),
         ))
         .context("setting DuckDB's limits")?;
-    work(&duckdb)?;
+    work(&duckdb).with_context(|| limits.advice())?;
     drop(duckdb);
     #[allow(clippy::disallowed_methods)] // Nothing leads to a draft.
     fs::remove_dir_all(&spill).with_context(|| format!("deleting {}", spill.display()))
@@ -238,25 +276,53 @@ mod tests {
         assert_eq!(memory_with("version-1-container", &files), 3 * GIB);
     }
 
+    /// Memory, threads, and how many settings are lowered.
+    fn limits(
+        memory: u64,
+        set_memory: Option<&str>,
+        set_threads: Option<&str>,
+    ) -> (u64, u64, usize) {
+        let limits = Limits::of(memory, 4, set_memory, set_threads).unwrap();
+        (limits.memory, limits.threads, limits.lowered.len())
+    }
+
     #[test]
-    fn a_variable_can_only_lower_a_limit() {
-        let limits = |memory, threads| Limits::of(4 * GIB, 8, memory, threads);
-        let usual = Limits {
-            memory: 2 * GIB,
-            threads: 2,
-        };
-        assert_eq!(limits(None, None).unwrap(), usual);
-        assert_eq!(limits(Some("8GB"), Some("16")).unwrap(), usual);
-        let lower = Limits {
-            memory: GIB,
-            threads: 1,
-        };
-        assert_eq!(limits(Some("1GiB"), None).unwrap(), lower);
-        assert_eq!(limits(None, Some("1")).unwrap().threads, 1);
-        assert!(limits(Some("a lot"), None).is_err());
-        assert!(limits(None, Some("all")).is_err());
+    fn without_a_setting_the_limit_of_the_process_counts() {
+        assert_eq!(limits(32 * GIB, None, None), (16 * GIB, 4, 0));
+        assert_eq!(limits(4 * GIB, None, None), (2 * GIB, 2, 0));
         // One thread at least, however little there is.
-        assert_eq!(Limits::of(GIB / 4, 8, None, None).unwrap().threads, 1);
+        assert_eq!(limits(GIB / 4, None, None), (GIB / 8, 1, 0));
+    }
+
+    #[test]
+    fn a_setting_that_the_process_can_bear_is_taken_as_it_is() {
+        let machine = 64 * GIB;
+        assert_eq!(limits(machine, Some("8GB"), Some("8")), (8_000_000_000, 8, 0));
+        assert_eq!(limits(machine, Some("8GB"), None), (8_000_000_000, 4, 0));
+        assert_eq!(limits(machine, None, Some("1")), (32 * GIB, 1, 0));
+        assert_eq!(limits(machine, Some("100MB"), None), (100_000_000, 1, 0));
+    }
+
+    #[test]
+    fn a_setting_that_is_too_much_is_lowered_and_that_is_said() {
+        assert_eq!(limits(4 * GIB, Some("8GB"), None), (2 * GIB, 2, 1));
+        assert_eq!(limits(4 * GIB, Some("8GB"), Some("8")), (2 * GIB, 2, 2));
+        // One of the two can be too much for the other.
+        assert_eq!(limits(8 * GIB, Some("2GB"), Some("4")), (2_000_000_000, 2, 1));
+        let lowered = Limits::of(4 * GIB, 4, Some("8GB"), Some("8")).unwrap();
+        assert_eq!(
+            lowered.lowered,
+            [
+                "BITMAGNET_SORT_MEMORY is 8GB, but this process may only use 4294 MB",
+                "BITMAGNET_SORT_THREADS is 8, but each thread needs 1000 MB"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_setting_that_says_nothing_is_an_error() {
+        assert!(Limits::of(GIB, 4, Some("a lot"), None).is_err());
+        assert!(Limits::of(GIB, 4, None, Some("all")).is_err());
     }
 
     #[test]

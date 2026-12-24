@@ -218,13 +218,28 @@ fn a_backlog_is_merged_in_little_memory() {
     assert!(left.iter().any(|segment| segment.tier == 1), "{left:?}");
     assert_eq!(found(&layout), expected);
 
-    // The base does not get smaller. Where DuckDB has too little for it, it says so, and is not
-    // killed.
-    let merge = |memory| run(layout.root(), memory, &[], &["merge-base"]);
-    let status = merge("1g").status;
+    // With too little for the base, it says what to change, and the tree stays as it was. What it
+    // has written, DuckDB's own files too, goes with the next prune.
+    let merge = |memory, options: &[&str]| run(layout.root(), memory, options, &["merge-base"]);
+    let before = layout.names().unwrap();
+    let failed = merge("2g", &["--env", "BITMAGNET_SORT_MEMORY=64MB"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&failed.stderr);
+    assert!(said.contains("DuckDB had 64 MB of memory for 1 threads"));
+    assert!(said.contains("Out of Memory"));
+    assert_eq!(layout.names().unwrap(), before);
+    assert_eq!(found(&layout), expected);
+    assert!(run(layout.root(), "1g", &[], &["prune"]).status.success());
+    let bases = std::fs::read_dir(layout.root().join("base")).unwrap();
+    let mut bases: Vec<_> = bases.map(|entry| entry.unwrap().file_name()).collect();
+    bases.sort();
+    assert_eq!(bases, ["current", "v100"]);
+
+    // A known limit: 1 GB is not enough for this base. It is not killed.
+    let status = merge("1g", &[]).status;
     assert!(matches!(status.code(), Some(0 | 1)), "{status}");
     assert_eq!(found(&layout), expected);
-    assert!(merge("2g").status.success());
+    assert!(merge("2g", &[]).status.success());
     assert_eq!(segments(), []);
     assert_eq!(found(&layout), expected);
 }
