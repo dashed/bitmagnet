@@ -1,4 +1,8 @@
 version: "2"
+run:
+  # The integration tests and the drivers of Spock too.
+  build-tags:
+    - integration
 linters:
   enable:
     - asasalint

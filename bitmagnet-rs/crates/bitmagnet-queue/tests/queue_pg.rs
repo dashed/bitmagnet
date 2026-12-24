@@ -1,7 +1,7 @@
 //! Migration-backed PostgreSQL gate for the Lane Q runtime.
 //!
 //! This test truncates queue, torrent, and content tables. It requires the exact
-//! disposable, fully migrated database name `bitmagnet_processor_writer_load_test`
+//! disposable, fully migrated database name `bitmagnet_queue_test`
 //! and explicit invocation with `--ignored --test-threads=1`.
 
 use std::collections::VecDeque;
@@ -22,7 +22,10 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 use tokio::sync::{oneshot, Mutex};
 
-const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
+#[path = "queue_pg/rights.rs"]
+mod rights;
+
+const TEST_DATABASE_NAME: &str = "bitmagnet_queue_test";
 
 async fn reset(pool: &PgPool) {
     sqlx::query("TRUNCATE queue_jobs, queue_mirror_cursors, torrents, content CASCADE")
