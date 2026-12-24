@@ -1157,6 +1157,7 @@ jobs:
           BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
             cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
       - name: Send generated requests to the Torznab feeds of Go and Rust, and compare the answers
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         env:
           CGO_ENABLED: "0"
         run: |
