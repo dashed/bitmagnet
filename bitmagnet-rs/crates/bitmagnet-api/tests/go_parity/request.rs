@@ -83,15 +83,23 @@ impl Default for Search {
     }
 }
 
-/// Most searches aim at a torrent that is there, or they would find little. Half of them ask for one
-/// thing alone. If that leaves a torrent out, nothing else can have done it.
+/// What a search can ask for beside its text: one of [`FACETS`], by its place there, and these.
+const SIZE: usize = FACETS.len();
+const PUBLISHED_AT: usize = SIZE + 1;
+
+/// What a search asks for alone. The type of a file, a genre and a time fit few of the torrents, so
+/// they are here twice.
+#[rustfmt::skip]
+const ALONE: &[usize] = &[0, 1, 2, 3, 3, 4, 5, 5, 6, 7, SIZE, PUBLISHED_AT, PUBLISHED_AT];
+
+/// Most searches aim at a torrent that is there, or they would find little. More than half of them ask
+/// for one thing alone. If that leaves a torrent out, nothing else can have done it.
 pub(crate) fn search(g: &mut Source, database: &Database) -> Search {
-    let alone = g.bool_with(0.5).then(|| g.index(FACETS.len() + 2));
+    let alone = g.bool_with(0.6).then(|| *g.pick(ALONE));
     let wants = |g: &mut Source, one: usize| match alone {
         Some(alone) => alone == one,
         None => g.bool_with(0.2),
     };
-    let (size, published_at) = (FACETS.len(), FACETS.len() + 1);
     let mut aims = database.aims();
     if let Some(facet) = alone.filter(|alone| *alone < FACETS.len()) {
         aims.retain(|aim| !aim.values[facet].is_empty());
@@ -157,7 +165,7 @@ pub(crate) fn search(g: &mut Source, database: &Database) -> Search {
         limit: *g.pick(&[1, 2, 3, 5, 20, 100]),
         order,
         filters,
-        size: wants(g, size).then(|| {
+        size: wants(g, SIZE).then(|| {
             let one = aim.map_or_else(|| *g.pick(SIZES), |aim| aim.size);
             let other = *g.pick(SIZES);
             match g.int(0..=2_u32) {
@@ -166,7 +174,7 @@ pub(crate) fn search(g: &mut Source, database: &Database) -> Search {
                 _ => (Some(one.min(other)), Some(one.max(other))),
             }
         }),
-        published_at: wants(g, published_at).then(|| {
+        published_at: wants(g, PUBLISHED_AT).then(|| {
             *g.pick(&[
                 "2024-01-01",
                 "2024-01-31",

@@ -296,6 +296,48 @@ const SEARCHES: u64 = 4;
 
 const ON_THE_PAGE: &str = "torrents on the page";
 
+/// How many of the searches have to reach what. Two servers that find nothing agree on little. So most
+/// searches have to show torrents, and each filter has to leave some out, also where it is the only
+/// one.
+///
+/// Behind each is the smallest number in 1,000 runs of a simulation of the generators, with other
+/// seeds and on other days, as "last month" is not always the same.
+#[rustfmt::skip]
+const AT_LEAST: &[(&str, u64)] = &[
+    (ON_THE_PAGE, 1000),                   // 1118
+    ("size filters", 100),                 //  116
+    ("publishedAt filters", 100),          //  115
+    ("a query that finds something", 100), //  226
+    ("torrents that are level", 50),       //   63
+    ("another page", 50),                  //  267
+    ("a page after the end", 50),          //  267
+    ("nothing", 50),                       //  380
+    ("contentType filters", 100),          //  125
+    ("torrentSource filters", 100),        //  103
+    ("torrentTag filters", 100),           //  103
+    ("torrentFileType filters", 100),      //  154
+    ("language filters", 100),             //   99
+    ("genre filters", 100),                //  117
+    ("videoResolution filters", 100),      //  133
+    ("videoSource filters", 100),          //  132
+    ("contentType filters alone", 40),     //   45
+    ("torrentSource filters alone", 40),   //   49
+    ("torrentTag filters alone", 40),      //   46
+    ("torrentFileType filters alone", 40), //  108
+    ("language filters alone", 40),        //   46
+    ("genre filters alone", 40),           //   79
+    ("videoResolution filters alone", 40), //   54
+    ("videoSource filters alone", 40),     //   47
+    ("contentType counts", 100),           //  783
+    ("torrentSource counts", 100),         //  657
+    ("torrentTag counts", 100),            //  656
+    ("torrentFileType counts", 100),       //  593
+    ("language counts", 100),              //  649
+    ("genre counts", 100),                 //  475
+    ("videoResolution counts", 100),       //  788
+    ("videoSource counts", 100),           //  783
+];
+
 fn scenario(g: &mut Source) -> Scenario {
     let database = database::database(g);
     let searches = (0..SEARCHES).map(|_| request::search(g, &database));
@@ -490,34 +532,11 @@ fn both_find_the_same_torrents() {
     let compared = sides.compared.load(Ordering::Relaxed);
     println!("{compared} searches compared");
     assert_eq!(compared, DATABASES * SEARCHES, "not all were compared");
-    // Two servers that find nothing agree on little. So most searches have to show torrents, and each
-    // filter has to leave some out, also where nothing else can have done it.
-    let of_each = |what: &str, at_least| {
-        let labels = FACETS
-            .iter()
-            .map(|facet| (format!("{facet} {what}"), at_least));
-        labels.collect::<Vec<_>>()
-    };
-    let others = [
-        (ON_THE_PAGE, 1000),
-        ("size filters", 100),
-        ("publishedAt filters", 100),
-        ("a query that finds something", 100),
-        ("torrents that are level", 50),
-        ("another page", 50),
-        ("a page after the end", 50),
-        ("nothing", 50),
-    ];
-    let others = others.map(|(label, at_least)| (label.to_owned(), at_least));
-    let labels = (others.into_iter())
-        .chain(of_each("filters", 100))
-        .chain(of_each("filters alone", 40))
-        .chain(of_each("counts", 100));
     let mut too_few = Vec::new();
-    for (label, at_least) in labels {
-        let seen = report.labels.get(&*label).copied().unwrap_or_default();
+    for (label, at_least) in AT_LEAST {
+        let seen = report.labels.get(*label).copied().unwrap_or_default();
         println!("{seen:5} {label}, of at least {at_least}");
-        if seen < at_least {
+        if seen < *at_least {
             too_few.push(label);
         }
     }
