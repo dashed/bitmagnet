@@ -4,8 +4,8 @@
 // and what inserts a job in bitmagnet-queue.
 //
 // A worker reads the torrents of its job, asks TMDB, and only then writes. It saves or deletes a
-// torrent only if nobody has written it since. The others go into a new job, in the transaction
-// that settles the old one. same_torrent.spock compares this with other ways to treat such a job, and has the
+// torrent only if nobody has written it since. The others go into a new job, and those that TMDB
+// failed or that are gone into another, both in the transaction that settles the old one. same_torrent.spock compares this with other ways to treat such a job, and has the
 // pair of Go and Rust. What a late flush deletes is in delete_jobs.spock.
 //
 // The queue refuses a job if an identical one is active. If that one waits, it does the work. If a
@@ -54,6 +54,8 @@ struct Work {
     // What it saves or deletes, and what it puts back.
     good: Set<Torrent>,
     put_back: Set<Torrent>,
+    // What failed or was not there, if other torrents were.
+    left: Set<Torrent>,
     // Whether the job fails for good.
     failed: Bool,
     // Whether its time is up before TMDB answers.
@@ -76,6 +78,7 @@ type Mistake =
     // Nothing is ever good enough.
     | PutsBackEveryTime
     | DropsTheChanged
+    | DropsTheFailed
     // It takes its own job for one that waits.
     | TakesItsOwnJob
     | ForgetsTheRequest
@@ -346,6 +349,7 @@ impl State {
                         imported: {},
                         good: {},
                         put_back: {},
+                        left: {},
                         failed: found == {},
                         slow,
                     },
@@ -368,8 +372,7 @@ impl State {
     }
 
     // The worker has its answers from TMDB, except for the torrents in `failed`. If it has none,
-    // the job fails. Otherwise the failed ones and those that it did not find get a job of their
-    // own first. Then it locks the others, compares them, and writes what is good.
+    // the job fails. Otherwise it locks the others, compares them, and writes what is good.
     action compares(self, w: Worker, failed: Set<Torrent>) -> State {
         require w in self.claimed.keys() && self.step[w] == Asking && (LATE || !self.work[w].slow);
         let work = self.work[w];
@@ -400,14 +403,9 @@ impl State {
             let excused = work.changed | self.locked() | {
                 t for t in self.sources if t in put_back && work.read[t] == Banned
             };
-            let retry = Job {
-                ..job,
-                torrents: job.torrents - answered,
-            };
             Self {
                 ..self,
                 failures,
-                jobs: self.with(self.jobs, self.running(), retry),
                 step: self.step.update(w, if good == {} { Written } else { Writing }),
                 work:
                     self.work.update(
@@ -416,6 +414,7 @@ impl State {
                             ..work,
                             good,
                             put_back,
+                            left: job.torrents - answered,
                         }
                     ),
                 #needless: self.#needless | (put_back - excused),
@@ -528,7 +527,8 @@ impl State {
     }
 
     // The job is done, or has failed for good. If it is done, the torrents that had changed get a job
-    // that asks for the same. Whoever inserts an identical one meanwhile waits for this.
+    // that asks for the same, and so do those that failed or were not there. Whoever inserts an
+    // identical one meanwhile waits for this.
     action ends(self, w: Worker) -> State {
         require w in self.claimed.keys();
         require self.step[w] == Written
@@ -541,18 +541,24 @@ impl State {
             rematch: job.rematch && MISTAKE != ForgetsTheRequest,
             copy: 0,
         };
-        let left = self.jobs.remove(job);
+        let retry = Job {
+            ..job,
+            torrents: if MISTAKE == DropsTheFailed || work.failed { {} } else { work.left },
+        };
         // Its own job is out of the way by now.
+        let running = self.running() - {job};
+        let left = self.with(self.jobs.remove(job), running, retry);
         let is_taken = MISTAKE == TakesItsOwnJob && self.same({job -> 0}, again) != {};
         Self {
             ..self.let_go(w),
-            jobs: if is_taken { left } else { self.with(left, self.running() - {job}, again) },
+            jobs: if is_taken { left } else { self.with(left, running, again) },
             #given_up: self.#given_up | given_up,
             #owed: self.#owed - if job.rematch && work.failed { job.torrents } else { {} },
         }
     }
 
-    // What it wrote is committed, and the job is as it was.
+    // What it wrote is committed, and the job is as it was. So it still names the torrents that need
+    // another job.
     action crashes_before_it_ends(self, w: Worker) -> State {
         require w in self.claimed.keys() && self.crashes < CRASHES;
         require self.step[w] == Written;
@@ -650,6 +656,49 @@ impl State {
         }
     }
 
+    // Only the steps to one history: the first worker saves one torrent, and the other fails. Then
+    // it is stopped before it ends the job, and only the old job names the one that failed. That one
+    // may fail once more when the job runs again.
+    action next_to_a_stop_beside_a_failure(self) -> State {
+        any {
+            {
+                require self.asked == 0;
+                self.import({t for t: Torrent}, Show)
+            },
+            self.reads(First),
+            any t: Torrent {
+                {
+                    require First in self.claimed.keys();
+                    require self.claimed[First].torrents.len() == 2;
+                    self.compares(First, {t})
+                }
+            },
+            {
+                require self.crashes == 1;
+                self.compares(First, {})
+            },
+            self.commits(First),
+            self.crashes_before_it_ends(First),
+            {
+                require self.crashes == 1;
+                self.ends(First)
+            },
+        }
+    }
+
+    // No rule: a model breaks it to show that it gets there. One torrent of the only job is saved,
+    // the other has failed, and the worker was stopped before it ended the job.
+    fn is_never_stopped_beside_a_failure(self) -> Bool {
+        !(
+            self.asked == 1 && self.failures == 1 && self.crashes == 1 && self.claimed == {}
+            && exists job in self.jobs.keys(),
+            saved in job.torrents,
+            failed in job.torrents {
+                self.rows[saved] != {} && self.rows[failed] == {}
+            }
+        )
+    }
+
     fn at_most_one_row(self) -> Bool {
         all t: Torrent,
         a in self.rows[t],
@@ -721,6 +770,27 @@ model stopped_before_it_ends {
     const SOURCES = 0;
     const FAILURES = 0;
     const CRASHES = 1;
+}
+
+// The new jobs come with the end of the old one. If a worker is stopped before, the old one still
+// names every torrent.
+model stopped_beside_a_failure {
+    ..stale_results;
+    const TOUCHES = 0;
+    const SOURCES = 0;
+    const CRASHES = 1;
+}
+
+model is_stopped_beside_a_failure {
+    ..stopped_beside_a_failure;
+    invariants = [State::is_never_stopped_beside_a_failure];
+    expect = invariant(State::is_never_stopped_beside_a_failure);
+}
+
+model only_stopped_beside_a_failure {
+    ..stopped_beside_a_failure;
+    const FAILURES = 2;
+    next = State::next_to_a_stop_beside_a_failure;
 }
 
 model a_slow_run {
@@ -844,6 +914,19 @@ model bug_drops_the_changed {
     expect = invariant(State::the_rows_are_current);
 }
 
+model bug_drops_the_failed {
+    ..stale_results;
+    const MISTAKE = DropsTheFailed;
+    expect = invariant(State::the_rows_are_current);
+}
+
+// The same worker, which can only end the job after it was stopped once.
+model bug_drops_the_failed_after_a_stop {
+    ..only_stopped_beside_a_failure;
+    const MISTAKE = DropsTheFailed;
+    expect = invariant(State::the_rows_are_current);
+}
+
 model bug_takes_its_own_job {
     ..stale_results;
     const MISTAKE = TakesItsOwnJob;
@@ -893,6 +976,12 @@ test a_worker_that_is_stopped_before_it_ends {
     model = stopped_before_it_ends;
 }
 
+test a_worker_that_is_stopped_beside_a_failure {
+    ..two_rust_workers;
+    model = only_stopped_beside_a_failure;
+    seeds = 5;
+}
+
 // MAX_RETRIES is 0, so the job fails for good.
 test a_job_that_runs_out_of_time {
     ..two_rust_workers;
@@ -928,6 +1017,12 @@ test is_not_refused_in_silence {
 test puts_back_only_what_changed {
     ..two_rust_workers;
     model = bug_puts_all_back;
+    expect = diverges;
+}
+
+test queues_what_failed {
+    ..a_worker_that_is_stopped_beside_a_failure;
+    model = bug_drops_the_failed_after_a_stop;
     expect = diverges;
 }
 

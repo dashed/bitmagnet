@@ -372,7 +372,9 @@ in the middle of their own statements and commits, so imports, new sources and t
 to get past the locks that they hold there. Spock compares every state with the model.
 `a_job_beside_a_running_one` goes straight to the history above, and `is_not_refused_in_silence` must
 fail: in its model the queue refuses the job of step 3. `a_worker_that_is_stopped_before_it_ends` ends
-the connection that holds the job, after the worker has written and before the job is done. In
+the connection that holds the job, after the worker has written and before the job is done.
+`a_worker_that_is_stopped_beside_a_failure` does that when TMDB has failed for the other torrent of
+the job. No job of its own names that torrent yet, so the old job has to come back. In
 `a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run.
 
 ```sh
@@ -1680,7 +1682,7 @@ time or memory.
   beside it.
 - `stale_results.spock` has two torrents, two workers, and at most three jobs from outside, one write
   by something else, one new source, one failure of TMDB, one timeout, one split and one crash, not
-  all of them in one model. It has no pause before a new job, no priorities and no flags, and each
+  all of them in one model. One model has two failures, and only the steps around a crash. It has no pause before a new job, no priorities and no flags, and each
   commit is one step. `worker_pg/stale.rs` has the pause, the priority and the flags. The driver leaves
   the blocking filter out, and never splits a job.
 - `delete_jobs.spock` has three torrents and one job at a time. A write and a flush are one step each,

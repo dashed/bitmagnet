@@ -246,6 +246,9 @@ model same_torrent::driven_without_a_comparison                           ok
 
 model stale_results::stale_results                                        ok
 model stale_results::stopped_before_it_ends                               ok
+model stale_results::stopped_beside_a_failure                             ok
+model stale_results::is_stopped_beside_a_failure                          invariant State::is_never_stopped_beside_a_failure
+model stale_results::only_stopped_beside_a_failure                        ok in only 23 states
 model stale_results::a_slow_run                                           ok
 model stale_results::a_slow_write                                         ok
 model stale_results::a_split                                              ok
@@ -263,6 +266,8 @@ model stale_results::ignores_hints_when_it_saves                          ok
 model stale_results::bug_puts_all_back                                    invariant State::no_needless_rerun
 model stale_results::bug_puts_back_every_time                             invariant State::no_needless_rerun
 model stale_results::bug_drops_the_changed                                invariant State::the_rows_are_current
+model stale_results::bug_drops_the_failed                                 invariant State::the_rows_are_current
+model stale_results::bug_drops_the_failed_after_a_stop                    invariant State::the_rows_are_current
 model stale_results::bug_takes_its_own_job                                invariant State::the_rows_are_current
 model stale_results::bug_forgets_the_request                              invariant State::a_rematch_stays_one
 model stale_results::beside_a_running_job                                 ok in only 15 states
@@ -484,12 +489,14 @@ driver same_torrent::rust_compares                                diverges
 driver stale_results::two_rust_workers                            ok in 30 runs
 driver stale_results::two_rust_workers_and_one_more_job           ok in 30 runs
 driver stale_results::a_worker_that_is_stopped_before_it_ends     ok in 30 runs
+driver stale_results::a_worker_that_is_stopped_beside_a_failure   ok in 5 runs
 driver stale_results::a_job_that_runs_out_of_time                 ok in 30 runs
 driver stale_results::a_job_that_fails_runs_again                 ok in 30 runs
 driver stale_results::a_job_beside_a_running_one                  ok in 3 runs
 driver stale_results::compares                                    diverges
 driver stale_results::is_not_refused_in_silence                   diverges
 driver stale_results::puts_back_only_what_changed                 diverges
+driver stale_results::queues_what_failed                          diverges
 driver stale_results::bug_saves_nothing                           diverges
 
 driver dht_loop::dht_loop                              ok in 150 runs
