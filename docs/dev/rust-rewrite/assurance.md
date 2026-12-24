@@ -369,18 +369,18 @@ A worker outlives errors of the database, waits before it polls again, takes not
 
 A batch plans each torrent that it selects exactly once, and ends.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-batch-plan/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `BatchPlanner::new\(` only in `bitmagnet-queue/src/batch_handler.rs`
+- **Choke points:** `BatchPlanner::new\(` only in `bitmagnet-queue/src/batch_handler.rs`; `Chunk::new\(` only in `bitmagnet-queue/src/batch.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
-- **Specification:** `bitmagnet-lean/Bitmagnet/Queue/BatchPlanner.lean`
+- **Specification:** `bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean`, `bitmagnet-lean/Bitmagnet/Queue/BatchPlanner.lean`
 - **Evidence:** `theorem Bitmagnet.Queue.batch_*`, `theorem Bitmagnet.Queue.chunk_*`, `generated batch_planner`, `generated batch_runs`
 - **Controls:** Bugs planted by hand in the Rust planner, listed in [#102](https://github.com/dashed/bitmagnet/pull/102)
 - **Bounds:** The theorems have none. The comparison runs 20,000 generated cases.
 - **Missing:** The theorems are about a definition in Lean, not about the Rust code.
-- **Architecture:** None. The planner has no I/O already.
-- **Way to L5:** Aeneas on the real planner. Then a theorem that it does what the definition does.
+- **Architecture:** Done: the decisions are a crate of their own without dependencies, `bitmagnet-batch-plan`. The planner only turns its answers into jobs.
+- **Way to L5:** Aeneas on that crate. Then a theorem that it does what the definition does. The planner around it stays with the comparison.
 - **Done when:** The present theorems hold for the translated code, and CI makes the translation again.
 - **Depends on:** dht-routing-tree
 
@@ -679,7 +679,7 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 | **Proof that a file is on disk**<br>`bitmagnet-common/src/on_disk.rs` | A watermark or a manifest that names what a power cut can take back | The Parquet tool uses it for all files, and the search index for its watermark. The writer of the search index has an `OnDisk` of its own, for what Tantivy has written. | None. |
 | **The wait after a failure**<br>`bitmagnet-common/src/backoff.rs` | A loop without a pause, an overflow after many failures | One function for the followers of the search index and of Parquet, for the check of the TMDB key and for a receive that fails in the DHT. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves. Found in:<br>`bitmagnet-queue/src/backoff.rs`<br>`bitmagnet-tmdb/src/transport.rs` | A proof for every interval and every number of failures. |
 | **The frame of a program**<br>`bitmagnet-program/src/frame.rs` | A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit | The DHT observer runs in it. The DHT crawler still has its own, of about 680 lines. All others wait for a signal by themselves, without a limit for their stop. Found in:<br>`bitmagnet-api/src/main.rs`<br>`bitmagnet-common/src/serve.rs`<br>`bitmagnet-filesearch/src/main.rs`<br>`bitmagnet-graphql/src/main.rs`<br>`bitmagnet-parquet/src/bin/bitmagnet-parquet.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs`<br>`bitmagnet-search/src/bin/bitmagnet-pathsearch.rs`<br>`bitmagnet-search/src/main.rs`<br>`bitmagnet-torznab/src/main.rs` | The crawler. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame. |
-| **A decision without I/O**<br>`bitmagnet-queue/src/batch.rs` | A rule that only a test with a database can check | The batch planner, the routing tree, the decoder, the filter and the books of the crawler's stages are like this already. The books are a crate without the standard library, so they can't do I/O. | The same for what the worker does with each torrent, and for the follower's next window. Only such code can be proven. |
+| **A decision without I/O**<br>`bitmagnet-batch-plan/src/lib.rs` | A rule that only a test with a database can check | The batch planner, the routing tree, the decoder, the filter and the books of the crawler's stages are like this already. The books are a crate without the standard library, so they can't do I/O. | The same for what the worker does with each torrent, and for the follower's next window. Only such code can be proven. |
 
 ## Modules that no program uses
 
