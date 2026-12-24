@@ -1,0 +1,18 @@
+[package]
+name = "bitmagnet-stage-ledger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "The books of a crawler stage: what it holds, and what became of everything else. Arithmetic only."
+
+# None, so that a proof tool has only this crate to read.
+[dependencies]
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

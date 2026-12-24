@@ -1,13 +1,15 @@
 //! Bounded L3-candidate plus L1 exact-refine orchestration.
 //!
-//! The composer is a decorator: any failure before an authoritative refined
-//! prefix exists declines the route so Lane G can execute its normal Lane-S
-//! PostgreSQL query. Once chunked refinement has started, deadline and retained
-//! memory caps serve the accumulated relevance-ordered prefix as an estimate;
-//! they never turn a pathological path query into an unbounded PG fallback.
+//! The composer is a decorator: when the index fails, or its candidates can't be
+//! read, it declines, so that the caller can let PostgreSQL search. Once it reads
+//! candidates, the time limit and the memory caps end the reading, and the answer
+//! has what was read and names what is missing. If nothing was read in time, or
+//! there was no turn to read, that is an error and not an empty answer: a second
+//! search in PostgreSQL would only add to the load.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
 use bitmagnet_model::{BlobError, BlobFile, InfoHash, Torrent};
@@ -15,6 +17,7 @@ use bitmagnet_proto::v1::{PathCandidatesRequest, SortBy, SuggestRequest};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::{timeout_at, Instant};
 
+use crate::answer::{Missing, PathAnswer, Reason, Trust};
 use crate::api::SearchServe;
 use crate::candidates::{CandidateSource, HealthGate};
 use crate::config::{ComposerConfig, DEFAULT_MAX_CANDIDATES, DEFAULT_MAX_DECODE_CANDIDATES};
@@ -61,11 +64,47 @@ enum RefineCap {
     Deadline,
 }
 
+impl RefineCap {
+    /// What an answer lacks because of this cap.
+    fn missing(self) -> Option<Missing> {
+        match self {
+            Self::None => None,
+            Self::OversizedCandidate => Some(Missing::LargeTorrents),
+            Self::RetainedFiles | Self::DecodedBytes | Self::RetainedBytes => Some(Missing::Memory),
+            Self::Deadline => Some(Missing::Time),
+        }
+    }
+}
+
+/// `work`, or [`Error::TimedOut`](crate::Error::TimedOut) at `deadline`.
+async fn within<T>(
+    deadline: Instant,
+    work: impl Future<Output = crate::Result<T>>,
+) -> crate::Result<T> {
+    timeout_at(deadline, work)
+        .await
+        .unwrap_or(Err(crate::Error::TimedOut))
+}
+
+/// Why the route ends without an answer of its own: PostgreSQL searches, or the search fails.
+enum Refused {
+    Unsuited,
+    Declined(Reason),
+    Failed(crate::Error),
+}
+
+/// Files that match, in the order of the candidates.
+struct Matching {
+    files: Vec<MatchingFile>,
+    candidate_total: u64,
+}
+
 struct RefineAccum<'a> {
     refined: &'a mut Vec<SearchResultItem>,
     retained_files: &'a mut u64,
     retained_bytes: &'a mut u64,
     chunk_decoded_bytes: &'a mut u64,
+    missing: &'a mut BTreeSet<Missing>,
 }
 
 /// One exact-matching file retained by the shared C4 visitor.
@@ -216,8 +255,32 @@ impl Composer {
         }
     }
 
-    fn trust_empty(&self) -> bool {
-        self.health.as_ref().is_none_or(|gate| gate())
+    fn trust(&self) -> Trust {
+        self.health.as_ref().map_or(Trust::Trusted, |gate| gate())
+    }
+
+    /// Counts why there is no answer from here.
+    fn declines(&self, route: RouteResult, reason: Reason) -> Refused {
+        self.inc_route(route);
+        Refused::Declined(reason)
+    }
+
+    /// Counts a search that ends with an error.
+    fn fails(&self, error: crate::Error) -> Refused {
+        self.inc_route(RouteResult::Error);
+        Refused::Failed(error)
+    }
+
+    /// Whether this search may ask the index at all.
+    fn admit(&self, filters: &Filters, predicate: &RefinePredicate) -> Result<(), Refused> {
+        if predicate.is_empty_substr() || !self.eligible(&filters.query) {
+            self.inc_route(RouteResult::Ineligible);
+            return Err(Refused::Unsuited);
+        }
+        match self.trust().declined() {
+            Some(reason) => Err(self.declines(RouteResult::Fallback, reason)),
+            None => Ok(()),
+        }
     }
 
     fn empty_estimate() -> SearchResult {
@@ -307,10 +370,9 @@ impl Composer {
     }
 
     fn slot_deadline(&self, now: Instant, route_deadline: Instant) -> Instant {
-        if self.config.slot_wait.is_zero() {
-            return route_deadline;
-        }
-        now.checked_add(self.config.slot_wait)
+        self.config
+            .slot_wait
+            .and_then(|wait| now.checked_add(wait))
             .map_or(route_deadline, |deadline| route_deadline.min(deadline))
     }
 
@@ -321,7 +383,7 @@ impl Composer {
         offset: u32,
         sorts: Vec<SortBy>,
         deadline: Instant,
-    ) -> Option<(Vec<InfoHash>, u64)> {
+    ) -> Result<(Vec<InfoHash>, u64), Refused> {
         let budget = self.candidate_budget(limit, offset);
         let request = PathCandidatesRequest {
             query: filters.query.clone(),
@@ -329,21 +391,16 @@ impl Composer {
             oversample: 0,
             sort: sorts,
         };
-        let response = match timeout_at(deadline, self.candidates.path_candidates(request)).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
+        let response = within(deadline, self.candidates.path_candidates(request))
+            .await
+            .map_err(|error| {
                 tracing::warn!(%error, "pathsearch candidate call failed; falling back to PostgreSQL");
-                self.inc_route(RouteResult::Error);
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "pathsearch candidate call reached route deadline; falling back to PostgreSQL"
-                );
-                self.inc_route(RouteResult::Error);
-                return None;
-            }
-        };
+                let reason = match error {
+                    crate::Error::TimedOut => Reason::IndexTimedOut,
+                    _ => Reason::IndexFailed,
+                };
+                self.declines(RouteResult::Error, reason)
+            })?;
 
         let ids = response
             .candidates
@@ -356,9 +413,35 @@ impl Composer {
                     None
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
 
-        Some((ids, response.candidate_total))
+        // The verdict can have changed while the index worked. Then its candidates are still worth
+        // reading, as PostgreSQL has the last word on each, but that there are none is not.
+        if ids.is_empty() {
+            if let Some(reason) = self.trust().declined() {
+                return Err(self.declines(RouteResult::Fallback, reason));
+            }
+        }
+        Ok((ids, response.candidate_total))
+    }
+
+    /// The size of each candidate's list of files.
+    async fn refine_metadata(
+        &self,
+        ids: &[InfoHash],
+        deadline: Instant,
+    ) -> Result<HashMap<InfoHash, RefineMetadata>, Refused> {
+        let _refine_metadata = self.phase_timer(PathsearchPhase::RefineMetadata);
+        within(deadline, self.pg.refine_metadata(ids, deadline))
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "pathsearch file-count probe failed; falling back to PostgreSQL");
+                let reason = match error {
+                    crate::Error::TimedOut => Reason::IndexTimedOut,
+                    _ => Reason::CandidatesUnreadable,
+                };
+                self.declines(RouteResult::Error, reason)
+            })
     }
 
     fn compressed_blob_cap(&self) -> u64 {
@@ -472,12 +555,37 @@ impl Composer {
         chunks
     }
 
-    async fn acquire_refine_slot(&self, deadline: Instant) -> Option<SemaphorePermit<'_>> {
+    async fn acquire_refine_slot(&self, deadline: Instant) -> Result<SemaphorePermit<'_>, Refused> {
+        let _refine_slot_wait = self.phase_timer(PathsearchPhase::RefineSlotWait);
         let slot_deadline = self.slot_deadline(Instant::now(), deadline);
-        timeout_at(slot_deadline, self.refine_slots.acquire())
-            .await
-            .ok()
-            .and_then(Result::ok)
+        match timeout_at(slot_deadline, self.refine_slots.acquire()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) | Err(_) => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.inc_refine_shed();
+                }
+                tracing::warn!("pathsearch had no turn to read candidates; the search is shed");
+                Err(self.fails(crate::Error::Busy))
+            }
+        }
+    }
+
+    /// Counts a cap that ended the reading, and turns it into an error if nothing was read.
+    fn capped(&self, cap: RefineCap, matches: usize, retained_bytes: u64) -> Result<(), Refused> {
+        if cap == RefineCap::None {
+            return Ok(());
+        }
+        self.record_refine_cap(cap);
+        tracing::warn!(
+            ?cap,
+            matches,
+            retained_bytes,
+            "pathsearch stopped reading candidates"
+        );
+        if cap == RefineCap::Deadline && matches == 0 {
+            return Err(self.fails(crate::Error::TimedOut));
+        }
+        Ok(())
     }
 
     fn ordered_chunk_items(
@@ -511,13 +619,18 @@ impl Composer {
                 max_files_data_bytes: Some(self.compressed_blob_cap()),
             },
         );
-        match timeout_at(deadline, self.pg.candidate_torrent_content(request)).await {
-            Ok(Ok(result)) => Ok(self.ordered_chunk_items(result, ids)),
-            Ok(Err(error)) => {
+        match within(
+            deadline,
+            self.pg.candidate_torrent_content(request, deadline),
+        )
+        .await
+        {
+            Ok(result) => Ok(self.ordered_chunk_items(result, ids)),
+            Err(crate::Error::TimedOut) => Err(RefineCap::Deadline),
+            Err(error) => {
                 tracing::warn!(%error, "pathsearch candidate hydration failed; falling back to PostgreSQL");
                 Err(RefineCap::None)
             }
-            Err(_) => Err(RefineCap::Deadline),
         }
     }
 
@@ -563,82 +676,38 @@ impl Composer {
         offset: u32,
         sorts: Vec<SortBy>,
         allow_byte_capped_prefix: bool,
-    ) -> (Vec<MatchingFile>, u64, bool, RefineCap) {
+    ) -> Result<Matching, Refused> {
         let predicate = filters.predicate();
-        if predicate.is_empty_substr() || !self.eligible(&filters.query) {
-            self.inc_route(RouteResult::Ineligible);
-            return (Vec::new(), 0, false, RefineCap::None);
-        }
-        if !self.healthy() {
-            self.inc_route(RouteResult::Fallback);
-            return (Vec::new(), 0, false, RefineCap::None);
-        }
-
+        self.admit(filters, &predicate)?;
         let deadline = self.route_deadline(Instant::now());
-        let Some((ids, candidate_total)) = self
+        let (ids, candidate_total) = self
             .candidate_ids(filters, limit, offset, sorts, deadline)
-            .await
-        else {
-            return (Vec::new(), 0, false, RefineCap::None);
-        };
+            .await?;
         if ids.is_empty() {
-            return if self.trust_empty() {
-                self.inc_route(RouteResult::Served);
-                (Vec::new(), candidate_total, true, RefineCap::None)
-            } else {
-                self.inc_route(RouteResult::Fallback);
-                (Vec::new(), 0, false, RefineCap::None)
-            };
+            self.inc_route(RouteResult::Served);
+            return Ok(Matching {
+                files: Vec::new(),
+                candidate_total,
+            });
         }
 
-        let metadata = match timeout_at(deadline, self.pg.refine_metadata(&ids)).await {
-            Ok(Ok(metadata)) => metadata,
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "pathsearch file-row count probe failed; falling back to PostgreSQL");
-                self.inc_route(RouteResult::Error);
-                return (Vec::new(), 0, false, RefineCap::None);
-            }
-            Err(_) => {
-                self.inc_route(RouteResult::Error);
-                return (Vec::new(), 0, false, RefineCap::None);
-            }
-        };
+        let metadata = self.refine_metadata(&ids, deadline).await?;
         let (kept, preflight_byte_capped) = self.decline_oversized(ids, &metadata);
         if kept.is_empty() {
             if preflight_byte_capped {
                 self.record_refine_cap(RefineCap::DecodedBytes);
                 if !allow_byte_capped_prefix {
-                    self.inc_route(RouteResult::Fallback);
-                    return (Vec::new(), 0, false, RefineCap::DecodedBytes);
+                    return Err(self.declines(RouteResult::Fallback, Reason::CandidatesUnreadable));
                 }
             }
             self.inc_route(RouteResult::Served);
-            return (
-                Vec::new(),
+            return Ok(Matching {
+                files: Vec::new(),
                 candidate_total,
-                true,
-                if preflight_byte_capped {
-                    RefineCap::DecodedBytes
-                } else {
-                    RefineCap::None
-                },
-            );
+            });
         }
         let chunks = self.chunk_by_file_budget(kept, &metadata);
-        let _permit = match self.acquire_refine_slot(deadline).await {
-            Some(permit) => permit,
-            None => {
-                if let Some(metrics) = &self.metrics {
-                    metrics.inc_refine_shed();
-                }
-                tracing::warn!(
-                    query = filters.query,
-                    "pathsearch file-row refine slot unavailable; serving shed empty estimate"
-                );
-                self.inc_route(RouteResult::Served);
-                return (Vec::new(), candidate_total, true, RefineCap::None);
-            }
-        };
+        let _permit = self.acquire_refine_slot(deadline).await?;
 
         let retained_budget = u64::from(self.config.retained_file_budget);
         let retained_byte_budget = self.config.retained_byte_budget;
@@ -667,8 +736,7 @@ impl Composer {
                     break;
                 }
                 Err(_) => {
-                    self.inc_route(RouteResult::Error);
-                    return (Vec::new(), 0, false, RefineCap::None);
+                    return Err(self.declines(RouteResult::Error, Reason::CandidatesUnreadable));
                 }
             };
 
@@ -687,8 +755,9 @@ impl Composer {
                             info_hash = %item.info_hash,
                             "pathsearch file-row candidate files unobtainable; falling back to PostgreSQL"
                         );
-                        self.inc_route(RouteResult::Fallback);
-                        return (Vec::new(), 0, false, RefineCap::None);
+                        return Err(
+                            self.declines(RouteResult::Fallback, Reason::CandidatesUnreadable)
+                        );
                     }
                     Err(reason) => {
                         cap = reason;
@@ -745,15 +814,7 @@ impl Composer {
             }
         }
 
-        self.record_refine_cap(cap);
-        if cap != RefineCap::None {
-            tracing::warn!(
-                ?cap,
-                matches = matching.len(),
-                retained_bytes,
-                "pathsearch serving bounded file-match prefix"
-            );
-        }
+        self.capped(cap, matching.len(), retained_bytes)?;
         if !allow_byte_capped_prefix
             && matches!(cap, RefineCap::DecodedBytes | RefineCap::RetainedBytes)
         {
@@ -761,11 +822,13 @@ impl Composer {
                 ?cap,
                 "pathsearch route has no estimate signal for a byte-capped prefix; declining"
             );
-            self.inc_route(RouteResult::Fallback);
-            return (Vec::new(), 0, false, cap);
+            return Err(self.declines(RouteResult::Fallback, Reason::CandidatesUnreadable));
         }
         self.inc_route(RouteResult::Served);
-        (matching, candidate_total, true, cap)
+        Ok(Matching {
+            files: matching,
+            candidate_total,
+        })
     }
 
     fn refine_chunk(
@@ -785,7 +848,10 @@ impl Composer {
                 .bounded_files_for_refine(&item.torrent, accum.chunk_decoded_bytes)
             {
                 Ok(Some(decoded)) => decoded,
-                Err(RefineCap::OversizedCandidate) => continue,
+                Err(RefineCap::OversizedCandidate) => {
+                    accum.missing.insert(Missing::LargeTorrents);
+                    continue;
+                }
                 Ok(None) | Err(RefineCap::None) => {
                     tracing::warn!(info_hash = %item.info_hash, "pathsearch candidate files unobtainable; falling back to PostgreSQL");
                     return Err(());
@@ -805,6 +871,7 @@ impl Composer {
                     cap = file_cap,
                     "pathsearch declining candidate whose decoded file count exceeds cap"
                 );
+                accum.missing.insert(Missing::LargeTorrents);
                 continue;
             }
             if !torrent_token_match(&files, &item.torrent.name, predicate) {
@@ -835,14 +902,19 @@ impl Composer {
         Ok(RefineCap::None)
     }
 
+    /// The facets of what was read, or `None` if they were asked for and there are none.
     async fn refined_aggregations(
         &self,
         request: &SearchRequest,
         refined: &[SearchResultItem],
         deadline: Instant,
-    ) -> Aggregations {
-        if refined.is_empty() || Instant::now() >= deadline {
-            return Aggregations::new();
+    ) -> Option<Aggregations> {
+        let asked = request.options.facets.iter().any(|facet| facet.aggregate);
+        if refined.is_empty() || !asked {
+            return Some(Aggregations::new());
+        }
+        if Instant::now() >= deadline {
+            return None;
         }
         let ids = self.facet_ids(refined);
         let request = request.for_candidates(
@@ -855,19 +927,18 @@ impl Composer {
         // The dedicated aggregation entry point consumes only facets: it never
         // runs membership or hydration, and folds each scalar single-column
         // facet into one grouped count instead of one statement per value.
-        // No timer is emitted for the empty/deadline no-op above. This phase
+        // No timer is emitted for the no-ops above. This phase
         // measures an aggregation backend attempt, excluding request shaping.
         let _aggregations = self.phase_timer(PathsearchPhase::Aggregations);
-        match timeout_at(deadline, self.pg.refined_aggregations(request)).await {
-            Ok(Ok(aggregations)) => aggregations,
-            Ok(Err(error)) => {
+        match within(deadline, self.pg.refined_aggregations(request, deadline)).await {
+            Ok(aggregations) => Some(aggregations),
+            Err(error) => {
                 if let Some(metrics) = &self.metrics {
                     metrics.inc_refine_agg_error();
                 }
                 tracing::warn!(%error, "pathsearch refined-set aggregation failed; serving without facets");
-                Aggregations::new()
+                None
             }
-            Err(_) => Aggregations::new(),
         }
     }
 
@@ -878,12 +949,19 @@ impl Composer {
         limit: u32,
         offset: u32,
         sorts: Vec<SortBy>,
-    ) -> (SearchResult, bool) {
+    ) -> crate::Result<PathAnswer<SearchResult>> {
         // The RAII timer deliberately wraps the inner method so every terminal
         // return, including ineligible, fallback, and error paths, is observed.
         let _route_total = self.phase_timer(PathsearchPhase::RouteTotal);
-        self.compose_torrent_content_inner(filters, options, limit, offset, sorts)
+        match self
+            .compose_torrent_content_inner(filters, options, limit, offset, sorts)
             .await
+        {
+            Ok((result, missing)) => Ok(PathAnswer::Served { result, missing }),
+            Err(Refused::Unsuited) => Ok(PathAnswer::Unsuited),
+            Err(Refused::Declined(reason)) => Ok(PathAnswer::Declined(reason)),
+            Err(Refused::Failed(error)) => Err(error),
+        }
     }
 
     async fn compose_torrent_content_inner(
@@ -893,83 +971,39 @@ impl Composer {
         limit: u32,
         offset: u32,
         sorts: Vec<SortBy>,
-    ) -> (SearchResult, bool) {
+    ) -> Result<(SearchResult, BTreeSet<Missing>), Refused> {
         let predicate = filters.predicate();
-        if predicate.is_empty_substr() || !self.eligible(&filters.query) {
-            self.inc_route(RouteResult::Ineligible);
-            return (empty_result(), false);
-        }
-        if !self.healthy() {
-            self.inc_route(RouteResult::Fallback);
-            return (empty_result(), false);
-        }
+        self.admit(&filters, &predicate)?;
         let deadline = self.route_deadline(Instant::now());
-        let candidates = {
+        let (ids, candidate_total) = {
             let _candidate_ids = self.phase_timer(PathsearchPhase::CandidateIds);
             self.candidate_ids(&filters, limit, offset, sorts, deadline)
-                .await
+                .await?
         };
-        let Some((ids, candidate_total)) = candidates else {
-            return (empty_result(), false);
-        };
+        let mut missing = BTreeSet::new();
         if ids.is_empty() {
-            return if self.trust_empty() {
-                self.inc_route(RouteResult::Served);
-                (Self::empty_estimate(), true)
-            } else {
-                self.inc_route(RouteResult::Fallback);
-                (empty_result(), false)
-            };
+            self.inc_route(RouteResult::Served);
+            return Ok((Self::empty_estimate(), missing));
         }
-        let metadata_result = {
-            let _refine_metadata = self.phase_timer(PathsearchPhase::RefineMetadata);
-            timeout_at(deadline, self.pg.refine_metadata(&ids)).await
-        };
-        let metadata = match metadata_result {
-            Ok(Ok(metadata)) => metadata,
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "pathsearch file-count probe failed; falling back to PostgreSQL");
-                self.inc_route(RouteResult::Error);
-                return (empty_result(), false);
-            }
-            Err(_) => {
-                self.inc_route(RouteResult::Error);
-                return (empty_result(), false);
-            }
-        };
+        let metadata = self.refine_metadata(&ids, deadline).await?;
         let (kept, preflight_byte_capped) = self.decline_oversized(ids.clone(), &metadata);
+        if kept.len() < ids.len() {
+            missing.insert(Missing::LargeTorrents);
+        }
         if kept.is_empty() {
             if preflight_byte_capped {
                 self.record_refine_cap(RefineCap::DecodedBytes);
             }
             self.inc_route(RouteResult::Served);
-            return (Self::empty_estimate(), true);
+            return Ok((Self::empty_estimate(), missing));
         }
         let chunks = self.chunk_by_file_budget(kept, &metadata);
-        let permit = {
-            let _refine_slot_wait = self.phase_timer(PathsearchPhase::RefineSlotWait);
-            self.acquire_refine_slot(deadline).await
-        };
-        let _permit = match permit {
-            Some(permit) => permit,
-            None => {
-                if let Some(metrics) = &self.metrics {
-                    metrics.inc_refine_shed();
-                }
-                self.inc_route(RouteResult::Served);
-                tracing::warn!("pathsearch refine slot unavailable; serving shed empty estimate");
-                return (Self::empty_estimate(), true);
-            }
-        };
+        let _permit = self.acquire_refine_slot(deadline).await?;
 
         let mut refined = Vec::new();
         let mut retained_files = 0_u64;
         let mut retained_bytes = 0_u64;
-        let mut cap = if preflight_byte_capped {
-            RefineCap::DecodedBytes
-        } else {
-            RefineCap::None
-        };
+        let mut cap = RefineCap::None;
         for chunk in chunks {
             let mut chunk_decoded_bytes = 0_u64;
             if Instant::now() >= deadline {
@@ -990,8 +1024,7 @@ impl Composer {
                     break;
                 }
                 Err(_) => {
-                    self.inc_route(RouteResult::Error);
-                    return (empty_result(), false);
+                    return Err(self.declines(RouteResult::Error, Reason::CandidatesUnreadable));
                 }
             };
             let refine_result = {
@@ -1006,6 +1039,7 @@ impl Composer {
                         retained_files: &mut retained_files,
                         retained_bytes: &mut retained_bytes,
                         chunk_decoded_bytes: &mut chunk_decoded_bytes,
+                        missing: &mut missing,
                     },
                 )
             };
@@ -1016,24 +1050,22 @@ impl Composer {
                     break;
                 }
                 Err(()) => {
-                    self.inc_route(RouteResult::Fallback);
-                    return (empty_result(), false);
+                    return Err(self.declines(RouteResult::Fallback, Reason::CandidatesUnreadable));
                 }
             }
         }
-        if cap != RefineCap::None {
-            self.record_refine_cap(cap);
-            tracing::warn!(
-                ?cap,
-                matches = refined.len(),
-                retained_bytes,
-                "pathsearch serving bounded refined prefix"
-            );
+        if cap == RefineCap::None && preflight_byte_capped {
+            self.record_refine_cap(RefineCap::DecodedBytes);
         }
+        self.capped(cap, refined.len(), retained_bytes)?;
+        missing.extend(cap.missing());
 
         let aggregations = self
             .refined_aggregations(&options.agg, &refined, deadline)
             .await;
+        if aggregations.is_none() {
+            missing.insert(Missing::Facets);
+        }
         let refined_count = u64::try_from(refined.len()).unwrap_or(u64::MAX);
         let total_count = if candidate_total > u64::try_from(ids.len()).unwrap_or(u64::MAX)
             && candidate_total > refined_count
@@ -1042,7 +1074,7 @@ impl Composer {
         } else {
             refined_count
         };
-        let page = paginate(refined, u64::from(offset), u64::from(limit));
+        let page = paginate(refined, offset, limit);
         let consumed =
             u64::from(offset).saturating_add(u64::try_from(page.len()).unwrap_or(u64::MAX));
         // Honest HasNextPage (F5): more refined rows remain in THIS decoded window,
@@ -1056,16 +1088,16 @@ impl Composer {
         let has_next_page = consumed < refined_count
             || (candidate_total > decoded && decoded < u64::from(self.max_candidates_cap()));
         self.inc_route(RouteResult::Served);
-        (
+        Ok((
             SearchResult {
                 items: page,
                 total_count,
                 total_count_is_estimate: true,
                 has_next_page,
-                aggregations,
+                aggregations: aggregations.unwrap_or_default(),
             },
-            true,
-        )
+            missing,
+        ))
     }
 }
 
@@ -1091,8 +1123,9 @@ fn compare_matching_file(
         ),
         "seeders" => Some(
             left.torrent_content
+                .torrent_content
                 .seeders
-                .cmp(&right.torrent_content.seeders),
+                .cmp(&right.torrent_content.torrent_content.seeders),
         ),
         "published_at" => Some(
             left.torrent_content
@@ -1149,24 +1182,13 @@ fn sort_matching_file_rows(rows: &mut [MatchingFile], sort_by: &[FileRowSort]) {
 }
 
 fn page_matching_file_rows(
-    mut rows: Vec<MatchingFile>,
+    rows: Vec<MatchingFile>,
     offset: u32,
     limit: u32,
 ) -> (Vec<MatchingFile>, bool) {
-    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-    if offset >= rows.len() {
-        return (Vec::new(), false);
-    }
-    let mut page = rows.split_off(offset);
-    if limit == 0 {
-        return (page, false);
-    }
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    let has_next_page = page.len() > limit;
-    if has_next_page {
-        page.truncate(limit);
-    }
-    (page, has_next_page)
+    let end = u64::from(offset) + u64::from(limit);
+    let has_next_page = u64::try_from(rows.len()).unwrap_or(u64::MAX) > end;
+    (paginate(rows, offset, limit), has_next_page)
 }
 
 fn next_path_segment(prefix: &str, path: &str) -> Option<String> {
@@ -1208,10 +1230,9 @@ impl SearchServe for Composer {
         limit: u32,
         offset: u32,
         sorts: Vec<SortBy>,
-    ) -> crate::Result<(SearchResult, bool)> {
-        Ok(self
-            .compose_torrent_content(filters, options, limit, offset, sorts)
-            .await)
+    ) -> crate::Result<PathAnswer<SearchResult>> {
+        self.compose_torrent_content(filters, options, limit, offset, sorts)
+            .await
     }
 
     async fn collapse_paths(
@@ -1222,12 +1243,14 @@ impl SearchServe for Composer {
         offset: u32,
         sorts: Vec<SortBy>,
     ) -> crate::Result<(Vec<PathGroup>, bool)> {
-        let (matching, _, served, _) = self
+        let matching = match self
             .collect_matching_files(&filters, &options, limit, offset, sorts, false)
-            .await;
-        if !served {
-            return Ok((Vec::new(), false));
-        }
+            .await
+        {
+            Ok(matching) => matching.files,
+            Err(Refused::Unsuited | Refused::Declined(_)) => return Ok((Vec::new(), false)),
+            Err(Refused::Failed(error)) => return Err(error),
+        };
 
         let mut groups = Vec::<PathGroup>::new();
         let mut group_index = HashMap::<String, usize>::new();
@@ -1252,7 +1275,7 @@ impl SearchServe for Composer {
             groups[index].info_hashes.push(info_hash);
         }
 
-        Ok((paginate(groups, u64::from(offset), u64::from(limit)), true))
+        Ok((paginate(groups, offset, limit), true))
     }
 
     async fn search_file_rows(
@@ -1263,7 +1286,10 @@ impl SearchServe for Composer {
         offset: u32,
         sort_by: Vec<FileRowSort>,
     ) -> crate::Result<(FileRowsResult, bool)> {
-        let (mut matching, candidate_total, served, _) = self
+        let Matching {
+            files: mut matching,
+            candidate_total,
+        } = match self
             .collect_matching_files(
                 &filters,
                 &options,
@@ -1272,10 +1298,14 @@ impl SearchServe for Composer {
                 Vec::new(),
                 true,
             )
-            .await;
-        if !served {
-            return Ok((FileRowsResult::default(), false));
-        }
+            .await
+        {
+            Ok(matching) => matching,
+            Err(Refused::Unsuited | Refused::Declined(_)) => {
+                return Ok((FileRowsResult::default(), false))
+            }
+            Err(Refused::Failed(error)) => return Err(error),
+        };
 
         sort_matching_file_rows(&mut matching, &sort_by);
         let (page, has_next_page) = page_matching_file_rows(matching, offset, limit);
@@ -1312,12 +1342,14 @@ impl SearchServe for Composer {
             query: prefix.clone(),
             ..Filters::default()
         };
-        let (matching, _, served, _) = self
+        let matching = match self
             .collect_matching_files(&filters, &options, limit, 0, Vec::new(), false)
-            .await;
-        if !served {
-            return Ok((Vec::new(), false));
-        }
+            .await
+        {
+            Ok(matching) => matching.files,
+            Err(Refused::Unsuited | Refused::Declined(_)) => return Ok((Vec::new(), false)),
+            Err(Refused::Failed(error)) => return Err(error),
+        };
 
         let mut buckets = Vec::<TypeaheadBucket>::new();
         let mut bucket_index = HashMap::<String, usize>::new();
@@ -1350,9 +1382,7 @@ impl SearchServe for Composer {
                 .then_with(|| left.first_seen.cmp(&right.first_seen))
                 .then_with(|| left.text.cmp(&right.text))
         });
-        if limit > 0 {
-            buckets.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        }
+        buckets.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
 
         Ok((
             buckets.into_iter().map(|bucket| bucket.text).collect(),
@@ -1389,7 +1419,7 @@ impl SearchServe for Composer {
     }
 
     fn healthy(&self) -> bool {
-        self.health.as_ref().is_none_or(|gate| gate())
+        self.trust() == Trust::Trusted
     }
 
     fn typeahead_enabled(&self) -> bool {
@@ -1407,12 +1437,12 @@ impl SearchServe for Composer {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use bitmagnet_model::{serialize_files, BlobFile, FilesStatus, Torrent};
+    use bitmagnet_model::{serialize_files, BlobFile, FilesStatus, Torrent, UnixMicros};
     use bitmagnet_proto::v1::{
         PathCandidate, PathCandidatesResponse, PathSearchHealth, SuggestResponse,
     };
@@ -1537,7 +1567,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PgSearchBackend for FakePg {
-        async fn torrent_content(&self, request: SearchRequest) -> crate::Result<SearchResult> {
+        async fn torrent_content(
+            &self,
+            request: SearchRequest,
+            _until: Instant,
+        ) -> crate::Result<SearchResult> {
             let search_call = {
                 let mut calls = self.calls.lock().expect("calls mutex poisoned");
                 calls.push(request.clone());
@@ -1616,6 +1650,7 @@ mod tests {
         async fn refine_metadata(
             &self,
             ids: &[InfoHash],
+            _until: Instant,
         ) -> crate::Result<HashMap<InfoHash, RefineMetadata>> {
             if self.fail_counts {
                 return Err(crate::Error::Pg("file-count failure".into()));
@@ -1645,6 +1680,7 @@ mod tests {
         async fn refined_aggregations(
             &self,
             request: SearchRequest,
+            _until: Instant,
         ) -> crate::Result<Aggregations> {
             self.agg_calls
                 .lock()
@@ -1801,7 +1837,11 @@ mod tests {
         }
     }
 
-    async fn search(composer: &Composer, limit: u32, offset: u32) -> (SearchResult, bool) {
+    async fn ask(
+        composer: &Composer,
+        limit: u32,
+        offset: u32,
+    ) -> crate::Result<PathAnswer<SearchResult>> {
         composer
             .torrent_content(
                 Filters {
@@ -1814,7 +1854,22 @@ mod tests {
                 Vec::new(),
             )
             .await
-            .unwrap()
+    }
+
+    async fn search(composer: &Composer, limit: u32, offset: u32) -> (SearchResult, Vec<Missing>) {
+        served(ask(composer, limit, offset).await)
+    }
+
+    async fn assert_declined(composer: &Composer, reason: Reason) {
+        let answer = ask(composer, 10, 0).await.expect("an answer");
+        assert_eq!(answer, PathAnswer::Declined(reason));
+    }
+
+    fn served(answer: crate::Result<PathAnswer<SearchResult>>) -> (SearchResult, Vec<Missing>) {
+        match answer.expect("an answer") {
+            PathAnswer::Served { result, missing } => (result, missing.into_iter().collect()),
+            other => panic!("not served: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1826,9 +1881,9 @@ mod tests {
         ));
         let composer = Composer::new(candidate_source, pg.clone(), config(), None);
 
-        let (result, served) = search(&composer, 1, 0).await;
+        let (result, missing) = search(&composer, 1, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, []);
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].info_hash, id(3));
         assert_eq!(result.items[0].title, "preserved-title-3");
@@ -1865,6 +1920,23 @@ mod tests {
         );
     }
 
+    /// As in PostgreSQL. Someone can ask for no rows to learn the count.
+    #[tokio::test]
+    async fn a_page_of_no_torrents_has_none() {
+        let candidates = Arc::new(FakeCandidates::returning(&[id(1), id(2)], 2));
+        let pg = Arc::new(FakePg::new(
+            vec![item(1, 1, true), item(2, 1, true)],
+            HashMap::from([(id(1), 1), (id(2), 1)]),
+        ));
+        let composer = Composer::new(candidates, pg, config(), None);
+
+        let (result, _) = search(&composer, 0, 0).await;
+
+        assert_eq!(result.items.len(), 0);
+        assert_eq!(result.total_count, 2);
+        assert!(result.has_next_page);
+    }
+
     #[test]
     fn refine_retains_decoded_files_only_for_matches_and_clears_raw_blob() {
         let candidates = Arc::new(FakeCandidates::returning(&[], 0));
@@ -1894,6 +1966,7 @@ mod tests {
                     retained_files: &mut retained_files,
                     retained_bytes: &mut retained_bytes,
                     chunk_decoded_bytes: &mut chunk_decoded_bytes,
+                    missing: &mut BTreeSet::new(),
                 },
             )
             .unwrap();
@@ -1923,9 +1996,9 @@ mod tests {
         cfg.max_decode_candidates = 2;
         let composer = Composer::new(candidate_source.clone(), pg, cfg, None);
 
-        let (result, served) = search(&composer, u32::MAX, u32::MAX).await;
+        let (result, missing) = search(&composer, u32::MAX, u32::MAX).await;
 
-        assert!(served);
+        assert_eq!(missing, []);
         // F5: this window is DEEP (need = u32::MAX+u32::MAX > max_decode_candidates),
         // so the latency floor (2) no longer binds — the window grows to the hard
         // MEMORY ceiling max_candidates (3). It is still hard-capped, just at the
@@ -2001,8 +2074,8 @@ mod tests {
             config(),
             None,
         );
-        let (result, served) = search(&below, 2, 6).await;
-        assert!(served);
+        let (result, missing) = search(&below, 2, 6).await;
+        assert_eq!(missing, []);
         assert!(
             result.has_next_page,
             "truncated window below the ceiling must report has_next_page=true"
@@ -2018,8 +2091,8 @@ mod tests {
             cfg,
             None,
         );
-        let (result, served) = search(&ceiling, 2, 6).await;
-        assert!(served);
+        let (result, missing) = search(&ceiling, 2, 6).await;
+        assert_eq!(missing, []);
         assert!(
             !result.has_next_page,
             "at the decode ceiling has_next_page must be false"
@@ -2041,9 +2114,9 @@ mod tests {
         let composer = Composer::new(candidate_source, pg.clone(), cfg, None)
             .with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 10, 0).await;
+        let (result, missing) = search(&composer, 10, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, [Missing::LargeTorrents]);
         assert_eq!(
             result
                 .items
@@ -2107,9 +2180,9 @@ mod tests {
         let composer = Composer::new(candidate_source, pg.clone(), cfg, None)
             .with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 10, 0).await;
+        let (result, missing) = search(&composer, 10, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, []);
         assert_eq!(
             result
                 .items
@@ -2158,9 +2231,9 @@ mod tests {
         let composer = Composer::new(candidate_source, pg.clone(), cfg, None)
             .with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 10, 0).await;
+        let (result, missing) = search(&composer, 10, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, []);
         assert_eq!(
             result
                 .items
@@ -2195,9 +2268,9 @@ mod tests {
         let composer = Composer::new(candidate_source.clone(), pg.clone(), config(), None)
             .with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 20, 0).await;
+        let (result, missing) = search(&composer, 20, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, []);
         assert_eq!(result.items.len(), 20);
         assert_eq!(candidate_source.requested_limit.load(Ordering::Relaxed), 80);
         let hydrate_calls = pg
@@ -2238,9 +2311,9 @@ mod tests {
         let composer = Composer::new(candidate_source, pg.clone(), cfg, None)
             .with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 10, 0).await;
+        let (result, missing) = search(&composer, 10, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, [Missing::Memory]);
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].info_hash, id(1));
         let agg_calls = pg.agg_calls();
@@ -2267,7 +2340,7 @@ mod tests {
         let mut options = query_options();
         options.retain_refine_files = false;
 
-        let (result, served) = composer
+        let answer = composer
             .torrent_content(
                 Filters {
                     query: "inception".to_owned(),
@@ -2278,10 +2351,10 @@ mod tests {
                 0,
                 Vec::new(),
             )
-            .await
-            .unwrap();
+            .await;
+        let (result, missing) = served(answer);
 
-        assert!(served);
+        assert_eq!(missing, []);
         assert_eq!(result.items.len(), 2);
         assert!(result.items.iter().all(|item| item.refine_files.is_empty()));
         assert!(result
@@ -2310,9 +2383,11 @@ mod tests {
             let composer =
                 Composer::new(candidates, pg, cfg, None).with_metrics(Arc::clone(&metrics));
 
-            let (result, served) = search(&composer, 10, 0).await;
+            let (result, missing) = search(&composer, 10, 0).await;
 
-            assert!(served);
+            let capped = expected_caps > 0;
+            assert_eq!(missing.contains(&Missing::Memory), capped);
+            assert_eq!(missing.len(), usize::from(capped));
             assert_eq!(result.items.len(), expected_items);
             assert_eq!(metrics.retained_capped_count(), expected_caps);
         }
@@ -2340,9 +2415,11 @@ mod tests {
             let composer =
                 Composer::new(candidates, pg, cfg, None).with_metrics(Arc::clone(&metrics));
 
-            let (result, served) = search(&composer, 10, 0).await;
+            let (result, missing) = search(&composer, 10, 0).await;
 
-            assert!(served);
+            let capped = expected_caps > 0;
+            assert_eq!(missing.contains(&Missing::Memory), capped);
+            assert_eq!(missing.len(), usize::from(capped));
             assert_eq!(result.items.len(), expected_items);
             assert_eq!(metrics.retained_capped_count(), expected_caps);
         }
@@ -2367,9 +2444,9 @@ mod tests {
         cfg.refine_decoded_byte_budget = 1_024;
         let composer = Composer::new(candidates, pg, cfg, None).with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 10, 0).await;
+        let (result, missing) = search(&composer, 10, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, [Missing::Memory]);
         assert!(result.items.is_empty());
         assert!(result.total_count_is_estimate);
         assert_eq!(metrics.retained_capped_count(), 1);
@@ -2389,9 +2466,9 @@ mod tests {
         let composer =
             Composer::new(candidates, backend, cfg, None).with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 10, 0).await;
+        let (result, missing) = search(&composer, 10, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, [Missing::LargeTorrents]);
         assert!(result.items.is_empty());
         assert!(result.total_count_is_estimate);
         assert!(
@@ -2401,7 +2478,7 @@ mod tests {
         assert_eq!(metrics.retained_capped_count(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn route_deadline_serves_accumulated_prefix_not_pg_fallback() {
         let candidate_source = Arc::new(FakeCandidates::returning(&[id(1), id(2)], 2));
         let mut fake_pg = FakePg::new(
@@ -2418,9 +2495,9 @@ mod tests {
         let composer =
             Composer::new(candidate_source, pg, cfg, None).with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 10, 0).await;
+        let (result, missing) = search(&composer, 10, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, [Missing::Time, Missing::Facets]);
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].info_hash, id(1));
         assert!(result.total_count_is_estimate);
@@ -2433,6 +2510,53 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_time_limit_without_any_row_is_an_error() {
+        let candidates = Arc::new(FakeCandidates::returning(&[id(1)], 1));
+        let mut fake_pg = FakePg::new(vec![item(1, 1, true)], HashMap::from([(id(1), 1)]));
+        fake_pg.delayed_ids.insert(id(1));
+        fake_pg.delay = Duration::from_millis(100);
+        let mut cfg = config();
+        cfg.route_timeout = Duration::from_millis(20);
+        let metrics = Arc::new(PathsearchMetrics::new());
+        let composer = Composer::new(candidates, Arc::new(fake_pg), cfg, None)
+            .with_metrics(Arc::clone(&metrics));
+
+        assert!(matches!(
+            ask(&composer, 10, 0).await,
+            Err(crate::Error::TimedOut)
+        ));
+        let rows = composer
+            .search_file_rows(
+                Filters {
+                    query: "inception".to_owned(),
+                    ..Filters::default()
+                },
+                query_options(),
+                10,
+                0,
+                Vec::new(),
+            )
+            .await;
+        assert!(matches!(rows, Err(crate::Error::TimedOut)));
+        assert_eq!(metrics.route_count(RouteResult::Error), 2);
+        assert_eq!(metrics.deadline_capped_count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_index_that_is_too_slow_declines() {
+        let mut candidates = FakeCandidates::returning(&[id(1)], 1);
+        candidates.delay = Duration::from_millis(100);
+        let pg = Arc::new(FakePg::new(
+            vec![item(1, 1, true)],
+            HashMap::from([(id(1), 1)]),
+        ));
+        let mut cfg = config();
+        cfg.route_timeout = Duration::from_millis(20);
+        let composer = Composer::new(Arc::new(candidates), pg, cfg, None);
+        assert_declined(&composer, Reason::IndexTimedOut).await;
+    }
+
     #[tokio::test]
     async fn saturated_refine_slot_sheds_multi_and_single_chunk_routes() {
         let candidates = Arc::new(FakeCandidates::returning(&[id(1), id(2)], 2));
@@ -2442,17 +2566,18 @@ mod tests {
         ));
         let mut cfg = config();
         cfg.max_chunk_torrents = 1;
-        cfg.slot_wait = Duration::from_millis(1);
+        cfg.slot_wait = Some(Duration::from_millis(1));
         let metrics = Arc::new(PathsearchMetrics::new());
         let composer = Composer::new(candidates, pg, cfg, None).with_metrics(Arc::clone(&metrics));
         let held = composer.refine_slots.acquire().await.unwrap();
 
-        let (shed, served) = search(&composer, 10, 0).await;
+        assert!(matches!(
+            ask(&composer, 10, 0).await,
+            Err(crate::Error::Busy)
+        ));
 
-        assert!(served);
-        assert!(shed.items.is_empty());
         assert_eq!(metrics.shed_count(), 1);
-        assert_eq!(metrics.route_count(RouteResult::Served), 1);
+        assert_eq!(metrics.route_count(RouteResult::Error), 1);
         assert_eq!(
             metrics.phase_sample_count(PathsearchPhase::RefineSlotWait),
             1
@@ -2466,21 +2591,49 @@ mod tests {
         ));
         let mut cfg = config();
         cfg.max_chunk_torrents = 2;
-        cfg.slot_wait = Duration::from_millis(1);
+        cfg.slot_wait = Some(Duration::from_millis(1));
         let composer = Composer::new(candidates, pg, cfg, None).with_metrics(Arc::clone(&metrics));
         let held = composer.refine_slots.acquire().await.unwrap();
 
-        let (single_chunk_shed, served) = search(&composer, 10, 0).await;
+        assert!(matches!(
+            ask(&composer, 10, 0).await,
+            Err(crate::Error::Busy)
+        ));
 
-        assert!(served);
-        assert!(single_chunk_shed.items.is_empty());
         assert_eq!(metrics.shed_count(), 2);
-        assert_eq!(metrics.route_count(RouteResult::Served), 2);
+        assert_eq!(metrics.route_count(RouteResult::Error), 2);
+        assert_eq!(metrics.route_count(RouteResult::Served), 0);
         assert_eq!(
             metrics.phase_sample_count(PathsearchPhase::RefineSlotWait),
             2
         );
+
+        // The other routes read candidates in the same slots.
+        let filters = Filters {
+            query: "inception".to_owned(),
+            ..Filters::default()
+        };
+        let rows = composer
+            .search_file_rows(filters.clone(), query_options(), 10, 0, Vec::new())
+            .await;
+        assert!(matches!(rows, Err(crate::Error::Busy)));
+        let paths = composer
+            .collapse_paths(filters, query_options(), 10, 0, Vec::new())
+            .await;
+        assert!(matches!(paths, Err(crate::Error::Busy)));
         drop(held);
+
+        // Without a wait, a free slot is still taken.
+        let candidates = Arc::new(FakeCandidates::returning(&[id(1)], 1));
+        let pg = Arc::new(FakePg::new(
+            vec![item(1, 1, true)],
+            HashMap::from([(id(1), 1)]),
+        ));
+        let mut cfg = config();
+        cfg.slot_wait = Some(Duration::ZERO);
+        let composer = Composer::new(candidates, pg, cfg, None);
+        let (result, _) = search(&composer, 10, 0).await;
+        assert_eq!(result.items.len(), 1);
     }
 
     #[tokio::test]
@@ -2494,9 +2647,9 @@ mod tests {
         let composer = Composer::new(candidates, pg.clone(), config(), None)
             .with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 10, 0).await;
+        let (result, missing) = search(&composer, 10, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, []);
         assert!(result.items.is_empty());
         assert!(result.aggregations.is_empty());
         assert_eq!(pg.calls().len(), 1, "only the hydrate backend should run");
@@ -2522,9 +2675,9 @@ mod tests {
         let composer = Composer::new(candidates, Arc::new(fake_pg), config(), None)
             .with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 10, 0).await;
+        let (result, missing) = search(&composer, 10, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, [Missing::Facets]);
         assert_eq!(result.items.len(), 1);
         assert!(result.aggregations.is_empty());
         assert_eq!(metrics.agg_error_count(), 1);
@@ -2569,9 +2722,9 @@ mod tests {
         let composer = Composer::new(candidate_source.clone(), pg.clone(), cfg, None)
             .with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 50, 0).await;
+        let (result, missing) = search(&composer, 50, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, [Missing::Memory]);
         assert!(result.total_count_is_estimate);
         assert_eq!(
             candidate_source.requested_limit.load(Ordering::Relaxed),
@@ -2637,9 +2790,9 @@ mod tests {
         let metrics = Arc::new(PathsearchMetrics::new());
         let composer = Composer::new(candidates, pg, cfg, None).with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = search(&composer, 10, 0).await;
+        let (result, missing) = search(&composer, 10, 0).await;
 
-        assert!(served);
+        assert_eq!(missing, [Missing::LargeTorrents]);
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].info_hash, id(2));
         assert_eq!(metrics.refine_declined_count(), 1);
@@ -2666,7 +2819,7 @@ mod tests {
         let mut cfg = config();
         cfg.max_concurrent_refines = usize::MAX;
         cfg.route_timeout = Duration::MAX;
-        cfg.slot_wait = Duration::MAX;
+        cfg.slot_wait = Some(Duration::MAX);
         let composer = Composer::new(candidates, pg, cfg, None);
 
         assert_eq!(
@@ -2700,7 +2853,7 @@ mod tests {
         let metrics = Arc::new(PathsearchMetrics::new());
         let composer = Composer::new(Arc::new(failing_l3), pg, config(), None)
             .with_metrics(Arc::clone(&metrics));
-        assert!(!search(&composer, 10, 0).await.1);
+        assert_declined(&composer, Reason::IndexFailed).await;
         assert_eq!(metrics.phase_sample_count(PathsearchPhase::CandidateIds), 1);
         assert_eq!(
             metrics.phase_sample_count(PathsearchPhase::RouteTotal),
@@ -2721,14 +2874,14 @@ mod tests {
         let mut failing_counts = FakePg::new(vec![item(1, 1, true)], HashMap::new());
         failing_counts.fail_counts = true;
         let composer = Composer::new(candidates, Arc::new(failing_counts), config(), None);
-        assert!(!search(&composer, 10, 0).await.1);
+        assert_declined(&composer, Reason::CandidatesUnreadable).await;
 
         let candidates = Arc::new(FakeCandidates::returning(&[id(1)], 1));
         let mut missing = item(1, 1, true);
         missing.torrent.files_data = None;
         let pg = Arc::new(FakePg::new(vec![missing], HashMap::from([(id(1), 1)])));
         let composer = Composer::new(candidates, pg, config(), None);
-        assert!(!search(&composer, 10, 0).await.1);
+        assert_declined(&composer, Reason::CandidatesUnreadable).await;
 
         let candidates = Arc::new(FakeCandidates::returning(&[id(1)], 1));
         let mut failing_search = FakePg::new(vec![item(1, 1, true)], HashMap::from([(id(1), 1)]));
@@ -2736,7 +2889,7 @@ mod tests {
         let metrics = Arc::new(PathsearchMetrics::new());
         let composer = Composer::new(candidates, Arc::new(failing_search), config(), None)
             .with_metrics(Arc::clone(&metrics));
-        assert!(!search(&composer, 10, 0).await.1);
+        assert_declined(&composer, Reason::CandidatesUnreadable).await;
         assert_eq!(metrics.phase_sample_count(PathsearchPhase::HydrateChunk), 1);
         assert_eq!(
             metrics.phase_sample_count(PathsearchPhase::RefineChunk),
@@ -2749,24 +2902,39 @@ mod tests {
     #[tokio::test]
     async fn zero_candidates_are_authoritative_only_while_health_gate_is_healthy() {
         let pg = Arc::new(FakePg::new(Vec::new(), HashMap::new()));
-        let unhealthy: HealthGate = Arc::new(|| false);
+        let unhealthy: HealthGate = Arc::new(|| Trust::Unavailable);
         let composer = Composer::new(
             Arc::new(FakeCandidates::returning(&[], 0)),
             pg.clone(),
             config(),
             Some(unhealthy),
         );
-        assert!(!search(&composer, 10, 0).await.1);
+        assert_declined(&composer, Reason::IndexUnavailable).await;
 
-        let healthy: HealthGate = Arc::new(|| true);
+        // It is trusted when the search starts, and not any more when the index has replied.
+        let asked = AtomicU32::new(0);
+        let falls_behind: HealthGate =
+            Arc::new(move || match asked.fetch_add(1, Ordering::Relaxed) {
+                0 => Trust::Trusted,
+                _ => Trust::Behind,
+            });
+        let composer = Composer::new(
+            Arc::new(FakeCandidates::returning(&[], 0)),
+            pg.clone(),
+            config(),
+            Some(falls_behind),
+        );
+        assert_declined(&composer, Reason::IndexBehind).await;
+
+        let healthy: HealthGate = Arc::new(|| Trust::Trusted);
         let composer = Composer::new(
             Arc::new(FakeCandidates::returning(&[], 0)),
             pg,
             config(),
             Some(healthy),
         );
-        let (result, served) = search(&composer, 10, 0).await;
-        assert!(served);
+        let (result, missing) = search(&composer, 10, 0).await;
+        assert_eq!(missing, []);
         assert!(result.items.is_empty());
         assert!(result.total_count_is_estimate);
     }
@@ -2827,20 +2995,24 @@ mod tests {
     #[tokio::test]
     async fn file_rows_default_size_and_torrent_field_sorts_are_deterministic() {
         let mut missing = item_with_files(1, vec![file(0, "movie-missing.mkv", "mkv", 100)]);
-        missing.seeders = None;
-        missing.published_at = 10;
-        missing.torrent_content_updated_at = 30;
+        // The numbers of the sources would give the opposite order.
+        missing.torrent_content.seeders = None;
+        missing.max_source_seeders = Some(100);
+        missing.published_at = UnixMicros(10);
+        missing.torrent_content_updated_at = UnixMicros(30);
         missing.dht_last_seen_at = None;
         let mut newest = item_with_files(2, vec![file(0, "movie-new.mkv", "mkv", 900)]);
-        newest.seeders = Some(19);
-        newest.published_at = 30;
-        newest.torrent_content_updated_at = 10;
-        newest.dht_last_seen_at = Some(30);
+        newest.torrent_content.seeders = Some(19);
+        newest.max_source_seeders = Some(1);
+        newest.published_at = UnixMicros(30);
+        newest.torrent_content_updated_at = UnixMicros(10);
+        newest.dht_last_seen_at = Some(UnixMicros(30));
         let mut older = item_with_files(3, vec![file(0, "movie-old.mkv", "mkv", 500)]);
-        older.seeders = Some(8);
-        older.published_at = 20;
-        older.torrent_content_updated_at = 20;
-        older.dht_last_seen_at = Some(20);
+        older.torrent_content.seeders = Some(8);
+        older.max_source_seeders = Some(50);
+        older.published_at = UnixMicros(20);
+        older.torrent_content_updated_at = UnixMicros(20);
+        older.dht_last_seen_at = Some(UnixMicros(20));
 
         let candidates = Arc::new(FakeCandidates::returning(&[id(1), id(2), id(3)], 3));
         let pg = Arc::new(FakePg::new(
@@ -3070,7 +3242,7 @@ mod tests {
         assert_eq!(metrics.route_count(RouteResult::Fallback), 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn c4_deadline_serves_accumulated_prefix_and_dependency_failure_falls_back() {
         let candidates = Arc::new(FakeCandidates::returning(&[id(1), id(2)], 2));
         let mut fake_pg = FakePg::new(

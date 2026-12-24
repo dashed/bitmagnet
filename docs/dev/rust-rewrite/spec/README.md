@@ -28,10 +28,12 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
+| `search_route.spock` | With an index that is behind, stalls or breaks, does each torrent search get one answer in time, and is an error never shown as "no results"? | Yes in Rust. An index that falls behind can still hide a new torrent until the next health check. See [below](#driving-the-real-torrent-search) |
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
+| `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
 | `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the observer. The crawler still has a copy of its own. See [below](#how-a-program-starts-runs-and-ends) |
 
 ## What is established, and what isn't
@@ -77,7 +79,8 @@ warning that shows it.
 
 `campaigns.py drivers` runs as many `test` blocks at once as there are processors. So a driver needs a
 database of its own, and must wait for what it has to see, not for a time. It refuses a step that would
-change nothing: otherwise a run can be long and still go nowhere.
+change nothing: otherwise a run can be long and still go nowhere. In CI, a job leaves out the drivers
+that the list gives to another job.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
@@ -90,7 +93,7 @@ written by hand: a recorded run against a broken model, `trace SPEC/RUN::MODEL  
 guess, the output shows the real one. A test needs a line if its module or Go package has one in the
 list, and an Ephyra property always does. When a branch changes a number, its line changes too.
 
-In these two jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
+In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
 
 | Contract | Code it is about | Model or generator | Driver or reader | What runs it |
 | --- | --- | --- | --- | --- |
@@ -107,13 +110,16 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
 | Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
 | A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
+| A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
+| What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
 | The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, `parquet_fold.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/`, `merge_memory.rs` | `campaigns.py drivers`, `cargo test --test publish_pg`, and `--test merge_memory` in the job `docker-filesearch` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
-A change to any of these files, or to a migration, starts both jobs whole. There is no selection
+A change to any of these files, or to a migration, starts the jobs whole. There is no selection
 within a job.
 
 What this does not show:
@@ -902,6 +908,40 @@ cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
 
 `EPHYRA_SEED` picks other histories, and `BITMAGNET_SEARCH_HISTORIES` sets how many.
 
+### Driving the real torrent search
+
+The `test` blocks in `search_route.spock` have Spock pick what happens, and the real search answer:
+the path index falls behind, a backend breaks or recovers; a health check starts and ends; someone
+searches, leaves or reads the answer; a backend replies or fails; time passes. A backend stalls when
+Spock doesn't pick its reply.
+
+Real are the search service with both clients, the health check, and PostgreSQL with its rows and its
+text search. The path index is a small gRPC server that answers when Spock says so. Between the
+service and PostgreSQL, a relay holds each statement of a search until Spock lets it go or cuts its
+connection. The service's clock stands still but for the steps in which time passes.
+
+After each step the driver (`bitmagnet-service/src/search_drive`) reads from both networks which
+backend has a question of which search, and how many it got. An answer must have the torrents and the
+facets that the driver wrote. When a search is over, no backend may still work on it.
+
+One kind of torrent has 18,000 files, and what people search for is in the path of the last one. The
+real writer cuts PostgreSQL's text of a torrent at a size limit, so only the index finds it.
+
+| Test | The search | Must |
+| --- | --- | --- |
+| `one_search_at_a_time`, `two_searches_at_once`, `two_searches_that_do_not_wait` | As it is | Agree at every step |
+| `before_an_overload_is_empty`, `before_late_rows_are_empty` | With no turn or no time to read a row, gives an empty page and no error, as before | Be caught |
+| `before_postgresql_has_no_limit` | Lets PostgreSQL search for as long as it likes, as before | Be caught |
+| `bug_a_failure_is_empty` | Gives an empty page when the index fails | Be caught |
+| `bug_always_falls_back`, `bug_never_trusts_again` | Never asks the index, or not after it has recovered | Be caught |
+| `bug_always_refuses` | Answers every search with an error | Be caught |
+| `bug_hides_the_fallback`, `bug_hides_lost_facets` | Does not say that PostgreSQL stood in, or that the facets are missing | Be caught |
+
+```sh
+export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable'
+spock test docs/dev/rust-rewrite/spec/search_route.spock
+```
+
 ### Limits, and a lagging index
 
 - **A commit later than the lag** (30 seconds) is missed until the torrent changes again. A row has
@@ -1201,6 +1241,33 @@ real crawler.
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
 ```
 
+### The books of one stage
+
+What a stage takes, holds, hands on and drops is counted in one place, the crate
+`bitmagnet-stage-ledger`. It is arithmetic, without I/O, tasks or a clock. In `stage_ledger.spock` each
+of its functions is a step.
+
+`spock check` explores all states of a few hashes. The model `any_size` has no size: the number of
+batches and the limit are left open. `spock prove` shows by induction that no step breaks a rule, so
+these hold for any number of hashes, results and batches and for every limit:
+
+- Every hash that was taken fills a batch, is at work, or is in one counter. The same goes for results.
+- No more batches are at work than the limit allows.
+- Once the stage is closed, no hash is taken and no batch goes to work.
+- No counter goes down.
+- What a dropped side effect was about, such as a write, is never counted as done or as undone.
+
+**What the proof leaves out**, and `spock check` shows only for two batches with two or three hashes:
+
+- that the numbers for what is at work are the sums over the batches that are
+- that a closed stage ends
+
+In `campaigns.txt` a proof is a line of the kind `inductive`. It says something about the model, for
+every size. It says nothing about the Rust code: that is what the `test` blocks are for. They take the
+same steps with the real ledger and compare every number. `any_size~DropsUncounted` is the same proof of a
+model with that flaw. `campaigns.py` puts the flaw in, and the proof has to fail at the step that the line
+names.
+
 ## How a program starts, runs and ends
 
 The two DHT programs had a copy each of the same 680 lines: signals, an HTTP server, a metrics server and
@@ -1389,5 +1456,8 @@ longer needed. The model has two limits to keep in mind:
   the driven runs. A hash comes only once, a batch fails or succeeds as a whole, and no stage panics. The
   nine tasks of the maintenance are one object there, and so are the routing table and the blocking
   filter, which never fail.
+- `stage_ledger.spock` has integers without a largest value, and the code has 64 bits. It assumes fewer
+  than 2^64 hashes and results, and that a batch goes back to the ledger that it came from. The driven
+  runs have two batches and 60 steps.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
   made up. It generates no job of more than three torrents, and only short file lists.
