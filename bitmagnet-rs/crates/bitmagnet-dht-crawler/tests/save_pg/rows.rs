@@ -16,6 +16,7 @@ use ephyra::prelude::*;
 use ephyra::{gens, TestResult};
 use serde_json::{json, Value};
 use sqlx::{AssertSqlSafe, ConnectOptions as _, Row as _};
+use tokio::sync::Mutex;
 
 use super::commit_proxy::Fate;
 use super::crawler::{hashes, request, Answer, Crawler, Stop, FILES};
@@ -238,7 +239,8 @@ fn encode_hex(bytes: &[u8]) -> String {
     })
 }
 
-/// Everything that a save has written, except for what differs at each run.
+/// Everything that a save has written, except for what differs at each run. The jobs
+/// come in the order in which they are due.
 async fn rows(database: &Database) -> Vec<Value> {
     let database = database.reconnected().await;
     let mut rows = Vec::new();
@@ -252,7 +254,7 @@ async fn rows(database: &Database) -> Vec<Value> {
                     to_jsonb(t) ->> 'compressed_bytes' AS size, \
                     (SELECT octet_length(files_data) FROM torrents \
                      WHERE to_jsonb(info_hash) = to_jsonb(t) -> 'info_hash')::text AS real_size \
-             FROM public.{table} t"
+             FROM public.{table} t ORDER BY to_jsonb(t) -> 'run_after'"
         );
         let mut found: Vec<Value> = sqlx::query(AssertSqlSafe(sql))
             .fetch_all(&database.pool)
@@ -272,7 +274,9 @@ async fn rows(database: &Database) -> Vec<Value> {
                 })
             })
             .collect();
-        found.sort_by_key(Value::to_string);
+        if table != "queue_jobs" {
+            found.sort_by_key(Value::to_string);
+        }
         rows.append(&mut found);
     }
     rows
@@ -339,6 +343,54 @@ async fn compare(rust: &Database, go: &mut (Go, Database), batch: &[Info]) -> Re
     Ok(())
 }
 
+/// The crawlers, each with a database of its own.
+struct Both {
+    rust: Database,
+    go: Mutex<(Go, Database)>,
+}
+
+impl Both {
+    async fn start(purpose: &str) -> Self {
+        let rust = Database::copy(&format!("{purpose}_rust")).await;
+        let go = Database::copy(&format!("{purpose}_go")).await;
+        Self {
+            rust,
+            go: Mutex::new((Go::start(&go), go)),
+        }
+    }
+
+    async fn compare(&self, batch: &[Info]) -> Result<(), String> {
+        compare(&self.rust, &mut *self.go.lock().await, batch).await
+    }
+
+    async fn end(self) {
+        let (program, go) = self.go.into_inner();
+        drop(program);
+        self.rust.drop().await;
+        go.drop().await;
+    }
+}
+
+/// It gets three jobs, which are due in the order of the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_CRAWLER_ROWS_GO"]
+async fn a_large_batch_has_the_rows_of_go() {
+    let both = Both::start("large").await;
+    let batch: Vec<Info> = (0..250)
+        .map(|n| Info {
+            name: format!("Synthetic Story {n}"),
+            other_name: None,
+            content: Content::Single(n),
+            is_private: None,
+            is_v2: false,
+            is_known: false,
+        })
+        .collect();
+    both.compare(&batch).await.expect("the rows of Go");
+    assert_eq!(both.rust.jobs().await.len(), 3);
+    both.end().await;
+}
+
 #[test]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_CRAWLER_ROWS_GO"]
 fn a_batch_has_the_rows_of_go() {
@@ -347,14 +399,7 @@ fn a_batch_has_the_rows_of_go() {
         .enable_all()
         .build()
         .expect("a runtime");
-    let (rust, go) = runtime.block_on(async {
-        (
-            Database::copy("rows_rust").await,
-            Database::copy("rows_go").await,
-        )
-    });
-    let program = Go::start(&go);
-    let state = tokio::sync::Mutex::new((program, go));
+    let both = runtime.block_on(Both::start("rows"));
     let config = Config::default()
         .name("crawler_rows")
         .seed(20_261_224)
@@ -371,11 +416,7 @@ fn a_batch_has_the_rows_of_go() {
             ),
             "too many files",
         );
-        let result = runtime.block_on(async {
-            let mut go = state.lock().await;
-            compare(&rust, &mut go, &batch).await
-        });
-        match result {
+        match runtime.block_on(both.compare(&batch)) {
             Ok(()) => TestResult::Pass,
             Err(why) => TestResult::fail(why),
         }
@@ -385,10 +426,5 @@ fn a_batch_has_the_rows_of_go() {
     for common in ["version 2", "a torrent that is there", "too many files"] {
         assert!(report.labels.contains_key(common), "no batch had {common}");
     }
-    let (program, go) = state.into_inner();
-    drop(program);
-    runtime.block_on(async {
-        rust.drop().await;
-        go.drop().await;
-    });
+    runtime.block_on(both.end());
 }
