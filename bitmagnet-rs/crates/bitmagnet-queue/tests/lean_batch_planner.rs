@@ -11,11 +11,10 @@
 //!   cargo test -p bitmagnet-queue --test lean_batch_planner -- --ignored
 //! ```
 
+mod lean_program;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, PoisonError};
 
 use bitmagnet_queue::{
     BatchPlan, BatchPlanError, BatchPlanner, BatchSelection, ProcessTorrentBatchParams,
@@ -23,58 +22,8 @@ use bitmagnet_queue::{
 };
 use ephyra::prelude::*;
 use ephyra::{Source, TestResult};
+use lean_program::{assert_agreed, config, Definition};
 use serde_json::{json, Value};
-
-// The Lean program.
-
-struct Lean {
-    _process: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-impl Lean {
-    fn start() -> Self {
-        let program = std::env::var("BITMAGNET_LEAN_BATCH_PLANNER")
-            .expect("BITMAGNET_LEAN_BATCH_PLANNER names the program that `lake build` made");
-        let mut process = Command::new(&program)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|error| panic!("start {program}: {error}"));
-        Self {
-            input: process.stdin.take().expect("piped"),
-            output: BufReader::new(process.stdout.take().expect("piped")),
-            _process: process,
-        }
-    }
-
-    fn ask(&mut self, operation: &Value) -> Value {
-        writeln!(self.input, "{operation}").expect("the Lean program reads");
-        let mut answer = String::new();
-        self.output
-            .read_line(&mut answer)
-            .expect("the Lean program answers");
-        serde_json::from_str(&answer)
-            .unwrap_or_else(|error| panic!("{operation}: the answer is {answer:?}: {error}"))
-    }
-}
-
-/// One program for a whole campaign. A new planner forgets the one before it.
-struct Definition(Mutex<Lean>);
-
-impl Definition {
-    fn start() -> Self {
-        Self(Mutex::new(Lean::start()))
-    }
-
-    fn ask(&self, operation: &Value) -> Value {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ask(operation)
-    }
-}
 
 // What can be seen of the real planner, in the words of the Lean program.
 
@@ -368,30 +317,6 @@ fn shrink_message(
     ControlFlow::Continue(())
 }
 
-/// Fixed inputs, so a run repeats exactly.
-fn config(name: &str, tests: u64) -> Config {
-    Config::default()
-        .name(name)
-        .seed(20_261_224)
-        .tests(tests)
-        .no_regressions()
-}
-
-/// Agreement on inputs that never reach a kind of step shows nothing about it:
-/// each `kind` must have come up in at least one test in a hundred.
-fn assert_agreed(report: &ephyra::Report, kinds: &[&str]) {
-    println!("{report}");
-    report.assert_passed();
-    for kind in kinds {
-        let seen = report.labels.get(*kind).copied().unwrap_or_default();
-        assert!(
-            seen * 100 >= report.tests,
-            "{kind}: {seen} of {} tests",
-            report.tests
-        );
-    }
-}
-
 const KINDS_OF_CALLS: [&str; 20] = [
     "a full page is taken",
     "a short page is taken",
@@ -494,7 +419,7 @@ fn kinds_of(calls: &Calls, at: usize, before: &Value, after: &Value) -> Vec<&'st
 #[test]
 #[ignore = "needs BITMAGNET_LEAN_BATCH_PLANNER"]
 fn each_call_does_what_the_lean_definition_does() {
-    let lean = Definition::start();
+    let lean = Definition::start("BITMAGNET_LEAN_BATCH_PLANNER");
     let report = check(
         &config("batch_planner", 10_000),
         calls.with_shrink(shrink_calls),
@@ -638,7 +563,7 @@ const KINDS_OF_BATCHES: [&str; 9] = [
 #[test]
 #[ignore = "needs BITMAGNET_LEAN_BATCH_PLANNER"]
 fn a_batch_ends_as_the_lean_definition_does() {
-    let lean = Definition::start();
+    let lean = Definition::start("BITMAGNET_LEAN_BATCH_PLANNER");
     let report = check(
         &config("batch_runs", 10_000),
         batch.with_shrink(shrink_batch),
