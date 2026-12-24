@@ -235,7 +235,7 @@ A batch of torrents is saved together with jobs that will read it, or not at all
 - **Evidence:** `model crawler_save::*`, `driver crawler_save::*`, `generated crawler_saves`, `generated crawler_rows`
 - **Controls:** in the same campaigns
 - **Bounds:** Two torrents and up to three batches in the model. The generated runs have batches of up to 180 torrents.
-- **Missing:** Nothing for level 3. A connection that is dead but not closed holds up a save, which no run tries.
+- **Missing:** Nothing for level 3.
 - **Architecture:** None.
 - **Way to L3:** Spock drives the real writer beside jobs that wait and run. Ephyra compares it with Go.
 - **Done when:** `INSERT INTO queue_jobs` is left in one file of the workspace, and the old writer is refused by the driver.
@@ -444,13 +444,13 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `\bpool\.begin(_with)?\(|transaction = self\.pool\.begin\(` only in `bitmagnet-blocking/src/versions.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-dht-crawler/src/pg_save.rs`, `bitmagnet-graphql/src/schema/metrics.rs`, `bitmagnet-graphql/src/schema/queue_jobs.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`
+- **Choke points:** `\bpool\.begin(_with)?\(|transaction = self\.pool\.begin\(` only in `bitmagnet-blocking/src/versions.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-graphql/src/schema/metrics.rs`, `bitmagnet-graphql/src/schema/queue_jobs.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
 - **Evidence:** `model lost_replies::*`, `driver lost_replies::*`, `test worker_pg::lost_replies::*`, `driver crawler_save::*`
 - **Controls:** in the same campaigns
-- **Bounds:** Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources is not driven.
+- **Bounds:** Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources has cases on PostgreSQL, but no model.
 - **Missing:** The other writers.
 - **Architecture:** Each write goes through `BoundedTransaction`, whose commit has three answers and a time limit.
 - **Way to L4:** The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing.
@@ -671,7 +671,7 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 
 | Abstraction | Rules out | Now | Next |
 | --- | --- | --- | --- |
-| **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a statement that hangs, a limit that somebody forgot | In use for reads and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move. | The writers of the crawler that save sources, then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
+| **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a statement that hangs, a limit that somebody forgot | In use for reads, for the cleanup of the queue and for both writers of the crawler. Two answers only for `sqlx`, which is why the others have to move. | The claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | Every writer moves to it, and roles lose the right to insert jobs in any other way. |
 | **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the shadow use it. The cleanup is a step of it. | The `process_torrent` worker moves to it, see [#53](https://github.com/dashed/bitmagnet/issues/53). |
 | **One stage of the crawler**<br>`bitmagnet-dht-crawler/src/stage.rs` | A hash lost without a trace, a stage that misses the stop, a limit that one stage counts differently | All stages but triage say only what they do with a hash and where the result goes. Triage shares the queue's end and the books, and has a loop of its own. The two stages that save also share what the writer's answer means, in `batch_write.rs`. | Triage's loop, if the module can end a stage because a next queue has closed. |

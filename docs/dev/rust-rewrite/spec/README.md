@@ -468,7 +468,8 @@ spock test docs/dev/rust-rewrite/spec/ensure_job.spock
 The crawler collects up to 1,000 torrents, and saves them with their jobs in one transaction. An active
 job for the same torrents used to roll back all of them, in Go and in Rust. Now the writer asks for its
 jobs as [above](#a-job-for-a-change). After an error that has nothing to do with the batch, such as a
-broken connection or a deadlock, it saves the batch again, three times at most.
+broken connection or a deadlock, it saves the batch again, three times at most. Each try has a time
+limit.
 
 `crawler_save.spock` has two crawlers whose batches overlap, and jobs that wait, run and fail. A
 statement can fail, a commit can fail, its reply can get lost, and a crawler can be killed. The rules:
@@ -494,6 +495,10 @@ Two generated campaigns are beside it. In `crawler_saves` two crawlers, two work
 for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies and
 kills. At the end the last change of each torrent must have been read. `crawler_rows` gives generated
 info dictionaries to the crawlers in Go and in Rust, and compares all rows that they write.
+
+Not in the model, but as cases in `save_pg/`: a lock that is never released, a commit that is never
+answered, and one that PostgreSQL refuses. `sources` has them for the crawler's other writer, which
+counts how often a torrent was seen, and tries nothing twice.
 
 ```sh
 export BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=...   # migrated, and used by nothing else

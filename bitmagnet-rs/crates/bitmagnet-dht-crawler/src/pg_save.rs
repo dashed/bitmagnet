@@ -14,8 +14,8 @@ use crate::batch_write::DhtBatchWriteError;
 const ATTEMPTS: usize = 3;
 /// How long one try may take, with the wait for a connection.
 ///
-/// It is there for a connection that has died without a word, which would hold up the stage for ever.
-/// A batch that needs longer is never saved, so this is far more than one takes.
+/// It is there for a lock that nobody lets go of, and for an answer that never comes, as either would
+/// hold up the stage. A batch that needs longer is never saved, so this is far more than one takes.
 const LIMIT: Duration = Duration::from_secs(120);
 /// How long [`PgSaver::save_again`] waits before it tries again.
 const PAUSE: Duration = Duration::from_secs(1);

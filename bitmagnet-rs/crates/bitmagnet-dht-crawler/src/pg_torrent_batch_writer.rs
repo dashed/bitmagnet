@@ -14,6 +14,7 @@ use crate::pg_save::{inserts, Insert, PgSaver};
 use crate::{
     DhtTorrentBatchWriter, DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite,
     DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan, DhtTorrentWrite,
+    DHT_TORRENT_CLASSIFIER_BATCH_LIMIT,
 };
 
 /// Maximum rows in one torrents/files/summaries/sources statement.
@@ -27,9 +28,11 @@ const SUMMARIES: &str = "torrent_file_summary";
 const SOURCES: &str = "torrents_torrent_sources";
 const PIECES: &str = "torrent_pieces";
 
-/// Why a batch is not saved, or may not be.
+/// Why a batch is refused before PostgreSQL is asked.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PgDhtTorrentBatchWriterError {
+    #[error("{torrents} torrents with {jobs} jobs, so nothing would classify some of them")]
+    TorrentsWithoutJob { torrents: usize, jobs: usize },
     #[error(
         "duplicate torrent info hash {info_hash} at indexes {first_index} and {duplicate_index}"
     )]
@@ -228,6 +231,10 @@ struct PreparedPieces<'a> {
 fn prepare_plan(
     plan: &DhtTorrentTransactionPlan,
 ) -> Result<PreparedPlan<'_>, PgDhtTorrentBatchWriterError> {
+    let (torrents, jobs) = (plan.torrents.len(), plan.queue_jobs.len());
+    if jobs < torrents.div_ceil(DHT_TORRENT_CLASSIFIER_BATCH_LIMIT) {
+        return Err(PgDhtTorrentBatchWriterError::TorrentsWithoutJob { torrents, jobs });
+    }
     Ok(PreparedPlan {
         torrents: prepare_torrents(&plan.torrents)?,
         files: prepare_files(&plan.files)?,
@@ -1021,7 +1028,7 @@ mod tests {
             file_summaries: (0..101).map(summary).collect(),
             sources: (0..101).map(source).collect(),
             pieces: (0..11).map(pieces).collect(),
-            queue_jobs: Vec::new(),
+            queue_jobs: vec![queue_job(1), queue_job(2)],
         };
         let prepared = prepare_plan(&plan).unwrap();
 
@@ -1324,6 +1331,20 @@ mod tests {
                 PgSaveError::Begin(BoundedError::Database(sqlx::Error::PoolClosed))
             ));
         }
+
+        let mut without_job = valid_plan();
+        without_job.queue_jobs.clear();
+        let error = DhtTorrentBatchWriter::write_batch(&adapter, &without_job)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, DhtBatchWriteError::Rejected { .. }));
+        assert!(matches!(
+            typed_source::<PgDhtTorrentBatchWriterError>(&error),
+            PgDhtTorrentBatchWriterError::TorrentsWithoutJob {
+                torrents: 1,
+                jobs: 0,
+            }
+        ));
 
         let mut invalid = valid_plan();
         invalid.torrents[0].size = i64::MAX as u64 + 1;

@@ -417,8 +417,8 @@ it takes a connection it checks what PostgreSQL would refuse, and an error there
 
 One transaction writes, in this order, `torrents`, `torrent_files`,
 `torrent_file_summary`, `torrents_torrent_sources` and `torrent_pieces`, with at
-most 100 rows in a statement, or 10 of pieces. Then it calls
-`ensure_jobs_after_commit` of `bitmagnet-queue` for the plan's jobs. Affected-row
+most 100 rows in a statement, or 10 of pieces. Then it runs
+`ensure_jobs_statement` of `bitmagnet-queue` for the plan's jobs. Affected-row
 counts are ignored.
 
 **An active job costs no torrent.** The queue takes no second active job with the
@@ -431,8 +431,13 @@ nothing to do with the plan, it saves the same plan up to twice more, with a sec
 in between. That changes nothing if the plan was saved: the inserts meet their own
 rows. Go's crawler does the same.
 
+**Each attempt has a time limit** of two minutes, with the wait for a connection. It is
+a `BoundedTransaction`, so PostgreSQL ends the statement at the limit too, and the
+connection is closed, not used again. Without a limit, a lock that nobody lets go of or
+an answer that never comes would hold up the crawler for as long as that lasts.
+
 - `Rejected`: no attempt has sent a `COMMIT` that was not answered, so nothing is
-  saved.
+  saved. A `COMMIT` that PostgreSQL refuses is an answer.
 - `OutcomeUnknown`: one has, and no later one succeeded. All of the plan is saved, or
   nothing.
 
@@ -665,9 +670,9 @@ The statement inserts only where the parent torrent exists. Conflict target
 logical no-op. The adapter ignores `rows_affected`, so a successful call
 confirms the atomic transaction rather than one affected row per input.
 
-Every error before the `COMMIT` returns `Rejected`: without a `COMMIT` nothing is
-saved, whether the rollback arrives or not. Every `COMMIT` error is
-`OutcomeUnknown`. The rows are written in the order of their info hashes, so two
+The transaction is the same `BoundedTransaction` as for torrents, with the same limit
+and the same two errors: `OutcomeUnknown` if a `COMMIT` was sent and not answered, and
+otherwise `Rejected`. The rows are written in the order of their info hashes, so two
 writers don't deadlock. The adapter doesn't try again, since each time counts
 `seen_count` up, and the next scrape brings the numbers anyway. One transaction prevents a later
 chunk failure from committing Go's earlier proper prefix.

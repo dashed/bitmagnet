@@ -22,8 +22,8 @@
 name = "A transaction with a limit and three answers"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"
 rules_out = "A lost reply taken for success or for a rollback, a statement that hangs, a limit that somebody forgot"
-state = "In use for reads and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move."
-next = "The writers of the crawler that save sources, then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44)."
+state = "In use for reads, for the cleanup of the queue and for both writers of the crawler. Two answers only for `sqlx`, which is why the others have to move."
+next = "The claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44)."
 guarantees = ["commit-outcome"]
 
 [[abstraction]]
@@ -313,7 +313,7 @@ programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
 evidence = ["model crawler_save::*", "driver crawler_save::*", "generated crawler_saves", "generated crawler_rows"]
 bounds = "Two torrents and up to three batches in the model. The generated runs have batches of up to 180 torrents."
-missing = "Nothing for level 3. A connection that is dead but not closed holds up a save, which no run tries."
+missing = "Nothing for level 3."
 change = "None."
 technique = "Spock drives the real writer beside jobs that wait and run. Ephyra compares it with Go."
 accept = "`INSERT INTO queue_jobs` is left in one file of the workspace, and the old writer is refused by the driver."
@@ -546,7 +546,7 @@ programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model lost_replies::*", "driver lost_replies::*", "test worker_pg::lost_replies::*", "driver crawler_save::*"]
 bypasses = "Everybody who begins a transaction with sqlx: the files under `only_in`."
-bounds = "Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources is not driven."
+bounds = "Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources has cases on PostgreSQL, but no model."
 missing = "The other writers."
 change = "Each write goes through `BoundedTransaction`, whose commit has three answers and a time limit."
 technique = "The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing."
@@ -558,7 +558,6 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 '\bpool\.begin(_with)?\(|transaction = self\.pool\.begin\(' = [
   "bitmagnet-blocking/src/versions.rs",
   "bitmagnet-content-search/src/pg.rs",
-  "bitmagnet-dht-crawler/src/pg_save.rs",
   "bitmagnet-graphql/src/schema/metrics.rs",
   "bitmagnet-graphql/src/schema/queue_jobs.rs",
   "bitmagnet-graphql/src/schema/queue_mutations.rs",

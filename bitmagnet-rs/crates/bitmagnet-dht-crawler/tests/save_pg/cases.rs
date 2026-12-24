@@ -133,7 +133,7 @@ async fn three_commits_without_a_reply_are_unknown() {
     database.drop().await;
 }
 
-/// Without a time limit, each of these would hold up the crawler for ever.
+/// Without a time limit, each of these would hold up the crawler for as long as it lasts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn a_save_without_an_answer_is_given_up_and_tried_again() {
