@@ -108,7 +108,7 @@ fn case(g: &mut Source) -> Case {
                 rows.push(Row {
                     payload,
                     number,
-                    status: *g.pick(&["pending", "pending", "retry"]),
+                    status: g.pick(&["pending", "pending", "retry"]),
                     runs: g.bool_with(runs),
                 });
             }
@@ -116,7 +116,7 @@ fn case(g: &mut Source) -> Case {
                 rows.push(Row {
                     payload,
                     number,
-                    status: *g.pick(&["processed", "failed"]),
+                    status: g.pick(&["processed", "failed"]),
                     runs: false,
                 });
             }
@@ -469,7 +469,8 @@ fn kinds_of(case: &Case, outcome: &Value) -> BTreeSet<&'static str> {
     };
     let number_of = |payload: usize| {
         let added = outcome["adds"].as_array()?;
-        let job = added.iter().find(|job| job[0] == payload.to_string())?;
+        let name = payload.to_string();
+        let job = added.iter().find(|job| job[0] == name)?;
         usize::try_from(job[1].as_u64()?).ok()
     };
     let asked: BTreeSet<_> = case.asked.iter().copied().collect();
