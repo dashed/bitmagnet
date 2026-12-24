@@ -189,6 +189,8 @@ impl Crawler {
 struct Run {
     crawler: Crawler,
     lines: Vec<String>,
+    /// How many hashes triage has asked the database about, and got an answer.
+    looked_up: usize,
     /// The torrents that peers gave, without the banned ones, and those of them
     /// that the database refused.
     given: BTreeSet<usize>,
@@ -208,6 +210,7 @@ impl Run {
         Self {
             crawler,
             lines: vec![first.to_string()],
+            looked_up: 0,
             given: BTreeSet::new(),
             refused: BTreeSet::new(),
             labels: BTreeSet::new(),
@@ -256,8 +259,12 @@ impl Run {
         if !self.take(action, &args)? {
             return Err(format!("{question:?} takes no answer"));
         }
+        let batch = batch.as_array().unwrap();
+        if question.stage == "Triage" {
+            self.looked_up += batch.len();
+        }
         if (question.stage, action, how) == ("SaveTorrent", "wrote", How::Badly) {
-            let batch = batch.as_array().unwrap().iter();
+            let batch = batch.iter();
             self.refused
                 .extend(batch.map(|item| usize::try_from(item.as_u64().unwrap()).unwrap()));
         }
@@ -267,12 +274,27 @@ impl Run {
         Ok(())
     }
 
+    /// The crawler has to take the next hash unless it stops, if triage has asked about all
+    /// before. The database knows that, so no counter of the crawler has a say in it.
+    /// Otherwise one that takes nothing would lose nothing either.
+    fn offer_the_next(&mut self) -> Result<bool, String> {
+        let Some(next) = (0..ITEMS).find(|item| !self.crawler.offered.contains(item)) else {
+            return Ok(false);
+        };
+        let asked = self.crawler.asks("Triage").as_array().unwrap().len();
+        let has_room = self.crawler.offered.len() == self.looked_up + asked;
+        let has_to = has_room && !self.crawler.is_stopped();
+        let took = self.take("offer", &json!([next]))?;
+        if has_to && !took {
+            return Err(format!("the crawler has room, and refuses the hash {next}"));
+        }
+        Ok(took)
+    }
+
     fn make(&mut self, step: Move, silent: &BTreeSet<usize>) -> Result<(), String> {
         match step {
             Move::Offer => {
-                if let Some(next) = (0..ITEMS).find(|item| !self.crawler.offered.contains(item)) {
-                    self.take("offer", &json!([next]))?;
-                }
+                self.offer_the_next()?;
             }
             Move::Answer(who, how) => {
                 let mut questions = self.questions();
@@ -322,20 +344,24 @@ impl Run {
         }
     }
 
-    /// Answers whatever is still asked. Then nothing may be left.
+    /// Offers the other hashes, if nobody has stopped the crawler, and answers whatever is
+    /// still asked. Then nothing may be left.
     fn finish(&mut self) -> Result<(), String> {
         if !self.crawler.is_stopped() {
             let mut steps = 0;
             loop {
                 if let Some(question) = self.questions().first() {
                     self.answer(*question, How::Well)?;
-                } else if !self.take("time_passes", &json!([]))? {
+                } else if !self.take("time_passes", &json!([]))? && !self.offer_the_next()? {
                     break;
                 }
                 steps += 1;
                 if steps > MANY {
                     return Err("the crawler is never through with its hashes".to_owned());
                 }
+            }
+            if self.crawler.offered.len() < ITEMS {
+                return Err("the crawler has nothing to do, and room for no hash".to_owned());
             }
             self.is_counted("without a stop")?;
             self.take("stop", &json!([TRIGGERS[0]]))?;
@@ -428,6 +454,17 @@ impl Models {
             .read(&recording);
         match verdict {
             Verdict::Conforms(_) => Ok(run.labels),
+            Verdict::Refused(refusal) => {
+                let line: Value =
+                    serde_json::from_str(&recording.lines[refusal.line as usize - 1]).unwrap();
+                Err(format!(
+                    "the model refuses {}, {:?}\n{}\n{}",
+                    line["action"],
+                    refusal.reason,
+                    refusal.report,
+                    recording.lines.join("\n")
+                ))
+            }
             other => Err(format!("{other}\n{}", recording.lines.join("\n"))),
         }
     }
@@ -461,7 +498,8 @@ fn every_history_of_the_crawler_is_one_of_the_model() {
         },
     );
     println!("{report}");
-    report.assert_passed();
+    // All counts are printed before anything is asserted.
+    let mut missing = Vec::new();
     for wanted in [
         "every hash got through",
         "a stop while a node or a peer is asked",
@@ -470,25 +508,49 @@ fn every_history_of_the_crawler_is_one_of_the_model() {
         "the time is up",
         "the time is up while the database writes",
     ] {
-        assert!(
-            report.labels.contains_key(wanted),
-            "no history had {wanted}"
-        );
+        let count = report.labels.get(wanted).copied().unwrap_or_default();
+        println!("{count} of {} histories: {wanted}", report.tests);
+        if count == 0 {
+            missing.push(wanted);
+        }
     }
+    report.assert_passed();
+    assert!(missing.is_empty(), "no history had {missing:?}");
 }
 
-/// The driver can break the crawler on purpose. Each of these is found.
+/// The driver can break the crawler on purpose. Each of these is found, and for its own
+/// reason. The reasons were written down before the first run.
 #[test]
 fn histories_find_each_broken_crawler() {
     let models = Models::open();
-    for bug in [
-        "refuses-everything",
-        "knows-everything",
-        "one-too-many",
-        "asks-on",
-        "maintenance-waits",
-        "drops-the-crawler",
-        "only-a-signal-starts-the-clock",
+    // All of them run, also after one that is not found.
+    let mut wrong = Vec::new();
+    for (bug, reason) in [
+        (
+            "refuses-everything",
+            "the crawler has room, and refuses the hash 0",
+        ),
+        (
+            "knows-everything",
+            r#"the model refuses "looked_up", Fields({"asks", "ended", "sent", "taken"})"#,
+        ),
+        (
+            "one-too-many",
+            r#"the model refuses "looked_up", Fields({"asks", "taken"})"#,
+        ),
+        ("asks-on", "the stop waits, and not for the database"),
+        (
+            "maintenance-waits",
+            "the stop waits, and not for the database",
+        ),
+        (
+            "drops-the-crawler",
+            "after the stop, 0 of 1 hashes are counted",
+        ),
+        (
+            "only-a-signal-starts-the-clock",
+            r#"the model refuses "stop", Fields({"clock_runs"})"#,
+        ),
     ] {
         let report = check(
             &config(bug, 200),
@@ -498,11 +560,25 @@ fn histories_find_each_broken_crawler() {
                 Err(why) => TestResult::fail(why),
             },
         );
-        assert_eq!(report.status, Status::Failed, "{bug}: {report}");
+        let Some(failure) = &report.failure else {
+            println!("{bug}: not found\n{report}");
+            wrong.push(bug);
+            continue;
+        };
+        let why = failure.message.as_deref().unwrap_or_default();
         println!(
-            "{bug}, after {} histories: {}",
+            "{bug}, after {} histories: {}\n  {}",
             report.tests,
-            report.counterexample().unwrap().debug
+            failure.counterexample().debug,
+            why.lines().next().unwrap_or_default()
         );
+        if report.status != Status::Failed || !why.contains(reason) {
+            println!("  wanted: {reason}\n{report}");
+            wrong.push(bug);
+        }
     }
+    assert!(
+        wrong.is_empty(),
+        "not found, or not for their reasons: {wrong:?}"
+    );
 }
