@@ -71,7 +71,12 @@ fn the_reader_agrees_with_the_binary_on_the_recorded_runs() {
             5,
             &["active", "failed", "rows"][..],
         ),
-        ("traces_carves_into_the_retry_job", "carve", 3, &["active"]),
+        (
+            "traces_carves_into_the_retry_job",
+            "carve",
+            3,
+            &["active", "rows"],
+        ),
         (
             "traces_delete_needs_a_neighbour",
             "delete-alone",
@@ -82,13 +87,15 @@ fn the_reader_agrees_with_the_binary_on_the_recorded_runs() {
             "traces_delete_needs_a_neighbour",
             "delete-beside-failed",
             3,
-            &["active", "deleted"],
+            &["active", "deleted", "rows"],
         ),
+        // The broken one may also leave the job as it is. An identical job waits after both, and
+        // only its rows say that the real worker has ended the old one.
         (
             "traces_deletes_a_changed_torrent",
             "delete-changed",
             4,
-            &["active"],
+            &["rows"],
         ),
     ] {
         match model(broken).read(&recorded(run)) {

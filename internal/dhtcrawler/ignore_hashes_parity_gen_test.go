@@ -25,7 +25,7 @@ var updateDHTCrawlerIgnoreHashesParity = flag.Bool(
 	"rewrite the Rust DHT crawler ignore-hashes parity fixture",
 )
 
-const crawlerIgnoreHashesFixtureSHA256 = "7900b4046d10037b9c7541d36d79370a92ceb3135f9c81be0adef985ac1f4621"
+const crawlerIgnoreHashesFixtureSHA256 = "04611d86655bc844bd41fb9fb9ff4e514008af06416a5cf0cb598b68a5ce7ed7"
 
 const (
 	crawlerIgnoreHashesCells             = uint(10_000_000)
@@ -377,15 +377,19 @@ func (i *ignoreHashes) testAndAdd(id protocol.ID) bool {
 	var sampleRange *ast.RangeStmt
 	ast.Inspect(sample.Body, func(node ast.Node) bool {
 		rangeStatement, ok := node.(*ast.RangeStmt)
-		if ok && crawlerPingWorkerASTText(t, sampleSet, rangeStatement.X) == "res.Samples" {
+		if ok && crawlerPingWorkerASTText(t, sampleSet, rangeStatement.X) == "rand.Perm(len(res.Samples))" {
 			sampleRange = rangeStatement
 		}
 		return true
 	})
 	wantSampleSet, wantSample := crawlerFindNodeWorkerParseSourceFunc(t, `package dhtcrawler
 func sampleCallsite() {
-	for _, s := range res.Samples {
-		if !c.ignoreHashes.testAndAdd(s) {
+	for _, i := range rand.Perm(len(res.Samples)) {
+		if len(discoveredHashes) == maxHashesPerSample {
+			break
+		}
+
+		if s := res.Samples[i]; !c.ignoreHashes.testAndAdd(s) {
 			discoveredHashes = append(discoveredHashes, nodeHasPeersForHash{
 				infoHash: s,
 				node:     n.Addr(),

@@ -3,10 +3,16 @@ package dhtcrawler
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/ktable"
 )
+
+// maxHashesPerSample is how many new hashes we take from one reply. We ask the same node for the peers of
+// each of them, and that is as many queries as the server sends to one address before it refuses more.
+// The node is asked again after a minute if there were new ones.
+const maxHashesPerSample = 20
 
 func (c *crawler) getNodesForSampleInfoHashes(ctx context.Context) {
 	for {
@@ -32,17 +38,24 @@ func (c *crawler) runSampleInfoHashes(ctx context.Context) {
 
 		res, err := c.client.SampleInfoHashes(ctx, n.Addr(), c.soughtNodeID.Get())
 		if err != nil {
-			c.kTable.BatchCommand(
-				ktable.DropNode{ID: n.ID(), Reason: fmt.Errorf("sample_infohashes failed: %w", err)},
-			)
+			c.dropUnanswered(err, ktable.DropNode{
+				ID:     n.ID(),
+				Reason: fmt.Errorf("sample_infohashes failed: %w", err),
+			})
 
 			return
 		}
 
 		var discoveredHashes []nodeHasPeersForHash
 
-		for _, s := range res.Samples {
-			if !c.ignoreHashes.testAndAdd(s) {
+		// They are taken in a random order, so that the ones that are left out differ. Those stay unknown
+		// to ignoreHashes, and can come with a later sample.
+		for _, i := range rand.Perm(len(res.Samples)) {
+			if len(discoveredHashes) == maxHashesPerSample {
+				break
+			}
+
+			if s := res.Samples[i]; !c.ignoreHashes.testAndAdd(s) {
 				discoveredHashes = append(discoveredHashes, nodeHasPeersForHash{
 					infoHash: s,
 					node:     n.Addr(),

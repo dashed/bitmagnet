@@ -27,29 +27,16 @@ const sameTorrent = "same"
 // spec. The classifier asks TMDB for both.
 var sameTorrentKinds = map[string]string{"Movie": "movie", "Show": "tv_show"}
 
-func (d *sameTorrentDrive) answer(request spockdrive.Request) (map[string]any, error) {
-	var err error
-
-	switch request.Op {
-	case spockdrive.Reset:
-		if err = d.reset(); err == nil {
-			err = d.torrentArrives(sameTorrent)
-		}
-
-		if err == nil {
-			err = d.hint(d.db, "Movie")
-		}
-	case spockdrive.Step:
-		err = d.step(request.Action, request.Args)
-	default:
-		err = fmt.Errorf("unknown op %q", request.Op)
+func (d *sameTorrentDrive) reset() error {
+	if err := d.bothDrive.reset(); err != nil {
+		return err
 	}
 
-	if err != nil {
-		return nil, err
+	if err := d.torrentArrives(sameTorrent); err != nil {
+		return err
 	}
 
-	return d.state()
+	return d.hint(d.db, "Movie")
 }
 
 func (d *sameTorrentDrive) step(action string, args []json.RawMessage) error {

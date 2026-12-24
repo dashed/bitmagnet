@@ -1,175 +1,104 @@
-//! Sealed segment publishing plus fold/merge-base planning.
+//! Sealed segments: writing one, folding several into one, and merging them into the base.
 
-use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(any(feature = "duckdb-sort", test))]
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use bitmagnet_db::{stream_changed_torrents, PgPool};
 
-use crate::export::{BuildStats, Sinks, CARVE_LAG_SECS};
-use crate::fact::SortMode;
-use crate::generation::{artifact, Kind, Layout};
-use crate::manifest::{self, write_manifest_cas, BaseEntry, Manifest, SegmentEntry};
+#[cfg(any(feature = "duckdb-sort", test))]
+use crate::duck::text_of;
+use crate::export::{changes, BuildStats, CARVE_LAG_SECS};
+#[cfg(feature = "duckdb-sort")]
+use crate::generation::artifact;
+use crate::generation::{Kind, Layer, Layout, Names};
+use crate::manifest::{BaseEntry, SegmentEntry};
+use crate::publish::Change;
 
-const MANIFEST_CAS_ATTEMPTS: usize = 3;
-
-/// Result of a seal attempt.
+/// What a seal did.
 #[derive(Debug, Clone)]
 pub enum SealOutcome {
-    /// Nothing was published because the low-volume skip rule matched.
+    /// Nothing, because too little has changed since the last one.
     Skipped {
         changed_torrents: u64,
         lag_secs: i64,
     },
-    /// A new segment became live in the manifest.
     Sealed {
         segment: SegmentEntry,
         stats: BuildStats,
         manifest_mver: u64,
-        watermark_advanced: bool,
     },
 }
 
-/// Observable milestones in the seal publish protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SealPublishStep {
-    SegmentDirSynced,
-    ManifestWritten,
-    WatermarkWritten,
-}
-
-/// Retryable guard for a seal started from an older cut snapshot.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "seal since snapshot is stale: manifest cut is {manifest_cut}, seal since is {since}; retry with a fresh snapshot"
-)]
-pub struct StaleSealSinceError {
-    pub since: i64,
-    pub manifest_cut: i64,
-}
-
-/// Result of a fold attempt.
+/// What replaced `input_count` layers.
 #[derive(Debug, Clone)]
-pub struct FoldOutcome {
-    pub acted: bool,
+pub struct Merged<T> {
     pub input_count: usize,
-    pub output: Option<SegmentEntry>,
-    pub manifest_mver: Option<u64>,
-}
-
-/// Result of a merge-base attempt.
-#[derive(Debug, Clone)]
-pub struct MergeBaseOutcome {
-    pub acted: bool,
-    pub input_count: usize,
-    pub base: Option<BaseEntry>,
-    pub manifest_mver: Option<u64>,
-}
-
-/// One layer used to build a folded artifact.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FoldLayer {
-    pub fact: PathBuf,
-    pub agg_torrent_ext: PathBuf,
-    pub tombstones: Option<PathBuf>,
+    pub output: T,
+    pub manifest_mver: u64,
 }
 
 /// Which layered SELECT to build.
+#[cfg(any(feature = "duckdb-sort", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LayeredArtifact {
+enum LayeredArtifact {
     Fact,
     AggTorrentExt,
 }
 
-/// Run an hourly seal over `(watermark, window_end]`.
+/// Publishes a segment with the changes from where `names` ends up to `until`. `deleted` are the
+/// torrents that were deleted in that time.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_seal(
     pool: &PgPool,
     layout: &Layout,
-    since: i64,
-    window_end: i64,
+    names: &Names,
+    until: i64,
     deleted: &[String],
     page_size: i64,
     min_torrents: u64,
     max_lag_secs: i64,
 ) -> Result<SealOutcome> {
-    layout.ensure_dirs()?;
-    ensure_manifest_cut_matches_since(layout, since)?;
-    if window_end <= since {
+    names
+        .base
+        .as_ref()
+        .context("there is no base yet, `bitmagnet-parquet compact` makes one")?;
+    let since = names.cut;
+    let lag_secs = until - since;
+    if lag_secs <= 0 {
         return Ok(SealOutcome::Skipped {
             changed_torrents: 0,
             lag_secs: 0,
         });
     }
-    let lag_secs = window_end - since;
     if lag_secs < max_lag_secs {
-        let changed =
-            count_changed_torrents_up_to(pool, since, window_end, page_size, min_torrents).await?;
-        if should_skip_seal(changed, lag_secs, min_torrents, max_lag_secs) {
-            tracing::info!(
-                changed_torrents = changed,
-                lag_secs,
-                min_torrents,
-                max_lag_secs,
-                "seal skipped by low-volume guard"
-            );
+        let changed_torrents =
+            count_changed_torrents_up_to(pool, since, until, page_size, min_torrents).await?;
+        if should_skip_seal(changed_torrents, lag_secs, min_torrents, max_lag_secs) {
             return Ok(SealOutcome::Skipped {
-                changed_torrents: changed,
+                changed_torrents,
                 lag_secs,
             });
         }
     }
-
-    let current_manifest = ensure_manifest_cut_matches_since(layout, since)?;
-    let version = choose_seal_segment_version(layout, current_manifest.as_ref(), window_end)?;
-    let dir = create_version_dir_exclusive(layout, Kind::Segment, version)?;
-    let stats = carve_segment(pool, &dir, since, window_end, deleted, page_size).await?;
-    let segment = SegmentEntry {
-        version,
+    let draft = layout.draft(Kind::Segment)?;
+    let sinks = changes(pool, draft.dir(), since, until, deleted, page_size).await?;
+    let stats = sinks.finish_segment(draft.dir())?;
+    let names = layout.publish(Change::Seal {
+        segment: draft.finish()?,
         from: since,
-        to: window_end,
-        tier: 0,
-    };
-    let publish = publish_sealed_segment(layout, &dir, segment.clone())?;
+        to: until,
+    })?;
+    let manifest = names.manifest.context("no manifest after a seal")?;
+    let segment = manifest
+        .segments
+        .last()
+        .context("no segment after a seal")?;
     Ok(SealOutcome::Sealed {
-        segment,
+        segment: segment.clone(),
         stats,
-        manifest_mver: publish.manifest_mver,
-        watermark_advanced: publish.watermark_advanced,
+        manifest_mver: manifest.mver,
     })
-}
-
-fn ensure_manifest_cut_matches_since(layout: &Layout, since: i64) -> Result<Option<Manifest>> {
-    let manifest = manifest::read_manifest(layout)?;
-    if let Some(manifest) = manifest.as_ref() {
-        let cut = manifest.cut();
-        if cut != since {
-            return Err(StaleSealSinceError {
-                since,
-                manifest_cut: cut,
-            }
-            .into());
-        }
-    }
-    Ok(manifest)
-}
-
-/// If a seal crashed after manifest publish but before watermark advance, the
-/// manifest already covers more than the watermark. Advance to that covered cut
-/// before the next carve so the next segment stays contiguous and immutable.
-pub fn reconcile_watermark_with_manifest(layout: &Layout) -> Result<i64> {
-    let watermark = layout.read_watermark();
-    let Some(manifest) = manifest::read_manifest(layout)? else {
-        return Ok(watermark);
-    };
-    let cut = manifest.cut();
-    if cut > watermark {
-        layout.write_watermark_monotonic(cut)?;
-        Ok(cut)
-    } else {
-        Ok(watermark)
-    }
 }
 
 /// Compute the lagged seal end used by the CLI.
@@ -178,121 +107,13 @@ pub fn default_seal_window_end(now_epoch: i64) -> i64 {
 }
 
 /// Low-volume guard from spec §5.1.
-pub fn should_skip_seal(
+fn should_skip_seal(
     changed_torrents: u64,
     lag_secs: i64,
     min_torrents: u64,
     max_lag_secs: i64,
 ) -> bool {
     changed_torrents < min_torrents && lag_secs < max_lag_secs
-}
-
-struct SealPublishResult {
-    manifest_mver: u64,
-    watermark_advanced: bool,
-}
-
-/// Publish a complete segment dir: fsync dir → manifest CAS → monotonic
-/// watermark advance.
-fn publish_sealed_segment(
-    layout: &Layout,
-    version_dir: &Path,
-    segment: SegmentEntry,
-) -> Result<SealPublishResult> {
-    publish_sealed_segment_inner(
-        layout,
-        version_dir,
-        segment,
-        |_, _| Ok(()),
-        |_, _, _, _| Ok(()),
-    )
-}
-
-#[cfg(test)]
-fn publish_sealed_segment_with_observer(
-    layout: &Layout,
-    version_dir: &Path,
-    segment: SegmentEntry,
-    mut observe: impl FnMut(SealPublishStep, &Layout) -> Result<()>,
-) -> Result<SealPublishResult> {
-    publish_sealed_segment_inner(layout, version_dir, segment, &mut observe, |_, _, _, _| {
-        Ok(())
-    })
-}
-
-fn publish_sealed_segment_inner(
-    layout: &Layout,
-    version_dir: &Path,
-    segment: SegmentEntry,
-    mut observe: impl FnMut(SealPublishStep, &Layout) -> Result<()>,
-    mut before_manifest_cas: impl FnMut(usize, &Layout, Option<u64>, &Manifest) -> Result<()>,
-) -> Result<SealPublishResult> {
-    layout.publish_segment_dir(version_dir)?;
-    observe(SealPublishStep::SegmentDirSynced, layout)?;
-
-    let mut attempt = 1;
-    let next = loop {
-        let current = manifest::read_manifest(layout)?;
-        let expected_mver = current.as_ref().map(|m| m.mver);
-        let base = match current {
-            Some(m) => m,
-            None => manifest::bootstrap_from_layout(layout, 0, segment.from)?,
-        };
-        let next = append_segment(base, segment.clone())?;
-        before_manifest_cas(attempt, layout, expected_mver, &next)?;
-        match write_manifest_cas(layout, expected_mver, &next) {
-            Ok(()) => break next,
-            Err(err)
-                if attempt < MANIFEST_CAS_ATTEMPTS
-                    && err.downcast_ref::<manifest::ManifestCasError>().is_some() =>
-            {
-                attempt += 1;
-                continue;
-            }
-            Err(err) => return Err(err),
-        }
-    };
-    observe(SealPublishStep::ManifestWritten, layout)?;
-
-    let watermark_advanced = layout.write_watermark_monotonic(next.cut())?;
-    observe(SealPublishStep::WatermarkWritten, layout)?;
-
-    Ok(SealPublishResult {
-        manifest_mver: next.mver,
-        watermark_advanced,
-    })
-}
-
-fn append_segment(mut manifest: Manifest, segment: SegmentEntry) -> Result<Manifest> {
-    manifest.segments.push(segment);
-    Manifest::new(manifest.mver + 1, manifest.base, manifest.segments)
-}
-
-fn choose_seal_segment_version(
-    layout: &Layout,
-    manifest: Option<&Manifest>,
-    window_end: i64,
-) -> Result<u64> {
-    let mut candidate =
-        u64::try_from(window_end).context("seal window end must be non-negative")?;
-    while segment_version_exists(layout, candidate)
-        || manifest_references_segment(manifest, candidate)
-    {
-        candidate = candidate
-            .checked_add(1)
-            .context("exhausted seal segment version space")?;
-    }
-    Ok(candidate)
-}
-
-fn create_version_dir_exclusive(layout: &Layout, kind: Kind, version: u64) -> Result<PathBuf> {
-    let dir = match kind {
-        Kind::Segment => layout.segment_version_dir(version),
-        Kind::Base | Kind::Delta => layout.kind_dir(kind).join(format!("v{version}")),
-    };
-    fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    ensure_empty_dir(&dir)?;
-    Ok(dir)
 }
 
 async fn count_changed_torrents_up_to(
@@ -326,328 +147,89 @@ async fn count_changed_torrents_up_to(
     Ok(count)
 }
 
-async fn carve_segment(
-    pool: &PgPool,
-    dir: &Path,
-    since: i64,
-    window_end: i64,
-    deleted: &[String],
-    page_size: i64,
-) -> Result<BuildStats> {
-    ensure_empty_dir(dir)?;
-    let mut sinks = Sinks::create(dir, SortMode::InMemory, true)?;
-    let mut cursor = None;
+/// Merges the segments of `tier`, the oldest first, as many at once as fit in memory, until at
+/// most one is left. One that is too large to be merged only gets the next tier. Each step is
+/// published by itself, so a run that is killed leaves less to do for the next.
+pub fn run_fold(layout: &Layout, tier: u8) -> Result<Vec<Merged<SegmentEntry>>> {
+    let most = most_bytes_to_fold()?;
+    let mut names = layout.begin()?;
+    let mut done = Vec::new();
     loop {
-        let page = stream_changed_torrents(pool, since, window_end, cursor.as_ref(), page_size)
-            .await
-            .context("streaming seal page")?;
-        if page.is_empty() {
-            break;
-        }
-        for row in &page {
-            sinks.push_torrent(&row.info_hash.to_string(), row.files())?;
-        }
-        cursor = page.last().map(|r| r.info_hash);
-    }
-    for ih in deleted {
-        sinks.push_deleted(ih)?;
-    }
-    sinks.finish_segment(dir)
-}
-
-/// Fold all current manifest segments of one tier. Manifest CAS failures are
-/// intentionally propagated: fold jobs are content-preserving and idempotent
-/// to rerun.
-pub fn run_fold(layout: &Layout, tier: u8, preferred_version: u64) -> Result<FoldOutcome> {
-    layout.ensure_dirs()?;
-    let Some(manifest) = manifest::read_manifest(layout)? else {
-        return Ok(FoldOutcome {
-            acted: false,
-            input_count: 0,
-            output: None,
-            manifest_mver: None,
-        });
-    };
-    let Some((start, count)) = select_tier_run(&manifest, tier)? else {
-        return Ok(FoldOutcome {
-            acted: false,
-            input_count: 0,
-            output: None,
-            manifest_mver: Some(manifest.mver),
-        });
-    };
-
-    let inputs = manifest.segments[start..start + count].to_vec();
-    let output_version =
-        choose_replacement_version(layout, &manifest, start, count, preferred_version)?;
-    let output = SegmentEntry {
-        version: output_version,
-        from: inputs.first().context("fold input missing first")?.from,
-        to: inputs.last().context("fold input missing last")?.to,
-        tier: tier.checked_add(1).context("fold tier overflowed u8")?,
-    };
-    let output_dir = create_version_dir_exclusive(layout, Kind::Segment, output.version)?;
-    let layers: Vec<FoldLayer> = inputs.iter().map(|s| segment_layer(layout, s)).collect();
-    materialize_layers(&layers, &output_dir, true)?;
-    layout.publish_segment_dir(&output_dir)?;
-
-    let next = replace_segment_run(&manifest, start, count, output.clone())?;
-    write_manifest_cas(layout, Some(manifest.mver), &next)?;
-    Ok(FoldOutcome {
-        acted: true,
-        input_count: count,
-        output: Some(output),
-        manifest_mver: Some(next.mver),
-    })
-}
-
-/// Fold base + all sealed segments into a new base generation.
-pub fn run_merge_base(layout: &Layout, preferred_version: u64) -> Result<MergeBaseOutcome> {
-    layout.ensure_dirs()?;
-    let Some(manifest) = manifest::read_manifest(layout)? else {
-        return Ok(MergeBaseOutcome {
-            acted: false,
-            input_count: 0,
-            base: None,
-            manifest_mver: None,
-        });
-    };
-    if manifest.segments.is_empty() {
-        return Ok(MergeBaseOutcome {
-            acted: false,
-            input_count: 0,
-            base: Some(manifest.base),
-            manifest_mver: Some(manifest.mver),
+        let sizes: Result<Vec<u64>> = names
+            .segments()
+            .iter()
+            .map(|entry| layout.segment(entry).size())
+            .collect();
+        let Some(run) = next_to_fold(names.segments(), &sizes?, tier, most) else {
+            return Ok(done);
+        };
+        let inputs = names.segments()[run].to_vec();
+        let (first, input_count) = (inputs[0].from, inputs.len());
+        let change = if let [alone] = &inputs[..] {
+            Change::Raise(alone.clone())
+        } else {
+            let layers: Vec<Layer> = inputs.iter().map(|entry| layout.segment(entry)).collect();
+            let draft = layout.draft(Kind::Segment)?;
+            write_merged(&layers, draft.dir())?;
+            let output = draft.finish()?;
+            Change::Fold { inputs, output }
+        };
+        names = layout.publish(change)?;
+        let manifest = names.manifest.as_ref();
+        let manifest = manifest.context("no manifest after a fold")?;
+        let output = manifest.segments.iter().find(|entry| entry.from == first);
+        done.push(Merged {
+            input_count,
+            output: output.context("no segment after a fold")?.clone(),
+            manifest_mver: manifest.mver,
         });
     }
-
-    let base_dir = layout
-        .resolve_current(Kind::Base)
-        .context("merge-base requires a current base")?;
-    let mut layers = vec![FoldLayer {
-        fact: base_dir.join(artifact::FACT),
-        agg_torrent_ext: base_dir.join(artifact::AGG_TORRENT_EXT),
-        tombstones: None,
-    }];
-    layers.extend(manifest.segments.iter().map(|s| segment_layer(layout, s)));
-
-    let version = choose_base_version(layout, preferred_version)?;
-    let output_dir = create_version_dir_exclusive(layout, Kind::Base, version)?;
-    materialize_layers(&layers, &output_dir, false)?;
-    // Until the manifest CAS below succeeds, readers can briefly combine this
-    // new base with the old manifest. That over-covers the merged rows through
-    // both base and old segments, but does not under-cover; CAS retry removes
-    // only the merged input segment versions and preserves later seals.
-    layout.publish(Kind::Base, &output_dir)?;
-
-    let next_base = merged_base_entry(&manifest, version);
-    let merged_input_versions: Vec<u64> = manifest.segments.iter().map(|s| s.version).collect();
-    let next =
-        publish_merged_base_manifest(layout, &manifest, next_base.clone(), &merged_input_versions)?;
-    Ok(MergeBaseOutcome {
-        acted: true,
-        input_count: layers.len(),
-        base: Some(next_base),
-        manifest_mver: Some(next.mver),
-    })
 }
 
-fn publish_merged_base_manifest(
-    layout: &Layout,
-    started_manifest: &Manifest,
-    next_base: BaseEntry,
-    merged_input_versions: &[u64],
-) -> Result<Manifest> {
-    publish_merged_base_manifest_inner(
-        layout,
-        started_manifest,
-        next_base,
-        merged_input_versions,
-        |_, _, _, _| Ok(()),
-    )
+/// Of the first two segments of `tier` that are next to each other, the older one, and those after
+/// it that have at most `most` bytes together with it. Alone, it does not have to be merged.
+///
+/// So the tiers never grow from old to new. The version of this tool before this one refuses to
+/// fold otherwise.
+fn next_to_fold(
+    segments: &[SegmentEntry],
+    sizes: &[u64],
+    tier: u8,
+    most: u64,
+) -> Option<std::ops::Range<usize>> {
+    let is_ours = |at: usize| segments.get(at).is_some_and(|entry| entry.tier == tier);
+    let first = (0..segments.len()).find(|at| is_ours(*at) && is_ours(at + 1))?;
+    let mut bytes = 0_u64;
+    let fits = (first..segments.len()).take_while(|at| {
+        bytes = bytes.saturating_add(sizes[*at]);
+        is_ours(*at) && bytes <= most
+    });
+    Some(first..first + fits.count().max(1))
 }
 
-fn publish_merged_base_manifest_inner(
-    layout: &Layout,
-    started_manifest: &Manifest,
-    next_base: BaseEntry,
-    merged_input_versions: &[u64],
-    mut before_manifest_cas: impl FnMut(usize, &Layout, Option<u64>, &Manifest) -> Result<()>,
-) -> Result<Manifest> {
-    let merged_input_versions: HashSet<u64> = merged_input_versions.iter().copied().collect();
-    let mut attempt = 1;
-    let mut expected_mver = Some(started_manifest.mver);
-    let mut next = Manifest::new(started_manifest.mver + 1, next_base.clone(), Vec::new())?;
-
-    loop {
-        before_manifest_cas(attempt, layout, expected_mver, &next)?;
-        match write_manifest_cas(layout, expected_mver, &next) {
-            Ok(()) => return Ok(next),
-            Err(err)
-                if attempt < MANIFEST_CAS_ATTEMPTS
-                    && err.downcast_ref::<manifest::ManifestCasError>().is_some() =>
-            {
-                let current = manifest::read_manifest(layout)?
-                    .context("manifest disappeared during merge-base CAS retry")?;
-                next =
-                    merge_base_retry_manifest(&current, next_base.clone(), &merged_input_versions)?;
-                expected_mver = Some(current.mver);
-                attempt += 1;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-fn merge_base_retry_manifest(
-    current: &Manifest,
-    next_base: BaseEntry,
-    merged_input_versions: &HashSet<u64>,
-) -> Result<Manifest> {
-    let preserved: Vec<SegmentEntry> = current
-        .segments
-        .iter()
-        .filter(|s| !merged_input_versions.contains(&s.version))
-        .cloned()
-        .collect();
-    if let Some(first) = preserved.first() {
-        if first.from != next_base.cut {
-            anyhow::bail!(
-                "merge-base CAS retry cannot preserve segments: first preserved segment starts at {}, expected new base cut {}",
-                first.from,
-                next_base.cut
-            );
-        }
-    }
-    Manifest::new(current.mver + 1, next_base, preserved)
-}
-
-fn select_tier_run(manifest: &Manifest, tier: u8) -> Result<Option<(usize, usize)>> {
-    let indexes: Vec<usize> = manifest
-        .segments
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| (s.tier == tier).then_some(i))
-        .collect();
-    if indexes.len() < 2 {
+/// Makes a new base out of the base and all segments. `None` if there are no segments.
+pub fn run_merge_base(layout: &Layout) -> Result<Option<Merged<BaseEntry>>> {
+    let names = layout.begin()?;
+    if names.segments().is_empty() {
         return Ok(None);
     }
-    let start = indexes[0];
-    let end = indexes[indexes.len() - 1] + 1;
-    if end - start != indexes.len() {
-        anyhow::bail!("tier {tier} segments are not one contiguous manifest run");
-    }
-    Ok(Some((start, indexes.len())))
-}
-
-/// Return a manifest copy with one contiguous segment run replaced by `output`.
-pub fn replace_segment_run(
-    manifest: &Manifest,
-    start: usize,
-    count: usize,
-    output: SegmentEntry,
-) -> Result<Manifest> {
-    if count == 0 || start + count > manifest.segments.len() {
-        anyhow::bail!("invalid segment replacement range");
-    }
-    let mut segments = manifest.segments.clone();
-    segments.splice(start..start + count, [output]);
-    Manifest::new(manifest.mver + 1, manifest.base.clone(), segments)
-}
-
-fn choose_replacement_version(
-    layout: &Layout,
-    manifest: &Manifest,
-    start: usize,
-    count: usize,
-    preferred: u64,
-) -> Result<u64> {
-    let lower = if start == 0 {
-        manifest.base.version
-    } else {
-        manifest.segments[start - 1].version
-    };
-    let upper = manifest.segments.get(start + count).map(|s| s.version);
-    let last_input = manifest.segments[start + count - 1].version;
-    if let Some(upper) = upper {
-        let mut candidate = last_input.saturating_add(1).max(lower.saturating_add(1));
-        if candidate >= upper {
-            candidate = lower.saturating_add(1);
-        }
-        while candidate < upper {
-            if !segment_version_exists(layout, candidate) {
-                return Ok(candidate);
-            }
-            candidate = candidate.saturating_add(1);
-        }
-        anyhow::bail!(
-            "no free segment version between v{} and v{} for fold replacement",
-            lower,
-            upper
-        );
-    }
-    let mut candidate = preferred
-        .max(last_input.saturating_add(1))
-        .max(lower.saturating_add(1));
-    while segment_version_exists(layout, candidate) {
-        candidate = candidate.saturating_add(1);
-    }
-    Ok(candidate)
-}
-
-fn choose_base_version(layout: &Layout, preferred: u64) -> Result<u64> {
-    let mut candidate = preferred;
-    if let Some(current) = layout.resolve_current(Kind::Base) {
-        if let Some(v) = current
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(crate::generation::parse_numeric_version_name)
-        {
-            candidate = candidate.max(v.saturating_add(1));
-        }
-    }
-    while layout
-        .kind_dir(Kind::Base)
-        .join(format!("v{candidate}"))
-        .exists()
-    {
-        candidate = candidate.saturating_add(1);
-    }
-    Ok(candidate)
-}
-
-fn segment_version_exists(layout: &Layout, version: u64) -> bool {
-    layout.segment_version_dir(version).exists()
-}
-
-fn manifest_references_segment(manifest: Option<&Manifest>, version: u64) -> bool {
-    manifest
-        .map(|m| m.segments.iter().any(|s| s.version == version))
-        .unwrap_or(false)
-}
-
-fn ensure_empty_dir(dir: &Path) -> Result<()> {
-    let mut entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
-    if entries.next().transpose()?.is_some() {
-        anyhow::bail!("segment version dir is not empty: {}", dir.display());
-    }
-    Ok(())
-}
-
-fn merged_base_entry(manifest: &Manifest, version: u64) -> BaseEntry {
-    BaseEntry {
-        version,
-        cut: manifest.cut(),
-    }
-}
-
-fn segment_layer(layout: &Layout, s: &SegmentEntry) -> FoldLayer {
-    let dir = layout.segment_version_dir(s.version);
-    FoldLayer {
-        fact: dir.join(artifact::FACT),
-        agg_torrent_ext: dir.join(artifact::AGG_TORRENT_EXT),
-        tombstones: Some(dir.join(artifact::TOMBSTONES)),
-    }
+    // The delta is not a part of the base yet.
+    let layers = layout.layers(&Names {
+        delta: None,
+        ..names.clone()
+    });
+    let draft = layout.draft(Kind::Base)?;
+    write_merged(&layers, draft.dir())?;
+    let names = layout.publish(Change::Merge {
+        base: draft.finish()?,
+        found: names,
+    })?;
+    let manifest = names.manifest.context("no manifest after a merge")?;
+    Ok(Some(Merged {
+        input_count: layers.len(),
+        output: manifest.base,
+        manifest_mver: manifest.mver,
+    }))
 }
 
 /// Build the rank-aware SELECT for one folded artifact: a row from layer `i`
@@ -660,7 +242,8 @@ fn segment_layer(layout: &Layout, s: &SegmentEntry) -> FoldLayer {
 /// 210 Parquet scans for 20 inputs. The rank comes from a `CASE` on the scanned
 /// `filename`; an unmapped file fails instead of silently keeping superseded
 /// rows.
-pub fn layered_select_sql(layers: &[FoldLayer], artifact: LayeredArtifact) -> Result<String> {
+#[cfg(any(feature = "duckdb-sort", test))]
+fn layered_select_sql(layers: &[Layer], artifact: LayeredArtifact) -> Result<String> {
     if layers.is_empty() {
         anyhow::bail!("layered SELECT requires at least one layer");
     }
@@ -700,18 +283,20 @@ pub fn layered_select_sql(layers: &[FoldLayer], artifact: LayeredArtifact) -> Re
     ))
 }
 
+#[cfg(any(feature = "duckdb-sort", test))]
 fn path_list(files: &[(usize, &Path)]) -> String {
     let quoted: Vec<String> = files
         .iter()
-        .map(|(_, path)| format!("'{}'", sql_path(path)))
+        .map(|(_, path)| format!("'{}'", text_of(path)))
         .collect();
     format!("[{}]", quoted.join(", "))
 }
 
+#[cfg(any(feature = "duckdb-sort", test))]
 fn layer_rank(files: &[(usize, &Path)]) -> String {
     let arms: Vec<String> = files
         .iter()
-        .map(|(rank, path)| format!("WHEN '{}' THEN {rank}", sql_path(path)))
+        .map(|(rank, path)| format!("WHEN '{}' THEN {rank}", text_of(path)))
         .collect();
     format!(
         "CASE filename {} ELSE error('fold: unmapped layer file ' || filename) END",
@@ -720,17 +305,18 @@ fn layer_rank(files: &[(usize, &Path)]) -> String {
 }
 
 /// Build the `UNION DISTINCT` tombstone SELECT for a folded segment.
-pub fn tombstone_union_select_sql(layers: &[FoldLayer]) -> Result<String> {
-    let tombs: Vec<&PathBuf> = layers
+#[cfg(any(feature = "duckdb-sort", test))]
+fn tombstone_union_select_sql(layers: &[Layer]) -> Result<String> {
+    let tombs: Vec<&Path> = layers
         .iter()
-        .filter_map(|l| l.tombstones.as_ref())
+        .filter_map(|l| l.tombstones.as_deref())
         .collect();
     if tombs.is_empty() {
         anyhow::bail!("tombstone union requires at least one tombstone layer");
     }
     let selects: Vec<String> = tombs
         .iter()
-        .map(|p| format!("SELECT info_hash FROM read_parquet('{}')", sql_path(p)))
+        .map(|p| format!("SELECT info_hash FROM read_parquet('{}')", text_of(p)))
         .collect();
     Ok(format!(
         "SELECT DISTINCT info_hash FROM (\n{}\n) AS all_tombstones",
@@ -739,7 +325,7 @@ pub fn tombstone_union_select_sql(layers: &[FoldLayer]) -> Result<String> {
 }
 
 #[cfg(feature = "duckdb-sort")]
-fn copy_fact_sql(layers: &[FoldLayer], out: &Path) -> Result<String> {
+fn copy_fact_sql(layers: &[Layer], out: &Path) -> Result<String> {
     Ok(format!(
         "COPY (
 SELECT * FROM (
@@ -748,12 +334,12 @@ SELECT * FROM (
 ORDER BY extension ASC NULLS LAST, size ASC
 ) TO '{}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 1000000);",
         layered_select_sql(layers, LayeredArtifact::Fact)?,
-        sql_path(out)
+        text_of(out)
     ))
 }
 
 #[cfg(feature = "duckdb-sort")]
-fn copy_agg_torrent_ext_sql(layers: &[FoldLayer], out: &Path) -> Result<String> {
+fn copy_agg_torrent_ext_sql(layers: &[Layer], out: &Path) -> Result<String> {
     Ok(format!(
         "COPY (
 SELECT * FROM (
@@ -761,98 +347,113 @@ SELECT * FROM (
 ) AS folded_agg_torrent_ext
 ) TO '{}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 1000000);",
         layered_select_sql(layers, LayeredArtifact::AggTorrentExt)?,
-        sql_path(out)
+        text_of(out)
     ))
 }
 
 #[cfg(feature = "duckdb-sort")]
-fn copy_tombstones_sql(layers: &[FoldLayer], out: &Path) -> Result<String> {
+fn copy_tombstones_sql(layers: &[Layer], out: &Path) -> Result<String> {
     Ok(format!(
         "COPY (
 {}
 ) TO '{}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 1000000);",
         tombstone_union_select_sql(layers)?,
-        sql_path(out)
+        text_of(out)
     ))
+}
+
+/// Without a base among the layers, the result has all tombstones.
+#[cfg(feature = "duckdb-sort")]
+fn write_merged(layers: &[Layer], dir: &Path) -> Result<()> {
+    crate::duck::with_duckdb(dir, |duckdb| {
+        let run = |sql: String, what| duckdb.execute_batch(&sql).context(what);
+        run(
+            copy_fact_sql(layers, &dir.join(artifact::FACT))?,
+            "merging files",
+        )?;
+        run(
+            copy_agg_torrent_ext_sql(layers, &dir.join(artifact::AGG_TORRENT_EXT))?,
+            "merging the totals of extensions",
+        )?;
+        if layers.iter().all(|layer| layer.tombstones.is_some()) {
+            run(
+                copy_tombstones_sql(layers, &dir.join(artifact::TOMBSTONES))?,
+                "merging what has changed",
+            )?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(feature = "duckdb-sort")]
-fn materialize_layers(layers: &[FoldLayer], out_dir: &Path, write_tombstones: bool) -> Result<()> {
-    // Same discipline as `sort_fact_external`: bound DuckDB's memory (it would
-    // otherwise size itself off the HOST's RAM, not the container limit) and
-    // spill INSIDE the unpublished output dir — readers never see it, a crash
-    // leaves nothing referenced, and the big merge-base sort cannot land in an
-    // undefined cwd. Knobs: BITMAGNET_SORT_MEMORY (8GB), BITMAGNET_SORT_THREADS (8).
-    let mem = std::env::var("BITMAGNET_SORT_MEMORY").unwrap_or_else(|_| "8GB".to_owned());
-    let threads: u32 = std::env::var("BITMAGNET_SORT_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8);
-    let tmp = out_dir.join(".fold-tmp");
-    std::fs::create_dir_all(&tmp).context("creating fold spill dir")?;
-    let conn = duckdb::Connection::open_in_memory().context("opening duckdb for segment fold")?;
-    conn.execute_batch(&format!(
-        "SET threads={threads}; SET memory_limit='{mem}'; SET temp_directory='{}'; SET preserve_insertion_order=false;",
-        sql_path(&tmp)
-    ))
-    .context("configuring duckdb for segment fold")?;
-    conn.execute_batch(&copy_fact_sql(layers, &out_dir.join(artifact::FACT))?)
-        .context("folding fact artifact")?;
-    conn.execute_batch(&copy_agg_torrent_ext_sql(
-        layers,
-        &out_dir.join(artifact::AGG_TORRENT_EXT),
-    )?)
-    .context("folding agg_torrent_ext artifact")?;
-    if write_tombstones {
-        conn.execute_batch(&copy_tombstones_sql(
-            layers,
-            &out_dir.join(artifact::TOMBSTONES),
-        )?)
-        .context("folding tombstone artifact")?;
-    }
-    drop(conn);
-    let _ = std::fs::remove_dir_all(&tmp); // spill dir must not ship in the published segment
-    Ok(())
+fn most_bytes_to_fold() -> Result<u64> {
+    Ok(crate::duck::Limits::find()?.fold_inputs())
 }
 
 #[cfg(not(feature = "duckdb-sort"))]
-fn materialize_layers(
-    _layers: &[FoldLayer],
-    _out_dir: &Path,
-    _write_tombstones: bool,
-) -> Result<()> {
-    anyhow::bail!(
-        "fold and merge-base require the `duckdb-sort` feature (the default workspace build stays DuckDB-free)"
-    )
-}
-
-fn sql_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\'', "''")
-}
+use crate::small_fold::{merge as write_merged, most_bytes as most_bytes_to_fold};
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use crate::manifest::{BaseEntry, Manifest, ManifestCasError};
+    use crate::export::Sinks;
+    use crate::fact::SortMode;
+    use crate::generation::artifact;
     use std::fs;
 
-    fn tmp(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("bmp-seal-{}-{tag}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        p
+    fn segments(tiers: &[u8]) -> Vec<SegmentEntry> {
+        let entry = |(at, tier): (usize, &u8)| SegmentEntry {
+            version: at as u64 + 101,
+            from: at as i64 + 100,
+            to: at as i64 + 101,
+            tier: *tier,
+        };
+        tiers.iter().enumerate().map(entry).collect()
     }
 
-    fn manifest_with_segments(segments: Vec<SegmentEntry>) -> Manifest {
-        Manifest::new(
-            1,
-            BaseEntry {
-                version: 100,
-                cut: 100,
-            },
-            segments,
-        )
-        .unwrap()
+    #[test]
+    fn a_fold_takes_the_oldest_that_fit_together() {
+        let next = |tiers: &[u8], sizes: &[u64]| next_to_fold(&segments(tiers), sizes, 0, 10);
+        assert_eq!(next(&[0, 0, 0], &[3, 3, 3]), Some(0..3));
+        assert_eq!(next(&[0, 0, 0, 0], &[4, 4, 4, 4]), Some(0..2));
+        // Those that were folded before are older.
+        assert_eq!(next(&[1, 1, 0, 0, 0], &[9, 9, 4, 4, 4]), Some(2..4));
+        // One that is too large does not stop the others.
+        assert_eq!(next(&[0, 0, 0], &[11, 3, 3]), Some(0..1));
+        assert_eq!(next(&[1, 0, 0], &[11, 3, 3]), Some(1..3));
+        assert_eq!(next(&[0, 0, 0], &[3, 11, 3]), Some(0..1));
+        // The last one waits for the next.
+        assert_eq!(next(&[1, 1, 0], &[3, 3, 3]), None);
+        assert_eq!(next(&[0], &[11]), None);
+        assert_eq!(next(&[], &[]), None);
+    }
+
+    /// As in parquet_fold.spock, with every list of up to five segments.
+    #[test]
+    fn folding_leaves_at_most_one_segment() {
+        const MOST: u64 = 4;
+        for (count, sizes) in (0..=5).flat_map(|count| {
+            (0..3_usize.pow(count)).map(move |list| {
+                let size = move |at| [1, 2, 5][list / 3_usize.pow(at) % 3];
+                (count as usize, (0..count).map(size).collect::<Vec<u64>>())
+            })
+        }) {
+            // Some of them were folded before.
+            for folded in 0..=count {
+                let mut sizes = sizes.clone();
+                let mut tiers = [vec![1; folded], vec![0; count - folded]].concat();
+                while let Some(run) = next_to_fold(&segments(&tiers), &sizes, 0, MOST) {
+                    let bytes = sizes[run.clone()].iter().sum();
+                    assert!(run.len() == 1 || bytes <= MOST);
+                    sizes.splice(run.clone(), [bytes]);
+                    tiers.splice(run, [1]);
+                    // The version before this one can go on.
+                    assert!(tiers.is_sorted_by_key(|tier| std::cmp::Reverse(*tier)));
+                }
+                assert!(tiers.iter().filter(|tier| **tier == 0).count() <= 1);
+            }
+        }
     }
 
     #[test]
@@ -862,276 +463,9 @@ mod tests {
         assert!(!should_skip_seal(0, 86_400, 50, 86_400));
     }
 
-    #[test]
-    fn seal_publish_protocol_order_is_observable() {
-        let layout = Layout::new(tmp("publish-order"));
-        layout.ensure_dirs().unwrap();
-        let base = layout.new_version_dir(Kind::Base, "100").unwrap();
-        fs::write(base.join(artifact::FACT), b"x").unwrap();
-        layout.publish(Kind::Base, &base).unwrap();
-        layout.write_watermark(100).unwrap();
-        let initial = manifest::bootstrap_from_layout(&layout, 1, 100).unwrap();
-        manifest::write_manifest_cas(&layout, None, &initial).unwrap();
-
-        let seg_dir = layout.new_version_dir(Kind::Segment, "130").unwrap();
-        fs::write(seg_dir.join(artifact::FACT), b"x").unwrap();
-        let segment = SegmentEntry {
-            version: 130,
-            from: 100,
-            to: 130,
-            tier: 0,
-        };
-        let mut steps = Vec::new();
-        publish_sealed_segment_with_observer(&layout, &seg_dir, segment, |step, layout| {
-            match step {
-                SealPublishStep::SegmentDirSynced => {
-                    assert!(seg_dir.is_dir());
-                    assert_eq!(
-                        manifest::read_manifest(layout)
-                            .unwrap()
-                            .unwrap()
-                            .segments
-                            .len(),
-                        0
-                    );
-                    assert_eq!(layout.read_watermark(), 100);
-                }
-                SealPublishStep::ManifestWritten => {
-                    assert_eq!(
-                        manifest::read_manifest(layout)
-                            .unwrap()
-                            .unwrap()
-                            .segments
-                            .len(),
-                        1
-                    );
-                    assert_eq!(layout.read_watermark(), 100);
-                }
-                SealPublishStep::WatermarkWritten => {
-                    assert_eq!(
-                        manifest::read_manifest(layout)
-                            .unwrap()
-                            .unwrap()
-                            .segments
-                            .len(),
-                        1
-                    );
-                    assert_eq!(layout.read_watermark(), 130);
-                }
-            }
-            steps.push(step);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            steps,
-            vec![
-                SealPublishStep::SegmentDirSynced,
-                SealPublishStep::ManifestWritten,
-                SealPublishStep::WatermarkWritten
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn run_seal_stale_since_errors_before_segment_dir_created() {
-        let layout = Layout::new(tmp("stale-since"));
-        layout.ensure_dirs().unwrap();
-        let manifest = manifest_with_segments(vec![SegmentEntry {
-            version: 130,
-            from: 100,
-            to: 130,
-            tier: 0,
-        }]);
-        manifest::write_manifest_cas(&layout, None, &manifest).unwrap();
-        let pool =
-            bitmagnet_db::PgPool::connect_lazy("postgres://postgres@localhost/bitmagnet").unwrap();
-
-        let err = run_seal(&pool, &layout, 120, 140, &[], 100, 1, 0)
-            .await
-            .unwrap_err();
-
-        assert!(err.downcast_ref::<StaleSealSinceError>().is_some());
-        assert!(layout.list_version_dirs(Kind::Segment).unwrap().is_empty());
-    }
-
-    #[test]
-    fn seal_publish_retries_manifest_cas_after_concurrent_fold() {
-        let layout = Layout::new(tmp("publish-cas-retry"));
-        layout.ensure_dirs().unwrap();
-        layout.write_watermark(120).unwrap();
-        let initial = manifest_with_segments(vec![
-            SegmentEntry {
-                version: 110,
-                from: 100,
-                to: 110,
-                tier: 0,
-            },
-            SegmentEntry {
-                version: 120,
-                from: 110,
-                to: 120,
-                tier: 0,
-            },
-        ]);
-        manifest::write_manifest_cas(&layout, None, &initial).unwrap();
-
-        let seg_dir = create_version_dir_exclusive(&layout, Kind::Segment, 130).unwrap();
-        let segment = SegmentEntry {
-            version: 130,
-            from: 120,
-            to: 130,
-            tier: 0,
-        };
-        let mut injected_fold = false;
-        let publish = publish_sealed_segment_inner(
-            &layout,
-            &seg_dir,
-            segment,
-            |_, _| Ok(()),
-            |attempt, layout, expected_mver, stale_next| {
-                if attempt == 1 && !injected_fold {
-                    assert_eq!(expected_mver, Some(1));
-                    let current = manifest::read_manifest(layout).unwrap().unwrap();
-                    let folded = replace_segment_run(
-                        &current,
-                        0,
-                        2,
-                        SegmentEntry {
-                            version: 125,
-                            from: 100,
-                            to: 120,
-                            tier: 1,
-                        },
-                    )
-                    .unwrap();
-                    write_manifest_cas(layout, Some(current.mver), &folded).unwrap();
-
-                    let err = write_manifest_cas(layout, expected_mver, stale_next).unwrap_err();
-                    assert!(err.downcast_ref::<ManifestCasError>().is_some());
-                    injected_fold = true;
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
-
-        let final_manifest = manifest::read_manifest(&layout).unwrap().unwrap();
-        assert_eq!(publish.manifest_mver, 3);
-        assert_eq!(layout.read_watermark(), 130);
-        assert_eq!(
-            final_manifest.segments,
-            vec![
-                SegmentEntry {
-                    version: 125,
-                    from: 100,
-                    to: 120,
-                    tier: 1,
-                },
-                SegmentEntry {
-                    version: 130,
-                    from: 120,
-                    to: 130,
-                    tier: 0,
-                },
-            ]
-        );
-        assert!(injected_fold);
-    }
-
-    #[test]
-    fn seal_version_skips_existing_manifest_referenced_dir() {
-        let layout = Layout::new(tmp("seal-version-skip"));
-        layout.ensure_dirs().unwrap();
-        let occupied = layout.new_version_dir(Kind::Segment, "130").unwrap();
-        fs::write(occupied.join("sentinel"), b"keep").unwrap();
-        let manifest = manifest_with_segments(vec![SegmentEntry {
-            version: 130,
-            from: 100,
-            to: 120,
-            tier: 1,
-        }]);
-        manifest::write_manifest_cas(&layout, None, &manifest).unwrap();
-
-        let version = choose_seal_segment_version(&layout, Some(&manifest), 130).unwrap();
-        let dir = create_version_dir_exclusive(&layout, Kind::Segment, version).unwrap();
-
-        assert_eq!(version, 131);
-        assert!(dir.ends_with("v131"));
-        assert_eq!(fs::read(occupied.join("sentinel")).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn fold_output_version_skips_preexisting_non_empty_candidate_dir() {
-        let layout = Layout::new(tmp("fold-output-collision"));
-        layout.ensure_dirs().unwrap();
-        let occupied = layout.new_version_dir(Kind::Segment, "121").unwrap();
-        fs::write(occupied.join("sentinel"), b"occupied").unwrap();
-        let manifest = manifest_with_segments(vec![
-            SegmentEntry {
-                version: 110,
-                from: 100,
-                to: 110,
-                tier: 0,
-            },
-            SegmentEntry {
-                version: 120,
-                from: 110,
-                to: 120,
-                tier: 0,
-            },
-        ]);
-
-        let version = choose_replacement_version(&layout, &manifest, 0, 2, 121).unwrap();
-        let output_dir = create_version_dir_exclusive(&layout, Kind::Segment, version).unwrap();
-
-        assert_eq!(version, 122);
-        assert!(output_dir.ends_with("v122"));
-        assert_eq!(fs::read(occupied.join("sentinel")).unwrap(), b"occupied");
-        assert!(fs::read_dir(output_dir).unwrap().next().is_none());
-    }
-
-    #[test]
-    fn seal_refuses_non_empty_segment_dir_before_writers() {
-        let layout = Layout::new(tmp("seal-non-empty"));
-        layout.ensure_dirs().unwrap();
-        let dir = layout.new_version_dir(Kind::Segment, "130").unwrap();
-        fs::write(dir.join("sentinel"), b"occupied").unwrap();
-
-        let err = ensure_empty_dir(&dir).unwrap_err();
-        assert!(format!("{err:#}").contains("not empty"));
-    }
-
-    #[test]
-    fn watermark_monotonic_guard_does_not_regress() {
-        let layout = Layout::new(tmp("wm-guard"));
-        layout.ensure_dirs().unwrap();
-        assert!(layout.write_watermark_monotonic(200).unwrap());
-        assert!(!layout.write_watermark_monotonic(199).unwrap());
-        assert_eq!(layout.read_watermark(), 200);
-        assert!(!layout.write_watermark_monotonic(200).unwrap());
-    }
-
-    #[test]
-    fn reconcile_advances_watermark_to_manifest_cut_after_crash() {
-        let layout = Layout::new(tmp("reconcile"));
-        layout.ensure_dirs().unwrap();
-        layout.write_watermark(100).unwrap();
-        let m = manifest_with_segments(vec![SegmentEntry {
-            version: 130,
-            from: 100,
-            to: 130,
-            tier: 0,
-        }]);
-        manifest::write_manifest_cas(&layout, None, &m).unwrap();
-
-        assert_eq!(reconcile_watermark_with_manifest(&layout).unwrap(), 130);
-        assert_eq!(layout.read_watermark(), 130);
-    }
-
-    fn three_segments() -> Vec<FoldLayer> {
+    fn three_segments() -> Vec<Layer> {
         (1..=3)
-            .map(|v| FoldLayer {
+            .map(|v| Layer {
                 fact: format!("/g/seg/v{v}/fact.parquet").into(),
                 agg_torrent_ext: format!("/g/seg/v{v}/agg_torrent_ext.parquet").into(),
                 tombstones: Some(format!("/g/seg/v{v}/tombstones.parquet").into()),
@@ -1166,7 +500,7 @@ mod tests {
         let mut layers = three_segments();
         layers.truncate(1);
         layers[0].tombstones = None;
-        layers.push(FoldLayer {
+        layers.push(Layer {
             tombstones: None,
             ..three_segments().pop().unwrap()
         });
@@ -1180,8 +514,8 @@ mod tests {
 
     #[test]
     fn layered_plan_does_not_grow_with_the_input_count() {
-        let layers: Vec<FoldLayer> = (0..40)
-            .map(|v| FoldLayer {
+        let layers: Vec<Layer> = (0..40)
+            .map(|v| Layer {
                 fact: format!("/g/seg/v{v}/fact.parquet").into(),
                 agg_torrent_ext: format!("/g/seg/v{v}/agg_torrent_ext.parquet").into(),
                 tombstones: (v > 0).then(|| format!("/g/seg/v{v}/tombstones.parquet").into()),
@@ -1214,12 +548,12 @@ mod tests {
     #[test]
     fn tombstone_union_uses_distinct_all_inputs() {
         let layers = vec![
-            FoldLayer {
+            Layer {
                 fact: "a/fact.parquet".into(),
                 agg_torrent_ext: "a/att.parquet".into(),
                 tombstones: Some("a/tombstones.parquet".into()),
             },
-            FoldLayer {
+            Layer {
                 fact: "b/fact.parquet".into(),
                 agg_torrent_ext: "b/att.parquet".into(),
                 tombstones: Some("b/tombstones.parquet".into()),
@@ -1231,230 +565,70 @@ mod tests {
         assert!(sql.contains("b/tombstones.parquet"));
     }
 
-    #[test]
-    fn manifest_line_replacement_for_fold() {
-        let m = manifest_with_segments(vec![
-            SegmentEntry {
-                version: 110,
-                from: 100,
-                to: 110,
-                tier: 0,
-            },
-            SegmentEntry {
-                version: 120,
-                from: 110,
-                to: 120,
-                tier: 0,
-            },
-            SegmentEntry {
-                version: 130,
-                from: 120,
-                to: 130,
-                tier: 1,
-            },
-        ]);
-        let next = replace_segment_run(
-            &m,
-            0,
-            2,
-            SegmentEntry {
-                version: 125,
-                from: 100,
-                to: 120,
-                tier: 1,
-            },
-        )
-        .unwrap();
-        assert_eq!(next.mver, 2);
-        assert_eq!(next.segments.len(), 2);
-        assert_eq!(next.segments[0].from, 100);
-        assert_eq!(next.segments[0].to, 120);
-        assert_eq!(next.segments[0].tier, 1);
-        assert_eq!(next.segments[1].version, 130);
-    }
-
-    #[test]
-    fn cas_error_type_is_retryable_for_callers() {
-        let err: anyhow::Error = ManifestCasError {
-            expected: Some(1),
-            actual: Some(2),
-        }
-        .into();
-        assert!(err.downcast_ref::<ManifestCasError>().is_some());
-    }
-
-    #[test]
-    fn merge_base_manifest_cas_retry_preserves_post_merge_seal() {
-        let layout = Layout::new(tmp("merge-base-cas-retry"));
-        layout.ensure_dirs().unwrap();
-        let started = manifest_with_segments(vec![
-            SegmentEntry {
-                version: 110,
-                from: 100,
-                to: 110,
-                tier: 0,
-            },
-            SegmentEntry {
-                version: 120,
-                from: 110,
-                to: 120,
-                tier: 0,
-            },
-        ]);
-        manifest::write_manifest_cas(&layout, None, &started).unwrap();
-        let next_base = BaseEntry {
-            version: 125,
-            cut: 120,
-        };
-        let input_versions = vec![110, 120];
-        let mut injected_seal = false;
-
-        let next = publish_merged_base_manifest_inner(
-            &layout,
-            &started,
-            next_base.clone(),
-            &input_versions,
-            |attempt, layout, expected_mver, _stale_next| {
-                if attempt == 1 && !injected_seal {
-                    assert_eq!(expected_mver, Some(1));
-                    let current = manifest::read_manifest(layout).unwrap().unwrap();
-                    let mut segments = current.segments.clone();
-                    segments.push(SegmentEntry {
-                        version: 130,
-                        from: 120,
-                        to: 140,
-                        tier: 0,
-                    });
-                    let concurrent = Manifest::new(current.mver + 1, current.base, segments)
-                        .expect("concurrent seal manifest validates");
-                    write_manifest_cas(layout, Some(current.mver), &concurrent).unwrap();
-                    injected_seal = true;
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
-
-        assert!(injected_seal);
-        assert_eq!(next.mver, 3);
-        assert_eq!(next.base, next_base);
-        assert_eq!(
-            next.segments,
-            vec![SegmentEntry {
-                version: 130,
-                from: 120,
-                to: 140,
-                tier: 0,
-            }]
-        );
-        next.validate().unwrap();
-        assert_eq!(manifest::read_manifest(&layout).unwrap(), Some(next));
-    }
-
-    #[test]
-    fn merge_base_uses_manifest_cut_when_watermark_lags() {
-        let layout = Layout::new(tmp("merge-cut"));
-        layout.ensure_dirs().unwrap();
-        layout.write_watermark(110).unwrap();
-        let manifest = manifest_with_segments(vec![
-            SegmentEntry {
-                version: 120,
-                from: 100,
-                to: 120,
-                tier: 0,
-            },
-            SegmentEntry {
-                version: 130,
-                from: 120,
-                to: 130,
-                tier: 0,
-            },
-        ]);
-
-        let next_base = merged_base_entry(&manifest, 200);
-
-        assert_eq!(layout.read_watermark(), 110);
-        assert_eq!(next_base.cut, 130);
-        assert_eq!(next_base.version, 200);
-    }
-
-    /// Write one fold input with DuckDB: (info_hash, path, size) mkv rows.
-    #[cfg(feature = "duckdb-sort")]
+    /// Files of torrents: (info_hash, path, size).
     fn write_fold_layer(
         dir: &Path,
         files: &[(&str, &str, u64)],
         tombstones: Option<&[&str]>,
-    ) -> FoldLayer {
+    ) -> Layer {
         fs::create_dir_all(dir).unwrap();
-        let conn = duckdb::Connection::open_in_memory().unwrap();
-        let rows: Vec<String> = files
-            .iter()
-            .enumerate()
-            .map(|(i, (ih, path, size))| format!("('{ih}', {i}, '{path}', 'mkv', {size})"))
-            .collect();
-        let values = if rows.is_empty() {
-            "SELECT NULL, NULL, NULL, NULL, NULL WHERE false".to_owned()
-        } else {
-            format!("VALUES {}", rows.join(", "))
-        };
-        let d = dir.display();
-        conn.execute_batch(&format!(
-            "CREATE TABLE f AS SELECT c0::VARCHAR AS info_hash, c1::UINTEGER AS file_index, \
-               c2::VARCHAR AS path, c3::VARCHAR AS extension, c4::UBIGINT AS size, \
-               false AS is_padding FROM ({values}) v(c0, c1, c2, c3, c4); \
-             COPY f TO '{d}/fact.parquet' (FORMAT parquet); \
-             COPY (SELECT info_hash, extension, count(*)::UBIGINT AS file_count, \
-                     sum(size)::UBIGINT AS total_size, max(size) AS max_size \
-                   FROM f GROUP BY ALL) TO '{d}/agg_torrent_ext.parquet' (FORMAT parquet);"
-        ))
-        .unwrap();
-        let tombstones = tombstones.map(|hashes| {
-            let select = if hashes.is_empty() {
-                "SELECT NULL::VARCHAR AS info_hash WHERE false".to_owned()
-            } else {
-                let t: Vec<String> = hashes.iter().map(|h| format!("('{h}')")).collect();
-                format!(
-                    "SELECT c0::VARCHAR AS info_hash FROM (VALUES {}) v(c0)",
-                    t.join(", ")
-                )
+        let mut sinks = Sinks::create(dir, SortMode::InMemory, tombstones.is_some()).unwrap();
+        for (hash, path, size) in files {
+            let file = bitmagnet_model::BlobFile {
+                index: 0,
+                path: (*path).to_owned(),
+                extension: "mkv".to_owned(),
+                size: *size,
             };
-            conn.execute_batch(&format!(
-                "COPY ({select}) TO '{d}/tombstones.parquet' (FORMAT parquet);"
-            ))
-            .unwrap();
-            dir.join("tombstones.parquet")
-        });
-        FoldLayer {
-            fact: dir.join("fact.parquet"),
-            agg_torrent_ext: dir.join("agg_torrent_ext.parquet"),
-            tombstones,
+            sinks.push_torrent(hash, Ok(vec![file])).unwrap();
+        }
+        for hash in tombstones.unwrap_or_default() {
+            sinks.push_deleted(hash).unwrap();
+        }
+        sinks.finish_segment(dir).unwrap();
+        Layer {
+            fact: dir.join(artifact::FACT),
+            agg_torrent_ext: dir.join(artifact::AGG_TORRENT_EXT),
+            tombstones: tombstones.map(|_| dir.join(artifact::TOMBSTONES)),
         }
     }
 
-    #[cfg(feature = "duckdb-sort")]
-    fn read_sorted(sql: &str) -> Vec<(String, String)> {
-        let conn = duckdb::Connection::open_in_memory().unwrap();
-        let mut stmt = conn.prepare(sql).unwrap();
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .unwrap();
-        rows.map(Result::unwrap).collect()
+    /// The columns of a file as text, sorted.
+    fn read_sorted(file: &Path, columns: &[&str]) -> Vec<Vec<String>> {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let file = fs::File::open(file).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        let mut rows = Vec::new();
+        for batch in reader.build().unwrap() {
+            let batch = batch.unwrap();
+            for row in 0..batch.num_rows() {
+                let text = |name: &&str| {
+                    let column = batch.column_by_name(name).unwrap();
+                    arrow::util::display::array_value_to_string(column, row).unwrap()
+                };
+                rows.push(columns.iter().map(text).collect());
+            }
+        }
+        rows.sort();
+        rows
     }
 
-    #[cfg(feature = "duckdb-sort")]
+    /// With both ways to merge: DuckDB's, and the small one in memory.
     #[test]
-    fn merge_base_keeps_only_each_torrents_newest_layer() {
-        let root = tmp("fold-e2e");
-        let layers = vec![
-            write_fold_layer(
-                &root.join("base"),
-                &[
-                    ("aa", "a/base.mkv", 10),
-                    ("bb", "b/base.mkv", 20),
-                    ("cc", "c/base.mkv", 30),
-                ],
-                None,
-            ),
+    fn a_merge_keeps_only_each_torrents_newest_layer() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let base = write_fold_layer(
+            &root.join("base"),
+            &[
+                ("aa", "a/base.mkv", 10),
+                ("bb", "b/base.mkv", 20),
+                ("cc", "c/base.mkv", 30),
+            ],
+            None,
+        );
+        let segments = [
             // aa re-crawled, dd new
             write_fold_layer(
                 &root.join("s1"),
@@ -1470,35 +644,35 @@ mod tests {
                 Some(&["aa", "cc"]),
             ),
         ];
-        let out = root.join("out");
-        fs::create_dir_all(&out).unwrap();
-        materialize_layers(&layers, &out, true).unwrap();
 
-        let fact = read_sorted(&format!(
-            "SELECT info_hash, path FROM read_parquet('{}/fact.parquet') ORDER BY ALL",
-            out.display()
-        ));
-        let want = [("bb", "b/base.mkv"), ("cc", "c/s3.mkv"), ("dd", "d/s1.mkv")];
+        let folded = root.join("folded");
+        fs::create_dir_all(&folded).unwrap();
+        write_merged(&segments, &folded).unwrap();
         assert_eq!(
-            fact,
-            want.map(|(h, p)| (h.to_owned(), p.to_owned())).to_vec()
+            read_sorted(&folded.join(artifact::FACT), &["info_hash", "path"]),
+            [["cc", "c/s3.mkv"], ["dd", "d/s1.mkv"]]
         );
-        let att = read_sorted(&format!(
-            "SELECT info_hash, max_size::VARCHAR FROM read_parquet('{}/agg_torrent_ext.parquet') ORDER BY ALL",
-            out.display()
-        ));
-        let want = [("bb", "20"), ("cc", "31"), ("dd", "40")];
+        // The tombstones of all of them, the oldest too: they are for the base.
         assert_eq!(
-            att,
-            want.map(|(h, p)| (h.to_owned(), p.to_owned())).to_vec()
+            read_sorted(&folded.join(artifact::TOMBSTONES), &["info_hash"]),
+            [["aa"], ["cc"], ["dd"]]
         );
-        // A folded segment carries every input's tombstones, the oldest's too.
-        let tombs = read_sorted(&format!(
-            "SELECT info_hash, '' FROM read_parquet('{}/tombstones.parquet') ORDER BY ALL",
-            out.display()
-        ));
-        let hashes: Vec<&str> = tombs.iter().map(|(h, _)| h.as_str()).collect();
-        assert_eq!(hashes, ["aa", "cc", "dd"]);
-        assert!(!out.join(".fold-tmp").exists());
+
+        let merged = root.join("merged");
+        fs::create_dir_all(&merged).unwrap();
+        write_merged(&[&[base], &segments[..]].concat(), &merged).unwrap();
+        assert_eq!(
+            read_sorted(&merged.join(artifact::FACT), &["info_hash", "path"]),
+            [["bb", "b/base.mkv"], ["cc", "c/s3.mkv"], ["dd", "d/s1.mkv"]]
+        );
+        assert_eq!(
+            read_sorted(
+                &merged.join(artifact::AGG_TORRENT_EXT),
+                &["info_hash", "max_size"]
+            ),
+            [["bb", "20"], ["cc", "31"], ["dd", "40"]]
+        );
+        assert!(!merged.join(artifact::TOMBSTONES).exists());
+        assert!(!merged.join(".spill").exists());
     }
 }

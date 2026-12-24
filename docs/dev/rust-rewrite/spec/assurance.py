@@ -303,7 +303,7 @@ def controls(file, lines, sources):
         "campaigns.txt has no `driver nobody::*`": evidence("driver nobody::*"),
         "is built without bitmagnet-parquet": lambda at: first(at).update(
             owner=["bitmagnet-rs/crates/bitmagnet-parquet/src/lib.rs"]),
-        "gc_pg.rs: no program uses this": lambda at: at["unused"].pop("bitmagnet-queue/src/gc_pg.rs"),
+        "no program uses this": lambda at: at["unused"].popitem(),
         "receive.rs: is on the list of unused": lambda at: at["unused"].update(
             {"bitmagnet-dht/src/receive.rs": ""}),
         "new.rs goes around the owner": lambda at: at["sources"].update(

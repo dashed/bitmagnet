@@ -1,0 +1,1141 @@
+// When bitmagnet-parquet may name a file that it has written.
+//
+// Code: bitmagnet-parquet. The tests at the end have the real commands take these steps.
+//
+// A tree of Parquet files has a base, which holds every torrent, and layers on top of it that
+// hold those which changed later: sealed segments and one delta. Four names lead to them:
+// base/current, delta/current, the manifest, which lists the segments, and the watermark, which
+// promises that the base and the segments have every change up to a time. A command writes new
+// files, syncs them, and then puts its own value in the place of a name, with a rename. The
+// watermark and an empty delta follow from the manifest.
+//
+// A power cut takes back what was not synced: a rename, and the contents of a file. Which
+// renames it takes back depends on the filesystem, so nothing here relies on their order.
+
+type Torrent;
+
+// Commands run in these at the same time.
+type Runner;
+
+// How many changes happen, how many commands are started, and how many errors, kills and power
+// cuts there are.
+const CHANGES: Nat;
+const RUNS: Nat;
+const FAILURES: Nat;
+
+type Job =
+// A segment with the changes since the watermark.
+    | Seal
+    // The delta: also those changes, again and again.
+    | Delta
+    // A new base from PostgreSQL.
+    | Compact
+    // One segment out of all that were never folded.
+    | Fold
+    // A new base out of the base and all segments.
+    | MergeBase
+    // Deletes what no name leads to.
+    | Prune
+
+const JOBS: Set<Job>;
+
+type Design =
+// What the code does.
+    | Syncs
+    // Before: nobody syncs the contents of a Parquet file.
+    | SkipsTheContents
+    // Before: when a sync fails, the command goes on.
+    | IgnoresAFailure
+    // The files are synced after they are named.
+    | NamesFirst
+    // The directory of a name is not synced after the rename.
+    | SkipsTheDirectory
+    // The watermark moves before the manifest does.
+    | MovesTheWatermarkFirst
+    // Before: a command moves the watermark up to a manifest that may not be on disk.
+    | TrustsTheManifest
+    // Before: old files are deleted when the new name may not be on disk.
+    | DeletesFirst
+    // Before: a compaction leaves the manifest, and its segments, as they were.
+    | LeavesTheManifest
+    // Before: a seal leaves an older delta on top of its segment.
+    | LeavesTheDelta
+    // Before: only their age protects the files of a command that still runs.
+    | DeletesDrafts
+    // Before: two commands can publish at the same time.
+    | TakesNoTurns
+    // It writes files, and says that all is well.
+    | NeverNames
+
+const DESIGN: Design;
+
+// The time is the number of changes up to then.
+type Time = 0..=CHANGES;
+
+// What a layer says of the torrents that it lists: which change it shows, or that the torrent
+// does not exist.
+type Rows = Map<Torrent, Option<Time>>;
+
+struct Segment {
+    from: Time,
+    to: Time,
+    tier: Nat,
+    rows: Rows,
+}
+
+type Layer =
+    | Holds(Rows)
+    // A file of it is not there, or not all of it.
+    | Torn
+
+type Manifest =
+    | Lists { cut: Time, segments: Seq<Segment> }
+    // The manifest itself, or a file of a segment that it lists.
+    | TornList
+
+// What the four names lead to.
+struct Tree {
+    base: Layer,
+    delta: Layer,
+    // The delta has the changes up to here. Its directory has that in its name.
+    delta_until: Time,
+    manifest: Manifest,
+    watermark: Time,
+}
+
+type Name =
+    | TheBase
+    | TheDelta
+    | TheManifest
+    | TheWatermark
+
+type Act =
+    | NameBase(Rows)
+    | NameDelta(Time, Rows)
+    | NameManifest(Manifest)
+    | NameWatermark(Time)
+    // Syncs the directory that has the name. The manifest and the watermark share one.
+    | SyncBase
+    | SyncDelta
+    | SyncRoot
+    // What follows from the manifest: an empty delta if the segments have newer changes, and
+    // the watermark.
+    | RenewDelta
+    | CatchUp
+    | DeleteTheRest
+    // Gives the lock back, reads what it needs and writes its files.
+    | Prepare { job: Job, until: Time }
+
+type Work =
+    | Seals(Segment)
+    | Refreshes { until: Time, rows: Rows }
+    | Rebuilds { until: Time, rows: Rows }
+    | Folds { inputs: Seq<Segment>, output: Segment }
+    | Merges { found: Layer, inputs: Seq<Segment>, rows: Rows }
+
+type Phase =
+    | Off
+    // It has just begun, and another command publishes.
+    | Waiting { job: Job, until: Time }
+    // It has written its files. They have no name, and are not synced.
+    | Ready { work: Work, is_at_the_lock: Bool, has_files: Bool }
+    // It has the lock, and does the rest of these.
+    | Publishing(Seq<Act>)
+
+// What a runner's last command does, or how it ended.
+type Outcome =
+    | Idle
+    | Runs
+    | Waits
+    | Fine
+    | Failed
+
+// What a command that ends well has done, if no other ran beside it.
+type Goal =
+    | Nothing
+    | SealsUpTo(Time)
+    | ShowsUpTo(Time)
+    | HasFolded
+    | HasMerged
+    | HasSettled
+
+struct State {
+    now: Time,
+    // The last change of each torrent that exists. A row in deleted_torrents outlives a
+    // torrent's return.
+    torrents: Map<Torrent, Time>,
+    deleted: Map<Torrent, Time>,
+    // What a reader or the next command finds.
+    live: Tree,
+    // What a power cut leaves, if it takes back each rename that was not synced.
+    synced: Tree,
+    // The same, if it takes back none of them.
+    kept: Tree,
+    runs: Map<Runner, Phase>,
+    outcomes: Map<Runner, Outcome>,
+    started: 0..=RUNS,
+    failures: 0..=FAILURES,
+    // The rest is only here for the rules.
+    goals: Map<Runner, Goal>,
+    // No other command has done anything since this one began.
+    is_alone: Map<Runner, Bool>,
+    // The command that ended by itself in the last step, if it was alone.
+    done: Option<Runner>,
+}
+
+fn cut_of(manifest: Manifest) -> Time {
+    match manifest {
+        Lists { cut, segments } => if segments.len() == 0 {
+            cut
+        } else {
+            segments[segments.len() - 1].to
+        },
+        TornList => 0,
+    }
+}
+
+fn over(older: Rows, newer: Rows) -> Rows {
+    {t -> if t in newer.keys() { newer[t] } else { older[t] } for t in older.keys() | newer.keys()}
+}
+
+fn layered(base: Rows, segments: Seq<Segment>) -> Rows {
+    segments.fold(base, fn(rows, segment) { over(rows, segment.rows) })
+}
+
+fn rows_of(layer: Layer) -> Rows {
+    match layer {
+        Holds(rows) => rows,
+        Torn => ({}),
+    }
+}
+
+// The changes up to here are in the base alone.
+fn base_cut(tree: Tree) -> Time {
+    match tree.manifest {
+        Lists { cut,.. } => cut,
+        TornList => 0,
+    }
+}
+
+fn segments_of(manifest: Manifest) -> Seq<Segment> {
+    match manifest {
+        Lists { segments,.. } => segments,
+        TornList => [],
+    }
+}
+
+impl Tree {
+    // What the base and the segments say of each torrent.
+    fn covered(self) -> Rows {
+        layered(rows_of(self.base), segments_of(self.manifest))
+    }
+
+    // What a reader says.
+    fn shown(self) -> Rows {
+        over(self.covered(), rows_of(self.delta))
+    }
+
+    fn is_whole(self) -> Bool {
+        self.base != Torn && self.delta != Torn && self.manifest != TornList
+    }
+
+    fn cut(self) -> Time {
+        cut_of(self.manifest)
+    }
+
+    // The names in `names` from `other`.
+    fn with(self, names: Set<Name>, other: Tree) -> Tree {
+        Self {
+            base: if TheBase in names { other.base } else { self.base },
+            delta: if TheDelta in names { other.delta } else { self.delta },
+            delta_until: if TheDelta in names { other.delta_until } else { self.delta_until },
+            manifest: if TheManifest in names { other.manifest } else { self.manifest },
+            watermark: if TheWatermark in names { other.watermark } else { self.watermark },
+        }
+    }
+}
+
+impl State {
+    // Every torrent exists, and a compaction has just built the first base.
+    action init() -> State {
+        let tree = Tree {
+            base: Holds({t -> Some(0) for t: Torrent}),
+            delta: Holds({}),
+            delta_until: 0,
+            manifest: Lists { cut: 0, segments: [] },
+            watermark: 0,
+        };
+        State {
+            now: 0,
+            torrents: {t -> 0 for t: Torrent},
+            deleted: {},
+            live: tree,
+            synced: tree,
+            kept: tree,
+            runs: {c -> Off for c: Runner},
+            outcomes: {c -> Idle for c: Runner},
+            started: 0,
+            failures: 0,
+            goals: {c -> Nothing for c: Runner},
+            is_alone: {c -> true for c: Runner},
+            done: None,
+        }
+    }
+
+    // --- PostgreSQL
+
+    action put(self, t: Torrent) -> State {
+        require self.now < CHANGES;
+        Self {
+            ..self,
+            now: self.now + 1,
+            torrents: self.torrents.update(t, self.now + 1),
+            done: None,
+        }
+    }
+
+    action delete(self, t: Torrent) -> State {
+        require self.now < CHANGES && t in self.torrents.keys();
+        Self {
+            ..self,
+            now: self.now + 1,
+            torrents: self.torrents.remove(t),
+            deleted: self.deleted.update(t, self.now + 1),
+            done: None,
+        }
+    }
+
+    fn row(self, t: Torrent) -> Option<Time> {
+        if t in self.torrents.keys() { Some(self.torrents[t]) } else { None }
+    }
+
+    fn last_change(self, t: Torrent) -> Time {
+        let put = if t in self.torrents.keys() { self.torrents[t] } else { 0 };
+        let gone = if t in self.deleted.keys() { self.deleted[t] } else { 0 };
+        if put > gone { put } else { gone }
+    }
+
+    fn window(self, from: Time, until: Time) -> Rows {
+        let put = {
+            t for t in self.torrents.keys() if self.torrents[t] > from && self.torrents[t] <= until
+        };
+        let gone = {
+            t for t in self.deleted.keys() if self.deleted[t] > from && self.deleted[t] <= until
+        };
+        {t -> if t in put { Some(self.torrents[t]) } else { None } for t in put | gone}
+    }
+
+    // --- One step of a command
+
+    fn left_of(layer: Layer) -> Layer {
+        if DESIGN in {SkipsTheContents, NamesFirst} { Torn } else { layer }
+    }
+
+    fn left_of_list(manifest: Manifest) -> Manifest {
+        if DESIGN in {SkipsTheContents, NamesFirst} && segments_of(manifest) != [] {
+            TornList
+        } else {
+            manifest
+        }
+    }
+
+    // The files are synced together with the directory of the name.
+    fn repaired(self) -> Tree {
+        if DESIGN == NamesFirst { self.live } else { self.kept }
+    }
+
+    fn act(self, act: Act) -> State {
+        match act {
+            NameBase(rows) => Self {
+                ..self,
+                live:
+                    Tree {
+                        ..self.live,
+                        base: Holds(rows),
+                    },
+                kept:
+                    Tree {
+                        ..self.kept,
+                        base: State::left_of(Holds(rows)),
+                    },
+            },
+            NameDelta(until, rows) => Self {
+                ..self,
+                live:
+                    Tree {
+                        ..self.live,
+                        delta: Holds(rows),
+                        delta_until: until,
+                    },
+                kept:
+                    Tree {
+                        ..self.kept,
+                        delta: State::left_of(Holds(rows)),
+                        delta_until: until,
+                    },
+            },
+            NameManifest(manifest) => Self {
+                ..self,
+                live:
+                    Tree {
+                        ..self.live,
+                        manifest,
+                    },
+                kept:
+                    Tree {
+                        ..self.kept,
+                        manifest: State::left_of_list(manifest),
+                    },
+            },
+            NameWatermark(watermark) => Self {
+                ..self,
+                live:
+                    Tree {
+                        ..self.live,
+                        watermark,
+                    },
+                kept:
+                    Tree {
+                        ..self.kept,
+                        watermark,
+                    },
+            },
+            SyncBase => self.synced_names({TheBase}),
+            SyncDelta => self.synced_names({TheDelta}),
+            SyncRoot => self.synced_names({TheManifest, TheWatermark}),
+            RenewDelta => if DESIGN != LeavesTheDelta && self.live.delta_until < self.live.cut() {
+                self.act(NameDelta(self.live.cut(), {}))
+            } else {
+                self
+            },
+            CatchUp => if self.live.cut() != self.live.watermark {
+                self.act(NameWatermark(self.live.cut()))
+            } else {
+                self
+            },
+            // A name that a power cut can bring back leads to nothing then.
+            DeleteTheRest => {
+                let old = self.synced;
+                let listed = segments_of(old.manifest).filter(
+                    fn(segment) {
+                        !segments_of(self.live.manifest).any(fn(other) { other == segment })
+                    }
+                );
+                let left = Tree {
+                    ..old,
+                    base: if old.base == self.live.base { old.base } else { Torn },
+                    delta: if old.delta == self.live.delta { old.delta } else { Torn },
+                    manifest: if listed == [] { old.manifest } else { TornList },
+                };
+                Self {
+                    ..self,
+                    synced: left,
+                    runs: {c -> State::pruned(self.runs[c]) for c: Runner},
+                }
+            },
+            Prepare { .. } => self,
+        }
+    }
+
+    fn pruned(phase: Phase) -> Phase {
+        match phase {
+            Ready { work, is_at_the_lock,.. } => if DESIGN == DeletesDrafts {
+                Ready { work, is_at_the_lock, has_files: false }
+            } else {
+                phase
+            },
+            _ => phase,
+        }
+    }
+
+    fn synced_names(self, names: Set<Name>) -> State {
+        let kept = self.kept.with(names, self.repaired());
+        Self {
+            ..self,
+            synced: self.synced.with(names, kept),
+            kept,
+        }
+    }
+
+    fn ended(self, c: Runner, outcome: Outcome) -> State {
+        Self {
+            ..self,
+            runs: self.runs.update(c, Off),
+            outcomes: self.outcomes.update(c, outcome),
+        }
+    }
+
+    fn at(self, c: Runner, phase: Phase) -> State {
+        let waits = match phase {
+            Waiting { .. } => true,
+            Ready { is_at_the_lock,.. } => is_at_the_lock,
+            _ => false,
+        };
+        Self {
+            ..self,
+            runs: self.runs.update(c, phase),
+            outcomes: self.outcomes.update(c, if waits { Waits } else { Runs }),
+        }
+    }
+
+    // Whether nobody can see a difference: no reader, no other command and no power cut.
+    fn looks_like(self, other: State) -> Bool {
+        self.live == other.live && self.synced == other.synced && self.kept == other.kept
+    }
+
+    // A command does `acts` until something can be seen, and goes on to where it would sync,
+    // rename or delete next.
+    fn go_through(self, c: Runner, acts: Seq<Act>) -> Set<State> {
+        if acts.len() == 0 {
+            {self.ended(c, Fine)}
+        } else {
+            match acts.head() {
+                Prepare { job, until } => ({self.prepared(c, job, until)}),
+                act => {
+                    let next = self.act(act);
+                    if next.looks_like(self) {
+                        next.go_through(c, acts.tail())
+                    } else {
+                        next.stops_before(c, acts.tail())
+                    }
+                },
+            }
+        }
+    }
+
+    // What nobody can see may be left out, so the command may also be past all of that.
+    fn stops_before(self, c: Runner, acts: Seq<Act>) -> Set<State> {
+        let past = if self.is_quiet(acts) { self.go_through(c, acts) } else { {} };
+        let prepares = acts.len() > 0
+        && match acts.head() {
+            Prepare { .. } => true,
+            _ => false,
+        };
+        if prepares { past } else { past | {self.at(c, Publishing(acts))} }
+    }
+
+    // Whether nothing can be seen of `acts`, up to where the command prepares its files.
+    fn is_quiet(self, acts: Seq<Act>) -> Bool {
+        acts.len() == 0
+        || match acts.head() {
+            Prepare { .. } => true,
+            act => self.act(act).looks_like(self) && self.is_quiet(acts.tail()),
+        }
+    }
+
+    // --- Taking turns
+
+    fn has_to_wait(self, c: Runner) -> Bool {
+        DESIGN != TakesNoTurns
+        && exists other: Runner {
+            other != c
+            && match self.runs[other] {
+                Publishing(_) => true,
+                _ => false,
+            }
+        }
+    }
+
+    fn in_turn(self, c: Runner, waits: Phase, next: Set<State>) -> Set<State> {
+        if self.has_to_wait(c) { {self.at(c, waits)} } else { next }
+    }
+
+    // --- What each command reads
+
+    // Finishes what a stopped command has left. Every command begins and ends with this.
+    fn settling() -> Seq<Act> {
+        match DESIGN {
+            TrustsTheManifest => [SyncBase, SyncDelta, CatchUp, SyncRoot],
+            _ => [
+                SyncBase,
+                SyncDelta,
+                SyncRoot,
+                RenewDelta,
+                SyncDelta,
+                SyncRoot,
+                CatchUp,
+                SyncRoot,
+            ],
+        }
+    }
+
+    // A compaction needs nothing of what is there.
+    fn begun(self, c: Runner, job: Job, until: Time) -> Set<State> {
+        let settle = if job == Compact || DESIGN == DeletesFirst { [] } else { State::settling() };
+        let rest = if job == Prune { [DeleteTheRest] } else { [Prepare { job, until }] };
+        self.stops_before(c, settle ++ rest)
+    }
+
+    fn unfolded(segments: Seq<Segment>) -> Seq<Segment> {
+        segments.filter(fn(segment) { segment.tier == 0 })
+    }
+
+    fn prepared(self, c: Runner, job: Job, until: Time) -> State {
+        let from = self.live.cut();
+        let segments = segments_of(self.live.manifest);
+        let inputs = State::unfolded(segments);
+        let work = match job {
+            Seal => if until > from {
+                let rows = self.window(from, until);
+                Some(Seals(Segment { from, to: until, tier: 0, rows }))
+            } else {
+                None
+            },
+            Delta => Some(Refreshes { until, rows: self.window(from, until) }),
+            Compact => Some(Rebuilds { until, rows: {t -> self.row(t) for t: Torrent} }),
+            Fold => if inputs.len() < 2 {
+                None
+            } else {
+                let output = Segment {
+                    from: inputs[0].from,
+                    to: inputs[inputs.len() - 1].to,
+                    tier: 1,
+                    rows: layered({}, inputs),
+                };
+                Some(Folds { inputs, output })
+            },
+            MergeBase => if segments.len() == 0 {
+                None
+            } else {
+                Some(Merges { found: self.live.base, inputs: segments, rows: self.live.covered() })
+            },
+            Prune => None,
+        };
+        match work {
+            None => self.ended(c, Fine),
+            Some(work) => self.at(c, Ready { work, is_at_the_lock: false, has_files: true }),
+        }
+    }
+
+    // --- What each command does with its files, once it has the lock. `None` if another
+    // command has been there first.
+
+    fn is_at(inputs: Seq<Segment>, segments: Seq<Segment>, at: Int) -> Bool {
+        at + inputs.len() <= segments.len() && segments.slice(at, at + inputs.len()) == inputs
+    }
+
+    fn plan(self, work: Work) -> Option<Seq<Act>> {
+        let manifest = self.live.manifest;
+        let segments = segments_of(manifest);
+        match work {
+            Seals(segment) => if self.live.cut() != segment.from {
+                None
+            } else {
+                let cut = base_cut(self.live);
+                let next = NameManifest(Lists { cut, segments: segments.push(segment) });
+                Some(State::moves(segment.to) ++ [next, SyncRoot] ++ State::settling())
+            },
+            // Another delta may be newer.
+            Refreshes { until, rows } => if until <= self.live.delta_until {
+                Some(State::settling())
+            } else {
+                Some([NameDelta(until, rows), SyncDelta, SyncRoot] ++ State::settling())
+            },
+            // Segments that were sealed while it read PostgreSQL stay. A base that was built in
+            // that time may have more than this one.
+            Rebuilds { until, rows } => if base_cut(self.live) > until {
+                None
+            } else {
+                let rest = segments.filter(fn(segment) { segment.to > until });
+                let cut = if rest.len() == 0 { until } else { rest[0].from };
+                if DESIGN == LeavesTheManifest {
+                    Some(
+                        [NameBase(rows), SyncBase, NameDelta(until, {}), SyncDelta] ++ [
+                            NameWatermark(until),
+                            SyncRoot,
+                        ]
+                    )
+                } else {
+                    let next = NameManifest(Lists { cut, segments: rest });
+                    Some(
+                        State::moves(until) ++ [
+                            NameBase(rows),
+                            SyncBase,
+                            next,
+                            SyncRoot,
+                        ] ++ State::settling()
+                    )
+                }
+            },
+            Folds { inputs, output } => {
+                let places = {at for at in 0..segments.len() if State::is_at(inputs, segments, at)};
+                if places == {} {
+                    None
+                } else {
+                    let at = places.min();
+                    let before = segments.slice(0, at).push(output);
+                    let after = segments.slice(at + inputs.len(), segments.len());
+                    let cut = base_cut(self.live);
+                    let next = NameManifest(Lists { cut, segments: before ++ after });
+                    Some([next, SyncRoot] ++ State::settling())
+                }
+            },
+            Merges { found, inputs, rows } => if self.live.base != found
+            || !State::is_at(inputs, segments, 0) {
+                None
+            } else {
+                let cut = inputs[inputs.len() - 1].to;
+                let rest = segments.slice(inputs.len(), segments.len());
+                let next = NameManifest(Lists { cut, segments: rest });
+                Some([NameBase(rows), SyncBase, next, SyncRoot] ++ State::settling())
+            },
+        }
+    }
+
+    fn moves(until: Time) -> Seq<Act> {
+        if DESIGN == MovesTheWatermarkFirst { [NameWatermark(until)] } else { [] }
+    }
+
+    fn as_designed(acts: Seq<Act>) -> Seq<Act> {
+        match DESIGN {
+            NeverNames => [],
+            SkipsTheDirectory => acts.filter(fn(act) { !(act in {SyncBase, SyncDelta, SyncRoot}) }),
+            _ => acts,
+        }
+    }
+
+    // --- Steps
+
+    // Another command is not alone any more.
+    fn with_company(self, c: Runner) -> Map<Runner, Bool> {
+        {other -> self.is_alone[other] && (other == c || self.runs[other] == Off) for other: Runner}
+    }
+
+    fn goal(self, job: Job) -> Goal {
+        match job {
+            Seal => SealsUpTo(self.now),
+            Compact => SealsUpTo(self.now),
+            Delta => ShowsUpTo(self.now),
+            Fold => HasFolded,
+            MergeBase => HasMerged,
+            Prune => HasSettled,
+        }
+    }
+
+    // It runs until it would sync, rename or delete something.
+    action start(self, c: Runner, job: Job) -> State {
+        require self.runs[c] == Off && self.started < RUNS && job in JOBS;
+        let waits = Waiting { job, until: self.now };
+        let begun = self.begun(c, job, self.now);
+        let next = one_of(if job == Compact { begun } else { self.in_turn(c, waits, begun) });
+        let is_alone = all other: Runner {
+            self.runs[other] == Off
+        };
+        Self {
+            ..next,
+            started: self.started + 1,
+            goals: self.goals.update(c, self.goal(job)),
+            is_alone: self.with_company(c).update(c, is_alone),
+            done: if next.runs[c] == Off && is_alone { Some(c) } else { None },
+        }
+    }
+
+    fn next_of(self, c: Runner) -> Set<State> {
+        match self.runs[c] {
+            Off => ({}),
+            Waiting { job, until } => {
+                let waits = Waiting { job, until };
+                self.in_turn(c, waits, self.begun(c, job, until))
+            },
+            Ready { work, has_files,.. } => {
+                let waits = Ready { work, is_at_the_lock: true, has_files };
+                let goes = match self.plan(work) {
+                    None => ({self.ended(c, Failed)}),
+                    Some(acts) => self.go_through(c, State::as_designed(acts)),
+                };
+                self.in_turn(c, waits, goes)
+            },
+            Publishing(acts) => self.go_through(c, acts),
+        }
+    }
+
+    // It runs until something can be seen, or it ends, or has to wait for another command.
+    action go_on(self, c: Runner) -> State {
+        let next = one_of(self.next_of(c));
+        Self {
+            ..next,
+            is_alone: self.with_company(c),
+            done: if next.runs[c] == Off && self.is_alone[c] { Some(c) } else { None },
+        }
+    }
+
+    fn stopped(self, c: Runner, outcome: Outcome) -> State {
+        Self {
+            ..self.ended(c, outcome),
+            failures: self.failures + 1,
+            done: None,
+        }
+    }
+
+    // The next sync or rename fails, or one soon after that which nobody has seen yet.
+    action fail(self, c: Runner) -> State {
+        require self.failures < FAILURES;
+        require !(self.outcomes[c] == Waits && self.has_to_wait(c));
+        let next = one_of(
+            match self.runs[c] {
+                Off => ({}),
+                Publishing(acts) => self.after_a_failure(c, acts),
+                _ => ({self.stopped(c, Failed)}),
+            }
+        );
+        next
+    }
+
+    fn after_a_failure(self, c: Runner, acts: Seq<Act>) -> Set<State> {
+        if DESIGN == IgnoresAFailure
+        && acts.len() > 0
+        && acts.head() in {SyncBase, SyncDelta, SyncRoot} {
+            let next = Self {
+                ..self,
+                failures: self.failures + 1,
+                done: None,
+            };
+            next.stops_before(c, acts.tail())
+        } else {
+            {self.stopped(c, Failed)}
+        }
+    }
+
+    action kill(self, c: Runner) -> State {
+        require self.failures < FAILURES && self.runs[c] != Off;
+        self.stopped(c, Failed)
+    }
+
+    fn pending(self) -> Set<Name> {
+        {
+            name for name: Name if match name {
+                TheBase => self.live.base != self.synced.base,
+                TheDelta => self.live.delta != self.synced.delta
+                || self.live.delta_until != self.synced.delta_until,
+                TheManifest => self.live.manifest != self.synced.manifest,
+                TheWatermark => self.live.watermark != self.synced.watermark,
+            }
+        }
+    }
+
+    // Of the renames that were not synced, the disk has kept those of `names`.
+    action cut_power(self, names: Set<Name>) -> State {
+        require self.failures < FAILURES && names <= self.pending();
+        require self.pending() != {}
+        || exists c: Runner {
+            self.runs[c] != Off
+        };
+        let left = self.synced.with(names, self.kept);
+        Self {
+            ..self,
+            live: left,
+            synced: left,
+            kept: left,
+            runs: {c -> Off for c: Runner},
+            outcomes:
+                {c -> if self.runs[c] == Off { self.outcomes[c] } else { Failed } for c: Runner},
+            failures: self.failures + 1,
+            done: None,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any t: Torrent { self.put(t), self.delete(t), },
+            any c: Runner {
+                any job: Job {
+                    self.start(c, job)
+                },
+                self.go_on(c),
+                self.fail(c),
+                self.kill(c),
+            },
+            any names: Set<Name> {
+                self.cut_power(names)
+            },
+        }
+    }
+
+    // --- Rules
+
+    // Whatever has a name can be read in full, now and after a power cut.
+    fn what_is_named_is_whole(self) -> Bool {
+        self.live.is_whole() && self.synced.is_whole() && self.kept.is_whole()
+    }
+
+    // Whichever renames a power cut takes back, the base and the segments have every change up to
+    // the watermark, and a reader sees every change up to that of the delta.
+    fn the_watermark_is_true(self) -> Bool {
+        all names in self.pending().subsets() {
+            let left = self.synced.with(names, self.kept);
+            all t: Torrent {
+                self.last_change(t) <= left.watermark ==> left.covered()[t] == self.row(t)
+            }
+        }
+    }
+
+    fn a_reader_sees_what_it_is_told(self) -> Bool {
+        all names in self.pending().subsets() {
+            let left = self.synced.with(names, self.kept);
+            all t: Torrent {
+                self.last_change(t) <= left.delta_until ==> left.shown()[t] == self.row(t)
+            }
+        }
+    }
+
+    // `prune` leaves the files of other commands alone.
+    fn a_command_keeps_its_files(self) -> Bool {
+        all c: Runner {
+            match self.runs[c] {
+                Ready { has_files,.. } => has_files,
+                _ => true,
+            }
+        }
+    }
+
+    fn shows(tree: Tree, state: State, until: Time) -> Bool {
+        all t: Torrent {
+            state.last_change(t) <= until ==> tree.shown()[t] == state.row(t)
+        }
+    }
+
+    fn has_met(self, goal: Goal) -> Bool {
+        match goal {
+            Nothing => true,
+            SealsUpTo(until) => self.synced.watermark >= until
+            && self.synced.cut() >= until
+            && State::shows(self.synced, self, until),
+            ShowsUpTo(until) => State::shows(self.synced, self, until),
+            HasFolded => State::unfolded(segments_of(self.synced.manifest)).len() < 2,
+            HasMerged => segments_of(self.synced.manifest).len() == 0,
+            HasSettled => self.synced == self.live,
+        }
+    }
+
+    // A command that runs alone and without trouble does its work, and says so. What it did is
+    // on disk.
+    fn a_run_does_its_work(self) -> Bool {
+        match self.done {
+            None => true,
+            Some(c) => self.outcomes[c] == Fine && self.has_met(self.goals[c]),
+        }
+    }
+
+    // --- Progress
+
+    fn every_run_ends() -> Temporal {
+        all c: Runner {
+            leads_to(fn(s: State) { s.runs[c] != Off }, fn(s: State) { s.runs[c] == Off })
+        }
+    }
+}
+
+// Every kind of command, one after another.
+model one_at_a_time {
+    type Torrent = {a, b};
+    type Runner = {first};
+    const CHANGES = 2;
+    const RUNS = 3;
+    const FAILURES = 2;
+    const JOBS = {Seal, Delta, Compact, Fold, MergeBase, Prune};
+    const DESIGN = Syncs;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::what_is_named_is_whole,
+        State::the_watermark_is_true,
+        State::a_reader_sees_what_it_is_told,
+        State::a_command_keeps_its_files,
+        State::a_run_does_its_work,
+    ];
+    deadlock = false;
+}
+
+// Long enough for two seals, a fold and a merge.
+model segments {
+    ..one_at_a_time;
+    type Torrent = {a};
+    const RUNS = 5;
+    const JOBS = {Seal, Fold, MergeBase, Prune};
+}
+
+// Two commands at the same time.
+model two_at_a_time {
+    ..one_at_a_time;
+    type Torrent = {a};
+    type Runner = {first, second};
+    const RUNS = 3;
+    const FAILURES = 1;
+}
+
+model two_with_segments {
+    ..two_at_a_time;
+    const RUNS = 4;
+    const FAILURES = 0;
+    const JOBS = {Seal, Compact, Fold, MergeBase};
+}
+
+model every_run_ends {
+    ..two_at_a_time;
+    const RUNS = 2;
+    properties = [State::every_run_ends];
+    fairness = [
+        all c: Runner {
+            weakly_fair(fn(s: State) { s.go_on(c) })
+        },
+    ];
+}
+
+// As the code was: a power cut leaves names without contents.
+model before_nobody_syncs_the_contents {
+    ..one_at_a_time;
+    const DESIGN = SkipsTheContents;
+    invariants = [State::what_is_named_is_whole];
+    expect = invariant(State::what_is_named_is_whole);
+}
+
+// As the code was. A prune then deletes files that the disk still names.
+model before_a_failed_sync_is_ignored {
+    ..one_at_a_time;
+    const DESIGN = IgnoresAFailure;
+    invariants = [State::what_is_named_is_whole];
+    expect = invariant(State::what_is_named_is_whole);
+}
+
+// As the code was: killed between the manifest's rename and its sync, and then a new seal.
+model before_the_manifest_is_trusted {
+    ..one_at_a_time;
+    const DESIGN = TrustsTheManifest;
+    invariants = [State::the_watermark_is_true];
+    expect = invariant(State::the_watermark_is_true);
+}
+
+// As the code was: killed between a rename and its sync, and then a prune.
+model before_old_files_go_first {
+    ..one_at_a_time;
+    const DESIGN = DeletesFirst;
+    invariants = [State::what_is_named_is_whole];
+    expect = invariant(State::what_is_named_is_whole);
+}
+
+// As the code was: old segments hide what is newer in the new base.
+model before_a_compaction_leaves_the_manifest {
+    ..one_at_a_time;
+    const FAILURES = 0;
+    const DESIGN = LeavesTheManifest;
+    invariants = [State::the_watermark_is_true];
+    expect = invariant(State::the_watermark_is_true);
+}
+
+// As the code was: only the manifest had a lock, and only while it was written.
+model before_nobody_takes_turns {
+    ..two_at_a_time;
+    const FAILURES = 0;
+    const DESIGN = TakesNoTurns;
+    invariants = [State::the_watermark_is_true];
+    expect = invariant(State::the_watermark_is_true);
+}
+
+model bug_names_first {
+    ..one_at_a_time;
+    const DESIGN = NamesFirst;
+    invariants = [State::what_is_named_is_whole];
+    expect = invariant(State::what_is_named_is_whole);
+}
+
+model bug_skips_the_directory {
+    ..one_at_a_time;
+    const DESIGN = SkipsTheDirectory;
+    invariants = [State::the_watermark_is_true];
+    expect = invariant(State::the_watermark_is_true);
+}
+
+model bug_moves_the_watermark_first {
+    ..one_at_a_time;
+    const DESIGN = MovesTheWatermarkFirst;
+    invariants = [State::the_watermark_is_true];
+    expect = invariant(State::the_watermark_is_true);
+}
+
+model bug_never_names {
+    ..one_at_a_time;
+    const DESIGN = NeverNames;
+    invariants = [State::a_run_does_its_work];
+    expect = invariant(State::a_run_does_its_work);
+}
+
+// As the code was: a delta that was read before a seal hides newer rows of its segment.
+model before_a_seal_leaves_the_delta {
+    ..one_at_a_time;
+    const FAILURES = 0;
+    const DESIGN = LeavesTheDelta;
+    invariants = [State::a_run_does_its_work];
+    expect = invariant(State::a_run_does_its_work);
+}
+
+// As the code was: a long merge could lose its files to a prune.
+model before_a_prune_deletes_drafts {
+    ..two_at_a_time;
+    const FAILURES = 0;
+    const DESIGN = DeletesDrafts;
+    invariants = [State::a_command_keeps_its_files];
+    expect = invariant(State::a_command_keeps_its_files);
+}
+
+// The real commands: drive-parquet-publish.sh and bitmagnet-parquet tests/publish_drive.rs. Each
+// step runs one until a reader, another command or a power cut would find a difference.
+test one_after_another {
+    model = one_at_a_time;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-parquet-publish.sh";
+    args = ["torrents=2", "runners=1", "changes=2", "runs=3", "failures=2"];
+    seeds = 60;
+    steps = 40;
+    strategy = random;
+    disabled_every = 10;
+    // The program does not say what it will do next, nor does the driver know what a rule needs.
+    coverage = partial;
+}
+
+test sealed_folded_and_merged {
+    ..one_after_another;
+    model = segments;
+    args = ["torrents=1", "runners=1", "changes=2", "runs=5", "failures=2"];
+}
+
+test two_at_the_same_time {
+    ..one_after_another;
+    model = two_at_a_time;
+    args = ["torrents=1", "runners=2", "changes=2", "runs=3", "failures=1"];
+}
+
+// The same program, as if it did not sync its files.
+test bug_syncs_no_files {
+    ..one_after_another;
+    args = ["torrents=2", "runners=1", "changes=2", "runs=3", "failures=2", "bug=syncs-no-files"];
+    expect = diverges;
+}
+
+// As if it did not sync a directory.
+test bug_syncs_no_directories {
+    ..one_after_another;
+    args = [
+        "torrents=2",
+        "runners=1",
+        "changes=2",
+        "runs=3",
+        "failures=2",
+        "bug=syncs-no-directories"
+    ];
+    expect = diverges;
+}
+
+// As if it did not look at what a sync returns.
+test bug_ignores_failures {
+    ..one_after_another;
+    args = ["torrents=2", "runners=1", "changes=2", "runs=3", "failures=2", "bug=ignores-failures"];
+    expect = diverges;
+}
+
+// As if it only wrote its files.
+test bug_names_nothing {
+    ..one_after_another;
+    args = ["torrents=2", "runners=1", "changes=2", "runs=3", "failures=2", "bug=names-nothing"];
+    expect = diverges;
+}
