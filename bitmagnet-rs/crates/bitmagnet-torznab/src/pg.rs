@@ -14,7 +14,7 @@ use thiserror::Error;
 use tokio::time::Instant;
 
 use crate::config::Config;
-use crate::service::{router, SearchClient, SearchError};
+use crate::service::{router, SearchClient};
 
 struct PgSearchClient {
     pool: PgPool,
@@ -26,13 +26,12 @@ impl SearchClient for PgSearchClient {
     async fn search(
         &self,
         params: TorznabSearchParams,
-    ) -> Result<Vec<SearchResultItem>, SearchError> {
+    ) -> Result<Vec<SearchResultItem>, SearchQueryError> {
         let query = bitmagnet_search_query::build_query(&params)?;
         let snapshot = Reader::until(&self.pool, Instant::now() + self.time_limit)
             .snapshot()
-            .await
-            .map_err(SearchQueryError::from)?;
-        Ok(query.fetch(snapshot).await?)
+            .await?;
+        query.fetch(snapshot).await
     }
 }
 

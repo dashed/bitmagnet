@@ -23,11 +23,6 @@ impl Caps {
     pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_caps(self)
     }
-
-    /// Alias matching the Go response method's name.
-    pub(crate) fn xml(&self) -> Result<Vec<u8>, XmlError> {
-        self.to_xml()
-    }
 }
 
 impl SearchResult {
@@ -35,22 +30,12 @@ impl SearchResult {
     pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_search_result(self)
     }
-
-    /// Alias matching the Go response method's name.
-    pub(crate) fn xml(&self) -> Result<Vec<u8>, XmlError> {
-        self.to_xml()
-    }
 }
 
 impl TorznabError {
     /// Serializes this Torznab error with Go-compatible whitespace and escaping.
     pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_error(self)
-    }
-
-    /// Alias matching the Go response method's name.
-    pub(crate) fn xml(&self) -> Result<Vec<u8>, XmlError> {
-        self.to_xml()
     }
 }
 
