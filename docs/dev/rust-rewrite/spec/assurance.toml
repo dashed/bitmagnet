@@ -74,21 +74,32 @@ guarantees = ["index-follows", "parquet-publish"]
 name = "The wait after a failure"
 owner = "bitmagnet-rs/crates/bitmagnet-common/src/backoff.rs"
 rules_out = "A loop without a pause, an overflow after many failures"
-state = "One function for the followers of the search index and of Parquet, and for the check of the TMDB key. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves."
+state = "One function for the followers of the search index and of Parquet, for the check of the TMDB key and for a receive that fails in the DHT. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves."
 next = "A proof for every interval and every number of failures."
 instead_of = 'checked_shl\(|fn \w*backoff\w*\('
 left = ["bitmagnet-queue/src/backoff.rs", "bitmagnet-tmdb/src/transport.rs"]
-guarantees = ["backoff", "follower-wait"]
+guarantees = ["backoff", "follower-wait", "dht-loop"]
 
 [[abstraction]]
 name = "The frame of a program"
-owner = "bitmagnet-rs/crates/bitmagnet-common/src/serve.rs"
+owner = "bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"
 rules_out = "A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit"
-state = "Three. The two DHT programs each have about 680 lines of nearly the same code beside the shared one."
-next = "One frame with signals, metrics and the limit for a stop. A program brings only its work. Needed for one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41)."
-instead_of = 'SignalKind::terminate|signal::ctrl_c\('
-left = ["bitmagnet-common/src/serve.rs", "bitmagnet-dht-crawler-app/src/process.rs", "bitmagnet-dht-observe/src/process.rs"]
-guarantees = ["crawler-stop", "worker-loop"]
+state = "The DHT observer runs in it. The DHT crawler still has its own, of about 680 lines. All others wait for a signal by themselves, without a limit for their stop."
+next = "The crawler. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame."
+instead_of = 'shutdown_signal\('
+left = [
+  "bitmagnet-api/src/main.rs",
+  "bitmagnet-common/src/serve.rs",
+  "bitmagnet-filesearch/src/main.rs",
+  "bitmagnet-graphql/src/main.rs",
+  "bitmagnet-parquet/src/bin/bitmagnet-parquet.rs",
+  "bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs",
+  "bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs",
+  "bitmagnet-search/src/bin/bitmagnet-pathsearch.rs",
+  "bitmagnet-search/src/main.rs",
+  "bitmagnet-torznab/src/main.rs",
+]
+guarantees = ["program-end", "crawler-stop", "worker-loop"]
 
 [[abstraction]]
 name = "A decision without I/O"
@@ -117,6 +128,29 @@ needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
 'KrpcMessage::decode_inbound\(' = ["bitmagnet-dht/src/receive.rs"]
 'KrpcMessage::decode\(' = []
+
+[[guarantee]]
+id = "dht-loop"
+part = "DHT messages"
+promise = "No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs"]
+spec = ["docs/dev/rust-rewrite/spec/dht_loop.spock"]
+programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
+levels = [1, 2, 3]
+evidence = ["model dht_loop::*", "driver dht_loop::*"]
+bounds = "12 queries, 12 failed receives, 2 replies and 2 refusals at a time, with a scripted socket and a paused clock. Real sockets have a few fixed cases."
+bypasses = "A panic in the loop or in the responder ends it, on purpose."
+state = "A failed reply has no way to the end of the loop: the one function that sends replies returns nothing."
+missing = "A proof of the waits, and one that the responder and the decoder never panic."
+change = "None for the waits: `failed_receive.rs` has no clock and no error in it."
+technique = "Kani on `wait_after` for every number of failures. The panics belong to `dht-decoder` and to the responder."
+accept = "The harness runs in CI, and a wait of nothing and a loop that never gives up are refused."
+priority = "P1"
+target = 5
+needs = ["dht-decoder"]
+[guarantee.only_in]
+'send_dht_reply\(' = ["bitmagnet-dht/src/dht_concurrent_supervisor.rs"]
+'DhtConcurrentSupervisor::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
 
 [[guarantee]]
 id = "dht-routing-tree"
@@ -200,7 +234,7 @@ needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 '\bEntry \{' = ["bitmagnet-stage-ledger/src/lib.rs"]
 '\bOption<Entry>' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
-'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-dht-crawler-app/src/process.rs", "bitmagnet-dht-observe/src/process.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
+'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-dht-crawler-app/src/process.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
 [[guarantee]]
 id = "crawler-stop"
@@ -225,6 +259,27 @@ target = 4
 # A sender that keeps its place in a queue holds up a stage that ends. No input of a stage gives one out: these
 # are the routes of the maintenance, and the way back to it.
 'OwnedPermit|mpsc::Permit' = ["bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/dht_discovery.rs"]
+
+[[guarantee]]
+id = "program-end"
+part = "DHT crawler"
+promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true"
+owner = ["bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"]
+spec = ["docs/dev/rust-rewrite/spec/program_frame.spock"]
+programs = ["bitmagnet-dht-observe"]
+levels = [1, 2, 3]
+evidence = ["model program_frame::*", "driver program_frame::*"]
+bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases."
+bypasses = "`bitmagnet-dht-crawler-app` has a copy of its own. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock."
+state = "Work can't be made without the stop, and `main` can only return an end that the frame has made."
+missing = "The crawler in the frame, and a proof of the arithmetic of the limit for every limit."
+change = "The crawler moves in, and its supervisor takes the frame's clock."
+technique = "Types for the ways around it. Kani for the arithmetic, which has no I/O."
+accept = "No program with a stop of its own is left among the DHT programs, and a proof covers every limit."
+priority = "P1"
+target = 4
+[guarantee.only_in]
+'SignalKind::terminate|signal::ctrl_c\(' = ["bitmagnet-common/src/signals.rs", "bitmagnet-dht-crawler-app/src/process.rs"]
 
 [[guarantee]]
 id = "crawler-save"
