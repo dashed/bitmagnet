@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use bitmagnet_db::{ReadError, Reader};
+use bitmagnet_db::{BoundedError, Reader};
 pub use bitmagnet_search_query::{
     AggregationGroup, AggregationItem, Aggregations, Criteria, HydrateOptions, SearchBuildConfig,
     SearchOptions, SearchResult, SearchResultItem,
@@ -469,10 +469,10 @@ fn pg_error(error: impl std::fmt::Display) -> crate::Error {
     crate::Error::Pg(error.to_string())
 }
 
-fn read_error(error: ReadError) -> crate::Error {
+fn read_error(error: BoundedError) -> crate::Error {
     match error {
-        ReadError::TimedOut => crate::Error::TimedOut,
-        ReadError::Database(error) => pg_error(error),
+        BoundedError::TimedOut => crate::Error::TimedOut,
+        BoundedError::Database(error) => pg_error(error),
     }
 }
 
