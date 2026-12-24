@@ -44,6 +44,7 @@ use bitmagnet_dht::{
 use tokio::sync::{mpsc, watch};
 use tokio::task::{Id, JoinError, JoinSet};
 
+use crate::search::{Search, SearchEnd};
 use crate::{
     random_metainfo_peer_id, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
     DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
@@ -810,6 +811,8 @@ struct PipelineFactories {
     runtime: RuntimeFactory,
     maintenance: MaintenanceFactory,
     root_drop: Box<dyn FnOnce() + Send>,
+    /// After it, no stage asks a node or a peer.
+    search_end: SearchEnd,
     triage: TriageFactory,
     get_peers: GetPeersFactory,
     request_meta_info: RequestMetaInfoFactory,
@@ -840,6 +843,10 @@ impl PipelineFactories {
             lifecycle,
             observability: _,
         } = supervisor;
+        let (search, search_end) = Search::new();
+        let get_peers = get_peers.searching(search.clone());
+        let request_meta_info = request_meta_info.searching(search.clone());
+        let scrape = scrape.searching(search);
         (
             Self {
                 runtime: Box::new(move |stop| {
@@ -856,6 +863,7 @@ impl PipelineFactories {
                     }
                 }),
                 root_drop: Box::new(move || drop(root_triage_input)),
+                search_end,
                 triage: Box::new(move |stop| Box::pin(triage.run(wait_for_stop(stop)))),
                 get_peers: Box::new(move |stop| Box::pin(get_peers.run(wait_for_stop(stop)))),
                 request_meta_info: Box::new(move |stop| {
@@ -1218,6 +1226,7 @@ where
         runtime,
         maintenance,
         root_drop,
+        search_end,
         triage,
         get_peers,
         request_meta_info,
@@ -1391,6 +1400,7 @@ where
     };
     lifecycle.publish(DhtCrawlerPipelineLifecycle::Stopping);
 
+    search_end.end();
     let _ = maintenance_stop.send(true);
     let mut downstream_stop_sent =
         matches!(first_trigger, DhtCrawlerPipelineTrigger::Downstream(_));
@@ -1456,6 +1466,10 @@ where
     lifecycle.finish();
     exit
 }
+
+#[cfg(test)]
+#[path = "crawler_stages_drive.rs"]
+mod crawler_stages_drive;
 
 #[cfg(test)]
 mod tests {
@@ -1786,6 +1800,7 @@ mod tests {
                     }
                 })
             }),
+            search_end: Search::new().1,
             root_drop: Box::new(move || {
                 log.push("root_dropped");
                 let _ = root_closed.send(true);
@@ -2590,6 +2605,7 @@ mod tests {
                     })
                 })
             },
+            search_end: Search::new().1,
             root_drop: Box::new(move || drop(root_guard)),
             triage: pending_factory!(
                 DhtInfoHashTriageWorkerExit,
@@ -2681,6 +2697,7 @@ mod tests {
                     scripted_maintenance_run(|_started, _stopping| std::future::pending())
                 })
             },
+            search_end: Search::new().1,
             root_drop: Box::new(move || {
                 root_drop_count.fetch_add(1, Ordering::SeqCst);
             }),
