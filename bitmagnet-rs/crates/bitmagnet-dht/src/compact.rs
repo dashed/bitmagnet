@@ -110,12 +110,16 @@ impl CompactAddr {
             IpAddr::V4(_) => 6,
             IpAddr::V6(_) => 18,
         });
+        self.write_to(&mut output);
+        output
+    }
+
+    fn write_to(self, output: &mut Vec<u8>) {
         match self.ip {
             IpAddr::V4(ip) => output.extend_from_slice(&ip.octets()),
             IpAddr::V6(ip) => output.extend_from_slice(&ip.octets()),
         }
         output.extend_from_slice(&self.port.to_be_bytes());
-        output
     }
 
     pub fn decode(value: &[u8]) -> Result<Self, CompactCodecError> {
@@ -152,11 +156,14 @@ pub struct CompactNode {
 impl CompactNode {
     #[must_use]
     pub fn encode(self) -> Vec<u8> {
-        let address = self.addr.encode();
-        let mut output = Vec::with_capacity(20 + address.len());
-        output.extend_from_slice(self.id.as_bytes());
-        output.extend_from_slice(&address);
+        let mut output = Vec::with_capacity(if self.addr.ip.is_ipv6() { 38 } else { 26 });
+        self.write_to(&mut output);
         output
+    }
+
+    fn write_to(self, output: &mut Vec<u8>) {
+        output.extend_from_slice(self.id.as_bytes());
+        self.addr.write_to(output);
     }
 
     pub fn decode(value: &[u8]) -> Result<Self, CompactCodecError> {
@@ -181,7 +188,7 @@ pub(crate) fn encode_nodes(
                 expected: if ipv6 { "IPv6" } else { "IPv4" },
             });
         }
-        output.extend_from_slice(&node.encode());
+        node.write_to(&mut output);
     }
     Ok(output)
 }
