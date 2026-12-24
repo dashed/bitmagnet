@@ -94,3 +94,32 @@ The Rust GraphQL server uses the same code. It differs from Go in this:
 - Go has no time limit for PostgreSQL's own search.
 - Go checks how far the index is behind only if `SEARCH_PATHSEARCH_MAX_WATERMARK_LAG` is set. Rust
   checks by default, and an index that does not say how far it is counts as too far behind.
+
+## Torrents with an equal value have no fixed order yet
+
+Many torrents share a value: no seeders, the same date, the same name. PostgreSQL may give equal rows
+in another order each time, so a torrent can be on two pages or on none. A last key `id` would fix
+that. Orders by date, size, files, seeders and leechers already end with `info_hash`, which is not
+enough: a torrent can have several rows, one for each content.
+
+What the key costs, in milliseconds on PostgreSQL 16, with 1.5 million rows of which 1.1 million are
+equal. These are single runs on a busy machine with made-up rows, so only large differences mean
+something. Each order is shown in its slower direction:
+
+| Order | Page | Today | With `id` |
+| --- | --- | ---: | ---: |
+| fewest seeders first, one of the six orders with `info_hash` | first | 732 | 524 |
+| | row 500,000 | 1852 | 2060 |
+| no order, so `published_at` alone | first, when the equal rows come first | 0.0 | 509 |
+| | row 500,000 | 285 | 1817 |
+| name | first, none equal | 0.1 | 0.1 |
+| | first, 1,000 equal | 0.1 | 3.8 |
+| | first, 10,000 equal | 0.1 | 85 |
+| | first, 1.1 million equal | 0.1 | 8348 |
+| relevance, for a word in 1.1 million rows | first | 273 | 475 |
+| | row 500,000 | 392 | 847 |
+| relevance, for a word in 1,500 rows | first | 1.7 | 1.6 |
+
+So the key costs nothing that shows where the order already sorts equal rows: date, update, size,
+files, seeders and leechers. Where the order comes straight from an index, PostgreSQL first has to
+read and sort the whole group of equal rows. Which orders get the key is not decided.
