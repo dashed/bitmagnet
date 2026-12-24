@@ -1057,10 +1057,11 @@ jobs:
         run: |
           git fetch --depth 1 origin f2e5cb7bdd608137965cc99914e07b3eb10aad4a
           git worktree add "$RUNNER_TEMP/before" FETCH_HEAD
-          cargo build --manifest-path "$RUNNER_TEMP/before/bitmagnet-rs/Cargo.toml" \
-            --target-dir bitmagnet-rs/target -p bitmagnet-parquet
-          cp bitmagnet-rs/target/debug/bitmagnet-parquet "$RUNNER_TEMP/bitmagnet-parquet-before"
-          echo "BITMAGNET_PARQUET_BEFORE=$RUNNER_TEMP/bitmagnet-parquet-before" >> "$GITHUB_ENV"
+          # In a folder of its own. In a shared one, both versions of bitmagnet-fts have one file name, and
+          # Cargo takes the one built last for the other.
+          cargo build --manifest-path "$RUNNER_TEMP/before/bitmagnet-rs/Cargo.toml" -p bitmagnet-parquet
+          echo "BITMAGNET_PARQUET_BEFORE=$RUNNER_TEMP/before/bitmagnet-rs/target/debug/bitmagnet-parquet" \
+            >> "$GITHUB_ENV"
       # The real program, on a disk that loses what was not synced.
       - name: Run the Parquet store's failures and histories on PostgreSQL
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
