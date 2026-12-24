@@ -1,8 +1,8 @@
 //! Strict PostgreSQL insertion for constructed queue jobs.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::postgres::types::PgInterval;
-use sqlx::{Postgres, QueryBuilder};
+use sqlx::{Postgres, QueryBuilder, Transaction};
 
 use crate::{
     fingerprint, QueueJob, QueueJobStatus, QueuePgError, QueueStore, DEFAULT_ARCHIVAL_DURATION,
@@ -163,6 +163,20 @@ impl QueueStore {
         job: &QueueJob,
     ) -> Result<ActiveJobInsertReceipt, QueuePgError> {
         insert_job_idempotent_with_executor(self.pool(), job).await
+    }
+
+    /// [`ensure_jobs_after_commit`] in a transaction of its own, for changes that
+    /// are committed already.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`ensure_jobs_after_commit`]. If the commit fails, the jobs may be
+    /// there or not. To call this again does no harm.
+    pub async fn ensure_jobs(&self, jobs: &[QueueJob]) -> Result<(), QueuePgError> {
+        let mut transaction = self.pool().begin().await?;
+        ensure_jobs_after_commit(&mut transaction, jobs).await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Insert the closed output shape of one `process_torrent_batch` plan
@@ -344,6 +358,93 @@ where
         Some(id) => ActiveJobInsertReceipt::Inserted { id },
         None => ActiveJobInsertReceipt::ExistingActiveFingerprint,
     })
+}
+
+/// Each of `jobs`, which are `process_torrent` jobs, reads its torrents after
+/// `transaction` has committed.
+///
+/// Whoever changes a torrent calls this in the same transaction. The queue takes
+/// no second active job with the same fingerprint, and that there is one is not
+/// enough: it may be running, and have read the torrents before this transaction.
+/// So for each job
+///
+/// - if the queue takes it, that is the one
+/// - if one waits, this locks its row until the transaction ends. No worker can
+///   claim it before, so it reads what the transaction has written. Of several,
+///   this takes the one that is due first
+/// - if one runs, this adds a copy: the same job under a fingerprint of its own
+///
+/// The rule is in PostgreSQL, in `ensure_process_torrent_jobs` of migration 38, so
+/// that Go and other functions in the database follow it too.
+///
+/// It does not wait for a job that runs. So two jobs for one torrent can run at
+/// once. Any worker may run them, as long as it keeps the row of its job locked
+/// until it has ended, as Go's does.
+///
+/// A job that waits keeps its own delay, priority and retries. So this promises
+/// that a job reads the change, not when: one that has failed waits for its next
+/// try, which can be hours away.
+///
+/// New jobs with the same delay and priority are due in the order of `jobs`. That
+/// matters if one writes what the next one reads, such as the film that both name.
+///
+/// # The transaction
+///
+/// - It must not have claimed one of these jobs itself. A transaction does not
+///   notice its own lock, so the job would count as one that waits. Nobody can do
+///   this by accident: a handler has no access to the transaction of its claim,
+///   and [`JobVerdict::Split`](crate::JobVerdict::Split) settles the job first. A
+///   job that is claimed on another connection counts as running.
+/// - An insert waits for a transaction that has added the same job and is still
+///   open. Therefore this takes the jobs in a fixed order. A caller that needs
+///   several passes them all at once.
+/// - It should be `READ COMMITTED`. With a stricter level, PostgreSQL ends it with
+///   a serialization failure if one of the jobs has changed since its snapshot.
+/// - Its role needs `SELECT`, `INSERT`, and `UPDATE` on at least one column of
+///   `queue_jobs`. The last is for the lock.
+///
+/// # Errors
+///
+/// An invalid job, before the first statement. Or a database error, and then the
+/// caller must roll back. Two of them come from the function itself: `53400` says
+/// that a job runs 100 times at once, which is the limit, and `QJ001` that
+/// something drops the insert without an error, such as a trigger.
+pub async fn ensure_jobs_after_commit(
+    transaction: &mut Transaction<'_, Postgres>,
+    jobs: &[QueueJob],
+) -> Result<(), QueuePgError> {
+    let now = Utc::now();
+    // PostgreSQL counts microseconds, so no two of them are due at the same time.
+    let order = (0..).map(|place| now + TimeDelta::microseconds(place));
+    let mut payloads = Vec::with_capacity(jobs.len());
+    let mut run_afters = Vec::with_capacity(jobs.len());
+    let mut priorities = Vec::with_capacity(jobs.len());
+    let mut max_retries = Vec::with_capacity(jobs.len());
+    for (job, from) in jobs.iter().zip(order) {
+        if job.queue != PROCESS_TORRENT {
+            return Err(QueuePgError::InvalidProducerJob(
+                "queue must be process_torrent",
+            ));
+        }
+        let values = prepare_pg_queue_job_values(job)?;
+        payloads.push(job.payload.as_str());
+        run_afters.push(PreparedQueueJob::materialize_at(job.clone(), from)?.run_after);
+        priorities.push(job.priority);
+        max_retries.push(values.max_retries);
+    }
+    sqlx::query(
+        "SELECT public.ensure_process_torrent_jobs(\
+           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz\
+         )",
+    )
+    .bind(payloads)
+    .bind(run_afters)
+    .bind(priorities)
+    .bind(max_retries)
+    .bind(now)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
 }
 
 fn validate_common_job(job: &QueueJob) -> Result<serde_json::Value, QueuePgError> {
