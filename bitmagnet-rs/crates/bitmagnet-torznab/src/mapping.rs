@@ -19,7 +19,7 @@ use crate::request::{
 use crate::response::TorznabError;
 
 /// Resolves a parsed Torznab request into Lane Q's search-domain input.
-pub fn to_search_params(
+pub(crate) fn to_search_params(
     request: &TorznabRequest,
     profile: &Profile,
 ) -> Result<TorznabSearchParams, TorznabError> {
