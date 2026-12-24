@@ -2097,6 +2097,7 @@ enum Did {
 
 /// A queue whose handler is `handle`, and which writes down what the loop does.
 struct Recorded<H> {
+    queue: &'static str,
     handle: H,
     did: std::sync::Mutex<Vec<Did>>,
 }
@@ -2104,6 +2105,7 @@ struct Recorded<H> {
 impl<H> Recorded<H> {
     fn new(handle: H) -> Self {
         Self {
+            queue: LOOP_QUEUE,
             handle,
             did: std::sync::Mutex::default(),
         }
@@ -2126,7 +2128,7 @@ where
     type FlushError = std::convert::Infallible;
 
     fn claim(&self) -> Claim<'_> {
-        Claim::Next(LOOP_QUEUE)
+        Claim::Next(self.queue)
     }
 
     fn handle(&self, job: DequeuedJob) -> impl std::future::Future<Output = JobVerdict> + Send {
@@ -2279,27 +2281,47 @@ async fn a_worker_that_is_told_to_stop_before_it_polls_takes_no_job() {
 #[ignore = "requires the disposable migrated PostgreSQL database"]
 async fn a_job_that_another_leaves_is_taken_without_a_pause() {
     let pool = connect().await;
-    seed_loop_jobs(&pool, &["first"]).await;
+    reset(&pool).await;
+    // Only jobs of this queue can be left.
+    seed(
+        &pool,
+        "first",
+        PROCESS_TORRENT,
+        "pending",
+        0,
+        -1,
+        0,
+        2,
+        "{}",
+    )
+    .await;
     let takes_the_other = tokio::sync::Notify::new();
-    let queue = Recorded::new(|job: DequeuedJob| {
+    let handle = |job: DequeuedJob| {
         let verdict = if job.id == "first" {
             let left = serde_json::json!({"left": "over"});
-            let left = new_queue_job(LOOP_QUEUE, &left, QueueJobOptions::default());
+            let left = new_queue_job(PROCESS_TORRENT, &left, QueueJobOptions::default());
             JobVerdict::Split(vec![left.unwrap()])
         } else {
             takes_the_other.notify_one();
             JobVerdict::Complete
         };
         std::future::ready(verdict)
-    });
+    };
+    let queue = Recorded {
+        queue: PROCESS_TORRENT,
+        ..Recorded::new(handle)
+    };
     let pace = Pace {
         check_interval: Duration::from_secs(3_600),
         ..LOOP_PACE
     };
     let run = run_loop(&pool, &queue, &pace, takes_the_other.notified());
-    tokio::time::timeout(Duration::from_secs(30), run)
+    if tokio::time::timeout(Duration::from_secs(30), run)
         .await
-        .expect("the loop takes the other job without a pause");
+        .is_err()
+    {
+        panic!("the loop pauses first, after {:?}", queue.did());
+    }
     let did = queue.did();
     assert_eq!(did[..2], [claimed("first"), ended("first")]);
     assert!(
