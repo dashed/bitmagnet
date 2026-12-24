@@ -53,11 +53,10 @@ fn assert_refine_candidate_counts(expected: [u64; 7]) {
 /// each session can shadow production tables with the required temp schema;
 /// one shared collector makes the asserted values deliberately cumulative.
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL (set BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL)"]
 async fn refine_metadata_candidate_metrics_are_conservative_across_schemas_and_failure() {
-    let Ok(dsn) = std::env::var("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL") else {
-        eprintln!("skipping: BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL is not set");
-        return;
-    };
+    let dsn = std::env::var("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL")
+        .expect("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL");
     let metrics = Arc::new(PathsearchMetrics::register());
 
     // Goose 26: duplicate inputs count once. Of three unique candidates, one
@@ -192,11 +191,10 @@ async fn refine_metadata_candidate_metrics_are_conservative_across_schemas_and_f
 }
 
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL (set BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL)"]
 async fn refine_metadata_prefers_summary_and_falls_back_only_for_misses() {
-    let Ok(dsn) = std::env::var("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL") else {
-        eprintln!("skipping: BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL is not set");
-        return;
-    };
+    let dsn = std::env::var("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL")
+        .expect("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL");
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(&dsn)
@@ -298,11 +296,10 @@ async fn refine_metadata_prefers_summary_and_falls_back_only_for_misses() {
 /// `TORRENT_REFINE_METADATA_SQL`, it would error with "relation torrents does not
 /// exist"; a clean `Ok` with correct metadata proves the skip.
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL (set BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL)"]
 async fn refine_metadata_skips_torrents_probe_when_fully_covered() {
-    let Ok(dsn) = std::env::var("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL") else {
-        eprintln!("skipping: BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL is not set");
-        return;
-    };
+    let dsn = std::env::var("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL")
+        .expect("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL");
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(&dsn)
@@ -349,11 +346,10 @@ async fn refine_metadata_skips_torrents_probe_when_fully_covered() {
 /// `column "compressed_bytes" does not exist`, which the composer surfaced as an
 /// empty result set (item_count=0, total_count=0, estimate=false).
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL (set BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL)"]
 async fn refine_metadata_falls_back_when_summary_lacks_compressed_bytes_column() {
-    let Ok(dsn) = std::env::var("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL") else {
-        eprintln!("skipping: BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL is not set");
-        return;
-    };
+    let dsn = std::env::var("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL")
+        .expect("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL");
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(&dsn)
@@ -430,11 +426,10 @@ async fn refine_metadata_falls_back_when_summary_lacks_compressed_bytes_column()
 /// `count(*)` subqueries, so it needs no `budgeted_count` function and both
 /// paths are exact.
 #[tokio::test]
+#[ignore = "requires disposable PostgreSQL (set BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL)"]
 async fn grouped_aggregations_match_per_value_on_scalar_facets() {
-    let Ok(dsn) = std::env::var("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL") else {
-        eprintln!("skipping: BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL is not set");
-        return;
-    };
+    let dsn = std::env::var("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL")
+        .expect("BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL");
     // A single connection keeps every query in the same session, so the
     // session-local temp table is visible to the concurrent facet fan-out
     // (which simply serialises on the one connection here).

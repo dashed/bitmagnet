@@ -106,85 +106,104 @@ async fn backfilled_index_survives_reopen_and_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// TRUE separate-process build half: builds the index and lets THIS process
-/// exit (the `cargo test` process terminates, killing any in-flight Tantivy
-/// merge thread — exactly like the backfill Job pod completing). Driven by env
-/// so it can be invoked as its own OS process:
-///   BITMAGNET_PS_XPROC_DIR=/tmp/x BITMAGNET_PS_XPROC_N=3000 \
-///     cargo test -p bitmagnet-search --test pathsearch_durability -- --ignored --exact xprocess_build_half
-#[test]
-#[ignore = "separate-process repro half; invoked by the durability harness with BITMAGNET_PS_XPROC_DIR set"]
-fn xprocess_build_half() {
-    let dir = PathBuf::from(std::env::var("BITMAGNET_PS_XPROC_DIR").expect("XPROC dir"));
-    let n: u32 = std::env::var("BITMAGNET_PS_XPROC_N")
-        .expect("XPROC n")
-        .parse()
-        .unwrap();
-    // Commit cadence is env-tunable so the harness can mimic the prod backfill's
-    // larger segments (commit-interval 10000) and maximise the chance a big
-    // auto-merge is still in-flight when this process exits.
-    let commit_every: u32 = std::env::var("BITMAGNET_PS_XPROC_COMMIT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200);
-    let _ = std::fs::remove_dir_all(&dir);
-    run_backfill_process(&dir, n, commit_every);
-    // No explicit cleanup / no wait_merging_threads: the process exits here,
-    // killing any in-flight merge thread — exactly like the backfill Job pod.
+/// Set in a process that a test here starts from its own binary: the index to work on.
+const CHILD: &str = "BITMAGNET_PATHSEARCH_DURABILITY_CHILD";
+
+/// Runs `test` once more, as a process of its own that finds `dir` in [`CHILD`].
+fn child(test: &str, dir: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().expect("own binary"));
+    command.args(["--exact", test]).env(CHILD, dir);
+    command
 }
 
-/// TRUE separate-process open half: opens the dir built by a PRIOR process and
-/// asserts the docs survived. Run after `xprocess_build_half` against the same
-/// dir with the same N.
+/// The backfill is a process that exits, and with it any merge that still runs. The other tests
+/// here drop their writer instead, which waits for more.
 #[tokio::test]
-#[ignore = "separate-process repro half; invoked by the durability harness with BITMAGNET_PS_XPROC_DIR set"]
-async fn xprocess_open_half() {
-    let dir = PathBuf::from(std::env::var("BITMAGNET_PS_XPROC_DIR").expect("XPROC dir"));
-    let n: u64 = std::env::var("BITMAGNET_PS_XPROC_N")
-        .expect("XPROC n")
-        .parse()
-        .unwrap();
-    let server = PathSearchServer::open(&dir, HEAP, 1, None).expect("server open");
-    assert_eq!(
-        server_doc_count(&server).await,
-        n,
-        "a backfill built by a SEPARATE process that has fully exited must survive reopen"
-    );
-}
-
-/// SIGKILL repro — CHURN half. Opens the index, writes a watermark file INSIDE
-/// the index dir (exactly like prod), and commits one doc per upsert in a tight
-/// loop — mimicking the follow loop's per-upsert commit + GC churn. After each
-/// successful commit it records the committed count to `<dir>.count` (OUTSIDE
-/// the index dir). Runs forever; the harness `kill -9`s it mid-churn to leave
-/// the writer's Drop UNRUN (the prod SIGTERM→immediate-death condition).
-#[tokio::test]
-#[ignore = "SIGKILL repro half; the harness runs it as its own process and kill -9's it"]
-async fn xprocess_churn_half() {
-    let dir = PathBuf::from(std::env::var("BITMAGNET_PS_XPROC_DIR").expect("XPROC dir"));
-    let _ = std::fs::remove_dir_all(&dir);
-    let server = PathSearchServer::open(&dir, HEAP, 1, None).expect("server open");
-    // Prod writes the follow watermark file inside the Tantivy index dir.
-    std::fs::write(dir.join("watermark"), "1600000000\n").expect("watermark");
-    let count_file = dir.with_extension("count");
-    let mut i: u32 = 0;
-    loop {
-        server.upsert_document(&doc(i)).await.expect("upsert");
-        i += 1;
-        // Record the count of docs that have been committed AND reader-reloaded.
-        let _ = std::fs::write(&count_file, i.to_string());
+async fn an_index_built_by_another_process_survives() {
+    const DOCS: u32 = 3_000;
+    if let Some(dir) = std::env::var_os(CHILD) {
+        run_backfill_process(Path::new(&dir), DOCS, 200);
+        std::process::exit(0);
     }
+
+    let dir = unique_dir("other-process");
+    let status = child("an_index_built_by_another_process_survives", &dir)
+        .status()
+        .expect("start the backfill process");
+    assert!(status.success(), "the backfill process: {status}");
+
+    let server = PathSearchServer::open(&dir, HEAP, 1, None).expect("server open");
+    assert_eq!(server_doc_count(&server).await, u64::from(DOCS));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// SIGKILL repro — REPORT half. Reopens the dir left by a `kill -9`ed churn
-/// process and prints the surviving doc_count for the harness to compare against
-/// the recorded committed count. A wipe shows DOC_COUNT collapsing to ~0.
+/// A server that is killed while it commits, like a pod that gets SIGKILL, keeps every document
+/// that it had committed. No destructor runs in it.
 #[tokio::test]
-#[ignore = "SIGKILL repro half; reopens a kill -9'ed index dir and reports doc_count"]
-async fn xprocess_report_half() {
-    let dir = PathBuf::from(std::env::var("BITMAGNET_PS_XPROC_DIR").expect("XPROC dir"));
-    let server = PathSearchServer::open(&dir, HEAP, 1, None).expect("server open");
-    println!("DOC_COUNT={}", server_doc_count(&server).await);
+async fn a_killed_server_keeps_what_it_committed() {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        commit_until_killed(Path::new(&dir)).await;
+    }
+
+    let dir = unique_dir("killed");
+    let committed = dir.with_extension("committed");
+    // Each round goes on with the index that the kill before it left.
+    let mut before = 0;
+    for more in [5, 40, 150] {
+        let mut server = child("a_killed_server_keeps_what_it_committed", &dir)
+            .spawn()
+            .expect("start the server process");
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        // One byte for each commit, so that a kill cannot leave a wrong number behind.
+        let reached = || std::fs::metadata(&committed).map_or(0, |file| file.len());
+        while reached() < before + more {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "stuck at {}",
+                reached()
+            );
+            assert!(
+                server.try_wait().expect("look at the process").is_none(),
+                "the server process ended by itself"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        server.kill().expect("kill the server process");
+        server.wait().expect("wait for the killed process");
+
+        let at_least = reached();
+        let index = open_or_create(&dir).expect("reopen the index");
+        let found = reader(&index).expect("reader").searcher().num_docs();
+        // The commit that the kill interrupted may be there or not.
+        assert!(
+            (at_least..=at_least + 1).contains(&found),
+            "{at_least} commits before the kill, {found} documents after it"
+        );
+        before = found;
+        std::fs::write(&committed, vec![b'.'; usize::try_from(found).expect("few")])
+            .expect("start the next round from what is there");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&committed);
+}
+
+/// Commits one document after the other, as the follow loop does, and adds a byte to a file beside
+/// the index after each.
+async fn commit_until_killed(dir: &Path) -> ! {
+    use std::io::Write as _;
+
+    let mut committed = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.with_extension("committed"))
+        .expect("open the file of commits");
+    let server = PathSearchServer::open(dir, HEAP, 1, None).expect("server open");
+    let mut next = u32::try_from(server_doc_count(&server).await).expect("few");
+    loop {
+        server.upsert_document(&doc(next)).await.expect("upsert");
+        committed.write_all(b".").expect("note the commit");
+        next += 1;
+    }
 }
 
 /// The prod serving pod runs `follow=true`: after opening the backfilled index
