@@ -32,6 +32,9 @@ pub const FUNCTION_MUSIC: &str = "music";
 /// Book search function.
 pub const FUNCTION_BOOK: &str = "book";
 
+/// No category has this number, and none lies above it.
+const UNKNOWN_CATEGORY: i32 = -1;
+
 /// Parsed HTTP request before Torznab-domain criteria mapping.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TorznabRequest {
@@ -73,10 +76,12 @@ where
             PARAM_TYPE if type_value.is_none() => type_value = Some(value.to_owned()),
             PARAM_QUERY if query.is_none() => query = Some(value.to_owned()),
             PARAM_CAT => {
+                // Go keeps a number that is too large for a category. It is one that nobody offers.
                 cats.extend(
                     value
                         .split(',')
-                        .filter_map(|token| token.parse::<i32>().ok()),
+                        .filter_map(|token| token.parse::<i64>().ok())
+                        .map(|id| i32::try_from(id).unwrap_or(UNKNOWN_CATEGORY)),
                 );
             }
             PARAM_IMDB_ID if imdb_id.is_none() => imdb_id = Some(value.to_owned()),
@@ -134,7 +139,7 @@ pub fn profile_name(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, profile_name, TorznabRequest};
+    use super::{parse, profile_name, TorznabRequest, UNKNOWN_CATEGORY};
 
     fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
         values
@@ -147,13 +152,13 @@ mod tests {
     fn parses_repeated_and_csv_categories_and_drops_invalid_tokens() {
         let request = parse(pairs(&[
             ("t", "movie"),
-            ("cat", "2000,not-a-number,2030"),
+            ("cat", "2000,not-a-number,2030,4294969296"),
             ("cat", "2040"),
             ("unknown", "ignored"),
         ]));
 
         assert_eq!(request.type_, "movie");
-        assert_eq!(request.cats, [2000, 2030, 2040]);
+        assert_eq!(request.cats, [2000, 2030, UNKNOWN_CATEGORY, 2040]);
     }
 
     #[test]

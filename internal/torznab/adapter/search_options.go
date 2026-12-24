@@ -56,9 +56,11 @@ func searchRequestToQueryOptions(r torznab.SearchRequest) ([]query.Option, error
 			query.OrderBy(order.Clauses(search.OrderDirectionDescending)...))
 	}
 
+	categories := torznab.ChooseCategories(r.Cats)
+
 	var catsCriteria []query.Criteria
 
-	for _, cat := range r.Cats {
+	for _, cat := range categories.IDs {
 		var catCriteria []query.Criteria
 
 		switch {
@@ -134,11 +136,14 @@ func searchRequestToQueryOptions(r torznab.SearchRequest) ([]query.Option, error
 		case torznab.CategoryBooksComics.Has(cat):
 			catCriteria = append(catCriteria, search.TorrentContentTypeOrNullCriteria(model.ContentTypeComic))
 		case torznab.CategoryBooks.Has(cat):
-			options = append(options, query.Where(search.TorrentContentTypeOrNullCriteria(
+			catCriteria = append(catCriteria, search.TorrentContentTypeOrNullCriteria(
 				model.ContentTypeEbook,
 				model.ContentTypeComic,
 				model.ContentTypeAudiobook,
-			)))
+			))
+		case torznab.CategoryOther.Has(cat):
+			// The category of a torrent whose type is not known.
+			catCriteria = append(catCriteria, search.TorrentContentTypeOrNullCriteria())
 		}
 
 		if len(catCriteria) > 0 {
@@ -146,8 +151,12 @@ func searchRequestToQueryOptions(r torznab.SearchRequest) ([]query.Option, error
 		}
 	}
 
-	if len(catsCriteria) > 0 {
+	switch {
+	case len(catsCriteria) > 0:
 		options = append(options, query.Where(query.Or(catsCriteria...)))
+	case !categories.Everything:
+		// No type is one of none, so this finds nothing. An empty Or would be no condition.
+		options = append(options, query.Where(search.TorrentContentTypeCriteria()))
 	}
 
 	if r.IMDBID.Valid {
