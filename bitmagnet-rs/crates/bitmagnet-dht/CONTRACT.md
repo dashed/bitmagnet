@@ -1160,7 +1160,9 @@ admission cancellation after success, whole-query registration cleanup without
 token refund, all five typed forwarding paths, and exhaustive error matching.
 The seven strictly consumed real-Go `query_limiter.jsonl` rows remain the
 oracle for wait-before-delegate ordering, decided contexts, insufficient future
-deadline text, exact IP keys, and production defaults. Existing client,
+deadline text, exact IP keys, and production defaults. Go refuses a query that
+would wait for more than 20 seconds, with the same text; this port waits.
+Existing client,
 query-send, peer/sample, and runtime lifecycle gates retain exact wire,
 projection, sender, timeout, registry, drop, abort, and shutdown evidence; this
 slice composes those checked boundaries rather than claiming a new Go runtime
@@ -1399,7 +1401,7 @@ with an owned, bounded query worker:
   after a normal terminal exit; and
 - the strict ping consumer freezes nine ordered real-Go rows, the fixture
   SHA-256
-  `26d403becff0caeb0a27ec9027a366d51e19cdb7129ff05715cf24a6d2e1b040`,
+  `8f845fd1384fd2c5ace51a3731186aacbe51f8633546c3d526b413fb3fb96fb8`,
   every nested field and optional shape, and eight embedded Go source digests.
   It executes the five state-free worker rows through the real private Rust
   core, binding each scripted outcome to the exact put/drop decision, query
@@ -1472,7 +1474,7 @@ rotation prerequisite for future find-node and sample-infohashes workers:
   synchronous entropy call after the timer branch has won; and
 - the strict Rust consumer freezes all five ordered sought-target oracle rows,
   fixture SHA-256
-  `683162fe0da0c9fe8f39b80fffaaa3aae4f98683a0c1579b521eeb69f9aa1ea4`,
+  `7165499a68a84c551ab48e8c8ea6df0ad33472b0944bd76524585a45bafd5d3a`,
   every nested schema field, the seven explicit Rust hardening classifications,
   and six embedded Go source digests. It replays the four actual Go
   `AtomicValue` rows against the real Rust holder: explicit zero, exact set/get,
@@ -1605,7 +1607,7 @@ The thirty-first slice, landed by `2c7ce48a` and strictly consumed by
   shutdown-abandoned nodes; and
 - the strict child-module consumer freezes all eight ordered real-Go rows and
   fixture SHA-256
-  `e126ad26fd342b14ae0416b3610d991f927dbe9381ac11609ebeba96d67870b7`.
+  `0c5a936e5522fa01277d7f6e025e233b77acabd8368e8c7f572a340c5cc7b94e`.
   Their classifications, in order, are `SOURCE_ONLY`, `RUNTIME_EXACT`,
   `RUNTIME_WITH_IMMUTABLE_ADDR_DELTA`, `RUNTIME_EXACT`,
   `RUNTIME_WITH_SHUTDOWN_BACKPRESSURE_DELTA`,
@@ -1641,13 +1643,13 @@ source to these thirteen independent SHA-256 anchors:
 - `internal/dhtcrawler/config.go`:
   `b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef`;
 - `internal/dhtcrawler/crawler.go`:
-  `ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6`;
+  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
 - `internal/dhtcrawler/discovered_nodes.go`:
   `22806cabf39173df71010a54d874a4319458f1715308834be828dbdb99767027`;
 - `internal/dhtcrawler/factory.go`:
-  `ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6`;
+  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
 - `internal/dhtcrawler/find_node.go`:
-  `cd5fab8aa078ad40ed82331dbbfd141a38badc018287dd13211d221b230087bb`;
+  `ec0088dc43a917f8907b538ce866d412039dc6bd4b7493e3ffc1ab312ad66468`;
 - `internal/protocol/dht/client/interface.go`:
   `477139d727ea685538bccfb0be114ab4fa43556cbdb70d5492a074f24482389f`;
 - `internal/protocol/dht/ktable/command.go`:
@@ -1839,7 +1841,7 @@ the strict consumer at `8b888c8751bd7696ebbde4c3630570b51d3bbbb0`:
 The strict child-module consumer denies unknown fields at every fixture level
 and freezes the three ordered rows as `SOURCE_ONLY`, `RUNTIME_EXACT`, and
 `RUNTIME_EXACT`, with fixture SHA-256
-`06e2ac78f73418038c946fdc5f3562654e130623fcf88e907c1c4e07112505cc`.
+`af63326fdfa558d72403aa1219e13e85d5f5103e4e393e47e631cc554bafef8f`.
 It consumes every source, oracle, input, output, accessor, event, and optional
 field; binds the fixed Rust cutoff, limit, delay, scheduler find capacity 100,
 and find-worker concurrency 100; and checks these six embedded Go sources:
@@ -1849,11 +1851,11 @@ and find-worker concurrency 100; and checks these six embedded Go sources:
 - `internal/dhtcrawler/config.go`:
   `b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef`;
 - `internal/dhtcrawler/crawler.go`:
-  `ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6`;
+  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
 - `internal/dhtcrawler/factory.go`:
-  `ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6`;
+  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
 - `internal/dhtcrawler/find_node.go`:
-  `cd5fab8aa078ad40ed82331dbbfd141a38badc018287dd13211d221b230087bb`;
+  `ec0088dc43a917f8907b538ce866d412039dc6bd4b7493e3ffc1ab312ad66468`;
   and
 - `internal/protocol/dht/ktable/table.go`:
   `68e3caf4394b2692fd9358224cce2b70ae3d90d920097bd28885b6b3bb77848f`.
@@ -2005,23 +2007,23 @@ This composition adds no new Go oracle or fixture. It binds the existing
 strict component evidence at these exact fixture SHA-256 values:
 
 - shared sought target:
-  `683162fe0da0c9fe8f39b80fffaaa3aae4f98683a0c1579b521eeb69f9aa1ea4`;
+  `7165499a68a84c551ab48e8c8ea6df0ad33472b0944bd76524585a45bafd5d3a`;
 - discovered-node scheduler:
-  `ae6d867378a227284aa0cd93e9120d70afbec1c5e3b19a9f64e09edace4190e0`;
+  `095b4b6ff14a912149689192989c6f75fe528d38035859e345163229edb70024`;
 - ping worker:
-  `26d403becff0caeb0a27ec9027a366d51e19cdb7129ff05715cf24a6d2e1b040`;
+  `8f845fd1384fd2c5ace51a3731186aacbe51f8633546c3d526b413fb3fb96fb8`;
 - `find_node` worker:
-  `e126ad26fd342b14ae0416b3610d991f927dbe9381ac11609ebeba96d67870b7`;
+  `0c5a936e5522fa01277d7f6e025e233b77acabd8368e8c7f572a340c5cc7b94e`;
   and
 - periodic oldest-node producer:
-  `06e2ac78f73418038c946fdc5f3562654e130623fcf88e907c1c4e07112505cc`.
+  `af63326fdfa558d72403aa1219e13e85d5f5103e4e393e47e631cc554bafef8f`.
 
 Those fixtures and their strict Rust consumers remain authoritative only for
 their bounded component contracts. The Go lifecycle evidence in
 `internal/dhtcrawler/crawler.go` at
-`ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6`
+`4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`
 and `internal/dhtcrawler/factory.go` at
-`ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6`
+`7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`
 shows a materially broader crawler: the factory detaches `go c.start()`,
 `start` detaches its worker goroutines, waits only for `stopped`, and cancels
 their shared context on return without joining those goroutines. Rust's fixed
@@ -2236,7 +2238,7 @@ and freezes the exact ordered row IDs
 `first_timer_ordered_prefix_then_cancel_at_blocked_third_send` with
 classifications `SOURCE_ONLY`, `RUNTIME_EXACT`, and `RUNTIME_EXACT`. The
 fixture SHA-256 is
-`d300e4606f9811f402af6d835748d09dbc59434f733a28079ac0df5e2f99ae5a`.
+`5ad65d6f6594a41cdbe3b6b12bc3a85bec82e96944eb4dc49fff91c94bfefb2e`.
 It consumes every source, oracle, input, result, accessor, event, and optional
 field; binds Rust's fixed delay and threshold, scheduler ping capacity ten,
 and ping-worker concurrency ten; and checks these eight embedded Go sources:
@@ -2246,11 +2248,11 @@ and ping-worker concurrency ten; and checks these eight embedded Go sources:
 - `internal/dhtcrawler/config.go`:
   `b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef`;
 - `internal/dhtcrawler/crawler.go`:
-  `ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6`;
+  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
 - `internal/dhtcrawler/factory.go`:
-  `ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6`;
+  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
 - `internal/dhtcrawler/ping.go`:
-  `45561d97a79060e6b96bc81f7d83491195e4ff60fbdc9460d9973675547804a2`;
+  `a7647eb3a9589e379eb1d2c44502cbcbc3095ef571f8ad2ee8c5729e5ac53307`;
 - `internal/protocol/dht/ktable/node.go`:
   `93ed9a76a7cd0f50ee3ad255c6e77a8d19e5fe17081edc6238c5efab4983b3c3`;
 - `internal/protocol/dht/ktable/query.go`:
@@ -2417,7 +2419,7 @@ supervisor wiring.
 
 This composition adds no new Go oracle or fixture. Slice thirty-eight's strict
 producer fixture at
-`d300e4606f9811f402af6d835748d09dbc59434f733a28079ac0df5e2f99ae5a`
+`5ad65d6f6594a41cdbe3b6b12bc3a85bec82e96944eb4dc49fff91c94bfefb2e`
 remains authoritative only for the producer component, while the existing
 scheduler and ping-worker fixtures remain authoritative for their own bounded
 contracts. The six-task supervisor ownership, common watch signal, complete
@@ -2548,7 +2550,7 @@ the exact ordered row IDs
 `ordered_prefix_then_cancel_at_blocked_third_ping_send`, with classifications
 `SOURCE_ONLY`, `RUNTIME_EXACT`, `RUNTIME_EXACT`, and `RUNTIME_EXACT`. The final
 fixture SHA-256 is
-`0616d53feb443d481d8d286d9c0d38ee14823b514c9075d0a4b367b938767cb4`.
+`cbfb4fa9ce8c6fdaf9e78e664ad8c628bffe4568541e8fb78c2f8f18eaa3f3e4`.
 It consumes every fixture field, fixes the Rust execution partition and the
 Go-only metadata partition, binds the six Rust defaults and fixed 600-second
 delay, checks scheduler ping capacity ten and ping-worker concurrency ten as
@@ -2561,11 +2563,11 @@ surrounding evidence, and verifies these seven embedded Go sources:
 - `internal/dhtcrawler/config.go`:
   `b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef`;
 - `internal/dhtcrawler/crawler.go`:
-  `ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6`;
+  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
 - `internal/dhtcrawler/factory.go`:
-  `ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6`;
+  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
 - `internal/dhtcrawler/ping.go`:
-  `45561d97a79060e6b96bc81f7d83491195e4ff60fbdc9460d9973675547804a2`;
+  `a7647eb3a9589e379eb1d2c44502cbcbc3095ef571f8ad2ee8c5729e5ac53307`;
   and
 - `internal/protocol/dht/ktable/node.go`:
   `93ed9a76a7cd0f50ee3ad255c6e77a8d19e5fe17081edc6238c5efab4983b3c3`.
@@ -2712,7 +2714,7 @@ transmission, response, KTable mutation, public DNS, or an external DHT result.
 
 This composition adds no Go oracle or fixture. Slice forty's strict producer
 fixture at
-`0616d53feb443d481d8d286d9c0d38ee14823b514c9075d0a4b367b938767cb4`
+`cbfb4fa9ce8c6fdaf9e78e664ad8c628bffe4568541e8fb78c2f8f18eaa3f3e4`
 remains authoritative only for the isolated producer contract. The seven-task
 ownership, three-cycle lifecycle, complete collector, and real Rust shared
 route proof are composition evidence rather than an exact Go combined-
@@ -2914,7 +2916,7 @@ scheduler-owned sender or other direct-input clone survives.
 
 The final three-row oracle fixture is
 `testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl`, with
-SHA-256 `b0069a060b32edc4e1c6f5b2008f6b50f796eea6d162b4df3a148cad29745c1e`.
+SHA-256 `02128783dc7576ee5fd643e4fbc64c6e31ee86ee93ba61d1da90974a6c2d2872`.
 Its strict child-module consumer denies unknown fields throughout, consumes
 all thirty-one source-contract fields, and fixes these ordered IDs and
 classifications:
@@ -2943,13 +2945,13 @@ The consumer binds the exact nine source paths and live SHA-256 digests:
 - `internal/dhtcrawler/config.go`:
   `b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef`;
 - `internal/dhtcrawler/crawler.go`:
-  `ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6`;
+  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
 - `internal/dhtcrawler/discovered_nodes.go`:
   `22806cabf39173df71010a54d874a4319458f1715308834be828dbdb99767027`;
 - `internal/dhtcrawler/factory.go`:
-  `ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6`;
+  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
 - `internal/dhtcrawler/sample_infohashes.go`:
-  `483b9037673dce82f9026f2aec9448812f804c13484fd0bd2f55fcfc70a52983`;
+  `3bf0715b5c4d377a9044a474b9d5ef80425abba4967ec2f33ae14713d846b86e`;
 - `internal/protocol/dht/ktable/node.go`:
   `93ed9a76a7cd0f50ee3ad255c6e77a8d19e5fe17081edc6238c5efab4983b3c3`;
 - `internal/protocol/dht/ktable/query.go`:
@@ -3230,7 +3232,7 @@ independent `getrandom` dependency for stable eviction.
 The strict consumer reads the existing two-row fixture
 `testdata/parity/dht/dht_crawler_ignore_hashes.jsonl`, generated in
 `684aedf68d9c07b96a362c470ec3619c0290b4f5`, and pins its SHA-256 as
-`7900b4046d10037b9c7541d36d79370a92ceb3135f9c81be0adef985ac1f4621`.
+`04611d86655bc844bd41fb9fb9ff4e514008af06416a5cf0cb598b68a5ce7ed7`.
 Every fixture, oracle, input, operation, contention, expected-result,
 expected-contention, and source object denies unknown fields. The consumer
 requires exactly these ordered row IDs and classifications:
@@ -3261,11 +3263,11 @@ The source row fixes these seven path digests:
 - `github.com/tylertreat/BoomFilters@v0.0.0-20210315201527-1a82519a3e43/stable.go`:
   `b2cf136135f9675441b887a552723815d806d58dba24ae2650c3c73469abfa48`;
 - `internal/dhtcrawler/crawler.go`:
-  `ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6`;
+  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
 - `internal/dhtcrawler/factory.go`:
-  `ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6`;
+  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
 - `internal/dhtcrawler/sample_infohashes.go`:
-  `483b9037673dce82f9026f2aec9448812f804c13484fd0bd2f55fcfc70a52983`;
+  `3bf0715b5c4d377a9044a474b9d5ef80425abba4967ec2f33ae14713d846b86e`;
   and
 - `internal/protocol/id.go`:
   `e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f`.
@@ -3484,7 +3486,7 @@ or failed outcome, so the normal query equation is not promised on shutdown.
 
 The final five-row oracle fixture is
 `testdata/parity/dht/dht_crawler_sample_infohashes_worker.jsonl`, with SHA-256
-`8533c4644ceaed71a372ef52ec944f1b625f48c0042e1ef7f45990dbe0ef2744`.
+`4c806704f9e8fb628af275e590bf357bb2402e130e61a02f3292d73c4c9b2f74`.
 Its strict child-module consumer denies unknown fields on all twelve fixture
 shapes, consumes all sixty-three source fields, fixes the Rust execution
 partition and both nonclaim ledgers, and requires these ordered IDs and
@@ -3503,7 +3505,10 @@ channel shapes; callback-time dynamic access; response ordering; stable-filter
 call placement; sequential triage; signed interval and option ordering;
 detached fanout; channel capacities and batching defaults; dequeue-before-
 semaphore retention; closed-input behavior; and start/cancellation lifecycle.
-It is source evidence rather than a whole-worker Rust runtime replay. The
+It is source evidence rather than a whole-worker Rust runtime replay. Go takes
+the samples in a random order, and stops after 20 new hashes; this worker takes
+all of them, in the order of the reply. The recorder seeds the random order so
+that it keeps the order of the reply. The
 consumer verifies these seventeen embedded repository sources:
 
 - `internal/concurrency/atomic.go`:
@@ -3515,13 +3520,13 @@ consumer verifies these seventeen embedded repository sources:
 - `internal/dhtcrawler/config.go`:
   `b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef`;
 - `internal/dhtcrawler/crawler.go`:
-  `ae6ca2484a57231a08351629c21fdc0a875f2272bfd4ad42a4e5386be86500b6`;
+  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
 - `internal/dhtcrawler/discovered_nodes.go`:
   `22806cabf39173df71010a54d874a4319458f1715308834be828dbdb99767027`;
 - `internal/dhtcrawler/factory.go`:
-  `ed34129835773817736d70e74c7c884e5b9197e35741dee922ee9a5d691288a6`;
+  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
 - `internal/dhtcrawler/sample_infohashes.go`:
-  `483b9037673dce82f9026f2aec9448812f804c13484fd0bd2f55fcfc70a52983`;
+  `3bf0715b5c4d377a9044a474b9d5ef80425abba4967ec2f33ae14713d846b86e`;
 - `internal/protocol/dht/client/interface.go`:
   `477139d727ea685538bccfb0be114ab4fa43556cbdb70d5492a074f24482389f`;
 - `internal/protocol/dht/client/server_adapter.go`:
@@ -3544,9 +3549,9 @@ consumer verifies these seventeen embedded repository sources:
 
 The same source row binds four prerequisite fixture SHA-256 values:
 `testdata/parity/dht/dht_crawler_ignore_hashes.jsonl` at
-`7900b4046d10037b9c7541d36d79370a92ceb3135f9c81be0adef985ac1f4621`,
+`04611d86655bc844bd41fb9fb9ff4e514008af06416a5cf0cb598b68a5ce7ed7`,
 `testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl` at
-`b0069a060b32edc4e1c6f5b2008f6b50f796eea6d162b4df3a148cad29745c1e`,
+`02128783dc7576ee5fd643e4fbc64c6e31ee86ee93ba61d1da90974a6c2d2872`,
 `testdata/parity/dht/ktable_temporal.jsonl` at
 `03178e62efbc40519ccc0496204a081469ef49cf6b1a2336cff39b474a745444`,
 and `testdata/parity/dht/peer_sample_client.jsonl` at
@@ -3735,7 +3740,7 @@ sample work need not inspect triage closure.
 No new Go oracle was required for this composition. Producer provenance is
 reused from Go oracle commit
 `602dce3287795bbe2eee89bbcc1e0ebc6f9c7701`, fixture SHA-256
-`b0069a060b32edc4e1c6f5b2008f6b50f796eea6d162b4df3a148cad29745c1e`,
+`02128783dc7576ee5fd643e4fbc64c6e31ee86ee93ba61d1da90974a6c2d2872`,
 and strict Rust consumer
 `407725a92cfaa08545f0b387fa23b1aa23374591`. Its
 `production_source_factory_and_lifecycle_contract` row binds the one
@@ -3743,7 +3748,7 @@ factory-created sample channel, default capacity and concurrency of one
 hundred, shared worker/producer context, producer start, worker consumption,
 and discovered-node send callsite. Worker provenance is reused from Go oracle
 commit `491af314a69158051f37cefa2ea22df4fb25c07b`, fixture SHA-256
-`8533c4644ceaed71a372ef52ec944f1b625f48c0042e1ef7f45990dbe0ef2744`,
+`4c806704f9e8fb628af275e590bf357bb2402e130e61a02f3292d73c4c9b2f74`,
 and strict Rust consumer
 `d828ade1c9420d1bd1299170a1138c9609f1fed4`. Its
 `production_source_callback_interval_put_and_fanout_contract` row binds the

@@ -17,7 +17,7 @@ const FIXTURE_TEXT: &str =
     include_str!("../../../../testdata/parity/dht/dht_crawler_discovered_nodes.jsonl");
 const FIXTURE_BYTES: &[u8] =
     include_bytes!("../../../../testdata/parity/dht/dht_crawler_discovered_nodes.jsonl");
-const FIXTURE_SHA256: &str = "ae6d867378a227284aa0cd93e9120d70afbec1c5e3b19a9f64e09edace4190e0";
+const FIXTURE_SHA256: &str = "095b4b6ff14a912149689192989c6f75fe528d38035859e345163229edb70024";
 const FIXTURE_IDS: [&str; 10] = [
     "production_factory_defaults_and_source_lifecycle",
     "size_flush_order_and_output_backpressure",
