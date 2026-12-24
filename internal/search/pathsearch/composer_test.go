@@ -170,6 +170,36 @@ func TestComposer_TorrentContent_RefinesAndPaginates(t *testing.T) {
 	}
 }
 
+// GraphQL's `limit: 0` asks only for the count. PostgreSQL gives no rows for it.
+func TestComposer_TorrentContent_ZeroLimitGivesOnlyTheCount(t *testing.T) {
+	l3 := &fakeL3{resp: &pb.PathCandidatesResponse{
+		Candidates:     []*pb.PathCandidate{candidate(1), candidate(2)},
+		CandidateTotal: 2,
+		Estimated:      true,
+	}}
+	pg := &fakePG{result: search.TorrentContentResult{Items: []search.TorrentContentResultItem{
+		item(1, tf("Inception.2010.1080p.mkv", "mkv", 1)),
+		item(2, tf("Inception.2010.2160p.mkv", "mkv", 2)),
+	}}}
+
+	res, served, err := newTestComposer(l3, pg).TorrentContent(
+		context.Background(),
+		Filters{Query: "inception"},
+		QueryOptions{},
+		0,
+		0,
+		nil,
+	)
+	if err != nil || !served {
+		t.Fatalf("expected served result, got served=%v err=%v", served, err)
+	}
+
+	if len(res.Items) != 0 || res.TotalCount != 2 || !res.HasNextPage {
+		t.Fatalf("got %d items, TotalCount=%d, HasNextPage=%v, want 0, 2 and true",
+			len(res.Items), res.TotalCount, res.HasNextPage)
+	}
+}
+
 // TestComposer_TorrentContent_TotalCountUsesCandidateTotalWhenTruncated is the
 // #10 follow-up: when the candidate window is budget-truncated, TotalCount must
 // serve the sidecar's full candidate_total (upper-bound estimate) instead of the
