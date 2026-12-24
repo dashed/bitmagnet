@@ -2,7 +2,7 @@
 //!
 //! This is the live-queue lifecycle around the dormant writer seam: claim one
 //! admitted job with Go's `FOR UPDATE SKIP LOCKED` order, compose its
-//! [`crate::WriterPlan`] with [`load_writer_plan`], persist it through
+//! [`crate::WriterPlan`] with [`crate::load_writer_plan`], persist it through
 //! [`persist_writer_plan`] (retry publication before the blocker and the
 //! transaction kernel), then settle the row through Go's processed / retry /
 //! failed lifecycle while still holding the claim lock.
@@ -135,15 +135,16 @@ use bitmagnet_queue::{
     PROCESS_TORRENT,
 };
 use futures::FutureExt;
-use prometheus::{Gauge, HistogramVec, IntCounterVec};
+use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec};
 
 use crate::liveness::{WorkerLiveness, WorkerPhase};
-use crate::writer_plan::CarveReason;
-use crate::writer_plan::{load_live_writer_plan, split_jobs};
+use crate::writer_plan::{
+    load_live_writer_plan, persist_for_job, split_jobs, CarveReason, PutBack,
+};
 use crate::{
-    check_organic_payload, check_payload_key_set, load_writer_plan, persist_writer_plan,
-    BlockingFailure, BlockingManager, LoadError, MaterializeError, Materializer,
-    PersistWriterPlanError, WriterFailures, WriterLoadError, WriterPlanError,
+    check_organic_payload, check_payload_key_set, load_writer_plan, BlockingFailure,
+    BlockingManager, LoadError, MaterializeError, Materializer, PersistWriterPlanError,
+    WriterFailures, WriterLoadError, WriterPlanError,
 };
 
 /// Why the worker left a claimed job to Go: the `reason` label of
@@ -300,6 +301,8 @@ struct JobNotes {
     refused: OnceLock<AbstainReason>,
     /// The torrents carved out of the job, by reason, if it was persisted.
     carved: OnceLock<Vec<CarveReason>>,
+    /// How many torrents had changed and go into a new job, if there are any.
+    put_back: OnceLock<usize>,
 }
 
 impl JobNotes {
@@ -378,6 +381,7 @@ pub struct ProcessTorrentWorker {
     excluded_full: AtomicBool,
     metrics: Option<IntCounterVec>,
     sole: Option<SoleMetrics>,
+    put_back: Option<IntCounter>,
     blocking_failures: Option<IntCounterVec>,
     progress: Option<ProgressMetrics>,
     counts: WorkerCounts,
@@ -465,6 +469,7 @@ impl ProcessTorrentWorker {
             excluded_full: AtomicBool::new(false),
             metrics: None,
             sole: None,
+            put_back: None,
             blocking_failures: None,
             progress: None,
             counts: WorkerCounts::new(PROCESS_TORRENT),
@@ -523,6 +528,14 @@ impl ProcessTorrentWorker {
     #[must_use]
     pub fn with_sole_metrics(mut self, sole: SoleMetrics) -> Self {
         self.sole = Some(sole);
+        self
+    }
+
+    /// Count the torrents that a job puts back into the queue (see
+    /// [`register_put_back_metric`]).
+    #[must_use]
+    pub fn with_put_back_metric(mut self, put_back: IntCounter) -> Self {
+        self.put_back = Some(put_back);
         self
     }
 
@@ -727,12 +740,21 @@ impl ProcessTorrentWorker {
                 return Err(Refusal::Abstain(reason, error.to_string()));
             }
         };
-        match persist_writer_plan(pool, &plan, &self.store, self.blocking_manager.as_ref()).await {
-            Ok(receipt) => {
+        let blocking_manager = self.blocking_manager.as_ref();
+        let persisted = persist_for_job(
+            pool,
+            &params,
+            job.priority,
+            &plan,
+            &self.store,
+            blocking_manager,
+        );
+        match persisted.await {
+            Ok((receipt, put_back)) => {
                 tracing::debug!(
                     job_id = %job.id,
                     persisted = receipt.persisted,
-                    retry = ?receipt.retry,
+                    retry = receipt.retry,
                     "process_torrent job persisted"
                 );
                 let carved = plan.failures().carved_reasons();
@@ -740,12 +762,16 @@ impl ProcessTorrentWorker {
                     tracing::info!(
                         job_id = %job.id,
                         carved = carved.len(),
-                        retry = ?receipt.retry,
+                        retry = receipt.retry,
                         "carved unsupported torrents out of process_torrent job into its retry job"
                     );
                     let _ = notes.carved.set(carved);
                 }
-                Ok(JobVerdict::Complete)
+                let Some(PutBack { torrents, job }) = put_back else {
+                    return Ok(JobVerdict::Complete);
+                };
+                let _ = notes.put_back.set(torrents);
+                Ok(JobVerdict::Split(vec![job]))
             }
             Err(PersistWriterPlanError::AllFailed { failures })
                 if sole && failures.all_carved() =>
@@ -871,12 +897,11 @@ impl ProcessTorrentWorker {
         let label = match outcome {
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return,
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
-                tracing::info!(job_id = %job.id, retries = job.retries, "process_torrent job processed");
-                if let (Some(carved), Some(sole)) = (notes.carved.get(), &self.sole) {
-                    for reason in carved {
-                        sole.carved.with_label_values(&[reason.label()]).inc();
-                    }
-                }
+                self.observe_processed(job, notes);
+                "processed"
+            }
+            AdmittedConsumeOutcome::Split { job, .. } if notes.put_back.get().is_some() => {
+                self.observe_processed(job, notes);
                 "processed"
             }
             AdmittedConsumeOutcome::Split { job, children } => {
@@ -914,6 +939,28 @@ impl ProcessTorrentWorker {
             }
         };
         self.count(label);
+    }
+
+    /// Count and log what a processed job has left for another one. A torrent that
+    /// is written all the time, and so never settles, shows here.
+    fn observe_processed(&self, job: &DequeuedJob, notes: &JobNotes) {
+        tracing::info!(job_id = %job.id, retries = job.retries, "process_torrent job processed");
+        if let (Some(carved), Some(sole)) = (notes.carved.get(), &self.sole) {
+            for reason in carved {
+                sole.carved.with_label_values(&[reason.label()]).inc();
+            }
+        }
+        let Some(torrents) = notes.put_back.get().copied() else {
+            return;
+        };
+        tracing::info!(
+            job_id = %job.id,
+            torrents,
+            "torrents changed while their process_torrent job was running; a new job classifies them again"
+        );
+        if let Some(put_back) = &self.put_back {
+            put_back.inc_by(u64::try_from(torrents).unwrap_or(u64::MAX));
+        }
     }
 
     fn count(&self, outcome: &str) {
@@ -1046,6 +1093,19 @@ pub fn register_worker_metrics(
             "process_torrent jobs claimed by the Rust worker, by outcome, and abstained ones by reason (payload, hint, ambiguous, resolver, conflict, unsupported); `error` counts attempts that failed with a database error",
         ),
         &["outcome", "reason"],
+    )?;
+    registry.register(Box::new(counter.clone()))?;
+    Ok(counter)
+}
+
+/// Register the counter of torrents that changed while their job was running,
+/// and so were put back into the queue. A torrent counts each time.
+pub fn register_put_back_metric(
+    registry: &prometheus::Registry,
+) -> Result<IntCounter, prometheus::Error> {
+    let counter = IntCounter::new(
+        "bitmagnet_process_torrent_worker_put_back_torrents_total",
+        "torrents that were written while a process_torrent job of the Rust worker was classifying them, and that a new job classifies again",
     )?;
     registry.register(Box::new(counter.clone()))?;
     Ok(counter)
@@ -2139,7 +2199,7 @@ mod tests {
         )
         .with_blocking_failure_metrics(failures.clone());
         let blocking = PersistWriterPlanError::Persist {
-            retry: None,
+            retry: false,
             source: crate::PersistError::Blocking(Box::new(
                 bitmagnet_blocking::BlockingError::Store(Box::new(std::io::Error::other(
                     "store unavailable",
@@ -2147,7 +2207,7 @@ mod tests {
             )),
         };
         let database = PersistWriterPlanError::Persist {
-            retry: None,
+            retry: false,
             source: crate::PersistError::Database(sqlx::Error::PoolTimedOut),
         };
 

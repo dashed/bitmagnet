@@ -322,6 +322,10 @@ func createTorrentModel(
 			PieceLength: info.PieceLength,
 			Pieces:      info.Pieces,
 		}
+		if pieces.Pieces == nil {
+			// So it is with a torrent of version 2 alone, and the column takes no NULL.
+			pieces.Pieces = []byte{}
+		}
 	}
 
 	return model.Torrent{

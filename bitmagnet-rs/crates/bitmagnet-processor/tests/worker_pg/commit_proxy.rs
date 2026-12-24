@@ -1,8 +1,8 @@
 //! Stands between a program and PostgreSQL, and decides how each of its commits ends.
 //!
 //! The program connects to it as to a server. The proxy reads what the program sends, and holds
-//! the one message that makes something durable: the `COMMIT` of a transaction that wrote, or the
-//! `Sync` after a write outside one. By then the server has run the statements. The test then
+//! the one message that makes something durable: the `COMMIT` of a transaction that wrote or
+//! locked something, or the `Sync` after a write outside one. By then the server has run the statements. The test then
 //! picks a [`Fate`]. A reply is lost only after the server has sent it, so whether the commit
 //! happened is known each time, though the program can't tell.
 //!
@@ -26,7 +26,8 @@ pub(super) enum Commit {
     Publish,
     /// The filter of blocked torrents, and the deletion of those torrents.
     Flush,
-    /// What the job writes about its torrents.
+    /// What the job writes about its torrents. That can be nothing, if a flush
+    /// has already deleted those that it is to delete.
     Persist,
     /// The job's own row.
     Settle,
@@ -35,7 +36,7 @@ pub(super) enum Commit {
 }
 
 impl Commit {
-    /// `None` if the statements write nothing.
+    /// `None` if the statements lock and write nothing.
     fn of(statements: &[String]) -> Option<Self> {
         let any = |part: &str| statements.iter().any(|sql| sql.contains(part));
         let writes = |sql: &String| {
@@ -48,9 +49,11 @@ impl Commit {
             Some(Self::Settle)
         } else if any("lo_put") {
             Some(Self::Flush)
-        } else if any("INTO torrent_contents") || any("DELETE FROM public.torrents") {
+        } else if (statements.iter())
+            .any(|sql| sql.contains("FROM public.torrents") && sql.contains("SKIP LOCKED"))
+        {
             Some(Self::Persist)
-        } else if any("INTO queue_jobs") {
+        } else if any("ensure_process_torrent_jobs") {
             Some(Self::Publish)
         } else {
             statements.iter().any(writes).then_some(Self::Other)
@@ -92,6 +95,22 @@ impl Held {
     }
 }
 
+/// A `BEGIN` that waits until the test lets it go.
+pub(super) struct Begin(oneshot::Sender<()>);
+
+impl Begin {
+    pub(super) fn go(self) {
+        assert!(self.0.send(()).is_ok(), "the program gave up its BEGIN");
+    }
+}
+
+/// Where the proxy hands over what it holds.
+#[derive(Clone)]
+struct Hold {
+    commits: mpsc::UnboundedSender<Held>,
+    begins: Option<mpsc::UnboundedSender<Begin>>,
+}
+
 #[derive(Default)]
 struct Connections {
     cut: watch::Sender<()>,
@@ -101,17 +120,32 @@ struct Connections {
 pub(super) struct CommitProxy {
     pub(super) address: SocketAddr,
     held: mpsc::UnboundedReceiver<Held>,
+    begins: mpsc::UnboundedReceiver<Begin>,
     connections: Arc<Mutex<Connections>>,
     accepting: JoinHandle<()>,
 }
 
 impl CommitProxy {
     pub(super) async fn before(server: SocketAddr) -> Self {
+        Self::start(server, false).await
+    }
+
+    /// Holds each `BEGIN` too, so the test sees every transaction before it starts.
+    pub(super) async fn before_transactions(server: SocketAddr) -> Self {
+        Self::start(server, true).await
+    }
+
+    async fn start(server: SocketAddr, holds_begins: bool) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("listen for the program");
         let address = listener.local_addr().expect("the proxy's address");
-        let (hold, held) = mpsc::unbounded_channel();
+        let (commits, held) = mpsc::unbounded_channel();
+        let (sender, begins) = mpsc::unbounded_channel();
+        let hold = Hold {
+            commits,
+            begins: holds_begins.then_some(sender),
+        };
         let connections = Arc::new(Mutex::new(Connections::default()));
         let accepted = Arc::clone(&connections);
         let accepting = tokio::spawn(async move {
@@ -129,6 +163,7 @@ impl CommitProxy {
         Self {
             address,
             held,
+            begins,
             connections,
             accepting,
         }
@@ -137,6 +172,11 @@ impl CommitProxy {
     /// The program's next commit.
     pub(super) async fn held(&mut self) -> Held {
         self.held.recv().await.expect("the proxy is running")
+    }
+
+    /// The program's next `BEGIN`, if it has sent one.
+    pub(super) fn begin(&mut self) -> Option<Begin> {
+        self.begins.try_recv().ok()
     }
 
     /// Breaks every connection, as when the program is killed. Returns once the server has rolled
@@ -235,7 +275,8 @@ impl Session {
             b'S' if !self.in_transaction => {}
             b'Q' => {
                 let sql = text();
-                if sql.starts_with("BEGIN") || sql.starts_with("ROLLBACK") {
+                let undoes_all = sql.starts_with("ROLLBACK") && !sql.starts_with("ROLLBACK TO");
+                if sql.starts_with("BEGIN") || undoes_all {
                     self.in_transaction = sql.starts_with("BEGIN");
                     self.statements.clear();
                     return None;
@@ -257,12 +298,7 @@ impl Session {
 }
 
 /// Passes on what the two sides send, up to the end of the connection.
-async fn relay(
-    mut client: Pipe,
-    mut server: Pipe,
-    hold: &mpsc::UnboundedSender<Held>,
-    mut cut: watch::Receiver<()>,
-) {
+async fn relay(mut client: Pipe, mut server: Pipe, hold: &Hold, mut cut: watch::Receiver<()>) {
     let mut done = None;
     // An error is the end of the connection too.
     let _ = pass(&mut client, &mut server, hold, &mut cut, &mut done).await;
@@ -276,7 +312,7 @@ async fn relay(
 async fn pass(
     client: &mut Pipe,
     server: &mut Pipe,
-    hold: &mpsc::UnboundedSender<Held>,
+    hold: &Hold,
     cut: &mut watch::Receiver<()>,
     last: &mut Option<oneshot::Sender<()>>,
 ) -> io::Result<()> {
@@ -305,6 +341,16 @@ async fn pass(
             } else {
                 None
             };
+            let begins = started && message.starts_with(b"Q") && message[5..].starts_with(b"BEGIN");
+            if let (true, Some(hold)) = (begins, &hold.begins) {
+                let (go, goes) = oneshot::channel();
+                let _ = hold.send(Begin(go));
+                tokio::select! {
+                    _ = cut.changed() => return Ok(()),
+                    Ok(()) = goes => {}
+                    else => return Ok(()),
+                }
+            }
             started = true;
             let Some((commit, statements)) = commit else {
                 server.write(&message).await?;
@@ -316,7 +362,7 @@ async fn pass(
                 statements,
                 decide,
             };
-            if hold.send(held).is_err() {
+            if hold.commits.send(held).is_err() {
                 return Ok(());
             }
             let decided = tokio::select! {

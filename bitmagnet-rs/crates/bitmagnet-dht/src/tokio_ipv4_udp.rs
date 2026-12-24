@@ -176,17 +176,28 @@ impl DatagramReceiver for TokioIpv4UdpReceiver {
                     minimum: MAX_INBOUND_DATAGRAM_BYTES,
                 });
             }
-            let (length, source) = self
-                .socket
-                .recv_from(buffer)
-                .await
-                .map_err(TokioIpv4UdpError::ReceiveIo)?;
+            let (length, source) = loop {
+                match self.socket.recv_from(buffer).await {
+                    Err(error) if is_about_one_peer(&error) => {}
+                    received => break received.map_err(TokioIpv4UdpError::ReceiveIo)?,
+                }
+            };
             if !source.is_ipv4() {
                 return Err(TokioIpv4UdpError::UnexpectedSourceFamily(source));
             }
             Ok(ReceivedDatagram { length, source })
         })
     }
+}
+
+/// The answer to a datagram that was sent earlier: nobody listens there. Some systems report that at
+/// the next receive, each time once. Linux does so only for a socket with one fixed peer, and this
+/// one has none.
+fn is_about_one_peer(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+    )
 }
 
 impl DatagramSender for TokioIpv4UdpSender {
@@ -313,6 +324,38 @@ mod tests {
 
         let rebound = TokioIpv4UdpTransport::bind(local_addr).await.unwrap();
         assert_eq!(rebound.local_addr(), local_addr);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_refuses_a_datagram_does_not_fail_the_next_receive() {
+        let transport = TokioIpv4UdpTransport::bind_loopback().await.unwrap();
+        let local_addr = transport.local_addr();
+        let (mut receiver, _sender) = transport.into_parts();
+        let peer = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        drop(peer);
+        // With one fixed peer, Linux reports the refusal too.
+        receiver.socket.connect(peer_addr).await.unwrap();
+        receiver.socket.send(b"nobody listens").await.unwrap();
+        let refusal = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(refusal) = receiver.socket.take_error().unwrap() {
+                    break refusal;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let refusal = refusal.await.expect("the refusal comes back");
+        assert!(is_about_one_peer(&refusal), "{refusal}");
+
+        // This one waits in front of the datagram.
+        receiver.socket.send(b"nobody listens").await.unwrap();
+        let peer = std::net::UdpSocket::bind(peer_addr).unwrap();
+        peer.send_to(b"here", local_addr).unwrap();
+        let mut buffer = vec![0; MAX_INBOUND_DATAGRAM_BYTES];
+        let received = receiver.receive(&mut buffer).await.unwrap();
+        assert_eq!(received.source, peer_addr);
+        assert_eq!(&buffer[..received.length], b"here");
     }
 
     #[tokio::test]

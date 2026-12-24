@@ -723,7 +723,10 @@ fn spawn_filter(manager: BlockingManager) -> JoinHandle<Result<Vec<InfoHash>, Bl
 fn target(value: u32, version: &str) -> DeleteTarget {
     DeleteTarget {
         info_hash: test_hash(value),
-        version: InputVersion(version.to_owned()),
+        version: InputVersion {
+            torrent: version.to_owned(),
+            ..InputVersion::default()
+        },
     }
 }
 

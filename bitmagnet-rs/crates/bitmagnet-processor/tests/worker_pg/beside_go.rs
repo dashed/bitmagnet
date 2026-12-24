@@ -20,12 +20,12 @@ const SOLE: &str = "BITMAGNET_BESIDE_GO_SOLE";
 const REPLY: &str = "@beside-go ";
 
 /// Whether TMDB is up, once the driver has said so for this job.
-type Tmdb = Option<bool>;
+pub(super) type Tmdb = Option<bool>;
 
 /// A resolver that knows no content, and answers only when the driver says.
-struct Paused {
-    asked: mpsc::UnboundedSender<()>,
-    tmdb: watch::Receiver<Tmdb>,
+pub(super) struct Paused {
+    pub(super) asked: mpsc::UnboundedSender<()>,
+    pub(super) tmdb: watch::Receiver<Tmdb>,
 }
 
 impl Paused {
@@ -97,7 +97,7 @@ impl ContentResolver for Paused {
 }
 
 /// What the worker says became of its poll, and the job it names.
-fn outcome(polled: Result<AdmittedConsumeOutcome, impl std::fmt::Display>) -> Value {
+pub(super) fn outcome(polled: Result<AdmittedConsumeOutcome, impl std::fmt::Display>) -> Value {
     let (outcome, job) = match polled {
         Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)) => ("empty", None),
         Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job })) => {

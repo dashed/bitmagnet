@@ -82,6 +82,7 @@ jobs:
       - uses: cachix/install-nix-action@v26
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/postgres-without-disk
       - name: Install web UI, apply database migrations, generate code, extract translations and build web app
         run: |
           nix develop --ignore-environment --command task install-webui
