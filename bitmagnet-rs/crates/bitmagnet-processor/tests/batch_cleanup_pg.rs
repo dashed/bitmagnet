@@ -38,12 +38,15 @@ async fn the_batch_worker_cleans_up_if_it_is_told_to() {
     ] {
         sqlx::raw_sql(
             "TRUNCATE queue_jobs; \
-             INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, \
+             INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, max_retries, \
                run_after, ran_at, archival_duration, created_at) \
-             SELECT id, id, 'process_torrent', 'processed', '{}', now(), now() - ago, '7 days', now() \
-             FROM (VALUES ('overdue', interval '8 days'), ('finished', '6 days')) AS job (id, ago); \
-             INSERT INTO queue_jobs (id, fingerprint, queue, payload, max_retries, run_after) \
-             VALUES ('polled', 'polled', 'process_torrent_batch', '{}', 0, now())",
+             SELECT id, id, queue, status::queue_job_status, '{}', 0, \
+               now(), now() - ago, '7 days', now() \
+             FROM (VALUES \
+               ('overdue', 'process_torrent', 'processed', interval '8 days'), \
+               ('finished', 'process_torrent', 'processed', '6 days'), \
+               ('polled', 'process_torrent_batch', 'pending', NULL) \
+             ) AS job (id, queue, status, ago)",
         )
         .execute(&pool)
         .await
