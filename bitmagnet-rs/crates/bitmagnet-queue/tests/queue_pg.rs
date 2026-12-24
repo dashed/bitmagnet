@@ -22,7 +22,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 use tokio::sync::{oneshot, Mutex};
 
-const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
+const TEST_DATABASE_NAME: &str = "bitmagnet_queue_test";
 
 async fn reset(pool: &PgPool) {
     sqlx::query("TRUNCATE queue_jobs, queue_mirror_cursors, torrents, content CASCADE")

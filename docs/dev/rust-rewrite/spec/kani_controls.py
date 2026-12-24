@@ -16,7 +16,6 @@ import sys
 
 import campaigns
 
-RUST = campaigns.RUST
 BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
@@ -161,7 +160,7 @@ def run(crate, file, module, controls):
         print(f"  {'proven' if failed is None else failed}  {name}", flush=True)
         if failed is not None:
             wrong.append(f"{name} fails without a bug")
-    path = RUST / "crates" / crate / file
+    path = campaigns.WORKSPACE / "crates" / crate / file
     original = path.read_text()
     for bug, harness, check, *edits in controls:
         try:
@@ -182,7 +181,7 @@ def main():
     if crate == "list":
         for (crate, file, _), controls in CONTROLS.items():
             for bug, harness, _, *edits in controls:
-                planted((RUST / "crates" / crate / file).read_text(), edits)
+                planted((campaigns.WORKSPACE / "crates" / crate / file).read_text(), edits)
                 print(f"{crate}: {bug}, refused by {harness}")
         return 0
     first, step = map(int, part.split("/"))
