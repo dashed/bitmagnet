@@ -3,19 +3,38 @@
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// It never outlives its test, also if that fails.
-pub(crate) struct Running(Child);
+///
+/// What it says is shown only if the test fails. The test harness writes the name of a test before it
+/// and its result after it, on the same line, and CI looks for both. A log in between hides them.
+pub(crate) struct Running {
+    child: Child,
+    said: Option<JoinHandle<Vec<u8>>>,
+}
 
 impl Running {
     pub(crate) fn start(program: &str, set_up: impl FnOnce(&mut Command)) -> Self {
         let mut command = Command::new(program);
         command.env_clear();
         set_up(&mut command);
-        Self(command.spawn().unwrap())
+        let (mut reads, writes) = std::io::pipe().unwrap();
+        command.stdout(writes.try_clone().unwrap()).stderr(writes);
+        let child = command.spawn().unwrap();
+        // Somebody has to read all the time, or a program that says much would wait.
+        let said = std::thread::spawn(move || {
+            let mut said = Vec::new();
+            let _ = reads.read_to_end(&mut said);
+            said
+        });
+        Self {
+            child,
+            said: Some(said),
+        }
     }
 
     /// Asks again and again until the answer is yes. The program must not end in the meantime.
@@ -23,34 +42,45 @@ impl Running {
         let began = Instant::now();
         while !is_so() {
             assert!(began.elapsed() < PATIENCE, "never happened: {what}");
-            assert_eq!(self.0.try_wait().unwrap(), None, "it ended before: {what}");
+            assert_eq!(
+                self.child.try_wait().unwrap(),
+                None,
+                "it ended before: {what}"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 
     pub(crate) fn terminate(&self) {
         let kill = Command::new("kill")
-            .args(["-TERM", &self.0.id().to_string()])
+            .args(["-TERM", &self.child.id().to_string()])
             .status();
         assert!(kill.unwrap().success());
     }
 
-    pub(crate) fn exit_code(mut self) -> Option<i32> {
+    /// Waits for its end. The comparison is in here, so that a wrong code shows what it said.
+    pub(crate) fn ends_with(mut self, code: i32) {
         let began = Instant::now();
-        loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                return status.code();
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
             }
             assert!(began.elapsed() < PATIENCE, "it does not end");
             std::thread::sleep(Duration::from_millis(50));
-        }
+        };
+        assert_eq!(status.code(), Some(code), "{status}");
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            let said = self.said.take().and_then(|said| said.join().ok());
+            let said = String::from_utf8_lossy(said.as_deref().unwrap_or_default()).into_owned();
+            eprintln!("The program said:\n{said}");
+        }
     }
 }
 

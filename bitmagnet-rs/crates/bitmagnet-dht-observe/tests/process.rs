@@ -31,5 +31,5 @@ fn a_signal_ends_the_observer_well() {
     assert!(metrics.contains("\nbitmagnet_dht_observe_runtime_active 1\n"));
 
     observer.terminate();
-    assert_eq!(observer.exit_code(), Some(0));
+    observer.ends_with(0);
 }

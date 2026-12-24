@@ -44,7 +44,8 @@ fn a_signal_ends_a_crawler_that_waits_for_its_database() {
     );
 
     crawler.terminate();
-    assert_eq!(crawler.exit_code(), Some(0), "nothing was lost");
+    // Nothing was lost.
+    crawler.ends_with(0);
     drop(TcpListener::bind(http).expect("nobody has its address any more"));
 }
 
@@ -55,7 +56,7 @@ fn a_crawler_with_wrong_settings_does_not_start() {
         a_free_address(),
         a_free_address(),
     );
-    assert_eq!(crawler.exit_code(), Some(1));
+    crawler.ends_with(1);
 }
 
 #[test]
@@ -78,5 +79,5 @@ fn a_signal_ends_the_crawler_well() {
     assert!(metrics.contains("\nbitmagnet_dht_crawler_runtime_active 1\n"));
 
     crawler.terminate();
-    assert_eq!(crawler.exit_code(), Some(0));
+    crawler.ends_with(0);
 }
