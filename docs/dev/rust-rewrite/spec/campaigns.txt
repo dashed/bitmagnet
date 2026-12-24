@@ -540,6 +540,8 @@ test httpserver.test::TestABadLineClosesTheImport                               
 test httpserver.test::TestALineWithoutAHashIsRefused                                  ok
 test httpserver.test::TestAClashDoesNotFailTheNextGroup                               ok
 test httpserver.test::TestADisconnectEndsTheImport                                    ok
+test httpserver.test::TestNoLineOfALongImportIsLost                                   ok
+test httpserver.test::TestAnImportThatIsCutOffIsNotComplete                           ok
 
 test follow_pg::cases::the_path_index_passes_as_many_deletions_as_its_limit_and_more  ok
 test follow_pg::cases::a_commit_later_than_the_lag_is_missed_until_a_rewind           ok
