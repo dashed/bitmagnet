@@ -91,7 +91,7 @@ guarantees = ["crawler-stop", "worker-loop"]
 
 [[abstraction]]
 name = "A decision without I/O"
-owner = "bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs"
+owner = "bitmagnet-rs/crates/bitmagnet-batch-plan/src/lib.rs"
 rules_out = "A rule that only a test with a database can check"
 state = "The batch planner, the routing tree, the decoder and the filter are like this already."
 next = "The same for the stages' bookkeeping, for what the worker does with each torrent, and for the follower's next window. Only such code can be proven."
@@ -360,22 +360,23 @@ needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 id = "batch-plan"
 part = "Queue"
 promise = "A batch plans each torrent that it selects exactly once, and ends"
-owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs"]
-spec = ["bitmagnet-lean/Bitmagnet/Queue/BatchPlanner.lean"]
+owner = ["bitmagnet-rs/crates/bitmagnet-batch-plan/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs"]
+spec = ["bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean", "bitmagnet-lean/Bitmagnet/Queue/BatchPlanner.lean"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["theorem Bitmagnet.Queue.batch_*", "theorem Bitmagnet.Queue.chunk_*", "generated batch_planner", "generated batch_runs"]
 controls = "Bugs planted by hand in the Rust planner, listed in [#102](https://github.com/dashed/bitmagnet/pull/102)"
 bounds = "The theorems have none. The comparison runs 20,000 generated cases."
 missing = "The theorems are about a definition in Lean, not about the Rust code."
-change = "None. The planner has no I/O already."
-technique = "Aeneas on the real planner. Then a theorem that it does what the definition does."
+change = "Done: the decisions are a crate of their own without dependencies, `bitmagnet-batch-plan`. The planner only turns its answers into jobs."
+technique = "Aeneas on that crate. Then a theorem that it does what the definition does. The planner around it stays with the comparison."
 accept = "The present theorems hold for the translated code, and CI makes the translation again."
 priority = "P1"
 target = 5
 needs = ["dht-routing-tree"]
 [guarantee.only_in]
 'BatchPlanner::new\(' = ["bitmagnet-queue/src/batch_handler.rs"]
+'Chunk::new\(' = ["bitmagnet-queue/src/batch.rs"]
 
 [[guarantee]]
 id = "batch-jobs"

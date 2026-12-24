@@ -302,18 +302,18 @@ A worker outlives errors of the database, waits before it polls again, takes not
 
 A batch plans each torrent that it selects exactly once, and ends.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-batch-plan/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `BatchPlanner::new\(` only in `bitmagnet-queue/src/batch_handler.rs`
+- **Choke points:** `BatchPlanner::new\(` only in `bitmagnet-queue/src/batch_handler.rs`; `Chunk::new\(` only in `bitmagnet-queue/src/batch.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
-- **Specification:** `bitmagnet-lean/Bitmagnet/Queue/BatchPlanner.lean`
+- **Specification:** `bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean`, `bitmagnet-lean/Bitmagnet/Queue/BatchPlanner.lean`
 - **Evidence:** `theorem Bitmagnet.Queue.batch_*`, `theorem Bitmagnet.Queue.chunk_*`, `generated batch_planner`, `generated batch_runs`
 - **Controls:** Bugs planted by hand in the Rust planner, listed in [#102](https://github.com/dashed/bitmagnet/pull/102)
 - **Bounds:** The theorems have none. The comparison runs 20,000 generated cases.
 - **Missing:** The theorems are about a definition in Lean, not about the Rust code.
-- **Architecture:** None. The planner has no I/O already.
-- **Way to L5:** Aeneas on the real planner. Then a theorem that it does what the definition does.
+- **Architecture:** Done: the decisions are a crate of their own without dependencies, `bitmagnet-batch-plan`. The planner only turns its answers into jobs.
+- **Way to L5:** Aeneas on that crate. Then a theorem that it does what the definition does. The planner around it stays with the comparison.
 - **Done when:** The present theorems hold for the translated code, and CI makes the translation again.
 - **Depends on:** dht-routing-tree
 
@@ -572,7 +572,7 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 | **Proof that a file is on disk**<br>`bitmagnet-search/src/writer.rs` | A watermark or a manifest that names what a power cut can take back | `OnDisk` in the search index. The Parquet tool ignores a sync that failed (`sync_all().ok()`). Found in:<br>`bitmagnet-parquet/src/generation.rs`<br>`bitmagnet-parquet/src/manifest.rs` | The same idea in the Parquet tool, see [#91](https://github.com/dashed/bitmagnet/pull/91). |
 | **The wait after a failure**<br>`bitmagnet-common/src/backoff.rs` | A loop without a pause, an overflow after many failures | One function for the followers of the search index and of Parquet, and for the check of the TMDB key. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves. Found in:<br>`bitmagnet-queue/src/backoff.rs`<br>`bitmagnet-tmdb/src/transport.rs` | A proof for every interval and every number of failures. |
 | **The frame of a program**<br>`bitmagnet-common/src/serve.rs` | A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit | Three. The two DHT programs each have about 680 lines of nearly the same code beside the shared one. Found in:<br>`bitmagnet-common/src/serve.rs`<br>`bitmagnet-dht-crawler-app/src/process.rs`<br>`bitmagnet-dht-observe/src/process.rs` | One frame with signals, metrics and the limit for a stop. A program brings only its work. Needed for one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41). |
-| **A decision without I/O**<br>`bitmagnet-queue/src/batch.rs` | A rule that only a test with a database can check | The batch planner, the routing tree, the decoder and the filter are like this already. | The same for the stages' bookkeeping, for what the worker does with each torrent, and for the follower's next window. Only such code can be proven. |
+| **A decision without I/O**<br>`bitmagnet-batch-plan/src/lib.rs` | A rule that only a test with a database can check | The batch planner, the routing tree, the decoder and the filter are like this already. | The same for the stages' bookkeeping, for what the worker does with each torrent, and for the follower's next window. Only such code can be proven. |
 
 ## Modules that no program uses
 
