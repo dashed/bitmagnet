@@ -45,10 +45,11 @@ func TestSharedFilterProcess(t *testing.T) {
 			hashes = append(hashes, protocol.MustParseID(hash))
 		}
 
+		answer := "done"
 		if err := m.Block(ctx, hashes, true); err != nil {
-			fmt.Println(strings.ReplaceAll(err.Error(), "\n", " "))
-		} else {
-			fmt.Println("done")
+			answer = strings.ReplaceAll(err.Error(), "\n", " ")
 		}
+
+		_, _ = fmt.Fprintln(os.Stdout, answer)
 	}
 }
