@@ -129,13 +129,13 @@ fn writer_plan_composes_every_go_write_set_fixture_without_cloning_inputs() {
 #[test]
 fn missing_requested_torrent_remains_retryable_without_persistence_intent() {
     let materializer = Materializer::from_core().expect("compile core classifier");
-    let info_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let params = supported_params(vec![ProtocolId::from_hex(info_hash).expect("fixture hash")]);
+    let info_hash = ProtocolId::from_bytes([0xaa; 20]);
+    let params = supported_params(vec![info_hash]);
 
     let plan = compose_writer_plan(&materializer, &params, &[])
         .expect("missing source row produces a retryable plan");
 
-    assert_eq!(plan.retry_info_hashes(), &[info_hash.to_owned()]);
+    assert_eq!(plan.retry_info_hashes(), &[info_hash]);
     assert!(plan.write_set().torrent_contents.is_empty());
     assert!(plan.persistence().is_empty());
 }
