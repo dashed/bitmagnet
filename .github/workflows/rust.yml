@@ -249,6 +249,8 @@ jobs:
           (cd .. && go test -tags integration -count=1 ./internal/database/search \
             -run '^TestPeriodsMeetInPostgreSQL$')
           cargo test -p bitmagnet-search-query --test time_frames_pg -- --ignored
+      - name: Search for a text without a word
+        run: cargo test -p bitmagnet-search-query --test without_words_pg -- --ignored
       - name: Fill the indexes and a Parquet delta from that database
         run: |
           cargo test -p bitmagnet-search --bin backfill --bin bitmagnet-pathsearch-backfill -- \
@@ -1317,6 +1319,11 @@ jobs:
             -p bitmagnet-graphql --test full_reader_pg -- \
             --ignored --exact full_router_uses_one_exact_reader_without_mutation \
             --test-threads=1
+      - name: Read Go's lists of jobs and files page by page
+        working-directory: ${{ github.workspace }}
+        run: |
+          go test -tags integration -count=1 ./internal/database/search \
+            -run '^TestPagesShowEveryJobAndFileOnce$'
       - name: Read Go's Torznab feed page by page, and compare it with its goldens
         working-directory: ${{ github.workspace }}
         run: |
