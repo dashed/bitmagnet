@@ -50,6 +50,10 @@ type Flaw =
     | FailsForAClient
     // Clients that are the work get no more time than others.
     | HurriesClients
+    // Or a frame says that all went well although it has cut them.
+    | SaysCleanForWorkThatItCut
+    // Or one of them ends all others.
+    | OneRequestEndsAll
     // A handler that panicked is taken for one that still runs.
     | ClosesNothingAfterHttpBroke
 
@@ -249,11 +253,7 @@ impl State {
 
     // How long a client may hold up the end.
     fn clients_have_no_time(self, since: Time) -> Bool {
-        if CLIENTS_ARE_THE_WORK {
-            self.up != None
-        } else {
-            self.now >= since + HTTP
-        }
+        if CLIENTS_ARE_THE_WORK { self.up != None } else { self.now >= since + HTTP }
     }
 
     fn is_hurried(self) -> Bool {
@@ -403,11 +403,13 @@ impl State {
         }
     }
 
-    // Nothing was dropped or left, except for a client that would not end its request.
+    // Nothing was dropped or left, except for a client that would not end its request, if it only asked
+    // how the work is.
     fn ended_well(self) -> Bool {
         self.stop == Some(Signal)
         && self.work in {Never, Ended { ok: true }}
         && self.http != Broken
+        && !(CLIENTS_ARE_THE_WORK && self.http == Cut)
         && (
             all c: Closer {
                 self.closers[c] in {Unknown, Done}
@@ -419,6 +421,8 @@ impl State {
     fn verdict(self) -> Bool {
         if SaysCleanWhateverWasDropped in FLAWS {
             self.stop == Some(Signal)
+        } else if SaysCleanForWorkThatItCut in FLAWS && self.http == Cut {
+            true
         } else {
             self.ended_well() && !(FailsForAClient in FLAWS && self.http == Cut)
         }
@@ -513,13 +517,19 @@ impl State {
         }.react()
     }
 
-    action http_breaks(self) -> State {
+    // A server that only says how the work is should never do that, so it ends the program. Where the
+    // requests are the work, this one gets no answer, and nothing else happens.
+    action a_handler_panics(self) -> State {
         require self.http == Open && self.over == None;
-        Self {
-            ..self.begin(HttpEnded),
-            http: Broken,
-            client: false,
-        }.react()
+        if CLIENTS_ARE_THE_WORK && !(OneRequestEndsAll in FLAWS) {
+            self
+        } else {
+            Self {
+                ..self.begin(HttpEnded),
+                http: Broken,
+                client: false,
+            }.react()
+        }
     }
 
     action closer_ends(self) -> State {
@@ -555,7 +565,7 @@ impl State {
             self.dropped_work_goes(),
             self.client_begins(),
             self.client_ends(),
-            self.http_breaks(),
+            self.a_handler_panics(),
             self.closer_ends(),
             self.metrics_end(),
         }
@@ -620,6 +630,10 @@ impl State {
             Draining { since } => next.clients_have_no_time(since),
             _ => false,
         }
+    }
+
+    fn one_request_ends_no_other(self) -> Bool {
+        CLIENTS_ARE_THE_WORK ==> self.http != Broken
     }
 
     fn a_client_holds_nothing_up_for_long(self) -> Bool {
@@ -697,6 +711,7 @@ model program {
         State::the_work_is_dropped_in_time,
         State::http_answers_while_the_work_runs,
         State::a_client_holds_nothing_up_for_long,
+        State::one_request_ends_no_other,
         State::nothing_closes_beside_the_work,
         State::what_was_opened_last_closes_first,
         State::metrics_go_last,
@@ -851,6 +866,18 @@ model bug_waits_for_clients_that_are_the_work {
     ..clients_are_the_work;
     const FLAWS = {WaitsForClients};
     expect = invariant(State::a_client_holds_nothing_up_for_long);
+}
+
+model bug_says_clean_for_work_that_it_cut {
+    ..clients_are_the_work;
+    const FLAWS = {SaysCleanForWorkThatItCut};
+    expect = invariant(State::a_clean_report_is_true);
+}
+
+model bug_one_request_ends_all {
+    ..clients_are_the_work;
+    const FLAWS = {OneRequestEndsAll};
+    expect = invariant(State::one_request_ends_no_other);
 }
 
 // ---- The real frame

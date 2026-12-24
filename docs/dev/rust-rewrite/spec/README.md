@@ -1465,8 +1465,9 @@ does all it can. These hold in all of the 227,952 states of `program`, with 3 si
 - The program ends within its limit. It says that all went well if that is true, and only then.
 
 A program such as the JSON API has no other work than its clients. After a stop it takes no new request, and
-those that are under way get the time to finish that other work has. The model `clients_are_the_work` has the
-same rules for that, and a part of the driver's runs takes it.
+those that are under way get the time to finish that other work has. If one of them is cut then, the program
+does not say that all went well. A handler that panics costs only its own connection. The model
+`clients_are_the_work` has these rules, and a part of the driver's runs takes it.
 
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.

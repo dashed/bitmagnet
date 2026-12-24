@@ -82,15 +82,17 @@ pub struct Work {
 /// What the clients of the HTTP server are to the program.
 #[derive(Clone, Copy, Debug)]
 enum Clients {
-    /// They ask how the work is. They have a small part of the limit once that is over.
+    /// They ask how the work is. They have a small part of the limit once that is over, and it is no
+    /// loss to cut them.
     AfterTheWork,
-    /// There is no other work, so they have its time to finish.
+    /// There is no other work, so they have its time to finish, and to cut them is a loss.
     AreTheWork,
 }
 
 impl Work {
     /// For a program that does nothing but answer its clients. After a stop it takes no new request,
-    /// and those that are under way have the time to finish that other work has.
+    /// and those that are under way have the time to finish that other work has. A handler that
+    /// panics costs only its own connection.
     pub fn http_only(router: Router) -> Self {
         let waits = |stop: Stop| async move { stop.asked().await };
         Self {

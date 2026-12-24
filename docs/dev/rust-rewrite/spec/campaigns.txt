@@ -198,6 +198,8 @@ model program_frame::bug_fails_for_a_client                               invari
 model program_frame::bug_closes_nothing_after_http_broke                  invariant State::nothing_is_left_while_there_is_time
 model program_frame::bug_hurries_clients_that_are_the_work                step_property State::a_client_has_time
 model program_frame::bug_waits_for_clients_that_are_the_work              invariant State::a_client_holds_nothing_up_for_long
+model program_frame::bug_says_clean_for_work_that_it_cut                  invariant State::a_clean_report_is_true
+model program_frame::bug_one_request_ends_all                             invariant State::one_request_ends_no_other
 
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served

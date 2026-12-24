@@ -13,6 +13,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::task::{BoxFuture, SaysThatItEnded};
+use crate::Clients;
 
 /// A client has this long for the head of a request, and a connection may stay idle for as long
 /// between two requests. Then it is closed without a byte. hyper has one limit for both.
@@ -46,16 +47,18 @@ impl HttpEnd {
     }
 }
 
-/// Serves until `told` comes with the end of the time that the last clients have, or until a handler
-/// panics. No handler runs any more when this returns.
+/// Serves until `told` comes with the end of the time that the last clients have. A handler that
+/// panics ends it too, unless the clients are the program's work. No handler runs any more when this
+/// returns.
 pub(crate) async fn serve(
     connections: Connections,
+    clients: Clients,
     router: Router,
     told: oneshot::Receiver<BoxFuture<()>>,
     says: SaysThatItEnded,
 ) -> HttpEnd {
     let mut open = JoinSet::new();
-    let end = serve_into(&mut open, connections, router, told).await;
+    let end = serve_into(&mut open, connections, clients, router, told).await;
     // Before the wait: a handler that nobody can interrupt must not hold up the stop.
     drop(says);
     // No handler may run when this server is over: what it uses is closed next.
@@ -63,10 +66,11 @@ pub(crate) async fn serve(
     end.unwrap_or(HttpEnd::Broken)
 }
 
-/// Fails if a handler panics.
+/// Fails if a handler panics that may not.
 async fn serve_into(
     open: &mut JoinSet<()>,
     mut connections: Connections,
+    clients: Clients,
     router: Router,
     mut told: oneshot::Receiver<BoxFuture<()>>,
 ) -> Result<HttpEnd, JoinError> {
@@ -76,7 +80,7 @@ async fn serve_into(
             biased;
             // It fails if the program is gone. Then there is no time left.
             until = &mut told => break until.unwrap_or_else(|_| Box::pin(std::future::ready(()))),
-            Some(ended) = open.join_next() => ended?,
+            Some(ended) = open.join_next() => clients.take(ended)?,
             (stream, _) = connections.next() => {
                 open.spawn(serve_one(stream, router.clone(), stop.subscribe()));
             }
@@ -86,7 +90,7 @@ async fn serve_into(
     stop.send_replace(true);
     let the_rest = async {
         while let Some(ended) = open.join_next().await {
-            ended?;
+            clients.take(ended)?;
         }
         Ok(HttpEnd::Closed)
     };
@@ -94,6 +98,20 @@ async fn serve_into(
         biased;
         end = the_rest => end,
         () = until => Ok(HttpEnd::Cut),
+    }
+}
+
+impl Clients {
+    /// A page about the program's work should never panic, so the program does not hide that. But
+    /// where the requests are the work, one of them must not end the others.
+    fn take(self, ended: Result<(), JoinError>) -> Result<(), JoinError> {
+        match (self, ended) {
+            (Self::AreTheWork, Err(panic)) => {
+                tracing::error!(%panic, "a request got no answer, because its handler panicked");
+                Ok(())
+            }
+            (_, ended) => ended,
+        }
     }
 }
 
@@ -284,7 +302,8 @@ mod tests {
         let stop = Stop::new(Times::new(SECOND, SECOND));
         let says = SaysThatItEnded::new(&stop, Reason::HttpEnded);
         let connections = Connections::new("http", listener);
-        tokio::spawn(serve(connections, Router::new(), told, says));
+        let clients = Clients::AfterTheWork;
+        tokio::spawn(serve(connections, clients, Router::new(), told, says));
         let mut client = TcpStream::connect(address).await.unwrap();
         let (rest, took) = until_it_is_closed(&mut client).await;
         assert_eq!(rest, "");

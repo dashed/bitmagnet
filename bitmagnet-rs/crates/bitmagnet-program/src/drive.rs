@@ -560,14 +560,20 @@ impl Frame {
                 assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
                 true
             }
-            "http_breaks" => {
+            "a_handler_panics" => {
                 if self.http() != json!("Open") {
                     return false;
                 }
-                self.http_broke = true;
-                self.since.get_or_insert(now);
-                self.panics = self.request("/panic");
-                self.panics.is_some()
+                let mut panics = self.request("/panic").expect("it is open");
+                if self.setup.clients_are_the_work {
+                    let answer = self.answer(&mut panics);
+                    assert_eq!(answer.as_deref(), Some(""), "its connection is closed");
+                } else {
+                    self.http_broke = true;
+                    self.since.get_or_insert(now);
+                    self.panics = Some(panics);
+                }
+                true
             }
             "closer_ends" => {
                 let running = self

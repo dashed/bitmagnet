@@ -62,7 +62,8 @@ pub(crate) enum WorkEnd {
 
 impl Report {
     /// Whether a signal stopped the program, and nothing was lost or left behind. A client that
-    /// does not end its request does not count: it is not in the program's hands.
+    /// asks how the work is and does not end its request does not count: it is not in the program's
+    /// hands.
     pub(crate) fn is_clean(&self) -> bool {
         matches!(self.reason, Reason::Signal(_))
             && matches!(self.work, WorkEnd::NeverBegan | WorkEnd::Ended(Ok(())))
@@ -166,8 +167,8 @@ async fn run_work(
     let (tell_http, told) = oneshot::channel();
     tracing::info!("{name} started");
     let says = SaysThatItEnded::new(stop, Reason::HttpEnded);
-    let mut http = Task::spawn(serve(connections, work.http, told, says));
     let (clients, judge) = (work.clients, work.judge);
+    let mut http = Task::spawn(serve(connections, clients, work.http, told, says));
     let mut work = (work.begin)(stop.clone());
 
     let in_time = work.ends_before(stop.time_to_drop()).await;
@@ -196,6 +197,10 @@ async fn run_work(
     );
     // If the server itself has panicked, nobody has waited for its handlers.
     let http = http.and_then(Result::ok).unwrap_or(HttpEnd::StillThere);
+    let work = match (clients, http) {
+        (Clients::AreTheWork, HttpEnd::Cut) => WorkEnd::Dropped,
+        _ => work,
+    };
     (work, http, judge)
 }
 
