@@ -113,7 +113,8 @@ pub fn to_search_params(
     Ok(params)
 }
 
-/// What makes a torrent one of an offered category.
+/// What makes a torrent one of an offered category. Each has a condition of its own, as an empty `and`
+/// is true for every torrent.
 fn category_criteria(function: &str, category_id: i32) -> Criteria {
     let mut criteria = Vec::new();
 
@@ -228,13 +229,15 @@ mod tests {
         TorznabSearchParams, Video3D, VideoResolution,
     };
 
-    use super::{content_type_or_null, identifier_content_type, to_search_params};
+    use super::{
+        category_criteria, content_type_or_null, identifier_content_type, to_search_params,
+    };
     use crate::categories::{
-        CATEGORY_AUDIO, CATEGORY_AUDIO_AUDIOBOOK, CATEGORY_BOOKS, CATEGORY_BOOKS_COMICS,
-        CATEGORY_BOOKS_EBOOK, CATEGORY_MOVIES, CATEGORY_MOVIES_3D, CATEGORY_MOVIES_HD,
-        CATEGORY_MOVIES_SD, CATEGORY_MOVIES_UHD, CATEGORY_OTHER, CATEGORY_PC, CATEGORY_PC_GAMES,
-        CATEGORY_TV, CATEGORY_TV_HD, CATEGORY_TV_SD, CATEGORY_TV_UHD, CATEGORY_XXX,
-        CATEGORY_XXX_OTHER,
+        top_level_categories, CATEGORY_AUDIO, CATEGORY_AUDIO_AUDIOBOOK, CATEGORY_BOOKS,
+        CATEGORY_BOOKS_COMICS, CATEGORY_BOOKS_EBOOK, CATEGORY_MOVIES, CATEGORY_MOVIES_3D,
+        CATEGORY_MOVIES_HD, CATEGORY_MOVIES_SD, CATEGORY_MOVIES_UHD, CATEGORY_OTHER, CATEGORY_PC,
+        CATEGORY_PC_GAMES, CATEGORY_TV, CATEGORY_TV_HD, CATEGORY_TV_SD, CATEGORY_TV_UHD,
+        CATEGORY_XXX, CATEGORY_XXX_OTHER,
     };
     use crate::config::Profile;
     use crate::request::TorznabRequest;
@@ -507,6 +510,19 @@ mod tests {
             let expected = Criteria::and([Criteria::or([Criteria::and(leaves)])]);
 
             assert_eq!(actual.filter, Some(expected), "category {category_id}");
+        }
+    }
+
+    #[test]
+    fn every_category_has_a_condition() {
+        for function in ["search", "movie", "tvsearch", "music", "book"] {
+            for category in top_level_categories() {
+                let below = category.subcat.iter().map(|subcategory| subcategory.id);
+                for id in std::iter::once(category.id).chain(below) {
+                    let criteria = category_criteria(function, id);
+                    assert_ne!(criteria, Criteria::and([]), "t={function}&cat={id}");
+                }
+            }
         }
     }
 
