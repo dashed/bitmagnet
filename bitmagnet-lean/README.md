@@ -4,7 +4,9 @@
 ([#101](https://github.com/dashed/bitmagnet/issues/101)). Spock and Everystate check every case of a small
 size, and these hold for every size.
 
-A proof is about a definition in Lean, not about the code. So the definitions also run as programs, and a
+A proof here is about a definition in Lean, not about the code. (For the crate `bitmagnet-batch-plan`,
+[`bitmagnet-proofs`](../bitmagnet-proofs/README.md#the-batch-planner) proves that the code does what the definition
+does.) So the definitions also run as programs, and a
 test compares them with the real code. The proof says what the definition does, and the test says that the
 code does the same on the inputs that it tried. Where nothing compares the two, it says so below.
 
