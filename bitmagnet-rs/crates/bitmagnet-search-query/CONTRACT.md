@@ -275,7 +275,7 @@ pub enum OrderDirection { Ascending, Descending }
 // query.rs — the entry point + execution
 pub fn build_query(params: &TorznabSearchParams) -> Result<SearchQuery, SearchQueryError>;
 pub struct SearchQuery { /* sql(): &str ; binds(): &[Bind] */ }
-pub enum Bind { Bytea(Vec<u8>), Text(String), Tsquery(String) }
+pub enum Bind { Bytea(Vec<u8>), Text(String), Tsquery(Tsquery) }
 impl SearchQuery {
     pub async fn fetch_info_hashes(&self, pool: &PgPool) -> Result<Vec<InfoHash>>; // Q3 parity output
     pub async fn fetch(&self, pool: &PgPool) -> Result<Vec<SearchResultItem>>;     // rows for XML
@@ -309,6 +309,12 @@ binds it as `torrent_contents.tsv @@ $<n>::tsquery`. Grammar:
 - `&`/`|`/`.` operators → `&`/`|`/`<->`; `!` → negation; `*` → `:*` prefix on the
   preceding lexeme; `"quoted"` → words joined `<->`; `()` → grouped recursively;
 - default operator between adjacent terms is `&`.
+
+A text without a word, such as `*`, asks for nothing: Go leaves the predicate out,
+and the search finds what it finds without `q`. PostgreSQL finds nothing for an
+empty `tsquery`, so `Bind::Tsquery` holds a `bitmagnet_fts::Tsquery`, which has at
+least one word. `ORDER BY` still depends on `q` itself: Go sorts by relevance, which
+is `0` for every row, and then by the id.
 
 Q2 **ports this tokenizer faithfully** — divergence changes the `@@` match set and
 fails parity end-to-end (the fixture input carries the raw `q`, both sides
