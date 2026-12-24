@@ -86,11 +86,13 @@ impl RoutingTree {
     #[must_use]
     pub fn closest(&self, id: Id20, limit: usize) -> Vec<Id20> {
         let target = xor(id, self.origin);
-        self.root
-            .closest_to_subpath(target, 0, limit)
-            .into_iter()
-            .map(|distance| xor(distance, self.origin))
-            .collect()
+        let mut found = self.root.closest_to_subpath(target, 0, limit);
+        let mut index = 0;
+        while index < found.len() {
+            found[index] = xor(found[index], self.origin);
+            index += 1;
+        }
+        found
     }
 
     #[cfg(test)]
@@ -256,7 +258,8 @@ impl TrieNode {
                 let next_depth = (depth + 1).min(ROUTING_ID_BITS);
                 let mut result = children[branch].closest_to_subpath(path, next_depth, limit);
                 if result.len() < limit {
-                    result.extend(children[1 - branch].closest_without_path(limit - result.len()));
+                    let more = children[1 - branch].closest_without_path(limit - result.len());
+                    result.extend_from_slice(&more);
                 }
                 result
             }
@@ -273,7 +276,8 @@ impl TrieNode {
             Self::Branch { children, .. } => {
                 let mut result = children[0].closest_without_path(limit);
                 if result.len() < limit {
-                    result.extend(children[1].closest_without_path(limit - result.len()));
+                    let more = children[1].closest_without_path(limit - result.len());
+                    result.extend_from_slice(&more);
                 }
                 result
             }
@@ -304,14 +308,8 @@ impl TrieNode {
 }
 
 fn xor(left: Id20, right: Id20) -> Id20 {
-    let mut result = [0_u8; 20];
-    for (output, (left, right)) in result
-        .iter_mut()
-        .zip(left.as_bytes().iter().zip(right.as_bytes()))
-    {
-        *output = left ^ right;
-    }
-    Id20::from_slice(&result).expect("XOR preserves the 20-byte ID width")
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    Id20::from(std::array::from_fn(|index| left[index] ^ right[index]))
 }
 
 fn bit(id: Id20, index: usize) -> bool {
@@ -319,15 +317,12 @@ fn bit(id: Id20, index: usize) -> bool {
 }
 
 fn leading_zeros(id: Id20) -> usize {
-    id.as_bytes()
-        .iter()
-        .map(|byte| byte.leading_zeros() as usize)
-        .take_while(|zeros| *zeros == 8)
-        .sum::<usize>()
-        + id.as_bytes()
-            .iter()
-            .find(|byte| **byte != 0)
-            .map_or(0, |byte| byte.leading_zeros() as usize)
+    for index in 0..ROUTING_ID_BITS {
+        if bit(id, index) {
+            return index;
+        }
+    }
+    ROUTING_ID_BITS
 }
 
 #[cfg(test)]
