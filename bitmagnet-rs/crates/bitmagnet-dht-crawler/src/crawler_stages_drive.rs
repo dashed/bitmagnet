@@ -1198,7 +1198,7 @@ fn a_stop_with_full_queues_and_a_slow_database_ends_in_time() {
     let mut seconds = 0;
     loop {
         // The clock moves on when no stage has anything left to do.
-        let a_second = tokio::time::sleep(Duration::from_secs(1));
+        let a_second = async { tokio::time::sleep(Duration::from_secs(1)).await };
         crawler.runtime.block_on(a_second);
         if crawler.supervisor.as_ref().unwrap().is_finished() {
             break;
