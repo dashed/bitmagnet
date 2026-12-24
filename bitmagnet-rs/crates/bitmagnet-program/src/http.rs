@@ -1,16 +1,25 @@
 //! The HTTP server of a program.
 
 use std::io;
+use std::time::Duration;
 
 use axum::Router;
 use bitmagnet_common::accept::Connections;
 use hyper::server::conn::http1::Builder;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
+
+/// A client has this long for the head of a request, and a connection may stay idle for as long
+/// between two requests. Then it is closed without a byte. hyper has one limit for both.
+///
+/// So no client can keep a connection by sending nothing, or its head byte by byte. A scraper finds
+/// its idle connection closed and opens another. That goes wrong only if it asks at the moment of
+/// the closing, so this is no interval that people choose for a scraper, such as 5 or 10 seconds.
+const HEAD_WITHIN: Duration = Duration::from_secs(8);
 
 /// How the server ended after it was told to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,8 +79,11 @@ async fn serve_into(
 }
 
 async fn serve_one(stream: TcpStream, router: Router, mut stop: watch::Receiver<bool>) {
-    let connection =
-        Builder::new().serve_connection(TokioIo::new(stream), TowerToHyperService::new(router));
+    let connection = Builder::new()
+        // Without a timer hyper has no limit at all, and says nothing.
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEAD_WITHIN)
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router));
     tokio::pin!(connection);
     let told = async {
         // It fails if the server is gone, and then this has to end too.
@@ -87,5 +99,122 @@ async fn serve_one(stream: TcpStream, router: Router, mut stop: watch::Receiver<
     };
     if let Err(error) = result.map_err(io::Error::other) {
         tracing::trace!(%error, "an HTTP connection ended with an error");
+    }
+}
+
+/// Real sockets, and a clock that goes on only while everybody waits.
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::time::{sleep, timeout};
+
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: program\r\n\r\n";
+
+    /// It serves until the sender is dropped.
+    async fn server() -> (SocketAddr, oneshot::Sender<Instant>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let slow = || async {
+            sleep(3 * HEAD_WITHIN).await;
+            "well"
+        };
+        let router = Router::new()
+            .route("/", get(|| async { "well" }))
+            .route("/slow", get(slow));
+        let (tell, told) = oneshot::channel();
+        tokio::spawn(serve(Connections::new("http", listener), router, told));
+        (address, tell)
+    }
+
+    /// What comes until the server closes the connection, and how long that takes.
+    async fn until_it_is_closed(client: &mut TcpStream) -> (String, Duration) {
+        let began = Instant::now();
+        let mut rest = String::new();
+        timeout(100 * HEAD_WITHIN, client.read_to_string(&mut rest))
+            .await
+            .expect("the server closes it")
+            .expect("without an error");
+        (rest, began.elapsed())
+    }
+
+    fn is_the_limit(took: Duration) -> bool {
+        (HEAD_WITHIN..HEAD_WITHIN + SECOND).contains(&took)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_end_its_head_is_let_go() {
+        let (address, _serves) = server().await;
+        for begins in ["", "GET / HTTP/1.1\r\nhost: pro"] {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.write_all(begins.as_bytes()).await.unwrap();
+            let (rest, took) = until_it_is_closed(&mut client).await;
+            assert_eq!(rest, "", "after {begins:?}");
+            assert!(is_the_limit(took), "{took:?} after {begins:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_head_that_comes_byte_by_byte_gets_no_more_time() {
+        let (address, _serves) = server().await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let began = Instant::now();
+        while client.write_all(b"G").await.is_ok() {
+            assert!(began.elapsed() < 100 * HEAD_WITHIN, "it is still open");
+            sleep(SECOND).await;
+        }
+        // The first byte after the closing is still sent. Only the next one fails.
+        assert!(began.elapsed() <= HEAD_WITHIN + 3 * SECOND);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_may_take_longer_than_the_head() {
+        let (address, _serves) = server().await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let request = b"GET /slow HTTP/1.1\r\nhost: program\r\nconnection: close\r\n\r\n";
+        client.write_all(request).await.unwrap();
+        let (answer, took) = until_it_is_closed(&mut client).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert!(answer.ends_with("\r\n\r\nwell"), "{answer}");
+        assert!(took >= 3 * HEAD_WITHIN, "{took:?}");
+    }
+
+    /// Each request starts the time again. An idle connection ends without an error.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_connection_is_kept_for_the_same_time() {
+        let (address, _serves) = server().await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        for _ in 0..5 {
+            client.write_all(REQUEST).await.unwrap();
+            let mut answer = Vec::new();
+            while !answer.ends_with(b"\r\n\r\nwell") {
+                assert_ne!(client.read_buf(&mut answer).await.unwrap(), 0);
+            }
+            sleep(HEAD_WITHIN - SECOND).await;
+        }
+        let (rest, took) = until_it_is_closed(&mut client).await;
+        assert_eq!(rest, "");
+        assert!(took <= 2 * SECOND, "{took:?}");
+    }
+
+    /// The client keeps its connections open for the next request, as Prometheus does.
+    #[tokio::test(start_paused = true)]
+    async fn a_scraper_sees_no_error_at_any_usual_interval() {
+        let (address, _serves) = server().await;
+        let scraper = reqwest::Client::builder().no_proxy().build().unwrap();
+        for seconds in [1, 5, 10, 15, 30, 60, 120] {
+            for _ in 0..5 {
+                let answer = scraper.get(format!("http://{address}/")).send().await;
+                let answer = answer.unwrap_or_else(|error| panic!("every {seconds} s: {error:?}"));
+                assert_eq!(answer.text().await.unwrap(), "well");
+                sleep(seconds * SECOND).await;
+            }
+        }
     }
 }
