@@ -34,7 +34,7 @@ pub struct Manifest {
 
 impl Manifest {
     /// Build and validate a manifest value.
-    pub fn new(mver: u64, base: BaseEntry, segments: Vec<SegmentEntry>) -> Result<Self> {
+    pub(crate) fn new(mver: u64, base: BaseEntry, segments: Vec<SegmentEntry>) -> Result<Self> {
         let m = Self {
             mver,
             base,
@@ -45,7 +45,7 @@ impl Manifest {
     }
 
     /// Parse the exact v1 text format.
-    pub fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
         let mut lines = text.lines();
         match lines.next() {
             Some(HEADER) => {}
@@ -68,7 +68,7 @@ impl Manifest {
     }
 
     /// Serialize in the spec's line-oriented format.
-    pub fn serialize(&self) -> String {
+    pub(crate) fn serialize(&self) -> String {
         let mut out = String::new();
         out.push_str(HEADER);
         out.push('\n');
@@ -88,7 +88,7 @@ impl Manifest {
 
     /// Check the tiling and version invariants that make the manifest safe to
     /// use as the segment liveness source.
-    pub fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let mut expected_from = self.base.cut;
         let mut prev_version = self.base.version;
         for (idx, s) in self.segments.iter().enumerate() {
@@ -120,7 +120,7 @@ impl Manifest {
     }
 
     /// Last sealed cut point: base cut when there are no segments.
-    pub fn cut(&self) -> i64 {
+    pub(crate) fn cut(&self) -> i64 {
         self.segments.last().map(|s| s.to).unwrap_or(self.base.cut)
     }
 }

@@ -61,24 +61,19 @@ fn rollup_props() -> Result<WriterProperties> {
 
 /// Per-extension global rollup (held in memory, written once).
 #[derive(Debug, Default)]
-pub struct AggExt {
+pub(crate) struct AggExt {
     /// Key `None` = files with no path-derived extension.
     map: HashMap<Option<String>, Agg>,
 }
 
 impl AggExt {
     /// Fold one file's `(extension, size)` in.
-    pub fn add_file(&mut self, ext: &Option<String>, size: u64) {
+    pub(crate) fn add_file(&mut self, ext: &Option<String>, size: u64) {
         self.map.entry(ext.clone()).or_default().add(size);
     }
 
-    /// Number of distinct extensions (incl. the NULL bucket if present).
-    pub fn distinct_extensions(&self) -> usize {
-        self.map.len()
-    }
-
     /// Write the rollup to `out` (extension-sorted for stable output).
-    pub fn write(&self, out: &Path) -> Result<u64> {
+    pub(crate) fn write(&self, out: &Path) -> Result<u64> {
         let file = File::create(out).with_context(|| format!("creating {}", out.display()))?;
         let schema = agg_ext_schema();
         let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(rollup_props()?))?;
@@ -114,7 +109,7 @@ impl AggExt {
 }
 
 /// Per-`(info_hash, extension)` rollup, streamed one torrent at a time.
-pub struct AggTorrentExt {
+pub(crate) struct AggTorrentExt {
     writer: ArrowWriter<File>,
     info_hash: StringBuilder,
     extension: StringBuilder,
@@ -129,7 +124,7 @@ const ROLLUP_BATCH_ROWS: usize = 200_000;
 
 impl AggTorrentExt {
     /// Create the streaming rollup writer at `out`.
-    pub fn create(out: &Path) -> Result<Self> {
+    pub(crate) fn create(out: &Path) -> Result<Self> {
         let file = File::create(out).with_context(|| format!("creating {}", out.display()))?;
         let writer = ArrowWriter::try_new(file, agg_torrent_ext_schema(), Some(rollup_props()?))?;
         Ok(Self {
@@ -146,7 +141,7 @@ impl AggTorrentExt {
 
     /// Aggregate one torrent's files by extension and append the resulting rows.
     /// `info_hash_hex` keys all rows; an empty `rows` writes nothing.
-    pub fn push_torrent(&mut self, info_hash_hex: &str, rows: &[FileRow]) -> Result<()> {
+    pub(crate) fn push_torrent(&mut self, info_hash_hex: &str, rows: &[FileRow]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -194,7 +189,7 @@ impl AggTorrentExt {
     }
 
     /// Flush and close, returning rows written.
-    pub fn finish(mut self) -> Result<u64> {
+    pub(crate) fn finish(mut self) -> Result<u64> {
         self.flush()?;
         self.writer.close()?;
         Ok(self.rows_written)
@@ -222,7 +217,7 @@ mod tests {
         a.add_file(&Some("mkv".to_owned()), 10);
         a.add_file(&Some("mkv".to_owned()), 30);
         a.add_file(&None, 5);
-        assert_eq!(a.distinct_extensions(), 2);
+        assert_eq!(a.map.len(), 2);
         let mkv = a.map[&Some("mkv".to_owned())];
         assert_eq!(mkv.file_count, 2);
         assert_eq!(mkv.total_size, 40);

@@ -403,7 +403,7 @@ mod tests {
     use crate::sql::{LayerPaths, LayerSet};
     use bitmagnet_model::BlobFile;
     use bitmagnet_parquet::export::Sinks;
-    use bitmagnet_parquet::fact::SortMode;
+    use bitmagnet_parquet::SortMode;
     use bitmagnet_parquet::generation::{Kind, Layout};
     use bitmagnet_parquet::publish::Change;
     use std::path::Path;

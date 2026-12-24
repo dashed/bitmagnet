@@ -124,7 +124,7 @@ impl GenerationManager {
 pub(crate) mod tests {
     use super::*;
     use bitmagnet_parquet::export::Sinks;
-    use bitmagnet_parquet::fact::SortMode;
+    use bitmagnet_parquet::SortMode;
     use bitmagnet_parquet::generation::{Damaged, Kind};
     use bitmagnet_parquet::publish::{Change, Finished};
 

@@ -28,7 +28,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
 /// Schema of a tombstone file: one `info_hash` column (40-char hex).
-pub fn tombstone_schema() -> Arc<Schema> {
+pub(crate) fn tombstone_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![Field::new(
         "info_hash",
         DataType::Utf8,
@@ -38,7 +38,7 @@ pub fn tombstone_schema() -> Arc<Schema> {
 
 /// Writes the tombstone key set. De-duplicates within the run so a hash that is
 /// both re-crawled and (later) appears in the deleted list is written once.
-pub struct TombstoneWriter {
+pub(crate) struct TombstoneWriter {
     writer: ArrowWriter<File>,
     builder: StringBuilder,
     seen: std::collections::HashSet<String>,
@@ -49,7 +49,7 @@ pub struct TombstoneWriter {
 const TOMBSTONE_BATCH_ROWS: usize = 100_000;
 
 impl TombstoneWriter {
-    pub fn create(out: &Path) -> Result<Self> {
+    pub(crate) fn create(out: &Path) -> Result<Self> {
         let file = File::create(out).with_context(|| format!("creating {}", out.display()))?;
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
@@ -65,7 +65,7 @@ impl TombstoneWriter {
     }
 
     /// Record a changed/deleted info hash (idempotent within the run).
-    pub fn add(&mut self, info_hash_hex: &str) -> Result<()> {
+    pub(crate) fn add(&mut self, info_hash_hex: &str) -> Result<()> {
         if !self.seen.insert(info_hash_hex.to_owned()) {
             return Ok(());
         }
@@ -89,16 +89,7 @@ impl TombstoneWriter {
         Ok(())
     }
 
-    /// Number of distinct tombstoned hashes so far.
-    pub fn len(&self) -> u64 {
-        self.rows_written
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rows_written == 0
-    }
-
-    pub fn finish(mut self) -> Result<u64> {
+    pub(crate) fn finish(mut self) -> Result<u64> {
         self.flush()?;
         self.writer.close()?;
         Ok(self.rows_written)
@@ -118,7 +109,6 @@ mod tests {
         w.add("aa").unwrap();
         w.add("bb").unwrap();
         w.add("aa").unwrap(); // dup (re-crawled then also deleted) -> once
-        assert_eq!(w.len(), 2);
         let n = w.finish().unwrap();
         assert_eq!(n, 2);
         assert!(p.exists());

@@ -31,7 +31,7 @@ use crate::decode::FileRow;
 use crate::schema::fact_schema;
 
 /// Rows per Parquet row group. ARCH-C found 1 M the best pruning granularity.
-pub const ROW_GROUP_ROWS: usize = 1_000_000;
+pub(crate) const ROW_GROUP_ROWS: usize = 1_000_000;
 /// Rows accumulated in Arrow builders before a `RecordBatch` is flushed to the
 /// writer (independent of the row-group size, which the writer enforces).
 const BATCH_ROWS: usize = 200_000;
@@ -70,12 +70,12 @@ fn sort_key(r: &FileRow) -> (bool, &str, u64) {
 }
 
 /// Sort a row vector by `(extension, size)` in place (NULL extensions last).
-pub fn sort_rows(rows: &mut [FileRow]) {
+pub(crate) fn sort_rows(rows: &mut [FileRow]) {
     rows.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
 }
 
 /// Writes [`FileRow`]s to a fact Parquet file.
-pub struct FactWriter {
+pub(crate) struct FactWriter {
     writer: ArrowWriter<File>,
     mode: SortMode,
     /// Buffer for [`SortMode::InMemory`].
@@ -93,7 +93,7 @@ pub struct FactWriter {
 
 impl FactWriter {
     /// Create a fact writer at `out`.
-    pub fn create(out: &Path, mode: SortMode) -> Result<Self> {
+    pub(crate) fn create(out: &Path, mode: SortMode) -> Result<Self> {
         let file = File::create(out).with_context(|| format!("creating {}", out.display()))?;
         let writer = ArrowWriter::try_new(file, fact_schema(), Some(writer_props()?))?;
         Ok(Self {
@@ -112,7 +112,7 @@ impl FactWriter {
     }
 
     /// Append one file row.
-    pub fn push(&mut self, row: FileRow) -> Result<()> {
+    pub(crate) fn push(&mut self, row: FileRow) -> Result<()> {
         match self.mode {
             SortMode::None | SortMode::External => self.append_now(&row)?,
             SortMode::InMemory => self.buffer.push(row),
@@ -121,7 +121,7 @@ impl FactWriter {
     }
 
     /// Append every file of one torrent.
-    pub fn push_rows(&mut self, rows: Vec<FileRow>) -> Result<()> {
+    pub(crate) fn push_rows(&mut self, rows: Vec<FileRow>) -> Result<()> {
         for r in rows {
             self.push(r)?;
         }
@@ -166,7 +166,7 @@ impl FactWriter {
 
     /// Flush buffered rows (sorting first in [`SortMode::InMemory`]) and close
     /// the Parquet file. Returns the total rows written.
-    pub fn finish(mut self) -> Result<u64> {
+    pub(crate) fn finish(mut self) -> Result<u64> {
         if self.mode == SortMode::InMemory {
             let mut buffer = std::mem::take(&mut self.buffer);
             sort_rows(&mut buffer);

@@ -20,10 +20,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bitmagnet_common::serve::wait_for_shutdown_signal;
 use bitmagnet_parquet::export;
-use bitmagnet_parquet::fact::SortMode;
 use bitmagnet_parquet::generation::Layout;
 use bitmagnet_parquet::publish::Keep;
 use bitmagnet_parquet::seal::{self, SealOutcome};
+use bitmagnet_parquet::SortMode;
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::{error, info};
 
@@ -476,7 +476,7 @@ async fn main() -> Result<()> {
                 .map(|h| h.parse())
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("--after must be 40-char info_hash hex: {e}"))?;
-            let opts = bitmagnet_parquet::VerifyOpts {
+            let opts = bitmagnet_parquet::verify::VerifyOpts {
                 sample_size: match mode {
                     VerifyMode::Full => None,
                     VerifyMode::Sample => Some(sample_size),
