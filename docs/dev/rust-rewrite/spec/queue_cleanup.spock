@@ -2,9 +2,9 @@
 // Rust.
 //
 // Code: runGarbageCollection (internal/queue/server/server.go) and, for Rust, cleanup.rs
-// (bitmagnet-queue) with queue_delete_overdue_jobs() (migration 00038). Go's cleaner runs as long as
-// its queue server does, whatever queues that has. `cleanup` is what both do. The `before_` models are
-// how the two differed from that before #33.
+// (bitmagnet-queue) with queue_delete_overdue_jobs(). Go's cleaner runs as long as its queue server
+// does, whatever queues that has. `cleanup` is what both do. The `before_` models are how the two
+// differed from that before #33.
 //
 // When the program that owns the cleanup gets to a sweep is in cleanup_owner.spock.
 //

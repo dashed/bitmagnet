@@ -76,7 +76,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
-| The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, migration 38 | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
+| The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
@@ -426,10 +426,12 @@ everything before the next poll, or try again at once after an error.
 `drive-queue-cleanup.sh` has both real cleaners take the steps that `spock test` picks, on one
 PostgreSQL. Go's runs in the driver, and Rust's in a process of its own, as a step of the shared loop
 with the batch worker's queue. `cleaners` gives that worker no job, and `cleaners_beside_jobs` always
-one. The driver sets the clock that both ask, and nothing else in them is changed. It holds a sweep in
-the middle of its statement, cancels one, cuts a connection once PostgreSQL has committed, and kills
-either side. After every step it reads the jobs, their locks and the committed sweeps from PostgreSQL,
-and from each cleaner the metric that it shows.
+one. The Rust process has the rights of the batch worker and no others
+(`testdata/roles/process_torrent_batch.sql`): it calls functions, and reaches no table. The driver sets
+the clock that both ask, and nothing else in them is changed. It holds a sweep in the middle of its
+statement, cancels one, cuts a connection once PostgreSQL has committed, and kills either side. After
+every step it reads the jobs, their locks and the committed sweeps from PostgreSQL, and from each
+cleaner the metric that it shows.
 
 ```sh
 POSTGRES_DSN=postgres://... spock test docs/dev/rust-rewrite/spec/queue_cleanup.spock

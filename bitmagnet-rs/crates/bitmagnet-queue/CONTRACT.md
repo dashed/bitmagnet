@@ -247,8 +247,9 @@ loses nothing here: the job is either waiting, and stays, or finished. Finished 
 queue's pages and metrics, and by `bitmagnet-writeset-replay`, which can go back as far as they are
 kept.
 
-**Who may.** Rust's rule is in `public.queue_delete_overdue_jobs()` (migration 00038), which takes no
-arguments and deletes at most 1,000 jobs. So the worker's role needs `EXECUTE` on it, and no `DELETE`.
+**Who may.** Rust's rule is in `public.queue_delete_overdue_jobs()`, which takes no arguments and
+deletes at most 1,000 jobs. So the worker's role needs `EXECUTE` on it, and no `DELETE`. The tests run
+it with the rights in `testdata/roles/process_torrent_batch.sql`.
 
 **When.** A sweep starts with the worker, and then ten minutes after the last one has ended. It deletes
 batch after batch, each in a transaction of its own, until one is not full. Between two batches the
@@ -287,12 +288,12 @@ Go stays the cleaner until a Rust worker is deployed that has the setting on. **
 running, nobody cleans up.** Two cleaners at once do no harm, as each leaves what the other has. So
 turn the next one on first, and the last one off once the next one has swept:
 
-1. Apply migration 00038, and give the worker's role `EXECUTE` on the function.
+1. Apply the migration `queue_delete_overdue_jobs`, and give the worker's role `EXECUTE` on the function.
 2. Start the worker with the setting on. Go still cleans up.
 3. Wait until the worker's `last_success` is over 0 and has moved on once more, ten minutes later. An
    image without this setting never gets there. **If `failures_total` went up meanwhile, leave Go's on**,
-   above all with `timed_out`: Go's cleaner has no time limit, and gets through a table that is too large
-   for Rust's.
+   above all with `timed_out`: a batch of Go's may take a minute, so it gets through a larger table than
+   Rust's does with the default grace.
 4. Turn Go's queue server off. It has no setting for the cleanup alone, so its queues must have moved
    before.
 
