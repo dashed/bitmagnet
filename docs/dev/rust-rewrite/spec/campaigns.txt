@@ -530,8 +530,11 @@ test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it    
 
 [drive-pg]
 
+generated crawler_histories       passed 400 tests
 generated index_follow_histories  passed 80 tests
 generated index_follow_loop       passed 60 tests
+
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 
 test importer.test::TestGroupsAreSaved                                                ok
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok

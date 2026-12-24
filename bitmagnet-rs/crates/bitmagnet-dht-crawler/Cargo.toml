@@ -25,6 +25,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
+ephyra = "=0.0.1"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

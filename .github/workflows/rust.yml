@@ -1000,6 +1000,11 @@ jobs:
           go test -tags integration -count=1 ./internal/queue ./internal/queue/server \
             ./internal/processor/batch/queue ./internal/dhtcrawler
           docs/dev/rust-rewrite/spec/campaigns.py drivers
+      # Needs no database, and the drivers have built its binary already.
+      - name: Run generated histories of the crawler, and check each against its Spock model
+        run: |
+          cargo test -p bitmagnet-dht-crawler --lib -- --nocapture \
+            --exact pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model
       # follow_pg empties its database, runs the real backfills, and asks everystate
       # whether the model allows each run of the loop.
       - name: Run the search index followers on PostgreSQL

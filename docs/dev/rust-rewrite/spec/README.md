@@ -105,6 +105,8 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
+| The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
 A change to any of these files, or to a migration, starts both jobs whole. There is no selection
@@ -1029,8 +1031,16 @@ tests of their own beside the driver, step by step and without the model: the se
 limits, a maintenance that waits for the way back, and a stop with every queue full, at the sizes of the
 real crawler.
 
+Ephyra comes at the same crawler from the other side (`crawler_stages_histories.rs`). It picks a whole
+history first: who gives, lies, vanishes or never says a word, which batches the database saves, refuses,
+or saves without being heard, and when the stop comes. The model then judges what the crawler did. Two
+things are checked without the model: every hash gets through if nobody stops the crawler, and after a
+stop the crawler waits only for the database and counts every hash. A history that fails is shrunk to a
+short one. `histories_find_each_broken_crawler` breaks the crawler in each way that the driver knows.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
+cd bitmagnet-rs && cargo test -p bitmagnet-dht-crawler --lib histories -- --nocapture
 ```
 
 ### The books of one stage
@@ -1205,9 +1215,9 @@ longer needed. The model has two limits to keep in mind:
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
-  the driven runs. A hash comes only once, a batch fails or succeeds as a whole, and no stage panics. The
-  nine tasks of the maintenance are one object there, and so are the routing table and the blocking
-  filter, which never fail.
+  the driven runs, or seven in the generated histories. A hash comes only once, a batch fails or
+  succeeds as a whole, and no stage panics. The nine tasks of the maintenance are one object there, and
+  so are the routing table and the blocking filter, which never fail.
 - `stage_ledger.spock` has integers without a largest value, and the code has 64 bits. It assumes fewer
   than 2^64 hashes and results, and that a batch goes back to the ledger that it came from. The driven
   runs have two batches and 60 steps.
