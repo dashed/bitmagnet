@@ -319,7 +319,7 @@ impl State {
             worker: Settling,
             read: {},
             touched: {},
-            again: if FAILURES_FIRST { {left} } else { {left, self.failures()} },
+            again: (if FAILURES_FIRST { {left} } else { {left, self.failures()} }) - {{}},
             classified: deleted.classified | (deleted.there(self.was(Plain)) - left),
         }
     }
@@ -350,13 +350,23 @@ impl State {
         }
     }
 
-    action settle(self) -> State {
-        require self.worker == Settling;
-        let settled = Self {
+    fn done(self) -> State {
+        Self {
             ..self,
             jobs: self.jobs.remove(self.claimed),
-        };
-        settled.insert(self.again).release()
+        }
+    }
+
+    action settle(self) -> State {
+        require self.worker == Settling && self.again == {};
+        self.done().release()
+    }
+
+    // The job is done, and in the same transaction new ones take its place: one for the torrents that
+    // it left alone, and one for those that failed. If such a job is active already, that one will do.
+    action settle_and_requeue(self) -> State {
+        require self.worker == Settling && self.again != {};
+        self.done().insert(self.again).release()
     }
 
     // The job stays as it was before the claim, and what it wrote is committed.
@@ -376,6 +386,7 @@ impl State {
             },
             self.write(),
             self.settle(),
+            self.settle_and_requeue(),
         }
     }
 

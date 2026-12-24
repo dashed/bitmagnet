@@ -293,7 +293,7 @@ driver queue_standby::bug_short_lag                               diverges
 driver queue_standby::bug_worker_without_a_lock                   diverges
 
 driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
-driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
+driver same_torrent::known_limit_go_leaves_two_rows                diverges
 driver same_torrent::rust_compares                                diverges
 
 driver stale_results::two_rust_workers                            ok in 30 runs
