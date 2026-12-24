@@ -727,6 +727,33 @@ mod tests {
         drop(UdpSocket::bind(addr).await.expect("shutdown releases UDP"));
     }
 
+    /// The children of the maintenance share queues. The first one that hears the stop ends, and closes
+    /// its end of them. A sibling may see that before it hears the stop itself. Whether that happens
+    /// is chance, so this tries often, and on several threads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_is_clean_in_whatever_order_the_children_hear_it() {
+        for round in 0..400 {
+            let (supervisor, observability) =
+                DhtCrawlerObserveOnlySupervisor::start(offline_config())
+                    .await
+                    .unwrap();
+            let (shutdown, shutdown_rx) = oneshot::channel();
+            let run = tokio::spawn(supervisor.run(async move {
+                let _ = shutdown_rx.await;
+            }));
+            if round % 2 == 0 {
+                wait_for_lifecycle(&observability, DhtCrawlerPipelineObservedLifecycle::Ready)
+                    .await;
+            }
+            shutdown.send(()).unwrap();
+            let exit = timeout(Duration::from_secs(5), run)
+                .await
+                .expect("the stop has a limit")
+                .unwrap();
+            assert!(exit.is_clean_external_shutdown(), "round {round}: {exit:?}");
+        }
+    }
+
     #[tokio::test]
     async fn ready_graph_stays_fail_closed_without_a_success_then_drains_cleanly() {
         let (supervisor, observability) = DhtCrawlerObserveOnlySupervisor::start(offline_config())
