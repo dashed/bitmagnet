@@ -16,6 +16,7 @@ mod blocking_manager_filter;
 mod downstream_composition;
 mod get_peers;
 mod info_hash_triage;
+mod node_query;
 mod observe_info_hash;
 mod observe_only_supervisor;
 mod peer_wire_meta_info_requester;
@@ -34,6 +35,7 @@ mod request_meta_info;
 mod request_meta_info_route;
 mod scrape;
 mod search;
+mod stage;
 
 #[cfg(test)]
 mod composition_parity;

@@ -66,6 +66,10 @@ func (b builder) handle(ctx *gin.Context, i importer.Importer) {
 		importID = strconv.FormatUint(uint64(time.Now().Unix()), 10)
 	}
 
+	// The first counts go out while the client still sends lines. Unless the connection ends with the
+	// answer, Go's server makes it ready for another request, and throws away lines not yet read.
+	ctx.Header("Connection", "close")
+
 	ai := i.New(ctx, importer.Info{
 		ID: importID,
 	})
@@ -143,5 +147,6 @@ func importItems(ctx *gin.Context, ai importer.ActiveImport) (int, error) {
 		}
 	}
 
-	return count, nil
+	// A request that was cut off is no complete import.
+	return count, s.Err()
 }

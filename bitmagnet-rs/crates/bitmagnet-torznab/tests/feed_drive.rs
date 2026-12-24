@@ -351,7 +351,6 @@ struct Drive {
     locks: PgConnection,
     port: u16,
     database: &'static str,
-    /// The table that the role may not read at the moment.
     /// What repairs the database.
     broken: Option<String>,
     request: Option<JoinHandle<Result<Reply>>>,
