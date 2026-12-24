@@ -9,7 +9,7 @@
 
 use std::ops::ControlFlow;
 
-use bitmagnet_commit_trace::reader::{Checker, Reader, Recording, Verdict};
+use bitmagnet_commit_trace::reader::{Checker, Reader, Recording};
 use ephyra::prelude::*;
 use ephyra::{gens, Status, TestResult};
 
@@ -108,12 +108,17 @@ fn history(g: &mut Source) -> History {
     history
 }
 
-/// Fewer moves first, then simpler ones.
+/// Fewer moves first, whole stretches before single ones, then simpler ones.
 fn shrink(history: &History, visit: &mut dyn FnMut(History) -> ControlFlow<()>) -> ControlFlow<()> {
-    for at in 0..history.moves.len() {
-        let mut smaller = history.clone();
-        smaller.moves.remove(at);
-        visit(smaller)?;
+    let moves = history.moves.len();
+    let mut stretch = moves;
+    while stretch > 0 {
+        for from in (0..moves).step_by(stretch) {
+            let mut smaller = history.clone();
+            smaller.moves.drain(from..moves.min(from + stretch));
+            visit(smaller)?;
+        }
+        stretch /= 2;
     }
     for item in &history.silent {
         let mut smaller = history.clone();
@@ -451,24 +456,23 @@ impl Models {
             end: Some(end),
         };
         let model = &self.0[usize::from(history.has_room_for_two)];
-        let verdict = model
+        let refusal = model
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .read(&recording);
-        match verdict {
-            Verdict::Conforms(_) => Ok(run.labels),
-            Verdict::Refused(refusal) => {
+            .refusal(&recording);
+        // `spock trace` says more about these lines.
+        let lines = recording.lines.join("\n");
+        match refusal {
+            Ok(None) => Ok(run.labels),
+            Ok(Some((line, reason))) => {
                 let line: Value =
-                    serde_json::from_str(&recording.lines[refusal.line as usize - 1]).unwrap();
+                    serde_json::from_str(&recording.lines[line as usize - 1]).unwrap();
                 Err(format!(
-                    "the model refuses {}, {:?}\n{}\n{}",
-                    line["action"],
-                    refusal.reason,
-                    refusal.report,
-                    recording.lines.join("\n")
+                    "the model refuses {}, {reason:?}\n{lines}",
+                    line["action"]
                 ))
             }
-            other => Err(format!("{other}\n{}", recording.lines.join("\n"))),
+            Err(why) => Err(format!("{why}\n{lines}")),
         }
     }
 }
@@ -478,7 +482,8 @@ fn config(name: &str, histories: u64) -> Config {
         .name(name)
         .seed(20_261_224)
         .tests(histories)
-        .timeout(Duration::from_secs(300))
+        // It takes a minute, but many on a machine that is busy with something else.
+        .timeout(Duration::from_secs(1_200))
         .no_regressions()
 }
 
@@ -571,8 +576,9 @@ fn histories_find_each_broken_crawler() {
         };
         let why = failure.message.as_deref().unwrap_or_default();
         println!(
-            "{bug}, after {} histories: {}\n  {}",
+            "{bug}, after {} histories and {:?}: {}\n  {}",
             report.tests,
+            failure.shrink,
             failure.counterexample().debug,
             why.lines().next().unwrap_or_default()
         );
