@@ -20,20 +20,21 @@ use bitmagnet_queue::{
     process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
 };
 
+use crate::batch_write::Saved;
 use crate::DhtPersistTorrentRequest;
 
 /// Go's production default retained-file threshold.
-pub const DHT_TORRENT_DEFAULT_SAVE_FILES_THRESHOLD: u64 = 100;
+pub(crate) const DHT_TORRENT_DEFAULT_SAVE_FILES_THRESHOLD: u64 = 100;
 /// Go's exact classifier job payload limit.
 pub const DHT_TORRENT_CLASSIFIER_BATCH_LIMIT: usize = 100;
 /// Go delays classifier jobs by one minute so the first scrape can run.
-pub const DHT_TORRENT_CLASSIFIER_DELAY: Duration = Duration::from_secs(60);
+pub(crate) const DHT_TORRENT_CLASSIFIER_DELAY: Duration = Duration::from_secs(60);
 /// Source key seeded by the production migration.
-pub const DHT_TORRENT_SOURCE: &str = "dht";
+pub(crate) const DHT_TORRENT_SOURCE: &str = "dht";
 
 /// An already-resolved full-v2-to-primary snapshot supplied by a later lookup
 /// adapter. The planner neither queries nor resolves conflicting database rows.
-pub type DhtResolvedExistingV2 = BTreeMap<[u8; 32], Id20>;
+pub(crate) type DhtResolvedExistingV2 = BTreeMap<[u8; 32], Id20>;
 
 /// Pure torrent-projection policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,20 +54,19 @@ impl Default for DhtTorrentPlanConfig {
 
 /// Reusable, effect-free planner configured with one projection policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DhtTorrentPlanner {
+pub(crate) struct DhtTorrentPlanner {
     config: DhtTorrentPlanConfig,
 }
 
 impl DhtTorrentPlanner {
     /// Construct a planner. This performs no lookup or other external effect.
     #[must_use]
-    pub const fn new(config: DhtTorrentPlanConfig) -> Self {
+    pub(crate) const fn new(config: DhtTorrentPlanConfig) -> Self {
         Self { config }
     }
 
-    /// Return the immutable projection policy.
-    #[must_use]
-    pub const fn config(&self) -> DhtTorrentPlanConfig {
+    #[cfg(test)]
+    pub(crate) const fn config(&self) -> DhtTorrentPlanConfig {
         self.config
     }
 
@@ -74,7 +74,7 @@ impl DhtTorrentPlanner {
     /// requests that a caller must resolve before invoking [`Self::plan`].
     /// Identity-invalid input never causes lookup I/O.
     #[must_use]
-    pub fn v2_lookup_keys(&self, requests: &[DhtPersistTorrentRequest]) -> Vec<[u8; 32]> {
+    pub(crate) fn v2_lookup_keys(&self, requests: &[DhtPersistTorrentRequest]) -> Vec<[u8; 32]> {
         requests
             .iter()
             .filter(|request| request_carries_primary_identity(request))
@@ -86,7 +86,7 @@ impl DhtTorrentPlanner {
 
     /// Plan one ordered batch from an already-resolved v2 snapshot.
     #[must_use]
-    pub fn plan(
+    pub(crate) fn plan(
         &self,
         requests: &[DhtPersistTorrentRequest],
         existing_v2: &DhtResolvedExistingV2,
@@ -156,7 +156,7 @@ pub struct DhtTorrentPiecesWrite {
 
 /// Stable planner diagnostics for Go-compatible availability fallbacks.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DhtTorrentPlanDiagnostic {
+pub(crate) enum DhtTorrentPlanDiagnostic {
     /// Go keeps the relational projection when optional blob encoding fails.
     BlobEncodingFailed {
         input_index: u64,
@@ -170,7 +170,7 @@ pub enum DhtTorrentPlanDiagnostic {
 
 /// A request that could not be safely projected.
 #[derive(Debug)]
-pub struct DhtTorrentProjectionFailure {
+pub(crate) struct DhtTorrentProjectionFailure {
     pub input_index: u64,
     pub info_hash: Id20,
     pub error: DhtTorrentProjectionError,
@@ -179,7 +179,7 @@ pub struct DhtTorrentProjectionFailure {
 /// Checked failures that Go currently relies on upstream validation or native
 /// integer behavior to avoid.
 #[derive(Debug, PartialEq, Eq)]
-pub enum DhtTorrentProjectionError {
+pub(crate) enum DhtTorrentProjectionError {
     IdentityMismatch,
     InvalidNameUtf8,
     NameContainsNul,
@@ -262,7 +262,7 @@ impl Error for DhtTorrentProjectionError {
 
 /// Exact planner conservation counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DhtTorrentPlanCounts {
+pub(crate) struct DhtTorrentPlanCounts {
     pub input: u64,
     pub v2_dropped: u64,
     pub primary_dropped: u64,
@@ -271,9 +271,14 @@ pub struct DhtTorrentPlanCounts {
 }
 
 impl DhtTorrentPlanCounts {
+    /// Those that the transaction does not have.
+    pub(crate) const fn left_out(self) -> u64 {
+        self.input - self.projected
+    }
+
     /// Every input has exactly one terminal planner disposition.
     #[must_use]
-    pub const fn conserves(self) -> bool {
+    pub(crate) const fn conserves(self) -> bool {
         let Some(total) = self.v2_dropped.checked_add(self.primary_dropped) else {
             return false;
         };
@@ -302,25 +307,22 @@ pub struct DhtTorrentTransactionPlan {
 
 /// All inert outputs of one pure planning call.
 #[derive(Debug, Default)]
-pub struct DhtTorrentPersistPlan {
+pub(crate) struct DhtTorrentPersistPlan {
     pub transaction: DhtTorrentTransactionPlan,
     pub classifier_groups: Vec<Vec<Id20>>,
     /// Deterministic first-primary input order. Go sends the same set through
-    /// map iteration, whose order is unspecified.
-    pub scrape_candidates: Vec<DhtInfoHashTriageRequest>,
+    /// map iteration, whose order is unspecified. The way to them is [`Self::into_scrapes`].
+    scrape_candidates: Vec<DhtInfoHashTriageRequest>,
     pub projection_failures: Vec<DhtTorrentProjectionFailure>,
     pub diagnostics: Vec<DhtTorrentPlanDiagnostic>,
     pub counts: DhtTorrentPlanCounts,
 }
 
-/// Plan one ordered batch without performing any external effect.
-#[must_use]
-pub fn plan_dht_torrent_batch(
-    requests: &[DhtPersistTorrentRequest],
-    existing_v2: &DhtResolvedExistingV2,
-    config: DhtTorrentPlanConfig,
-) -> DhtTorrentPersistPlan {
-    DhtTorrentPlanner::new(config).plan(requests, existing_v2)
+impl DhtTorrentPersistPlan {
+    /// The torrents to scrape, once the batch is saved. The scrape finds nothing to update before.
+    pub(crate) fn into_scrapes(self, _: Saved) -> Vec<DhtInfoHashTriageRequest> {
+        self.scrape_candidates
+    }
 }
 
 type BlobEncoder<'a> = dyn FnMut(&[BlobFile]) -> Result<Vec<u8>, String> + 'a;

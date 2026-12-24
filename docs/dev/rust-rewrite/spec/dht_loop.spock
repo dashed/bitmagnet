@@ -315,6 +315,43 @@ impl State {
         }
     }
 
+    // Only the steps to one history, which chance hardly ever finds: all receives in a row fail, but for
+    // the last one that would end the loop. Then a query comes. And all of it once more.
+    action next_one_failure_less(self) -> State {
+        let failures = (GONE_AFTER - 1) * (self.asked + 1);
+        any {
+            self.tick_in_a_pause(),
+            {
+                require self.quiet == None && self.asked < 2 && self.glitches < failures;
+                self.receive_fails()
+            },
+            {
+                require self.asked < 2 && self.glitches == failures;
+                self.query_arrives(Good)
+            },
+            {
+                require self.quiet == None;
+                self.reply_ends(Good)
+            },
+        }
+    }
+
+    // And the history in which that last one fails too.
+    action next_exactly_the_limit(self) -> State {
+        any {
+            self.tick_in_a_pause(),
+            {
+                require self.quiet == None && self.glitches < GONE_AFTER;
+                self.receive_fails()
+            },
+        }
+    }
+
+    action tick_in_a_pause(self) -> State {
+        require self.quiet != None;
+        self.tick()
+    }
+
     // For the model that is only there for the tests on the real loop. `spock check` then takes all
     // states for one and stops, but a test doesn't.
     fn is_only_for_tests(self) -> Bool {
@@ -502,6 +539,16 @@ model driven {
     view = State::is_only_for_tests;
 }
 
+model driven_one_failure_less {
+    ..driven;
+    next = State::next_one_failure_less;
+}
+
+model driven_exactly_the_limit {
+    ..driven;
+    next = State::next_exactly_the_limit;
+}
+
 test dht_loop {
     model = driven;
     mode = drive;
@@ -520,6 +567,20 @@ test dht_loop_to_every_corner {
     args = ["places=1", "refusals=1", "queries=3", "glitches=6", "gone_after=5"];
     strategy = coverage;
     seeds = 50;
+}
+
+test dht_loop_one_failure_less_than_the_limit {
+    ..dht_loop;
+    model = driven_one_failure_less;
+    seeds = 5;
+    steps = 50;
+}
+
+test dht_loop_exactly_the_limit {
+    ..dht_loop;
+    model = driven_exactly_the_limit;
+    seeds = 2;
+    steps = 30;
 }
 
 // What the loop did until now, from the outside:

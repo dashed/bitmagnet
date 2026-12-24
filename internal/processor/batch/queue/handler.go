@@ -8,8 +8,8 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
-	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/processor/batch"
+	"github.com/bitmagnet-io/bitmagnet/internal/queue"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/server"
 	"go.uber.org/fx"
@@ -97,7 +97,7 @@ func enqueue(
 	pages []model.QueueJob,
 	nextChunk []*model.QueueJob,
 ) error {
-	if _, err := processor.EnsureJobs(ctx, tx, pages...); err != nil {
+	if err := queue.EnsureJobsAfterCommit(ctx, tx, pages...); err != nil {
 		return err
 	}
 	if len(nextChunk) == 0 {
