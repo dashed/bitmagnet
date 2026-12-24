@@ -450,6 +450,29 @@ mod tests {
         }
     }
 
+    /// Its last part is empty, whether or not something is missing before it.
+    #[test]
+    fn a_truncated_filter_that_fills_its_last_page_is_refused() {
+        // Two pages: the header, and four cells in each of the other bytes.
+        let with_cells = |cells| StableBloomGeometry::new(cells, 2, 1, 1).unwrap();
+        let cells = (2 * PAGE_BYTES - header_bytes(with_cells(1))) * 4;
+        let geometry = with_cells(cells);
+        assert_eq!(geometry.encoded_bytes(), 2 * PAGE_BYTES);
+        let layout = PartLayout::new(geometry, PAGE_BYTES);
+        let bytes = encoded(&StableBloomFilter::new(geometry));
+        let check = |length: usize| {
+            let parts = read(&bytes[..length], layout, layout.parts_to_test([]));
+            PartialStableBloomFilter::from_parts(layout, parts)
+        };
+        assert!(check(bytes.len()).is_ok());
+        for length in [0, 1, PAGE_BYTES, PAGE_BYTES + 1, bytes.len() - 1] {
+            assert!(
+                matches!(check(length), Err(StableBloomCodecError::Truncated { .. })),
+                "{length} bytes"
+            );
+        }
+    }
+
     fn arbitrary_layout(rng: &mut fastrand::Rng) -> PartLayout {
         let cells = rng.usize(1..400);
         let geometry = StableBloomGeometry::new(
