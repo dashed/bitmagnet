@@ -145,6 +145,10 @@ CONTROLS = {
         ("what follows a scrape filter is left out", "only_strings_of_256_bytes_are_scrape_filters",
          "value.len() == 256",
          ("SCRAPE_BLOOM_BYTES] = value\n", "SCRAPE_BLOOM_BYTES] = value[..value.len().min(SCRAPE_BLOOM_BYTES)]\n")),
+        ("the first two bytes of a scrape filter change places",
+         "only_strings_of_256_bytes_are_scrape_filters", "filter.as_bytes()[place] == value[place]",
+         ("let bytes: [u8; SCRAPE", "let mut bytes: [u8; SCRAPE"),
+         ("Ok(Self(bytes))", "bytes.swap(0, 1);\n        Ok(Self(bytes))")),
     ],
     BACKOFF: [
         ("the wait has no limit, as it was", "the_wait_is_the_formula_up_to_the_longest_wait",
