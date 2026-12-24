@@ -3,9 +3,10 @@
 # PostgreSQL. BITMAGNET_QUEUE_TEST_DATABASE_URL names a migrated database that nothing uses at the
 # moment. The driver works in a copy of it, and drops the copy.
 #
-#   drive-batch-worker.sh kills=N failures=N [strict-insert | resets-active]
+#   drive-batch-worker.sh kills=N failures=N runners=N [BUG]
 #
-# N is the model's CRASHES or FAILURES. The last argument breaks the insert on purpose.
+# N is the model's CRASHES, FAILURES or RUNNERS. BUG breaks the insert on purpose: strict-insert,
+# skips-running, resets-active or queues-nothing.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../../bitmagnet-rs"

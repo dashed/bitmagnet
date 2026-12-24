@@ -73,7 +73,7 @@ fn typed_krpc_messages_match_go_bytes_exactly() {
             .encode()
             .unwrap_or_else(|error| panic!("[{}] encode: {error}", fixture.id));
         assert_eq!(hex::encode(&actual), expected.wire_hex, "[{}]", fixture.id);
-        let decoded = KrpcMessage::decode(&actual)
+        let decoded = KrpcMessage::decode_inbound(&actual)
             .unwrap_or_else(|error| panic!("[{}] decode Rust bytes: {error}", fixture.id));
         assert_eq!(
             decoded, expected.go_decoded,
@@ -114,7 +114,7 @@ fn syntax_compatibility_boundary_is_explicitly_gated() {
         let expected: CompatibilityExpected = serde_json::from_value(fixture.expected.clone())
             .unwrap_or_else(|error| panic!("[{}] decode expected: {error}", fixture.id));
         let bytes = hex::decode(&input.wire_hex).expect("fixture wire is hexadecimal");
-        let decoded = KrpcMessage::decode(&bytes);
+        let decoded = KrpcMessage::decode_inbound(&bytes);
         assert_eq!(
             decoded.is_ok(),
             expected.rust_accepted,

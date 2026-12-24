@@ -34,7 +34,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Queue | [Splitting, a retry, a crash or a lost reply never loses a torrent of a job](#worker-keeps-torrents) | L1, L2, L3 | L5 | P1 |
 | Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3 | L4 | P1 |
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L2, L3 | L5 | P1 |
-| Queue | [Every torrent that a batch selected gets a job, also if equal jobs are waiting](#batch-jobs) | L1, L2, L3 | L3 | P1 |
+| Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
 | Queue | [A finished job is deleted once its time is up, no other job ever is, and one program does it](#queue-cleanup) | none | L3 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | none | L5 | P2 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
@@ -58,12 +58,12 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/inbound.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `KrpcMessage::decode_inbound\(` only in `bitmagnet-dht/src/receive.rs`; `KrpcMessage::decode\(` only in tests
-- **Ways around it:** `KrpcMessage::decode` in `krpc.rs` is a second decoder with other rules. Only tests call it.
+- **Ways around it:** none known
 - **Now:** none. Fixed cases, and recorded answers of Go.
 - **Evidence:** none that gives a level
 - **Controls:** none yet
 - **Missing:** Anything that holds for every input.
-- **Architecture:** Move `KrpcMessage::decode` into the tests, so that there is one way in.
+- **Architecture:** None before the proof: `decode_inbound` is the only way in.
 - **Way to L5:** Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length.
 - **Done when:** The harnesses run in CI, each kind of message is shown to be reachable, and two planted bugs for each rule are refused.
 - **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38)
@@ -319,7 +319,7 @@ A batch plans each torrent that it selects exactly once, and ends.
 
 ### batch-jobs
 
-Every torrent that a batch selected gets a job, also if equal jobs are waiting.
+After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/batch_pg.rs`
 - **Programs:** `bitmagnet-processor`
@@ -329,10 +329,10 @@ Every torrent that a batch selected gets a job, also if equal jobs are waiting.
 - **Evidence:** `model batch_queue::*`, `driver batch_queue::*`
 - **Controls:** in the same campaigns
 - **Bounds:** Two batches of a few pages. 12 histories for each setup.
-- **Missing:** A torrent whose job runs already is not read again until the next request.
-- **Architecture:** The batch uses the queue's shared function.
-- **Way to L3:** The same driver, with the known limits turned into rules.
-- **Done when:** `known_limit_a_running_job_is_enough` is gone from campaigns.txt.
+- **Missing:** A batch job that fails on each of its tries drops its chunk and the later ones. It ends as failed, where the metrics show it.
+- **Architecture:** None. The batch uses the queue's shared function, in Go too.
+- **Way to L3:** It is there. The driver runs the real worker with the rights of its own role.
+- **Done when:** `known_limit_a_running_job_is_enough` is gone from campaigns.txt, which it is.
 - **Depends on:** queue-covers-change, [#32](https://github.com/dashed/bitmagnet/issues/32)
 
 ### queue-cleanup
@@ -580,8 +580,5 @@ CI fails if there is another one, or if one of these is wired up or gone.
 
 - `bitmagnet-common/src/config.rs`: Settings in layers, from the first days of the port. Each program reads its environment by itself. To be used by the one program of [#41](https://github.com/dashed/bitmagnet/issues/41) and [#59](https://github.com/dashed/bitmagnet/issues/59), or deleted there.
 - `bitmagnet-common/src/strcase.rs`: Goes with `config.rs`.
-- `bitmagnet-dht/src/dht_supervisor.rs`: An early way to run the DHT. `dht_concurrent_supervisor.rs` took its place. To be deleted with its tests.
-- `bitmagnet-dht/src/ping_find_node_driver.rs`: Goes with `dht_supervisor.rs`.
-- `bitmagnet-dht/src/ping_find_node_supervisor.rs`: Goes with `dht_supervisor.rs`.
 - `bitmagnet-graphql/src/normalize.rs`: For one test. Goes with GraphQL, see [#44](https://github.com/dashed/bitmagnet/issues/44).
 - `bitmagnet-queue/src/gc_pg.rs`: Not wired up yet, see `queue-cleanup`.
