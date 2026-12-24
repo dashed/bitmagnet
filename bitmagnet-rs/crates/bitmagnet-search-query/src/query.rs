@@ -20,6 +20,7 @@ use crate::facets::natural_cmp;
 use crate::order::{total_order, TorrentContentOrderField};
 use crate::params::TorznabSearchParams;
 use crate::result::{derive_title, dht_seen_stats, SearchResultItem, TorrentSourceInfo};
+use bitmagnet_common::metrics::register_int_counter;
 use bitmagnet_db::{BoundedError, Reader, Snapshot};
 use bitmagnet_fts::Tsquery;
 use bitmagnet_model::{
@@ -27,11 +28,13 @@ use bitmagnet_model::{
 };
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveDateTime, SecondsFormat};
 use chrono::{Timelike, Utc};
+use prometheus::IntCounter;
 use serde::Deserialize;
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
 use sqlx::{types::Json, Postgres, Row};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 /// Controls optional, heavyweight result hydration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -587,12 +590,22 @@ fn decode_db_torrent_source(source: DbTorrentSourceInfo) -> Result<TorrentSource
     })
 }
 
+/// How often [`SearchQueryError::Incomplete`] was the answer.
+static INCOMPLETE: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter(
+        "bitmagnet_search_incomplete_results_total",
+        "Searches that failed because a torrent of their result is not in the database.",
+    )
+});
+
 fn assemble_items(
     ordered: Vec<OrderedRow>,
     mut hydration: std::collections::HashMap<String, Hydration>,
     sources_by_hash: &std::collections::HashMap<InfoHash, Vec<TorrentSourceInfo>>,
     tags_by_hash: &std::collections::HashMap<InfoHash, Vec<String>>,
 ) -> Result<Vec<SearchResultItem>> {
+    // Here, so that the first search shows it with 0.
+    let incomplete = &*INCOMPLETE;
     let mut items = Vec::with_capacity(ordered.len());
     for row in ordered {
         let Some((h, torrent)) = hydration
@@ -602,6 +615,7 @@ fn assemble_items(
             // All of this was read at one moment, and PostgreSQL deletes the rows of a torrent
             // with it. So the database is damaged, and nobody should take it for an empty title.
             tracing::error!(id = row.id, "a torrent of the search result is incomplete");
+            incomplete.inc();
             return Err(SearchQueryError::Incomplete);
         };
         let name = torrent.name.clone();
@@ -1781,11 +1795,40 @@ mod tests {
     use super::*;
     use crate::criteria::{VideoCodec, VideoModifier, VideoSource};
     use crate::order::TorrentContentOrder;
+    use std::collections::HashMap;
 
     fn assert_query(params: TorznabSearchParams, sql: &str, binds: &[Bind]) {
         let query = build_query(&params).unwrap();
         assert_eq!(query.sql(), sql);
         assert_eq!(query.binds(), binds);
+    }
+
+    #[test]
+    fn a_result_without_its_torrent_is_an_error_and_counted() {
+        let row = OrderedRow {
+            id: "a".to_owned(),
+            info_hash: InfoHash::from_slice(&[1; 20]).unwrap(),
+            size: 1,
+            content_type: None,
+            published_at: UnixMicros(0),
+            files_count: None,
+            video_resolution: None,
+            video_3d: None,
+            video_codec: None,
+            release_group: None,
+            episodes: Episodes::default(),
+            query_string_rank: 0.0,
+        };
+        let assemble = |rows| {
+            let (sources, tags) = (HashMap::new(), HashMap::new());
+            assemble_items(rows, HashMap::new(), &sources, &tags)
+        };
+
+        assert!(assemble(Vec::new()).unwrap().is_empty());
+        assert_eq!(INCOMPLETE.get(), 0);
+        let error = assemble(vec![row]).unwrap_err();
+        assert!(matches!(error, SearchQueryError::Incomplete));
+        assert_eq!(INCOMPLETE.get(), 1);
     }
 
     fn content_ref(content_type: Option<ContentType>, source: &str, id: &str) -> ContentRef {

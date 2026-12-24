@@ -53,6 +53,8 @@ struct Sides {
     /// How many searches both have answered, with every part of the answers looked at.
     compared: AtomicU64,
     copy: String,
+    /// The start of this run, in SQL. "3 days ago" counts from it in every database.
+    now: String,
 }
 
 impl Sides {
@@ -64,9 +66,16 @@ impl Sides {
         let copy = format!("bitmagnet_go_parity_{test}_{}", std::process::id());
         let create = format!(r#"CREATE DATABASE "{copy}" TEMPLATE "{from}""#);
         runtime.block_on(run_on_server(&template, &create))?;
+        let pool = runtime
+            .block_on(PgPoolOptions::new().connect_with(template.clone().database(&copy)))?;
+        let now = sqlx::query_scalar("SELECT format('%L::timestamptz', now())");
+        let now: String = runtime.block_on(now.fetch_one(&pool))?;
+        // "Last month" depends on the day, and both servers read the computer's clock. So a failure
+        // of such a search comes back only on a computer with this date.
+        println!("{test} runs at {now}");
         let mut sides = Self {
-            pool: runtime
-                .block_on(PgPoolOptions::new().connect_with(template.clone().database(&copy)))?,
+            pool,
+            now,
             runtime,
             servers: None,
             copy,
@@ -375,7 +384,7 @@ fn shrink(it: &Scenario, visit: &mut dyn FnMut(Scenario) -> ControlFlow<()>) -> 
 /// Where the two answers to the searches differ, but for the parts that are `known` to.
 fn differ(sides: &Sides, it: &Scenario, known: &Differences) -> Result<Differences> {
     sides.runtime.block_on(async {
-        it.database.write(&sides.pool).await?;
+        it.database.write(&sides.pool, &sides.now).await?;
         let mut found = Differences::new();
         for search in &it.searches {
             let body = search.json(search.page, search.limit);

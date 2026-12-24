@@ -38,8 +38,9 @@ pub(crate) const SIZES: &[u64] = &[
     0, 1, 1000, 1000, 2_147_483_647, 2_147_483_648, 3_221_225_472, 9_007_199_254_740_991,
 ];
 
-/// When something was. The days are far from the ends of a week, a month and a year on most days
-/// that a test can run on, and both servers are asked at the same time.
+/// When something was. `now()` is the time that [`Database::write`] gets. The days are far from the
+/// ends of a week, a month and a year on most days that a test can run on, and both servers are asked
+/// at the same time.
 #[rustfmt::skip]
 pub(crate) const TIMES: &[&str] = &[
     "'2024-01-01 00:00:00+00'", "'2024-01-01 00:00:00+00'", "'2024-01-31 23:59:59+00'",
@@ -369,8 +370,8 @@ impl Database {
         all.into_iter().filter(move |it| it != self)
     }
 
-    /// Replaces everything that a search can see.
-    pub(crate) async fn write(&self, pool: &PgPool) -> sqlx::Result<()> {
+    /// Replaces everything that a search can see. `now` is a time in SQL.
+    pub(crate) async fn write(&self, pool: &PgPool, now: &str) -> sqlx::Result<()> {
         let mut to = pool.begin().await?;
         for table in [
             "torrents",
@@ -433,14 +434,20 @@ impl Database {
             }
         }
         for (torrent, number) in self.torrents.iter().zip(1_u8..) {
-            torrent.write(&[number; 20], &mut to).await?;
+            torrent.write(&[number; 20], now, &mut to).await?;
         }
         to.commit().await
     }
 }
 
 impl Torrent {
-    async fn write(&self, hash: &[u8], to: &mut sqlx::PgTransaction<'_>) -> sqlx::Result<()> {
+    async fn write(
+        &self,
+        hash: &[u8],
+        now: &str,
+        to: &mut sqlx::PgTransaction<'_>,
+    ) -> sqlx::Result<()> {
+        let at = |time: &str| time.replace("now()", now);
         let extension = |path: &str| {
             let (_, extension) = path.rsplit_once('.')?;
             Some(extension.to_lowercase())
@@ -493,7 +500,7 @@ impl Torrent {
                  seen_count, published_at, created_at, updated_at) \
                  VALUES ($1, $2, $3, $4, $5, {}, '2024-03-01 00:00:00.25+00', \
                  '2024-03-02 00:00:00+00')",
-                row.published_at.unwrap_or("NULL"),
+                at(row.published_at.unwrap_or("NULL")),
             );
             sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(SOURCES[*source].0)
@@ -522,7 +529,8 @@ impl Torrent {
                  files_count, tsv, published_at, created_at, updated_at) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::tsvector, \
                  {}, now(), {})",
-                content.published_at, content.updated_at,
+                at(content.published_at),
+                at(content.updated_at),
             );
             sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(hash)
