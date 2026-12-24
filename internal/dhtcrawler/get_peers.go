@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/ktable"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/server"
 )
 
 func (c *crawler) runGetPeers(ctx context.Context) {
@@ -48,7 +49,7 @@ func (c *crawler) requestPeersForHash(
 ) (infoHashWithPeers, error) {
 	res, err := c.client.GetPeers(ctx, req.node, req.infoHash)
 	if err != nil {
-		c.kTable.BatchCommand(ktable.DropAddr{
+		c.dropUnanswered(err, ktable.DropAddr{
 			Addr:   req.node.Addr(),
 			Reason: fmt.Errorf("failed to get peers: %w", err),
 		})
@@ -86,4 +87,12 @@ func (c *crawler) requestPeersForHash(
 		nodeHasPeersForHash: req,
 		peers:               res.Values,
 	}, nil
+}
+
+// dropUnanswered drops a node that has not answered a query. If the query was never sent, that says
+// nothing about the node, and it stays.
+func (c *crawler) dropUnanswered(err error, command ktable.Command) {
+	if !errors.Is(err, server.ErrAddrBusy) {
+		c.kTable.BatchCommand(command)
+	}
 }
