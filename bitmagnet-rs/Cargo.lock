@@ -1130,6 +1130,7 @@ dependencies = [
  "bitmagnet-resolver",
  "bitmagnet-textmatch",
  "bitmagnet-tmdb",
+ "bitmagnet-torznab",
  "ephyra",
  "futures",
  "serde",
