@@ -14,30 +14,96 @@
 # only a C++ stdlib.
 
 # ---- builder ----------------------------------------------------------------
-FROM rust:1.95-slim-bookworm AS builder
+FROM rust:1.95-slim-bookworm AS toolchain
 
 # protobuf-compiler: bitmagnet-proto build script (tonic-prost-build).
 # build-essential + cmake: the duckdb crate's `bundled` feature compiles the
 # libduckdb C++ amalgamation from source (needs a C++17 toolchain + cmake).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        protobuf-compiler build-essential cmake \
+        protobuf-compiler build-essential cmake ccache \
     && rm -rf /var/lib/apt/lists/*
+
+# DuckDB takes more than ten minutes to compile, so a stage of its own does that. Only DuckDB's
+# version, its features and the compiler can change that stage. It gives the real build no library, but
+# the folder of ccache, which hands over an object only if the source, the flags and the compiler are
+# the same.
+#
+# Cargo keeps DuckDB's sources in a folder with a hash in its name, which differs between the two
+# builds. So the compiler gets to see them under a name that stays. One of DuckDB's headers has the time
+# of the compile in a constant that nothing uses. ccache would take that for another source, so the
+# time stays the same too.
+COPY --chmod=755 <<'EOF' /usr/local/bin/c++-for-cargo
+#!/bin/bash
+[[ $CARGO_MANIFEST_LINKS == duckdb && " $* " == *" -c "* ]] || exec c++ "$@"
+ln -sn "$OUT_DIR" /duckdb 2>/dev/null
+[[ $(readlink /duckdb) == "$OUT_DIR" ]] || { echo "DuckDB is compiled twice in this build" >&2; exit 1; }
+export SOURCE_DATE_EPOCH=0
+exec ccache c++ "${@//"$OUT_DIR"//duckdb}"
+EOF
+# The real build starts this where ccache has nothing for it. Compiling DuckDB again would only be slow,
+# and nobody would notice.
+COPY --chmod=755 <<'EOF' /usr/local/bin/refuse-to-compile
+#!/bin/bash
+echo "The stage duckdb-objects has not compiled this in the way the real build does: ${*: -1}" >&2
+exit 1
+EOF
+ENV CXX=c++-for-cargo CCACHE_DIR=/ccache
 
 WORKDIR /build
 
+FROM toolchain AS sources
 # Copy the whole workspace; .dockerignore keeps target/ and VCS noise out.
 COPY . .
 
+# A package with nothing but DuckDB, as this build has it: the locked versions, and the same features.
+# With the list of what Debian has installed, because an object of another compiler is of no use.
+RUN <<'EOF'
+set -eu
+duckdb="$(cargo tree -p bitmagnet-parquet --features bitmagnet-parquet/duckdb-sort \
+    -p bitmagnet-filesearch --features bitmagnet-filesearch/duckdb-engine \
+    -e normal,build --prefix none --format '{p}|{f}' \
+  | sed -n 's/^libduckdb-sys v\([^|]*\)|\([^ ]*\).*/\1 \2/p' | sort -u)"
+mkdir -p /duckdb-alone/src
+cp Cargo.lock /duckdb-alone/
+cd /duckdb-alone
+touch src/lib.rs
+cat > Cargo.toml <<TOML
+[package]
+name = "duckdb-alone"
+version = "0.0.0"
+edition = "2021"
+[dependencies.libduckdb-sys]
+version = "=${duckdb% *}"
+default-features = false
+features = ["$(echo "${duckdb#* }" | sed 's/,/", "/g')"]
+TOML
+# This takes everything out of Cargo.lock that DuckDB does not need.
+cargo tree > /dev/null
+dpkg-query -W > packages
+EOF
+
+FROM toolchain AS duckdb-objects
+WORKDIR /duckdb-alone
+COPY --from=sources /duckdb-alone ./
+RUN cargo build --release
+
+FROM scratch AS duckdb
+COPY --from=duckdb-objects /ccache /
+
+FROM sources AS builder
+COPY --from=duckdb / /ccache
 # Build the export/refresh CLI (no DuckDB) + the sidecar server (real DuckDB
 # engine via the bundled libduckdb compile). Release mode.
 # duckdb-sort: the spilling external (extension, size) sort of the base fact
 # (--sort external) embeds DuckDB in the parquet CLI too.
-# One command for both: with two, some dependencies get other features each time, and DuckDB, which
-# takes more than ten minutes, is compiled twice.
-RUN cargo build --release \
-      -p bitmagnet-parquet --features bitmagnet-parquet/duckdb-sort \
-      -p bitmagnet-filesearch --features bitmagnet-filesearch/duckdb-engine
+# One command for both: with two, some dependencies get other features each time, and DuckDB is
+# compiled twice.
+# The link /duckdb is there if DuckDB's objects came through ccache.
+RUN CCACHE_PREFIX=refuse-to-compile cargo build --release \
+        -p bitmagnet-parquet --features bitmagnet-parquet/duckdb-sort \
+        -p bitmagnet-filesearch --features bitmagnet-filesearch/duckdb-engine \
+    && test -L /duckdb
 
 # ---- runtime ----------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
