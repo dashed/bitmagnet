@@ -32,6 +32,13 @@ pub fn dht_persist_torrent_channel() -> (DhtPersistTorrentInput, DhtPersistTorre
     route(NonZeroUsize::new(DHT_PERSIST_TORRENT_ROUTE_CAPACITY).unwrap())
 }
 
+#[cfg(test)]
+pub(crate) fn dht_persist_torrent_channel_with_capacity(
+    capacity: NonZeroUsize,
+) -> (DhtPersistTorrentInput, DhtPersistTorrentReceiver) {
+    route(capacity)
+}
+
 fn route(capacity: NonZeroUsize) -> (DhtPersistTorrentInput, DhtPersistTorrentReceiver) {
     let (sender, receiver) = mpsc::channel(capacity.get());
     (
