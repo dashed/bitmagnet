@@ -138,6 +138,125 @@ jobs:
         with:
           workspaces: bitmagnet-rs
       - run: cargo test --workspace
+      # That leaves out the tests that need a database, or minutes. every-test-ran compares this list
+      # with what the other jobs ran, so that a new one cannot be forgotten.
+      - name: List the ignored tests
+        run: |
+          mkdir "$RUNNER_TEMP/ignored"
+          ../docs/dev/rust-rewrite/spec/campaigns.py ignored > "$RUNNER_TEMP/ignored/ignored.txt"
+          cat "$RUNNER_TEMP/ignored/ignored.txt"
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-test
+          path: ${{ runner.temp }}/ignored
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  test-long:
+    name: long tests (release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+      - name: Start the record of what runs
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      - name: Compare long random inputs with the slow way to the same result
+        run: |
+          cargo test --release -p bitmagnet-fts --lib -- --ignored
+          cargo test --release -p bitmagnet-processor --lib -- --ignored
+          cargo test --release -p bitmagnet-classifier --lib -- --ignored
+      - name: Classify 119,991 real names as Go did
+        run: cargo test --release -p bitmagnet-diff --test classifier_replay -- --ignored --nocapture
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-test-long
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  test-search-pg:
+    name: live-PG search (queries, index backfills and Parquet)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_SEARCH_SERVE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - name: Apply goose migrations (the Go schema is the source of truth)
+        working-directory: ${{ github.workspace }}
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres "$POSTGRES_DSN" up
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+      - name: Start the record of what runs
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      # Go fills the database, and writes down what its own search finds there. The Rust search then
+      # has to find the same.
+      - name: Compare the search queries with Go
+        run: |
+          (cd .. && go test -tags integration -count=1 ./internal/parity \
+            -run '^TestGenerateSearchQueryParityFixtures$')
+          cargo test -p bitmagnet-search-query --test parity_pg --test candidate_hydration_pg -- \
+            --ignored --test-threads=1
+          (cd .. && go test -tags integration -count=1 ./internal/parity \
+            -run '^TestGeneratePhase2SearchQueryParityFixtures$')
+          cargo test -p bitmagnet-search-query --test phase2_parity_pg -- --ignored
+      - name: Check that the committed fixtures are what Go finds
+        run: git diff --exit-code -- ../testdata/parity/searchquery
+      - name: Fill the indexes and a Parquet delta from that database
+        run: |
+          cargo test -p bitmagnet-search --bin backfill --bin bitmagnet-pathsearch-backfill -- \
+            --ignored --test-threads=1
+          cargo test -p bitmagnet-parquet --bin bitmagnet-parquet -- --ignored
+      - name: Refine search results from PostgreSQL
+        run: cargo test -p bitmagnet-search-serve --test pg_adapter_pg -- --ignored --test-threads=1
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-test-search-pg
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   live-go-parity:
     name: live Go parity (generated inputs)
@@ -170,6 +289,14 @@ jobs:
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-live-go-parity
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   docker:
     name: docker build (search sidecar)
@@ -329,6 +456,7 @@ jobs:
       - cargo-deny
       - test-pg
       - drive-pg
+      - every-test-ran
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -813,6 +941,14 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py verdict
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-drive-pg
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   test-pg:
     name: live-PG integration (db + queue + processor + DHT + GraphQL reads/mutations + Torznab)
@@ -1173,6 +1309,11 @@ jobs:
             -p bitmagnet-graphql --test full_reader_pg -- \
             --ignored --exact full_router_uses_one_exact_reader_without_mutation \
             --test-threads=1
+      - name: Read Go's Torznab feed page by page, and compare it with its goldens
+        working-directory: ${{ github.workspace }}
+        run: |
+          go test -tags integration -count=1 ./internal/torznab \
+            -run '^(TestFeedShowsEveryTorrentOnce|TestTorznabSearchGoldens)$'
       # Run last: the Go oracle deliberately recreates and leaves the disposable
       # schema for the Rust real-router process.
       - name: Run Torznab real-router PostgreSQL parity
@@ -1198,3 +1339,31 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py verdict
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-test-pg
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  # `cargo test` leaves out what needs a database, or minutes, and passes. Each of those tests has to
+  # have passed in one of the jobs here.
+  every-test-ran:
+    name: every ignored test ran in a job
+    needs:
+      - test
+      - test-long
+      - test-search-pg
+      - live-go-parity
+      - drive-pg
+      - test-pg
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: ran-*
+          path: ${{ runner.temp }}/ran
+      - run: ../docs/dev/rust-rewrite/spec/campaigns.py everywhere "$RUNNER_TEMP/ran"
