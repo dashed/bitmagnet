@@ -26,7 +26,7 @@ type Kind =
     | Banned
 
 // What a job asks for. The queue takes no second one that is active and the same, but for a copy
-// with another fingerprint. With two workers there are never more than three: one waits.
+// with another fingerprint. With two workers there are never more than three.
 struct Job {
     torrents: Set<Torrent>,
     rematch: Bool,
@@ -195,10 +195,12 @@ impl State {
         0..=MAX_RETRIES
     > {
         let same = self.same(jobs, job);
-        if job.torrents == {} || same - running != {} || (same != {} && INSERT == Refused) {
+        let taken = {j.copy for j in same};
+        // If the first place is free, nobody looks whether a copy waits. Then there is one job too
+        // many, which does no harm.
+        if job.torrents == {} || (0 in taken && (same - running != {} || INSERT == Refused)) {
             jobs
         } else {
-            let taken = {j.copy for j in same};
             let copy = if !(0 in taken) { 0 } else if !(1 in taken) { 1 } else { 2 };
             jobs.update(Job {
                 ..job,
@@ -393,7 +395,8 @@ impl State {
             }
         } else {
             let good = self.good(w, answered);
-            let put_back = answered - good;
+            // One that is gone needs nothing.
+            let put_back = answered - good - self.gone;
             let excused = work.changed | self.locked() | {
                 t for t in self.sources if t in put_back && work.read[t] == Banned
             };
@@ -405,7 +408,7 @@ impl State {
                 ..self,
                 failures,
                 jobs: self.with(self.jobs, self.running(), retry),
-                step: self.step.update(w, Writing),
+                step: self.step.update(w, if good == {} { Written } else { Writing }),
                 work:
                     self.work.update(
                         w,

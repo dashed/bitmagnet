@@ -1948,7 +1948,8 @@ others are saved as usual:
 - That is no failure. It uses up no retry, and the new job starts with all of its own.
 - If an identical job is already waiting, that one does the work. If a worker already has it, that
   worker may have read the torrents before they changed. Then the new job is queued as a copy with
-  another fingerprint (`ensure_jobs_after_commit` in `bitmagnet-queue`).
+  another fingerprint (`ensure_jobs_after_commit` in `bitmagnet-queue`). Now and then such a copy
+  waits as well, and the torrents are classified once more than they need to be.
 
 A torrent is put back only if it was written. So this ends when the torrent is left alone,
 and a torrent that is written all the time never holds up the others.
