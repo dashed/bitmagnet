@@ -118,6 +118,18 @@ model dht_loop::bug_leaves_a_send_behind             invariant State::no_send_ou
 model dht_loop::real_limit                           ok
 model dht_loop::driven                               ok in only 1 states
 
+model maintenance_stop::maintenance                              ok
+model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
+model maintenance_stop::bug_is_clean_after_every_signal          invariant State::a_good_end_is_true
+model maintenance_stop::bug_looks_after_it_has_told              invariant State::a_stop_from_outside_is_a_good_end
+model maintenance_stop::bug_looks_at_one_child_only              invariant State::a_good_end_is_true
+model maintenance_stop::bug_hides_a_failed_target                invariant State::a_good_end_is_true
+model maintenance_stop::bug_hides_a_panic                        invariant State::a_panic_is_passed_on
+model maintenance_stop::bug_leaves_the_siblings                  invariant State::the_siblings_of_an_ended_child_are_told
+model maintenance_stop::bug_ends_before_its_children             invariant State::nobody_is_left
+model maintenance_stop::bug_begins_after_a_stop                  invariant State::nobody_begins_after_a_stop
+model maintenance_stop::driven                                   ok in only 1 states
+
 model crawler_stages::room_for_one                               ok
 model crawler_stages::room_for_two                               ok
 model crawler_stages::one_move_at_a_time                         ok
@@ -485,6 +497,12 @@ driver dht_loop::dht_loop_to_every_corner              ok in 50 runs
 driver dht_loop::bug_dht_loop_stops_at_a_failed_reply  diverges
 driver dht_loop::bug_dht_loop_never_tries_again        diverges
 driver dht_loop::bug_dht_loop_refuses_everything       refused_enabled before its first step
+
+driver maintenance_stop::maintenance_stop                                          ok in 300 runs
+driver maintenance_stop::maintenance_stop_to_every_corner                          ok in 50 runs
+driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_end  diverges
+driver maintenance_stop::bug_maintenance_stop_is_clean_after_every_signal          diverges
+driver maintenance_stop::bug_maintenance_stop_refuses_everything                   refused_enabled before its first step
 
 driver batch_queue::batch_worker                  ok in 12 runs
 driver batch_queue::batch_worker_alone            ok in 12 runs

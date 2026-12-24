@@ -190,9 +190,7 @@ impl DhtCrawlerPipelineExit {
             }
             Self::Completed(exit) => {
                 exit.first_trigger == DhtCrawlerPipelineTrigger::ExternalShutdown
-                    && crate::observe_only_supervisor::maintenance_shutdown_is_clean(
-                        &exit.maintenance,
-                    )
+                    && matches!(&exit.maintenance, Ok(exit) if exit.is_clean_shutdown())
                     && matches!(
                         &exit.downstream.triage,
                         Ok(DhtInfoHashTriageWorkerExit::InputClosed)
@@ -1809,7 +1807,6 @@ mod tests {
                         queued_dropped: 0,
                         preplan_dropped: 0,
                         write_abandoned: 1,
-                        write_scrapes_suppressed: 1,
                         scrape_abandoned: 0,
                     }
                 })
@@ -2137,7 +2134,6 @@ mod tests {
                                 queued_dropped: 0,
                                 preplan_dropped: 0,
                                 write_abandoned: 0,
-                                write_scrapes_suppressed: 0,
                                 scrape_abandoned: 0,
                             }
                         }

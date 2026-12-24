@@ -9,17 +9,17 @@ use bitmagnet_dht::Id20;
 use bitmagnet_model::InfoHash;
 use sqlx::{Postgres, QueryBuilder};
 
-use crate::pg_save::{inserts, save_again, Insert, NotSaved, PgSaveError};
+use crate::batch_write::DhtBatchWriteError;
+use crate::pg_save::{inserts, save_again, Insert};
 use crate::{
-    DhtTorrentBatchWriteError, DhtTorrentBatchWriter, DhtTorrentFileSummaryWrite,
-    DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentSourceLinkWrite,
-    DhtTorrentTransactionPlan, DhtTorrentWrite,
+    DhtTorrentBatchWriter, DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite,
+    DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan, DhtTorrentWrite,
 };
 
 /// Maximum rows in one torrents/files/summaries/sources statement.
-pub const PG_DHT_TORRENT_WRITE_CHUNK_LIMIT: usize = 100;
+pub(crate) const PG_DHT_TORRENT_WRITE_CHUNK_LIMIT: usize = 100;
 /// Maximum rows in one pieces statement.
-pub const PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT: usize = 10;
+pub(crate) const PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT: usize = 10;
 
 const TORRENTS: &str = "torrents";
 const FILES: &str = "torrent_files";
@@ -29,7 +29,7 @@ const PIECES: &str = "torrent_pieces";
 
 /// Why a batch is not saved, or may not be.
 #[derive(Debug, thiserror::Error)]
-pub enum PgDhtTorrentBatchWriterError {
+pub(crate) enum PgDhtTorrentBatchWriterError {
     #[error(
         "duplicate torrent info hash {info_hash} at indexes {first_index} and {duplicate_index}"
     )]
@@ -109,8 +109,6 @@ pub enum PgDhtTorrentBatchWriterError {
         meta_version: u16,
         reason: &'static str,
     },
-    #[error(transparent)]
-    Save(#[from] PgSaveError),
 }
 
 /// Saves each plan in one transaction of PostgreSQL, and makes sure that a job reads its torrents.
@@ -153,22 +151,15 @@ impl DhtTorrentBatchWriter for PgDhtTorrentBatchWriter {
     async fn write_batch(
         &self,
         plan: &DhtTorrentTransactionPlan,
-    ) -> Result<(), DhtTorrentBatchWriteError> {
-        let prepared = prepare_plan(plan).map_err(DhtTorrentBatchWriteError::rejected)?;
+    ) -> Result<(), DhtBatchWriteError> {
+        let prepared = prepare_plan(plan).map_err(DhtBatchWriteError::rejected)?;
         let saved = save_again(
             &self.pool,
             || prepared.inserts(),
             &plan.queue_jobs,
             self.pause,
         );
-        saved.await.map_err(|NotSaved { maybe_saved, error }| {
-            let error = PgDhtTorrentBatchWriterError::Save(error);
-            if maybe_saved {
-                DhtTorrentBatchWriteError::outcome_unknown(error)
-            } else {
-                DhtTorrentBatchWriteError::rejected(error)
-            }
-        })
+        Ok(saved.await?)
     }
 }
 
@@ -656,6 +647,7 @@ mod tests {
     use sqlx::{Arguments, Execute, Type, TypeInfo};
 
     use super::*;
+    use crate::pg_save::PgSaveError;
 
     fn id(value: usize) -> Id20 {
         let mut bytes = [0_u8; 20];
@@ -758,13 +750,13 @@ mod tests {
         (sql, arguments.len(), persistent)
     }
 
-    fn typed_source(error: &DhtTorrentBatchWriteError) -> &PgDhtTorrentBatchWriterError {
+    fn typed_source<E: std::error::Error + 'static>(error: &DhtBatchWriteError) -> &E {
         let source = match error {
-            DhtTorrentBatchWriteError::Rejected { source }
-            | DhtTorrentBatchWriteError::OutcomeUnknown { source } => source,
+            DhtBatchWriteError::Rejected { source }
+            | DhtBatchWriteError::OutcomeUnknown { source } => source,
         };
         source
-            .downcast_ref::<PgDhtTorrentBatchWriterError>()
+            .downcast_ref()
             .expect("adapter preserves its typed source")
     }
 
@@ -1323,10 +1315,10 @@ mod tests {
             let error = DhtTorrentBatchWriter::write_batch(&adapter, &plan)
                 .await
                 .unwrap_err();
-            assert!(matches!(&error, DhtTorrentBatchWriteError::Rejected { .. }));
+            assert!(matches!(&error, DhtBatchWriteError::Rejected { .. }));
             assert!(matches!(
-                typed_source(&error),
-                PgDhtTorrentBatchWriterError::Save(PgSaveError::Begin(sqlx::Error::PoolClosed))
+                typed_source::<PgSaveError>(&error),
+                PgSaveError::Begin(sqlx::Error::PoolClosed)
             ));
         }
 
@@ -1336,7 +1328,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(
-            typed_source(&error),
+            typed_source::<PgDhtTorrentBatchWriterError>(&error),
             PgDhtTorrentBatchWriterError::IntegerOutOfRange {
                 table: TORRENTS,
                 row_index: 0,

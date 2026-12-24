@@ -259,6 +259,11 @@ impl Ledger {
 }
 
 impl Entry {
+    /// How many are not done yet.
+    pub const fn items(&self) -> u64 {
+        self.items
+    }
+
     /// A side effect about all items that are left begins. The others have to be
     /// [`Ledger::done`] before.
     pub fn act(&mut self) {
