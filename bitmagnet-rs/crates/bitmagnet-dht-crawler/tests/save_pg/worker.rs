@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use bitmagnet_db::PgPool;
 use bitmagnet_queue::{
     process_torrent_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome,
-    JobVerdict, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJobOptions,
-    QueuePgError, QueueStore,
+    JobVerdict, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJob,
+    QueueJobOptions, QueuePgError, QueueStore,
 };
 use sqlx::Row as _;
 use tokio::sync::oneshot;
@@ -30,18 +30,22 @@ pub(super) struct Running {
 
 /// Someone else asks for a job for these torrents, as a reprocess or an import does.
 pub(super) async fn request(database: &Database, hashes: &[String]) -> bool {
+    let receipt = QueueStore::new(database.pool.clone())
+        .insert_job_idempotent(&job(hashes))
+        .await
+        .expect("insert the job");
+    matches!(receipt, ActiveJobInsertReceipt::Inserted { .. })
+}
+
+/// The job for these torrents.
+pub(super) fn job(hashes: &[String]) -> QueueJob {
     let params = ProcessTorrentParams {
         info_hashes: (hashes.iter())
             .map(|hash| ProtocolId::from_hex(hash).expect("an info hash"))
             .collect(),
         ..ProcessTorrentParams::default()
     };
-    let job = process_torrent_job(&params, QueueJobOptions::default()).expect("a job");
-    let receipt = QueueStore::new(database.pool.clone())
-        .insert_job_idempotent(&job)
-        .await
-        .expect("insert the job");
-    matches!(receipt, ActiveJobInsertReceipt::Inserted { .. })
+    process_torrent_job(&params, QueueJobOptions::default()).expect("a job")
 }
 
 /// Has a worker claim this job. `None` if the queue does not give it out.
@@ -101,6 +105,18 @@ impl Running {
     }
 }
 
+/// Makes every job due whose row is free.
+pub(super) async fn make_all_due(database: &Database) {
+    sqlx::query(
+        "UPDATE queue_jobs SET run_after = clock_timestamp() - interval '1 second' \
+         WHERE id IN (SELECT id FROM queue_jobs WHERE status IN ('pending', 'retry') \
+                      AND run_after > clock_timestamp() FOR UPDATE SKIP LOCKED)",
+    )
+    .execute(&database.pool)
+    .await
+    .expect("make the jobs due");
+}
+
 /// Makes this job due, and no other. Locked jobs stay as they are.
 async fn make_due(database: &Database, id: &str) {
     sqlx::query(
@@ -115,7 +131,7 @@ async fn make_due(database: &Database, id: &str) {
     .expect("make one job due");
 }
 
-async fn read_torrents(pool: &PgPool, payload: &str) -> Read {
+pub(super) async fn read_torrents(pool: &PgPool, payload: &str) -> Read {
     let params: ProcessTorrentParams = serde_json::from_str(payload).expect("a payload");
     let hashes: Vec<&[u8]> = (params.info_hashes.iter())
         .map(|id| id.as_bytes().as_slice())

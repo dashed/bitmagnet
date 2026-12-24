@@ -895,6 +895,7 @@ jobs:
       BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1061,6 +1062,7 @@ jobs:
         run: |
           cargo test -p bitmagnet-db -- --ignored
           cargo test -p bitmagnet-dht-crawler --test pipeline_pg -- --ignored --test-threads=1
+          cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test queue_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test ensure_job -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1

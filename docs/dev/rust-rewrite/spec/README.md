@@ -21,6 +21,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
+| `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, or counted as lost, whatever happens to the save? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
@@ -79,6 +80,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
+| What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock` | `drive-crawler-save.sh`, `save_pg/` | `campaigns.py drivers`, `cargo test --test save_pg` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
@@ -383,6 +385,38 @@ workers. It must fail.
 ```sh
 export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
 spock test docs/dev/rust-rewrite/spec/ensure_job.spock
+```
+
+## What the crawler saves
+
+The crawler collects up to 1,000 torrents, and saves them with their jobs in one transaction. An active
+job for the same torrents used to roll back all of them, in Go and in Rust. Now the writer asks for its
+jobs as [above](#a-job-for-a-change). After an error that has nothing to do with the batch, such as a
+broken connection or a deadlock, it saves the batch again, three times at most.
+
+`crawler_save.spock` has two crawlers whose batches overlap, and jobs that wait, run and fail. A
+statement can fail, a commit can fail, its reply can get lost, and a crawler can be killed. The rules:
+
+- Each torrent that is new or has changed has a job that will read it as it is now, or has been read.
+- A batch is saved whole, or nothing of it is.
+- What a crawler counts as saved is saved, and what it counts as rejected is not. If it got no reply to
+  a commit and gives up, it counts the batch as unknown.
+- An active job costs no batch, and neither does one error that may pass.
+
+`as_before` is what Go and Rust did, and breaks the last rule. The `bug_` models show why a job can't be
+skipped if one is active, or added after the commit: a job that runs may have read the torrents before
+they changed, and a crawler can be killed in between.
+
+`drive-crawler-save.sh` has the real worker and the real writer take each step on PostgreSQL. All their
+connections go through a proxy that holds each `BEGIN` and `COMMIT` until a step decides what becomes of
+it. The jobs are claimed and settled by the Rust queue, with a handler that only reads the torrents.
+What is saved is read over other connections. Four `bug_` tests must fail: a crawler that loses its batch
+to an active job, one that saves nothing, and one each that takes a missing reply for success and success
+for a missing reply.
+
+```sh
+export BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=...   # migrated, and used by nothing else
+spock test docs/dev/rust-rewrite/spec/crawler_save.spock
 ```
 
 ## One loop for the queue workers
@@ -1049,6 +1083,9 @@ longer needed. The model has two limits to keep in mind:
   has three windows of up to two pages, or one window of four. A power cut there leaves up to two
   files that are not listed, and takes back nothing: that is for the Spock model. It assumes that a
   merge ends.
+- `crawler_save.spock` has two torrents, and up to three batches with one fault or two with three. A
+  worker reads the torrents once, at the claim. A connection that is dead but not closed holds up the
+  real crawler for as long as the system keeps it, which is in no model.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
   the driven runs. A hash comes only once, a batch fails or succeeds as a whole, and no stage panics. The
   nine tasks of the maintenance are one object there, and so are the routing table and the blocking

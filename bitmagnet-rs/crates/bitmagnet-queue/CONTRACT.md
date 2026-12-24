@@ -27,12 +27,6 @@ program, its mirror and its consumer are gone. What is left of it:
   and revoke `PUBLIC` execution. No Rust program calls them. The PostgreSQL gate
   calls them directly, and proves that such a role can write neither queue nor any
   cursor by itself, and cannot settle a live job.
-- The DHT crawler's classifier target `shadow`, which writes a byte-identical
-  Go-default payload to `process_torrent_shadow`. Nothing takes those jobs. The
-  crawler's atomic writer uses a plain queue insert, so an active fingerprint
-  conflict rolls back the surrounding torrent transaction. The target must stay
-  off until some program owns the queue and its admission, capacity and collision
-  policy.
 
 Rust deliberately uses PostgreSQL `clock_timestamp()` for eligibility,
 deadline, settlement, and retry scheduling instead of binding the application
@@ -256,7 +250,7 @@ job and has not committed yet. So a worker that has settled B and asks for A, an
 B that has added A, wait for each other. The settle comes before the worker's call, and no order of
 the jobs prevents that. It takes two payloads that share torrents, one of them split into the other.
 PostgreSQL ends one of the two with `40P01`, and that transaction has to be tried again as a whole.
-Go's crawler and importer do so.
+The crawler, in Go and in Rust, and Go's importer do so.
 
 A transaction that has claimed one of the jobs itself must not call it, as the queue can't
 tell its own lock from none. `Ran` therefore gives out the transaction of a claim only after

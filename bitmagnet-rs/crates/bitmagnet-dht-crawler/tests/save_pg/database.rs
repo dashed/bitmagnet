@@ -15,6 +15,16 @@ use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Row as _};
 
 const TEMPLATE_URL: &str = "BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL";
 
+/// The tables that a save writes, in its order.
+pub(super) const STAGES: [&str; 6] = [
+    "torrents",
+    "torrent_files",
+    "torrent_file_summary",
+    "torrents_torrent_sources",
+    "torrent_pieces",
+    "queue_jobs",
+];
+
 /// The tables that a save writes next to `torrents`.
 const PARTS: [&str; 4] = [
     "torrent_files",
@@ -45,7 +55,7 @@ pub(super) struct Job {
     pub(super) id: String,
     pub(super) queue: String,
     pub(super) status: String,
-    pub(super) names: Vec<String>,
+    pub(super) fingerprint: String,
     pub(super) row: Value,
 }
 
@@ -56,8 +66,8 @@ impl Job {
 }
 
 impl Database {
-    /// Copies the database that the variable names. It must be migrated, and
-    /// nothing may be connected to it.
+    /// An empty copy of the database that the variable names. It must be migrated,
+    /// and nothing may be connected to it.
     pub(super) async fn copy(purpose: &str) -> Self {
         let template = std::env::var(TEMPLATE_URL)
             .unwrap_or_else(|_| panic!("{TEMPLATE_URL} must name a migrated database"));
@@ -97,10 +107,26 @@ impl Database {
         .execute(&pool)
         .await
         .expect("count the writes of each torrent");
-        Self {
+        let database = Self {
             server,
             name,
             options,
+            pool,
+        };
+        database.empty().await;
+        database
+    }
+
+    /// The same database, over connections that nothing has used yet.
+    pub(super) async fn reconnected(&self) -> Self {
+        let pool = (PgPoolOptions::new()
+            .connect_with(self.options.clone())
+            .await)
+            .expect("connect once more");
+        Self {
+            server: self.server.clone(),
+            name: self.name.clone(),
+            options: self.options.clone(),
             pool,
         }
     }
@@ -117,6 +143,55 @@ impl Database {
         .execute(&mut admin)
         .await
         .expect("drop the copy");
+    }
+
+    /// From now on a statement fails if [`Self::set_fault`] says so.
+    pub(super) async fn install_faults(&self) {
+        let triggers: String = (STAGES.iter())
+            .map(|table| {
+                format!(
+                    "CREATE TRIGGER test_fault BEFORE INSERT ON public.{table} \
+                     FOR EACH STATEMENT EXECUTE FUNCTION public.test_fault();"
+                )
+            })
+            .collect();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE TABLE public.test_faults (program text, stage text, code text); \
+             CREATE FUNCTION public.test_fault() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             DECLARE error text; \
+             BEGIN \
+               SELECT code INTO error FROM public.test_faults \
+               WHERE stage = TG_TABLE_NAME AND current_setting('application_name') LIKE program; \
+               IF FOUND THEN \
+                 RAISE EXCEPTION 'test: this statement fails' USING ERRCODE = error; \
+               END IF; \
+               RETURN NULL; \
+             END $$; \
+             {triggers}"
+        )))
+        .execute(&self.pool)
+        .await
+        .expect("install the faults");
+    }
+
+    /// The program's next insert into the table fails. `passes`: with an error
+    /// that may not come back.
+    pub(super) async fn set_fault(&self, program: &str, stage: &str, passes: bool) {
+        sqlx::query("INSERT INTO test_faults VALUES ($1, $2, $3)")
+            .bind(program)
+            .bind(stage)
+            .bind(if passes { "40P01" } else { "P0001" })
+            .execute(&self.pool)
+            .await
+            .expect("set a fault");
+    }
+
+    pub(super) async fn clear_fault(&self, program: &str) {
+        sqlx::query("DELETE FROM test_faults WHERE program = $1")
+            .bind(program)
+            .execute(&self.pool)
+            .await
+            .expect("clear a fault");
     }
 
     pub(super) async fn empty(&self) {
@@ -156,22 +231,19 @@ impl Database {
     /// Every row of `queue_jobs`, the oldest first.
     pub(super) async fn jobs(&self) -> Vec<Job> {
         sqlx::query(
-            "SELECT id, queue, status::text AS status, payload, to_jsonb(queue_jobs) AS row \
+            "SELECT id, queue, status::text AS status, fingerprint, to_jsonb(queue_jobs) AS row \
              FROM queue_jobs ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
         .await
         .expect("read the jobs")
         .iter()
-        .map(|row| {
-            let payload: Value = row.get("payload");
-            Job {
-                id: row.get("id"),
-                queue: row.get("queue"),
-                status: row.get("status"),
-                names: serde_json::from_value(payload["InfoHashes"].clone()).expect("InfoHashes"),
-                row: row.get("row"),
-            }
+        .map(|row| Job {
+            id: row.get("id"),
+            queue: row.get("queue"),
+            status: row.get("status"),
+            fingerprint: row.get("fingerprint"),
+            row: row.get("row"),
         })
         .collect()
     }

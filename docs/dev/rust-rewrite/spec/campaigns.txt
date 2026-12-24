@@ -55,6 +55,24 @@ model ensure_job::bug_no_lock_on_the_job_that_waits                       invari
 model ensure_job::bug_the_own_job_is_not_marked_first                     invariant State::every_change_is_read
 model ensure_job::bug_no_fixed_order                                      invariant State::no_deadlock
 
+model crawler_save::crawler_save                                         ok
+model crawler_save::a_batch_that_keeps_failing                           ok
+model crawler_save::everything_is_read_once_the_crawlers_stop            ok
+model crawler_save::beside_workers_that_look_again                       ok
+model crawler_save::a_job_for_each_torrent                               ok
+model crawler_save::as_before                                            invariant State::no_batch_is_lost_for_nothing
+model crawler_save::bug_an_active_job_is_enough                          invariant State::every_change_is_read
+model crawler_save::bug_an_active_job_is_enough_beside_a_last_look       invariant State::every_change_is_read
+model crawler_save::a_job_after_the_commit                               ok
+model crawler_save::bug_a_job_after_the_commit                           invariant State::every_change_is_read
+model crawler_save::bug_a_job_after_the_commit_beside_go                 invariant State::every_change_is_read
+model crawler_save::bug_saves_nothing                                    invariant State::no_batch_is_lost_for_nothing
+model crawler_save::bug_takes_silence_for_success                        invariant State::answers_are_true
+model crawler_save::bug_takes_silence_for_failure                        invariant State::answers_are_true
+model crawler_save::bug_forgets_that_it_heard_nothing                    invariant State::answers_are_true
+model crawler_save::bug_gives_up_at_once                                 invariant State::no_batch_is_lost_for_nothing
+model crawler_save::as_before_driven                                     ok
+
 model crawler_stages::room_for_one                               ok
 model crawler_stages::room_for_two                               ok
 model crawler_stages::one_move_at_a_time                         ok
@@ -257,6 +275,15 @@ driver queue_standby::bug_worker_without_a_lock                   diverges
 
 driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
 driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
+
+driver crawler_save::real_crawler                              ok in 60 runs
+driver crawler_save::real_crawler_that_keeps_failing           ok in 60 runs
+driver crawler_save::real_crawler_with_several_jobs            ok in 20 runs
+driver crawler_save::the_crawler_as_before                     ok in 60 runs
+driver crawler_save::bug_real_crawler_fails_the_batch          diverges
+driver crawler_save::bug_real_crawler_saves_nothing            diverges
+driver crawler_save::bug_real_crawler_takes_silence_for_successdiverges
+driver crawler_save::bug_real_crawler_takes_success_for_silencediverges
 
 driver crawler_stages::real_crawler                                     ok in 60 runs
 driver crawler_stages::real_crawler_with_room_for_two                   ok in 60 runs
