@@ -40,7 +40,7 @@ Exact keys — **no aliases**. Unknown params are ignored.
 |-----|-------|-------------------|
 | `t` | `ParamType` | string; function selector (§1) |
 | `q` | `ParamQuery` | string; empty string ⇒ no search-string predicate |
-| `cat` | `ParamCat` | repeatable **and** CSV: `QueryArray("cat")` then `strings.Split(v, ",")`; each token `strconv.Atoi`, **non-integer tokens silently dropped** (`handler.go:47`) |
+| `cat` | `ParamCat` | repeatable **and** CSV: `QueryArray("cat")` then `strings.Split(v, ",")`; each token `strconv.Atoi`, **non-integer tokens silently dropped** (`handler.go:47`), also one beyond 64 bits. Which categories the rest stand for: §4 |
 | `imdbid` | `ParamIMDBID` | string; non-empty ⇒ `NullString` set |
 | `tmdbid` | `ParamTMDBID` | string; non-empty ⇒ `NullString` set |
 | `season` | `ParamSeason` | int via `Atoi`; **only parsed when non-empty AND `Atoi` succeeds**; episode is only read *inside* a valid season block (`handler.go:70`) |
@@ -107,8 +107,19 @@ Leaf categories carry `Subcat: []Subcategory{}` (empty slice ⇒ no child elemen
 ## 4. Category-ID → search-criteria mapping (`adapter/search_options.go:59`)
 
 Lane T owns this mapping; it produces abstract criteria the query crate turns
-into SQL. For each `cat` in `r.Cats`, `switch` on `Category.Has(cat)` (a
-top-level matches itself or any subcat, `category.go:15`):
+into SQL.
+
+First, one function decides which categories the request is about: Go's
+`ChooseCategories` (`category.go`), `choose_categories` here. Nothing else does.
+
+1. Categories of §3: those. Others next to them change nothing.
+2. Only others, and some lie under a main category of §3: these main categories.
+   `cat=5070` finds what `cat=5000` finds, `cat=2040,2070` only what 2040 finds.
+3. Only others, and no main category for them (`cat=1000`): nothing.
+4. No category (`cat=`, or only text that is no number): no condition.
+
+Then, for each chosen `cat`, `switch` on `Category.Has(cat)` (a top-level matches
+itself or any subcat):
 
 - **CategoryMovies (2000)**: add `ContentType=Movie` *unless* (`t=movie` AND
   `cat != 2000`). Then sub-switch:
@@ -124,12 +135,22 @@ top-level matches itself or any subcat, `category.go:15`):
 - **CategoryAudio (3000)**: `ContentType=Music`. (3030 is matched by the
   Audiobook arm *first* — Go `switch` order matters: Audiobook before Audio.)
 - **CategoryBooksComics (7030)**: `ContentType=Comic`.
-- **CategoryBooks (7000)**: `ContentType ∈ {Ebook,Comic,Audiobook}` — NB this arm
-  appends directly to `options` (a top-level `Where`), not to `catCriteria`
-  (`search_options.go:136`); a quirk to preserve.
+- **CategoryBooks (7000)**: `ContentType ∈ {Ebook,Comic,Audiobook}`.
+- **CategoryOther (8000)**: `ContentType IS NULL`, the torrents that carry this
+  category in a feed (§5).
 
 Per-cat criteria are `And`-combined, and the set of cats is `Or`-combined into one
-`Where` (`search_options.go:144`). `t=` function itself also injects a content-type
+`Where`: a torrent has to be in one of the categories.
+
+**Deliberate change.** Go did three things differently until it got the same
+rules, and the port had copied them. They are not quirks to preserve:
+
+- Books was a condition of its own next to the others, so `cat=2000,7000` found
+  only what is a film and a book at once: the torrents of unknown type.
+- 8000 gave no condition, so it found every torrent.
+- An unknown category gave no condition either: `cat=1000` found every torrent.
+
+ `t=` function itself also injects a content-type
 criterion (search=none, movie=Movie, tvsearch=TvShow[+episodes], music=Music,
 book={Ebook,Comic,Audiobook}) — that part is the query crate's (§7).
 
