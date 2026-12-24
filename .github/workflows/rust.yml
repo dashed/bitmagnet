@@ -107,6 +107,16 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  # Whether each guarantee has the evidence that docs/dev/rust-rewrite/assurance.md claims, and
+  # whether there is a new way around the code that owns it.
+  assurance:
+    name: assurance matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ../docs/dev/rust-rewrite/spec/assurance.py check
+      - run: ../docs/dev/rust-rewrite/spec/assurance.py controls
+
   clippy:
     name: clippy
     runs-on: ubuntu-latest
