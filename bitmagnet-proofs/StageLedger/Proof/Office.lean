@@ -159,6 +159,7 @@ theorem acts_same {b : Nat} {a : Bool} (hb : s.acts b = some a) (c : Nat) :
   · rename_i h; rw [h, hb]
   · rfl
 
+/-- Each call of the code goes with a step of the specification. -/
 theorem call_spec {limit : Nat} {o : Office} {s : Stage} (h : Stands limit o s) (c : Call)
     (room : s.size < U64.max) :
     o.call c ⦃ x => x.1 = (s.step limit c.step).1 ∧ Stands limit x.2 (s.step limit c.step).2 ⦄ := by
@@ -295,5 +296,23 @@ theorem call_spec {limit : Nat} {o : Office} {s : Stage} (h : Stands limit o s) 
     simp only [step]; exact items_of_closed
 
 end Office
+
+open Office
+
+theorem calls_spec {limit : Nat} : ∀ (cs : List Call) {o : Office} {s : Stage}, Stands limit o s →
+    s.size + cs.length ≤ U64.max →
+    o.calls cs ⦃ x => x.1 = (Stage.run limit s (cs.map Call.step)).1 ∧
+      Stands limit x.2 (Stage.run limit s (cs.map Call.step)).2 ⦄
+  | [], o, s, h, _ => by simp only [Office.calls, spec_ok]; exact ⟨rfl, h⟩
+  | c :: cs, o, s, h, hc => by
+    rw [List.length_cons] at hc
+    simp only [Office.calls]
+    apply spec_bind (call_spec h c (by omega))
+    rintro ⟨x, o'⟩ ⟨h1, h2⟩
+    have := Stage.size_step (limit := limit) s c.step
+    apply spec_bind (calls_spec cs h2 (by omega))
+    rintro ⟨xs, o''⟩ ⟨h3, h4⟩
+    refine (spec_ok _).2 ?_
+    exact ⟨by simp only [List.map_cons, Stage.run]; rw [← h1, ← h3], h4⟩
 
 end bitmagnet_stage_ledger

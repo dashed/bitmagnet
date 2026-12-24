@@ -15,11 +15,13 @@ trap 'rm -rf "$scratch"' EXIT
 unset RUSTUP_TOOLCHAIN # Charon takes its own
 status=0
 
-while read -r crate folder; do
-  # From the public functions on, all that they call. The derived `Debug` is left out: that of a type which
-  # contains itself does not compile in Lean, and no theorem could be about a function that calls it.
+while read -r crate folder options; do
+  # From the public functions on, all that they call, and what the crate's own options in crates.txt say.
+  # The derived `Debug` is left out: that of a type which contains itself does not compile in Lean, and no
+  # theorem could be about a function that calls it.
+  # shellcheck disable=SC2086 # The options are several words.
   (cd ../bitmagnet-rs && "$tools/charon" cargo --preset=aeneas --start-from-pub \
-    --exclude '{impl core::fmt::Debug for _}' --dest-file "$scratch/$folder.llbc" -- \
+    --exclude '{impl core::fmt::Debug for _}' $options --dest-file "$scratch/$folder.llbc" -- \
     --package "$crate" --locked)
   "$tools/aeneas" -backend lean -no-progress-bar -dest "$scratch/$folder" "$scratch/$folder.llbc"
   files=("$scratch/$folder"/*.lean)

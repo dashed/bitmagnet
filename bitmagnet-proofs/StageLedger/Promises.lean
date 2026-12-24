@@ -16,22 +16,6 @@ namespace bitmagnet_stage_ledger
 
 open Office
 
-theorem calls_spec {limit : Nat} : ∀ (cs : List Call) {o : Office} {s : Stage}, Stands limit o s →
-    s.size + cs.length ≤ U64.max →
-    o.calls cs ⦃ x => x.1 = (Stage.run limit s (cs.map Call.step)).1 ∧
-      Stands limit x.2 (Stage.run limit s (cs.map Call.step)).2 ⦄
-  | [], o, s, h, _ => by simp only [Office.calls, spec_ok]; exact ⟨rfl, h⟩
-  | c :: cs, o, s, h, hc => by
-    rw [List.length_cons] at hc
-    simp only [Office.calls]
-    apply spec_bind (call_spec h c (by omega))
-    rintro ⟨x, o'⟩ ⟨h1, h2⟩
-    have := Stage.size_step (limit := limit) s c.step
-    apply spec_bind (calls_spec cs h2 (by omega))
-    rintro ⟨xs, o''⟩ ⟨h3, h4⟩
-    refine (spec_ok _).2 ?_
-    exact ⟨by simp only [List.map_cons, Stage.run]; rw [← h1, ← h3], h4⟩
-
 /-- **Every history.** New books for a stage with any limit, and any calls after that, at most as many as a
 `u64` can count: none panics or overflows, each answers like the stage of the specification, and each number
 of the books is the true one (`Shows.counts`): how many items or results that stage has with that fate. -/
@@ -41,7 +25,8 @@ theorem every_history (limit : U64) (cs : List Call) (h : cs.length ≤ U64.max)
       x.1 = r.1 ∧ x.2.ledger.counts.shown = r.2.numbers ∧ Stands limit.val x.2 r.2 ⦄ := by
   apply spec_bind (with_limit_spec limit)
   intro t ht
-  apply spec_mono (calls_spec cs (o := { ledger := t }) ⟨ht, rfl, fun b => by simp [Stage.acts]⟩ (by simpa [Stage.size] using h))
+  have h0 : Stands limit.val { ledger := t } {} := ⟨ht, rfl, fun b => by simp [Stage.acts]⟩
+  apply spec_mono (calls_spec cs h0 (by simpa [Stage.size] using h))
   rintro x ⟨h1, h2⟩
   exact ⟨h1, h2.shows.counts, h2⟩
 
@@ -61,7 +46,9 @@ theorem no_result_is_lost (h : Shows limit t s) : t.counts.found.val = t.counts.
   have := h.each; have := (Stage.numbers_sum s).2.1; omega
 
 /-- 2. No more batches than the limit are at work. -/
-theorem the_limit_holds (h : Shows limit t s) : s.batches.length ≤ limit := h.sound.room
+theorem the_limit_holds (h : Shows limit t s) :
+    t.batches.val = s.batches.length ∧ t.batches.val ≤ limit :=
+  ⟨h.batches, h.batches ▸ h.sound.room⟩
 
 /-- 2. A batch gets to work exactly if the stage is open and there is room. So books that refuse everything
 could not have these theorems. -/
@@ -71,7 +58,8 @@ theorem starts_while_there_is_room (h : Shows limit t s) :
   rintro ⟨x, t'⟩ ⟨_, h2⟩
   by_cases hr : s.isClosed = true ∨ limit ≤ s.batches.length
   · have hr' : ¬(s.isClosed = false ∧ s.batches.length < limit) := by
-      rintro ⟨a, b⟩; rcases hr with hr | hr
+      rintro ⟨a, b⟩
+      rcases hr with hr | hr
       · simp [a] at hr
       · omega
     cases x with
@@ -81,6 +69,23 @@ theorem starts_while_there_is_room (h : Shows limit t s) :
     cases x with
     | none => simp only [step, hr, ite_false] at h2; exact absurd h2.1 (by simp)
     | some e => simpa using hr'
+
+/-- 2. And `has_room` says so before. -/
+theorem has_room_is_true (h : Shows limit t s) :
+    t.has_room ⦃ r => r = true ↔ s.isClosed = false ∧ s.batches.length < limit ⦄ :=
+  spec_mono (has_room_spec h) (by rintro _ rfl; simp)
+
+/-- 3. After the end of the stage, whatever is called: no item is taken any more, and no batch gets to work. -/
+theorem nothing_starts_after_the_end {o : Office} (h : Stands limit o s) (hc : s.isClosed = true)
+    (cs : List Call) (room : s.size + cs.length ≤ U64.max) :
+    o.calls cs ⦃ x => x.2.started = o.started ∧
+      x.2.ledger.counts.taken.val = o.ledger.counts.taken.val ⦄ := by
+  apply spec_mono (calls_spec cs h room)
+  rintro x ⟨_, h2⟩
+  have h3 := closed_run (limit := limit) (cs.map Call.step) hc
+  refine ⟨by rw [h2.started, h.started, h3.2.1], ?_⟩
+  rw [h2.shows.each.1, h.shows.each.1]
+  exact h3.2.2
 
 /-- 3. When the last batch has ended after the end of the stage, all that it took is worked, given up,
 dropped, unsure or failed, and no result waits. -/
