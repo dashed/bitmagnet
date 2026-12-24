@@ -177,8 +177,8 @@ model torznab_feed::driven                                           ok
 model torznab_feed::driven_with_a_short_limit                        ok
 model torznab_feed::driven_by_changes                                ok
 model torznab_feed::driven_slowly                                    ok
-model torznab_feed::driven_with_a_client_that_leaves                 ok
-model torznab_feed::driven_with_a_client_that_waits                  ok
+model torznab_feed::driven_with_a_client_that_leaves                 ok in only 13 states
+model torznab_feed::driven_with_a_client_that_waits                  ok in only 23 states
 model torznab_feed::driven_with_failures                             ok
 
 # everystate, for each configuration of a chart
