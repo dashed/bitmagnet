@@ -420,6 +420,7 @@ test importer.test::TestSpockDrive                                              
 test httpserver.test::TestImport                                                      ok
 test httpserver.test::TestARepeatedImport                                             ok
 test httpserver.test::TestABadLineClosesTheImport                                     ok
+test httpserver.test::TestALineWithoutAHashIsRefused                                  ok
 test httpserver.test::TestAClashDoesNotFailTheNextGroup                               ok
 test httpserver.test::TestADisconnectEndsTheImport                                    ok
 
