@@ -46,7 +46,7 @@ where
 }
 
 /// Claims one job as `claim` says, runs `handler` on it, and settles it.
-pub async fn consume<H, Fut>(
+pub(crate) async fn consume<H, Fut>(
     store: &QueueStore,
     claim: Claim<'_>,
     handler: H,
@@ -64,7 +64,7 @@ where
 }
 
 /// [`consume`] for the next `process_torrent` job that `admission` takes.
-pub async fn consume_process_torrent<H, Fut>(
+pub(crate) async fn consume_process_torrent<H, Fut>(
     store: &QueueStore,
     admission: ProcessTorrentAdmission,
     excluded_ids: &[String],
@@ -83,7 +83,7 @@ where
 }
 
 /// [`consume`] for the next job of `queue`, which ends or fails.
-pub async fn consume_one<H, Fut, E>(
+pub(crate) async fn consume_one<H, Fut, E>(
     store: &QueueStore,
     queue: &str,
     handler: H,
