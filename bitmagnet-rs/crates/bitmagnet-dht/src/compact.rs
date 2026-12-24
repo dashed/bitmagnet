@@ -224,6 +224,9 @@ pub enum CompactCodecError {
     WrongAddressFamily { expected: &'static str },
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
