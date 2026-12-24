@@ -2262,7 +2262,7 @@ mod tests {
         )
         .with_blocking_failure_metrics(failures.clone());
         let blocking = PersistWriterPlanError::Persist {
-            retry: None,
+            retry: false,
             source: crate::PersistError::Blocking(Box::new(
                 bitmagnet_blocking::BlockingError::Store(Box::new(std::io::Error::other(
                     "store unavailable",
@@ -2270,7 +2270,7 @@ mod tests {
             )),
         };
         let database = PersistWriterPlanError::Persist {
-            retry: None,
+            retry: false,
             source: crate::PersistError::Database(sqlx::Error::PoolTimedOut),
         };
 
