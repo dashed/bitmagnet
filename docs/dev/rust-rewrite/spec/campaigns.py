@@ -372,7 +372,7 @@ def proofs():
     files = []
     for line in (PROOFS / "crates.txt").read_text().splitlines():
         if line.strip() and not line.startswith("#"):
-            _, folder = line.split()
+            _, folder, *_ = line.split()
             files += (PROOFS / folder).glob("**/*.lean")
             for name in ("Translated", "Spec", "Promises"):
                 if PROOFS / folder / f"{name}.lean" not in files:

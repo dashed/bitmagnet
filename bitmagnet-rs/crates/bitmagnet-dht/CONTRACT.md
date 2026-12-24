@@ -297,9 +297,10 @@ their equal client projection.
 The fourteenth slice added a finite, sequential supervisor for the partial
 driver. It is gone with the driver. Its three recorded differences from Go
 (`ping_find_node_supervisor.jsonl`) replay on `DhtConcurrentSupervisor`: Go's
-answer to an unknown method is matched byte for byte; Go logs and continues
-after a reply-send error where Rust stops with the typed error; and Go panics on
-an active receive error where Rust stops with the typed transport failure.
+answer to an unknown method is matched byte for byte; both log a reply that
+cannot be sent and continue; and Go panics on the first active receive error,
+where Rust tries again and stops with the typed error if the socket is gone. See
+[What ends the loop](#what-ends-the-loop).
 Receivers and senders must be cancellation-safe: dropping a pending future has
 no effect on the datagrams that follow.
 
@@ -662,9 +663,10 @@ identity. An accepted announce mutates the table before the sender is called,
 and no typed send failure, backpressure, shutdown, task abort, or panic of the
 sender rolls it back or repeats the send.
 
-Production Go logs and swallows its one scripted send failure, and panics on a
-receive error or an overreported length. Rust ends with the exact typed error in
-all three cases. Those are explicit hardenings, not wire-parity claims.
+Production Go logs and swallows its one scripted send failure, and so does Rust.
+Go panics on a receive error or an overreported length. Rust ends with the exact
+typed error if five receives in a row fail like that. That is an explicit
+hardening, not a wire-parity claim.
 
 The twenty-second bounded source-only slice adds the two production DHT rate
 policies as independent, cloneable values, without wiring either policy into a
@@ -756,10 +758,9 @@ The twenty-third slice adds the first owned Tokio DHT runtime composition:
   transaction registry, dispatcher, driver, and supervisor, eagerly binds one
   IPv4 UDP socket, and spawns one owned receive task;
 - the task repeatedly drives finite 255-datagram supervisor batches but owns
-  the overall continuous lifetime. Each batch remains sequential and retains
-  its typed receive and reply-send failure. Eager typed bind and task exit are
+  the overall continuous lifetime. Eager typed bind and task exit are
   deliberate hardenings over Go's lazy server construction, detached read
-  goroutine, swallowed reply-send errors, and live receive panic;
+  goroutine, and live receive panic;
 - `DhtRuntimeClient` mirrors all five typed outbound query methods. Clones
   share the transaction registry and production outbound per-IP limiter, and
   every query waits for limiter admission before registration and send. The
@@ -807,15 +808,15 @@ query fan-out:
   causes no KTable mutation. This fixed bound and refuse-newest overload policy
   are deliberate hardenings over Go's unbounded goroutine per decoded query;
 - shutdown stops admission, aborts every handler, and fully drains the owned
-  task set before returning. The first observed receive or reply-send failure
-  performs the same sibling cleanup and retains the existing exact
-  `DhtDriverError`. A handler panic resumes its original payload after cleanup,
+  task set before returning. A socket that is gone performs the same sibling
+  cleanup and retains its last error. A handler panic resumes its original
+  payload after cleanup,
   so the runtime's existing Tokio `JoinError` boundary remains exhaustive.
   Accepted responder mutations still precede send and are never rolled back by
   backpressure, send failure, or shutdown; and
 - deterministic channel gates hold one reply send pending while delivering a
   later registered response, prove capacity-one refusal before mutation and later
-  slot reuse, retain an exact send failure while aborting a blocked sibling,
+  slot reuse, keep a blocked sibling and free the slot after a failed send,
   preserve a handler panic payload, and prove shutdown drains the blocked
   handler. The checked Go concurrency/inbound oracle separately records Go's
   actual blocked-send/later-response partial order and the exact production
@@ -855,24 +856,24 @@ The twenty-fifth slice adds bounded inbound admission and rejection to
   every queued rejection; `DhtRuntime` fixes it at 64 total. Once exhausted,
   the newest denial is counted and dropped before reply construction, without
   cloning or polling a sender and without responder or table effects;
-- Rust deliberately treats a rejection encode or transport failure as the
-  exact terminal `DhtDriverError::Send`, retaining the prepared 201 outcome and
-  original error. Go's production handler logs and swallows its reply-send
-  failure instead. Shutdown, receive failure, either send failure, or a child
-  panic stops admission, aborts, and fully drains both owned task sets before
-  returning or resuming the original panic payload. No rejection worker is
-  detached;
+- a rejection that cannot be encoded or sent is counted and logged like any
+  other reply, and the next one goes out. Shutdown, a socket that is gone, or a
+  child panic stops admission, aborts, and fully drains both owned task sets
+  before returning or resuming the original panic payload. No rejection worker
+  is detached;
 - response and error envelopes continue to bypass handler capacity, the
   inbound policy, and the rejection lane, reaching the transaction registry
   inline even while handler and rejection sends are backpressured; and
-- cloneable `DhtInboundStats` exposes nine saturating monotonic counters.
+- cloneable `DhtInboundStats` exposes twelve saturating monotonic counters.
   `admitted` counts capacity-eligible policy admissions;
   `denied_per_ip`, `denied_global`, and `denied_handler_capacity` classify the
   three denial boundaries; `rejection_queued` counts FIFO acceptance;
   `rejection_queue_full_dropped` counts newest rejections refused by the total
   bound; `rejection_sent` counts completed successful sends; and
-  `rejection_encode_failed` and `rejection_transport_failed` classify the two
-  terminal rejection-send failures. A snapshot uses independent relaxed loads
+  `rejection_encode_failed` and `rejection_transport_failed` classify the
+  rejections that could not be sent, as `reply_encode_failed` and
+  `reply_transport_failed` do for the other replies; and `receive_failed`
+  counts receives that failed. A snapshot uses independent relaxed loads
   and is explicitly not transactional across fields.
 
 `DhtRuntime::start` constructs the production inbound limiter and the
@@ -884,8 +885,8 @@ without a policy, so no query is dropped in silence.
 Deterministic supervisor gates cover capacity-before-policy token
 preservation, per-IP/global receive order, exact 201 wire shape and
 drop-before-mutation, response delivery and admitted-query progress while a
-rejection blocks, the active-plus-queued bound and drop-newest recovery, exact
-terminal rejection-send error retention, stats accounting, sibling cleanup,
+rejection blocks, the active-plus-queued bound and drop-newest recovery, a
+rejection that cannot be sent, stats accounting, sibling cleanup,
 and panic-payload preservation. The checked real-Go concurrency/inbound oracle
 records the production server read/handler path, its blocked-send partial
 order, and the exact direct-handler rejection envelope through its documented
@@ -900,8 +901,8 @@ Release verification ran the focused gate repeatedly without relying on the
 client's outbound wait.
 
 This slice still excludes Go's five-second responder timeout, configurable
-handler or rejection capacities, reply-send logging, Prometheus integration,
-responder discovery, crawler scheduling, persistence, external bootstrap
+handler or rejection capacities, Prometheus integration, responder discovery,
+ crawler scheduling, persistence, external bootstrap
 traffic, application/Fx or deployment wiring, and any production rollout.
 
 The twenty-sixth slice adds caller-controlled outbound admission to the owned
@@ -3659,3 +3660,26 @@ This slice supersedes slice thirty-eight only where that historical checkpoint
 states that the discovery reservation permit is crate-private and not a public
 API expansion. Slice thirty-eight's producer behavior and every later
 discovery queue, counter, shutdown, and supervisor contract remain unchanged.
+
+## What ends the loop
+
+`DhtConcurrentSupervisor::run` takes every datagram, so its end is the end of the
+DHT. Anybody can send a datagram, and has a say in where the reply goes and how
+long it gets. So nothing that one peer can bring about ends it:
+
+| What fails | What happens | Go |
+|---|---|---|
+| A reply, or a rejection | It is counted by its kind, encode or transport. Its slot is free again, and all others go on. The log has the first failure, and then one line a minute with their number. | Logs each one and goes on |
+| The answer to a query, by an error in the responder | The peer gets a 202. The log has the cause, also once a minute. | The same, and logs each one |
+| The decoding of a datagram | The datagram is dropped. | The same |
+| A receive | The loop tries again after 100, 200, 400 and 800 ms. Meanwhile replies go out, and a shutdown is not held up. A receive that works resets this. After five failures in a row the socket is gone, and the loop ends with the last error. | Panics at the first one |
+| Code of ours, by a panic | The panic ends the loop, and the caller sees it. | The process ends |
+
+A receive does not fail because of a peer. The buffer has room for the longest
+datagram that IPv4 has, and the socket takes nothing else than IPv4. If a peer
+refuses a datagram that was sent earlier, Linux tells that only to a socket with
+one fixed peer. Other systems tell it at the next receive; the receiver then takes
+the next datagram, and that is no failure.
+
+`docs/dev/rust-rewrite/spec/dht_loop.spock` is the model of this, and drives the
+real loop. `tests/no_peer_ends_the_loop.rs` does the same things to real sockets.
