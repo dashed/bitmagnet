@@ -4,6 +4,7 @@
 //! uses at the moment. Each test works in a copy of it.
 
 use std::error::Error as _;
+use std::future::Future;
 use std::str::FromStr as _;
 use std::time::{Duration, Instant};
 

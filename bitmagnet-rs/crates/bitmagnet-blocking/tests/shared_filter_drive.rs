@@ -143,14 +143,19 @@ impl SharedFilter {
         let process = self.processes.get_mut(name).context("a process")?;
         process.child.kill().await?;
         // A server that waits for a lock, or that commits, doesn't look whether its client is there.
-        let ended: Vec<bool> = sqlx::query_scalar(
-            "SELECT pg_terminate_backend(pid, 30000) FROM pg_stat_activity \
+        // An idle one does, and may be gone before it is told to go.
+        let deadline = Instant::now() + TIMEOUT;
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT pg_terminate_backend(pid, 1000) FROM pg_stat_activity \
              WHERE datname = current_database() AND application_name = $1",
         )
         .bind(name)
-        .fetch_all(&mut self.admin)
-        .await?;
-        ensure!(!ended.contains(&false), "a connection of {name} stays");
+        .fetch_optional(&mut self.admin)
+        .await?
+        .is_some()
+        {
+            ensure!(Instant::now() < deadline, "a connection of {name} stays");
+        }
         *process = Process::start(name, &process.url, &process.mistake)?;
         Ok(())
     }

@@ -362,7 +362,7 @@ mod tests {
         }
     }
 
-    fn check_both_ways(name: &str, tests: usize, case: fn(&mut Source) -> Case) {
+    fn check_both_ways(name: &str, tests: u64, case: fn(&mut Source) -> Case) {
         let config = Config::default()
             .name(name)
             .seed(20_261_224)
