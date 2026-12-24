@@ -87,14 +87,14 @@ The owned scrape-worker checkpoint is
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`44c0a8fd4a015596a5ac13f70386281d020d08f916c9f98a02a85a34f746dbbb`.
+`2d5a31bd38b1e6f92ef3178616cb54db9fceb4ffc6c065cfe1fa72d3bfe09459`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
 `990f4d503065ed08689df37881817386874f12cda2fdaeaeb56c05e12bbcc80e`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`95e404de9539d54f102eb71dbc6687c9c4c29fe6d3f973b5def43fbd60f1833c`.
+`b49e449ebd2dda9ba05a764f3bfca805ae9ae1852bcd9cc291816963c1fd9df1`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -319,13 +319,9 @@ silently choose a classifier destination.
 
 Shadow is only a routing-isolation seam at this checkpoint. It is not
 observe-only: torrent, file, summary, source, pieces, and queue rows remain one
-shared canonical PostgreSQL transaction. The direct DHT job also bypasses the
-existing processed-row mirror's sampling, eligibility, active-depth, and cursor
-admission contract. Its Go-default payload omits `ClassifierWorkflow` and
-`ClassifierFlags`, so the current `bitmagnet-ingest-shadow` runtime classifies
-it as unsupported and settles it without an A/B comparison. Mutating that
-payload to satisfy the flags-off consumer would break the byte-identical live
-producer contract and is outside this checkpoint.
+shared canonical PostgreSQL transaction. No program takes jobs from
+`process_torrent_shadow` since the ingest shadow is gone, so whatever the crawler
+puts there stays pending.
 
 The planner performs no lookup, route receive, clock read, database transaction,
 queue insertion, scrape send, retry, metric, logging, lifecycle, or shutdown
@@ -423,7 +419,7 @@ at most 100 rows per dynamic non-persistent statement; pieces and queue jobs use
 at most 10. Every stage preserves planner order and each chunk restarts its bind
 numbers. A statement result's affected-row count is deliberately ignored.
 
-The SQL conflict policy is source-derived from Go:
+The SQL conflict policy is source-derived from Go, except for the last point:
 
 - `torrents` conflicts on `info_hash` and updates only `name`, `files_status`,
   `files_count`, `updated_at`, `files_data`, and `file_extensions`;
@@ -434,15 +430,15 @@ The SQL conflict policy is source-derived from Go:
   `has_subtitle`, `has_audio`, `compressed_bytes`, and `updated_at`, preserving
   `created_at`; and
 - `queue_jobs` is a plain insert with no conflict suppression, so an active
-  fingerprint conflict fails and rolls back the whole transaction.
+  fingerprint conflict fails and rolls back the whole transaction. Go did that
+  too. It now calls `ensure_process_torrent_jobs`, and saves a batch again after
+  an error that may pass. This writer does neither yet.
 
-That collision behavior is an activation blocker for direct Shadow routing.
-The mirror normally admits scratch jobs with a bounded depth and ignores an
-already-active fingerprint, while this atomic writer neither owns those gates
-nor suppresses the conflict. A mirror-created or undrained direct Shadow job
-with the same queue-plus-payload fingerprint can therefore roll back the whole
-six-collection DHT transaction. Shadow must remain inactive until one producer
-owns the queue and its admission, consumer compatibility, capacity, and
+That collision behavior is an activation blocker for direct Shadow routing. This
+atomic writer has no limit on the queue's depth and does not suppress the conflict,
+so an undrained Shadow job with the same queue-plus-payload fingerprint can roll back
+the whole six-collection DHT transaction. Shadow must remain inactive until one
+producer owns the queue and its admission, consumer compatibility, capacity, and
 collision policy are explicitly proven.
 
 Hashes are bound directly as 20- or 32-byte `bytea`. `files_data = None` binds
@@ -623,7 +619,7 @@ state rather than across an arbitrary concurrent snapshot.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`95e404de9539d54f102eb71dbc6687c9c4c29fe6d3f973b5def43fbd60f1833c`,
+`b49e449ebd2dda9ba05a764f3bfca805ae9ae1852bcd9cc291816963c1fd9df1`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -747,6 +743,9 @@ put_hash_commands = responses_with_peers
 responses_with_peers = meta_info_queued + meta_info_closed_dropped
 ```
 
+Once the crawler has stopped, `queries_stopped` adds to `tasks_completed` and to
+`queries_succeeded + queries_failed`.
+
 After typed shutdown, `dequeued = tasks_completed +
 shutdown_tasks_cancelled`; `shutdown_recursive_nodes_dropped` extends the
 recursive equation, and `shutdown_meta_info_dropped` extends the metainfo
@@ -831,7 +830,8 @@ queries_succeeded
 ```
 
 `peer_values_ignored` counts response occurrences, including duplicates, and
-has no equality to the number of successful queries. After typed shutdown,
+has no equality to the number of successful queries. Once the crawler has stopped,
+`queries_stopped` extends the equations as in get-peers. After typed shutdown,
 `dequeued = tasks_completed + shutdown_tasks_cancelled`;
 `shutdown_recursive_nodes_dropped` extends the recursive-node equation; and
 `shutdown_persist_source_dropped` extends the successful-query/persist-source
@@ -939,6 +939,10 @@ tasks_completed = empty_peers_dropped + all_peers_failed + allowed + banned
 banned = block_calls_started = block_succeeded + block_failed_ignored
 allowed = persist_queued + persist_closed_dropped
 ```
+
+Once the crawler has stopped, `stopped` adds to `tasks_completed` in the first
+equation, `stopped_peer_occurrences` to `peer_occurrences`, and
+`stopped_request_attempts` to `request_attempts_started`.
 
 After typed shutdown:
 
@@ -1259,6 +1263,32 @@ Go error cause in KTable and does not reproduce the swallowed Go lane error.
 
 ## Lifecycle, cancellation, and accounting
 
+### How the pipeline stops
+
+A stop of the supervisor means that no node and no peer is asked any more
+(`search.rs`). In get-peers, scrape and request-metainfo, each open question ends
+at once, and one that would come later is not asked. The request is given up: it
+counts under `queries_stopped` or `stopped`, and the routing table is not told
+that the node failed.
+
+Everything else goes on until its input route closes, one stage after the other:
+
+- What a node or a peer gave before the stop goes on to the next stage. A torrent
+  is saved, and a scrape too.
+- A batch that is not full goes to the database as soon as its route closes, not
+  when its timer ends.
+- A hash that is to be blocked is blocked.
+
+So after a stop the pipeline waits only for the database. This is not what Go
+does: it cancels everything at once. `crawler_stages.spock` has the rules, and
+drives the real stages.
+
+The `run(shutdown)` of a single stage, which the rest of this section is about, is
+something else. It drops all that the stage has, and counts it. The supervisor uses
+it when another stage has failed.
+
+### How a stage ends early
+
 For `DhtInfoHashTriageWorker`, shutdown is biased before first input,
 batch-delay completion, input receive,
 filter completion, lookup completion, and output-send commitment. During a
@@ -1492,7 +1522,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`95e404de9539d54f102eb71dbc6687c9c4c29fe6d3f973b5def43fbd60f1833c`.
+`b49e449ebd2dda9ba05a764f3bfca805ae9ae1852bcd9cc291816963c1fd9df1`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1591,7 +1621,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`44c0a8fd4a015596a5ac13f70386281d020d08f916c9f98a02a85a34f746dbbb`.
+`2d5a31bd38b1e6f92ef3178616cb54db9fceb4ffc6c065cfe1fa72d3bfe09459`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
@@ -1902,8 +1932,8 @@ The following remain deliberately outside this checkpoint:
 - live peer-wire, DNS, UDP, throughput, backpressure, and shutdown-soak
   validation of the complete constructed graph;
 - activation of direct `process_torrent_shadow` routing, including exclusive
-  producer ownership, mirror coordination, bounded admission, compatible
-  consumer payload semantics, and active-fingerprint collision policy;
+  producer ownership, bounded admission, a consumer, and active-fingerprint
+  collision policy;
 - a producer-side `closed()` waiter on the typed triage input route;
 - image and deployment admission, dedicated network identity and policy,
   replicas-zero rollback rehearsal, fresh backup and isolated restore proof,

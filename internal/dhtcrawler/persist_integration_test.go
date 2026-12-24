@@ -5,6 +5,7 @@ package dhtcrawler
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -33,66 +34,118 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// These tests record what this crawler does. The Rust crawler differs on purpose: see
-// docs/dev/rust-rewrite/spec/crawler_save.spock.
-
 // A job is one row for up to 100 torrents, and the queue takes no second active row with the same
-// torrents. One such row that waits already costs the crawler its whole batch.
-func TestKnownLimitAWaitingJobLosesTheWholeBatch(t *testing.T) {
-	db := openGorm(t, databasetest.New(t, "crawler_conflict"), nil)
+// torrents. One such row must not cost the crawler its batch, and one that runs is not enough: it
+// may have read the torrents before the crawler changed them.
+func TestABatchThatMeetsAnActiveJob(t *testing.T) {
+	for name, test := range map[string]struct {
+		runs bool
+		jobs []string
+	}{
+		"that waits": {jobs: []string{""}},
+		"that runs":  {runs: true, jobs: []string{"", "#2"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := openGorm(t, databasetest.New(t, "crawler_active_job"), nil)
+			batch := make([]infoHashWithMetaInfo, 0, 250)
+			last := make([]protocol.ID, 0, 50)
 
-	batch := make([]infoHashWithMetaInfo, 0, 250)
-	for i := range 250 {
-		batch = append(batch, crawled(i))
+			for i := range 250 {
+				batch = append(batch, crawled(i))
+
+				if i >= 200 {
+					last = append(last, batch[i].infoHash)
+				}
+			}
+
+			active, err := processor.NewQueueJob(processor.MessageParams{InfoHashes: last})
+			require.NoError(t, err)
+			require.NoError(t, db.Create(&active).Error)
+
+			if test.runs {
+				claim := db.Begin()
+				t.Cleanup(func() { claim.Rollback() })
+				require.NoError(t, claim.Exec("SELECT FROM queue_jobs FOR UPDATE").Error)
+			}
+
+			c, logged := newPersistingCrawler(db, len(batch))
+			persistBatch(t, c, batch)
+			requireCounted(t, c, len(batch))
+			require.Zero(t, logged.Len())
+			require.EqualValues(t, len(batch), countRows(t, db, model.TableNameTorrent))
+
+			fingerprints := make([]string, 0, len(test.jobs))
+			for _, suffix := range test.jobs {
+				fingerprints = append(fingerprints, fmt.Sprintf("%x", sha256.Sum256([]byte(active.Queue+active.Payload+suffix))))
+			}
+
+			var same []string
+
+			require.NoError(t, db.Raw("SELECT fingerprint FROM queue_jobs WHERE payload = ?::jsonb", active.Payload).
+				Scan(&same).Error)
+			require.ElementsMatch(t, fingerprints, same)
+			require.EqualValues(t, 2+len(test.jobs), countRows(t, db, model.TableNameQueueJob))
+		})
 	}
-
-	last := make([]protocol.ID, 0, 50)
-	for _, torrent := range batch[200:] {
-		last = append(last, torrent.infoHash)
-	}
-
-	job, err := processor.NewQueueJob(processor.MessageParams{InfoHashes: last})
-	require.NoError(t, err)
-	require.NoError(t, db.Create(&job).Error)
-
-	c, logged := newPersistingCrawler(db, len(batch))
-	persistBatch(t, c, batch)
-
-	requireLoggedPersistError(t, logged, "queue_jobs_fingerprint_idx")
-	require.Zero(t, countRows(t, db, model.TableNameTorrent))
-	require.EqualValues(t, 1, countRows(t, db, model.TableNameQueueJob), "only the job that waited")
-	require.Zero(t, testutil.CollectAndCount(c.persistedTotal))
-
-	// Nothing tries again. Once the job has ended, the same batch is saved, but the crawler asks for
-	// a hash that it has sampled only once: ignoreHashes has it from then on.
-	require.NoError(t, db.Exec("UPDATE queue_jobs SET status = 'processed'").Error)
-	persistBatch(t, c, batch)
-	require.Eventually(t, func() bool {
-		return countRows(t, db, model.TableNameTorrent) == int64(len(batch))
-	}, 30*time.Second, 20*time.Millisecond)
 }
 
-// A commit whose reply is lost is logged as an error like one that failed, although all of it is
-// saved.
-func TestKnownLimitALostCommitReplyIsReportedAsAnError(t *testing.T) {
+// The torrents are saved, whatever the crawler heard of it. It asks once more, and that changes nothing.
+func TestALostCommitReplyIsNoLostBatch(t *testing.T) {
 	dsn := databasetest.New(t, "crawler_lost_reply")
 	dialer := &replyLosingDialer{}
 	c, logged := newPersistingCrawler(openGorm(t, dsn, dialer), 3)
 
 	dialer.armed.Store(true)
 	persistBatch(t, c, []infoHashWithMetaInfo{crawled(0), crawled(1), crawled(2)})
-	requireLoggedPersistError(t, logged, "")
+	requireCounted(t, c, 3)
+	require.False(t, dialer.armed.Load(), "no reply was lost")
+	require.Zero(t, logged.Len())
 
 	db := openGorm(t, dsn, nil)
 	require.EqualValues(t, 3, countRows(t, db, model.TableNameTorrent))
 	require.EqualValues(t, 1, countRows(t, db, model.TableNameQueueJob))
-	require.Zero(t, testutil.CollectAndCount(c.persistedTotal))
+}
+
+// Two transactions that make sure of the same jobs can deadlock, and PostgreSQL ends one of them. The
+// other goes on, so the same batch succeeds the next time.
+func TestADeadlockIsNoLostBatch(t *testing.T) {
+	db := openGorm(t, databasetest.New(t, "crawler_deadlock"), nil)
+	// A rollback does not take back what a sequence has counted.
+	require.NoError(t, db.Exec(`
+		CREATE SEQUENCE attempts;
+		CREATE FUNCTION deadlock_once() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF nextval('public.attempts') = 1 THEN
+				RAISE deadlock_detected;
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER deadlock_once BEFORE INSERT ON queue_jobs FOR EACH ROW EXECUTE FUNCTION deadlock_once();
+	`).Error)
+
+	c, logged := newPersistingCrawler(db, 3)
+	persistBatch(t, c, []infoHashWithMetaInfo{crawled(0), crawled(1), crawled(2)})
+	requireCounted(t, c, 3)
+	require.Zero(t, logged.Len())
+	require.EqualValues(t, 3, countRows(t, db, model.TableNameTorrent))
+	require.EqualValues(t, 1, countRows(t, db, model.TableNameQueueJob))
+
+	var attempts int64
+	require.NoError(t, db.Raw("SELECT last_value FROM attempts").Scan(&attempts).Error)
+	require.EqualValues(t, 2, attempts)
+}
+
+func requireCounted(t *testing.T, c *crawler, torrents int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(c.persistedTotal.WithLabelValues("Torrent")) == float64(torrents)
+	}, 30*time.Second, 20*time.Millisecond)
 }
 
 func crawled(i int) infoHashWithMetaInfo {
 	var infoHash protocol.ID
 
-	copy(infoHash[:], fmt.Sprintf("known-limit-%08d", i))
+	copy(infoHash[:], fmt.Sprintf("crawled-hash-%07d", i))
 
 	return infoHashWithMetaInfo{
 		nodeHasPeersForHash: nodeHasPeersForHash{infoHash: infoHash},
@@ -135,16 +188,6 @@ func persistBatch(t *testing.T, c *crawler, batch []infoHashWithMetaInfo) {
 	for _, torrent := range batch {
 		c.persistTorrents.In() <- torrent
 	}
-}
-
-func requireLoggedPersistError(t *testing.T, logged *observer.ObservedLogs, part string) {
-	t.Helper()
-	require.Eventually(t, func() bool { return logged.Len() > 0 }, 30*time.Second, 20*time.Millisecond)
-
-	entries := logged.TakeAll()
-	require.Len(t, entries, 1)
-	require.Contains(t, entries[0].Message, "error persisting torrents")
-	require.Contains(t, entries[0].Message, part)
 }
 
 func openGorm(t *testing.T, dsn string, dialer *replyLosingDialer) *gorm.DB {
@@ -209,7 +252,7 @@ func (c *replyLosingConn) Write(b []byte) (int, error) {
 func (c *replyLosingConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if err == nil && c.committed.Load() {
-		_ = c.Conn.Close()
+		_ = c.Close()
 
 		return 0, errors.New("the connection broke before the reply")
 	}

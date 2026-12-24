@@ -15,7 +15,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_composition.jsonl"
 ));
-const FIXTURE_SHA256: &str = "3797751961462303e5a2aa0efc3d936b8ee9d1c225e09e594de5dfa7b64644bb";
+const FIXTURE_SHA256: &str = "737cacbc6832529516af82103b97956b4edf4e2253d41a86ba6e3080df16831e";
 const FIXTURE_BYTE_LENGTH: usize = 14_725;
 const FIXTURE_ID: &str = "production_construction_and_lifecycle_source_contract";
 
@@ -258,7 +258,7 @@ const NORMALIZED_AST_SHA256: [(&str, &str); 16] = [
     ),
     (
         "persist.runPersistTorrents",
-        "fb761e3ec7c805218cc826f978352c8ebf831ab35b329ef5d868b9d8d12be199",
+        "51f94cf2ac0c826886153f7e9b2f11369e0fb00d17f8026a744c48930cac0259",
     ),
     (
         "protocol.RandomNodeIDWithClientSuffix",
@@ -318,7 +318,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "8a76c32f1aeaad074ce22c53193a012ae447a34a3c07e9c2123e9e7e27ac2022",
+        "3b4f419b7156df18385e1ea2695e04c46a2dad8ed51b5f1eb61494c4ead99891",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
@@ -378,17 +378,17 @@ const PREREQUISITES: [(&str, &[u8], &str); 9] = [
     (
         "testdata/parity/dht/dht_crawler_persist_sources.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_persist_sources.jsonl"),
-        "95e404de9539d54f102eb71dbc6687c9c4c29fe6d3f973b5def43fbd60f1833c",
+        "b49e449ebd2dda9ba05a764f3bfca805ae9ae1852bcd9cc291816963c1fd9df1",
     ),
     (
         "testdata/parity/dht/dht_crawler_persist_torrents.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"),
-        "a96fcd1b55608ba45000507b9823fac780ecd0603f2f166ded612155dbb44a16",
+        "a034f4049ab017059c3b8fffffd78d77a5af4452ee60d6cb3c99fab5472a7f98",
     ),
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "44c0a8fd4a015596a5ac13f70386281d020d08f916c9f98a02a85a34f746dbbb",
+        "2d5a31bd38b1e6f92ef3178616cb54db9fceb4ffc6c065cfe1fa72d3bfe09459",
     ),
     (
         "testdata/parity/dht/dht_crawler_scrape.jsonl",

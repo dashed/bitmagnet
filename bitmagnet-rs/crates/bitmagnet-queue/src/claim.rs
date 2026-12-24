@@ -24,13 +24,49 @@ use sqlx::postgres::PgArguments;
 use sqlx::query::Query;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+use self::held::Held;
 use crate::backoff::calculate_backoff;
 use crate::pg::{panic_message, parse_status, to_u32, ConsumeOutcome, DequeuedJob};
-use crate::producer_pg::insert_job_idempotent_with_executor;
+use crate::producer_pg::ensure_jobs_after_commit;
 use crate::{
-    ActiveJobInsertReceipt, AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueJob,
-    QueueJobStatus, QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
+    AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueJob, QueueJobStatus,
+    QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
+
+mod held {
+    use sqlx::postgres::PgArguments;
+    use sqlx::query::Query;
+    use sqlx::{Postgres, Transaction};
+
+    /// The transaction of a claim, as long as its job is still active.
+    ///
+    /// It gives out the transaction only once the job is marked. Until then,
+    /// [`ensure_jobs_after_commit`] would take the claimed job for one that
+    /// waits, since it cannot tell this transaction's own lock from none. The
+    /// job would end, and nobody would do what it left.
+    ///
+    /// [`ensure_jobs_after_commit`]: crate::ensure_jobs_after_commit
+    pub(super) struct Held(Transaction<'static, Postgres>);
+
+    impl Held {
+        pub(super) const fn new(claim: Transaction<'static, Postgres>) -> Self {
+            Self(claim)
+        }
+
+        /// Give the job the status that it has once the transaction commits.
+        pub(super) async fn mark(
+            mut self,
+            statement: Query<'_, Postgres, PgArguments>,
+        ) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+            statement.execute(&mut *self.0).await?;
+            Ok(self.0)
+        }
+
+        pub(super) async fn release(self) -> Result<(), sqlx::Error> {
+            self.0.rollback().await
+        }
+    }
+}
 
 pub(crate) const DEADLINE_ERROR: &str = "the job did not complete before its deadline";
 
@@ -79,15 +115,8 @@ UPDATE queue_jobs SET status = 'failed', retries = $2, \
 ran_at = clock_timestamp(), error = $3 WHERE id = $1",
 };
 
-/// The runtime role of this queue has no `UPDATE` on `queue_jobs`, only these
-/// functions (migration 00029).
-const SETTLE_INGEST_SHADOW: SettleSql = SettleSql {
-    processed: "SELECT public.ingest_shadow_settle_processed($1, $2)",
-    retry: "SELECT public.ingest_shadow_settle_retry($1, $2, $3, $4)",
-    failed: "SELECT public.ingest_shadow_settle_failed($1, $2, $3)",
-};
-
-/// As [`SETTLE_INGEST_SHADOW`], for `process_torrent_batch` (migration 00030).
+/// For `process_torrent_batch`. Its runtime role has no `UPDATE` on
+/// `queue_jobs`, only these functions (migration 00030).
 const SETTLE_PROCESS_TORRENT_BATCH: SettleSql = SettleSql {
     processed: "SELECT public.process_torrent_batch_settle_processed($1::text, $2::bigint)",
     retry: "SELECT public.process_torrent_batch_settle_retry(\
@@ -123,10 +152,6 @@ impl<'a> Claim<'a> {
     /// Every difference between the queues is in this function.
     fn statements(self) -> (Query<'a, Postgres, PgArguments>, &'static SettleSql) {
         match self {
-            Self::Next(PROCESS_TORRENT_SHADOW) => (
-                sqlx::query("SELECT * FROM public.ingest_shadow_claim_job()"),
-                &SETTLE_INGEST_SHADOW,
-            ),
             Self::Next(PROCESS_TORRENT_BATCH) => (
                 sqlx::query("SELECT * FROM public.process_torrent_batch_claim_job()"),
                 &SETTLE_PROCESS_TORRENT_BATCH,
@@ -167,7 +192,7 @@ pub(crate) struct Claimed {
 /// A claimed job whose handler has run, or that was past its deadline.
 #[must_use = "dropping a job without settling it gives it back to the queue"]
 pub(crate) struct Ran {
-    tx: Transaction<'static, Postgres>,
+    held: Held,
     job: DequeuedJob,
     /// The retry count in the row, before this attempt.
     stored_retries: u32,
@@ -204,7 +229,7 @@ impl Claimed {
         Ok(Some(Self {
             deadline_exceeded: row.try_get("deadline_exceeded")?,
             ran: Ran {
-                tx,
+                held: Held::new(tx),
                 job,
                 stored_retries,
                 settle,
@@ -231,8 +256,11 @@ impl Claimed {
             JobVerdict::Fail(error) => End::Failed(error),
             JobVerdict::FailNow(error) => End::FailedForGood(error),
             JobVerdict::Split(jobs) => {
-                let (job, children) = ran.split(&jobs).await?;
-                return Ok(AdmittedConsumeOutcome::Split { job, children });
+                let job = ran.split(&jobs).await?;
+                return Ok(AdmittedConsumeOutcome::Split {
+                    job,
+                    children: jobs.len(),
+                });
             }
             JobVerdict::Abstain(reason) => {
                 let job = ran.release().await?;
@@ -278,51 +306,48 @@ impl Claimed {
 
 impl Ran {
     /// Settle the job and commit.
-    pub(crate) async fn settle(mut self, end: End) -> Result<ConsumeOutcome, QueuePgError> {
-        let outcome = self.write(end).await?;
-        self.tx.commit().await?;
+    pub(crate) async fn settle(self, end: End) -> Result<ConsumeOutcome, QueuePgError> {
+        let (tx, outcome) = self.mark(end).await?;
+        tx.commit().await?;
         Ok(outcome)
     }
 
-    /// Replace the job with `children`, settle it `processed`, and commit all of
-    /// it at once. Returns one receipt for each child, in order.
-    pub(crate) async fn split(
-        mut self,
-        children: &[QueueJob],
-    ) -> Result<(DequeuedJob, Vec<ActiveJobInsertReceipt>), QueuePgError> {
-        let mut receipts = Vec::with_capacity(children.len());
-        for child in children {
-            receipts.push(insert_job_idempotent_with_executor(&mut *self.tx, child).await?);
-        }
-        self.write(End::Processed).await?;
-        self.tx.commit().await?;
-        Ok((self.job, receipts))
+    /// Settle the job `processed`, make sure that `children` run in its place,
+    /// and commit all of it at once.
+    pub(crate) async fn split(self, children: &[QueueJob]) -> Result<DequeuedJob, QueuePgError> {
+        let job = self.job.clone();
+        let (mut tx, _) = self.mark(End::Processed).await?;
+        ensure_jobs_after_commit(&mut tx, children).await?;
+        tx.commit().await?;
+        Ok(job)
     }
 
     /// Give the job back, unchanged. Returns it as it is in the table.
     pub(crate) async fn release(self) -> Result<DequeuedJob, QueuePgError> {
-        self.tx.rollback().await?;
+        self.held.release().await?;
         Ok(DequeuedJob {
             retries: self.stored_retries,
             ..self.job
         })
     }
 
-    async fn write(&mut self, end: End) -> Result<ConsumeOutcome, QueuePgError> {
-        let job = self.job.clone();
+    async fn mark(
+        self,
+        end: End,
+    ) -> Result<(Transaction<'static, Postgres>, ConsumeOutcome), QueuePgError> {
+        let job = self.job;
+        let id = job.id.clone();
         let retries = i64::from(job.retries);
         let (statement, outcome) = match end {
             End::Processed => (
-                sqlx::query(self.settle.processed)
-                    .bind(&self.job.id)
-                    .bind(retries),
+                sqlx::query(self.settle.processed).bind(id).bind(retries),
                 ConsumeOutcome::Processed { job },
             ),
             End::Failed(error) if job.retries < job.max_retries => {
                 let delay = calculate_backoff(job.retries);
                 (
                     sqlx::query(self.settle.retry)
-                        .bind(&self.job.id)
+                        .bind(id)
                         .bind(retries)
                         .bind(error)
                         .bind(i64::try_from(delay.as_secs()).unwrap_or(i64::MAX)),
@@ -331,13 +356,12 @@ impl Ran {
             }
             End::Failed(error) | End::FailedForGood(error) => (
                 sqlx::query(self.settle.failed)
-                    .bind(&self.job.id)
+                    .bind(id)
                     .bind(retries)
                     .bind(error.clone()),
                 ConsumeOutcome::Failed { job, error },
             ),
         };
-        statement.execute(&mut *self.tx).await?;
-        Ok(outcome)
+        Ok((self.held.mark(statement).await?, outcome))
     }
 }

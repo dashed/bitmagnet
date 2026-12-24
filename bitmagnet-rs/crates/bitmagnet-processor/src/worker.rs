@@ -127,17 +127,18 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bitmagnet_blocking::{BlockingFinalizeOutcome, BlockingFinalizer, BlockingStoreOp};
 use bitmagnet_queue::{
-    ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict,
-    ProcessTorrentAdmission, ProcessTorrentParams, QueueJob, QueuePgError, QueueStore,
+    AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, ProcessTorrentAdmission,
+    ProcessTorrentParams, QueueJob, QueuePgError, QueueStore,
 };
 use futures::FutureExt;
 use prometheus::{Gauge, HistogramVec, IntCounterVec};
 
 use crate::liveness::{WorkerLiveness, WorkerPhase};
+use crate::writer_plan::CarveReason;
 use crate::writer_plan::{load_live_writer_plan, split_jobs};
 use crate::{
     check_organic_payload, check_payload_key_set, load_writer_plan, persist_writer_plan,
-    BlockingFailure, BlockingManager, CarveReason, LoadError, MaterializeError, Materializer,
+    BlockingFailure, BlockingManager, LoadError, MaterializeError, Materializer,
     PersistWriterPlanError, WriterFailures, WriterLoadError, WriterPlanError,
 };
 
@@ -241,21 +242,21 @@ impl Refusal {
 }
 
 /// Go's `handler.JobTimeout(time.Second*60*10)` for `process_torrent`.
-pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 /// Go's `handler.New` default `CheckInterval`.
-pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// How long an abstained job stays excluded from this worker's claims, beside
 /// Go; as the queue's only consumer, for the life of the process.
-pub const DEFAULT_ABSTAIN_COOLOFF: Duration = Duration::from_secs(600);
+const DEFAULT_ABSTAIN_COOLOFF: Duration = Duration::from_secs(600);
 /// Upper bound on remembered abstentions. Beside Go the oldest is forgotten
 /// first; the queue's only consumer forgets none.
-pub const DEFAULT_MAX_EXCLUDED: usize = 1_024;
+const DEFAULT_MAX_EXCLUDED: usize = 1_024;
 /// How long an in-flight job may keep running after shutdown is requested.
 ///
 /// The deployment's 60-second `terminationGracePeriodSeconds` leaves room
 /// after it for the final blocking-manager flush, which
 /// [`DEFAULT_FLUSH_TIMEOUT`] bounds.
-pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 /// How long a timed or shutdown flush of the blocking manager may run before
 /// the worker abandons it; the manager keeps its buffer.
 ///
@@ -266,7 +267,7 @@ pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 /// allows one full acquire wait plus one statement stalled to its bound.
 /// Shutdown then takes at most the job's 20-second grace or one timed flush in
 /// flight, then the final flush: 35 of the deployment's 60 seconds.
-pub const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 /// What the liveness check allows beyond each wait's own bound (see
 /// [`ProcessTorrentWorkerConfig::liveness_slack`]).
 pub const DEFAULT_LIVENESS_SLACK: Duration = Duration::from_secs(60);
@@ -274,7 +275,7 @@ pub const DEFAULT_LIVENESS_SLACK: Duration = Duration::from_secs(60);
 /// without TMDB settles in tens of milliseconds, TMDB adds round trips of up
 /// to seconds, and a job is cut at the 600 s timeout: one that hits it settles
 /// just after, in the last bucket.
-pub const JOB_DURATION_BUCKETS: [f64; 17] = [
+const JOB_DURATION_BUCKETS: [f64; 17] = [
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0,
     900.0,
 ];
@@ -1028,15 +1029,10 @@ impl ProcessTorrentWorker {
                 "processed"
             }
             AdmittedConsumeOutcome::Split { job, children } => {
-                let inserted = children
-                    .iter()
-                    .filter(|child| matches!(child, ActiveJobInsertReceipt::Inserted { .. }))
-                    .count();
                 tracing::info!(
                     job_id = %job.id,
                     retries = job.retries,
-                    jobs = children.len(),
-                    inserted,
+                    jobs = children,
                     "process_torrent job split into single-torrent jobs"
                 );
                 // Only a refusal as the queue's only consumer splits a job.
@@ -2024,12 +2020,12 @@ mod tests {
             priority: 0,
         };
         let failures = WriterFailures::from_causes(vec![
-            crate::WriterFailureCause::Carved {
+            crate::writer_plan::WriterFailureCause::Carved {
                 info_hash: "a".to_owned(),
                 reason: CarveReason::Ambiguous,
                 error: "ambiguous a".to_owned(),
             },
-            crate::WriterFailureCause::Carved {
+            crate::writer_plan::WriterFailureCause::Carved {
                 info_hash: "b".to_owned(),
                 reason: CarveReason::Hint,
                 error: "hinted b (episodes)".to_owned(),
@@ -2122,7 +2118,7 @@ mod tests {
             let _ = notes.refused.set(reason);
             let split = AdmittedConsumeOutcome::Split {
                 job: job.clone(),
-                children: Vec::new(),
+                children: 2,
             };
             assert!(!worker.observe(&split, &notes));
         }
@@ -2292,6 +2288,8 @@ mod tests {
             &self,
         ) -> Result<BlockingFinalizeOutcome, bitmagnet_blocking::BlockingError> {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // On a stopped clock a loop that never sleeps would never end.
+            assert!(call < 1_000, "the loop spins");
             if self.hold && call == 0 {
                 self.entered.notify_one();
                 self.release.notified().await;
@@ -2592,7 +2590,7 @@ mod tests {
     /// With a period shorter than the check interval, as in production (300 s
     /// against the canary's 600 s), the flushes neither delay nor add polls,
     /// and each re-arms the timer rather than spinning.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_short_period_neither_moves_the_poll_nor_spins() {
         let registry = prometheus::Registry::new();
         let jobs = register_worker_metrics(&registry).unwrap();
@@ -2608,13 +2606,14 @@ mod tests {
         .await
         .expect("the loop stops at shutdown");
 
-        // One poll per 200 ms interval: at 0, 200, 400, 600, 800 ms, and maybe
-        // at 1 s.
+        // The clock only moves when the loop waits, so the numbers are exact. A
+        // poll takes 20 ms to fail and the next one comes 200 ms later: at 0,
+        // 220, 440, 660 and 880 ms.
         let polls = jobs.with_label_values(&["error", ""]).get();
-        assert!((4..=7).contains(&polls), "{polls} polls");
-        // At most one flush per 30 ms period.
+        assert_eq!(polls, 5);
+        // One flush per 30 ms period, and one that waits for a poll is late.
         let flushes = finalizer.calls();
-        assert!((10..=34).contains(&flushes), "{flushes} flushes");
+        assert!((30..=33).contains(&flushes), "{flushes} flushes");
     }
 
     /// The idle sleep stays within `check_interval ± check_jitter`, reaches
@@ -2875,22 +2874,27 @@ mod tests {
             .with_progress_metrics(progress.clone());
 
         let before = unix_now();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            worker.run_until(tokio::time::sleep(Duration::from_millis(300))),
-        )
-        .await
-        .expect("the loop stops at shutdown");
-        let after = unix_now();
+        let polls = jobs.with_label_values(&["error", ""]);
+        let mut stamps = Vec::new();
+        // However long three polls take: a busy machine is slow.
+        let three_polls = async {
+            let mut seen = 0;
+            while stamps.len() < 3 {
+                if polls.get() > seen {
+                    seen = polls.get();
+                    stamps.push(progress.last_poll.get());
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), worker.run_until(three_polls))
+            .await
+            .expect("the loop polls three times, and stops at shutdown");
 
-        let polls = jobs.with_label_values(&["error", ""]).get();
-        assert!(polls >= 4, "{polls} polls");
-        // Stamped by a late poll, not only the first.
-        let last_poll = progress.last_poll.get();
-        assert!(
-            (before + 0.1..=after).contains(&last_poll),
-            "{before} {last_poll} {after}"
-        );
+        // Each poll stamps, not only the first.
+        assert!(before <= stamps[0], "{before} {stamps:?}");
+        assert!(stamps.is_sorted_by(|one, next| one < next), "{stamps:?}");
+        assert!(stamps[2] <= unix_now(), "{stamps:?}");
         assert_eq!(progress.last_settled.get(), 0.0);
         for outcome in JOB_OUTCOMES {
             assert_eq!(

@@ -54,6 +54,8 @@ bitmagnet-bloom = { path = "../bitmagnet-bloom" }
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 # Generates the schedules that worker_pg drives the worker's loop through.
 ephyra = "=0.0.1"
+# A clock that the tests of the loop can stop.
+tokio = { workspace = true, features = ["test-util"] }
 # Captures the abstain guard's log lines, which the parity harness reads.
 tracing-subscriber.workspace = true
 
@@ -72,10 +74,6 @@ harness = false
 name = "queue_worker_drive"
 path = "tests/queue_worker_drive.rs"
 harness = false
-
-[[bin]]
-name = "bitmagnet-ingest-shadow"
-path = "src/bin/bitmagnet-ingest-shadow.rs"
 
 [lints]
 workspace = true

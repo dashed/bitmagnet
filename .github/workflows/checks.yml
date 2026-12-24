@@ -6,6 +6,12 @@ on:
       - alberto/my-fork
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # A new push replaces the run of a pull request. Each commit of the main
+  # branch keeps its own.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     runs-on: ubuntu-latest

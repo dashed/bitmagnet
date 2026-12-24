@@ -10,11 +10,9 @@
 //! `internal/database/search/order_torrent_content_enum.go` and
 //! `order_torrent_content.go`; their SQL lowering is Lane S S4.
 //!
-//! The exact ORDER BY clause each variant expands to — including the tie-break
-//! columns and the `ts_rank_cd` select alias — is fixed by Q2 against
-//! `internal/database/search/order_torrent_content.go` and the alias machinery
-//! in `internal/database/query/query.go` (`applySelect` / `applyPost`). See
-//! `CONTRACT.md` §Ordering for the enumerated clauses.
+//! [`total_order`] says what each variant sorts by. The columns are those of
+//! `internal/database/search/order_torrent_content.go`, and then the row's id,
+//! so that no two rows are equal. See `CONTRACT.md` §Ordering.
 
 use serde::{Deserialize, Serialize};
 
@@ -37,25 +35,16 @@ impl OrderDirection {
 /// The full `search.TorrentContentOrderBy` field set.
 ///
 /// Ported from `internal/database/search/order_torrent_content_enum.go` and
-/// `order_torrent_content.go` `TorrentContentOrderBy.Clauses`. For every field
-/// with an `info_hash` tie-break, the tie-break inherits the primary column's
-/// direction. Lane S S4 implements these documented clauses; the Phase-1
-/// [`crate::build_query`] accepts only relevance and published-at today.
+/// `order_torrent_content.go` `TorrentContentOrderBy.Clauses`. A second column
+/// has the direction of the first. The Phase-1 [`crate::build_query`] accepts
+/// only relevance and published-at today.
 ///
-/// * [`TorrentContentOrderField::Relevance`] → a single `query_string_rank` column
-///   (`ts_rank_cd(torrent_contents.tsv, $tsquery)`), **no tie-break** — so
-///   parity fixtures must give matched rows distinct ranks.
-/// * [`TorrentContentOrderField::PublishedAt`] → `torrent_contents.published_at`
-///   **then `torrent_contents.info_hash`** as a deterministic tie-break.
-///
-/// The default browse order (no explicit ordering, i.e. [`None`] in
-/// [`crate::TorznabSearchParams::order`]) is `published_at DESC` as a **single**
-/// column with NO info_hash tie-break — this differs from `PublishedAt` above
-/// and is a genuine Go quirk that Q2 reproduces (see `CONTRACT.md` §Ordering).
+/// Whatever the fields, the last column of a search is the row's id. Without an
+/// order, a search sorts by `published_at DESC` and the id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TorrentContentOrderField {
-    /// `query_string_rank` (`ts_rank_cd(...)`), with no tie-break.
+    /// `query_string_rank` (`ts_rank_cd(...)`).
     Relevance,
     /// `torrent_contents.published_at`, then `torrent_contents.info_hash` in
     /// the same direction.
@@ -75,9 +64,9 @@ pub enum TorrentContentOrderField {
     /// `coalesce(torrent_contents.leechers, -1)`, then
     /// `torrent_contents.info_hash` in the same direction.
     Leechers,
-    /// `torrents.name`, with no tie-break; requires the `torrents` join.
+    /// `torrents.name`; requires the `torrents` join.
     Name,
-    /// `torrent_contents.info_hash`, which is its own deterministic key.
+    /// `torrent_contents.info_hash`. A torrent can have several rows.
     InfoHash,
 }
 
@@ -107,4 +96,90 @@ impl TorrentContentOrder {
             direction: OrderDirection::Descending,
         }
     }
+}
+
+/// A column that a search sorts by.
+pub(crate) struct OrderColumn {
+    pub(crate) expression: String,
+    pub(crate) direction: OrderDirection,
+}
+
+impl OrderColumn {
+    pub(crate) const fn direction_sql(&self) -> &'static str {
+        match self.direction {
+            OrderDirection::Ascending => "ASC",
+            OrderDirection::Descending => "DESC",
+        }
+    }
+}
+
+/// All that a search with these `orders` sorts by, most important first.
+///
+/// The last column is the row's id. PostgreSQL gives equal rows in any order,
+/// another one after an update, so a page of rows that can be equal repeats
+/// some of the page before and leaves out others.
+///
+/// A search without `orders` gets the newest first, and so the same promise. Go
+/// does not sort it, so that PostgreSQL can stop at the first rows that match.
+pub(crate) fn total_order(
+    orders: &[TorrentContentOrder],
+    tsquery: Option<&str>,
+) -> Vec<OrderColumn> {
+    let mut columns: Vec<OrderColumn> = orders
+        .iter()
+        .flat_map(|order| order_columns(*order, tsquery))
+        .collect();
+    if columns.is_empty() {
+        columns.push(OrderColumn {
+            expression: "torrent_contents.published_at".to_owned(),
+            direction: OrderDirection::Descending,
+        });
+    }
+    let direction = columns[columns.len() - 1].direction;
+    columns.push(OrderColumn {
+        expression: "torrent_contents.id".to_owned(),
+        direction,
+    });
+    columns
+}
+
+fn order_columns(order: TorrentContentOrder, tsquery: Option<&str>) -> Vec<OrderColumn> {
+    let direction = order.direction;
+    let primary = match order.field {
+        TorrentContentOrderField::Relevance => tsquery.map_or_else(
+            // A cast keeps PostgreSQL from interpreting bare `0` as an invalid
+            // positional ORDER BY reference.
+            || "0::bigint".to_owned(),
+            |placeholder| format!("ts_rank_cd(torrent_contents.tsv, {placeholder}::tsquery)"),
+        ),
+        TorrentContentOrderField::PublishedAt => "torrent_contents.published_at".to_owned(),
+        TorrentContentOrderField::UpdatedAt => "torrent_contents.updated_at".to_owned(),
+        TorrentContentOrderField::Size => "torrent_contents.size".to_owned(),
+        TorrentContentOrderField::FilesCount => {
+            "COALESCE(torrent_contents.files_count, 0)".to_owned()
+        }
+        TorrentContentOrderField::Seeders => "coalesce(torrent_contents.seeders, -1)".to_owned(),
+        TorrentContentOrderField::Leechers => "coalesce(torrent_contents.leechers, -1)".to_owned(),
+        TorrentContentOrderField::Name => "torrents.name".to_owned(),
+        TorrentContentOrderField::InfoHash => "torrent_contents.info_hash".to_owned(),
+    };
+    let mut columns = vec![OrderColumn {
+        expression: primary,
+        direction,
+    }];
+    if matches!(
+        order.field,
+        TorrentContentOrderField::PublishedAt
+            | TorrentContentOrderField::UpdatedAt
+            | TorrentContentOrderField::Size
+            | TorrentContentOrderField::FilesCount
+            | TorrentContentOrderField::Seeders
+            | TorrentContentOrderField::Leechers
+    ) {
+        columns.push(OrderColumn {
+            expression: "torrent_contents.info_hash".to_owned(),
+            direction,
+        });
+    }
+    columns
 }

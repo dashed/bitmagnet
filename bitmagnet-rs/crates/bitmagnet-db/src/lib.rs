@@ -17,6 +17,8 @@
 //! * [`read_changed_torrent_keys`] — which torrents changed in a window of time,
 //!   for the followers of the search indexes. [`stream_torrents_for_index_info_hashes`]
 //!   and [`read_torrents_with_files`] then read what they are now.
+//! * [`Reader`] and [`BoundedTransaction`] — reads and writes with a time limit that
+//!   PostgreSQL keeps too.
 //!
 //! All queries use the runtime [`sqlx::query()`] API (not the compile-time
 //! `query!` macros), so the crate builds and tests green without a live
@@ -25,15 +27,18 @@
 //! See `docs/rust-rewrite-plan.md`.
 
 mod agg;
+mod bounded;
 mod changes;
 mod config;
 mod deleted;
 mod error;
 mod goose;
 mod pool;
+mod reader;
 mod stream;
 
 pub use agg::{batch_torrent_files_ext_agg, FileExtAgg};
+pub use bounded::{BoundedError, BoundedTransaction, CommitError};
 pub use changes::{read_changed_torrent_keys, ChangeSource, ChangedTorrentKey};
 pub use config::DbConfig;
 pub use deleted::{prune_deleted_torrents, read_deleted_torrents};
@@ -43,6 +48,7 @@ pub use goose::{
     GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
 };
 pub use pool::{connect, ping};
+pub use reader::Reader;
 pub use stream::{
     read_torrents_with_files, stream_changed_torrents, stream_torrents_for_index,
     stream_torrents_for_index_info_hashes, stream_torrents_with_files, TorrentForIndex,

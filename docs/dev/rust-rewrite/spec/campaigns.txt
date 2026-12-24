@@ -40,6 +40,45 @@ model both_workers::bug_unguarded_handoff                                 invari
 model both_workers::driven_alone                                          ok
 model both_workers::driven_handoff                                        ok
 
+model ensure_job::ensure_job                                              ok
+model ensure_job::a_job_for_each_torrent                                  ok
+model ensure_job::everything_is_read_once_the_calls_stop                  ok
+model ensure_job::no_caller_waits_for_a_worker                            ok
+model ensure_job::a_look_at_once                                          ok
+model ensure_job::a_look_at_once_for_each_torrent                         ok
+model ensure_job::beside_go                                               ok
+model ensure_job::bug_an_active_job_is_enough                             invariant State::every_change_is_read
+model ensure_job::bug_another_job_beside_one_that_waits                   invariant State::no_job_is_needless
+model ensure_job::bug_one_more_job_for_each_change                        invariant State::a_number_needs_workers
+model ensure_job::bug_all_before_a_copy_run_at_once                       invariant State::all_before_a_copy_run_at_once
+model ensure_job::bug_no_lock_on_the_job_that_waits                       invariant State::every_change_is_read
+model ensure_job::bug_the_own_job_is_not_marked_first                     invariant State::every_change_is_read
+model ensure_job::bug_no_fixed_order                                      invariant State::no_deadlock
+
+model crawler_stages::room_for_one                               ok
+model crawler_stages::room_for_two                               ok
+model crawler_stages::one_move_at_a_time                         ok
+model crawler_stages::every_hash_gets_through                    ok
+model crawler_stages::a_stop_ends                                ok
+model crawler_stages::today                                      ok
+model crawler_stages::known_bug_a_cut_loses_hashes_silently      invariant State::a_cut_loses_no_hash_silently
+model crawler_stages::before                                     ok
+model crawler_stages::before_a_stop_waited_for_peers             invariant State::a_stop_waits_only_for_the_database
+model crawler_stages::before_a_torrent_waited_for_a_timer        invariant State::a_torrent_waits_only_for_the_database
+model crawler_stages::before_a_silent_peer_held_up_the_stop      property State::a_stop_ends
+model crawler_stages::bug_frees_its_place_early                  invariant State::limits_hold
+model crawler_stages::bug_takes_hashes_after_the_stop            step_property State::nothing_new_after_a_stop
+model crawler_stages::bug_sends_twice                            invariant State::no_hash_is_twice
+model crawler_stages::bug_gives_up_silently                      invariant State::no_hash_is_lost
+model crawler_stages::bug_gives_up_what_it_has                   invariant State::a_stop_loses_no_torrent
+model crawler_stages::bug_waits_for_the_way_back                 property State::every_hash_gets_through
+model crawler_stages::bug_maintenance_waits_for_the_way_back     property State::a_stop_ends
+model crawler_stages::driven                                     ok in only 1 states
+model crawler_stages::driven_with_room_for_two                   ok in only 1 states
+model crawler_stages::busy                                       ok in only 1 states
+model crawler_stages::busy_with_room_for_two                     ok in only 1 states
+model crawler_stages::driven_until_a_cut                         ok in only 1 states
+
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
 model queue_ownership::bug_wrong_order_strands_a_job                      property State::every_job_settles
@@ -62,8 +101,6 @@ model queue_standby::driven                                               ok
 model queue_worker::one_loop                                              ok
 model queue_worker::one_loop_stops                                        ok
 model queue_worker::one_loop_gets_everything_done                         ok
-model queue_worker::one_loop_without_errors                               ok
-model queue_worker::one_loop_without_stops                                ok
 model queue_worker::one_loop_without_stalls                               ok
 model queue_worker::one_loop_with_errors                                  ok
 model queue_worker::one_loop_with_stops                                   ok
@@ -74,7 +111,6 @@ model queue_worker::bug_dies_of_a_stop                                    step_p
 model queue_worker::bug_claims_after_a_stop                               invariant State::takes_nothing_after_a_stop
 model queue_worker::bug_polls_at_once                                     invariant State::waits_after_an_error
 model queue_worker::bug_refuses_everything                                property State::every_job_is_processed
-model queue_worker::ingest_shadow_today                                   ok
 model queue_worker::process_torrent_today                                 invariant State::takes_nothing_after_a_stop
 
 model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
@@ -222,11 +258,31 @@ driver queue_standby::bug_worker_without_a_lock                   diverges
 driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
 driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
 
+driver crawler_stages::real_crawler                                     ok in 60 runs
+driver crawler_stages::real_crawler_with_room_for_two                   ok in 60 runs
+driver crawler_stages::busy_crawler                                     ok in 60 runs
+driver crawler_stages::busy_crawler_with_room_for_two                   ok in 60 runs
+driver crawler_stages::known_bug_a_real_cut_loses_hashes_silently       invariant(State::a_cut_loses_no_hash_silently)
+driver crawler_stages::bug_refuses_everything                           refused_enabled before its first step
+driver crawler_stages::bug_knows_everything                             diverges
+driver crawler_stages::bug_works_on_one_too_many                        diverges
+driver crawler_stages::before_the_real_crawler_asked_on_after_a_stop    diverges
+driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  diverges
+
 driver batch_queue::batch_worker                                  ok in 12 runs
 driver batch_queue::batch_worker_alone                            ok in 12 runs
 driver batch_queue::bug_strict_insert                             diverges
 driver batch_queue::bug_resets_active                             refused_enabled
 driver batch_queue::known_limit_a_running_job_is_enough_for_real  invariant(State::every_page_is_read_again)
+
+driver ensure_job::real_ensure_job                             ok in 60 runs
+driver ensure_job::real_ensure_job_for_each_torrent            ok in 60 runs
+driver ensure_job::real_ensure_job_beside_go                   ok in 60 runs
+driver ensure_job::real_ensure_job_called_by_go                ok in 60 runs
+driver ensure_job::real_ensure_job_for_each_torrent_called_by_go  ok in 60 runs
+driver ensure_job::bug_real_ensure_job_only_inserts            diverges
+driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  diverges
+driver ensure_job::bug_real_ensure_job_does_nothing            diverges before its first step
 
 driver queue_worker::batch_worker                                   ok in 4 runs
 driver queue_worker::batch_worker_with_errors                       ok in 2 runs
@@ -234,9 +290,6 @@ driver queue_worker::batch_worker_with_stops                        ok in 4 runs
 driver queue_worker::batch_worker_with_hanging_commits              ok in 1 runs
 driver queue_worker::bug_batch_waits_for_its_job                    refused_enabled
 driver queue_worker::bug_batch_is_restarted_at_once                 diverges
-driver queue_worker::ingest_shadow_today                            ok in 4 runs
-driver queue_worker::known_bug_ingest_shadow_ends_on_an_error       diverges
-driver queue_worker::known_bug_ingest_shadow_dies_of_a_stop         diverges
 driver queue_worker::process_torrent_worker                         ok in 4 runs
 driver queue_worker::process_torrent_worker_with_errors             ok in 4 runs
 driver queue_worker::process_torrent_worker_with_stops              ok in 4 runs
@@ -302,7 +355,7 @@ trace sole_settlement/split::traces                                          mat
 trace sole_settlement/split-rollback::traces                                 matches all 7 lines
 trace sole_settlement/transport-error::traces                                matches all 3 lines
 
-trace sole_settlement/split::traces_split_a_single_torrent                   diverges at line 5
+trace sole_settlement/split::traces_split_a_single_torrent                   diverges at line 6
 trace sole_settlement/redo::traces_publish_after_the_settle                  diverges at line 3
 trace sole_settlement/delete-alone::traces_delete_needs_a_neighbour          diverges at line 3
 trace sole_settlement/delete-beside-failed::traces_delete_needs_a_neighbour  diverges at line 3
@@ -388,6 +441,12 @@ test reader::a_model_that_is_not_there_is_no_verdict                            
 test reader::a_campaign_without_runs_fails                                            ok
 test reader::a_campaign_that_misses_a_step_fails                                      ok
 
+# reader_pg is bitmagnet-db's, and has nothing to do with the module `reader` above.
+test reader_pg::after_the_limit_the_query_is_gone                                     ok
+test reader_pg::postgresql_keeps_the_limit_by_itself                                  ok
+test reader_pg::after_the_caller_left_the_query_is_gone                               ok
+test reader_pg::a_read_leaves_no_settings_and_no_transaction                          ok
+
 test recorded::the_reader_agrees_with_the_binary_on_the_recorded_runs                 ok
 
 test observer_pg::overlapping_transactions_are_in_commit_order                        ok
@@ -414,13 +473,15 @@ test importer.test::TestCloseSavesWhatImportTook                                
 test importer.test::TestCancelWhileASenderWaits                                       ok
 test importer.test::TestCancelWhileAQueryIsSent                                       ok
 test importer.test::TestARolledBackSourceIsCreatedAgain                               ok
+test importer.test::TestADeadlockIsNoLostGroup                                        ok
+test importer.test::TestAGroupThatMeetsAnActiveJob                                    ok
 test importer.test::TestGeneratedImports                                              ok
 test importer.test::TestSpockDrive                                                    skipped
 
 test httpserver.test::TestImport                                                      ok
 test httpserver.test::TestARepeatedImport                                             ok
 test httpserver.test::TestABadLineClosesTheImport                                     ok
-test httpserver.test::TestAClashDoesNotFailTheNextGroup                               ok
+test httpserver.test::TestAGroupThatFailsDoesNotFailTheNext                           ok
 test httpserver.test::TestADisconnectEndsTheImport                                    ok
 
 test follow_pg::cases::the_path_index_passes_as_many_deletions_as_its_limit_and_more  ok

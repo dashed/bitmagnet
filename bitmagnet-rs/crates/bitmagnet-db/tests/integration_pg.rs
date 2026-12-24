@@ -9,17 +9,16 @@
 //! It exercises connect → ping → first page of `stream_torrents_with_files` →
 //! blob decode, and checks that keyset pagination advances past the last hash.
 
+mod support;
+
 use std::pin::pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bitmagnet_db::{
     connect, ping, stream_torrents_for_index, stream_torrents_with_files, DbConfig,
 };
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use tokio::io::{copy, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore};
+use sqlx::postgres::PgPoolOptions;
+use support::Proxy;
 
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
@@ -79,69 +78,6 @@ async fn stream_for_index_decodes_and_paginates() {
         if let Some(first_next) = next.first() {
             assert!(first_next.id > last.id);
         }
-    }
-}
-
-/// Stands between a client and PostgreSQL, and can hold the server's answers.
-struct Proxy {
-    /// One permit for each answer that may pass.
-    answers: Semaphore,
-    /// Told when an answer has to wait.
-    holds: Notify,
-}
-
-impl Proxy {
-    const OPEN: usize = 1 << 20;
-
-    /// The proxy, and `options` changed to connect through it.
-    async fn start(options: PgConnectOptions) -> (Arc<Self>, PgConnectOptions) {
-        let server = (options.get_host().to_owned(), options.get_port());
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
-        let port = listener.local_addr().expect("the proxy's address").port();
-        let proxy = Arc::new(Self {
-            answers: Semaphore::new(Self::OPEN),
-            holds: Notify::new(),
-        });
-        let accepting = Arc::clone(&proxy);
-        tokio::spawn(async move {
-            while let Ok((client, _)) = listener.accept().await {
-                let server = TcpStream::connect(server.clone()).await.expect("connect");
-                let (mut requests, client) = client.into_split();
-                let (server, mut to_server) = server.into_split();
-                tokio::spawn(async move {
-                    let _ = copy(&mut requests, &mut to_server).await;
-                });
-                tokio::spawn(Arc::clone(&accepting).answer(server, client));
-            }
-        });
-        (proxy, options.host("127.0.0.1").port(port))
-    }
-
-    async fn answer(
-        self: Arc<Self>,
-        mut server: tokio::net::tcp::OwnedReadHalf,
-        mut client: tokio::net::tcp::OwnedWriteHalf,
-    ) {
-        let mut answer = vec![0; 64 * 1024];
-        while let Ok(length @ 1..) = server.read(&mut answer).await {
-            if self.answers.available_permits() == 0 {
-                self.holds.notify_one();
-            }
-            self.answers.acquire().await.expect("open").forget();
-            if client.write_all(&answer[..length]).await.is_err() {
-                return;
-            }
-        }
-    }
-
-    /// Let this many more answers pass, and hold the one after them.
-    fn hold_after(&self, answers: usize) {
-        self.answers.forget_permits(Self::OPEN);
-        self.answers.add_permits(answers);
-    }
-
-    fn open(&self) {
-        self.answers.add_permits(Self::OPEN / 2);
     }
 }
 

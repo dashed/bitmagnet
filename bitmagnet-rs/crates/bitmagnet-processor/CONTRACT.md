@@ -80,9 +80,7 @@ fails closed on any unresolved hint/enrichment path, attached content,
 incomplete projection keyset, or transaction-kernel input validation error.
 The immutable plan retains failed hashes as retry intent; matching Go requires
 the future persisting runtime to enqueue those retries successfully before
-persisting its successful rows. The ingest-shadow runtime now calls the composer
-inside its read-only comparison transaction, but neither the composer nor that
-runtime calls persistence.
+persisting its successful rows. The composer itself never calls persistence.
 
 The dormant `persist_writer_plan` coordinator now closes that ordering seam
 without taking queue ownership. A partial-success plan carries a Go-compatible
@@ -150,8 +148,9 @@ This is not yet the complete runtime persistence milestone:
 - application composition still needs to share the manager across callers and
   flush it after all producers stop but before the PostgreSQL pool closes; and
 - at milestone 2, queue retry wiring, post-commit Tantivy dual-write, the
-  poll-mirror, and the full write-set comparator remained outstanding. The
-  later shadow-only pieces are now covered by milestones 4 and 5.
+  poll-mirror, and the full write-set comparator remained outstanding.
+  Milestone 4 covers the comparator. The poll-mirror has come and gone
+  (milestone 5).
 
 ## Milestone 3: live snapshot and permission fail-safe
 
@@ -163,12 +162,13 @@ represents a Go-deleted torrent as the first-class `live_absent` outcome.
 
 The PostgreSQL gate creates a restricted test role with SELECT on those five
 stable-image tables, `torrents_torrent_sources` for the writer projection, and
-`queue_jobs` for exact source identity. It proves the runtime can read and plan
-inside that boundary, settle a scratch job through the scoped functions, and
-cannot update a live torrent: PostgreSQL rejects the negative control with
-`insufficient_privilege` (`42501`). It also proves the role cannot read the
-undeclared `content_attributes` table. Direct queue-table writes are absent;
-§5.4's reviewed row-scoped functions remain the only mutation boundary.
+`queue_jobs`. The offline replay (`bitmagnet-writeset-replay`) reads with such a
+role. The gate proves that the role can load torrents, read the live image and
+compare it inside that boundary, and cannot update a live torrent: PostgreSQL
+rejects the negative control with `insufficient_privilege` (`42501`). It also
+proves the role cannot read the undeclared `content_attributes` table. Direct
+queue-table writes are absent; §5.4's reviewed row-scoped functions remain the
+only mutation boundary.
 
 Attached-content identifiers remain intentionally empty in the snapshot. The
 identifiers live in `content_attributes`, but §5.4 grants the shadow role no
@@ -192,26 +192,15 @@ and crawl fields (`created_at`/`updated_at`, generated `tsv`,
 seeders/leechers/published-at snapshots, and unrelated surrogate IDs) never
 enter that API.
 
-A separate bounded writer comparator keys the plan's persistence image by exact
-`torrent_contents.id` and compares expected-row presence, seeders, leechers,
-and generated `tsv`. PostgreSQL evaluates the text projection using
-`tc.tsv = expected.tsv::tsvector`, matching the transaction kernel's
-`::tsvector` persistence cast; it does not run `to_tsvector` over
-already-serialized tsvector text. The writer reader selects only expected IDs.
-Missing expected rows are writer `row_presence` drift, while unexpected or stale
-rows remain solely in the stable comparator's ownership. Writer verdict and
-drift metrics add only the closed `row_presence`, `seeders`, `leechers`, and
-`tsv` labels and do not alter the existing stable metric names.
+The persistence projection computes `published_at` for every insert. On conflict,
+however, the Go writer's GORM `UpdateAll` excludes this generated model field
+because it carries a database-default tag, preserving the existing row's value. The
+Rust transaction kernel deliberately mirrors that behavior by omitting
+`published_at` from its conflict-update list.
 
-The persistence projection still computes `published_at` for every insert.
-On conflict, however, the Go writer's GORM `UpdateAll` excludes this generated
-model field because it carries a database-default tag, preserving the existing
-row's value. The Rust transaction kernel deliberately mirrors that behavior by
-omitting `published_at` from its conflict-update list. A post-only reader cannot
-distinguish an inserted row from a conflict without prior state, so the writer
-comparator neither selects `published_at` nor emits a drift label for it. The
-bounded campaign controller's before/after row evidence owns proof that an
-existing `published_at` value was preserved.
+The generated `tsv`, `seeders` and `leechers` had a comparator of their own, for the
+ingest shadow only. `job_parity` in `bitmagnet-live-parity` compares them in the
+rows that Go and Rust save for the same job.
 
 Expected tags use additive semantics: every tag Rust would add must exist in
 the live set, while unrelated pre-existing tags remain valid because Go never
@@ -220,77 +209,26 @@ deletes them in this path.
 Inputs without a trustworthy comparison are rejected rather than counted as
 matches: retryable failed hashes, contradictory delete/write outcomes, orphan
 content rows, missing live states, or live hashes without a materialized
-outcome. Runtime metrics, sampling, mismatch capture, and scratch-job
-settlement remain the shadow-consumer milestone.
+outcome.
 
-## Milestone 5: durable supported-subset shadow runtime
+## Milestone 5: the classifier digest
 
-The runtime now supplies a bounded read/hydration path, a durable processed-row
-mirror, a non-persisting comparator consumer, low-cardinality outcome metrics,
-and the `bitmagnet-ingest-shadow` executable with separate `mirror` and
-`consume` subcommands. Migration 28 owns the database cursor. The mirror wraps
-each admitted payload in a strict version-1 envelope containing the exact source
-job ID, settled `ran_at`, and unnormalized JSONB payload; the scratch fingerprint
-covers that full envelope. The loader uses per-torrent and per-job
-compressed/decompressed/file-count limits and rejects oversized inputs before
-transferring their blob.
+This milestone built the ingest shadow, `bitmagnet-ingest-shadow`: a mirror that
+copied settled jobs into the scratch queue, and a consumer that compared Rust's
+write-set with Go's rows. It has been retired and removed. The offline replay does
+the same comparison over archived jobs. Migrations 28 and 29 stay; Lane Q's contract
+says what they leave behind. The rest of this milestone is what the replay and the
+worker still use.
 
-Admission and runtime checks deliberately support only payloads whose workflow
-is explicitly `default`, whose three attach flags are explicitly false, whose
-source torrents still exist and have not changed since the source job settled,
-which have either no explicit `torrent_hints` row or one bare type-only hint,
-and which have no reusable source-backed `torrent_contents` association. A bare
-hint has no source, ID, title/date, episode/language/video, or release-group
-fields; sourced or enriched hints remain excluded. Unsupported inputs settle
-only their scratch job and are counted by a closed reason vocabulary; transient
-database/runtime errors retain queue retry behavior. Rematch preserves explicit
-Go hint semantics internally while disabling only content-association reuse.
-The consumer
-revalidates the envelope against the exact retained `process_torrent` row and
-rejects a missing/changed source, any other overlapping attempted run at or
-after the captured timestamp, any overlapping nonterminal `pending`/`retry` job
-regardless of its `run_after`, or a newly ineligible live input. The nonterminal
-guard closes the interval where Go is executing a handler but its row has not
-yet committed a terminal status or `ran_at`. The runtime also rejects post-source
-`updated_at` values in `torrents`, `torrents_torrent_sources`,
-`torrent_contents`, `torrent_tags`, and an admitted bare hint; sourced/enriched
-hint presence is a categorical rejection. Source validation, bounded writer
-loading, `WriterPlan` composition
-inputs, stable live comparison, and volatile writer comparison share one
-read-only repeatable-read snapshot, preventing a concurrent Go transaction from
-creating a torn or cross-run image. The returned causal result binds both
-evidence planes to the envelope's exact source job ID and `ran_at`. This is
-causal live-state evidence, not historical event replay: row deletion has no
-tombstone.
+The disconnected `load_writer_plan` path keeps all attach flags explicitly false and
+the `NullContentResolver`, but can reuse the single association selected by Go hint
+synthesis after its scalar content row, attributes, collection links, and linked
+collection rows are all hydrated under bounded sentinel scans in the same
+repeatable-read transaction.
 
-That source-backed exclusion is production-runtime policy, not a remaining
-writer-planning limitation. The disconnected `load_writer_plan` path keeps all
-attach flags explicitly false and the `NullContentResolver`, but can reuse the
-single association selected by Go hint synthesis after its scalar content row,
-attributes, collection links, and linked collection rows are all hydrated under
-bounded sentinel scans in the same repeatable-read transaction. Sourced or
-enriched explicit hints remain categorically unsupported, and the production
-runtime's `SourceBackedContentPresent` rejection and shadow-role ACL are
-unchanged.
-
-The version-1 rollout can be staged with mirror sampling fixed at zero: the new
-consumer remains non-persisting and the only DB mutation is still scoped scratch
-settlement. Before enabling a nonzero sample, deployment must grant SELECT on
-`torrents_torrent_sources`, confirm the scratch queue is empty of legacy raw
-payloads, and re-run the existing row-boundary negative controls. This checkpoint
-does not authorize persistence, live-queue ownership, a second queue consumer,
-or a nonzero sample.
-
-Migration 29 already supplies the deployed `SECURITY DEFINER` cursor and
-scratch-queue mutation boundary, so this checkpoint is not waiting on direct
-`queue_jobs` privileges and can deploy with sampling fixed at zero. A nonzero
-production sample remains proof-gated: the runtime role and function ownership
-must be catalog-verified, direct live-queue mutation must remain denied, and the
-negative controls above must pass in-cluster. Deleted-input parity also remains
-unmeasurable without pre-delete hydration or a durable write-set ledger. A
-nonzero soak additionally requires proof that Go's effective merged classifier
-configuration matches Rust's embedded core source and defaults. The
-authoritative value is the structured Go log emitted when the live processor
+A comparison with Go's rows means something only if Go's effective merged classifier
+configuration matches Rust's embedded core source and defaults. The authoritative
+value is the structured Go log emitted when the live processor
 initializes the exact cached source used by its classifier runner:
 
 ```text
@@ -307,10 +245,11 @@ container with the same image, environment, config mounts, working directory,
 and `XDG_CONFIG_HOME`. Go resolves embedded core YAML, XDG and
 working-directory `classifier.yml` overlays, application config
 flags/keywords/extensions, TMDB enablement, and the configured default workflow
-before hashing. Pass the runtime-loaded log value unchanged to the Rust
-consumer as `BITMAGNET_INGEST_SHADOW_EXPECTED_CLASSIFIER_CONFIG_DIGEST` (or
-`--expected-classifier-config-digest`). The consume command refuses to start
-when it is missing or differs from Rust's embedded effective configuration.
+before hashing. Pass the runtime-loaded log value unchanged as
+`--expected-classifier-config-digest`. The offline replay also reads it from
+`BITMAGNET_INGEST_SHADOW_EXPECTED_CLASSIFIER_CONFIG_DIGEST`, a name it shared with
+the ingest shadow. The replay refuses to start when the value is missing or differs
+from Rust's embedded effective configuration.
 
 The digest wire contract is version 1. Hash the UTF-8 bytes of one compact JSON
 object (no insignificant whitespace and no HTML escaping) with SHA-256, then
@@ -380,7 +319,8 @@ more than 100 info hashes (the loader bound, equal to Go's DHT batch and the
 default reprocess batch size) is therefore always left to Go.
 
 The binary refuses to start unless `--expected-classifier-config-digest`
-matches the embedded configuration and the Goose head is at least 35. The
+matches the embedded configuration and the Goose head is at least 38, which adds
+the function that replaces a job by others (`ensure_process_torrent_jobs`). The
 loader, writer, and generic queue SQL need only head 26; 35 adds
 `queue_jobs_admitted_process_torrent_claim_idx`, a partial index whose
 predicate is the claim's admission predicate, so a claim reads only admitted
@@ -644,8 +584,7 @@ The workflow must still be explicitly `default`, and the key allow-list is
 unchanged. Mixed, omitted, non-boolean, or inherited flags are never claimed,
 so organic payloads stay with Go. Both subsets come out of one claim in Go's
 order. Migration 00036's `queue_jobs_admitted_flags_on_process_torrent_claim_idx`
-repeats that predicate verbatim, so the binary requires Goose head 36 with the
-switch. The composer re-checks the same subset (`validate_supported_params`):
+repeats that predicate verbatim. The composer re-checks the same subset (`validate_supported_params`):
 a live materializer accepts uniform explicit flags, and the flags-off
 materializer still accepts only explicit `false`.
 
@@ -889,7 +828,7 @@ write, whose omitted attach flags the classifier resolves to the core
 defaults. `--organic-max-priority`
 (`BITMAGNET_PROCESS_TORRENT_WORKER_ORGANIC_MAX_PRIORITY`, default 0) is the
 highest job priority it claims.
-- `--admit-organic` refuses to start without `--admit-flags-on`, so it inherits Milestone 7's resolver stack and Goose head 36. It adds no migration.
+- `--admit-organic` refuses to start without `--admit-flags-on`, so it inherits Milestone 7's resolver stack. It adds no migration.
 - A negative bound is refused, and so is a bound without `--admit-organic`.
 - The start-up line logs `admission=Organic { max_priority: N }`.
 
@@ -1043,15 +982,14 @@ persist exactly as in Go.
 `index_loaded_torrents` refuses `Unsupported`, and refuses `NeedsLiveResolver`
 unless the materializer is live, with the existing text and the detail
 `sourced hint without a live resolver`. So the worker without
-`--admit-flags-on`, the shadow runtime and the GraphQL reprocess path still
+`--admit-flags-on` and the GraphQL reprocess path still
 leave sourced hints to Go. With the switch, a sourced hint is classified as Go
 classifies it: the pre-attach when its association's content is loaded, then
 `attach_local_content_by_id`, then `attach_tmdb_content_by_id` when
 `apis_enabled` and `tmdb_enabled` are on. `attach_local_content_by_id` is not
 gated by any flag, so a flags-off job under the switch now makes a real local
 lookup. Source-less enriched hints are `Supported` everywhere, including on
-the worker without the switch. The shadow runtime keeps its own bare-hint
-predicate and is unchanged.
+the worker without the switch.
 
 **Precedence.** `effective_hint` keeps Go's order: a sourced explicit hint is
 used as it is; otherwise the first eligible sourced association is reused
@@ -1140,8 +1078,8 @@ Anything else abstains with reason `payload`, and the row is untouched. The
 text names the first offending key in sorted order, never a value, for
 example `payload: unexpected key "classifierworkflow"`. Exact duplicate keys
 cannot reach the worker, because `jsonb` keeps only the last. The shared
-`ProcessTorrentParams` stays lenient, because the shadow runtime, the GraphQL
-reprocess path and the replay tools decode it too. Under organic admission
+`ProcessTorrentParams` stays lenient, because the GraphQL reprocess path and the
+replay tools decode it too. Under organic admission
 `validate_supported_params` still re-checks the flags as a backstop for those
 callers.
 
@@ -1463,7 +1401,7 @@ scrape now waits 5 s at most for the asynchronous metrics, its wait for the
 lock included (`TIMEOUTS.gather`). Past that it answers 200 with the
 process registry alone, as on a gatherer error, and warns `failed to gather
 asynchronous metrics` with `error="not gathered within 5s"`. 5 s is the
-read timeout's value and the most the ingest shadow allows its own gather,
+read timeout's value,
 and it keeps the answer inside Prometheus' default 10 s scrape timeout,
 which our ServiceMonitors leave as it is; the write timeout's 10 s would
 answer after Prometheus has given up. `/livez` never waits on the lock.
@@ -1639,9 +1577,8 @@ request order, each Go's retry-job shape for its hash (`split_jobs`), and
 settles `processed`. Each then runs alone: the torrents the job could not
 hold together are persisted, and one that still trips a limit fails now
 with its own error. The jobs are inserted on the claim transaction
-(`JobVerdict::Split`), with `insert_job_idempotent`'s `ON CONFLICT DO
-NOTHING` for one already pending, and commit with the `processed` settle
-or not at all. A crash between the two leaves the original row to be
+(`JobVerdict::Split`), except for one that waits already, and commit with
+the `processed` settle or not at all. A crash between the two leaves the original row to be
 claimed again and no job behind, so no torrent is processed twice. A job
 of one torrent (duplicates included) fails now instead. More than 100
 hashes is an unsupported payload, failed before the loader (above).

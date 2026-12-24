@@ -20,7 +20,7 @@ use bitmagnet_diff::{
     runner::{run, Options},
 };
 use bitmagnet_search_query::{
-    search, Aggregations, HydrateOptions, SearchBuildConfig, SearchOptions, SearchResult,
+    search, Aggregations, HydrateOptions, Reader, SearchBuildConfig, SearchOptions, SearchResult,
     SearchResultItem,
 };
 use serde::Deserialize;
@@ -50,7 +50,7 @@ impl Driver for Phase2SearchDriver {
     fn run(&self, input: &Value) -> Result<Value> {
         let input: FixtureInput = serde_json::from_value(input.clone())?;
         let result = self.handle.block_on(search(
-            &self.pool,
+            Reader::without_limit(&self.pool),
             &input.options,
             &input.config,
             HydrateOptions::default(),
@@ -277,15 +277,7 @@ fn normalized_f64(value: f64) -> Value {
 #[test]
 #[ignore = "requires Go-seeded disposable PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
 fn phase2_search_query_parity_via_live_postgres() {
-    let dsn = match std::env::var("BITMAGNET_POSTGRES_DSN") {
-        Ok(dsn) if !dsn.is_empty() => dsn,
-        _ => {
-            eprintln!(
-                "BITMAGNET_POSTGRES_DSN not set; skipping Phase-2 live search-query parity test"
-            );
-            return;
-        }
-    };
+    let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("BITMAGNET_POSTGRES_DSN");
     let fixtures = load_file(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../testdata/parity/searchquery/graphql_search.jsonl"

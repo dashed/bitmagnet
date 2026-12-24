@@ -33,6 +33,7 @@ mod rate_limited_meta_info_requester;
 mod request_meta_info;
 mod request_meta_info_route;
 mod scrape;
+mod search;
 
 #[cfg(test)]
 mod composition_parity;
