@@ -172,9 +172,9 @@ pub struct DhtScrapeWorker {
 
 impl DhtScrapeWorker {
     #[cfg(test)]
-    pub(crate) const fn config_for_test(&self) -> DhtScrapeWorkerConfig {
+    pub(crate) fn config_for_test(&self) -> DhtScrapeWorkerConfig {
         DhtScrapeWorkerConfig {
-            max_inflight: self.core.max_inflight,
+            max_inflight: self.core.stats.items.at_once(),
         }
     }
 

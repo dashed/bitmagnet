@@ -196,6 +196,9 @@ def answered(line):
     """The report on a model. If the solver was too slow for a step of its proof, once more."""
     report = json.loads(line)
     if "obligations" in report and report["unknown"]:
+        print(f"{Path(report['spec']).stem}::{report['model']}: no answer for {report['unknown']} "
+              f"of {report['obligations']} steps in 10 seconds each, so again with a minute",
+              file=sys.stderr)
         return prove(SPEC / Path(report["spec"]).name, report["model"])
     return line
 

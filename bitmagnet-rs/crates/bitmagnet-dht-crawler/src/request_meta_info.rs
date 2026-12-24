@@ -285,15 +285,16 @@ pub struct DhtRequestMetaInfoWorker {
     requester: Arc<dyn DhtMetaInfoRequester>,
     checker: Arc<dyn DhtMetaInfoBanningChecker>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
-    config: DhtRequestMetaInfoWorkerConfig,
     search: Search,
     stats: DhtRequestMetaInfoWorkerStatsHandle,
 }
 
 impl DhtRequestMetaInfoWorker {
     #[cfg(test)]
-    pub(crate) const fn config_for_test(&self) -> DhtRequestMetaInfoWorkerConfig {
-        self.config
+    pub(crate) fn config_for_test(&self) -> DhtRequestMetaInfoWorkerConfig {
+        DhtRequestMetaInfoWorkerConfig {
+            max_inflight: self.stats.items.at_once(),
+        }
     }
 
     #[cfg(test)]
@@ -342,7 +343,6 @@ impl DhtRequestMetaInfoWorker {
                 requester,
                 checker,
                 blocker,
-                config,
                 search: Search::without_end(),
                 stats: stats.clone(),
             },

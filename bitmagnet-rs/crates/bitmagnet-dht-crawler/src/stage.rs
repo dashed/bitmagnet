@@ -248,6 +248,11 @@ impl Books {
         *self.ledger() = Ledger::new(limit);
     }
 
+    #[cfg(test)]
+    pub(crate) fn at_once(&self) -> NonZeroUsize {
+        NonZeroUsize::new(as_usize(self.ledger().limit())).unwrap()
+    }
+
     pub(crate) fn counts(&self) -> Counts {
         self.ledger().counts()
     }

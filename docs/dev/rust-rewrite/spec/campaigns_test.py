@@ -272,8 +272,11 @@ class Verdict(unittest.TestCase):
             (SPOCK_PROVE_FLAWED.strip(), proved, SPOCK_PROVE_FLAWED.strip()),
             (SPOCK_CHECK.splitlines()[0], proved, SPOCK_CHECK.splitlines()[0]),
         ]:
-            with self.subTest(first=first, then=then), spock_that_says(then, 0):
+            log = io.StringIO()
+            with self.subTest(first=first, then=then), spock_that_says(then, 0), \
+                    contextlib.redirect_stderr(log):
                 self.assertEqual(campaigns.answered(first).strip(), want)
+                self.assertEqual("no answer for 1 of 154 steps" in log.getvalue(), first == slow)
 
     def test_every_proof_is_tried_with_a_flaw(self):
         lines = {line for line in campaigns.expected("inductive")}

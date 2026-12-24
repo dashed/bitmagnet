@@ -90,7 +90,7 @@ pub struct Counts {
     pub refused: u64,
     pub results_dropped: u64,
 
-    /// The side effects that `unsure` is about.
+    /// The side effects that were dropped, those that `unsure` is about.
     pub acts_dropped: u64,
 }
 
@@ -145,6 +145,10 @@ impl Ledger {
 
     pub const fn counts(&self) -> Counts {
         self.counts
+    }
+
+    pub const fn limit(&self) -> u64 {
+        self.limit
     }
 
     /// Whether one more batch may go to work.

@@ -189,9 +189,9 @@ pub struct DhtGetPeersWorker {
 
 impl DhtGetPeersWorker {
     #[cfg(test)]
-    pub(crate) const fn config_for_test(&self) -> DhtGetPeersWorkerConfig {
+    pub(crate) fn config_for_test(&self) -> DhtGetPeersWorkerConfig {
         DhtGetPeersWorkerConfig {
-            max_inflight: self.core.max_inflight,
+            max_inflight: self.core.stats.items.at_once(),
         }
     }
 
