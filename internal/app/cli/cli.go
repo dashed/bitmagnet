@@ -64,7 +64,6 @@ func New(p Params) (Result, error) {
 		OnStart: func(context.Context) error {
 			// The program ends with its command, here and nowhere else: fx keeps the exit code of
 			// whichever shutdown comes first. Some commands return at once, such as --help.
-			//nolint:contextcheck
 			go (func() {
 				exitCode := 0
 
