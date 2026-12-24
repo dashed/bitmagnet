@@ -306,13 +306,13 @@ target = 4
 [[guarantee]]
 id = "crawler-save"
 part = "DHT crawler"
-promise = "A batch of torrents is saved together with jobs that will read it, or not at all"
+promise = "A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs"]
 spec = ["docs/dev/rust-rewrite/spec/crawler_save.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
 evidence = ["model crawler_save::*", "driver crawler_save::*", "generated crawler_saves", "generated crawler_rows"]
-bounds = "Two torrents and up to three batches in the model. The generated runs have batches of up to 180 torrents."
+bounds = "Two torrents and up to three batches in the model, so a batch is halved once. The generated runs have batches of up to 180 torrents."
 missing = "Nothing for level 3."
 change = "None."
 technique = "Spock drives the real writer beside jobs that wait and run. Ephyra compares it with Go."
@@ -324,7 +324,7 @@ needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issue
 'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
 # One place decides which answers are unknown, and one what a stage does then. A scrape needs a `Saved`.
 '\bOutcomeUnknown\b|::outcome_unknown\(' = ["bitmagnet-dht-crawler/src/batch_write.rs", "bitmagnet-dht-crawler/src/pg_save.rs"]
-'\bSaved\(\(\)\)' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
+'(?<!:)\bSaved\(' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]
 id = "crawler-metadata"

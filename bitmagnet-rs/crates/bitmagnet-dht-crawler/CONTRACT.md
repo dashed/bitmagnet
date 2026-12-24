@@ -334,20 +334,40 @@ The stage itself has three steps:
    then, while Go takes the row that happens to come last. After an error, or an
    answer with a hash that nobody asked for, that answer is thrown away and the
    remaining calls are left out. What is not known counts as new.
-2. **Write.** Each batch gets one call of the writer, also when no torrent of it
-   can be saved. Whether a plan is tried more than once is up to the writer.
-3. **Scrape.** Once the writer has said that the batch is saved, its torrents go
+2. **Write.** The writer tries to save the batch, also when no torrent of it can
+   be saved. If that fails, the batch is tried again or halved, as below.
+3. **Scrape.** Once the writer has said that a part is saved, its torrents go
    on to the next stage, in the order in which they came. After any other answer
-   none does. If the next stage has ended, that is counted, and the batches
-   after it are saved all the same.
+   none does. Torrents that could not be planned go with the first part that is
+   saved. If the next stage has ended, that is counted, and the batches after it
+   are saved all the same.
 
 `batch_write.rs` has what the writer's answer means, for this stage and the one
-that saves sources. `Rejected` says that nothing of the batch is saved,
-`OutcomeUnknown` that all of it is, or nothing. A stage can't scrape without a
-confirmed save, as the plan gives out its scrapes only for a `Saved`, which only
-that module makes. It can't count wrong either: the number of torrents comes from
-the books of the stage. PostgreSQL's answers become these two in one place,
-`pg_save.rs`.
+that saves sources. The writer tries once, and says why that has failed:
+
+| Answer | What it means | What the stage does |
+| --- | --- | --- |
+| `Busy` | the batch is not to blame | tries the same again, without end |
+| `Rejected` | it has something that can't be saved | halves it. One item by itself is rejected |
+| `TooMuch` | it needs more time or memory than it gets | halves it. One item by itself is given up |
+| `Failed` | says little about the batch | tries the same again. After the third time it is halved, or rejected if it is one item |
+| `OutcomeUnknown` | all of it is saved, or nothing | as after `Failed`, but the batch stays whole and ends as unknown, whatever a later answer says |
+
+- **Before a torrent is given up that the database hasn't refused, the database
+  has to save something else** (`can_save`). If it can't, the failure doesn't
+  count, and the batch waits as after `Busy`. This is asked after the try, so a
+  database that has just got stuck is noticed.
+- **Meanwhile the stage takes no new batch.** Its queue fills up, and
+  `not_saving_for` says for how long nothing could be saved.
+- **Sources are not saved again after `OutcomeUnknown`.** Each time counts as
+  one more time that the torrent was seen.
+- The pause before the next try is one second, then twice as long each time, up to
+  30 seconds.
+
+A stage can't scrape without a confirmed save, as the plan gives out its scrapes
+only for a `Saved`, which only that module makes. It can't count wrong either: the
+number of torrents comes from the books of the stage. PostgreSQL's answers become
+the five above in one place, `pg_save.rs`.
 
 When the time is up, everything is dropped where it waits, and counted by what was
 known by then:
@@ -355,7 +375,8 @@ known by then:
 | Where the batch was | Its torrents count as |
 | --- | --- |
 | filling up, or being looked up | `shutdown_preplan_dropped` |
-| being written | `shutdown_write_abandoned`: they may be saved or not |
+| being written, or waiting for the next try after an unknown outcome | `shutdown_write_abandoned`: they may be saved or not |
+| waiting for the next try | `shutdown_preplan_dropped` |
 | saved, waiting for room at the scrapes | `projected_persisted`. Only the scrapes that are left count as `shutdown_scrape_abandoned` |
 
 Every request that was dequeued ends in one of these counters:
@@ -367,16 +388,20 @@ dequeued
   + planner_projection_failed
   + projected_persisted
   + writer_rejected_projected
+  + writer_too_slow_projected
   + writer_outcome_unknown_projected
   + shutdown_preplan_dropped
   + shutdown_write_abandoned
 
-writer_calls
+writer_calls + writer_halvings
   = writer_successes
   + writer_rejections
+  + writer_too_slow
   + writer_outcomes_unknown
   + shutdown_writer_calls_abandoned
 ```
+
+`writer_calls` counts batches, and not tries. Each halving makes one part more.
 
 These hold once the stage has ended. `projected_persisted` counts torrents in
 batches that were confirmed, and not rows that PostgreSQL has changed.
@@ -426,20 +451,38 @@ same fingerprint. The writer used to insert its jobs without regard to that, and
 such job rolled back up to 1,000 torrents, as in Go. Now a job that waits is held
 until the commit, and one that runs gets a copy.
 
-**It tries again.** After a broken connection, a deadlock or another error that has
-nothing to do with the plan, it saves the same plan up to twice more, with a second
-in between. That changes nothing if the plan was saved: the inserts meet their own
+**Each try has limits** (`PgSaveLimits`), as a `BoundedTransaction`:
+
+- `work`, for the statements. PostgreSQL ends a statement at the limit. The answer
+  is `TooMuch`.
+- `lock`, for each lock that somebody else has. The answer is `Busy`.
+- `answer`, for how much later than it should an answer may come. Then the
+  connection is closed, not used again. After a statement that is `Failed`, and
+  after the `COMMIT` it is `OutcomeUnknown`.
+
+**What PostgreSQL's code says about the batch:**
+
+| Code | Answer |
+| --- | --- |
+| `22`, `23`, `54`: a value, a constraint, a row or an index entry that is too large | `Rejected` |
+| `53200`, `53400`: memory, temporary files | `TooMuch` |
+| `55P03`: a lock. `25`, `28`, `3D`, `42`, `53`, `57`: read-only, no right, no table, a full disk, a shutdown | `Busy` |
+| anything else, such as `40P01`, a deadlock | `Failed` |
+
+No connection is `Busy`, and one that breaks is `Failed`.
+
+**A missing right looks like a busy database.** Every batch would meet it, so none
+is given up, and the crawler waits until somebody grants the right. `not_saving_for`
+is how one sees it.
+
+**`can_save` saves nothing.** It has PostgreSQL write a message to its log that
+nobody reads, `pg_logical_emit_message(true, 'bitmagnet', '')`. That needs no right
+and no table, and its commit waits for the disk like any other. On PostgreSQL 16
+with a slow WAL writer it was on the disk each time, where `pg_current_xact_id()`
+never was.
+
+**Saving again changes nothing if the plan was saved:** the inserts meet their own
 rows. Go's crawler does the same.
-
-**Each attempt has a time limit** of two minutes, with the wait for a connection. It is
-a `BoundedTransaction`, so PostgreSQL ends the statement at the limit too, and the
-connection is closed, not used again. Without a limit, a lock that nobody lets go of or
-an answer that never comes would hold up the crawler for as long as that lasts.
-
-- `Rejected`: no attempt has sent a `COMMIT` that was not answered, so nothing is
-  saved. A `COMMIT` that PostgreSQL refuses is an answer.
-- `OutcomeUnknown`: one has, and no later one succeeded. All of the plan is saved, or
-  nothing.
 
 **Torrents and sources are written in the order of their info hashes.** Two crawlers
 with the same torrents then wait for each other, where in the order of the batches
