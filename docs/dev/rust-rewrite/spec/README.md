@@ -127,6 +127,8 @@ In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, and both waits after a failure, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
+| The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
 | The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, `parquet_fold.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/`, `merge_memory.rs` | `campaigns.py drivers`, `cargo test --test publish_pg`, and `--test merge_memory` in the job `docker-filesearch` |
@@ -1345,8 +1347,16 @@ tests of their own beside the driver, step by step and without the model: the se
 limits, a maintenance that waits for the way back, and a stop with every queue full, at the sizes of the
 real crawler.
 
+Ephyra comes at the same crawler from the other side (`crawler_stages_histories.rs`). It picks a whole
+history first: who gives, lies, vanishes or never says a word, which batches the database saves, refuses,
+or saves without being heard, and when the stop comes. The model then judges what the crawler did. Two
+things are checked without the model: every hash gets through if nobody stops the crawler, and after a
+stop the crawler waits only for the database and counts every hash. A history that fails is shrunk to a
+short one. `histories_find_each_broken_crawler` breaks the crawler in each way that the driver knows.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
+cd bitmagnet-rs && cargo test -p bitmagnet-dht-crawler --lib histories -- --nocapture
 ```
 
 ### The books of one stage
@@ -1729,9 +1739,9 @@ time or memory.
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
-  the driven runs. A hash comes only once, a batch fails or succeeds as a whole, and no stage panics. The
-  nine tasks of the maintenance are one object there, and so are the routing table and the blocking
-  filter, which never fail.
+  the driven runs, or seven in the generated histories. A hash comes only once, a batch fails or
+  succeeds as a whole, and no stage panics. The nine tasks of the maintenance are one object there, and
+  so are the routing table and the blocking filter, which never fail.
 - `stage_ledger.spock` has integers without a largest value, and the code has 64 bits. It assumes fewer
   than 2^64 hashes and results, and that a batch goes back to the ledger that it came from. The driven
   runs have two batches and 60 steps.

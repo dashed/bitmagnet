@@ -771,6 +771,10 @@ test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it    
 
 [drive-pg]
 
+generated crawler_histories       passed 1000 tests
+
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
+
 test importer.test::TestGroupsAreSaved                                                ok
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok
 test importer.test::TestCloseSavesWhatImportTook                                      ok
@@ -955,6 +959,7 @@ proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot
 
 proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.has_room_is_true              Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.items_is_what_is_left         Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.no_item_is_lost               Quot.sound, propext
 proof bitmagnet_stage_ledger.no_result_is_lost             Quot.sound, propext
 proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quot.sound, propext

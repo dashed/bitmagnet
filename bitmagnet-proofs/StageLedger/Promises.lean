@@ -75,6 +75,16 @@ theorem has_room_is_true (h : Shows limit t s) :
     t.has_room ⦃ r => r = true ↔ s.isClosed = false ∧ s.batches.length < limit ⦄ :=
   spec_mono (has_room_spec h) (by rintro _ rfl; simp)
 
+/-- 2. Whoever works on a batch can ask how many of its items are not done yet, and gets the true number. -/
+theorem items_is_what_is_left {o : Office} (h : Stands limit o s) {b : Nat} {e : Entry}
+    (he : o.entries.lookup b = some e) :
+    Entry.impl.items e ⦃ n => n.val = s.items.count (.atWork b) ⦄ := by
+  have hb := h.entries b
+  rw [he] at hb
+  cases ha : s.acts b with
+  | none => simp [ha] at hb
+  | some a => rw [ha] at hb; simpa [Entry.impl.items] using hb.items
+
 /-- 3. After the end of the stage, whatever is called: no item is taken any more, and no batch gets to work. -/
 theorem nothing_starts_after_the_end {o : Office} (h : Stands limit o s) (hc : s.isClosed = true)
     (cs : List Call) (room : s.size + cs.length ≤ U64.max) :
