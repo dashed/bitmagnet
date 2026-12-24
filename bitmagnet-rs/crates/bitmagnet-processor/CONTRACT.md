@@ -112,7 +112,7 @@ without taking queue ownership. A partial-success plan carries a Go-compatible
 classifier flags, exact missing-hash prefix, and max-retries value). The stable
 `WriteSet.failed_info_hashes` remains sorted and deduplicated for comparison, but
 the plan now carries separate fingerprint-significant retry order: every missing
-requested hash first, in original request order and including duplicates, followed
+requested hash first, in original request order, followed
 by loaded classifier failures in Rust's first-request processing order. Go appends
 that classifier-failure suffix from concurrent goroutines, so its concrete order
 is nondeterministic. Rust's suffix is the same logical retry set and a valid Go
@@ -132,7 +132,8 @@ signals, and Rust did until Milestone 15.
 
 The plan also retains a structured ordered failure ledger separate from its
 canonical comparison set. One aggregate missing-hash cause preserves the original
-request order and duplicates and renders exactly `missing N info hashes`; loaded
+request order and renders `missing N info hashes`, where Go counts a hash that the job
+names twice as two; loaded
 classifier errors follow in Rust's first-request processing order with their raw
 messages. `AllFailed` renders those causes newline-separated like Go's
 `errors.Join`. A persistence failure carries only the
@@ -2031,6 +2032,9 @@ What differs from Go:
   still has priority 0, as in Go.
 - In sole mode, a torrent with a value that PostgreSQL refuses fails alone (see below). In Go, its
   whole job is tried again and then fails.
+- A new job names each torrent once (`JobTorrents` in `bitmagnet-queue`). Go's job for the torrents
+  that it did not find repeats those that the old one did. The queue would take that for another job
+  than the same one without repeats, and run both.
 
 **A value that PostgreSQL refuses.** All torrents of a job are written in one transaction, so one
 bad value undoes the others too, and PostgreSQL doesn't say whose it was. A retry meets it again.
@@ -2064,7 +2068,11 @@ TMDB again for torrents that it had answered.
   worker's.
 - In `delete_jobs.spock` the real worker has torrents that fail beside torrents to delete, while
   commits and settles fail. It must not fit a model in which the new job comes first.
-- `job_parity` runs both new jobs to their end and compares the rows with Go's.
+- In `stale_results.spock` a worker is stopped after it has saved one torrent, while the other has
+  failed. The old job still names both. The real workers take these steps
+  (`a_worker_that_is_stopped_beside_a_failure`), and must not fit a model that forgets what failed.
+- `job_parity` runs both new jobs to their end and compares the rows with Go's. One job in ten names a
+  torrent twice.
 
 - `a_sole_worker_splits_a_job_that_postgresql_refuses_to_save` has an index without room for one
   torrent's value. In `sole_settlement.spock` no good torrent may fail for such a neighbour, and the

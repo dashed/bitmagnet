@@ -169,7 +169,7 @@ fn params(info_hash: &str) -> anyhow::Result<ProcessTorrentParams> {
             ("local_search_enabled".to_owned(), Value::Bool(false)),
             ("tmdb_enabled".to_owned(), Value::Bool(false)),
         ])),
-        info_hashes: vec![ProtocolId::from_hex(info_hash)?],
+        info_hashes: ProtocolId::from_hex(info_hash)?.into(),
         ..ProcessTorrentParams::default()
     })
 }

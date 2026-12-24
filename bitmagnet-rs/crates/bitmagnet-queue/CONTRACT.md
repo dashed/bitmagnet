@@ -201,6 +201,10 @@ reads the torrents of each of `jobs`:
   that makes copies, and every other producer insists on `hex(sha256(queue || payload))`.
   Nobody who claims a job, in Go or here, compares its fingerprint with its payload.
 
+Two `process_torrent` jobs for the same torrents are the same only if both name them in the same
+order and as often. In Rust a job names each once: `ProcessTorrentParams::info_hashes` is a
+`JobTorrents`, which drops repeats, also those of a job that Go queued. The order stays.
+
 The rule is one function in PostgreSQL, `ensure_process_torrent_jobs` of migration 38, which
 Go and the functions of the batch queue can call too. It is only for the queue
 `process_torrent`, and takes the payload as text, since the fingerprint comes from the text. It

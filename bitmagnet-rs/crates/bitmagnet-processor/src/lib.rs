@@ -360,8 +360,7 @@ impl Materializer {
         // classification and folding were one loop.
         let mut slots = Vec::with_capacity(params.info_hashes.len());
         let mut invalid_request = None;
-        let mut seen = BTreeSet::new();
-        for requested in &params.info_hashes {
+        for requested in params.info_hashes.iter() {
             let info_hash = match protocol_id_hex(requested) {
                 Ok(info_hash) => info_hash,
                 Err(error) => {
@@ -369,9 +368,6 @@ impl Materializer {
                     break;
                 }
             };
-            if !seen.insert(info_hash.clone()) {
-                continue;
-            }
             slots.push(match loaded.remove(&info_hash) {
                 Some(torrent) => Slot::Loaded(info_hash, torrent),
                 None => Slot::Missing(info_hash),

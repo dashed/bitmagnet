@@ -34,7 +34,7 @@ fn fixture_path() -> PathBuf {
 
 fn supported_params(info_hashes: Vec<ProtocolId>) -> ProcessTorrentParams {
     ProcessTorrentParams {
-        info_hashes,
+        info_hashes: info_hashes.into(),
         classifier_workflow: "default".to_owned(),
         classifier_flags: Some(BTreeMap::from([
             ("apis_enabled".to_owned(), Value::Bool(false)),

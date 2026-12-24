@@ -119,7 +119,7 @@
 //! ([`ProcessTorrentWorker::liveness`]): each wait arms a deadline from its own
 //! bound, so the check goes stale only when the loop is stuck outside them.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -1357,8 +1357,8 @@ fn go_handler_failure(error: &dyn std::fmt::Display) -> JobVerdict {
 /// - If the error names the torrents that cannot be reproduced, into one job for
 ///   these and one for the others. So they fail once, and the others have nothing
 ///   to do with it.
-/// - Otherwise into one job per torrent (`params`' distinct hashes), since the cause
-///   may be one torrent or the torrents together.
+/// - Otherwise into one job per torrent, since the cause may be one torrent or the
+///   torrents together.
 ///
 /// A job that this leaves whole fails now.
 fn sole_plan_failure(
@@ -1392,9 +1392,7 @@ fn sole_plan_failure(
 
 /// Each torrent of the job alone, for an error that doesn't say which one it is about.
 fn one_by_one(params: &ProcessTorrentParams) -> Vec<Vec<ProtocolId>> {
-    let mut seen = BTreeSet::new();
-    let distinct = params.info_hashes.iter().filter(|id| seen.insert(**id));
-    distinct.map(|id| vec![*id]).collect()
+    params.info_hashes.iter().map(|id| vec![*id]).collect()
 }
 
 /// Replaces the job by one for each of these groups. If there is only one, it fails now.
@@ -2030,7 +2028,7 @@ mod tests {
             ),
         ];
         let alone = params(&[&other, &hash]).info_hashes;
-        let alone = alone.into_iter().map(|id| vec![id]);
+        let alone = alone.iter().map(|id| vec![*id]);
         let split = split_jobs(&two, job.priority, alone).expect("split jobs");
         assert_eq!(
             split
@@ -2074,7 +2072,7 @@ mod tests {
         let ids = |hashes: &[&String]| {
             (hashes.iter())
                 .map(|hash| bitmagnet_queue::ProtocolId::from_hex(hash).unwrap())
-                .collect::<Vec<_>>()
+                .collect::<bitmagnet_queue::JobTorrents>()
         };
         let params = |hashes: &[&String]| ProcessTorrentParams {
             info_hashes: ids(hashes),

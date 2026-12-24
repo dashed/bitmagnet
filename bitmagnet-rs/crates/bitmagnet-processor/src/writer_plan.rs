@@ -37,7 +37,7 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WriterFailureCause {
     /// One aggregate error for every requested torrent absent from the load,
-    /// preserving request order and duplicate missing hashes for inspection.
+    /// in request order.
     MissingHashes { info_hashes: Vec<String> },
     /// One raw classifier error for a loaded torrent.
     Classifier {
@@ -150,7 +150,7 @@ impl WriterPlan {
 
     /// The torrents that failed, for which a new job is needed if others succeeded.
     ///
-    /// Missing requested hashes form an order- and duplicate-preserving prefix;
+    /// Missing requested hashes come first, in the request's order;
     /// loaded classifier failures follow in Rust's first-request processing order.
     /// The canonical comparison set remains available through [`Self::write_set`].
     #[must_use]
@@ -540,7 +540,7 @@ fn republish_job(
         classify_mode: params.classify_mode,
         classifier_workflow: resolved_workflow(params).to_owned(),
         classifier_flags: params.classifier_flags.clone(),
-        info_hashes,
+        info_hashes: info_hashes.into(),
     };
     process_torrent_job(
         &republished,
@@ -1063,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_job_preserves_distinct_missing_order_duplicates_and_exact_fingerprint() {
+    fn the_retry_job_has_the_missing_torrents_in_order_and_once() {
         let materializer = crate::Materializer::from_core().expect("compile core classifier");
         let mut params = supported_params();
         params.info_hashes = [HASH_C, HASH_B, HASH_A, HASH_C]
@@ -1072,17 +1072,17 @@ mod tests {
             .collect();
 
         let plan = compose_writer_plan(&materializer, &params, &[loaded(HASH_A)])
-            .expect("one classified row plus ordered distinct and duplicate missing hashes");
+            .expect("one classified row and two missing hashes");
 
         assert_eq!(plan.write_set.failed_info_hashes, [HASH_B, HASH_C]);
-        assert_eq!(plan.retry_info_hashes(), ids(&[HASH_C, HASH_B, HASH_C]));
+        assert_eq!(plan.retry_info_hashes(), ids(&[HASH_C, HASH_B]));
         assert_eq!(
             plan.failures().causes(),
             [WriterFailureCause::MissingHashes {
-                info_hashes: vec![HASH_C.to_owned(), HASH_B.to_owned(), HASH_C.to_owned()]
+                info_hashes: vec![HASH_C.to_owned(), HASH_B.to_owned()]
             }]
         );
-        assert_eq!(plan.failures().to_string(), "missing 3 info hashes");
+        assert_eq!(plan.failures().to_string(), "missing 2 info hashes");
         assert_eq!(plan.write_set.torrent_contents.len(), 1);
         let retry_job = retry_job(&params, &plan)
             .expect("compose")
@@ -1094,13 +1094,12 @@ mod tests {
                 "\"apis_enabled\":false,\"local_search_enabled\":false,",
                 "\"tmdb_enabled\":false},\"InfoHashes\":[",
                 "\"cccccccccccccccccccccccccccccccccccccccc\",",
-                "\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",",
-                "\"cccccccccccccccccccccccccccccccccccccccc\"]}"
+                "\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}"
             )
         );
         assert_eq!(
             retry_job.fingerprint,
-            "b9d935513d1349daf6bcddff79e3c79184ff818e2a564cdb1fb4956aca28dd31"
+            "7a2217530245c5019f69d7189df486e1824315354918a7be1ca0bf166d8708d5"
         );
     }
 
@@ -1134,7 +1133,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_order_prefixes_duplicate_missing_then_loaded_failures_in_processing_order() {
+    fn missing_torrents_come_before_failed_ones_in_the_retry_job() {
         let loaded = [loaded(HASH_A), loaded(HASH_B)];
         let indexed = index_loaded_torrents(&loaded, false).expect("index loaded retry fixtures");
         let mut params = supported_params();
@@ -1160,7 +1159,7 @@ mod tests {
             failures.causes(),
             [
                 WriterFailureCause::MissingHashes {
-                    info_hashes: vec![HASH_C.to_owned(), HASH_C.to_owned()]
+                    info_hashes: vec![HASH_C.to_owned()]
                 },
                 WriterFailureCause::Classifier {
                     info_hash: HASH_B.to_owned(),
@@ -1174,12 +1173,9 @@ mod tests {
         );
         assert_eq!(
             failures.to_string(),
-            "missing 2 info hashes\nclassifier B failed\nclassifier A failed"
+            "missing 1 info hashes\nclassifier B failed\nclassifier A failed"
         );
-        assert_eq!(
-            failures.retry_info_hashes(),
-            [HASH_C, HASH_C, HASH_B, HASH_A]
-        );
+        assert_eq!(failures.retry_info_hashes(), [HASH_C, HASH_B, HASH_A]);
     }
 
     /// The database can't be reached here, so a plan with work fails, and one without
@@ -1494,7 +1490,7 @@ mod tests {
         let sole = ProcessTorrentAdmission::Sole;
         let compose = |hashes: &[&str], loaded: &[WriterLoadedTorrent], admission| {
             let params = ProcessTorrentParams {
-                info_hashes: ids(hashes),
+                info_hashes: ids(hashes).into(),
                 ..supported_params()
             };
             compose_writer_plan_in(&materializer, &params, loaded, &Arc::default(), admission)
@@ -1539,7 +1535,7 @@ mod tests {
         // A materializer that cannot serve the sole admission stops at the first too.
         let flags_off = crate::Materializer::from_core().expect("compile core classifier");
         let params = ProcessTorrentParams {
-            info_hashes: ids(&[HASH_A]),
+            info_hashes: ids(&[HASH_A]).into(),
             ..supported_params()
         };
         assert!(matches!(
@@ -1564,7 +1560,7 @@ mod tests {
         for (job, hashes) in jobs.iter().zip(hashes) {
             let asked = ProcessTorrentParams {
                 classifier_workflow: "default".to_owned(),
-                info_hashes: ids(hashes),
+                info_hashes: ids(hashes).into(),
                 ..params.clone()
             };
             assert_eq!(
@@ -1583,8 +1579,7 @@ mod tests {
     fn composition_rejects_loaded_torrents_outside_the_request() {
         let materializer = crate::Materializer::from_core().expect("compile core classifier");
         let mut params = supported_params();
-        params.info_hashes =
-            vec![bitmagnet_queue::ProtocolId::from_hex(HASH_A).expect("fixture hash A")];
+        params.info_hashes = ids(&[HASH_A]).into();
         let error = compose_writer_plan(&materializer, &params, &[loaded(HASH_A), loaded(HASH_B)])
             .expect_err("unrequested loaded torrent fails closed");
         assert!(matches!(
@@ -1598,11 +1593,7 @@ mod tests {
     fn composition_is_independent_of_loaded_torrent_order() {
         let materializer = crate::Materializer::from_core().expect("compile core classifier");
         let mut params = supported_params();
-        params.info_hashes = vec![
-            bitmagnet_queue::ProtocolId::from_hex(HASH_B).expect("fixture hash B"),
-            bitmagnet_queue::ProtocolId::from_hex(HASH_A).expect("fixture hash A"),
-            bitmagnet_queue::ProtocolId::from_hex(HASH_B).expect("duplicate fixture hash B"),
-        ];
+        params.info_hashes = ids(&[HASH_B, HASH_A]).into();
 
         let forward =
             compose_writer_plan(&materializer, &params, &[loaded(HASH_A), loaded(HASH_B)])
