@@ -1,0 +1,28 @@
+name: PostgreSQL without the disk
+description: >-
+  Lets the PostgreSQL service of a job answer without waiting until its data is on the disk. Only a
+  crash of the machine or of PostgreSQL itself could then lose something, and no test looks at that.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PGPASSWORD: postgres
+      run: |
+        sql() { psql -X -v ON_ERROR_STOP=1 -At -h localhost -U postgres -d postgres "$@"; }
+        sql -c 'ALTER SYSTEM SET fsync = off' \
+          -c 'ALTER SYSTEM SET full_page_writes = off' \
+          -c 'ALTER SYSTEM SET synchronous_commit = off' \
+          -c 'SELECT pg_reload_conf()'
+        # The server reads them a moment later.
+        for _ in {1..50}; do
+          off="$(sql -c "SELECT string_agg(name, ' ' ORDER BY name) FROM pg_settings
+            WHERE name IN ('fsync', 'full_page_writes', 'synchronous_commit') AND setting = 'off'")"
+          if [ "$off" = 'fsync full_page_writes synchronous_commit' ]; then
+            echo "Off: $off"
+            exit 0
+          fi
+          sleep 0.1
+        done
+        echo "::error::PostgreSQL still waits for the disk. Off: $off"
+        exit 1
