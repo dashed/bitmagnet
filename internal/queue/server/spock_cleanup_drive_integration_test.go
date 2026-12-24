@@ -239,6 +239,7 @@ type cleaner interface {
 	again() error
 	// stop asks it to stop.
 	stop() error
+	// kill returns once it no longer runs.
 	kill()
 	running() bool
 	metrics() (string, error)
@@ -1190,6 +1191,8 @@ func (c *goCleaner) stop() error {
 func (c *goCleaner) kill() {
 	if c.cancel != nil {
 		c.cancel()
+
+		<-c.ended
 	}
 }
 
