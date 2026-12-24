@@ -107,6 +107,11 @@ it.
 - The assumptions about the table are in [`bitmagnet-lean`](../bitmagnet-lean/README.md#the-batch-planner): a
   table that changes meanwhile, and a hash of zeros.
 
+**Planted bugs:** three mistakes in the definition, with the right Rust code, each stop a proof. One takes a hash
+that is equal to the last one (`ascend_spec`), one ends a chunk at a full page (`page_spec`), and one wants a page
+too many (`wants_a_page_spec`). Bugs in the Rust code have not been tried yet, so the matrix doesn't count these
+proofs.
+
 ## The routing tree
 
 `Spec.lean` has a finite set of IDs, the rule that says which ID may join it, and the order of `closest`. It
