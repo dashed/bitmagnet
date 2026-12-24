@@ -75,7 +75,7 @@ CONTROLS = {
          ("                index,\n                self.geometry.max_cell_value(),\n            );",
           "                index,\n                self.geometry.max_cell_value() - 1,\n            );")),
         ("`test` is content with one cell", "test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero",
-         "found == (zeros == 0)",
+         "found == zeros == 0",
          ("(0..self.geometry.hash_functions()).all(", "(0..self.geometry.hash_functions()).any(")),
         ("`test` finds everything", "a_new_filter_finds_nothing", "test(&entry)",
          ("self.geometry.bits_per_cell(), index) != 0\n", "self.geometry.bits_per_cell(), index) < 255\n")),
@@ -84,7 +84,7 @@ CONTROLS = {
          ("        let mut member = true;\n", "        let mut member = true;\n        self.decrement(source);\n"),
          ("        self.decrement(source);\n        let max =", "        let max =")),
         ("the numbers have their lowest byte first",
-         "a_filter_is_written_as_go_writes_it", "is_header(bytes, geometry, &indexes)",
+         "a_filter_is_written_as_go_writes_it", "is_header(&written.header, geometry, &indexes)",
          ("writer.write_all(&value.to_be_bytes())", "writer.write_all(&value.to_le_bytes())"),
          ("u64::from_be_bytes(bytes)", "u64::from_le_bytes(bytes)")),
         ("bytes after the end are accepted", "a_stream_of_a_wrong_length_is_an_error", "a stream of a wrong length is read",
@@ -103,7 +103,7 @@ CONTROLS = {
          ("(IpAddr::V6(Ipv6Addr::from(octets)), &value[16..])", "(IpAddr::V6(Ipv6Addr::from(octets)), &value[14..16])")),
         ("7 bytes are an address", "only_strings_of_6_or_18_bytes_are_addresses", "value.len() == length(address)",
          ("            6 => (\n", "            6 | 7 => (\n"), ("                &value[4..],\n", "                &value[4..6],\n")),
-        ("what follows an ID is left out", "only_strings_of_20_bytes_are_ids", "read.is_ok() == (value.len() == 20)",
+        ("what follows an ID is left out", "only_strings_of_20_bytes_are_ids", "read.is_ok() == value.len() == 20",
          ("        let bytes: [u8; 20] = value\n", "        let bytes: [u8; 20] = value[..value.len().min(20)]\n")),
         ("the digits of an ID are capital letters", "an_id_is_40_lowercase_hexadecimal_digits_and_read_back",
          "digits[place] == digit(half)",
@@ -115,7 +115,7 @@ CONTROLS = {
     ],
     BACKOFF: [
         ("the wait has no limit, as it was", "the_wait_is_the_formula_up_to_the_longest_wait",
-         "attempt to multiply with overflow",
+         "overflow_panic::pow",
          ("    limited(u64::from(counted).pow(4) + 16)\n",
           "    let _ = counted;\n    u64::from(retry_count).pow(4) + 16\n")),
         ("the wait wraps around", "the_wait_is_the_formula_up_to_the_longest_wait", "wait == expected",
@@ -141,7 +141,8 @@ def kani(crate, harnesses):
         if harness["outcome"] == {"kind": "COMPLETED", "verdict": "SUCCESS"}:
             ended[harness["name"]] = None
         elif harness["failed_properties"]:
-            ended[harness["name"]] = sorted({check["description"] for check in harness["failed_properties"]})
+            ended[harness["name"]] = sorted({f"{check['description']} in {check['id'].split('.')[0]}"
+                                             for check in harness["failed_properties"]})
     return ended
 
 

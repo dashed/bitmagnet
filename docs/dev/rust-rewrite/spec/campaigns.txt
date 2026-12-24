@@ -932,7 +932,7 @@ tool cbmc  6.11.0
 harness bitmagnet_bloom::proofs::a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero          4 covers, held for get_cell, hold for set_cell
 harness bitmagnet_bloom::proofs::a_filter_is_written_as_go_writes_it                                   1 covers
 harness bitmagnet_bloom::proofs::a_geometry_is_accepted_if_and_only_if_it_keeps_the_documented_limits  2 covers
-harness bitmagnet_bloom::proofs::a_new_filter_finds_nothing                                            1 covers
+harness bitmagnet_bloom::proofs::a_new_filter_finds_nothing                                            1 covers, any_cell_of for bloom_index, name_of for hash_kernel
 harness bitmagnet_bloom::proofs::a_stream_is_accepted_if_and_only_if_its_header_is_right               3 covers
 harness bitmagnet_bloom::proofs::a_stream_of_a_wrong_length_is_an_error                                2 covers, nothing_is_read for new
 harness bitmagnet_bloom::proofs::add_fills_the_cells_of_the_entry_and_decrements_one_run               3 covers, any_cell_of for bloom_index, take_one_from_the_run for decrement_adjacent, held for get_cell, name_of for hash_kernel, hold for set_cell

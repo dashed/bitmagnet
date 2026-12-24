@@ -200,14 +200,15 @@ def from_kani(text):
     for harness in report["harnesses"]:
         name = f"{harness['crate_name']}::{harness['name']}"
         covers, attributes = harness["covers"], harness["attributes"]
-        stubs = {stub["original"].split("::")[-1]: stub["replacement"].split("::")[-1]
-                 for stub in attributes["stubs"]}
-        # What the harnesses assert themselves. That much of a library is never reached is normal, and
-        # that a proof does not need all of a stand-in is so too.
-        own = [check for check in harness["checks"]["unreachable"] if "proofs::" in check
-               and check.split(".")[0].split("::")[-1] not in stubs.values()]
+        # What a harness asserts itself, or the function that it shares with others: the covers are where
+        # the assertions are. That a proof does not reach all of a library, of a reference or of what
+        # stands for a function is normal. The name of a check is FUNCTION.CLASS.NUMBER.
+        places = {harness["name"], *(cover.rsplit(".", 2)[0] for cover in covers["satisfied"])}
+        own = [check for check in harness["checks"]["unreachable"] if check.rsplit(".", 2)[0] in places]
         ended = f"{covers['total']} covers"
-        for original, replacement in sorted(stubs.items()):
+        for original, replacement in sorted((stub["original"].split("::")[-1].strip(),
+                                             stub["replacement"].split("::")[-1].strip())
+                                            for stub in attributes["stubs"]):
             ended += f", {replacement} for {original}"
         for function in attributes["verified_stubs"]:
             ended += f", by the contract of {function.split('::')[-1]}"

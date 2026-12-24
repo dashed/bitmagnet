@@ -132,20 +132,19 @@ fn any_cell_of(name: u64, _: u64, ordinal: usize, _: usize) -> usize {
 /// stand-ins for `get_cell` and `set_cell` keep what these hold: a cell holds what was written to it
 /// last. That is what [`writing_a_cell_changes_its_bits_and_no_others`] and the proofs about reading
 /// say. What any other cell holds is not known, so no proof can rest on it.
-static mut LOOKED_AT: usize = 0;
-static mut CELLS: [usize; 6] = [0; 6];
+///
+/// A place without a cell has an index that no cell has. The loops are written out, because Kani
+/// refuses a loop in a function that is called from a loop with an invariant.
+static mut CELLS: [usize; 6] = [usize::MAX; 6];
 static mut HELD: [u8; 6] = [0; 6];
 static mut CELL_COUNT: usize = 0;
 
 /// Looks at these cells, whatever they hold.
 fn look_at(cells: &[usize], bits_per_cell: u8) {
-    unsafe {
-        LOOKED_AT = cells.len();
-        let mut place = 0;
-        while place < LOOKED_AT {
-            CELLS[place] = cells[place];
+    for (place, &index) in cells.iter().enumerate() {
+        unsafe {
+            CELLS[place] = index;
             HELD[place] = kani::any::<u8>() & u8::MAX >> (8 - bits_per_cell);
-            place += 1;
         }
     }
 }
@@ -154,28 +153,31 @@ fn look_at(cells: &[usize], bits_per_cell: u8) {
 fn held(_: &[u8], bits_per_cell: u8, index: usize) -> u8 {
     unsafe {
         assert!(index < CELL_COUNT);
-        let mut place = 0;
-        while place < LOOKED_AT {
-            if CELLS[place] == index {
-                return HELD[place];
-            }
-            place += 1;
+        match index {
+            _ if index == CELLS[0] => HELD[0],
+            _ if index == CELLS[1] => HELD[1],
+            _ if index == CELLS[2] => HELD[2],
+            _ if index == CELLS[3] => HELD[3],
+            _ if index == CELLS[4] => HELD[4],
+            _ if index == CELLS[5] => HELD[5],
+            _ => kani::any::<u8>() & u8::MAX >> (8 - bits_per_cell),
         }
     }
-    kani::any::<u8>() & u8::MAX >> (8 - bits_per_cell)
 }
 
-/// Stands for `set_cell`. It refuses what the proof about `set_cell` leaves out.
+/// Stands for `set_cell`. It refuses what the proof about `set_cell` leaves out. An entry can have a
+/// cell twice, so this goes through all.
 fn hold(_: &mut [u8], bits_per_cell: u8, index: usize, value: u8) {
     unsafe {
         assert!(index < CELL_COUNT && value <= u8::MAX >> (8 - bits_per_cell));
-        let mut place = 0;
-        while place < LOOKED_AT {
-            if CELLS[place] == index {
-                HELD[place] = value;
+        let or = |place: usize| {
+            if index == CELLS[place] {
+                value
+            } else {
+                HELD[place]
             }
-            place += 1;
-        }
+        };
+        HELD = [or(0), or(1), or(2), or(3), or(4), or(5)];
     }
 }
 
@@ -216,11 +218,9 @@ pub(super) fn run_is_decremented(
 fn take_one_from_the_run(_: &mut [u8], _: u8, start: usize, count: usize, cell_count: usize) {
     unsafe {
         assert!(cell_count == CELL_COUNT && start < cell_count && count <= cell_count);
-        let mut place = 0;
-        while place < LOOKED_AT {
+        for place in 0..6 {
             let hit = in_run(CELLS[place], start, count, cell_count);
             HELD[place] -= u8::from(hit && HELD[place] != 0);
-            place += 1;
         }
     }
 }
@@ -533,12 +533,14 @@ fn an_entry_outlives_two_more_but_not_always_three() {
 }
 
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(7)]
+#[kani::stub(hash_kernel, name_of)]
+#[kani::stub(bloom_index, any_cell_of)]
 fn a_new_filter_finds_nothing() {
     let geometry = any_geometry_with_five_hashes();
-    let entry: [u8; 1] = kani::any();
+    any_entries(geometry);
 
-    assert!(!StableBloomFilter::new(geometry).test(&entry));
+    assert!(!StableBloomFilter::new(geometry).test(&[0]));
     kani::cover!(geometry.cell_count() == 100_000_000, "the production size");
 }
 
@@ -598,22 +600,53 @@ fn is_header(bytes: &[u8], geometry: StableBloomGeometry, indexes: &[usize; HASH
 /// The length of the header with five hash functions.
 const HEADER: usize = 91;
 
-/// Writing into a slice leaves out the growth of a `Vec`. The bytes are the same.
+/// Where a filter is written to: it keeps the header and one byte of the cells, which can be any.
+struct Written {
+    length: usize,
+    header: [u8; HEADER],
+    at: usize,
+    cells_at: Option<u8>,
+}
+
+impl Write for Written {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.length < HEADER {
+            self.header[self.length..self.length + bytes.len()].copy_from_slice(bytes);
+        } else if (self.length - HEADER..self.length - HEADER + bytes.len()).contains(&self.at) {
+            self.cells_at = Some(bytes[self.at - (self.length - HEADER)]);
+        }
+        self.length += bytes.len();
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_all(bytes).map(|()| bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[kani::proof]
 #[kani::unwind(9)]
 fn a_filter_is_written_as_go_writes_it() {
     let filter = any_filter();
     let geometry = filter.geometry;
-    let bytes = kani::arbitrary::any_slice_mut_unbounded::<u8>();
-    kani::assume(bytes.len() == geometry.encoded_bytes());
+    let mut written = Written {
+        length: 0,
+        header: [0; HEADER],
+        at: kani::any_where(|&at| at < geometry.packed_bytes()),
+        cells_at: None,
+    };
 
-    let written = filter.write_to(&mut *bytes);
+    let count = filter.write_to(&mut written);
 
-    assert!(matches!(written, Ok(count) if count == bytes.len()));
+    assert_eq!(written.length, HEADER + geometry.packed_bytes());
+    assert!(matches!(count, Ok(count) if count == written.length));
     let indexes = [0, 1, 2, 3, 4].map(|ordinal| filter.index_buffer[ordinal]);
-    assert!(is_header(bytes, geometry, &indexes));
-    let at = kani::any_where(|&at: &usize| at < geometry.packed_bytes());
-    assert_eq!(bytes[HEADER + at], filter.cells[at]);
+    assert!(is_header(&written.header, geometry, &indexes));
+    assert_eq!(written.cells_at, Some(filter.cells[written.at]));
     kani::cover!(geometry.cell_count() == 100_000_000, "the production size");
 }
 
