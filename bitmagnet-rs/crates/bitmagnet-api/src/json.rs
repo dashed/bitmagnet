@@ -3,6 +3,7 @@
 //! By itself serde also takes a list in place of an object, by the order of its fields, and
 //! `{"name": null}` in place of `"name"`. No client may come to rely on that.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::de::value::{MapDeserializer, SeqDeserializer, StringDeserializer};
@@ -78,6 +79,28 @@ impl<'de> Visitor<'de> for Anything {
 }
 
 impl Json {
+    /// The path to a name that an object has twice. Which value is meant then is anyone's guess.
+    pub(crate) fn repeated(&self) -> Option<String> {
+        let (step, rest) = match self {
+            Self::List(items) => items
+                .iter()
+                .enumerate()
+                .find_map(|(at, item)| Some((format!("[{at}]"), item.repeated()?)))?,
+            Self::Object(fields) => {
+                let mut names = BTreeSet::new();
+                if let Some((name, _)) = fields.iter().find(|(name, _)| !names.insert(name)) {
+                    return Some(name.clone());
+                }
+                let value =
+                    |(name, value): &(String, Self)| Some((name.clone(), value.repeated()?));
+                fields.iter().find_map(value)?
+            }
+            Self::Null | Self::Bool(_) | Self::Number(_) | Self::Text(_) => return None,
+        };
+        let dot = if rest.starts_with('[') { "" } else { "." };
+        Some(format!("{step}{dot}{rest}"))
+    }
+
     /// Says that this should have been something else.
     fn is_not(&self, expected: &str) -> Error {
         let this = match self {

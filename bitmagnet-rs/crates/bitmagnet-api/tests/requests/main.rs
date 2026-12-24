@@ -257,8 +257,16 @@ async fn nothing_outside_the_description_is_taken() {
     }
     assert!(tried > 100, "only {tried} requests");
 
-    let twice = r#"{ "limit": 5, "limit": 10 }"#;
-    refused("/api/torrents/search", twice, Some("limit")).await;
+    for (twice, field) in [
+        (r#"{ "limit": 5, "limit": 10 }"#, "limit"),
+        (
+            r#"{ "filters": { "size": { "min": 1, "min": 1 } } }"#,
+            "filters.size.min",
+        ),
+        (r#"{ "facets": [{ "a": 1, "a": 1 }] }"#, "facets[0].a"),
+    ] {
+        refused("/api/torrents/search", twice, Some(field)).await;
+    }
 }
 
 #[tokio::test]

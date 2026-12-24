@@ -87,6 +87,12 @@ impl<T: DeserializeOwned + JsonSchema + Send + 'static> Request for Body<T> {
 
         let json: Json = serde_json::from_slice(body)
             .map_err(|error| Failure::invalid(error.to_string(), None))?;
+        if let Some(field) = json.repeated() {
+            return Err(Failure::invalid(
+                format!("`{field}` is there twice"),
+                Some(field),
+            ));
+        }
         let request = serde_path_to_error::deserialize(json).map_err(|error| {
             let field = error.path().to_string();
             let field = (field != ".").then_some(field);
