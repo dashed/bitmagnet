@@ -3,6 +3,7 @@ package dht
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
 	"strconv"
@@ -33,7 +34,13 @@ func (a NodeAddr) String() string {
 	return net.JoinHostPort(a.IP.String(), strconv.FormatInt(int64(a.Port), 10))
 }
 
+var errNodeAddrTooShort = errors.New("node address is too short")
+
 func (a *NodeAddr) UnmarshalBinary(b []byte) error {
+	if len(b) < 2 {
+		return errNodeAddrTooShort
+	}
+
 	a.IP = make(net.IP, len(b)-2)
 	copy(a.IP, b[:len(b)-2])
 	a.Port = int(binary.BigEndian.Uint16(b[len(b)-2:]))

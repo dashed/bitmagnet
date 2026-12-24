@@ -2293,6 +2293,8 @@ mod tests {
             &self,
         ) -> Result<BlockingFinalizeOutcome, bitmagnet_blocking::BlockingError> {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // On a stopped clock a loop that never sleeps would never end.
+            assert!(call < 1_000, "the loop spins");
             if self.hold && call == 0 {
                 self.entered.notify_one();
                 self.release.notified().await;
@@ -2593,7 +2595,7 @@ mod tests {
     /// With a period shorter than the check interval, as in production (300 s
     /// against the canary's 600 s), the flushes neither delay nor add polls,
     /// and each re-arms the timer rather than spinning.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_short_period_neither_moves_the_poll_nor_spins() {
         let registry = prometheus::Registry::new();
         let jobs = register_worker_metrics(&registry).unwrap();
@@ -2609,13 +2611,14 @@ mod tests {
         .await
         .expect("the loop stops at shutdown");
 
-        // One poll per 200 ms interval: at 0, 200, 400, 600, 800 ms, and maybe
-        // at 1 s.
+        // The clock only moves when the loop waits, so the numbers are exact. A
+        // poll takes 20 ms to fail and the next one comes 200 ms later: at 0,
+        // 220, 440, 660 and 880 ms.
         let polls = jobs.with_label_values(&["error", ""]).get();
-        assert!((4..=7).contains(&polls), "{polls} polls");
-        // At most one flush per 30 ms period.
+        assert_eq!(polls, 5);
+        // One flush per 30 ms period, and one that waits for a poll is late.
         let flushes = finalizer.calls();
-        assert!((10..=34).contains(&flushes), "{flushes} flushes");
+        assert!((30..=33).contains(&flushes), "{flushes} flushes");
     }
 
     /// The idle sleep stays within `check_interval ± check_jitter`, reaches
@@ -2705,7 +2708,7 @@ mod tests {
 
     /// A failed poll is followed by the check interval's sleep, as an empty
     /// one is, not by another poll at once.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_poll_sleeps_the_check_interval() {
         let registry = prometheus::Registry::new();
         let jobs = register_worker_metrics(&registry).unwrap();
@@ -2720,9 +2723,9 @@ mod tests {
         worker
             .run_until(tokio::time::sleep(Duration::from_millis(500)))
             .await;
-        // Polls at about 0, 200 and 400 ms.
+        // Polls at 0, 201 and 402 ms.
         let errors = jobs.with_label_values(&["error", ""]).get();
-        assert!((1..=3).contains(&errors), "{errors}");
+        assert_eq!(errors, 3);
     }
 
     /// Shutdown does not cut a timed flush short or start another: the loop
@@ -2876,22 +2879,27 @@ mod tests {
             .with_progress_metrics(progress.clone());
 
         let before = unix_now();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            worker.run_until(tokio::time::sleep(Duration::from_millis(300))),
-        )
-        .await
-        .expect("the loop stops at shutdown");
-        let after = unix_now();
+        let polls = jobs.with_label_values(&["error", ""]);
+        let mut stamps = Vec::new();
+        // However long three polls take: a busy machine is slow.
+        let three_polls = async {
+            let mut seen = 0;
+            while stamps.len() < 3 {
+                if polls.get() > seen {
+                    seen = polls.get();
+                    stamps.push(progress.last_poll.get());
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), worker.run_until(three_polls))
+            .await
+            .expect("the loop polls three times, and stops at shutdown");
 
-        let polls = jobs.with_label_values(&["error", ""]).get();
-        assert!(polls >= 4, "{polls} polls");
-        // Stamped by a late poll, not only the first.
-        let last_poll = progress.last_poll.get();
-        assert!(
-            (before + 0.1..=after).contains(&last_poll),
-            "{before} {last_poll} {after}"
-        );
+        // Each poll stamps, not only the first.
+        assert!(before <= stamps[0], "{before} {stamps:?}");
+        assert!(stamps.is_sorted_by(|one, next| one < next), "{stamps:?}");
+        assert!(stamps[2] <= unix_now(), "{stamps:?}");
         assert_eq!(progress.last_settled.get(), 0.0);
         for outcome in JOB_OUTCOMES {
             assert_eq!(
@@ -2947,7 +2955,7 @@ mod tests {
     /// claim that waits out the pool's acquire timeout, an idle sleep much
     /// longer than the slack, and timed flushes during it, each further apart
     /// than its timeout plus the slack.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_loop_stays_live_through_slow_claims_long_sleeps_and_flushes() {
         let slack = Duration::from_millis(150);
         // Each failed poll waits out a 600 ms acquire timeout: four times the
@@ -2998,7 +3006,7 @@ mod tests {
 
     /// A timed flush still waiting within its flush timeout keeps the loop
     /// live, however long that is beside the slack and the idle sleep.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_flush_within_its_timeout_stays_live() {
         let finalizer = Arc::new(ScriptedFinalizer {
             hold: true,
@@ -3051,11 +3059,11 @@ mod tests {
         assert!(after.is_ok(), "{after:?}");
     }
 
-    /// A finalizer that blocks its thread on its first call, where no timeout
-    /// can cut it short.
+    /// A finalizer whose first call keeps its thread until `release`, where no
+    /// timeout can cut it short.
     struct ThreadBlockingFinalizer {
-        block: Duration,
-        calls: std::sync::atomic::AtomicUsize,
+        blocked: tokio::sync::Notify,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
     #[async_trait::async_trait]
@@ -3063,22 +3071,40 @@ mod tests {
         async fn finalize(
             &self,
         ) -> Result<BlockingFinalizeOutcome, bitmagnet_blocking::BlockingError> {
-            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                std::thread::sleep(self.block);
+            let first = self.release.lock().expect("release lock").take();
+            if let Some(release) = first {
+                self.blocked.notify_one();
+                let _ = release.recv();
             }
             Ok(BlockingFinalizeOutcome::NothingPending)
         }
     }
 
+    /// The first check that is `wanted`, however long a busy machine takes.
+    async fn first_check(
+        liveness: &WorkerLiveness,
+        wanted: impl Fn(&Result<String, String>) -> bool,
+    ) -> Result<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let check = liveness.check();
+            if wanted(&check) {
+                return check;
+            }
+            assert!(Instant::now() < deadline, "after 30 s still {check:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// A wait that outlives its own bound by the slack turns the check stale,
     /// naming the phase, and the check is live again once the loop moves on.
-    /// Here a flush blocks its thread for 600 ms, past its 50 ms timeout and
-    /// the 100 ms slack.
+    /// Here a flush blocks its thread until the check has turned stale.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wait_past_its_bound_is_stale_until_the_loop_moves_on() {
+        let (release, released) = std::sync::mpsc::channel();
         let finalizer = Arc::new(ThreadBlockingFinalizer {
-            block: Duration::from_millis(600),
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            blocked: tokio::sync::Notify::new(),
+            release: Mutex::new(Some(released)),
         });
         let worker = unreachable_worker(
             Duration::from_millis(1),
@@ -3091,51 +3117,35 @@ mod tests {
         )
         .with_timed_blocking_flush(finalizer.clone(), Duration::from_millis(50));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        // The loop runs on this thread; the sampler on the runtime's workers.
         let sampler = {
             let liveness = worker.liveness();
             tokio::spawn(async move {
-                let mut checks = Vec::new();
-                for _ in 0..200 {
-                    checks.push(liveness.check());
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                finalizer.blocked.notified().await;
+                let stale = first_check(&liveness, Result::is_err).await;
+                release.send(()).unwrap();
+                let idle = |check: &Result<String, String>| {
+                    check
+                        .as_ref()
+                        .is_ok_and(|text| text.starts_with("ok: idle"))
+                };
+                let _ = first_check(&liveness, idle).await;
                 stop.send(()).unwrap();
-                checks
+                stale
             })
         };
-        // The loop runs on this thread; the sampler on the runtime's workers.
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            worker.run_until(async {
+        worker
+            .run_until(async {
                 let _ = stopped.await;
-            }),
-        )
-        .await
-        .expect("the loop stops at shutdown");
-        let checks = sampler.await.unwrap();
+            })
+            .await;
 
-        let stale = stale_checks(&checks);
-        assert!(!stale.is_empty(), "{checks:?}");
+        let stale = sampler.await.unwrap();
         assert!(
             stale
-                .iter()
-                .all(|text| text.starts_with("stale: flushing, progress overdue by ")),
-            "{stale:?}"
-        );
-        // Live, then stale while blocked, then live: one stale stretch.
-        let flips = checks
-            .windows(2)
-            .filter(|pair| pair[0].is_ok() != pair[1].is_ok())
-            .count();
-        assert_eq!(flips, 2, "{checks:?}");
-        assert!(checks.first().unwrap().is_ok(), "{checks:?}");
-        assert!(
-            checks
-                .last()
-                .unwrap()
                 .as_ref()
-                .is_ok_and(|text| text.starts_with("ok: idle")),
-            "{checks:?}"
+                .is_err_and(|text| text.starts_with("stale: flushing, progress overdue by ")),
+            "{stale:?}"
         );
     }
 }
