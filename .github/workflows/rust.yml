@@ -328,6 +328,7 @@ jobs:
       - live-go-parity
       - cargo-deny
       - test-pg
+      - drive-pg
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -619,6 +620,7 @@ jobs:
       - live-go-parity
       - cargo-deny
       - test-pg
+      - drive-pg
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -1047,10 +1049,89 @@ jobs:
       # the gate) and re-enabled in a later phase.
       - run: cargo deny check licenses bans sources
 
+  # Beside test-pg and not in it, so that the two run at once.
+  drive-pg:
+    name: live-PG programs (Spock drives the workers, the importer and the index followers)
+    runs-on: ubuntu-latest
+    # A test that hangs would hold it for 6 hours.
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      # The drivers copy these two, and the followers' tests empty the second.
+      BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
+      BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
+      BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The last step compares campaigns.txt with the base of a pull request.
+          fetch-depth: 2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - name: Apply goose migrations (the Go schema is the source of truth)
+        working-directory: ${{ github.workspace }}
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          psql -X "$POSTGRES_DSN" -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE bitmagnet_processor_writer_load_test' \
+            -c 'CREATE DATABASE bitmagnet_search_follow_test'
+          for database in "$POSTGRES_DSN" "$BITMAGNET_PROCESSOR_TEST_DATABASE_URL" "$BITMAGNET_SEARCH_TEST_DATABASE_URL"; do
+            "$(go env GOPATH)/bin/goose" -dir migrations postgres "$database" up
+          done
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+      # From here on, a test binary in which no test runs fails its step.
+      - name: Start the record of what runs
+        working-directory: ${{ github.workspace }}
+        run: |
+          npm install --global --ignore-scripts everystate@0.4.6
+          npm install --global spock-cli@0.18.0
+          docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      - name: Run the Go importer's PostgreSQL tests
+        working-directory: ${{ github.workspace }}
+        run: go test -race -tags integration -count=1 ./internal/importer/...
+      - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
+        working-directory: ${{ github.workspace }}
+        run: |
+          go test -tags integration -count=1 ./internal/queue/server ./internal/processor/batch/queue
+          docs/dev/rust-rewrite/spec/campaigns.py drivers
+      # follow_pg empties its database, runs the real backfills, and asks everystate
+      # whether the model allows each run of the loop.
+      - name: Run the search index followers on PostgreSQL
+        working-directory: ${{ github.workspace }}
+        run: |
+          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py verdict
+
   test-pg:
     name: live-PG integration (db + queue + processor + DHT + GraphQL reads/mutations + Torznab)
     runs-on: ubuntu-latest
-    # It takes about 12 minutes. A test that hangs would hold it for 6 hours.
+    # It takes up to 30 minutes on a slow runner. A test that hangs would hold it for 6 hours.
     timeout-minutes: 45
     services:
       postgres:
@@ -1088,8 +1169,6 @@ jobs:
       BITMAGNET_GRAPHQL_METRICS_TEST_DATABASE_URL: postgres://bitmagnet_graphql_metrics_reader_ci:graphql-metrics-reader-ci-only@localhost:5432/bitmagnet?sslmode=disable
       BITMAGNET_GRAPHQL_FULL_READER_TEST_DATABASE_URL: postgres://bitmagnet_graphql_full_reader_ci:graphql-full-reader-ci-only@localhost:5432/bitmagnet?sslmode=disable
       BITMAGNET_TORZNAB_TEST_DATABASE_URL: postgres://bitmagnet_torznab_reader_ci:torznab-reader-ci-only@localhost:5432/bitmagnet?sslmode=disable
-      # The search index followers' tests empty this one, and their Spock drivers copy it.
-      BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
       POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
     steps:
       - uses: actions/checkout@v4
@@ -1111,8 +1190,7 @@ jobs:
             -c 'CREATE DATABASE bitmagnet_graphql_mutation_test' \
             -c 'CREATE DATABASE bitmagnet_graphql_queue_mutation_test' \
             -c 'CREATE DATABASE bitmagnet_graphql_torrent_delete_test' \
-            -c 'CREATE DATABASE bitmagnet_graphql_torrent_reprocess_test' \
-            -c 'CREATE DATABASE bitmagnet_search_follow_test'
+            -c 'CREATE DATABASE bitmagnet_graphql_torrent_reprocess_test'
           "$(go env GOPATH)/bin/goose" -dir migrations postgres \
             "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL" up
           "$(go env GOPATH)/bin/goose" -dir migrations postgres \
@@ -1121,8 +1199,6 @@ jobs:
             "$BITMAGNET_GRAPHQL_MUTATION_TEST_ADMIN_DATABASE_URL" up
           "$(go env GOPATH)/bin/goose" -dir migrations postgres \
             "$BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_ADMIN_DATABASE_URL" up
-          "$(go env GOPATH)/bin/goose" -dir migrations postgres \
-            "$BITMAGNET_SEARCH_TEST_DATABASE_URL" up
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: arduino/setup-protoc@v3
         with:
@@ -1175,21 +1251,6 @@ jobs:
           npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py models
           docs/dev/rust-rewrite/spec/campaigns.py traces
-      # follow_pg empties its database, runs the real backfills, and asks everystate
-      # whether the model allows each run of the loop.
-      - name: Run the search index followers on PostgreSQL
-        working-directory: ${{ github.workspace }}
-        run: |
-          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
-            -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
-      - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
-        working-directory: ${{ github.workspace }}
-        run: |
-          go test -tags integration -count=1 ./internal/queue/server ./internal/processor/batch/queue
-          docs/dev/rust-rewrite/spec/campaigns.py drivers
-      - name: Run the Go importer's PostgreSQL tests
-        working-directory: ${{ github.workspace }}
-        run: go test -race -tags integration -count=1 ./internal/importer/...
       - name: Run GraphQL PostgreSQL read parity
         working-directory: ${{ github.workspace }}
         run: |

@@ -5,13 +5,19 @@
 //! What is real: the follower, in a process of its own, which is killed with
 //! `SIGKILL`; PostgreSQL, whose trigger records the deletions; and the Tantivy index
 //! and the watermark file, on disk. The errors are real too: a table is missing, or a
-//! directory cannot be written. Only a lost answer is made up.
+//! directory cannot be written. Only a lost answer is made up, and a commit whose last step
+//! or whose sync fails.
 //! What stands in: the driver sets the clock and the time of each change. The follower
-//! stops where it asks its index to refresh a batch, and goes on when spock says so.
+//! stops where it asks its index to refresh a batch, and goes on when spock says so. The
+//! index lies on a [`Disk`], which fails those two, and which can lose what was not synced
+//! when the driver cuts the power.
 //!
 //! Every reply is read back: the rows from PostgreSQL, the watermark from its file, and
 //! the documents with the server's own search over a second reader of the index files.
 //! The driver counts only the changes and the failures that it caused.
+
+#[path = "support/disk.rs"]
+mod disk;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -29,9 +35,11 @@ use bitmagnet_search::pathsearch::watermark::{read_watermark, write_watermark};
 use bitmagnet_search::pathsearch::{self, PathSearchServer};
 use bitmagnet_search::proto::{Pagination, PathCandidatesRequest, SearchRequest};
 use bitmagnet_search::{index, query, Fields, SearchServer};
+use disk::{Commits, Disk};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions as _, PgPool, Row as _};
+use tantivy::{Index, IndexReader, ReloadPolicy};
 
 /// Names a migrated database. The driver works in a copy of it.
 const TEMPLATE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
@@ -146,6 +154,15 @@ impl Setup {
         self.lag - i64::from(self.bug == "short-lag")
     }
 
+    /// How the commits go.
+    fn commits(&self) -> Commits {
+        if self.bug == "skips-the-sync" {
+            Commits::SkipTheSync
+        } else {
+            Commits::Work
+        }
+    }
+
     fn index_dir(&self) -> PathBuf {
         self.dir.join("index")
     }
@@ -182,14 +199,23 @@ async fn follow<I: Opens>(setup: &Setup) -> Result<()> {
         watermark_file: setup.watermark_file(),
         ..FollowConfig::default()
     };
-    let index = I::open_in(&setup.index_dir())?;
-    let bug = setup.bug.clone();
+    let disk = Disk::open(&setup.dir)?;
+    disk.set_commits(setup.commits());
+    let index = I::open_on(disk.clone())?;
     // The sources are a constant of the index, so the follower without one is another type.
-    if bug == "ignores-contents" {
-        let gated = Gated::<I, false> { index, bug };
+    if setup.bug == "ignores-contents" {
+        let gated = Gated::<I, false> {
+            index,
+            disk,
+            setup: setup.clone(),
+        };
         return tick_on_request(Follower::new(pool.clone(), gated, config)?, &pool, setup).await;
     }
-    let gated = Gated::<I, true> { index, bug };
+    let gated = Gated::<I, true> {
+        index,
+        disk,
+        setup: setup.clone(),
+    };
     tick_on_request(Follower::new(pool.clone(), gated, config)?, &pool, setup).await
 }
 
@@ -246,27 +272,28 @@ fn next_line() -> Result<String> {
 }
 
 trait Opens: FollowedIndex {
-    fn open_in(dir: &Path) -> Result<Self>
+    fn open_on(disk: Disk) -> Result<Self>
     where
         Self: Sized;
 }
 
 impl Opens for SearchServer {
-    fn open_in(dir: &Path) -> Result<Self> {
-        Self::open(dir)
+    fn open_on(disk: Disk) -> Result<Self> {
+        disk::main_index(disk)
     }
 }
 
 impl Opens for PathSearchServer {
-    fn open_in(dir: &Path) -> Result<Self> {
-        Self::open(dir, 64 << 20, 1, None)
+    fn open_on(disk: Disk) -> Result<Self> {
+        disk::path_index(disk)
     }
 }
 
 /// The real index, which waits for the driver before it refreshes a batch.
 struct Gated<I, const ALL_SOURCES: bool> {
     index: I,
-    bug: String,
+    disk: Disk,
+    setup: Setup,
 }
 
 impl<I: FollowedIndex, const ALL_SOURCES: bool> FollowedIndex for Gated<I, ALL_SOURCES> {
@@ -281,13 +308,21 @@ impl<I: FollowedIndex, const ALL_SOURCES: bool> FollowedIndex for Gated<I, ALL_S
         answer(&json!({ "asked": asked }))?;
         let request = next_line()?;
         let mut info_hashes = info_hashes.to_vec();
-        if self.bug == "keeps-dead-documents" {
+        if self.setup.bug == "keeps-dead-documents" {
             let found = bitmagnet_db::read_torrents_with_files(pool, &info_hashes).await?;
             info_hashes = found.iter().map(|torrent| torrent.info_hash).collect();
         }
-        let done = self.index.refresh(pool, &info_hashes).await?;
         match request.as_str() {
-            "go" => Ok(done),
+            "fail the rename" => self.disk.set_commits(Commits::FailAtTheRename),
+            "fail the sync" => self.disk.set_commits(Commits::FailAtTheSync),
+            _ => {}
+        }
+        let done = self.index.refresh(pool, &info_hashes).await;
+        self.disk.set_commits(self.setup.commits());
+        let done = done?;
+        match request.as_str() {
+            // If the index does not report a failure, the follower must be seen to go on.
+            "go" | "fail the rename" | "fail the sync" => Ok(done),
             "lose the answer" => bail!("the answer is lost"),
             "wait for the kill" => {
                 answer(&json!("committed"))?;
@@ -409,6 +444,13 @@ impl Process {
         self.next()
     }
 
+    /// `SIGKILL`, so nothing is flushed or released by the follower itself.
+    fn kill(&mut self) -> Result<()> {
+        let _ = self.child.kill();
+        self.child.wait()?;
+        Ok(())
+    }
+
     fn next(&self) -> Result<Value> {
         let line = self.lines.recv_timeout(TIMEOUT);
         Ok(serde_json::from_str(
@@ -418,10 +460,8 @@ impl Process {
 }
 
 impl Drop for Process {
-    /// `SIGKILL`, so nothing is flushed or released by the follower itself.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.kill();
     }
 }
 
@@ -430,7 +470,7 @@ struct Drive {
     pool: PgPool,
     /// Fields are dropped in this order: the follower is dead before its files are deleted.
     process: Process,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     /// The torrents that the follower has asked for. It waits while there are any.
     asked: Vec<i64>,
     now: i64,
@@ -457,7 +497,7 @@ impl Drive {
             process: Process::start(&setup)?,
             setup,
             pool: pool.clone(),
-            _dir: dir,
+            dir,
             asked: Vec::new(),
             now: 0,
             changes: -1,
@@ -514,6 +554,9 @@ impl Drive {
                 is_idle
             }
             "fail" => self.fail(args[0].as_str().context("a failure")?).await?,
+            // The driver has one kind: all is lost that can be, except for the watermark.
+            "cut_power" if *args != json!([false, self.watermark()?]) => return Ok(None),
+            "cut_power" => self.cut_power()?,
             _ => return Ok(None),
         }))
     }
@@ -684,6 +727,14 @@ impl Drive {
                 std::fs::remove_dir(&blocker)?;
                 self.hear(&reply?)?;
             }
+            "RenameFails" => {
+                let reply = self.process.ask("fail the rename")?;
+                self.hear(&reply)?;
+            }
+            "SyncFails" => {
+                let reply = self.process.ask("fail the sync")?;
+                self.hear(&reply)?;
+            }
             "AnswerLost" => {
                 let reply = self.process.ask("lose the answer")?;
                 self.hear(&reply)?;
@@ -701,12 +752,31 @@ impl Drive {
     }
 
     fn restart(&mut self) -> Result<()> {
+        self.process.kill()?;
+        self.start_process()
+    }
+
+    fn start_process(&mut self) -> Result<()> {
         // The index has one writer, so the old process must be gone before the new one starts.
-        let _ = self.process.child.kill();
-        self.process.child.wait()?;
         self.process = Process::start(&self.setup)?;
         self.asked = Vec::new();
         Ok(())
+    }
+
+    fn cut_power(&mut self) -> Result<bool> {
+        // The model has no cut before the first window either.
+        let has_begun = !self.asked.is_empty() || self.watermark()? > 0;
+        if self.failures >= self.setup.failures || !has_begun {
+            return Ok(false);
+        }
+        self.process.kill()?;
+        self.failures += 1;
+        // A new directory: this process has readers on the old one.
+        let left = self.dir.path().join(format!("after-{}", self.failures));
+        disk::after_a_power_cut(&self.setup.dir, &left)?;
+        self.setup.dir = left;
+        self.start_process()?;
+        Ok(true)
     }
 
     // --- What there is, read back
@@ -728,16 +798,15 @@ impl Drive {
             .into_iter()
             .map(|(hash, at)| (hash[0], at - BEGIN))
             .collect();
-        let index = match self.setup.index {
-            Kind::Main => self.main_index()?,
-            Kind::Path => self.path_index()?,
-        };
+        let on_disk = disk::synced(&self.setup.dir).context("the index was never synced")?;
+        let index = self.index(&self.setup.index_dir())?;
         let mut state = json!({
             "now": self.now,
             "torrents": pairs(&torrents),
             "contents": pairs(&contents),
             "deleted": deleted,
             "index": pairs(&index),
+            "on_disk": pairs(&self.index(&on_disk)?),
             "watermark": self.watermark()?,
             "asked": self.asked,
             "changes": self.changes,
@@ -772,9 +841,16 @@ impl Drive {
         Ok(epoch.context("the watermark file is gone")? - BEGIN)
     }
 
+    fn index(&self, dir: &Path) -> Result<BTreeMap<i64, Write>> {
+        match self.setup.index {
+            Kind::Main => Self::main_index(dir),
+            Kind::Path => self.path_index(dir),
+        }
+    }
+
     /// A search of the main index for every torrent.
-    fn main_index(&self) -> Result<BTreeMap<i64, Write>> {
-        let index = index::open_or_create(&self.setup.index_dir())?;
+    fn main_index(dir: &Path) -> Result<BTreeMap<i64, Write>> {
+        let index = index::open_or_create(dir)?;
         let fields = Fields::from_schema(&index.schema())?;
         let request = SearchRequest {
             query: EVERY_NAME.to_owned(),
@@ -785,7 +861,7 @@ impl Drive {
             }),
             sort: Vec::new(),
         };
-        let response = query::run_search(&index, &index::reader(&index)?, &fields, request)?;
+        let response = query::run_search(&index, &reader(&index)?, &fields, request)?;
         let mut found = BTreeMap::new();
         for hit in response.hits {
             let document = hit.document.context("a hit without a document")?;
@@ -802,10 +878,10 @@ impl Drive {
 
     /// A search of the path index for each name that a torrent has had. A candidate is
     /// only a hash.
-    fn path_index(&self) -> Result<BTreeMap<i64, Write>> {
-        let index = pathsearch::index::open_or_create(&self.setup.index_dir())?;
+    fn path_index(&self, dir: &Path) -> Result<BTreeMap<i64, Write>> {
+        let index = pathsearch::index::open_or_create(dir)?;
         let fields = pathsearch::schema::Fields::from_schema(&index.schema())?;
-        let reader = pathsearch::index::reader(&index)?;
+        let reader = reader(&index)?;
         let candidates = |query: String| -> Result<Vec<i64>> {
             let request = PathCandidatesRequest {
                 query,
@@ -828,6 +904,13 @@ impl Drive {
         ensure!(all == found.len(), "{all} documents, but {found:?}");
         Ok(found)
     }
+}
+
+/// Reads the index as it is now. The server's readers start a thread that waits for commits,
+/// and two of those for every step are more than spock's limit on memory allows.
+fn reader(index: &Index) -> tantivy::Result<IndexReader> {
+    let builder = index.reader_builder();
+    builder.reload_policy(ReloadPolicy::Manual).try_into()
 }
 
 fn pairs(map: &BTreeMap<i64, Write>) -> Vec<(i64, Write)> {

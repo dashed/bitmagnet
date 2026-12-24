@@ -622,6 +622,22 @@ torrents, a batch at a time, from what PostgreSQL holds now. When no page is lef
 Before, a window with more deletions than the read limit was refused and tried again, forever. The
 path server had a loop of its own, which did so at exactly the limit.
 
+A watermark on disk also means that its commits are on disk, whatever the filesystem does. Tantivy
+commits with a rename and does not sync the directory after it, so a power cut or a kernel crash
+could take back the last commit and leave the watermark. `writer::commit` in `bitmagnet-search` syncs
+before it returns. The servers and both backfills use it, and a backfill cannot seed a watermark
+without what it returns. A sync that fails is a commit that failed: the watermark stays, and the next
+tick does the work again. A killed process loses nothing either way.
+
+To do the work again must also be possible. A commit that ends before its last step, by a kill, a
+power cut or a full disk, leaves files of deletions. The same work can need the same names again, and
+Tantivy refuses to write a file that exists. Before, every retry could fail that way, even after a
+restart. Now the writer deletes what is left after each rollback and at each start, and the next tick
+does the work. Some ticks can fail before that:
+
+- one for each such file that Tantivy no longer lists, which a power cut can cause
+- those while the disk deletes nothing, or while a merge from before the rollback runs, and one more
+
 `index_follow.spock` has the changes, the windows and the pages. Its `bug_` models show why the parts
 are needed:
 
@@ -634,10 +650,12 @@ are needed:
 | A deletion row removes documents without a look at PostgreSQL | A torrent that came back is not found |
 | The watermark moves before the pages are in the index | An error or a kill in between loses them |
 | A new row in `torrent_contents` is not a change | A late classification never reaches the index |
+| No sync after a commit | A power cut takes back a commit that the watermark covers |
 
 `index_follow/IndexFollow.tla` has the loop: errors, lost answers, a kill at any step, a restart, a
-watermark file that cannot be read, and an operator who sets it back. Its header lists who writes
-each variable in the code.
+watermark file that cannot be read, an operator who sets it back, and what an interrupted commit
+leaves. If that stays, as before, the backlog may never end. Its header lists who writes each
+variable in the code.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py charts
@@ -648,16 +666,21 @@ docs/dev/rust-rewrite/spec/campaigns.py charts
 The `test` blocks in `index_follow.spock` have Spock pick the steps, and the real follower take
 them: torrents are written, classified and deleted, all at once or one by one; time passes; a tick
 starts, and asks its index to refresh a batch; that fails, loses its answer, or the process is
-killed. It can also be killed between two ticks. After each step the driver
-(`bitmagnet-search/tests/follow_drive.rs`) reads back the rows from PostgreSQL, the watermark from
-its file, and the documents with the server's own search. Each must be what the model says.
+killed. It can also be killed between two ticks, and the power can go at any step. After each step
+the driver (`bitmagnet-search/tests/follow_drive.rs`) reads back the rows from PostgreSQL, the
+watermark from its file, and the documents with the server's own search, both the ones in the index
+now and the ones that a power cut would leave. Each must be what the model says.
 
 The follower runs in a process of its own, with pages of one or two rows. A kill is a `SIGKILL`, and
 the next process opens the same files. PostgreSQL fails because a table is missing, and a commit or
-the watermark because the file cannot be written. Two things are not real: the clock, which the
-driver sets, and the lost answer.
+the watermark because the file cannot be written. Not real are the clock, which the driver sets, a
+lost answer, a commit that fails in its last step or in its sync, and a power cut. For the last three
+the index lies on a directory (`tests/support/disk.rs`) that keeps the names of its last sync. After
+a power cut the next process gets only those, with the watermark as it was. This is the outcome that
+loses the most names. The contents of a file, which Tantivy syncs itself, are never lost here.
 
-The drive found one more bug. Tantivy's writer stops its indexing threads for a commit, and starts
+The drive found two more bugs. One is the retry that could never work, above: a sync that failed, a
+power cut, and the next tick failed too. The other was in the writer. Tantivy's writer stops its indexing threads for a commit, and starts
 none again when one of them failed. After one commit on a full disk, the main server answered every
 write with success, applied the deletions and dropped the documents, and its watermark moved on.
 Both servers now write through `bitmagnet-search/src/writer.rs`, which rolls back whatever is not
@@ -666,8 +689,10 @@ committed, as only the path server did.
 | Test | The follower | Must |
 | --- | --- | --- |
 | `main_follower`, `main_follower_longer`, `path_follower` | As it is | Agree at every step |
+| `main_follower_power_cuts`, `path_follower_power_cuts` | As it is, with two failures or power cuts in a run | Agree at every step |
 | `before_a_large_window_is_refused` | Fails a window with more deletions than a page, as before | Be caught |
 | `before_a_classification_is_ignored` | Does not read `torrent_contents`, as before | Be caught |
+| `before_the_sync_is_skipped` | Does not sync after a commit, as before | Be caught |
 | `bug_saves_first` | Moves the watermark before the pages | Be caught |
 | `bug_keeps_dead_documents` | Refreshes only the torrents that PostgreSQL still has | Be caught |
 | `bug_short_lag` | Reads up to a time that is closer to now | Be caught |
@@ -684,12 +709,14 @@ same time. A driver must not run as root, who can write to any file.
 `bitmagnet-search/tests/follow_pg` runs the real loop on PostgreSQL, with an index on disk:
 
 - `loop_pg` runs the loop as the servers do, with a limit of two, over two ticks and a restart.
-- `histories` has Ephyra pick changes with equal times, errors, lost answers, kills and restarts. After
-  each tick, a search must find what PostgreSQL has for every torrent that the watermark covers. At
-  the end, both indexes must equal the ones that the real backfills build from nothing.
+- `histories` has Ephyra pick changes with equal times, errors, lost answers, kills, restarts and
+  power cuts. After each of them, a search must find what PostgreSQL has for every torrent that the
+  watermark covers. At the end, both indexes must equal the ones that the real backfills build from
+  nothing.
 - `loop_model` records what the loop does with a generated backlog, and asks Everystate whether
   `IndexFollowTrace.tla` allows it. Four altered runs must be refused at the altered step.
-- `cases` has the limits below, and what an operator does about them.
+- `cases` has the power cut, a sync that fails, what an interrupted commit leaves, the limits below,
+  and what an operator does about them.
 
 ```sh
 cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
@@ -711,6 +738,7 @@ cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
 - **A main index written by an older image** may lack documents. If a commit ever failed there and the
   server kept running, rebuild the index with the backfill. The error is in the server's log if the
   follower made the commit, and in Go's if Go did.
+  After a power cut under an older image, set the watermark back to before it.
 
 `search_follow_watermark_age_seconds` shows the main index's lag, and both health checks have the
 watermark. A backlog drains by itself. To apply changes again, stop the server and write an older
@@ -847,6 +875,10 @@ longer needed. The model has two limits to keep in mind:
   Both assume that a transaction ends.
 - `index_follow.spock` has three torrents with three changes and one failure, or one torrent with five
   changes and two failures, on a clock of six ticks. PostgreSQL can change between two pages
-  of a window, as in the code. `IndexFollow.tla` has three windows of up to two pages, or one window of four.
+  of a window, as in the code. The power cut has two torrents, three changes and two failures. It keeps
+  or loses the whole last commit, and may set the watermark back to any earlier one. `IndexFollow.tla`
+  has three windows of up to two pages, or one window of four. A power cut there leaves up to two
+  files that are not listed, and takes back nothing: that is for the Spock model. It assumes that a
+  merge ends.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
   made up. It generates no job of more than three torrents, and only short file lists.

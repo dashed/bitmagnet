@@ -17,6 +17,7 @@ use ephyra::prelude::*;
 use ephyra::{gens, TestResult};
 use sqlx::PgPool;
 
+use super::disk::Disk;
 use super::fixture::*;
 use super::lane::*;
 
@@ -33,9 +34,13 @@ enum Op {
     /// One transaction, so one time for all of them.
     Delete(BTreeSet<u32>),
     PassTime(i64),
-    Tick(Trouble),
+    /// This many seconds later.
+    Tick(i64, Trouble),
     /// The process is killed between two ticks, and starts again.
     Restart,
+    /// The same, and what was not synced is lost. With `true`, a file that was synced may
+    /// be missing in Tantivy's list.
+    CutPower(bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,16 +55,18 @@ fn history(g: &mut Source) -> History {
     let torrent = || gens::int(1..=TORRENTS);
     let failure = gens::pick_from(vec![
         Failure::BeforeCommit,
+        Failure::AtTheRename,
+        Failure::SyncFails,
         Failure::AnswerLost,
         Failure::Killed,
     ]);
     let table = gens::pick_from(vec!["deleted_torrents", "torrents", "torrent_contents"]);
     let trouble = gens::frequency(vec![
-        (5, BoxGen::new(gens::constant(Trouble::None))),
+        (3, BoxGen::new(gens::constant(Trouble::None))),
         (
-            3,
+            6,
             BoxGen::new(
-                (gens::int(0..=3u32), failure).map(|(at, failure)| Trouble::Refresh(at, failure)),
+                (gens::int(0..=2u32), failure).map(|(at, failure)| Trouble::Refresh(at, failure)),
             ),
         ),
         (1, BoxGen::new(table.map(Trouble::NoTable))),
@@ -68,7 +75,7 @@ fn history(g: &mut Source) -> History {
     let content = (torrent(), gens::int(0..=2usize));
     let delete = gens::vec(torrent()).len(1..=5);
     let op = gens::frequency(vec![
-        (4, BoxGen::new(torrent().map(Op::Put))),
+        (6, BoxGen::new(torrent().map(Op::Put))),
         (
             4,
             BoxGen::new(content.map(|(number, kind)| Op::Classify(number, kind))),
@@ -77,9 +84,13 @@ fn history(g: &mut Source) -> History {
             3,
             BoxGen::new(delete.map(|numbers| Op::Delete(numbers.into_iter().collect()))),
         ),
-        (4, BoxGen::new(gens::int(1..=3i64).map(Op::PassTime))),
-        (4, BoxGen::new(trouble.map(Op::Tick))),
+        (2, BoxGen::new(gens::int(1..=3i64).map(Op::PassTime))),
+        (
+            8,
+            BoxGen::new((gens::int(0..=3i64), trouble).map(|(later, how)| Op::Tick(later, how))),
+        ),
         (1, BoxGen::new(gens::constant(Op::Restart))),
+        (2, BoxGen::new(gens::bool().map(Op::CutPower))),
     ]);
     History {
         batch_size: g.draw(&gens::int(1..=3usize)),
@@ -95,10 +106,12 @@ fn shrink(history: &History, visit: &mut dyn FnMut(History) -> ControlFlow<()>) 
         let mut shorter = history.clone();
         shorter.ops.remove(at);
         visit(shorter)?;
-        if matches!(history.ops[at], Op::Tick(trouble) if trouble != Trouble::None) {
-            let mut calmer = history.clone();
-            calmer.ops[at] = Op::Tick(Trouble::None);
-            visit(calmer)?;
+        if let Op::Tick(later, trouble) = history.ops[at] {
+            if trouble != Trouble::None {
+                let mut calmer = history.clone();
+                calmer.ops[at] = Op::Tick(later, Trouble::None);
+                visit(calmer)?;
+            }
         }
     }
     ControlFlow::Continue(())
@@ -149,17 +162,19 @@ async fn check_end<I: Subject>(
     }
 
     let clean = lane.dir.path().join("clean");
+    let index = clean.join("index");
     let output = Command::new(I::BACKFILL)
         .args(["--postgres-dsn", &database_url(), "--index-path"])
-        .arg(&clean)
+        .arg(&index)
         .arg("--watermark-file")
-        .arg(lane.dir.path().join("clean-watermark"))
+        .arg(clean.join("watermark"))
         .output()
         .expect("run the backfill");
     if !output.status.success() {
         return Err(format!("{}: the backfill failed: {output:?}", I::NAME));
     }
-    let rebuilt = I::open(&clean).finds(torrents).await;
+    let clean = Disk::open(&clean).expect("the clean index");
+    let rebuilt = I::open(clean).finds(torrents).await;
     if finds != rebuilt {
         return Err(format!(
             "{}: finds {finds:?}, a clean one {rebuilt:?}",
@@ -226,7 +241,8 @@ async fn run(history: &History) -> Result<Vec<Event>, String> {
                 }
             }
             Op::PassTime(seconds) => now += seconds,
-            Op::Tick(trouble) => {
+            Op::Tick(later, trouble) => {
+                now += later;
                 for mut seen in [
                     lanes.main.tick(now, *trouble).await,
                     lanes.path.tick(now, *trouble).await,
@@ -240,6 +256,11 @@ async fn run(history: &History) -> Result<Vec<Event>, String> {
             Op::Restart => {
                 lanes.main.start();
                 lanes.path.start();
+                lanes.check(&pool, &changed).await?;
+            }
+            Op::CutPower(forgets) => {
+                lanes.main.cut_power(*forgets);
+                lanes.path.cut_power(*forgets);
                 lanes.check(&pool, &changed).await?;
             }
         }
@@ -282,6 +303,8 @@ fn every_history_ends_in_a_clean_rebuild() {
         .no_regressions();
     let report = check(&config, history.with_shrink(shrink), |history: History| {
         classify(has_a_large_deletion(&history), "a deletion of many batches");
+        let has = |wanted: fn(&Op) -> bool| history.ops.iter().any(wanted);
+        classify(has(|op| matches!(op, Op::CutPower(_))), "a power cut");
         match block_on(run(&history)) {
             Ok(events) => {
                 // Memory is bounded by a page, whatever the window holds.
@@ -306,6 +329,7 @@ fn every_history_ends_in_a_clean_rebuild() {
     report.assert_passed();
     for common in [
         "a deletion of many batches",
+        "a power cut",
         "killed in a tick",
         "a failed page",
         "a lost answer",
