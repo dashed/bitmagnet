@@ -190,6 +190,24 @@ pub enum TorrentContentFacet {
 }
 
 impl TorrentContentFacet {
+    /// Whether people name the values of this facet. One can then be called "null". In all other
+    /// facets that text stands for "unknown".
+    #[must_use]
+    pub const fn has_names(self) -> bool {
+        match self {
+            Self::TorrentSource | Self::TorrentTag | Self::ContentGenre => true,
+            Self::ContentType
+            | Self::FileType
+            | Self::Language
+            | Self::ReleaseYear
+            | Self::VideoResolution
+            | Self::VideoSource
+            | Self::Video3D
+            | Self::VideoCodec
+            | Self::VideoModifier => false,
+        }
+    }
+
     /// Return the GraphQL facet key and Go aggregation-map key used by Lane S
     /// S3's count-per-value SQL.
     pub const fn key(self) -> &'static str {

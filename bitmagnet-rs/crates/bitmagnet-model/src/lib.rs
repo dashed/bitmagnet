@@ -19,6 +19,7 @@ mod blob;
 mod content;
 mod enums;
 mod info_hash;
+mod time;
 mod torrent;
 
 pub use blob::{
@@ -28,4 +29,5 @@ pub use blob::{
 pub use content::{Content, ContentAttribute, ContentCollection, ContentRef, Date, TorrentContent};
 pub use enums::{file_extension_from_path, ContentType, FileType, FilesStatus, ParseEnumError};
 pub use info_hash::{InfoHash, InfoHashError, INFO_HASH_LEN};
+pub use time::UnixMicros;
 pub use torrent::{Torrent, TorrentFileSummary};

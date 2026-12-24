@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_dht::Id20;
+use bitmagnet_stage_ledger::HandedOn;
 
 use crate::persist_source_route::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
-use crate::stage::{self, Batch, Batches, Counter, Ended, HandedOn, Held, Stage, StageCounts};
+use crate::stage::{self, as_usize, Batch, Batches, Books, Counter, Ended, Held, Stage};
 
 /// Go production's maximum number of raw scrape observations in one batch.
 pub const DHT_PERSIST_SOURCE_BATCH_LIMIT: usize = 1_000;
@@ -157,11 +158,11 @@ struct WriteCounts {
 /// Cloneable sender-free view of source-persistence counters.
 #[derive(Clone, Default)]
 pub struct DhtPersistSourceWorkerStatsHandle {
-    items: Arc<StageCounts>,
+    items: Books,
     writes: Arc<WriteCounts>,
 }
 
-/// One independently read snapshot of saturating worker counters.
+/// One snapshot of the worker's counters.
 ///
 /// At a terminal snapshot, every dequeued occurrence is classified by exactly
 /// one of `input_duplicates_dropped`, `sources_persisted`,
@@ -213,12 +214,15 @@ pub struct DhtPersistSourceWorkerStats {
 }
 
 impl DhtPersistSourceWorkerStatsHandle {
-    /// Read every counter independently with relaxed ordering.
+    /// The counts of requests and results are of one moment, so their sums are right
+    /// then. The others are read one by one, and theirs are right once the worker has
+    /// ended.
     #[must_use]
     pub fn snapshot(&self) -> DhtPersistSourceWorkerStats {
         let Self { items, writes } = self;
+        let items = items.counts();
         DhtPersistSourceWorkerStats {
-            dequeued: items.taken.get(),
+            dequeued: items.taken,
             batches: writes.batches.get(),
             input_duplicates_dropped: writes.duplicates.get(),
             writer_calls: writes.batches.get(),
@@ -229,10 +233,10 @@ impl DhtPersistSourceWorkerStatsHandle {
             sources_persisted: writes.persisted.get(),
             writer_rejected_sources: writes.rejected.get(),
             writer_outcome_unknown_sources: writes.unknown.get(),
-            shutdown_queued_dropped: items.queue_dropped.get(),
-            shutdown_batch_dropped: items.dropped.get(),
-            shutdown_write_abandoned: items.unsure.get(),
-            shutdown_writer_calls_abandoned: items.acts_dropped.get(),
+            shutdown_queued_dropped: items.queue_dropped,
+            shutdown_batch_dropped: items.dropped,
+            shutdown_write_abandoned: items.unsure,
+            shutdown_writer_calls_abandoned: items.acts_dropped,
         }
     }
 }
@@ -320,14 +324,15 @@ impl DhtPersistSourceWorker {
             size: self.config.batch_limit,
             within: self.config.batch_interval,
         };
-        let one = NonZeroUsize::MIN;
-        let items = &self.stats.items;
-        match stage::run(stage, &mut self.input, batches, one, items, shutdown).await {
+        let books = &self.stats.items;
+        let ended = stage::run(stage, &mut self.input, batches, books, shutdown).await;
+        let items = books.counts();
+        match ended {
             Ended::Done => DhtPersistSourceWorkerExit::InputClosed,
             Ended::TimeIsUp => DhtPersistSourceWorkerExit::Shutdown {
-                queued_dropped: items.queue_dropped.as_usize(),
-                batch_dropped: items.dropped.as_usize(),
-                write_abandoned: items.unsure.as_usize(),
+                queued_dropped: as_usize(items.queue_dropped),
+                batch_dropped: as_usize(items.dropped),
+                write_abandoned: as_usize(items.unsure),
             },
         }
     }
@@ -350,6 +355,7 @@ impl Stage for SaveSourceStage {
         for request in batch {
             if !seen.insert(request.info_hash) {
                 self.writes.duplicates.one();
+                held.done(1);
                 continue;
             }
             sources.push(DhtSourceWrite {
@@ -360,8 +366,7 @@ impl Stage for SaveSourceStage {
         }
 
         self.writes.submitted.add(sources.len());
-        let write = self.writer.write_batch(&sources);
-        match held.act(sources.len(), write).await {
+        match held.act(self.writer.write_batch(&sources)).await {
             Ok(()) => {
                 self.writes.successes.one();
                 self.writes.persisted.add(sources.len());

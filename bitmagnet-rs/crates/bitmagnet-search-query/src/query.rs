@@ -20,18 +20,21 @@ use crate::facets::natural_cmp;
 use crate::order::{total_order, TorrentContentOrderField};
 use crate::params::TorznabSearchParams;
 use crate::result::{derive_title, dht_seen_stats, SearchResultItem, TorrentSourceInfo};
+use bitmagnet_common::metrics::register_int_counter;
 use bitmagnet_db::{BoundedError, Reader, Snapshot};
 use bitmagnet_fts::Tsquery;
 use bitmagnet_model::{
-    Content, ContentType, FileType, FilesStatus, InfoHash, Torrent, TorrentContent,
+    Content, ContentType, FileType, FilesStatus, InfoHash, Torrent, TorrentContent, UnixMicros,
 };
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveDateTime, SecondsFormat};
 use chrono::{Timelike, Utc};
+use prometheus::IntCounter;
 use serde::Deserialize;
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
 use sqlx::{types::Json, Postgres, Row};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 /// Controls optional, heavyweight result hydration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -112,7 +115,7 @@ struct OrderedRow {
     info_hash: InfoHash,
     size: u64,
     content_type: Option<ContentType>,
-    published_at: i64,
+    published_at: UnixMicros,
     files_count: Option<u32>,
     video_resolution: Option<VideoResolution>,
     video_3d: Option<Video3D>,
@@ -128,18 +131,20 @@ struct Hydration {
     release_year: Option<i32>,
     imdb_id: Option<String>,
     tmdb_id: Option<String>,
-    seeders: Option<u32>,
-    leechers: Option<u32>,
+    max_source_seeders: Option<u32>,
+    max_source_leechers: Option<u32>,
     files_attr_count: Option<u32>,
     torrent_content: TorrentContent,
     torrent_content_video_modifier: Option<String>,
-    torrent_content_created_at: i64,
-    torrent_content_updated_at: i64,
+    torrent_content_created_at: UnixMicros,
+    torrent_content_updated_at: UnixMicros,
     torrent: Option<Torrent>,
-    torrent_created_at: i64,
-    torrent_updated_at: i64,
+    torrent_created_at: UnixMicros,
+    torrent_updated_at: UnixMicros,
     torrent_meta_version: Option<u16>,
     content: Option<Content>,
+    content_created_at: Option<UnixMicros>,
+    content_updated_at: Option<UnixMicros>,
 }
 
 #[derive(Deserialize)]
@@ -149,10 +154,10 @@ struct DbTorrentSourceInfo {
     import_id: Option<String>,
     seeders: Option<i64>,
     leechers: Option<i64>,
-    published_at: Option<i64>,
+    published_at: Option<UnixMicros>,
     seen_count: i64,
-    first_seen_at: i64,
-    last_seen_at: i64,
+    first_seen_at: UnixMicros,
+    last_seen_at: UnixMicros,
 }
 
 impl SearchQuery {
@@ -262,13 +267,13 @@ impl SearchQuery {
                         "source_leechers",
                         source_row.try_get("source_leechers")?,
                     )?,
-                    published_at: source_row.try_get("source_published_at")?,
+                    published_at: optional_moment(&source_row, "source_published_at")?,
                     seen_count: decode_u32(
                         "source_seen_count",
                         source_row.try_get("source_seen_count")?,
                     )?,
-                    first_seen_at: source_row.try_get("source_created_at")?,
-                    last_seen_at: source_row.try_get("source_updated_at")?,
+                    first_seen_at: moment(&source_row, "source_created_at")?,
+                    last_seen_at: moment(&source_row, "source_updated_at")?,
                 });
         }
 
@@ -406,7 +411,7 @@ fn decode_ordered_row(row: &PgRow, has_query_string_rank: bool) -> Result<Ordere
         info_hash: decode_info_hash(&raw_info_hash)?,
         size: decode_u64("size", row.try_get("size")?)?,
         content_type: decode_content_type(content_type)?,
-        published_at: row.try_get("published_at")?,
+        published_at: moment(row, "published_at")?,
         // DEVIATION: `files` attr derives from denormalized files_count; live Go
         // omits it under the D1 torrent_files read-disable. See CONTRACT.md.
         files_count: decode_optional_u32("files_count", row.try_get("files_count")?)?,
@@ -449,7 +454,7 @@ fn decode_hydration_row(row: &PgRow, options: HydrateOptions) -> Result<(String,
         release_group: row.try_get("tc_release_group")?,
         seeders: tc_seeders,
         leechers: tc_leechers,
-        published_at: row.try_get("tc_published_at")?,
+        published_at: moment(row, "tc_published_at")?.seconds(),
         size: tc_size,
         files_count: tc_files_count,
     };
@@ -483,6 +488,8 @@ fn decode_hydration_row(row: &PgRow, options: HydrateOptions) -> Result<(String,
         None
     };
 
+    let content_created_at = optional_moment(row, "content_created_at")?;
+    let content_updated_at = optional_moment(row, "content_updated_at")?;
     let content_type = decode_content_type(row.try_get("content_type_value")?)?;
     let content_source: Option<String> = row.try_get("content_source_value")?;
     let content_id: Option<String> = row.try_get("content_id_value")?;
@@ -513,8 +520,8 @@ fn decode_hydration_row(row: &PgRow, options: HydrateOptions) -> Result<(String,
                 // SearchResultItem, matching the existing hydration path.
                 release_date: None,
                 adult: None,
-                created_at: row.try_get("content_created_at")?,
-                updated_at: row.try_get("content_updated_at")?,
+                created_at: content_created_at.map(UnixMicros::seconds),
+                updated_at: content_updated_at.map(UnixMicros::seconds),
                 tsv: Default::default(),
                 collections: Vec::new(),
                 attributes: Vec::new(),
@@ -531,30 +538,42 @@ fn decode_hydration_row(row: &PgRow, options: HydrateOptions) -> Result<(String,
             release_year: release_year.filter(|year| *year != 0),
             imdb_id: row.try_get("imdb_id")?,
             tmdb_id: row.try_get("tmdb_id")?,
-            seeders: decode_optional_u32("seeders", row.try_get("seeders")?)?,
-            leechers: decode_optional_u32("leechers", row.try_get("leechers")?)?,
+            max_source_seeders: decode_optional_u32(
+                "max_source_seeders",
+                row.try_get("max_source_seeders")?,
+            )?,
+            max_source_leechers: decode_optional_u32(
+                "max_source_leechers",
+                row.try_get("max_source_leechers")?,
+            )?,
             files_attr_count: decode_optional_u32(
                 "files_attr_count",
                 row.try_get("files_attr_count")?,
             )?,
             torrent_content,
             torrent_content_video_modifier: row.try_get("tc_video_modifier")?,
-            torrent_content_created_at: row.try_get("tc_created_at")?,
-            torrent_content_updated_at: row.try_get("tc_updated_at")?,
+            torrent_content_created_at: moment(row, "tc_created_at")?,
+            torrent_content_updated_at: moment(row, "tc_updated_at")?,
             torrent,
-            torrent_created_at: row
-                .try_get::<Option<i64>, _>("torrent_created_at")?
-                .unwrap_or(0),
-            torrent_updated_at: row
-                .try_get::<Option<i64>, _>("torrent_updated_at")?
-                .unwrap_or(0),
+            torrent_created_at: optional_moment(row, "torrent_created_at")?.unwrap_or_default(),
+            torrent_updated_at: optional_moment(row, "torrent_updated_at")?.unwrap_or_default(),
             torrent_meta_version: decode_optional_u16(
                 "torrent_meta_version",
                 row.try_get("torrent_meta_version")?,
             )?,
             content,
+            content_created_at,
+            content_updated_at,
         },
     ))
+}
+
+fn moment(row: &PgRow, column: &str) -> Result<UnixMicros> {
+    Ok(UnixMicros(row.try_get(column)?))
+}
+
+fn optional_moment(row: &PgRow, column: &str) -> Result<Option<UnixMicros>> {
+    Ok(row.try_get::<Option<i64>, _>(column)?.map(UnixMicros))
 }
 
 fn decode_db_torrent_source(source: DbTorrentSourceInfo) -> Result<TorrentSourceInfo> {
@@ -571,12 +590,22 @@ fn decode_db_torrent_source(source: DbTorrentSourceInfo) -> Result<TorrentSource
     })
 }
 
+/// How often [`SearchQueryError::Incomplete`] was the answer.
+static INCOMPLETE: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter(
+        "bitmagnet_search_incomplete_results_total",
+        "Searches that failed because a torrent of their result is not in the database.",
+    )
+});
+
 fn assemble_items(
     ordered: Vec<OrderedRow>,
     mut hydration: std::collections::HashMap<String, Hydration>,
     sources_by_hash: &std::collections::HashMap<InfoHash, Vec<TorrentSourceInfo>>,
     tags_by_hash: &std::collections::HashMap<InfoHash, Vec<String>>,
 ) -> Result<Vec<SearchResultItem>> {
+    // Here, so that the first search shows it with 0.
+    let incomplete = &*INCOMPLETE;
     let mut items = Vec::with_capacity(ordered.len());
     for row in ordered {
         let Some((h, torrent)) = hydration
@@ -586,6 +615,7 @@ fn assemble_items(
             // All of this was read at one moment, and PostgreSQL deletes the rows of a torrent
             // with it. So the database is damaged, and nobody should take it for an empty title.
             tracing::error!(id = row.id, "a torrent of the search result is incomplete");
+            incomplete.inc();
             return Err(SearchQueryError::Incomplete);
         };
         let name = torrent.name.clone();
@@ -609,8 +639,8 @@ fn assemble_items(
             size: row.size,
             content_type: row.content_type,
             published_at: row.published_at,
-            seeders: h.seeders,
-            leechers: h.leechers,
+            max_source_seeders: h.max_source_seeders,
+            max_source_leechers: h.max_source_leechers,
             files_count: row.files_count,
             files_attr_count: h.files_attr_count,
             video_resolution: row.video_resolution,
@@ -635,6 +665,8 @@ fn assemble_items(
             torrent_sources,
             torrent_tags,
             content,
+            content_created_at: h.content_created_at,
+            content_updated_at: h.content_updated_at,
             title,
             dht_seen_count,
             dht_first_seen_at,
@@ -728,7 +760,7 @@ const INFO_HASH_SELECT: &str = "SELECT torrent_contents.info_hash\nFROM torrent_
 const INNER_JOIN_TORRENTS: &str =
     "\nINNER JOIN torrents ON torrent_contents.info_hash = torrents.info_hash";
 const LEFT_JOIN_CONTENT: &str = "\nLEFT JOIN content ON torrent_contents.content_type = content.type AND torrent_contents.content_source = content.source AND torrent_contents.content_id = content.id";
-const ORDERING_SELECT: &str = "SELECT torrent_contents.id AS id,\n       torrent_contents.info_hash AS info_hash,\n       torrent_contents.size AS size,\n       torrent_contents.content_type AS content_type,\n       floor(EXTRACT(EPOCH FROM torrent_contents.published_at))::bigint AS published_at,\n       torrent_contents.files_count::bigint AS files_count,\n       torrent_contents.video_resolution AS video_resolution,\n       torrent_contents.video_3d AS video_3d,\n       torrent_contents.video_codec AS video_codec,\n       torrent_contents.release_group AS release_group,\n       COALESCE(torrent_contents.episodes, '{}'::jsonb) AS episodes\nFROM torrent_contents";
+const ORDERING_SELECT: &str = "SELECT torrent_contents.id AS id,\n       torrent_contents.info_hash AS info_hash,\n       torrent_contents.size AS size,\n       torrent_contents.content_type AS content_type,\n       (EXTRACT(EPOCH FROM torrent_contents.published_at) * 1000000)::bigint AS published_at,\n       torrent_contents.files_count::bigint AS files_count,\n       torrent_contents.video_resolution AS video_resolution,\n       torrent_contents.video_3d AS video_3d,\n       torrent_contents.video_codec AS video_codec,\n       torrent_contents.release_group AS release_group,\n       COALESCE(torrent_contents.episodes, '{}'::jsonb) AS episodes\nFROM torrent_contents";
 const HYDRATION_SELECT: &str = r#"SELECT torrent_contents.id AS id,
        torrent_contents.info_hash AS tc_info_hash,
        torrent_contents.content_type::text AS tc_content_type,
@@ -740,18 +772,18 @@ const HYDRATION_SELECT: &str = r#"SELECT torrent_contents.id AS id,
        torrent_contents.video_codec::text AS tc_video_codec,
        torrent_contents.video_modifier::text AS tc_video_modifier,
        torrent_contents.release_group AS tc_release_group,
-       floor(EXTRACT(EPOCH FROM torrent_contents.created_at))::bigint AS tc_created_at,
-       floor(EXTRACT(EPOCH FROM torrent_contents.updated_at))::bigint AS tc_updated_at,
+       (EXTRACT(EPOCH FROM torrent_contents.created_at) * 1000000)::bigint AS tc_created_at,
+       (EXTRACT(EPOCH FROM torrent_contents.updated_at) * 1000000)::bigint AS tc_updated_at,
        torrent_contents.seeders::bigint AS tc_seeders,
        torrent_contents.leechers::bigint AS tc_leechers,
-       floor(EXTRACT(EPOCH FROM torrent_contents.published_at))::bigint AS tc_published_at,
+       (EXTRACT(EPOCH FROM torrent_contents.published_at) * 1000000)::bigint AS tc_published_at,
        torrent_contents.size::bigint AS tc_size,
        torrent_contents.files_count::bigint AS tc_files_count,
        torrents.name AS name,
        torrents.size::bigint AS torrent_size,
        torrents.private AS torrent_private,
-       floor(EXTRACT(EPOCH FROM torrents.created_at))::bigint AS torrent_created_at,
-       floor(EXTRACT(EPOCH FROM torrents.updated_at))::bigint AS torrent_updated_at,
+       (EXTRACT(EPOCH FROM torrents.created_at) * 1000000)::bigint AS torrent_created_at,
+       (EXTRACT(EPOCH FROM torrents.updated_at) * 1000000)::bigint AS torrent_updated_at,
        torrents.files_status::text AS torrent_files_status,
        torrents.extension AS torrent_extension,
        torrents.files_count::bigint AS torrent_files_count,
@@ -772,13 +804,13 @@ const HYDRATION_SELECT: &str = r#"SELECT torrent_contents.id AS id,
        content.popularity::real AS content_popularity,
        content.vote_average::real AS content_vote_average,
        content.vote_count::bigint AS content_vote_count,
-       floor(EXTRACT(EPOCH FROM content.created_at))::bigint AS content_created_at,
-       floor(EXTRACT(EPOCH FROM content.updated_at))::bigint AS content_updated_at,
+       (EXTRACT(EPOCH FROM content.created_at) * 1000000)::bigint AS content_created_at,
+       (EXTRACT(EPOCH FROM content.updated_at) * 1000000)::bigint AS content_updated_at,
        NULLIF(content.release_year, 0) AS release_year,
        CASE WHEN content.source = 'imdb' THEN content.id ELSE ca_imdb.value END AS imdb_id,
        CASE WHEN content.source = 'tmdb' THEN content.id ELSE ca_tmdb.value END AS tmdb_id,
-       (SELECT max(s.seeders)::bigint FROM torrents_torrent_sources s WHERE s.info_hash = torrent_contents.info_hash) AS seeders,
-       (SELECT max(s.leechers)::bigint FROM torrents_torrent_sources s WHERE s.info_hash = torrent_contents.info_hash) AS leechers"#;
+       (SELECT max(s.seeders)::bigint FROM torrents_torrent_sources s WHERE s.info_hash = torrent_contents.info_hash) AS max_source_seeders,
+       (SELECT max(s.leechers)::bigint FROM torrents_torrent_sources s WHERE s.info_hash = torrent_contents.info_hash) AS max_source_leechers"#;
 const HYDRATION_FROM: &str = r#"
 FROM torrent_contents
 LEFT JOIN torrents ON torrent_contents.info_hash = torrents.info_hash
@@ -792,9 +824,9 @@ const TORRENT_SOURCES_BY_INFO_HASH_SQL: &str = r#"SELECT s.source AS source,
        s.import_id AS import_id,
        s.seeders::bigint AS source_seeders,
        s.leechers::bigint AS source_leechers,
-       floor(EXTRACT(EPOCH FROM s.published_at))::bigint AS source_published_at,
-       floor(EXTRACT(EPOCH FROM s.created_at))::bigint AS source_created_at,
-       floor(EXTRACT(EPOCH FROM s.updated_at))::bigint AS source_updated_at,
+       (EXTRACT(EPOCH FROM s.published_at) * 1000000)::bigint AS source_published_at,
+       (EXTRACT(EPOCH FROM s.created_at) * 1000000)::bigint AS source_created_at,
+       (EXTRACT(EPOCH FROM s.updated_at) * 1000000)::bigint AS source_updated_at,
        s.seen_count::bigint AS source_seen_count,
        torrent_sources.name AS source_name
 FROM torrents_torrent_sources s
@@ -824,10 +856,10 @@ const CANDIDATE_ASSOCIATION_PROJECTIONS: &str = r#",
                'import_id', s.import_id,
                'seeders', s.seeders::bigint,
                'leechers', s.leechers::bigint,
-               'published_at', floor(EXTRACT(EPOCH FROM s.published_at))::bigint,
+               'published_at', (EXTRACT(EPOCH FROM s.published_at) * 1000000)::bigint,
                'seen_count', s.seen_count::bigint,
-               'first_seen_at', floor(EXTRACT(EPOCH FROM s.created_at))::bigint,
-               'last_seen_at', floor(EXTRACT(EPOCH FROM s.updated_at))::bigint
+               'first_seen_at', (EXTRACT(EPOCH FROM s.created_at) * 1000000)::bigint,
+               'last_seen_at', (EXTRACT(EPOCH FROM s.updated_at) * 1000000)::bigint
            ) ORDER BY s.source)
            FROM torrents_torrent_sources s
            LEFT JOIN torrent_sources ON torrent_sources.key = s.source
@@ -1191,7 +1223,9 @@ fn file_extension_sql(
     format!("({single_file} OR {multi_file})")
 }
 
-const fn file_type_extensions(file_type: FileType) -> &'static [&'static str] {
+/// The extensions that make a file one of `file_type`, sorted.
+#[must_use]
+pub const fn file_type_extensions(file_type: FileType) -> &'static [&'static str] {
     match file_type {
         FileType::Archive => &["7z", "bz2", "gz", "iso", "rar", "tar", "zip"],
         FileType::Audio => &[
@@ -1306,10 +1340,33 @@ fn published_at_sql(
     ))
 }
 
-fn parse_time_frame(
-    time_frame: &str,
-    now: DateTime<Utc>,
-) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
+/// Checks a [`Criteria::PublishedAt`] before a search has it.
+///
+/// # Errors
+///
+/// If it can't be read, or ends before it starts.
+pub fn check_time_frame(time_frame: &str) -> Result<()> {
+    match parse_time_frame(time_frame, Utc::now())? {
+        Some((start, end)) if start > end => Err(invalid_published_at("it ends before it starts")),
+        _ => Ok(()),
+    }
+}
+
+type TimeFrame = (DateTime<Utc>, DateTime<Utc>);
+
+fn parse_time_frame(time_frame: &str, now: DateTime<Utc>) -> Result<Option<TimeFrame>> {
+    let frame = read_time_frame(time_frame, now)?;
+    // PostgreSQL cannot read the text of any other year.
+    let readable = |time: DateTime<Utc>| (1..=9999).contains(&time.year());
+    match frame {
+        Some((start, end)) if !readable(start) || !readable(end) => {
+            Err(invalid_published_at("its years are not from 1 to 9999"))
+        }
+        frame => Ok(frame),
+    }
+}
+
+fn read_time_frame(time_frame: &str, now: DateTime<Utc>) -> Result<Option<TimeFrame>> {
     let time_frame = time_frame.trim();
     if time_frame.is_empty() {
         return Ok(None);
@@ -1738,11 +1795,40 @@ mod tests {
     use super::*;
     use crate::criteria::{VideoCodec, VideoModifier, VideoSource};
     use crate::order::TorrentContentOrder;
+    use std::collections::HashMap;
 
     fn assert_query(params: TorznabSearchParams, sql: &str, binds: &[Bind]) {
         let query = build_query(&params).unwrap();
         assert_eq!(query.sql(), sql);
         assert_eq!(query.binds(), binds);
+    }
+
+    #[test]
+    fn a_result_without_its_torrent_is_an_error_and_counted() {
+        let row = OrderedRow {
+            id: "a".to_owned(),
+            info_hash: InfoHash::from_slice(&[1; 20]).unwrap(),
+            size: 1,
+            content_type: None,
+            published_at: UnixMicros(0),
+            files_count: None,
+            video_resolution: None,
+            video_3d: None,
+            video_codec: None,
+            release_group: None,
+            episodes: Episodes::default(),
+            query_string_rank: 0.0,
+        };
+        let assemble = |rows| {
+            let (sources, tags) = (HashMap::new(), HashMap::new());
+            assemble_items(rows, HashMap::new(), &sources, &tags)
+        };
+
+        assert!(assemble(Vec::new()).unwrap().is_empty());
+        assert_eq!(INCOMPLETE.get(), 0);
+        let error = assemble(vec![row]).unwrap_err();
+        assert!(matches!(error, SearchQueryError::Incomplete));
+        assert_eq!(INCOMPLETE.get(), 1);
     }
 
     fn content_ref(content_type: Option<ContentType>, source: &str, id: &str) -> ContentRef {
@@ -2047,7 +2133,7 @@ mod tests {
 
     #[test]
     fn candidate_hydration_is_one_bounded_statement() {
-        let membership = "SELECT torrent_contents.id AS id,\n       torrent_contents.info_hash AS info_hash,\n       torrent_contents.size AS size,\n       torrent_contents.content_type AS content_type,\n       floor(EXTRACT(EPOCH FROM torrent_contents.published_at))::bigint AS published_at,\n       torrent_contents.files_count::bigint AS files_count,\n       torrent_contents.video_resolution AS video_resolution,\n       torrent_contents.video_3d AS video_3d,\n       torrent_contents.video_codec AS video_codec,\n       torrent_contents.release_group AS release_group,\n       COALESCE(torrent_contents.episodes, '{}'::jsonb) AS episodes\nFROM torrent_contents\nWHERE torrent_contents.info_hash = $1\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC";
+        let membership = "SELECT torrent_contents.id AS id,\n       torrent_contents.info_hash AS info_hash,\n       torrent_contents.size AS size,\n       torrent_contents.content_type AS content_type,\n       (EXTRACT(EPOCH FROM torrent_contents.published_at) * 1000000)::bigint AS published_at,\n       torrent_contents.files_count::bigint AS files_count,\n       torrent_contents.video_resolution AS video_resolution,\n       torrent_contents.video_3d AS video_3d,\n       torrent_contents.video_codec AS video_codec,\n       torrent_contents.release_group AS release_group,\n       COALESCE(torrent_contents.episodes, '{}'::jsonb) AS episodes\nFROM torrent_contents\nWHERE torrent_contents.info_hash = $1\nORDER BY torrent_contents.published_at DESC, torrent_contents.id DESC";
         let sql = candidate_hydration_sql(
             membership,
             HydrateOptions {
@@ -2512,6 +2598,20 @@ mod tests {
             ),
             Err(SearchQueryError::InvalidParams(_))
         ));
+    }
+
+    #[test]
+    fn a_time_frame_that_postgresql_cannot_read_is_refused() {
+        for time_frame in ["2100y", "0000-12-31", "0000-12-31 to 2024-01-01"] {
+            let refused = parse_time_frame(time_frame, fixed_now());
+            assert!(
+                matches!(refused, Err(SearchQueryError::InvalidParams(_))),
+                "{time_frame}: {refused:?}"
+            );
+        }
+        for time_frame in ["300y", "0001-01-01 to 9999-12-31"] {
+            assert!(parse_time_frame(time_frame, fixed_now()).unwrap().is_some());
+        }
     }
 
     #[test]
