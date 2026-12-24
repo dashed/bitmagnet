@@ -7,9 +7,11 @@
     campaigns.py traces [DIR]    spock trace, on the runs that worker_pg recorded in SPOCK_TRACE_DIR
     campaigns.py drivers         spock test, which drives the real workers (needs POSTGRES_DSN)
     campaigns.py theorems        lake build, and the axioms of each theorem in bitmagnet-lean
+    campaigns.py proofs          the same for bitmagnet-proofs, whose theorems are about translated Rust
 
 Each compares the lines of its own kind. In CI, `start DIR` comes first and prints the variables
 that make a job keep in DIR what it ran. `verdict` comes last and compares the job's whole section.
+There, `drivers` leaves out what the list gives to another job.
 
     campaigns.py ignored         lists the tests that a plain `cargo test` leaves out
     campaigns.py everywhere DIR [BINARY...]
@@ -37,6 +39,7 @@ LIST = SPEC / "campaigns.txt"
 SPOCK = os.environ.get("SPOCK", "spock")
 EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
 LEAN = SPEC.parents[3] / "bitmagnet-lean"
+PROOFS = SPEC.parents[3] / "bitmagnet-proofs"
 LAKE = os.environ.get("LAKE", "lake")
 # `spock prove` starts it by this name.
 SOLVER = "z3"
@@ -48,6 +51,7 @@ TOOLS = {
     "driver": (SPOCK, "jq"),
     "chart": (EVERYSTATE,),
     "theorem": (LAKE,),
+    "proof": (LAKE,),
 }
 
 
@@ -152,7 +156,7 @@ def from_ephyra(text):
         yield f"generated {report['name']}", ended, details
 
 
-def from_lean(text):
+def from_lean(text, kind="theorem"):
     """A theorem ends with the axioms that its proof rests on."""
     for report in map(json.loads, text.splitlines()):
         ended = ", ".join(report["axioms"]) or "no axioms"
@@ -161,7 +165,17 @@ def from_lean(text):
             ended = f"error: rests on {', '.join(sorted(other))}"
         elif report["replaced"]:
             ended = "error: the program runs other code than the proofs are about"
-        yield f"{'theorem' if report['theorem'] else 'definition'} {report['name']}", ended, ""
+        yield f"{kind if report['theorem'] else 'definition'} {report['name']}", ended, ""
+
+
+def from_proofs(text):
+    """Each theorem of `Promises.lean` is a proof. Of the lemmas and the translation only what may
+    not be there, such as a function that Aeneas could name and not translate."""
+    for line in text.splitlines():
+        kind = "proof" if json.loads(line)["module"].endswith(".Promises") else "lemma"
+        for result in from_lean(line, kind):
+            if kind == "proof" or result[1].startswith("error"):
+                yield result
 
 
 def from_test_binary(name, text):
@@ -317,6 +331,9 @@ def drivers():
     yield from version(SPOCK)
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
     started = {Path(test["entry"]).name for test in tests}
+    others = expected("driver").keys() - expected("driver", job=this_job()).keys()
+    tests = [test for test in tests
+             if f"driver {Path(test['spec']).stem}::{test['name']}" not in others]
     broken = [f"no `test` block starts {script.name}"
               for script in sorted(SPEC.glob("drive-*.sh")) if script.name not in started]
 
@@ -335,15 +352,32 @@ def drivers():
         raise NoVerdict("; ".join(broken))
 
 
+def built(project, files):
+    """What Theorems.lean reports of a Lean project, after building it."""
+    # `--wfail`, because a proof with `sorry` in it is only a warning.
+    if subprocess.run([LAKE, "build", "--wfail"], cwd=project).returncode != 0:
+        raise NoVerdict("`lake build` failed")
+    modules = [".".join(file.relative_to(project).with_suffix("").parts) for file in files]
+    return run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules, cwd=project)
+
+
 def theorems():
     yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=LEAN).strip(), ""
-    # `--wfail`, because a proof with `sorry` in it is only a warning.
-    if subprocess.run([LAKE, "build", "--wfail"], cwd=LEAN).returncode != 0:
-        raise NoVerdict("`lake build` failed")
-    modules = [".".join(file.relative_to(LEAN).with_suffix("").parts)
-               for file in LEAN.glob("Bitmagnet/**/*.lean")]
-    report = run(LAKE, "env", "lean", "--run", "Theorems.lean", *modules, cwd=LEAN)
-    yield from sorted(from_lean(report))
+    yield from sorted(from_lean(built(LEAN, LEAN.glob("Bitmagnet/**/*.lean"))))
+
+
+def proofs():
+    os.environ.pop("CI", None)  # as in tools.sh there, or Lake compiles Aeneas's library again
+    yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=PROOFS).strip(), ""
+    files = []
+    for line in (PROOFS / "crates.txt").read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            _, folder = line.split()
+            files += (PROOFS / folder).glob("**/*.lean")
+            for name in ("Translated", "Spec", "Promises"):
+                if PROOFS / folder / f"{name}.lean" not in files:
+                    raise NoVerdict(f"{folder} has no {name}.lean")
+    yield from sorted(from_proofs(built(PROOFS, files)))
 
 
 # The list, and the comparison.
@@ -364,8 +398,16 @@ def sections(text):
     return jobs
 
 
-def expected(*kinds):
-    lines = [line for job in sections(LIST.read_text()).values() for line in job.items()]
+def this_job():
+    """The CI job that this runs in, if the list has it."""
+    job = os.environ.get("GITHUB_JOB")
+    return job if job in sections(LIST.read_text()) else None
+
+
+def expected(*kinds, job=None):
+    """The lines of these kinds, of one job or of all."""
+    lines = [line for name, listed in sections(LIST.read_text()).items() if job in (None, name)
+             for line in listed.items()]
     return {campaign: ended for campaign, ended in lines if campaign.split()[0] in kinds}
 
 
@@ -386,7 +428,7 @@ def compare(job, wanted, results, broken=()):
         elif ended != wanted[campaign]:
             other.append(f"WRONG END   {campaign}: `{ended}`, not `{wanted[campaign]}`")
         else:
-            good = campaign.startswith("theorem ") or re.match(
+            good = campaign.startswith(("theorem ", "proof ")) or re.match(
                 r"ok|matches|passed|proved|\d", ended)
             group = "Known limits" if "known_limit_" in campaign else (
                 "Holds" if good else "Refused, as it must be")
@@ -535,6 +577,7 @@ KINDS = {
     "traces": (traces, "trace"),
     "drivers": (drivers, "driver"),
     "theorems": (theorems, "theorem"),
+    "proofs": (proofs, "proof"),
 }
 
 
@@ -558,10 +601,12 @@ def main():
             with open(Path(kept) / f"{command}.json", "x") as file:
                 json.dump({"results": results, "broken": broken}, file)
         tools = [name for name, *_ in results if name.startswith("tool ")]
-        wanted = expected(*kinds) | {name: ended for name, ended in expected("tool").items()
-                                   if name in tools}
-        job = next(job for job, lines in sections(LIST.read_text()).items()
-                   if any(line.startswith(f"{kinds[0]} ") for line in lines))
+        # Only drivers are in more than one job. The other kinds run whole, wherever they do.
+        job = this_job() if "driver" in kinds else None
+        wanted = expected(*kinds, job=job) | {
+            name: ended for name, ended in expected("tool").items() if name in tools}
+        job = job or next(job for job, lines in sections(LIST.read_text()).items()
+                          if any(line.startswith(f"{kinds[0]} ") for line in lines))
         return compare(job, wanted, results, broken)
     else:
         sys.exit(__doc__)

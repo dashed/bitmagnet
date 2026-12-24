@@ -2,13 +2,16 @@
 
 use bitmagnet_proto::v1::SortBy;
 
+use crate::answer::PathAnswer;
 use crate::filters::{FileRowSort, FileRowsResult, Filters, PathGroup};
-use crate::pg::{empty_result, QueryOptions, SearchResult};
+use crate::pg::{QueryOptions, SearchResult};
 
 /// Search-serving surface consumed by Lane G's GraphQL resolvers.
 ///
-/// A method returning `served == false` instructs the resolver to fall back to
-/// the plain PostgreSQL search path.
+/// A method that declines, or returns `served == false`, instructs the resolver to
+/// fall back to the plain PostgreSQL search path. An error does not:
+/// [`Error::Busy`](crate::Error::Busy) and [`Error::TimedOut`](crate::Error::TimedOut)
+/// say that there is no room for a second search either.
 #[async_trait::async_trait]
 pub trait SearchServe: Send + Sync {
     /// Routes a path search through L3 candidates to an exact refined page.
@@ -19,7 +22,7 @@ pub trait SearchServe: Send + Sync {
         limit: u32,
         offset: u32,
         sorts: Vec<SortBy>,
-    ) -> crate::Result<(SearchResult, bool)>;
+    ) -> crate::Result<PathAnswer<SearchResult>>;
 
     /// Collapses exact-refined L3 candidate matches by path.
     async fn collapse_paths(
@@ -84,8 +87,8 @@ impl SearchServe for Disabled {
         _limit: u32,
         _offset: u32,
         _sorts: Vec<SortBy>,
-    ) -> crate::Result<(SearchResult, bool)> {
-        Ok((empty_result(), false))
+    ) -> crate::Result<PathAnswer<SearchResult>> {
+        Ok(PathAnswer::Unsuited)
     }
 
     async fn collapse_paths(
@@ -152,7 +155,7 @@ mod tests {
     async fn disabled_declines_every_route_and_gate() {
         let disabled = Disabled;
 
-        let (torrent_result, torrent_served) = disabled
+        let torrents = disabled
             .torrent_content(
                 Filters::default(),
                 QueryOptions::default(),
@@ -162,8 +165,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!torrent_served);
-        assert!(torrent_result.items.is_empty());
+        assert_eq!(torrents, PathAnswer::Unsuited);
 
         let (paths, collapse_served) = disabled
             .collapse_paths(

@@ -1,0 +1,1281 @@
+// How one torrent search is answered: by the path index, by PostgreSQL, or not at all.
+//
+// The path index finds torrents by their files, and may be behind PostgreSQL. It is a service of
+// its own. A health check asks it at intervals, and a search trusts it as the last check said. It
+// only names candidates: the search then reads their file counts and their rows from PostgreSQL,
+// and only a few searches may read rows at once. When the index doesn't answer, PostgreSQL searches
+// instead. Its text of a torrent has the name, and the files only up to a size limit, so it can
+// miss what the index finds. The answer therefore says that it is a replacement, and why.
+//
+// The models `bug_*_as_before` are what the Rust code did before (json-api.md).
+
+type Request;
+
+// Time is counted in units. A search ends BUDGET after it began, and its part with the index ROUTE
+// after it began, so that PostgreSQL always has BUDGET - ROUTE left.
+const BUDGET: Nat;
+const ROUTE: Nat;
+// How long a search waits for its turn to read rows, inside ROUTE. With 0 it doesn't wait.
+const TURN: Nat;
+// A health check gives up after this time.
+const CHECK: Nat;
+// How many searches may read rows at once.
+const SLOTS: Nat;
+const FAULTS: Nat;
+// The index can be behind PostgreSQL.
+const FALLS_BEHIND: Bool;
+// What people search for, and whether the index can answer it. It knows one order, and no short
+// words.
+const QUERIES: Set<Query>;
+const SUITS: Set<Bool>;
+const BUG: Bug;
+
+type Bug =
+    | NoBug
+    | OverloadIsEmpty
+    | LateRowsAreEmpty
+    | LateIndexIsEmpty
+    | FailureIsEmpty
+    | DatabaseHasNoLimit
+    | AlwaysFallsBack
+    | AlwaysRefuses
+    | NeverTrustsAgain
+    | LateReplyAnswers
+    | AsksAgain
+    | HidesTheFallback
+    | HidesLostFacets
+
+type Query =
+// Both backends find it.
+    | Known
+    // The index misses it while it is behind.
+    | New
+    // Only the index finds it: the match is in a path that PostgreSQL's text doesn't have.
+    | InFiles
+    | Nothing
+
+type Condition =
+    | Up
+    | Behind
+    | Stalled
+    | Broken
+
+// Why PostgreSQL searched in place of the index.
+type Reason =
+// The last health check says so.
+    | IndexUnavailable
+    | IndexBehind
+    // The index was asked, and failed, or its part of the search took too long.
+    | IndexFailed
+    | IndexTimedOut
+    // PostgreSQL failed while it read the candidates.
+    | CandidatesUnreadable
+
+type Trust =
+    | Trusted
+    | NotTrusted(Reason)
+
+// What an answer can lack.
+type Part =
+    | Torrents
+    | Facets
+
+type Answer =
+// `some` says that there are torrents in it.
+    | FromIndex { some: Bool, missing: Set<Part> }
+    | FromPostgreSql { some: Bool, fallback: Option<Reason> }
+    // The rest are errors.
+    | Busy
+    | TimedOut
+    | Unavailable
+
+type Phase =
+    | Idle
+    | AskingIndex
+    // It has candidates, and reads their file counts from PostgreSQL,
+    | Counting
+    // waits for its turn,
+    | Waiting { left: 1..=TURN }
+    // reads their rows (`some` says that some have come),
+    | Reading { some: Bool }
+    // and counts them by facet.
+    | CountingFacets
+    // PostgreSQL searches.
+    | Searching
+    | Answered(Answer)
+
+struct Search {
+    query: Query,
+    suits: Bool,
+    phase: Phase,
+    // Why the index did not answer, once that is known.
+    fallback: Option<Reason>,
+    age: 0..=BUDGET,
+    // How often it asked the index, and how often it made PostgreSQL search.
+    index_calls: 0..=2,
+    database_calls: 0..=2,
+}
+
+impl Search {
+    fn to(self, phase: Phase) -> Search {
+        Search {
+            ..self,
+            phase,
+        }
+    }
+
+    fn asks_index(self) -> Search {
+        Search {
+            ..self,
+            phase: AskingIndex,
+            index_calls: self.index_calls + 1,
+        }
+    }
+
+    fn asks_database(self, fallback: Option<Reason>) -> Search {
+        Search {
+            ..self,
+            phase: Searching,
+            fallback,
+            database_calls: self.database_calls + 1,
+        }
+    }
+
+    fn is_open(self) -> Bool {
+        match self.phase {
+            Idle => false,
+            Answered(_) => false,
+            _ => true,
+        }
+    }
+
+    fn is_reading(self) -> Bool {
+        match self.phase {
+            Reading { .. } => true,
+            CountingFacets => true,
+            _ => false,
+        }
+    }
+
+    fn is_waiting(self) -> Bool {
+        match self.phase {
+            Waiting { .. } => true,
+            _ => false,
+        }
+    }
+
+    // Time is up when the next unit has passed.
+    fn is_due(self) -> Bool {
+        match self.phase {
+            Idle => false,
+            Answered(_) => false,
+            Searching => self.age + 1 >= BUDGET,
+            Waiting { left } => left == 1 || self.age + 1 >= ROUTE,
+            _ => self.age + 1 >= ROUTE,
+        }
+    }
+
+    // Its rows are there, and its facets are not.
+    fn without_facets(self, missing: Set<Part>) -> Search {
+        self.to(
+            Answered(FromIndex {
+                some: true,
+                missing: if BUG == HidesLostFacets { missing - {Facets} } else { missing },
+            })
+        )
+    }
+
+    // What becomes of a search whose time is up. One that waits can get its turn at the last
+    // moment.
+    fn too_late(self, gets_turn: Bool) -> Search {
+        let empty = Answered(FromIndex { some: false, missing: {} });
+        match self.phase {
+            Waiting { .. } => self.to(
+                if gets_turn && self.age + 1 >= ROUTE {
+                    Answered(TimedOut)
+                } else if gets_turn {
+                    Reading { some: false }
+                } else if BUG == OverloadIsEmpty {
+                    empty
+                } else {
+                    Answered(Busy)
+                }
+            ),
+            Reading { some } => if some {
+                self.without_facets({Torrents, Facets})
+            } else if BUG == LateRowsAreEmpty {
+                self.to(empty)
+            } else {
+                self.to(Answered(TimedOut))
+            },
+            CountingFacets => self.without_facets({Facets}),
+            Searching => self.to(
+                if BUG == DatabaseHasNoLimit { Searching } else { Answered(TimedOut) }
+            ),
+            AskingIndex if BUG == LateIndexIsEmpty => self.to(empty),
+            _ => self.asks_database(Some(IndexTimedOut)),
+        }
+    }
+
+    fn older(self) -> Search {
+        let ages = self.is_open() && self.age < BUDGET;
+        Search {
+            ..self,
+            age: if ages { self.age + 1 } else { self.age },
+            phase:
+                match self.phase {
+                    Waiting { left } => if left > 1 {
+                        Waiting { left: left - 1 }
+                    } else {
+                        self.phase
+                    },
+                    _ => self.phase,
+                },
+        }
+    }
+}
+
+struct State {
+    // Facts: what the world does.
+    index: Condition,
+    database: Condition,
+    faults: 0..=FAULTS,
+    // What the last health check said, and the age of the one that runs.
+    trust: Trust,
+    check: Option<0..=CHECK>,
+    searches: Map<Request, Search>,
+    // Index calls that were given up, and may still be answered.
+    abandoned: Set<Request>,
+    // A backend said that nothing matches.
+    #said_nothing: Set<Request>,
+    // What a refusal needs: a failure, no time left, or no turn.
+    #reason: Set<Request>,
+    // Its facets failed, or came too late.
+    #lost_facets: Set<Request>,
+}
+
+impl State {
+    fn no_search() -> Search {
+        Search {
+            query: Known,
+            suits: true,
+            phase: Idle,
+            fallback: None,
+            age: 0,
+            index_calls: 0,
+            database_calls: 0,
+        }
+    }
+
+    action init() -> State {
+        let trust = one_of({Trusted, NotTrusted(IndexUnavailable)});
+        State::begin(trust)
+    }
+
+    action init_trusted() -> State {
+        State::begin(Trusted)
+    }
+
+    fn begin(trust: Trust) -> State {
+        State {
+            index: Up,
+            database: Up,
+            faults: 0,
+            trust,
+            check: None,
+            searches: {r -> State::no_search() for r: Request},
+            abandoned: {},
+            #said_nothing: {},
+            #reason: {},
+            #lost_facets: {},
+        }
+    }
+
+    // --- The world
+
+    action index_becomes(self, condition: Condition) -> State {
+        require condition != self.index;
+        require condition == Up || self.faults < FAULTS;
+        require condition != Behind || FALLS_BEHIND;
+        Self {
+            ..self,
+            index: condition,
+            faults: if condition == Up { self.faults } else { self.faults + 1 },
+        }
+    }
+
+    action database_becomes(self, condition: Condition) -> State {
+        require condition != self.database && condition != Behind;
+        require condition == Up || self.faults < FAULTS;
+        Self {
+            ..self,
+            database: condition,
+            faults: if condition == Up { self.faults } else { self.faults + 1 },
+        }
+    }
+
+    // --- The health check
+
+    action check_starts(self) -> State {
+        require self.check == None;
+        Self {
+            ..self,
+            check: Some(0),
+        }
+    }
+
+    // An index that is behind says so.
+    action check_ends(self) -> State {
+        require self.check != None && self.index != Stalled;
+        let trust = match self.index {
+            Up => if BUG == NeverTrustsAgain { self.trust } else { Trusted },
+            Behind => NotTrusted(IndexBehind),
+            _ => NotTrusted(IndexUnavailable),
+        };
+        Self {
+            ..self,
+            check: None,
+            trust,
+        }
+    }
+
+    // --- A search
+
+    fn phase(self, r: Request) -> Phase {
+        self.searches[r].phase
+    }
+
+    fn is_open(self, r: Request) -> Bool {
+        self.searches[r].is_open()
+    }
+
+    fn is_reading(self, r: Request) -> Bool {
+        self.searches[r].is_reading()
+    }
+
+    fn free_slots(self) -> Int {
+        SLOTS - {r for r: Request if self.is_reading(r)}.len()
+    }
+
+    // The search `r` goes on as `search`. If it gives its turn back, one that waits gets it.
+    fn with(self, r: Request, search: Search) -> Map<Request, Search> {
+        let gives_back = self.is_reading(r) && !search.is_reading();
+        let waiting = {w for w: Request if self.searches[w].is_waiting() && w != r};
+        let changed = self.searches.update(r, search);
+        if gives_back && waiting != {} {
+            let w = choose w in waiting {
+                true
+            };
+            changed.update(w, changed[w].to(Reading { some: false }))
+        } else {
+            changed
+        }
+    }
+
+    fn to(self, r: Request, phase: Phase) -> Map<Request, Search> {
+        self.with(r, self.searches[r].to(phase))
+    }
+
+    fn to_database(self, r: Request, reason: Option<Reason>) -> Map<Request, Search> {
+        self.with(r, self.searches[r].asks_database(reason))
+    }
+
+    action start(self, r: Request, query: Query, suits: Bool) -> State {
+        require self.phase(r) == Idle;
+        let search = Search {
+            ..State::no_search(),
+            query,
+            suits,
+        };
+        let started = if BUG == AlwaysRefuses {
+            search.to(Answered(Unavailable))
+        } else if !suits {
+            search.asks_database(None)
+        } else if BUG == AlwaysFallsBack {
+            search.asks_database(Some(IndexUnavailable))
+        } else {
+            match self.trust {
+                Trusted => search.asks_index(),
+                NotTrusted(reason) => search.asks_database(Some(reason)),
+            }
+        };
+        Self {
+            ..self,
+            searches: self.with(r, started),
+            #said_nothing: self.#said_nothing - {r},
+            #reason: self.#reason - {r},
+            #lost_facets: self.#lost_facets - {r},
+        }
+    }
+
+    action index_replies(self, r: Request) -> State {
+        require self.phase(r) == AskingIndex;
+        require self.index == Up || self.index == Behind;
+        let query = self.searches[r].query;
+        let finds = query in {Known, InFiles} || (query == New && self.index == Up);
+        Self {
+            ..self,
+            searches:
+                if finds {
+                    self.to(r, Counting)
+                } else {
+                    match self.trust {
+                        Trusted => self.to(r, Answered(FromIndex { some: false, missing: {} })),
+                        // A check has said so since.
+                        NotTrusted(reason) => self.to_database(r, Some(reason)),
+                    }
+                },
+            #said_nothing: if finds { self.#said_nothing } else { self.#said_nothing | {r} },
+        }
+    }
+
+    action index_fails(self, r: Request) -> State {
+        require self.phase(r) == AskingIndex && self.index == Broken;
+        Self {
+            ..self,
+            searches:
+                if BUG == FailureIsEmpty {
+                    self.to(r, Answered(FromIndex { some: false, missing: {} }))
+                } else {
+                    self.to_database(r, Some(IndexFailed))
+                },
+        }
+    }
+
+    // The answer to a call that was given up changes nothing.
+    action late_reply(self, r: Request) -> State {
+        require r in self.abandoned && self.index != Stalled;
+        Self {
+            ..self,
+            abandoned: self.abandoned - {r},
+            searches:
+                if BUG == LateReplyAnswers && self.phase(r) != Idle {
+                    self.to(r, Answered(FromIndex { some: true, missing: {} }))
+                } else {
+                    self.searches
+                },
+        }
+    }
+
+    action counts_arrive(self, r: Request) -> State {
+        require self.phase(r) == Counting && self.database == Up;
+        let next = if self.free_slots() > 0 {
+            Reading { some: false }
+        } else if TURN > 0 {
+            Waiting { left: TURN }
+        } else {
+            Answered(Busy)
+        };
+        Self {
+            ..self,
+            searches: self.to(r, next),
+            #reason: if self.free_slots() > 0 { self.#reason } else { self.#reason | {r} },
+        }
+    }
+
+    // Some rows, and more to come.
+    action some_rows_arrive(self, r: Request) -> State {
+        require self.phase(r) == Reading { some: false } && self.database == Up;
+        Self {
+            ..self,
+            searches: self.to(r, Reading { some: true }),
+        }
+    }
+
+    action all_rows_arrive(self, r: Request) -> State {
+        require let Reading { .. } = self.phase(r);
+        require self.database == Up;
+        Self {
+            ..self,
+            searches: self.to(r, CountingFacets),
+        }
+    }
+
+    action facets_arrive(self, r: Request) -> State {
+        require self.phase(r) == CountingFacets && self.database == Up;
+        Self {
+            ..self,
+            searches: self.to(r, Answered(FromIndex { some: true, missing: {} })),
+        }
+    }
+
+    // The torrents are still worth an answer.
+    action facets_fail(self, r: Request) -> State {
+        require self.phase(r) == CountingFacets && self.database == Broken;
+        Self {
+            ..self,
+            searches: self.with(r, self.searches[r].without_facets({Facets})),
+            #lost_facets: self.#lost_facets | {r},
+        }
+    }
+
+    // PostgreSQL fails while it helps the index. It gets one more chance, with the whole search.
+    action rows_fail(self, r: Request) -> State {
+        require self.database == Broken;
+        require match self.phase(r) {
+            Counting => true,
+            Reading { .. } => true,
+            _ => false,
+        };
+        Self {
+            ..self,
+            searches: self.to_database(r, Some(CandidatesUnreadable)),
+        }
+    }
+
+    action database_replies(self, r: Request) -> State {
+        require self.phase(r) == Searching && self.database == Up;
+        let finds = self.searches[r].query in {Known, New};
+        let answer = FromPostgreSql {
+            some: finds,
+            fallback: if BUG == HidesTheFallback { None } else { self.searches[r].fallback },
+        };
+        Self {
+            ..self,
+            searches: self.to(r, Answered(answer)),
+            #said_nothing: if finds { self.#said_nothing } else { self.#said_nothing | {r} },
+        }
+    }
+
+    action database_fails(self, r: Request) -> State {
+        require self.phase(r) == Searching && self.database == Broken;
+        Self {
+            ..self,
+            searches:
+                if BUG == AsksAgain && self.trust == Trusted {
+                    self.with(r, self.searches[r].asks_index())
+                } else {
+                    self.to(r, Answered(Unavailable))
+                },
+            #reason: self.#reason | {r},
+        }
+    }
+
+    // The client goes away. Nothing more is done for it.
+    action leave(self, r: Request) -> State {
+        require self.is_open(r);
+        Self {
+            ..self,
+            searches: self.with(r, State::no_search()),
+            abandoned:
+                if self.phase(r) == AskingIndex { self.abandoned | {r} } else { self.abandoned },
+        }
+    }
+
+    // The client has read its answer.
+    action read(self, r: Request) -> State {
+        require let Answered(_) = self.phase(r);
+        Self {
+            ..self,
+            searches: self.with(r, State::no_search()),
+        }
+    }
+
+    // --- Time
+
+    action pass_time(self) -> State {
+        require self.check != None
+        || exists r: Request {
+            self.is_open(r)
+        };
+        let due = {r for r: Request if self.searches[r].is_due()};
+        let gives_back = exists r in due {
+            self.is_reading(r)
+        };
+        // The one that gives its turn back, and the one whose wait ends, can do so in any order.
+        let gets_turn = one_of({t for t in {false, true} if t ==> gives_back});
+        let check_is_over = self.check == Some(CHECK - 1);
+        Self {
+            ..self,
+            trust: if check_is_over { NotTrusted(IndexUnavailable) } else { self.trust },
+            check:
+                match self.check {
+                    Some(age) => if check_is_over { None } else { Some(age + 1) },
+                    None => None,
+                },
+            searches:
+                {
+                    r -> if r in due {
+                        self.searches[r].too_late(gets_turn).older()
+                    } else if self.searches[r].is_waiting() && gives_back {
+                        self.searches[r].older().to(Reading { some: false })
+                    } else {
+                        self.searches[r].older()
+                    } for r: Request
+                },
+            abandoned: self.abandoned | {r for r in due if self.phase(r) == AskingIndex},
+            #reason: self.#reason | due,
+            #lost_facets: self.#lost_facets | {r for r in due if self.is_reading(r)},
+        }
+    }
+
+    // What a backend's answer, or its failure, does.
+    action answer(self, r: Request) -> State {
+        any {
+            self.index_replies(r),
+            self.index_fails(r),
+            self.late_reply(r),
+            self.counts_arrive(r),
+            self.some_rows_arrive(r),
+            self.all_rows_arrive(r),
+            self.facets_arrive(r),
+            self.facets_fail(r),
+            self.rows_fail(r),
+            self.database_replies(r),
+            self.database_fails(r),
+        }
+    }
+
+    action serve(self, r: Request) -> State {
+        any {
+            any query in QUERIES,
+            suits in SUITS {
+                self.start(r, query, suits)
+            },
+            self.answer(r),
+            self.leave(r),
+            self.read(r),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any condition in {Up, Behind, Stalled, Broken} {
+                self.index_becomes(condition),
+                self.database_becomes(condition),
+            },
+            self.check_starts(),
+            self.check_ends(),
+            any r: Request {
+                self.serve(r)
+            },
+            self.pass_time(),
+        }
+    }
+
+    // The same world, but more searches get as far as their facets when each step is picked at
+    // random: a fault strikes only a backend that has a question, and nobody leaves and no time
+    // passes while a search reads its candidates.
+    action next_that_goes_far(self) -> State {
+        any {
+            self.index_becomes(Up),
+            self.database_becomes(Up),
+            any condition in {Behind, Broken} {
+                self.index_is_struck(condition)
+            },
+            self.database_is_struck(),
+            self.check_starts(),
+            self.check_ends(),
+            any r: Request {
+                any query in QUERIES,
+                suits in SUITS {
+                    self.start(r, query, suits)
+                },
+                self.answer(r),
+                self.leave_early(r),
+                self.read(r),
+            },
+            self.pass_time_early(),
+        }
+    }
+
+    // Two searches that get in each other's way, and nothing else.
+    action next_that_takes_turns(self) -> State {
+        any {
+            any r: Request {
+                self.serve(r)
+            },
+            self.pass_time(),
+        }
+    }
+
+    fn reads_candidates(self, r: Request) -> Bool {
+        self.is_reading(r) || self.phase(r) == Counting
+    }
+
+    action index_is_struck(self, condition: Condition) -> State {
+        require self.check != None
+        || exists r: Request {
+            self.phase(r) == AskingIndex
+        };
+        self.index_becomes(condition)
+    }
+
+    action database_is_struck(self) -> State {
+        require exists r: Request {
+            self.reads_candidates(r) || self.phase(r) == Searching
+        };
+        self.database_becomes(Broken)
+    }
+
+    action leave_early(self, r: Request) -> State {
+        require !self.reads_candidates(r);
+        self.leave(r)
+    }
+
+    action pass_time_early(self) -> State {
+        require all r: Request {
+            !self.reads_candidates(r)
+        };
+        self.pass_time()
+    }
+
+    // The same world, but a backend that doesn't stall answers before time passes, and people go
+    // on searching for something that is there.
+    action next_when_quick(self) -> State {
+        any {
+            any condition in {Up, Behind, Stalled, Broken} {
+                self.index_becomes(condition),
+                self.database_becomes(condition),
+            },
+            self.recover(),
+        }
+    }
+
+    action recover(self) -> State {
+        any {
+            self.check_starts(),
+            self.check_ends(),
+            any r: Request { self.start(r, Known, true), self.answer(r), self.read(r), },
+            self.wait_for_a_stalled_backend(),
+        }
+    }
+
+    action wait_for_a_stalled_backend(self) -> State {
+        require self.index == Stalled || self.database == Stalled;
+        self.pass_time()
+    }
+
+    // --- The rules
+
+    // Exactly one answer: once given, it stays until the client has read it.
+    fn an_answer_stays(self, next: State) -> Bool {
+        all r: Request {
+            match self.searches[r].phase {
+                Answered(answer) => next.searches[r].phase == Answered(answer)
+                || next.searches[r].phase == Idle,
+                _ => true,
+            }
+        }
+    }
+
+    fn each_backend_searches_once(self) -> Bool {
+        all r: Request {
+            self.searches[r].index_calls <= 1 && self.searches[r].database_calls <= 1
+        }
+    }
+
+    fn a_search_ends_in_time(self) -> Bool {
+        all r: Request {
+            self.is_open(r) ==> self.searches[r].age < BUDGET
+        }
+    }
+
+    fn few_read_rows(self) -> Bool {
+        self.free_slots() >= 0
+    }
+
+    fn an_error_is_never_empty(self) -> Bool {
+        all r: Request {
+            match self.searches[r].phase {
+                Answered(FromIndex { some: false,.. }) => r in self.#said_nothing,
+                Answered(FromPostgreSql { some: false,.. }) => r in self.#said_nothing,
+                _ => true,
+            }
+        }
+    }
+
+    // PostgreSQL's answer says whether it stands in for one of the index.
+    fn a_replacement_says_so(self) -> Bool {
+        all r: Request {
+            match self.searches[r].phase {
+                Answered(FromPostgreSql { fallback,.. }) => (fallback != None) == self.searches[
+                    r
+                ].suits,
+                _ => true,
+            }
+        }
+    }
+
+    fn what_is_missing_is_said(self) -> Bool {
+        all r: Request {
+            match self.searches[r].phase {
+                Answered(FromIndex { missing,.. }) => (Facets in missing) == (
+                    r in self.#lost_facets
+                ),
+                _ => true,
+            }
+        }
+    }
+
+    fn a_refusal_has_a_reason(self) -> Bool {
+        all r: Request {
+            match self.searches[r].phase {
+                Answered(Busy) => r in self.#reason,
+                Answered(TimedOut) => r in self.#reason,
+                Answered(Unavailable) => r in self.#reason,
+                _ => true,
+            }
+        }
+    }
+
+    // Stronger than `an_error_is_never_empty`: nobody can find it, or the answer says that the index
+    // was not asked. It needs an index that is never behind.
+    fn an_empty_answer_is_true(self) -> Bool {
+        all r: Request {
+            match self.searches[r].phase {
+                Answered(FromIndex { some: false,.. }) => self.searches[r].query == Nothing,
+                Answered(FromPostgreSql { some: false, fallback: None }) => self.searches[
+                    r
+                ].query == Nothing
+                || !self.searches[r].suits,
+                _ => true,
+            }
+        }
+    }
+
+    // Two searches for the same: say, for a page and for the next one.
+    fn all_pages_come_from_one_backend(self) -> Bool {
+        all r: Request,
+        q: Request {
+            match self.searches[r].phase {
+                Answered(FromIndex { .. }) => match self.searches[q].phase {
+                    Answered(FromPostgreSql { .. }) => false,
+                    _ => true,
+                },
+                _ => true,
+            }
+        }
+    }
+
+    // Even when no backend ever answers.
+    fn every_search_ends() -> Temporal {
+        all r: Request {
+            leads_to(fn(s: State) { s.is_open(r) }, fn(s: State) { !s.is_open(r) })
+        }
+    }
+
+    // The faults end, and then the index answers again and again.
+    fn a_recovered_index_answers() -> Temporal {
+        always(
+            eventually(
+                fn(s: State) {
+                    exists r: Request {
+                        s.searches[r].phase == Answered(FromIndex { some: true, missing: {} })
+                    }
+                }
+            )
+        )
+    }
+}
+
+model two_searches {
+    type Request = {a, b};
+    const BUDGET = 4;
+    const ROUTE = 3;
+    const TURN = 2;
+    const CHECK = 2;
+    const SLOTS = 1;
+    const FAULTS = 1;
+    const FALLS_BEHIND = false;
+    const QUERIES = {Known};
+    const SUITS = {true};
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::each_backend_searches_once,
+        State::a_search_ends_in_time,
+        State::few_read_rows,
+        State::an_error_is_never_empty,
+        State::a_refusal_has_a_reason,
+        State::a_replacement_says_so,
+        State::what_is_missing_is_said,
+    ];
+    step_properties = [State::an_answer_stays];
+    deadlock = false;
+}
+
+model a_search_that_does_not_wait {
+    ..two_searches;
+    const TURN = 0;
+}
+
+model one_search {
+    ..two_searches;
+    type Request = {a};
+    const BUDGET = 5;
+    const ROUTE = 3;
+    const FAULTS = 3;
+    const FALLS_BEHIND = true;
+    const QUERIES = {Known, New, InFiles, Nothing};
+    const SUITS = {false, true};
+}
+
+// Only time is sure to pass.
+model a_search_always_ends {
+    ..one_search;
+    invariants = [];
+    step_properties = [];
+    properties = [State::every_search_ends];
+    fairness = [weakly_fair(fn(s: State) { s.pass_time() })];
+}
+
+model a_recovered_index_is_used {
+    ..a_search_always_ends;
+    next = State::next_when_quick;
+    properties = [State::a_recovered_index_answers];
+    fairness = [
+        weakly_fair(fn(s: State) { s.index_becomes(Up) }),
+        weakly_fair(fn(s: State) { s.database_becomes(Up) }),
+        weakly_fair(fn(s: State) { s.check_starts() }),
+        weakly_fair(fn(s: State) { s.check_ends() }),
+        weakly_fair(fn(s: State) { s.wait_for_a_stalled_backend() }),
+        all r: Request {
+            weakly_fair(fn(s: State) { s.start(r, Known, true) })
+        },
+        all r: Request {
+            weakly_fair(fn(s: State) { s.answer(r) })
+        },
+        all r: Request {
+            weakly_fair(fn(s: State) { s.read(r) })
+        },
+    ];
+}
+
+model an_index_that_keeps_up_never_misses {
+    ..one_search;
+    const FALLS_BEHIND = false;
+    invariants = [State::an_empty_answer_is_true];
+    step_properties = [];
+}
+
+// What drive-search.sh compares with the real search.
+model driven_one {
+    ..one_search;
+    const FAULTS = 12;
+    next = State::next_that_goes_far;
+}
+
+model driven_two {
+    ..two_searches;
+    init = State::init_trusted;
+    next = State::next_that_takes_turns;
+}
+
+model driven_two_that_do_not_wait {
+    ..driven_two;
+    const TURN = 0;
+}
+
+// Until the next health check, a search trusts an index that has fallen behind.
+model known_limit_behind_until_the_next_check {
+    ..an_index_that_keeps_up_never_misses;
+    const FALLS_BEHIND = true;
+    expect = invariant(State::an_empty_answer_is_true);
+}
+
+// The two backends find other torrents, and in another order. So a torrent can be on two pages, or on
+// none. The answer says which backend it comes from, and a client has to start again if that changes.
+model known_limit_the_next_page_comes_from_the_other_backend {
+    ..two_searches;
+    invariants = [State::all_pages_come_from_one_backend];
+    step_properties = [];
+    expect = invariant(State::all_pages_come_from_one_backend);
+}
+
+// The path index's part of the search used to answer these with an empty page and no error.
+model bug_overload_is_empty_as_before {
+    ..two_searches;
+    const BUG = OverloadIsEmpty;
+    invariants = [State::an_error_is_never_empty];
+    step_properties = [];
+    expect = invariant(State::an_error_is_never_empty);
+}
+
+model bug_late_rows_are_empty_as_before {
+    ..bug_overload_is_empty_as_before;
+    type Request = {a};
+    const BUG = LateRowsAreEmpty;
+}
+
+// PostgreSQL could search for as long as it liked.
+model bug_no_limit_for_postgresql_as_before {
+    ..bug_late_rows_are_empty_as_before;
+    const BUG = DatabaseHasNoLimit;
+    invariants = [State::a_search_ends_in_time];
+    expect = invariant(State::a_search_ends_in_time);
+}
+
+model bug_a_timeout_is_empty {
+    ..bug_late_rows_are_empty_as_before;
+    const BUG = LateIndexIsEmpty;
+}
+
+model bug_a_failure_is_empty {
+    ..bug_late_rows_are_empty_as_before;
+    const BUG = FailureIsEmpty;
+}
+
+model bug_always_refuses {
+    ..bug_late_rows_are_empty_as_before;
+    const BUG = AlwaysRefuses;
+    invariants = [State::a_refusal_has_a_reason];
+    expect = invariant(State::a_refusal_has_a_reason);
+}
+
+model bug_asks_again {
+    ..bug_late_rows_are_empty_as_before;
+    const BUG = AsksAgain;
+    invariants = [State::each_backend_searches_once];
+    expect = invariant(State::each_backend_searches_once);
+}
+
+model bug_a_late_reply_answers {
+    ..bug_late_rows_are_empty_as_before;
+    const BUG = LateReplyAnswers;
+    invariants = [];
+    step_properties = [State::an_answer_stays];
+    expect = step_property(State::an_answer_stays);
+}
+
+model bug_always_falls_back {
+    ..a_recovered_index_is_used;
+    const BUG = AlwaysFallsBack;
+    expect = property(State::a_recovered_index_answers);
+}
+
+model bug_never_trusts_again {
+    ..bug_always_falls_back;
+    const BUG = NeverTrustsAgain;
+}
+
+model bug_hides_the_fallback {
+    ..an_index_that_keeps_up_never_misses;
+    const BUG = HidesTheFallback;
+    expect = invariant(State::an_empty_answer_is_true);
+}
+
+model bug_hides_lost_facets {
+    ..bug_late_rows_are_empty_as_before;
+    const BUG = HidesLostFacets;
+    invariants = [State::what_is_missing_is_said];
+    expect = invariant(State::what_is_missing_is_said);
+}
+
+// The real search against the model, with PostgreSQL: drive-search.sh. Spock picks what happens,
+// and the driver reads from the network which backend has a question, and compares the answer.
+test one_search_at_a_time {
+    model = driven_one;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-search.sh";
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false"
+    ];
+    seeds = 40;
+    steps = 80;
+    strategy = random;
+    // This model leaves out steps that the driver can take.
+    disabled_every = 0;
+}
+
+// Only one of them may read rows at a time. Its model has no faults, so some actions are missing.
+test two_searches_at_once {
+    ..one_search_at_a_time;
+    model = driven_two;
+    coverage = partial;
+    args = [
+        "requests=a,b",
+        "budget=4",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=0",
+        "falls_behind=false",
+        "begins_trusted=true"
+    ];
+    steps = 60;
+    disabled_every = 10;
+}
+
+test two_searches_that_do_not_wait {
+    ..two_searches_at_once;
+    model = driven_two_that_do_not_wait;
+    args = [
+        "requests=a,b",
+        "budget=4",
+        "route=3",
+        "turn=0",
+        "check=2",
+        "slots=1",
+        "faults=0",
+        "falls_behind=false",
+        "begins_trusted=true"
+    ];
+    steps = 40;
+}
+
+// The Rust code before: with no turn to read rows, or no time, the page was empty and no error.
+test before_an_overload_is_empty {
+    ..two_searches_that_do_not_wait;
+    args = [
+        "requests=a,b",
+        "budget=4",
+        "route=3",
+        "turn=0",
+        "check=2",
+        "slots=1",
+        "faults=0",
+        "falls_behind=false",
+        "begins_trusted=true",
+        "bug=OverloadIsEmpty"
+    ];
+    expect = diverges;
+}
+
+test before_late_rows_are_empty {
+    ..two_searches_at_once;
+    args = [
+        "requests=a,b",
+        "budget=4",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=0",
+        "falls_behind=false",
+        "begins_trusted=true",
+        "bug=LateRowsAreEmpty"
+    ];
+    expect = diverges;
+}
+
+// The Rust code before, too.
+test before_postgresql_has_no_limit {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=DatabaseHasNoLimit"
+    ];
+    expect = diverges;
+}
+
+test bug_a_failure_is_empty {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=FailureIsEmpty"
+    ];
+    expect = diverges;
+}
+
+test bug_always_falls_back {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=AlwaysFallsBack"
+    ];
+    expect = diverges;
+}
+
+test bug_always_refuses {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=AlwaysRefuses"
+    ];
+    expect = diverges;
+}
+
+test bug_never_trusts_again {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=NeverTrustsAgain"
+    ];
+    expect = diverges;
+}
+
+test bug_hides_the_fallback {
+    ..one_search_at_a_time;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=false",
+        "bug=HidesTheFallback"
+    ];
+    expect = diverges;
+}
+
+test bug_hides_lost_facets {
+    ..two_searches_at_once;
+    args = [
+        "requests=a,b",
+        "budget=4",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=0",
+        "falls_behind=false",
+        "begins_trusted=true",
+        "bug=HidesLostFacets"
+    ];
+    expect = diverges;
+}
