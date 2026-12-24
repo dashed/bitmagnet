@@ -980,6 +980,7 @@ dependencies = [
  "bitmagnet-metainfo",
  "bitmagnet-model",
  "bitmagnet-queue",
+ "bitmagnet-stage-ledger",
  "clap",
  "ephyra",
  "futures",
@@ -1365,6 +1366,13 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tracing",
+]
+
+[[package]]
+name = "bitmagnet-stage-ledger"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
