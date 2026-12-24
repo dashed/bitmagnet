@@ -177,6 +177,7 @@ model torznab_feed::driven                                           ok
 model torznab_feed::driven_with_a_short_limit                        ok
 model torznab_feed::driven_by_changes                                ok
 model torznab_feed::driven_slowly                                    ok
+model torznab_feed::driven_to_lose_a_torrent                         ok in only 98 states
 model torznab_feed::driven_with_a_client_that_leaves                 ok in only 13 states
 model torznab_feed::driven_with_a_client_that_waits                  ok in only 23 states
 model torznab_feed::driven_with_failures                             ok
@@ -306,6 +307,7 @@ driver torznab_feed::the_feed_with_a_short_limit        ok in 10 runs
 driver torznab_feed::a_failure_is_an_error              ok in 20 runs
 driver torznab_feed::the_feed_changes                   ok in 40 runs
 driver torznab_feed::a_page_is_of_one_moment            ok in 40 runs
+driver torznab_feed::a_torrent_goes_away_under_way      ok in 10 runs
 driver torznab_feed::a_query_ends_with_its_client       ok in 40 runs
 driver torznab_feed::a_request_ends_at_its_limit        ok in 40 runs
 

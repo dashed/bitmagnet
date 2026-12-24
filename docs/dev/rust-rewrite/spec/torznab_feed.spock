@@ -518,6 +518,21 @@ impl State {
         any { self.delete(t), self.reclassify(t), }
     }
 
+    // Nothing else can happen: one of the two torrents on the first page goes away while it is read.
+    action read_and_lose_one(self) -> State {
+        if self.phase == Waiting && self.changes == 0 {
+            any t in {1, 2} { self.delete(t), self.reclassify(t), }
+        } else if self.phase == Waiting {
+            self.speed_up()
+        } else if self.is_at_the_end() {
+            self.read_again()
+        } else if self.database == Slow {
+            self.ask()
+        } else {
+            self.slow_down(false)
+        }
+    }
+
     // PostgreSQL refuses to read a table, or has a value that makes no sense, or ends the connection
     // while a query runs.
     action read_and_fail(self) -> State {
@@ -855,6 +870,11 @@ model driven_slowly {
     next = State::read_slowly_and_change;
 }
 
+model driven_to_lose_a_torrent {
+    ..driven_slowly;
+    next = State::read_and_lose_one;
+}
+
 model driven_with_a_client_that_leaves {
     ..driven_slowly;
     const CHANGES = 0;
@@ -872,6 +892,15 @@ test a_page_is_of_one_moment {
     ..the_feed;
     model = driven_slowly;
     args = ["torrents=4", "page=2", "changes=3", "change=under-way"];
+}
+
+// The same without luck: every run gets there.
+test a_torrent_goes_away_under_way {
+    ..a_page_is_of_one_moment;
+    model = driven_to_lose_a_torrent;
+    seeds = 10;
+    steps = 12;
+    disabled_every = 0;
 }
 
 test a_query_ends_with_its_client {

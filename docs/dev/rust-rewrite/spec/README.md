@@ -832,7 +832,8 @@ Three more have little else to do than what the server once did wrong:
 - `a_page_is_of_one_moment`: a torrent that was reclassified or deleted between the query for a page
   and the one for its rows was on the page with an empty title. All queries of a page now read one
   snapshot of the database. A row that is missing within it means that the database is damaged. The
-  answer is then an error, and the log has the torrent's id.
+  answer is then an error, and the log has the torrent's id. `a_torrent_goes_away_under_way` is the
+  same with nothing left to chance, so that every run gets there.
 - `a_query_ends_with_its_client`: when the client left, the query went on, and kept its connection.
 - `a_request_ends_at_its_limit`: a slow search had no end. `SEARCH_TIME_LIMIT` is 20 seconds unless it
   is set, and at most an hour. Waiting for a connection counts too. The client then gets an error, and
