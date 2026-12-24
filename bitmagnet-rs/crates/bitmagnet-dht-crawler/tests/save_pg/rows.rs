@@ -254,7 +254,7 @@ async fn rows(database: &Database) -> Vec<Value> {
                     to_jsonb(t) ->> 'compressed_bytes' AS size, \
                     (SELECT octet_length(files_data) FROM torrents \
                      WHERE to_jsonb(info_hash) = to_jsonb(t) -> 'info_hash')::text AS real_size \
-             FROM public.{table} t ORDER BY to_jsonb(t) -> 'run_after'"
+             FROM public.{table} t ORDER BY (to_jsonb(t) ->> 'run_after')::timestamptz"
         );
         let mut found: Vec<Value> = sqlx::query(AssertSqlSafe(sql))
             .fetch_all(&database.pool)

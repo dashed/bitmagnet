@@ -306,8 +306,8 @@ driver crawler_save::real_crawler_with_several_jobs            ok in 20 runs
 driver crawler_save::the_crawler_as_before                     ok in 60 runs
 driver crawler_save::bug_real_crawler_fails_the_batch          diverges
 driver crawler_save::bug_real_crawler_saves_nothing            diverges
-driver crawler_save::bug_real_crawler_takes_silence_for_successdiverges
-driver crawler_save::bug_real_crawler_takes_success_for_silencediverges
+driver crawler_save::bug_real_crawler_takes_silence_for_success  diverges
+driver crawler_save::bug_real_crawler_takes_success_for_silence  diverges
 
 driver crawler_stages::real_crawler                                     ok in 60 runs
 driver crawler_stages::real_crawler_with_room_for_two                   ok in 60 runs
