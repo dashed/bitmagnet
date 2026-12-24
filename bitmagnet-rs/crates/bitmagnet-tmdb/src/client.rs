@@ -83,6 +83,7 @@ use bitmagnet_classifier::resolver::tmdb::{
     TvDetailsResponse,
 };
 use bitmagnet_classifier::ResolveError;
+use bitmagnet_common::backoff::doubled;
 use reqwest::Url;
 use serde::de::DeserializeOwned;
 use tokio::sync::{Mutex, Semaphore};
@@ -167,10 +168,8 @@ impl KeyCheckRetry {
     /// The wait after `failures` failed validations in a row (at least one).
     #[must_use]
     pub fn after(self, failures: u32) -> Duration {
-        let doublings = failures.saturating_sub(1).min(31);
-        self.initial
-            .checked_mul(1_u32 << doublings)
-            .map_or(self.max, |wait| wait.min(self.max))
+        let nanos = |wait: Duration| u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+        Duration::from_nanos(doubled(nanos(self.initial), failures, nanos(self.max)))
     }
 }
 
