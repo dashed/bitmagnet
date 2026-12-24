@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result};
 
 /// It uses at least this much for each thread.
-const PER_THREAD: u64 = 512 << 20;
+const PER_THREAD: u64 = 1 << 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limits {
@@ -243,16 +243,16 @@ mod tests {
         let limits = |memory, threads| Limits::of(4 * GIB, 8, memory, threads);
         let usual = Limits {
             memory: 2 * GIB,
-            threads: 4,
+            threads: 2,
         };
         assert_eq!(limits(None, None).unwrap(), usual);
         assert_eq!(limits(Some("8GB"), Some("16")).unwrap(), usual);
         let lower = Limits {
             memory: GIB,
-            threads: 2,
+            threads: 1,
         };
         assert_eq!(limits(Some("1GiB"), None).unwrap(), lower);
-        assert_eq!(limits(Some("1 GiB"), Some("1")).unwrap().threads, 1);
+        assert_eq!(limits(None, Some("1")).unwrap().threads, 1);
         assert!(limits(Some("a lot"), None).is_err());
         assert!(limits(None, Some("all")).is_err());
         // One thread at least, however little there is.

@@ -842,7 +842,8 @@ even more to do. Now DuckDB gets half of what the process may use, and a fold ta
 segments that fit in a quarter of that, one group after another. A segment that is too large to be
 merged with the next one gets the next tier as it is. `parquet_fold.spock` says why that is enough.
 DuckDB takes long to compile, so the tests above merge without it. The job `docker-filesearch` runs
-the real one in a container with 1 GB.
+the real one: a `fold` in a container with 1 GB, and a `merge-base` in one with 2 GB. With less than
+it needs, DuckDB says so, and the command fails and changes nothing.
 
 ### Damaged files
 

@@ -23,7 +23,6 @@ use bitmagnet_parquet::publish::{Change, Finished};
 use bitmagnet_parquet::SortMode;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-const MEMORY: &str = "1g";
 const SEGMENTS: u64 = 12;
 const TORRENTS: u64 = 8_000;
 const FILES: u32 = 80;
@@ -166,12 +165,12 @@ fn read(file: &Path, mut each: impl FnMut(&arrow::array::RecordBatch)) {
 }
 
 /// Runs the program of the image as the user of this test.
-fn run(root: &Path, options: &[&str], arguments: &[&str]) -> Output {
+fn run(root: &Path, memory: &str, options: &[&str], arguments: &[&str]) -> Output {
     let image = std::env::var("BITMAGNET_FILESEARCH_IMAGE").expect("the name of an image");
     let user = std::fs::metadata(root).unwrap();
     let output = Command::new("docker")
         .args(["run", "--rm", "--network", "none"])
-        .args(["--memory", MEMORY, "--memory-swap", MEMORY])
+        .args(["--memory", memory, "--memory-swap", memory])
         .args(["--user", &format!("{}:{}", user.uid(), user.gid())])
         .args(["--volume", &format!("{}:/tree", root.display())])
         .args(["--entrypoint", "/usr/local/bin/bitmagnet-parquet"])
@@ -181,7 +180,7 @@ fn run(root: &Path, options: &[&str], arguments: &[&str]) -> Output {
         .output()
         .expect("docker");
     println!(
-        "{arguments:?}: {}\n{}{}",
+        "{arguments:?} with {memory}: {}\n{}{}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -205,20 +204,27 @@ fn a_backlog_is_merged_in_little_memory() {
     let hidden = format!("{}:/sys/fs/cgroup:ro", nothing.display());
     let killed = run(
         layout.root(),
+        "1g",
         &["--volume", &hidden],
         &["fold", "--tier", "0"],
     );
     assert_eq!(killed.status.code(), Some(137), "killed");
     assert_eq!(segments().len() as u64, SEGMENTS);
 
-    let folded = run(layout.root(), &[], &["fold", "--tier", "0"]);
+    let folded = run(layout.root(), "1g", &[], &["fold", "--tier", "0"]);
     assert!(folded.status.success());
     let left = segments();
     assert!(left.len() < 1 + SEGMENTS as usize / 2, "{left:?}");
     assert!(left.iter().any(|segment| segment.tier == 1), "{left:?}");
     assert_eq!(found(&layout), expected);
 
-    assert!(run(layout.root(), &[], &["merge-base"]).status.success());
+    // The base does not get smaller. Where DuckDB has too little for it, it says so, and is not
+    // killed.
+    let merge = |memory| run(layout.root(), memory, &[], &["merge-base"]);
+    let status = merge("1g").status;
+    assert!(matches!(status.code(), Some(0 | 1)), "{status}");
+    assert_eq!(found(&layout), expected);
+    assert!(merge("2g").status.success());
     assert_eq!(segments(), []);
     assert_eq!(found(&layout), expected);
 }
