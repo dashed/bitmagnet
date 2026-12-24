@@ -107,10 +107,11 @@ enum Step {
 const STEPS: [Step; 4] = [Step::Asking, Step::Writing, Step::Written, Step::AllFailed];
 
 /// `drive_stop_at` waits for the lock of a step, and keeps nothing. Only the
-/// two workers' connections stop. The queue's own function inserts jobs without
-/// `public` in its search path.
+/// two workers' connections stop, for as long as spock takes to pick the next step.
+/// The queue's own function inserts jobs without `public` in its search path.
 const TRIGGERS: &str = "\
-CREATE FUNCTION public.drive_stop_at(step int) RETURNS void LANGUAGE plpgsql AS $$ \
+CREATE FUNCTION public.drive_stop_at(step int) RETURNS void LANGUAGE plpgsql \
+SET lock_timeout = 0 AS $$ \
 DECLARE worker int := array_position(ARRAY['drive-First', 'drive-Second'], \
                                      current_setting('application_name')); \
 BEGIN \
