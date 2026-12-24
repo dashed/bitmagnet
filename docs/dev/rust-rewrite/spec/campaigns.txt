@@ -953,6 +953,7 @@ proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot
 
 proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.has_room_is_true              Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.items_is_what_is_left         Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.no_item_is_lost               Quot.sound, propext
 proof bitmagnet_stage_ledger.no_result_is_lost             Quot.sound, propext
 proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quot.sound, propext
