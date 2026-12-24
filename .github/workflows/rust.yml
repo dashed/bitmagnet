@@ -342,7 +342,7 @@ jobs:
           workspaces: bitmagnet-rs
       - name: Start the record of what runs
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      - name: Fold and merge segments in a container with 1 GB
+      - name: Fold and merge segments in small containers
         env:
           RUSTUP_TOOLCHAIN: "1.99.1"
           BITMAGNET_FILESEARCH_IMAGE: bitmagnet-filesearch:ci

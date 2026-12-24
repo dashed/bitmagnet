@@ -225,7 +225,7 @@ fn a_backlog_is_merged_in_little_memory() {
     let failed = merge("2g", &["--env", "BITMAGNET_SORT_MEMORY=64MB"]);
     assert_eq!(failed.status.code(), Some(1));
     let said = String::from_utf8_lossy(&failed.stderr);
-    assert!(said.contains("DuckDB had 64 MB of memory for 1 threads"));
+    assert!(said.contains("DuckDB had 64 MB of memory (threads: 1)"));
     assert!(said.contains("Out of Memory"));
     assert_eq!(layout.names().unwrap(), before);
     assert_eq!(found(&layout), expected);

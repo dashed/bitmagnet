@@ -87,9 +87,9 @@ impl Limits {
     /// For whoever finds that this was too little.
     fn advice(&self) -> String {
         format!(
-            "DuckDB had {} of memory for {} threads. If that was too little: it gets half of what \
-             this process may use, or BITMAGNET_SORT_MEMORY if that is less. BITMAGNET_SORT_THREADS \
-             can give each thread more",
+            "DuckDB had {} of memory (threads: {}). If that was too little: it gets half of what \
+             this process may use, or BITMAGNET_SORT_MEMORY if that is less. With fewer \
+             BITMAGNET_SORT_THREADS, each has more of it",
             megabytes(self.memory),
             self.threads
         )
