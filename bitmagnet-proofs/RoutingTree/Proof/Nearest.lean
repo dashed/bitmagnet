@@ -97,26 +97,29 @@ theorem closer_spec {t d l} (h : Holds t d l) (p : RawId) : d ≤ 160 → Agree 
 /-- The IDs in a vector. -/
 def idsOf (v : alloc.vec.Vec RawId) : List Dht.Id := v.val.map idOf
 
-theorem one_leaf (a : RawId) :
-    alloc.slice.Slice.into_vec (Std.Array.to_slice (Array.make 1#usize [a])) =
-      (⟨Std.Array.to_slice (Array.make 1#usize [a])⟩ : alloc.vec.Vec RawId) := rfl
+theorem clone_eq (x : RawId) : (core.clone.CloneArray 20#usize core.clone.CloneU8).clone x = ok x := by
+  obtain ⟨y, hy, rfl⟩ := triple_iff.1 (core.array.CloneArray.clone_spec core.clone.CloneU8 x
+    (fun _ _ => rfl))
+  exact hy
 
-theorem idsOf_one (a : RawId) :
-    idsOf (alloc.slice.Slice.into_vec (Std.Array.to_slice (Array.make 1#usize [a]))) = [idOf a] := by
-  simp [idsOf, alloc.slice.Slice.into_vec, alloc.vec.Vec.val]
+/-- What a leaf answers. -/
+theorem one_spec (a : RawId) :
+    alloc.slice.Slice.to_vec (core.clone.CloneArray 20#usize core.clone.CloneU8)
+      (Std.Array.to_slice (Array.make 1#usize [a])) ⦃ r => idsOf r = [idOf a] ⦄ := by
+  apply spec_mono (alloc.slice.Slice.to_vec_spec _ _ fun x _ => clone_eq x)
+  intro r hr
+  have e : r.val = [a] := by
+    have : r.val = r.slice.val := rfl
+    rw [this, ← hr]; simp
+  simp [idsOf, e]
 
 theorem extend_spec (v w : alloc.vec.Vec RawId) (h : v.val.length + w.val.length ≤ Usize.max) :
     alloc.vec.Vec.extend_from_slice (core.clone.CloneArray 20#usize core.clone.CloneU8) v
       (alloc.vec.Vec.deref w) ⦃ r => idsOf r = idsOf v ++ idsOf w ⦄ := by
-  have hclone : ∀ x : RawId, (core.clone.CloneArray 20#usize core.clone.CloneU8).clone x = ok x := by
-    intro x
-    obtain ⟨y, hy, rfl⟩ := triple_iff.1 (core.array.CloneArray.clone_spec core.clone.CloneU8 x
-      (fun _ _ => rfl))
-    exact hy
   have hw : (alloc.vec.Vec.deref w).val = w.val := by simp [alloc.vec.Vec.deref]
   unfold alloc.vec.Vec.extend_from_slice
   split
-  · apply spec_bind (List.clone_spec (l := (alloc.vec.Vec.deref w).val) fun x _ => hclone x)
+  · apply spec_bind (List.clone_spec (l := (alloc.vec.Vec.deref w).val) fun x _ => clone_eq x)
     rintro s ⟨hs, _⟩
     simp only [spec_ok, idsOf]
     have e : s.val = w.val := hs.trans hw
@@ -135,8 +138,10 @@ theorem closest_without_path_spec {t d l} (h : Holds t d l) : l.length ≤ Usize
     split
     · rename_i h; subst h; simp [idsOf]
     · rename_i h
-      simp only [lift, bind_ok, spec_ok]
-      rw [idsOf_one, List.take_of_length_le]
+      simp only [lift, bind_ok]
+      apply spec_mono (one_spec a)
+      intro r hr
+      rw [hr, List.take_of_length_le]
       have : n.val ≠ 0 := fun h' => h (by scalar_tac)
       simp; omega
   | branch room left right zeros ones two cl cr ihl ihr =>
@@ -233,8 +238,10 @@ theorem closest_spec {t d l} (h : Holds t d l) (p : RawId) : Agree (idOf p) d l 
     split
     · rename_i h; subst h; simp [idsOf]; exact Bits.Top.zero _
     · rename_i h
-      simp only [lift, bind_ok, spec_ok]
-      rw [idsOf_one]
+      simp only [lift, bind_ok]
+      apply spec_mono (one_spec a)
+      intro r hr
+      rw [hr]
       exact Bits.Top.single _ (Nat.pos_of_ne_zero fun h' => h (by scalar_tac))
   | branch room left right zeros ones two cl cr ihl ihr =>
     rename_i z o kz ko d zs os

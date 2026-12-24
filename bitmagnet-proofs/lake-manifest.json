@@ -123,7 +123,7 @@
    "configFile": "lakefile.toml"
   }
  ],
- "name": "bitmagnet-proofs",
+ "name": "«bitmagnet-proofs»",
  "lakeDir": ".lake",
  "fixedToolchain": false
 }

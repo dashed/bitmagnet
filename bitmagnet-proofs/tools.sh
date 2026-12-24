@@ -12,6 +12,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 release=nightly-2026.12.23-6aaefc2 # as in lakefile.toml
 translator=cbbae7f09a6f5d4c32faf0f6a6ab62ab0b249f576a09bab44f4c0368f964b2dc
 libraries=d1fe339428054b1b8ba112d2ff51c0eef1e530798b763571b710db0641d9d3c2
+mathlib=a56d421d0ebde5d19da74a1b05d3a2c3a1254eeb8da7b4fc7e1fe3482915beba # of the list of all checksums
 rust=nightly-2026-11-25 # what this Charon is built for
 
 # download NAME SHA256: into .tools/downloads, once
@@ -33,8 +34,13 @@ case "${1:-}" in
     rm -rf .tools/aeneas
     mkdir -p .tools/aeneas
     tar --extract --gzip --file ".tools/downloads/$translator.tar.gz" --directory .tools/aeneas
-    rustup toolchain install "$rust" --profile minimal --no-self-update \
-      --component rustc-dev,llvm-tools,rust-src
+    # Leaves a toolchain that is complete already as it is.
+    parts="$(rustup component list --toolchain "$rust" --installed 2>/dev/null || true)"
+    if ! grep --quiet '^rustc-dev' <<<"$parts" || ! grep --quiet '^rust-src' <<<"$parts" ||
+      ! grep --quiet '^llvm-tools' <<<"$parts"; then
+      rustup toolchain install "$rust" --profile minimal --no-self-update \
+        --component rustc-dev,llvm-tools,rust-src
+    fi
     ;;
   libraries)
     download lean-build-aeneas-x86_64-unknown-linux-gnu "$libraries"
@@ -48,6 +54,12 @@ case "${1:-}" in
         "$library/Aeneas" "$library/AeneasMeta" $(awk '!/^#/ && NF { print $2 }' crates.txt) | sort --unique
     )
     lake exe cache get "${modules[@]}"
+    have="$(cd .tools/mathlib && LC_ALL=C && sha256sum -- *.ltar | sha256sum | cut --delimiter ' ' --fields 1)"
+    if [ "$have" != "$mathlib" ]; then
+      echo "The compiled Mathlib is not the pinned one, but $have." >&2
+      echo "That is right after a new import of Mathlib. Else remove .tools/mathlib, and try again." >&2
+      exit 1
+    fi
     rm -rf "$library/.lake/build"
     mkdir -p "$library/.lake/build"
     tar --extract --gzip --file ".tools/downloads/$libraries.tar.gz" --directory "$library/.lake/build"

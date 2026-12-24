@@ -701,3 +701,23 @@ theorem Bitmagnet.Queue.known_limit_the_zero_hash_has_no_job                    
 # The definitions that the theorems are about, beside the real Rust code.
 generated batch_planner  passed 10000 tests
 generated batch_runs     passed 10000 tests
+
+[proofs]
+
+tool lean  4.36.0
+
+# Each promise of bitmagnet-proofs, whose theorems are about Rust code that Aeneas translated.
+proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.branch_counts_are_true       Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.bucket_counts_are_true       Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.closest_is_distinct_members  Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.closest_is_the_first         Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.contains_is_membership       Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.count_is_true                Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.drop_removes_exactly         Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.each_id_has_its_bytes        Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.every_history                Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
