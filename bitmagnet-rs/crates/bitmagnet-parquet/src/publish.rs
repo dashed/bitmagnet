@@ -764,7 +764,8 @@ mod tests {
             file.set_len(file.metadata().unwrap().len() / 2).unwrap();
         };
         let layout = tree("damaged");
-        let damage: [(&str, &dyn Fn(&Names)); 5] = [
+        type Spoil<'a> = &'a dyn Fn(&Names);
+        let damage: [(&str, Spoil<'_>); 5] = [
             ("fact.parquet", &|names: &Names| {
                 cut_short(names.base.as_ref().unwrap().join(artifact::FACT));
             }),

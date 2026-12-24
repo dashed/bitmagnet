@@ -66,10 +66,9 @@ pub(crate) fn manifest(root: &Path) -> Result<Option<Manifest>> {
         Err(error) => return Err(error).context(MANIFEST),
     };
     let number = |word: &str| -> Result<i64> {
-        Ok(word
-            .trim_start_matches('v')
+        word.trim_start_matches('v')
             .parse::<i64>()
-            .with_context(|| format!("the manifest has {word:?}"))?)
+            .with_context(|| format!("the manifest has {word:?}"))
     };
     let mut lines = text.lines();
     ensure!(

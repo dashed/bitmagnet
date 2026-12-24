@@ -391,6 +391,7 @@ fn most_bytes_to_fold() -> Result<u64> {
 use crate::small_fold::{merge as write_merged, most_bytes as most_bytes_to_fold};
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::export::Sinks;
@@ -436,7 +437,8 @@ mod tests {
     fn folding_ends_when_no_two_fit_together() {
         const MOST: u64 = 4;
         let choices = [(1, 0), (2, 0), (5, 0), (1, 1)];
-        let lists = (0..=5).flat_map(|count| (0..4_usize.pow(count)).map(move |list| (count, list)));
+        let lists =
+            (0..=5).flat_map(|count| (0..4_usize.pow(count)).map(move |list| (count, list)));
         for (count, list) in lists {
             let chosen = (0..count).map(|at| choices[list / 4_usize.pow(at) % 4]);
             let (mut sizes, mut tiers): (Vec<u64>, Vec<u8>) = chosen.unzip();

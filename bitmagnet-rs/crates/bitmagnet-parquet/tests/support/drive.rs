@@ -458,9 +458,9 @@ impl Drive {
     async fn state(&self) -> Result<Value> {
         let torrents = self.world.torrents().await?;
         let mut there = Vec::new();
-        for torrent in 0..self.setup.torrents {
+        for (torrent, name) in TORRENTS.iter().enumerate() {
             if let Some(files) = torrents.get(&hash(torrent)) {
-                there.push(json!([TORRENTS[torrent], change_of(files)?]));
+                there.push(json!([name, change_of(files)?]));
             }
         }
         let deleted: Vec<Value> = self

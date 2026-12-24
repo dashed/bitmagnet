@@ -6,6 +6,8 @@
 //!   cargo test -p bitmagnet-parquet --test publish_pg -- --ignored --test-threads=1
 //! ```
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// Tests write files as they like, and support/ is shared: each program uses a part of it.
+#![allow(clippy::disallowed_methods, dead_code)]
 
 mod cases;
 #[path = "../support/disk.rs"]

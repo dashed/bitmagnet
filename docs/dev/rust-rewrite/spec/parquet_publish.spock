@@ -794,7 +794,8 @@ impl State {
         {
             name for name: Name if match name {
                 TheBase => self.live.base != self.synced.base,
-                TheDelta => self.live.delta != self.synced.delta,
+                TheDelta => self.live.delta != self.synced.delta
+                || self.live.delta_until != self.synced.delta_until,
                 TheManifest => self.live.manifest != self.synced.manifest,
                 TheWatermark => self.live.watermark != self.synced.watermark,
             }

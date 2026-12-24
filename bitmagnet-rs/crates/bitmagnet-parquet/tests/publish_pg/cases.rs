@@ -386,6 +386,26 @@ fn a_seal_is_seen_at_once() {
     }));
 }
 
+/// Its ticks do the same as `delta`.
+#[test]
+#[ignore = "requires BITMAGNET_PARQUET_TEST_DATABASE_URL, a migrated database"]
+fn a_follower_shows_the_changes() {
+    block_on(World::with_database(async |database| {
+        let mut world = World::new(&database).await?;
+        with_a_base(&mut world).await?;
+        world.put(2, 2).await?;
+        world.delete(1, 3).await?;
+        let follow = ["follow", "--deleted-source", "audit"];
+        let twice = ["--interval-secs", "1", "--max-ticks", "2"];
+        run(&world, &[follow.as_slice(), &twice].concat(), 3)?;
+        world.check().await?;
+        world.check_what_a_reader_sees().await?;
+        let mark = std::fs::read_to_string(world.root().join("delta_mark"))?;
+        ensure!(mark.trim() == time_of(3).to_string(), "it shows up to {mark}");
+        Ok(())
+    }));
+}
+
 /// The helpers themselves: a tree without a base has nothing to lose.
 #[test]
 #[ignore = "requires BITMAGNET_PARQUET_TEST_DATABASE_URL, a migrated database"]

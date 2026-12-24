@@ -277,6 +277,7 @@ fn publish_base(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use bitmagnet_model::serialize_files;

@@ -80,8 +80,14 @@ fn files(layout: &Layout, kind: Kind, torrents: impl Iterator<Item = (u64, u64)>
 
 fn write_tree(root: &Path) -> Layout {
     let layout = Layout::new(root);
-    let base = files(&layout, Kind::Base, torrents_in(0).map(|torrent| (torrent, 0)));
-    layout.publish(Change::Rebuild { base, until: 100 }).unwrap();
+    let base = files(
+        &layout,
+        Kind::Base,
+        torrents_in(0).map(|torrent| (torrent, 0)),
+    );
+    layout
+        .publish(Change::Rebuild { base, until: 100 })
+        .unwrap();
     for at in 1..=SEGMENTS {
         let torrents = torrents_in(at).map(|torrent| (torrent, at));
         let (from, to) = (99 + at.cast_signed(), 100 + at.cast_signed());
@@ -105,7 +111,9 @@ impl Sum {
 fn expected() -> Sum {
     let mut sum = Sum(0, 0);
     for torrent in 0..(SEGMENTS + 1) * TORRENTS {
-        let last = (0..=SEGMENTS).rev().find(|at| torrents_in(*at).contains(&torrent));
+        let last = (0..=SEGMENTS)
+            .rev()
+            .find(|at| torrents_in(*at).contains(&torrent));
         for file in files_of(torrent, last.unwrap()) {
             sum.add(&hash_of(torrent), &file.path, file.size);
         }
@@ -119,7 +127,9 @@ fn found(layout: &Layout) -> Sum {
     let mut hidden = std::collections::HashSet::new();
     let layers = layout.layers(&layout.names().unwrap());
     for layer in layers.into_iter().rev() {
-        let Layer { fact, tombstones, .. } = layer;
+        let Layer {
+            fact, tombstones, ..
+        } = layer;
         read(&fact, |batch| {
             let texts = |name: &str| batch[name].as_string::<i32>().clone();
             let (hashes, paths) = (texts("info_hash"), texts("path"));
@@ -186,7 +196,11 @@ fn a_backlog_is_merged_in_little_memory() {
     let nothing = dir.path().join("nothing");
     std::fs::create_dir(&nothing).unwrap();
     let hidden = format!("{}:/sys/fs/cgroup:ro", nothing.display());
-    let killed = run(layout.root(), &["--volume", &hidden], &["fold", "--tier", "0"]);
+    let killed = run(
+        layout.root(),
+        &["--volume", &hidden],
+        &["fold", "--tier", "0"],
+    );
     assert_eq!(killed.status.code(), Some(137), "killed");
     assert_eq!(segments().len() as u64, SEGMENTS);
 

@@ -12,6 +12,8 @@
 //! Every reply is read back from the files, by code of the test ([`tree`]). The driver counts
 //! only the changes, the commands and the failures that it caused.
 #![cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(unused))]
+// Tests write files as they like, and support/ is shared: each program uses a part of it.
+#![allow(clippy::disallowed_methods, dead_code)]
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "support/disk.rs"]
