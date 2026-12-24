@@ -1,19 +1,16 @@
-//! Phase-3 Lane P — processor orchestration + write-shadow.
+//! Phase-3 Lane P — processor orchestration.
 //!
 //! This crate implements the pure boundary at the centre of the processor:
 //! consume a `process_torrent` payload plus already-loaded torrents, run Lane
 //! C's classifier, and materialize the canonical write-set that Go constructs
 //! before opening its persistence transaction. The persistence kernel supports
 //! both unattached and complete attached-content images in one PostgreSQL
-//! transaction, while the production shadow path remains flags-off and reads
-//! stable and volatile-writer comparison images under the frozen restricted
-//! role.
-//! The durable supported-subset dark shadow runtime is included. Disconnected
-//! writer planning can reuse a completely hydrated existing source-backed
-//! association, while the production shadow still rejects that input under its
-//! frozen ACL. Post-commit Tantivy dual-write and production-safe row-scoped
-//! queue privileges remain later milestones. Contract:
-//! `docs/dev/rust-rewrite/phase3-contracts.md` §5.
+//! transaction. Disconnected writer planning can reuse a completely hydrated
+//! existing source-backed association. The write-set comparison and the
+//! read-only live image behind it serve the offline replay
+//! (`bitmagnet-writeset-replay`). Post-commit Tantivy dual-write and
+//! production-safe row-scoped queue privileges remain later milestones.
+//! Contract: `docs/dev/rust-rewrite/phase3-contracts.md` §5.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -40,12 +37,10 @@ mod liveness;
 pub mod load;
 mod panic_hook;
 mod persist;
-mod runtime;
 mod shadow;
 mod supported_subset;
 mod tmdb_requests;
 mod worker;
-mod writer_compare;
 mod writer_load;
 mod writer_plan;
 mod writer_projection;
@@ -63,9 +58,6 @@ pub use persist::{
     persist_write_set, BlockingFailure, BlockingManager, BoxError, ContentPersistence,
     ContentPersistenceKey, PersistError, TorrentContentPersistence,
 };
-pub use runtime::{
-    CausalShadowComparison, MirrorMetrics, ShadowMetrics, ShadowRuntime, ShadowRuntimeError,
-};
 pub use shadow::{
     read_live_snapshot, LiveSnapshot, LiveTorrentSnapshot, LiveTorrentState, ShadowReadError,
 };
@@ -77,21 +69,16 @@ pub use worker::{
     register_blocking_failure_metrics, register_progress_metrics, register_put_back_metric,
     register_sole_metrics, register_worker_metrics, FlushError, ProcessTorrentWorker,
     ProcessTorrentWorkerConfig, ProgressMetrics, ShutdownFlushError, SoleMetrics,
-    DEFAULT_ABSTAIN_COOLOFF, DEFAULT_CHECK_INTERVAL, DEFAULT_FLUSH_TIMEOUT, DEFAULT_JOB_TIMEOUT,
-    DEFAULT_LIVENESS_SLACK, DEFAULT_MAX_EXCLUDED, DEFAULT_SHUTDOWN_GRACE, JOB_DURATION_BUCKETS,
-};
-pub use writer_compare::{
-    WriterCompareError, WriterComparison, WriterDriftField, WriterRowComparison,
+    DEFAULT_LIVENESS_SLACK,
 };
 pub use writer_load::{load_writer_torrents, WriterLoadError, WriterLoadedTorrent};
 pub use writer_plan::{
     compose_writer_plan, load_writer_plan, persist_writer_plan, validate_supported_params,
-    CarveReason, PersistWriterPlanError, PersistWriterPlanReceipt, RetryPublishReceipt,
-    RetryPublisher, WriterFailureCause, WriterFailures, WriterPlan, WriterPlanError,
+    PersistWriterPlanError, PersistWriterPlanReceipt, RetryPublishReceipt, RetryPublisher,
+    WriterFailures, WriterPlan, WriterPlanError,
 };
 pub use writer_projection::{
-    project_torrent_persistence, project_unattached_persistence, TorrentSnapshot,
-    TorrentSourceSnapshot, WriterProjectionError,
+    project_unattached_persistence, TorrentSnapshot, TorrentSourceSnapshot, WriterProjectionError,
 };
 
 /// A torrent after the processor's read/hydration step.
@@ -117,17 +104,14 @@ pub struct LoadedTorrent {
     /// `torrent_contents` association.
     ///
     /// This is separate from [`Self::hint_admission`]: disconnected writer
-    /// planning can hydrate and admit the selected existing association, while
-    /// the production shadow runtime keeps its independent categorical
-    /// `SourceBackedContentPresent` rejection and frozen ACL.
+    /// planning can hydrate and admit the selected existing association.
     pub source_backed_content_present: bool,
 }
 
 /// The stable, classification-derived projection of a `torrent_contents` row.
 ///
 /// Volatile source snapshots and generated `tsv` values are deliberately not
-/// part of this stable comparison image (contract §5.2(c)); the writer
-/// comparator checks their separately projected persistence values.
+/// part of this stable comparison image (contract §5.2(c)).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TorrentContentWrite {
@@ -290,7 +274,7 @@ impl Materializer {
     /// Whether this materializer has a live resolver, and so supports the
     /// explicit flags-on subset.
     #[must_use]
-    pub fn is_live(&self) -> bool {
+    pub(crate) fn is_live(&self) -> bool {
         self.runtime.is_some()
     }
 
@@ -649,7 +633,7 @@ fn classifier_flags(raw: Option<&BTreeMap<String, Value>>) -> Result<Flags, Mate
 
 /// The `content` row an attached result implies.
 ///
-/// The live-shadow path deliberately leaves `identifiers` empty because its
+/// The live comparison deliberately leaves `identifiers` empty because its
 /// frozen role cannot read `content_attributes`. The same-input tape rerun has
 /// the exact recorded content object and opts in so it can compare Go's full
 /// classification-derived image without changing that production ACL contract.

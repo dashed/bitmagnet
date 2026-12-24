@@ -15,84 +15,34 @@ retry/deadline semantics while retaining the row lock through handler
 execution. The serial poll-only consumer self-chains after a claimed job and
 sleeps only when the queue is empty; handler timeouts cancel the Rust future.
 
-The processed-row mirror copies the stored JSONB value into
-`process_torrent_shadow`, uses deterministic source-ID sampling, serializes
-mirror writers with a PostgreSQL advisory transaction lock, and enforces a hard
-active-depth cap. Admission is fail-closed: only payloads with
-`ClassifierWorkflow="default"` and
-`local_search_enabled`, `apis_enabled`, and `tmdb_enabled` all explicitly
-`false` in `ClassifierFlags` may enter the shadow queue while the Rust
-`attach_*` actions remain unsupported. An omitted workflow is rejected because
-Go resolves it through mutable deployment configuration. Every requested
-info-hash must also still exist, must not have changed since the source job
-settled, may have at most a physically bare type-only `torrent_hints` row that
-also predates settlement, and may not have a source-backed `torrent_contents`
-association. Sourced or enriched hints remain excluded because this lane does
-not yet model every explicit-hint field or attachment action. Omitted/default-
-true, deleted, post-settlement-hint, sourced/enriched-hint, and source-backed
-rows are scanned and checkpointed but never inserted. This
-admission query requires read access to `torrents`, `torrent_hints`, and
-`torrent_contents`; it takes no live-row locks. Migration 28 adds a durable cursor keyed by the
-`(source_queue,shadow_queue)` mirror identity. Each page locks and reads that
-row after acquiring the target-queue advisory lock, then commits its scratch
-inserts and cursor advance in one transaction. Waiting or restarted replicas
-therefore cannot replay a process-local stale cursor or skip committed source
-rows. When the active cap blocks a sampled candidate, the transaction does not
-advance past that candidate.
+The scratch queue `process_torrent_shadow` belonged to the ingest shadow, which
+copied settled jobs into it and compared Rust's result with Go's rows. That
+program, its mirror and its consumer are gone. What is left of it:
 
-The DHT crawler crate exposes a source-level classifier target seam that can
-construct a byte-identical Go-default payload directly for
-`process_torrent_shadow`. This is not a second admitted shadow producer. Such a
-job omits the explicit workflow and flags required by the current mirror and
-consumer contract, bypasses the mirror's sampling/depth/cursor gates, and is
-settled as unsupported by `ShadowRuntime`. The crawler's atomic writer also
-uses a plain queue insert, so an active shadow fingerprint conflict rolls back
-the surrounding torrent transaction instead of behaving like the mirror's
-`ON CONFLICT DO NOTHING`. Direct DHT Shadow routing must remain inactive until
-exclusive queue ownership, admission, payload compatibility, capacity, and
-collision policy are resolved and tested.
-
-The production-safe bootstrap creates a new mirror identity at
-`clock_timestamp()` and does not silently replay the retained archive. Scanning
-from the oldest retained row or from an explicit `(ran_at,id)` position requires
-an explicit bootstrap choice; once created, the durable row remains authoritative
-and later process configuration cannot reset it.
-
-Migration 29 supplies the row-scoped write boundary as `SECURITY DEFINER`
-capabilities. They hardcode `process_torrent_shadow` for enqueue/claim/settle
-and the single `(process_torrent,process_torrent_shadow)` cursor identity,
-qualify every database object, run with `search_path=pg_catalog,pg_temp`, and
-revoke `PUBLIC` execution. The runtime role needs read-only table grants plus
-explicit `EXECUTE` on these functions; it must receive no direct write grant on
-`queue_jobs` or `queue_mirror_cursors`. Before granting runtime execution,
-deployment automation must transfer all seven functions away from the Goose
-executor to a dedicated non-login, non-superuser owner with only the table
-rights needed by the fixed function bodies. This prevents a future function
-bug from executing with the migration superuser's authority. Deployment
-remains gated until ownership and the minimal runtime grants are catalog-proven
-and the negative controls pass in-cluster.
-
-The capabilities protect live data, not shadow telemetry from a compromised
-shadow credential. Within the fixed scratch boundary, that credential can
-advance or rewind the cursor, enqueue arbitrary scratch payloads, and settle
-other scratch jobs. Those are accepted shadow-integrity risks for this dark
-pilot and must never be described as tenant isolation.
+- Migration 28's `queue_mirror_cursors`, which nothing writes any more.
+- Migration 29's seven `SECURITY DEFINER` functions, and the roles that deployment
+  gave them to. The functions hardcode `process_torrent_shadow` for enqueue, claim
+  and settle and the single `(process_torrent,process_torrent_shadow)` cursor
+  identity, qualify every database object, run with `search_path=pg_catalog,pg_temp`,
+  and revoke `PUBLIC` execution. No Rust program calls them. The PostgreSQL gate
+  calls them directly, and proves that such a role can write neither queue nor any
+  cursor by itself, and cannot settle a live job.
+- The DHT crawler's classifier target `shadow`, which writes a byte-identical
+  Go-default payload to `process_torrent_shadow`. Nothing takes those jobs. The
+  crawler's atomic writer uses a plain queue insert, so an active fingerprint
+  conflict rolls back the surrounding torrent transaction. The target must stay
+  off until some program owns the queue and its admission, capacity and collision
+  policy.
 
 Rust deliberately uses PostgreSQL `clock_timestamp()` for eligibility,
 deadline, settlement, and retry scheduling instead of binding the application
 clock as Go does. This keeps every decision on the database clock while still
-preserving the frozen ordering and retry-count semantics. The shadow's consumer
-returns database errors to its caller and requires an external supervisor to
-restart or back off; it does not silently spin on an unavailable database. The
-batch worker outlives them: see [The worker loop](#the-worker-loop).
+preserving the frozen ordering and retry-count semantics. The batch worker outlives
+database errors: see [The worker loop](#the-worker-loop).
 
 The migration-backed PostgreSQL gate covers frozen dequeue ordering,
-`SKIP LOCKED` concurrency, retry and deadline settlement, JSONB-preserving
-scratch insertion, handler panic recovery, delay, cursor advancement, and
-depth-cap behavior. The gate also verifies durable restart/resume behavior and
-that a stale replica observes the committed cursor. Its permission negative
-controls prove a minimally granted role can use the shadow capabilities but
-cannot directly mutate either queue or any cursor identity.
+`SKIP LOCKED` concurrency, retry and deadline settlement, handler panic
+recovery, and delay.
 
 Migrations 31 and 32 bound the batch handler's database access behind fixed
 `SECURITY DEFINER` capabilities. Selection hardcodes the `torrents` and
@@ -228,9 +178,8 @@ then rolls back and the row is left byte-identical and unlocked. A panic is
 always a failure, never an abstention.
 
 Every claim is made and settled in one place, `claim.rs`: the generic consumer,
-the two queues whose role only has functions (`process_torrent_shadow` and
-`process_torrent_batch`), and each `process_torrent` admission. The order of the
-steps is in the types. `Claimed` owns the open transaction, running the handler
+`process_torrent_batch`, whose role only has functions, and each
+`process_torrent` admission. The order of the steps is in the types. `Claimed` owns the open transaction, running the handler
 turns it into `Ran`, and settling, splitting or releasing the job takes `Ran` by
 value, so a job cannot be settled twice, before its handler ran, or after it was
 given back. Dropping either value rolls back.
@@ -260,16 +209,16 @@ worker uses them.
 
 Still outstanding before Go queue retirement: guarded single-consumer deployment
 wiring for the batch image, bounded multi-worker orchestration for queues that
-require concurrency greater than one, terminal-row cleanup ownership handoff,
-deployment metrics plumbing, and the Lane P shadow processor/runtime deployment.
+require concurrency greater than one, terminal-row cleanup ownership handoff, and
+deployment metrics plumbing.
 
 ## The worker loop
 
 `worker::work` decides when a worker claims, waits, flushes and stops. A queue
 supplies what differs, as a `QueueWork`: which job to claim, what the handler does
 with it, whether a refused job is remembered, and what there is to flush. The batch
-worker runs on it. The `process_torrent` worker and the ingest shadow still have
-loops of their own ([#53](https://github.com/dashed/bitmagnet/issues/53)).
+worker runs on it. The `process_torrent` worker still has a loop of its own
+([#53](https://github.com/dashed/bitmagnet/issues/53)).
 
 - There is one claim, and it asks for the stop first. A stop drops a claim that is
   on its way, so no job starts after it.
@@ -291,5 +240,3 @@ loops of their own ([#53](https://github.com/dashed/bitmagnet/issues/53)).
 
 A claim that the database never answers still hangs until a stop. The batch worker
 has no health check that would show it.
-
-The shadow's `Consumer::run_until` returns a database error, which ends the program.

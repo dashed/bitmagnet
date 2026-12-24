@@ -134,10 +134,12 @@ use futures::FutureExt;
 use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec};
 
 use crate::liveness::{WorkerLiveness, WorkerPhase};
-use crate::writer_plan::{load_live_writer_plan, persist_for_job, split_jobs, PutBack};
+use crate::writer_plan::{
+    load_live_writer_plan, persist_for_job, split_jobs, CarveReason, PutBack,
+};
 use crate::{
     check_organic_payload, check_payload_key_set, load_writer_plan, BlockingFailure,
-    BlockingManager, CarveReason, LoadError, MaterializeError, Materializer,
+    BlockingManager, LoadError, MaterializeError, Materializer,
     PersistWriterPlanError, WriterFailures, WriterLoadError, WriterPlanError,
 };
 
@@ -241,21 +243,21 @@ impl Refusal {
 }
 
 /// Go's `handler.JobTimeout(time.Second*60*10)` for `process_torrent`.
-pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 /// Go's `handler.New` default `CheckInterval`.
-pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// How long an abstained job stays excluded from this worker's claims, beside
 /// Go; as the queue's only consumer, for the life of the process.
-pub const DEFAULT_ABSTAIN_COOLOFF: Duration = Duration::from_secs(600);
+const DEFAULT_ABSTAIN_COOLOFF: Duration = Duration::from_secs(600);
 /// Upper bound on remembered abstentions. Beside Go the oldest is forgotten
 /// first; the queue's only consumer forgets none.
-pub const DEFAULT_MAX_EXCLUDED: usize = 1_024;
+const DEFAULT_MAX_EXCLUDED: usize = 1_024;
 /// How long an in-flight job may keep running after shutdown is requested.
 ///
 /// The deployment's 60-second `terminationGracePeriodSeconds` leaves room
 /// after it for the final blocking-manager flush, which
 /// [`DEFAULT_FLUSH_TIMEOUT`] bounds.
-pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 /// How long a timed or shutdown flush of the blocking manager may run before
 /// the worker abandons it; the manager keeps its buffer.
 ///
@@ -266,7 +268,7 @@ pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 /// allows one full acquire wait plus one statement stalled to its bound.
 /// Shutdown then takes at most the job's 20-second grace or one timed flush in
 /// flight, then the final flush: 35 of the deployment's 60 seconds.
-pub const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 /// What the liveness check allows beyond each wait's own bound (see
 /// [`ProcessTorrentWorkerConfig::liveness_slack`]).
 pub const DEFAULT_LIVENESS_SLACK: Duration = Duration::from_secs(60);
@@ -274,7 +276,7 @@ pub const DEFAULT_LIVENESS_SLACK: Duration = Duration::from_secs(60);
 /// without TMDB settles in tens of milliseconds, TMDB adds round trips of up
 /// to seconds, and a job is cut at the 600 s timeout: one that hits it settles
 /// just after, in the last bucket.
-pub const JOB_DURATION_BUCKETS: [f64; 17] = [
+const JOB_DURATION_BUCKETS: [f64; 17] = [
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0,
     900.0,
 ];
@@ -2083,12 +2085,12 @@ mod tests {
             priority: 0,
         };
         let failures = WriterFailures::from_causes(vec![
-            crate::WriterFailureCause::Carved {
+            crate::writer_plan::WriterFailureCause::Carved {
                 info_hash: "a".to_owned(),
                 reason: CarveReason::Ambiguous,
                 error: "ambiguous a".to_owned(),
             },
-            crate::WriterFailureCause::Carved {
+            crate::writer_plan::WriterFailureCause::Carved {
                 info_hash: "b".to_owned(),
                 reason: CarveReason::Hint,
                 error: "hinted b (episodes)".to_owned(),
