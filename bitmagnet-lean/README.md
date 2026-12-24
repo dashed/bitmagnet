@@ -53,8 +53,9 @@ says otherwise. _B_ is the page size, _C_ the chunk size, both above 0:
 - A chunk has at most _C + B − 1_ torrents, and at least _C_ unless it is the last.
 - Each job has the mode, workflow and flags of its batch, and the priority: 4 if the flag `apis_enabled` is the
   boolean `false`, else 10. The job for the next chunk has the same message but for the cursor.
-- If each answer is a page of a table, a torrent that matches at every question is in exactly one job. The
-  other torrents may come, go or change between any two questions.
+- If each answer is a page of a table, a torrent that matches at every question, and is above the first cursor,
+  is in exactly one job. In a batch from the beginning, that is each one whose hash is not all zeros. The other
+  torrents may come, go or change between any two questions.
 - If all that ever matches is among _N_ torrents, the batch ends without an error, after at most
   _N / C + 1_ chunks.
 - If the table doesn't change, the jobs name exactly what matches above the first cursor.
@@ -70,6 +71,8 @@ says otherwise. _B_ is the page size, _C_ the chunk size, both above 0:
 
 **Assumed, or left out:**
 
+- **No torrent has a hash of zeros.** The importer refuses one, and the crawler checks the metadata of a torrent
+  against its hash. A batch from the beginning would leave it out, see above.
 - **The theorems are about planned jobs.** The handler skips a planned job if an equal one is waiting or
   running, so "in exactly one job" holds for the plan and not for the queue. Whether the torrent is then read
   again is a question for `batch_queue.spock`.

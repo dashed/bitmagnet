@@ -11,7 +11,7 @@
 //!   cargo test -p bitmagnet-queue --test lean_batch_planner -- --ignored
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -501,17 +501,18 @@ fn each_call_does_what_the_lean_definition_does() {
         |input: Calls| {
             let mut before = lean.ask(&json!({ "new": input.message }));
             let mut rust = seen_after(&input.message, &[]);
+            // Ephyra counts each time that a label is given, and this counts tests.
+            let mut kinds = BTreeSet::new();
             for (at, call) in input.calls.iter().enumerate() {
                 if before != rust {
                     break;
                 }
                 let after = lean.ask(&call.operation());
-                for kind in kinds_of(&input, at, &before, &after) {
-                    label(kind);
-                }
+                kinds.extend(kinds_of(&input, at, &before, &after));
                 rust = seen_after(&input.message, &input.calls[..=at]);
                 before = after;
             }
+            kinds.into_iter().for_each(label);
             TestResult::check(
                 before == rust,
                 format!("{input:?}\n  lean: {before:#}\n  rust: {rust:#}"),

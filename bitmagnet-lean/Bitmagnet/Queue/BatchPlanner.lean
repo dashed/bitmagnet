@@ -317,6 +317,17 @@ private theorem le_refl (a : InfoHash) : a ≤ a := Vector.le_refl a
 private theorem le_of_lt {a b : InfoHash} : a < b → a ≤ b := Vector.le_of_lt
 private theorem lt_of_le_of_lt {a b c : InfoHash} : a ≤ b → b < c → a < c := Vector.lt_of_le_of_lt
 
+private theorem not_lt_zeros : ∀ bytes : List UInt8, ¬ bytes < List.replicate bytes.length 0
+  | [] => by simp
+  | byte :: rest => by
+    simp only [List.length_cons, List.replicate_succ, List.cons_lt_cons_iff, not_or, not_and]
+    exact ⟨by simp, fun _ => not_lt_zeros rest⟩
+
+private theorem zero_lt {hash : InfoHash} (named : hash ≠ InfoHash.zero) : InfoHash.zero < hash := by
+  refine not_le.mp fun le => named (Vector.le_antisymm le (Vector.not_lt.mp fun lt => ?_))
+  have lt : hash.toList < InfoHash.zero.toList := lt
+  exact not_lt_zeros hash.toList (by rwa [Vector.length_toList])
+
 private theorem ascendsFrom_iff (previous : InfoHash) (page : List InfoHash) :
     Planner.ascendsFrom previous page = true ↔ (previous :: page).Pairwise (· < ·) := by
   induction page generalizing previous with
@@ -1029,6 +1040,19 @@ theorem batch_has_one_job_for_each_torrent {tables : Nat → Table} {chunks aske
     (plans.flatMap Plan.jobs).countP (fun job => hash ∈ job.infoHashes) = 1 :=
   countP_infoHashes (List.pairwise_cons.mp (batch_ascends ended)).2
     (batch_covers ended hash always above)
+
+/-- The same for a batch from the beginning, and for any torrent whose hash is not all zeros. That no
+torrent has that hash is an assumption about the table: the importer refuses one
+(`ErrNoInfoHash`), and the crawler checks the metadata of a torrent against its hash. What happens to
+one that is there all the same is `known_limit_the_zero_hash_has_no_job`. -/
+theorem batch_from_the_beginning_has_one_job_for_each_torrent {tables : Nat → Table}
+    {chunks asked : Nat} {message : BatchMessage} {plans : List Plan}
+    (beginning : message.infoHashGreaterThan = InfoHash.zero)
+    (ended : run (tablesOver tables) chunks asked message = .ok plans)
+    (hash : InfoHash) (always : ∀ asked, hash ∈ (tables asked).matching message.filter)
+    (named : hash ≠ InfoHash.zero) :
+    (plans.flatMap Plan.jobs).countP (fun job => hash ∈ job.infoHashes) = 1 :=
+  batch_has_one_job_for_each_torrent ended hash always (beginning ▸ zero_lt named)
 
 /-- Different elements of a list are at most as many as the list has. -/
 private theorem length_le_of_subset {xs ys : List InfoHash} (ascends : xs.Pairwise (· < ·))

@@ -465,6 +465,7 @@ theorem Bitmagnet.Queue.addPage_takes_iff                                       
 theorem Bitmagnet.Queue.apisDisabled_iff                                         Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.batch_ascends                                            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.batch_ends                                               Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.batch_from_the_beginning_has_one_job_for_each_torrent  Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.batch_has_one_job_for_each_torrent                       Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.batch_of_an_unchanging_table                             Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.batch_takes_only_matches                                 Classical.choice, Quot.sound, propext
