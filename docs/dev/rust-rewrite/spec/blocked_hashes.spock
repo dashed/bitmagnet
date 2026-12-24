@@ -55,6 +55,11 @@ type Mistake =
     | NeverFlushes
     // The filter is read and written without the lock.
     | TakesNoLock
+    // It asks for the lock and reads the filter in one statement, so it sees the filter as it was
+    // when it began to wait.
+    | ReadsAsItWaits
+    // It takes the filter's lock before it has the torrent's row.
+    | TakesTheFilterFirst
     // Every deletion is refused.
     | DeletesNothing
 
@@ -77,6 +82,12 @@ type At =
     | Read { t: Torrent, is_stale: Bool }
     // Its transaction holds the torrent's row, and has not touched the filter.
     | Deleting { t: Torrent }
+    // As above, but it has read the filter already, and only then gets the lock. A mistake.
+    | Waiting { t: Torrent, was: Set<Torrent> }
+    // It has the filter's lock, and only then gets the torrent's row. A mistake.
+    | FilterOnly { t: Torrent, was: Set<Torrent> }
+    // Go's flush. It has deleted whatever has these hashes, and has not touched the filter.
+    | Clearing { adds: Set<Torrent> }
     // Its transaction has read the filter, and will write it with these hashes. `t` is the torrent
     // that it deletes too. A flush has none.
     | Writing { t: Option<Torrent>, was: Set<Torrent>, adds: Set<Torrent> }
@@ -146,6 +157,9 @@ impl State {
             Idle => false,
             Read { t: mine,.. } => mine == t,
             Deleting { t: mine } => mine == t,
+            Waiting { t: mine,.. } => mine == t,
+            FilterOnly { t: mine,.. } => mine == t,
+            Clearing { .. } => false,
             Writing { t: mine,.. } => mine == Some(t),
             Settling { t: mine } => mine == t,
         }
@@ -155,7 +169,11 @@ impl State {
     fn holds_the_row(self, p: Process, t: Torrent) -> Bool {
         match self.at[p] {
             Deleting { t: mine } => mine == t,
-            Writing { t: mine,.. } => mine == Some(t),
+            Waiting { t: mine,.. } => mine == t,
+            Clearing { adds } => t in adds,
+            Writing { t: Some(mine),.. } => mine == t,
+            // Our flush of rows deletes nothing.
+            Writing { t: None, adds,.. } => p in GO && t in adds,
             _ => false,
         }
     }
@@ -163,6 +181,7 @@ impl State {
     fn holds_the_filter(self, p: Process) -> Bool {
         match self.at[p] {
             Writing { .. } => true,
+            FilterOnly { .. } => true,
             _ => false,
         }
     }
@@ -253,7 +272,7 @@ impl State {
     // no longer what it read. Go does not look.
     action delete(self, p: Process) -> State {
         require let Read { t, is_stale } = self.at[p];
-        require self.is_free(t);
+        require self.is_free(t) && !self.makes(p, TakesTheFilterFirst);
         if is_stale && self.torrent[t] != Gone && !(p in GO) {
             self.moves(p, Idle)
         } else {
@@ -261,27 +280,63 @@ impl State {
         }
     }
 
-    // The transaction that deletes takes the filter's lock last, and reads the filter.
+    // The filter's lock comes last. Once a transaction has it, it only writes the filter and commits.
     action take_filter(self, p: Process) -> State {
-        require let Deleting { t } = self.at[p];
-        require self.keeps(p) == Filter && self.filter_is_free();
-        require !(MISTAKE in {RecordsBefore, RecordsAfter});
-        self.moves(p, Writing { t: Some(t), was: self.filter, adds: {t} })
+        match self.at[p] {
+            Deleting { t } => {
+                require self.keeps(p) == Filter && !(MISTAKE in {RecordsBefore, RecordsAfter});
+                if self.makes(p, ReadsAsItWaits) {
+                    self.moves(p, Waiting { t, was: self.filter })
+                } else {
+                    require self.filter_is_free();
+                    self.moves(p, Writing { t: Some(t), was: self.filter, adds: {t} })
+                }
+            },
+            Waiting { t, was } => {
+                require self.filter_is_free();
+                self.moves(p, Writing { t: Some(t), was, adds: {t} })
+            },
+            Clearing { adds } => {
+                require self.filter_is_free();
+                self.moves(p, Writing { t: None, was: self.filter, adds })
+            },
+            Read { t,.. } => {
+                require self.makes(p, TakesTheFilterFirst) && self.filter_is_free();
+                self.moves(p, FilterOnly { t, was: self.filter })
+            },
+            FilterOnly { t, was } => {
+                require self.is_free(t);
+                self.moves(p, Writing { t: Some(t), was, adds: {t} })
+            },
+            _ => {
+                require false;
+                self
+            },
+        }
     }
 
     // A transaction of its own that moves hashes to the filter.
     action flush(self, p: Process) -> State {
-        require self.at[p] == Idle && self.filter_is_free() && !self.makes(p, NeverFlushes);
+        require self.at[p] == Idle && !self.makes(p, NeverFlushes);
         let adds = if self.keeps(p) == Memory { self.memory[p] } else { self.rows };
         require adds != {} && (self.keeps(p) != Rows || !self.rows_are_taken());
-        let flushing = self.moves(p, Writing { t: None, was: self.filter, adds });
-        if self.makes(p, ClearsFirst) {
-            Self {
-                ..flushing,
-                rows: {},
-            }
+        // Go's flush begins with the deletion of whatever has these hashes.
+        if p in GO {
+            require all t in adds {
+                self.is_free(t)
+            };
+            self.moves(p, Clearing { adds })
         } else {
-            flushing
+            require self.filter_is_free();
+            let flushing = self.moves(p, Writing { t: None, was: self.filter, adds });
+            if self.makes(p, ClearsFirst) {
+                Self {
+                    ..flushing,
+                    rows: {},
+                }
+            } else {
+                flushing
+            }
         }
     }
 
@@ -359,12 +414,6 @@ impl State {
             Deleting { .. } => {
                 self.keeps(p) != Filter || MISTAKE in {RecordsBefore, RecordsAfter}
             },
-            // Go's flush deletes too, so it waits for whoever has a torrent. Ours only looks
-            // whether a torrent is there.
-            Writing { t: None, adds,.. } => !(p in GO)
-            || all t in adds {
-                self.is_free(t)
-            },
             Writing { .. } => true,
             _ => false,
         }
@@ -385,6 +434,8 @@ impl State {
         let left = self.moves(p, Idle).breaks();
         match self.at[p] {
             Deleting { t } => left.fails_a_run(t),
+            Waiting { t,.. } => left.fails_a_run(t),
+            FilterOnly { t,.. } => left.fails_a_run(t),
             Writing { t: Some(t),.. } => left.fails_a_run(t),
             _ => left,
         }
@@ -402,7 +453,10 @@ impl State {
 
     action roll_back(self, p: Process) -> State {
         require self.faults < FAULTS;
-        require self.holds_the_filter(p) || self.can_commit(p);
+        require self.holds_the_filter(p)
+        || exists t: Torrent {
+            self.holds_the_row(p, t)
+        };
         self.hears_of_a_failure(p)
     }
 
@@ -510,6 +564,11 @@ impl State {
         }
     }
 
+    // Whoever writes the filter keeps what the others have written, Go's hashes too.
+    fn nothing_leaves_the_filter(self, next: State) -> Bool {
+        self.filter <= next.filter
+    }
+
     // Once the deletion is committed, the hash is in the filter or on its way there.
     fn no_hash_is_forgotten(self) -> Bool {
         all t in self.deleted {
@@ -517,6 +576,25 @@ impl State {
             || exists p: Process {
                 t in self.memory[p]
             }
+        }
+    }
+
+    fn waits_for(self, p: Process, q: Process) -> Bool {
+        p != q
+        && match self.at[p] {
+            Deleting { .. } => self.keeps(p) == Filter && self.holds_the_filter(q),
+            Waiting { .. } => self.holds_the_filter(q),
+            Clearing { .. } => self.holds_the_filter(q),
+            FilterOnly { t,.. } => self.holds_the_row(q, t),
+            _ => false,
+        }
+    }
+
+    // Two transactions never wait for each other. A process that has read a torrent holds nothing yet.
+    fn no_deadlock(self) -> Bool {
+        all p: Process,
+        q: Process {
+            !(self.waits_for(p, q) && self.waits_for(q, p))
         }
     }
 
@@ -592,7 +670,9 @@ model writes_the_filter {
         State::no_deleted_torrent_fails,
         State::the_crawler_brings_nothing_back,
         State::processed_means_deleted,
+        State::no_deadlock,
     ];
+    step_properties = [State::nothing_leaves_the_filter];
     symmetry = [
         Torrent,
         Process,
@@ -638,6 +718,7 @@ model writes_the_filter_beside_go {
     invariants = [
         State::no_hash_is_forgotten,
         State::the_crawler_brings_nothing_back,
+        State::no_deadlock,
     ];
     symmetry = [Torrent];
 }
@@ -713,6 +794,30 @@ model bug_writes_the_filter_without_the_lock_beside_go {
     const MISTAKE = TakesNoLock;
     const FAULTS = 0;
     expect = invariant(State::no_hash_is_forgotten);
+}
+
+// One statement that takes the lock and reads the filter sees it as it was before the wait. That
+// drops what another process wrote in the meantime.
+model bug_reads_the_filter_as_it_waits {
+    ..writes_the_filter;
+    const MISTAKE = ReadsAsItWaits;
+    const FAULTS = 0;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+model bug_reads_the_filter_as_it_waits_for_go {
+    ..writes_the_filter_beside_go;
+    const MISTAKE = ReadsAsItWaits;
+    const FAULTS = 0;
+    expect = step_property(State::nothing_leaves_the_filter);
+}
+
+// Go's flush has deleted the torrent and waits for the filter, whose lock waits for the torrent.
+model bug_takes_the_filter_before_the_torrent {
+    ..writes_the_filter_beside_go;
+    const MISTAKE = TakesTheFilterFirst;
+    const FAULTS = 0;
+    expect = invariant(State::no_deadlock);
 }
 
 model bug_a_job_does_not_ask {

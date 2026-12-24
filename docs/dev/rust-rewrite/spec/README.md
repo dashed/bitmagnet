@@ -23,6 +23,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes, if the transaction that deletes the torrent also writes the hash. **No today.** See [below](#where-a-blocked-hash-is-kept) |
+| `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Go's flush can still take two torrents in another order. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
@@ -449,7 +450,12 @@ What each needs is shown by a `bug_` model:
 
 - The hash is written in the transaction that deletes. Before it, a rollback leaves a good torrent
   blocked. After it, a kill forgets the hash.
-- Whoever writes the filter takes the lock first, and then reads it. Go does the same.
+- Whoever writes the filter takes its lock first, and reads it in a later statement. A statement
+  that does both sees the filter as it was before the wait, and drops what was written meanwhile.
+  Go does it right too.
+- The filter's lock comes last, after the torrents, because Go's flush takes them in that order. The
+  other way round, the two can wait for each other. `deletion_locks.spock` checks the order for
+  several torrents, which ours take in the order of their hashes.
 - A flush removes only the rows that it has read, in the transaction that writes the filter. It
   leaves out what has come back, and something has to start it.
 
