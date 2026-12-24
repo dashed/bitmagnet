@@ -9,34 +9,24 @@ use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::routing::get;
 use axum::Router;
 use bitmagnet_search_query::{SearchQueryError, SearchResultItem, TorznabSearchParams};
-use thiserror::Error;
 
 use crate::config::{Config, Profile};
 use crate::mapping::to_search_params;
-use crate::request::{parse, profile_name, FUNCTION_CAPS};
+use crate::request::{parse, profile_name, query_pairs, FUNCTION_CAPS};
 use crate::response::TorznabError;
 use crate::result_map::to_search_result;
 use crate::xml::XmlError;
 
 const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
 
-/// Search failures surfaced by a [`SearchClient`] implementation.
-#[derive(Debug, Error)]
-pub enum SearchError {
-    #[error(transparent)]
-    Query(#[from] SearchQueryError),
-    #[error("{0}")]
-    Backend(String),
-}
-
 /// Search execution boundary. T3 supplies the real Lane Q/PgPool client;
 /// handler tests use an in-memory implementation.
 #[async_trait]
-pub trait SearchClient: Send + Sync + 'static {
+pub(crate) trait SearchClient: Send + Sync + 'static {
     async fn search(
         &self,
         params: TorznabSearchParams,
-    ) -> Result<Vec<SearchResultItem>, SearchError>;
+    ) -> Result<Vec<SearchResultItem>, SearchQueryError>;
 }
 
 struct ServiceState<C> {
@@ -54,7 +44,7 @@ impl<C> Clone for ServiceState<C> {
 }
 
 /// Builds the dependency-injected Torznab and liveness routes.
-pub fn router<C>(config: Config, client: Arc<C>) -> Router
+pub(crate) fn router<C>(config: Config, client: Arc<C>) -> Router
 where
     C: SearchClient,
 {
@@ -97,7 +87,7 @@ where
     };
 
     let raw_query = raw_query.unwrap_or_default();
-    let request = parse(form_urlencoded::parse(raw_query.as_bytes()));
+    let request = parse(query_pairs(&raw_query));
 
     if request.type_.is_empty() {
         return xml_response(
@@ -157,12 +147,12 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
     use bitmagnet_search_query::{
-        ContentRef, ContentType, Criteria, Episodes, SearchResultItem, TorrentContentAttribute,
-        TorznabSearchParams, VideoResolution,
+        ContentRef, ContentType, Criteria, Episodes, SearchQueryError, SearchResultItem,
+        TorrentContentAttribute, TorznabSearchParams, VideoResolution,
     };
     use tower::ServiceExt;
 
-    use super::{router, SearchClient, SearchError, XML_CONTENT_TYPE};
+    use super::{router, SearchClient, XML_CONTENT_TYPE};
     use crate::config::{Config, Profile};
     use crate::response::TorznabError;
 
@@ -185,7 +175,7 @@ mod tests {
         async fn search(
             &self,
             params: TorznabSearchParams,
-        ) -> Result<Vec<SearchResultItem>, SearchError> {
+        ) -> Result<Vec<SearchResultItem>, SearchQueryError> {
             self.calls
                 .lock()
                 .expect("mock call lock is not poisoned")
@@ -201,8 +191,8 @@ mod tests {
         async fn search(
             &self,
             _params: TorznabSearchParams,
-        ) -> Result<Vec<SearchResultItem>, SearchError> {
-            Err(SearchError::Backend("backend unavailable".to_owned()))
+        ) -> Result<Vec<SearchResultItem>, SearchQueryError> {
+            Err(SearchQueryError::TimedOut)
         }
     }
 
@@ -420,7 +410,10 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some(XML_CONTENT_TYPE)
         );
-        assert_eq!(body, b"failed to search: backend unavailable\n");
+        assert_eq!(
+            body,
+            b"failed to search: the search reached its time limit\n"
+        );
     }
 
     #[tokio::test]

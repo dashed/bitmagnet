@@ -2,7 +2,9 @@
 //! and [`Result`] alias, runtime [`Config`], tracing, metrics, and server
 //! bootstrap helpers.
 
+pub mod backoff;
 pub mod config;
+pub mod go;
 pub mod metrics;
 pub mod serve;
 pub mod strcase;

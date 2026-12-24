@@ -119,6 +119,8 @@ So what's happening here?
   - Delete the `imdb` field which won't be recognised by **bitmagnet**
   - Delete any `null` values to reduce the payload size
 - Next we'll pipe the final result to **bitmagnet**'s `/import` endpoint; you'll see feedback as the import progresses; watch out for any errors in the logs!
+  - The import is complete only if the last line of the answer says `import complete`. The status can be 200 even if some items were not saved, because it is sent with the first count
+  - Keep the header `Connection: close` for older versions: without it, they lose some of the items if there are more than 10,000
 
 Total time for the import will depend on the number of imported records and on your hardware. For me it took about 10 minutes to import 1.5 million records on M2 MacBook Air.
 

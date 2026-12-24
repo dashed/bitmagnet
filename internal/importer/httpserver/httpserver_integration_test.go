@@ -47,8 +47,14 @@ func newFixture(t *testing.T) fixture {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = reader.Close() })
 
+	_, err = reader.Exec("ALTER TABLE torrents ADD CHECK (name <> 'refused')")
+	require.NoError(t, err)
+
 	query := dao.Use(db)
-	i := importer.New(importer.Params{Dao: lazy.New(func() (*dao.Query, error) { return query, nil })})
+	i := importer.New(importer.Params{
+		Dao:    lazy.New(func() (*dao.Query, error) { return query, nil }),
+		Logger: zap.NewNop().Sugar(),
+	})
 
 	return fixture{
 		option: New(Params{Importer: i.Importer, Logger: zap.NewNop().Sugar()}).Option,
@@ -124,6 +130,11 @@ func lines(from, to int, source string) string {
 	return b.String()
 }
 
+// refusedLine is an item that this test's database does not take.
+func refusedLine(source string) string {
+	return fmt.Sprintf(`{"Source":%q,"InfoHash":"%040x","Name":"refused","Size":42}`+"\n", source, 1)
+}
+
 func post(t *testing.T, address string, body io.Reader) (int, string) {
 	t.Helper()
 
@@ -188,7 +199,7 @@ func TestARepeatedImport(t *testing.T) {
 		status, answer := post(t, address, strings.NewReader(lines(1, 200, "s")))
 		require.Equal(t, http.StatusOK, status, answer)
 		require.Equal(t, 200, f.count(t, links))
-		require.Equal(t, 2*n, f.count(t, jobs))
+		require.Equal(t, 2, f.count(t, jobs), "import %d", n)
 	}
 }
 
@@ -203,11 +214,8 @@ func TestABadLineClosesTheImport(t *testing.T) {
 	require.Equal(t, 2, f.count(t, links))
 	require.Equal(t, 1, f.count(t, jobs))
 
-	// The torrent's job still waits, so the group before the bad line fails, and the answer says both.
-	status, _ = post(t, address, strings.NewReader(lines(4, 4, "s")))
-	require.Equal(t, http.StatusOK, status)
-
-	status, answer = post(t, address, strings.NewReader(lines(4, 4, "s")+"{not json\n"))
+	// If the group before the bad line fails, the answer says both.
+	status, answer = post(t, address, strings.NewReader(refusedLine("s")+"{not json\n"))
 	require.Equal(t, http.StatusBadRequest, status)
 	require.Equal(t, "invalid character 'n' looking for beginning of object key string\n"+
 		"one or more items failed to import", answer)
@@ -237,18 +245,14 @@ func TestALineWithoutAHashIsRefused(t *testing.T) {
 	}
 }
 
-// The first group meets an earlier import's waiting job, and is rolled back with its new source.
-func TestAClashDoesNotFailTheNextGroup(t *testing.T) {
+// The first group is rolled back with its new source.
+func TestAGroupThatFailsDoesNotFailTheNext(t *testing.T) {
 	f := newFixture(t)
 	address, _ := f.serve(t)
-
-	status, _ := post(t, address, strings.NewReader(lines(1, 1, "old")))
-	require.Equal(t, http.StatusOK, status)
-
 	body, sender := io.Pipe()
 
 	go func() {
-		_, _ = io.WriteString(sender, lines(1, 1, "new"))
+		_, _ = io.WriteString(sender, refusedLine("new"))
 		// Longer than the pause that saves a partly filled group.
 		time.Sleep(1500 * time.Millisecond)
 		_, _ = io.WriteString(sender, lines(2, 2, "new"))
@@ -259,8 +263,8 @@ func TestAClashDoesNotFailTheNextGroup(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, status)
 	require.Equal(t, "one or more items failed to import", answer)
 	require.Equal(t, 1, f.count(t, links+" WHERE source = 'new' AND torrents.name = 'torrent 2'"))
-	require.Equal(t, 2, f.count(t, links))
-	require.Equal(t, 2, f.count(t, jobs))
+	require.Equal(t, 1, f.count(t, links))
+	require.Equal(t, 1, f.count(t, jobs))
 }
 
 // The client leaves while its first group waits in PostgreSQL, with ten more items to send.

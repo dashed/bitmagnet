@@ -46,6 +46,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use bitmagnet_common::backoff::next_round_secs;
 use bitmagnet_db::{
     connect, read_changed_torrent_keys, stream_torrents_for_index_info_hashes, ChangeSource,
     DbConfig, PgPool, TorrentForIndex,
@@ -66,10 +67,6 @@ pub const DEFAULT_FOLLOW_MAX_WINDOW_SECS: i64 = 3600;
 pub const DEFAULT_FOLLOW_BATCH_SIZE: usize = 1000;
 pub const DEFAULT_KEY_PAGE_SIZE: i64 = 100_000;
 pub const DEFAULT_WATERMARK_FILE_NAME: &str = "watermark";
-
-/// Backoff cap for a failing follow loop: repeated error ticks settle at one
-/// retry per 5 minutes rather than hammering PostgreSQL.
-const FOLLOW_MAX_BACKOFF_SECS: u64 = 300;
 
 /// Follow-loop runtime configuration, normally built from CLI flags/env.
 #[derive(Debug, Clone)]
@@ -370,7 +367,7 @@ impl<I: FollowedIndex> Follower<I> {
                     until = window.until,
                     consecutive_failures = self.consecutive_failures,
                     backoff_secs =
-                        follow_backoff_secs(self.config.interval_secs, self.consecutive_failures),
+                        next_round_secs(self.config.interval_secs, self.consecutive_failures),
                     watermark_epoch = self.checkpoint.epoch,
                     watermark_age_secs = self.watermark_age(),
                     duration_ms = started.elapsed().as_millis() as u64,
@@ -552,23 +549,6 @@ fn window_has_backlog(window: FollowWindow, now_epoch: i64, carve_lag_secs: i64)
     window.until < lagged_until(now_epoch, carve_lag_secs)
 }
 
-/// Seconds to sleep before the next follow tick. On success
-/// (`consecutive_failures == 0`) this is the base interval; after the nth
-/// consecutive failure it is `min(interval * 2^(n-1), 300)`.
-#[must_use]
-pub fn follow_backoff_secs(interval_secs: u64, consecutive_failures: u32) -> u64 {
-    let interval_secs = interval_secs.max(1);
-    if consecutive_failures == 0 {
-        return interval_secs;
-    }
-    let factor = 1u64
-        .checked_shl(consecutive_failures - 1)
-        .unwrap_or(u64::MAX);
-    interval_secs
-        .saturating_mul(factor)
-        .min(FOLLOW_MAX_BACKOFF_SECS)
-}
-
 /// Seconds to sleep after a tick. A successful capped window should immediately
 /// carve the next backlog slice; failures still use exponential backoff.
 #[must_use]
@@ -580,15 +560,15 @@ pub fn follow_sleep_secs(
     if consecutive_failures == 0 && backlog_remaining {
         0
     } else {
-        follow_backoff_secs(interval_secs, consecutive_failures)
+        next_round_secs(interval_secs, consecutive_failures)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        carve_window, carve_window_with_max, follow_backoff_secs, follow_sleep_secs,
-        seed_watermark, window_has_backlog, Checkpoint, FollowWindow, BACKFILL_OVERLAP_SECS,
+        carve_window, carve_window_with_max, follow_sleep_secs, seed_watermark, window_has_backlog,
+        Checkpoint, FollowWindow, BACKFILL_OVERLAP_SECS,
     };
     use crate::pathsearch::watermark::read_watermark;
     use crate::writer::commit;
@@ -718,29 +698,6 @@ mod tests {
             }
         );
         assert!(!window_has_backlog(third, now, lag));
-    }
-
-    #[test]
-    fn backoff_is_base_interval_when_no_failures() {
-        assert_eq!(follow_backoff_secs(15, 0), 15);
-        assert_eq!(follow_backoff_secs(60, 0), 60);
-    }
-
-    #[test]
-    fn backoff_doubles_each_consecutive_failure() {
-        assert_eq!(follow_backoff_secs(15, 1), 15);
-        assert_eq!(follow_backoff_secs(15, 2), 30);
-        assert_eq!(follow_backoff_secs(15, 3), 60);
-        assert_eq!(follow_backoff_secs(15, 4), 120);
-        assert_eq!(follow_backoff_secs(15, 5), 240);
-    }
-
-    #[test]
-    fn backoff_caps_at_300_seconds_and_saturates() {
-        assert_eq!(follow_backoff_secs(15, 6), 300);
-        assert_eq!(follow_backoff_secs(60, 4), 300);
-        assert_eq!(follow_backoff_secs(15, 100), 300);
-        assert_eq!(follow_backoff_secs(u64::MAX, u32::MAX), 300);
     }
 
     #[test]
