@@ -438,7 +438,7 @@ impl DhtRuntime {
         let client = DhtRuntimeClient::new(local_id, &registry, config.query_timeout, weak_sender);
         let health = client.health();
 
-        let mut supervisor = DhtConcurrentSupervisor::with_inbound_policy(
+        let mut supervisor = DhtConcurrentSupervisor::new(
             receiver,
             registry.clone(),
             sender,

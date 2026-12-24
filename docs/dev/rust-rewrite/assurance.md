@@ -57,12 +57,12 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/inbound.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `KrpcMessage::decode_inbound\(` only in `bitmagnet-dht/src/receive.rs`; `KrpcMessage::decode\(` only in tests
-- **Ways around it:** `KrpcMessage::decode` in `krpc.rs` is a second decoder with other rules. Only tests call it.
+- **Ways around it:** none known
 - **Now:** none. Fixed cases, and recorded answers of Go.
 - **Evidence:** none that gives a level
 - **Controls:** none yet
 - **Missing:** Anything that holds for every input.
-- **Architecture:** Move `KrpcMessage::decode` into the tests, so that there is one way in.
+- **Architecture:** None before the proof: `decode_inbound` is the only way in.
 - **Way to L5:** Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length.
 - **Done when:** The harnesses run in CI, each kind of message is shown to be reachable, and two planted bugs for each rule are refused.
 - **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38)
@@ -561,8 +561,5 @@ CI fails if there is another one, or if one of these is wired up or gone.
 
 - `bitmagnet-common/src/config.rs`: Settings in layers, from the first days of the port. Each program reads its environment by itself. To be used by the one program of [#41](https://github.com/dashed/bitmagnet/issues/41) and [#59](https://github.com/dashed/bitmagnet/issues/59), or deleted there.
 - `bitmagnet-common/src/strcase.rs`: Goes with `config.rs`.
-- `bitmagnet-dht/src/dht_supervisor.rs`: An early way to run the DHT. `dht_concurrent_supervisor.rs` took its place. To be deleted with its tests.
-- `bitmagnet-dht/src/ping_find_node_driver.rs`: Goes with `dht_supervisor.rs`.
-- `bitmagnet-dht/src/ping_find_node_supervisor.rs`: Goes with `dht_supervisor.rs`.
 - `bitmagnet-graphql/src/normalize.rs`: For one test. Goes with GraphQL, see [#44](https://github.com/dashed/bitmagnet/issues/44).
 - `bitmagnet-queue/src/gc_pg.rs`: Not wired up yet, see `queue-cleanup`.
