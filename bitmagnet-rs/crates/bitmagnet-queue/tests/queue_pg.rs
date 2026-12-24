@@ -25,7 +25,7 @@ use tokio::sync::{oneshot, Mutex};
 #[path = "queue_pg/rights.rs"]
 mod rights;
 
-const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
+const TEST_DATABASE_NAME: &str = "bitmagnet_queue_test";
 
 async fn reset(pool: &PgPool) {
     sqlx::query("TRUNCATE queue_jobs, queue_mirror_cursors, torrents, content CASCADE")
