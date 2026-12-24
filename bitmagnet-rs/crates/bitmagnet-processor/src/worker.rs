@@ -127,8 +127,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bitmagnet_blocking::{BlockingFinalizeOutcome, BlockingFinalizer, BlockingStoreOp};
 use bitmagnet_queue::{
-    ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict,
-    ProcessTorrentAdmission, ProcessTorrentParams, QueueJob, QueuePgError, QueueStore,
+    AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, ProcessTorrentAdmission,
+    ProcessTorrentParams, QueueJob, QueuePgError, QueueStore,
 };
 use futures::FutureExt;
 use prometheus::{Gauge, HistogramVec, IntCounterVec};
@@ -1029,15 +1029,10 @@ impl ProcessTorrentWorker {
                 "processed"
             }
             AdmittedConsumeOutcome::Split { job, children } => {
-                let inserted = children
-                    .iter()
-                    .filter(|child| matches!(child, ActiveJobInsertReceipt::Inserted { .. }))
-                    .count();
                 tracing::info!(
                     job_id = %job.id,
                     retries = job.retries,
-                    jobs = children.len(),
-                    inserted,
+                    jobs = children,
                     "process_torrent job split into single-torrent jobs"
                 );
                 // Only a refusal as the queue's only consumer splits a job.
@@ -2123,7 +2118,7 @@ mod tests {
             let _ = notes.refused.set(reason);
             let split = AdmittedConsumeOutcome::Split {
                 job: job.clone(),
-                children: Vec::new(),
+                children: 2,
             };
             assert!(!worker.observe(&split, &notes));
         }
