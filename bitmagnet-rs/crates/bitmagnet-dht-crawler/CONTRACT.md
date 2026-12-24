@@ -965,7 +965,9 @@ block_calls_started = banned + shutdown_block_calls_cancelled
 
 Completed tasks, completed block calls, and completed persistence sends retain
 their normal classification equations. Queued shutdown drops were never
-dequeued and remain separate. Every counter is saturating and monotonic;
+dequeued and remain separate. The peers of a request count from when the work on
+it begins. If a stop drops the request before that, it counts as cancelled, and
+its peers are in no counter. Every counter is saturating and monotonic;
 snapshots read fields independently with relaxed ordering, so conservation is
 promised only after exit.
 
@@ -1305,6 +1307,33 @@ again when it comes across their hashes again.
 
 For a single stage, that is the `run(shutdown)` which the rest of this section is
 about. The supervisor also uses it when another stage has failed.
+
+### The loop of a stage
+
+Get-peers, scrape, request-metainfo and source persistence do not receive, collect
+batches, limit, stop or count by themselves. That is `stage.rs`, whose
+documentation has the rules. A stage says what to do with a request or a batch and
+where the results go.
+
+- **The limit** covers a request until its result is in the next route. So the
+  results that wait for room there are no more than `max_inflight`.
+- **The counts** are kept where a request or a result leaves the stage, whichever
+  way that is. So a request is counted once by construction. A dropped call that
+  blocks a hash or writes a batch is counted as such: it may have taken effect.
+- **A panic** in a task closes the route, drops the other tasks as if the stage had
+  been told to end, counts them, and goes on in the caller. The supervisor sees
+  it and tells the other stages to end. Before, a panic counted nothing. Only the
+  request that the task worked on is in no public counter: the exit has the panic.
+
+**Triage** takes its batches from the module too (`Intake`), so it shares when a
+batch goes to work, that the queue is taken until all senders are gone, and what
+happens to the queue and to a batch that fills up when the stage ends. It has a
+loop of its own, because it ends when a next route is closed, and gives back the
+request that it could not hand on. So it still has to see to these by itself:
+
+- It works on one batch at a time, and takes nothing meanwhile.
+- When it ends within a batch, it counts what is left of it, each request once.
+- It hands requests on one after the other and in order, and waits for room.
 
 ### How a stage ends early
 
