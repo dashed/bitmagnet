@@ -59,7 +59,54 @@ func TestSpockDrive(t *testing.T) {
 
 	defer func() { _ = d.workerLetsGo() }()
 
-	spockdrive.Serve(t, d.answer)
+	serveQueue(t, d)
+}
+
+// queueDriver is a queue whose real code takes the steps that spock picks.
+type queueDriver interface {
+	reset() error
+	step(action string, args []json.RawMessage) error
+	state() (map[string]any, error)
+	exec(sql string, args ...any) error
+}
+
+// serveQueue answers `spock test` for a model that counts due times in ticks.
+//
+// A retry that isn't due yet is put half a tick from now after every step, like a job that enqueue
+// makes. The first retry is due after 16 seconds, and on a busy machine the next steps take longer.
+// One that is due already stays as it is, so a worker that doesn't wait is still noticed.
+func serveQueue(t *testing.T, d queueDriver) {
+	t.Helper()
+
+	half := (driveTick / 2).Seconds()
+
+	spockdrive.Serve(t, func(request spockdrive.Request) (map[string]any, error) {
+		var err error
+
+		switch request.Op {
+		case spockdrive.Reset:
+			err = d.reset()
+		case spockdrive.Step:
+			err = d.step(request.Action, request.Args)
+		default:
+			err = fmt.Errorf("unknown op %q", request.Op)
+		}
+
+		if err != nil {
+			return nil, err
+		}
+
+		if err := d.exec(
+			`UPDATE queue_jobs SET run_after = clock_timestamp() + ? * interval '1 second'
+			 WHERE status = 'retry' AND run_after > clock_timestamp()
+			   AND run_after < clock_timestamp() + ? * interval '1 second'`,
+			half, half,
+		); err != nil {
+			return nil, err
+		}
+
+		return d.state()
+	})
 }
 
 // queueDrive is the queue's three parties: the Go queue server under test, a worker that
@@ -78,27 +125,6 @@ type queueDrive struct {
 	held     string
 	// Ticks since the claim. The lock keeps the driver from ageing the row until it ends.
 	heldTicks int
-}
-
-func (d *queueDrive) answer(request spockdrive.Request) (map[string]any, error) {
-	var err error
-
-	switch request.Op {
-	case spockdrive.Reset:
-		err = d.reset()
-	case spockdrive.Step:
-		if err = d.step(request.Action, request.Args); err == nil {
-			err = keepRetriesWaiting(d.exec)
-		}
-	default:
-		err = fmt.Errorf("unknown op %q", request.Op)
-	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	return d.state()
 }
 
 func (d *queueDrive) reset() error {
@@ -263,20 +289,6 @@ func (d *queueDrive) tick() error {
 	}
 
 	return d.age(1, "id <> ?", d.held)
-}
-
-// keepRetriesWaiting puts a retry that isn't due yet half a tick from now, like a job that enqueue
-// makes. The first retry is due after 16 seconds, and on a busy machine the next steps take longer.
-// One that is due already stays as it is, so a worker that doesn't wait is still noticed.
-func keepRetriesWaiting(exec func(sql string, args ...any) error) error {
-	half := (driveTick / 2).Seconds()
-
-	return exec(
-		`UPDATE queue_jobs SET run_after = clock_timestamp() + ? * interval '1 second'
-		 WHERE status = 'retry' AND run_after > clock_timestamp()
-		   AND run_after < clock_timestamp() + ? * interval '1 second'`,
-		half, half,
-	)
 }
 
 // age makes jobs older by moving their run_after back, since the code reads the real clock.
