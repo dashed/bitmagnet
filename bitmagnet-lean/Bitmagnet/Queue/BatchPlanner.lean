@@ -1,4 +1,6 @@
-import Bitmagnet.Queue.BatchPlan
+module
+
+public import Bitmagnet.Queue.BatchPlan
 
 /-!
 # The batch planner
@@ -14,6 +16,8 @@ how the two are compared. The second half proves what the planner promises.
 
 Left out: the JSON of a job, and the fingerprint that is computed from it.
 -/
+
+@[expose] public section
 
 namespace Bitmagnet.Queue
 
@@ -229,7 +233,7 @@ order. -/
 abbrev Database := Nat → Selection → List InfoHash
 
 /-- How far `fill` still is from its end, at most. -/
-private def Planner.left (p : Planner) : Nat :=
+def Planner.left (p : Planner) : Nat :=
   if p.done then 0
   else if p.chunkSize = 0 then p.message.chunkSize.toNat + 1
   else p.message.chunkSize.toNat - p.chunkSize.toNat
@@ -494,7 +498,7 @@ private theorem Filled.start (message : BatchMessage) : Filled message [] (.new 
   jobs_eq := rfl
   ascends := by simp
   cursor_eq := rfl
-  count_eq := rfl
+  count_eq := by rw [← UInt64.toNat_inj, toNat_ofNatClamp]; rfl
   sizes := by simp
   bound := by simp; omega
 
@@ -1230,6 +1234,13 @@ theorem known_limit_page_size_zero_selects_nothing (table : Table) (message : Ba
   simp only [empty]
   exact ⟨rfl, rfl, rfl⟩
 
+private theorem ones_named : (Vector.replicate 20 1 : InfoHash) ≠ InfoHash.zero := fun same => by
+  simpa [InfoHash.zero] using congrArg (·[0]) same
+
+private theorem ones_taken {p : Planner} (is_open : p.finalized = false) (start : p.maxInfoHash = InfoHash.zero)
+    (size : 1 ≤ p.message.batchSize.toNat) : (p.addPage [.replicate 20 1]).1 = .ok () :=
+  (addPage_takes_iff ..).mpr ⟨is_open, fun _ => size, by simpa [start] using zero_lt ones_named⟩
+
 /-- `chunk_is_bounded` needs a chunk size above 0, because the first page is read in any case. -/
 theorem known_limit_chunk_size_zero_takes_a_page :
     ∃ (message : BatchMessage) (page : List InfoHash),
@@ -1237,7 +1248,10 @@ theorem known_limit_chunk_size_zero_takes_a_page :
       ((Planner.new message).addPage page).1 = .ok () ∧
       message.chunkSize.toNat + message.batchSize.toNat - 1 <
         (infoHashes ((Planner.new message).addPage page).2.jobs).length :=
-  ⟨{ batchSize := 1 }, [.replicate 20 1], rfl, rfl, (addPage_takes_iff ..).mpr (by decide), by decide⟩
+  have taken : ((Planner.new { batchSize := 1 }).addPage [.replicate 20 1]).1 = .ok () :=
+    ones_taken rfl rfl (by decide)
+  ⟨{ batchSize := 1 }, [.replicate 20 1], rfl, rfl, taken, by
+    rw [addPage_appends _ _ taken]; decide⟩
 
 /-- The cursor is exclusive, so a batch from the beginning, where the cursor is all zeros, leaves
 out a torrent whose hash is all zeros, although it matches. -/
@@ -1259,7 +1273,8 @@ theorem known_limit_finalize_without_a_page_repeats_the_message (message : Batch
 theorem known_limit_a_page_after_the_last_is_taken :
     ∃ (p : Planner) (page : List InfoHash), p.done = true ∧ p.shouldQuery = false ∧
       (p.addPage page).1 = .ok () ∧ infoHashes (p.addPage page).2.jobs ≠ infoHashes p.jobs :=
-  ⟨((Planner.new { batchSize := 2, chunkSize := 9 }).addPage [.replicate 20 1]).2,
-    [.replicate 20 2], rfl, rfl, (addPage_takes_iff ..).mpr (by decide), by decide⟩
+  let p := ((Planner.new { batchSize := 2, chunkSize := 9 }).addPage []).2
+  have taken : (p.addPage [.replicate 20 1]).1 = .ok () := ones_taken rfl rfl (by decide)
+  ⟨p, [.replicate 20 1], rfl, rfl, taken, by rw [addPage_appends _ _ taken]; simp⟩
 
 end Bitmagnet.Queue
