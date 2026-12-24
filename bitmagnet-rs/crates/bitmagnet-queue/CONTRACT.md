@@ -63,14 +63,14 @@ Planning the returned ordered hashes into child and continuation queue jobs is
 byte/fingerprint-gated against Go. Callers materialize each logical job's
 absolute `run_after` when the job is planned; one application-clock
 `created_at` is shared by the atomic multi-row insert, matching GORM
-slice-create behavior. The capability issues one INSERT. Since migration 37 it
-skips a planned job whose fingerprint is already active, pending or retry, leaves
-that row as it is, inserts the siblings, and returns how many rows it inserted.
-This differs from Go on purpose: there, and up to migration 36 here, one active
-job fails the whole INSERT with SQLSTATE 23505, which can keep the rest of a
-batch out of the queue (`docs/dev/rust-rewrite/spec/batch_queue.spock`). A
-processed or failed row does not block the same fingerprint from being queued
-again. The general strict producer still fails on a collision. It remains
+slice-create behavior. Since migration 39 the capability passes all pages to
+`ensure_process_torrent_jobs` in one call. A page that has a waiting job gets
+none, and that row stays as it is. A page whose jobs all run gets one more, since
+a running job may have read its torrents before this batch asked. The job for the
+next chunk is skipped if it is active. The return value is the number of rows
+added. Go's batch handler does the same with the same function
+(`docs/dev/rust-rewrite/spec/batch_queue.spock`). A processed or failed row does
+not block the same fingerprint from being queued again. The general strict producer still fails on a collision. It remains
 available for non-batch callers and tests, but the batch handler uses only the
 fixed capability.
 
@@ -250,6 +250,13 @@ after 1,000 such rounds for one job it raises `QJ001`. Contention does not get t
 What it does not promise: when the job runs, since a job that has failed waits for its next
 try, and that only one job has a torrent. If number 1 has ended while a copy waits, the next
 caller adds number 1 once more, which costs a run and nothing else.
+
+Two transactions can still deadlock. An insert also waits for a worker that has settled the same
+job and has not committed yet. So a worker that has settled B and asks for A, and a call for A and
+B that has added A, wait for each other. The settle comes before the worker's call, and no order of
+the jobs prevents that. It takes two payloads that share torrents, one of them split into the other.
+PostgreSQL ends one of the two with `40P01`, and that transaction has to be tried again as a whole.
+Go's crawler and importer do so.
 
 A transaction that has claimed one of the jobs itself must not call it, as the queue can't
 tell its own lock from none. `Ran` therefore gives out the transaction of a claim only after

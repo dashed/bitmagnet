@@ -42,13 +42,15 @@ impl QueueStore {
             .await
     }
 
-    /// Reproduce the Go batch handler's select-plan-insert boundary, except that
-    /// a planned job that is already active is skipped. In Go it fails the whole
-    /// insert, which can keep the rest of the batch out of the queue.
+    /// Reproduce the Go batch handler's select-plan-insert boundary.
+    ///
+    /// Once the insert has committed, a job reads each page after this request:
+    /// one that waits already, or a new one. One that runs may have read it
+    /// before.
     ///
     /// Each non-empty page is timestamped immediately after planning its child;
     /// a continuation is timestamped only after finalization. All jobs are then
-    /// inserted by one statement through this store's independent pool.
+    /// inserted by one call through this store's independent pool.
     pub async fn handle_process_torrent_batch_payload_with_clock<C>(
         &self,
         payload: &str,

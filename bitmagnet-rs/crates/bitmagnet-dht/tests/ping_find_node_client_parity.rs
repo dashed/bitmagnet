@@ -15,10 +15,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bitmagnet_dht::{
-    ByteString, CompactAddr, CompactNode, DatagramSender, DeliveryOutcome, FindNodeResult, Id20,
-    KrpcError, KrpcMessage, MessageReturn, PingFindNodeClient, PingFindNodeClientError,
-    QuerySendError, RegisterError, RoutingNode, TransactionId, TransactionIdIssuer,
-    TransactionIdSourceError, TransactionRegistry,
+    ByteString, CompactAddr, CompactNode, DatagramSender, DeliveryOutcome, DhtClient,
+    DhtClientError, FindNodeResult, Id20, KrpcError, KrpcMessage, MessageReturn, QuerySendError,
+    RegisterError, RoutingNode, TransactionId, TransactionIdIssuer, TransactionIdSourceError,
+    TransactionRegistry,
 };
 use serde::Deserialize;
 
@@ -130,7 +130,7 @@ where
         self.calls += 1;
         self.destinations.push(destination);
         self.wires.push(datagram.to_vec());
-        let query = KrpcMessage::decode(datagram).unwrap();
+        let query = KrpcMessage::decode_inbound(datagram).unwrap();
         self.response.transaction_id = query.transaction_id;
         if self.error.is_none() {
             assert_eq!(
@@ -297,8 +297,7 @@ async fn actual_go_server_adapter_projection_matches_the_typed_client() {
             destinations: Vec::new(),
             wires: Vec::new(),
         };
-        let client =
-            PingFindNodeClient::new(fixture.input.local_id, &registry, Duration::from_secs(4));
+        let client = DhtClient::new(fixture.input.local_id, &registry, Duration::from_secs(4));
 
         match fixture.input.method.as_str() {
             "ping" => {
@@ -306,9 +305,7 @@ async fn actual_go_server_adapter_projection_matches_the_typed_client() {
                 if fixture.input.fail_query {
                     let error = result.unwrap_err();
                     assert!(Error::source(&error).is_some());
-                    let PingFindNodeClientError::QuerySend(QuerySendError::Transport(actual)) =
-                        error
-                    else {
+                    let DhtClientError::QuerySend(QuerySendError::Transport(actual)) = error else {
                         panic!("{}: expected nested transport failure", fixture.id)
                     };
                     assert!(Arc::ptr_eq(&actual.0, &sentinel.0));
@@ -343,7 +340,7 @@ async fn actual_go_server_adapter_projection_matches_the_typed_client() {
             "{}",
             fixture.id
         );
-        let sent = KrpcMessage::decode(&sender.wires[0]).unwrap();
+        let sent = KrpcMessage::decode_inbound(&sender.wires[0]).unwrap();
         assert_eq!(
             sent.query.as_bytes(),
             fixture.expected.query_method.as_bytes()
@@ -406,7 +403,7 @@ async fn timeout_starts_after_send_and_zero_timeout_is_exact() {
         released: Arc::clone(&released),
         calls: 0,
     };
-    let client = PingFindNodeClient::new(id(1), &registry, Duration::from_secs(4));
+    let client = DhtClient::new(id(1), &registry, Duration::from_secs(4));
     let remote = "192.0.2.1:1".parse().unwrap();
     let mut query = Box::pin(client.ping(&mut sender, remote));
     assert!(poll_once(query.as_mut()).is_pending());
@@ -418,7 +415,7 @@ async fn timeout_starts_after_send_and_zero_timeout_is_exact() {
     tokio::time::advance(Duration::from_secs(4)).await;
     assert!(matches!(
         poll_once(query.as_mut()),
-        Poll::Ready(Err(PingFindNodeClientError::Timeout))
+        Poll::Ready(Err(DhtClientError::Timeout))
     ));
     drop(query);
     assert_eq!(registry.pending_count(), 0);
@@ -427,10 +424,10 @@ async fn timeout_starts_after_send_and_zero_timeout_is_exact() {
         released: Arc::new(AtomicBool::new(true)),
         calls: 0,
     };
-    let zero = PingFindNodeClient::new(id(1), &registry, Duration::ZERO)
+    let zero = DhtClient::new(id(1), &registry, Duration::ZERO)
         .ping(&mut sender, remote)
         .await;
-    assert!(matches!(zero, Err(PingFindNodeClientError::Timeout)));
+    assert!(matches!(zero, Err(DhtClientError::Timeout)));
     assert_eq!(registry.pending_count(), 0);
 }
 
@@ -442,14 +439,14 @@ async fn registration_failure_stays_nested_and_never_calls_the_sender() {
         released: Arc::new(AtomicBool::new(true)),
         calls: 0,
     };
-    let result = PingFindNodeClient::new(id(1), &registry, Duration::from_secs(4))
+    let result = DhtClient::new(id(1), &registry, Duration::from_secs(4))
         .ping(&mut sender, "192.0.2.1:1".parse().unwrap())
         .await;
     let error = result.unwrap_err();
     assert!(Error::source(&error).is_some());
     assert!(matches!(
         error,
-        PingFindNodeClientError::QuerySend(QuerySendError::Register(RegisterError::RegistryClosed))
+        DhtClientError::QuerySend(QuerySendError::Register(RegisterError::RegistryClosed))
     ));
     assert_eq!(sender.calls, 0);
     assert_eq!(registry.pending_count(), 0);
@@ -464,7 +461,7 @@ fn dropping_an_unpolled_query_future_sends_and_registers_nothing() {
         released: Arc::new(AtomicBool::new(true)),
         calls: 0,
     };
-    let client = PingFindNodeClient::new(id(1), &registry, Duration::from_secs(4));
+    let client = DhtClient::new(id(1), &registry, Duration::from_secs(4));
     let future = client.ping(&mut sender, "192.0.2.1:1".parse().unwrap());
     drop(future);
     assert_eq!(sender.calls, 0);
@@ -496,7 +493,7 @@ where
         destination: SocketAddr,
         datagram: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
-        let query = KrpcMessage::decode(datagram).unwrap();
+        let query = KrpcMessage::decode_inbound(datagram).unwrap();
         if matches!(self.mode, TerminalMode::Close) {
             self.registry.close();
             return Box::pin(async { Ok(()) });
@@ -577,13 +574,13 @@ async fn terminal_wait_outcomes_are_typed_and_retain_missing_envelopes() {
             registry: registry.clone(),
             mode,
         };
-        let result = PingFindNodeClient::new(id(1), &registry, Duration::from_secs(4))
+        let result = DhtClient::new(id(1), &registry, Duration::from_secs(4))
             .ping(&mut sender, remote)
             .await;
         match (expected, result) {
             (
                 "remote_error",
-                Err(PingFindNodeClientError::RemoteError {
+                Err(DhtClientError::RemoteError {
                     response_source,
                     message,
                     error,
@@ -596,7 +593,7 @@ async fn terminal_wait_outcomes_are_typed_and_retain_missing_envelopes() {
             }
             (
                 "missing_return",
-                Err(PingFindNodeClientError::MissingReturnBody {
+                Err(DhtClientError::MissingReturnBody {
                     response_source,
                     message,
                 }),
@@ -607,7 +604,7 @@ async fn terminal_wait_outcomes_are_typed_and_retain_missing_envelopes() {
             }
             (
                 "missing_error",
-                Err(PingFindNodeClientError::MissingErrorBody {
+                Err(DhtClientError::MissingErrorBody {
                     response_source,
                     message,
                 }),
@@ -616,8 +613,8 @@ async fn terminal_wait_outcomes_are_typed_and_retain_missing_envelopes() {
                 assert_eq!(message.transaction_id.as_bytes(), tid.as_bytes());
                 assert_eq!(message.message_type.as_bytes(), b"e");
             }
-            ("closed", Err(PingFindNodeClientError::RegistryClosed)) => {}
-            ("timeout", Err(PingFindNodeClientError::Timeout)) => {}
+            ("closed", Err(DhtClientError::RegistryClosed)) => {}
+            ("timeout", Err(DhtClientError::Timeout)) => {}
             (_, other) => panic!("unexpected {expected} terminal outcome: {other:?}"),
         }
         assert_eq!(registry.pending_count(), 0);
@@ -639,7 +636,7 @@ async fn response_correlation_normalizes_only_the_inbound_source() {
             datagram: &'a [u8],
         ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
             self.destination = Some(destination);
-            let query = KrpcMessage::decode(datagram).unwrap();
+            let query = KrpcMessage::decode_inbound(datagram).unwrap();
             let mut response = response_message(Some(empty_return(id(9))), None);
             response.transaction_id = query.transaction_id;
             assert_eq!(
@@ -665,7 +662,7 @@ async fn response_correlation_normalizes_only_the_inbound_source() {
         response_source: "192.0.2.1:6881".parse().unwrap(),
         destination: None,
     };
-    PingFindNodeClient::new(id(1), &registry, Duration::from_secs(4))
+    DhtClient::new(id(1), &registry, Duration::from_secs(4))
         .ping(&mut sender, mapped)
         .await
         .unwrap();
@@ -674,7 +671,7 @@ async fn response_correlation_normalizes_only_the_inbound_source() {
     let scoped = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 6882, 88, 7));
     sender.response_source =
         SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 6882, 0, 7));
-    PingFindNodeClient::new(id(1), &registry, Duration::from_secs(4))
+    DhtClient::new(id(1), &registry, Duration::from_secs(4))
         .ping(&mut sender, scoped)
         .await
         .unwrap();
@@ -694,7 +691,7 @@ async fn transport_after_delivery_wins_and_cleans_the_buffered_response() {
             destination: SocketAddr,
             datagram: &'a [u8],
         ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
-            let query = KrpcMessage::decode(datagram).unwrap();
+            let query = KrpcMessage::decode_inbound(datagram).unwrap();
             let mut response = response_message(Some(empty_return(id(9))), None);
             response.transaction_id = query.transaction_id;
             assert_eq!(
@@ -713,10 +710,10 @@ async fn transport_after_delivery_wins_and_cleans_the_buffered_response() {
         registry: registry.clone(),
         sentinel: sentinel.clone(),
     };
-    let result = PingFindNodeClient::new(id(1), &registry, Duration::from_secs(4))
+    let result = DhtClient::new(id(1), &registry, Duration::from_secs(4))
         .ping(&mut sender, "192.0.2.1:1".parse().unwrap())
         .await;
-    let Err(PingFindNodeClientError::QuerySend(QuerySendError::Transport(actual))) = result else {
+    let Err(DhtClientError::QuerySend(QuerySendError::Transport(actual))) = result else {
         panic!("transport failure must win")
     };
     assert!(Arc::ptr_eq(&actual.0, &sentinel.0));
@@ -737,7 +734,7 @@ async fn abort_during_send_or_wait_cleans_exactly_one_registration() {
                 released: task_released,
                 calls: 0,
             };
-            PingFindNodeClient::new(id(1), &task_registry, Duration::from_secs(60))
+            DhtClient::new(id(1), &task_registry, Duration::from_secs(60))
                 .ping(&mut sender, "192.0.2.1:1".parse().unwrap())
                 .await
         });

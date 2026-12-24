@@ -8,10 +8,12 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/processor/batch"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/server"
 	"go.uber.org/fx"
+	"gorm.io/gorm/clause"
 )
 
 type Params struct {
@@ -42,7 +44,7 @@ func New(p Params) Result {
 						}
 						planner := batch.NewPlanner(*msg)
 						selector := NewPostgresSelector(d)
-						var queueJobs []*model.QueueJob
+						var pages []model.QueueJob
 						for planner.ShouldQuery() {
 							selection := planner.Selection()
 							infoHashes, findErr := selector.Select(ctx, selection)
@@ -58,28 +60,25 @@ func New(p Params) Result {
 								if jobErr != nil {
 									return jobErr
 								}
-								queueJobs = append(queueJobs, &queueJob)
+								pages = append(pages, queueJob)
 							}
 						}
 						plan, planErr := planner.Finalize()
 						if planErr != nil {
 							return planErr
 						}
-						for _, spec := range plan.Jobs[len(queueJobs):] {
+						// What is left of the plan is the next chunk, if there is one.
+						var nextChunk []*model.QueueJob
+						for _, spec := range plan.Jobs[len(pages):] {
 							job, jobErr := spec.QueueJob()
 							if jobErr != nil {
 								return jobErr
 							}
-							queueJobs = append(queueJobs, &job)
+							nextChunk = append(nextChunk, &job)
 						}
-						if len(queueJobs) > 0 {
-							if createErr := d.QueueJob.
-								WithContext(ctx).
-								Create(queueJobs...); createErr != nil {
-								return createErr
-							}
-						}
-						return nil
+						return d.Transaction(func(tx *dao.Query) error {
+							return enqueue(ctx, tx, pages, nextChunk)
+						})
 					},
 					handler.JobTimeout(time.Second*60*10),
 					handler.Concurrency(1),
@@ -87,4 +86,25 @@ func New(p Params) Result {
 			}),
 		},
 	}
+}
+
+// enqueue makes sure that a job reads each page after this request, and that there is one for the
+// next chunk. For that one an active job is enough even if it runs: it belongs to this batch, and
+// asks for the same.
+func enqueue(
+	ctx context.Context,
+	tx *dao.Query,
+	pages []model.QueueJob,
+	nextChunk []*model.QueueJob,
+) error {
+	if _, err := processor.EnsureJobs(ctx, tx, pages...); err != nil {
+		return err
+	}
+	if len(nextChunk) == 0 {
+		return nil
+	}
+	return tx.QueueJob.
+		WithContext(ctx).
+		Clauses(clause.OnConflict{DoNothing: true}).
+		Create(nextChunk...)
 }

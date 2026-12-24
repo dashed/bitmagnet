@@ -15,12 +15,11 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bitmagnet_dht::{
-    send_dht_reply, send_ping_find_node_reply, ByteString, CompactAddr, CompactNode,
-    DatagramSender, DhtDispatchOutcome, DhtDispatcher, DhtReply, DhtResponder, DhtResponderError,
-    DhtResponderLookup, DhtResponderSample, DhtResponderTable, DhtSendError, Id20, KTable,
-    KTableCommand, KTableHashPeer, KrpcError, KrpcMessage, MessageArgs, MessageReturn, NodeTable,
-    PingFindNodeDispatchOutcome, PingFindNodeDispatcher, PingFindNodeError, PingFindNodeReply,
-    PingFindNodeSendError, RoutingNode, RoutingPutResult, MAX_INBOUND_DATAGRAM_BYTES,
+    send_dht_reply, ByteString, CompactAddr, CompactNode, DatagramSender, DhtDispatchOutcome,
+    DhtDispatcher, DhtReply, DhtResponder, DhtResponderError, DhtResponderLookup,
+    DhtResponderSample, DhtResponderTable, DhtSendError, Id20, KTable, KTableCommand,
+    KTableHashPeer, KrpcError, KrpcMessage, MessageArgs, MessageReturn, RoutingNode,
+    RoutingPutResult, MAX_INBOUND_DATAGRAM_BYTES,
 };
 use serde::Deserialize;
 use tokio::sync::oneshot;
@@ -1751,7 +1750,7 @@ fn assert_dispatch_fixture_schema(fixture: &DispatchSendFixture) {
     if let Some(wire_hex) = wire_hex {
         assert!(!wire_hex.is_empty(), "{id}: empty sent wire");
         let wire = hex::decode(wire_hex).expect("oracle wire hex");
-        let decoded = KrpcMessage::decode(&wire).expect("oracle sent wire");
+        let decoded = KrpcMessage::decode_inbound(&wire).expect("oracle sent wire");
         let envelope = envelope.as_ref().expect("wire without envelope");
         assert_dispatch_envelope(envelope, request, responder_return, classification, id);
         assert_eq!(
@@ -2034,7 +2033,7 @@ async fn actual_go_handle_query_rows_replay_supported_wires_and_bound_outer_evid
         );
         assert_eq!(
             outcome.reply().message,
-            KrpcMessage::decode(&expected_wire).unwrap(),
+            KrpcMessage::decode_inbound(&expected_wire).unwrap(),
             "{fixture_id}"
         );
         let (mut sender, observations) = ImmediateSender::new(Ok(()));
@@ -2580,59 +2579,4 @@ async fn prepared_local_cause_survives_exact_send_and_scoped_flow_destination() 
     assert_eq!(observations.wires, [reply.wire().unwrap()]);
     assert_eq!(cause, &DhtResponderError::NativeIpv6Node(node));
     assert_eq!(table.closest_nodes(node.id)[0].routing_node(), node);
-}
-
-const fn legacy_dispatcher<'a>(table: &'a NodeTable) -> PingFindNodeDispatcher<'a> {
-    PingFindNodeDispatcher::new(table)
-}
-
-fn legacy_responder_error(error: &PingFindNodeError) -> &'static str {
-    match error {
-        PingFindNodeError::Protocol(_) => "protocol",
-        PingFindNodeError::NativeIpv6Node(_) => "native_ipv6",
-    }
-}
-
-fn legacy_dispatch_outcome(outcome: &PingFindNodeDispatchOutcome) -> &'static str {
-    match outcome {
-        PingFindNodeDispatchOutcome::Reply(_) => "reply",
-        PingFindNodeDispatchOutcome::LocalFailure { .. } => "local_failure",
-    }
-}
-
-fn legacy_send_error(error: &PingFindNodeSendError<SendFailure>) -> &'static str {
-    match error {
-        PingFindNodeSendError::Encode(_) => "encode",
-        PingFindNodeSendError::Transport(_) => "transport",
-    }
-}
-
-#[tokio::test]
-async fn legacy_partial_dispatch_and_send_remain_const_and_exhaustive() {
-    let table = NodeTable::new(id(230));
-    let dispatcher = legacy_dispatcher(&table);
-    let query = request(b"ping", b"L1", Some(args(id(2))));
-    let outcome = dispatcher
-        .dispatch("192.0.2.1:1".parse().unwrap(), &query)
-        .unwrap();
-    assert_eq!(legacy_dispatch_outcome(&outcome), "reply");
-    let reply = match &outcome {
-        PingFindNodeDispatchOutcome::Reply(reply)
-        | PingFindNodeDispatchOutcome::LocalFailure { reply, .. } => reply,
-    };
-    let cloned_literal = PingFindNodeReply {
-        destination: reply.destination,
-        message: reply.message.clone(),
-    };
-    let sentinel = SendFailure(Arc::new(()));
-    let (mut sender, _) = ImmediateSender::new(Err(sentinel));
-    let error = send_ping_find_node_reply(&mut sender, &cloned_literal)
-        .await
-        .unwrap_err();
-    assert_eq!(legacy_send_error(&error), "transport");
-    let protocol = PingFindNodeError::Protocol(KrpcError {
-        code: 203,
-        message: ByteString::new(b"missing arguments"),
-    });
-    assert_eq!(legacy_responder_error(&protocol), "protocol");
 }
