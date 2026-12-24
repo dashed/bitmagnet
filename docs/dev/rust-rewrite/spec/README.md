@@ -25,7 +25,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
-| `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes in the design, as far as an offset can promise it. **Not in the code today,** as far as its source shows. See [below](#the-torznab-feed) |
+| `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes in the design, as far as an offset can promise it. **Not in the code today.** See [below](#the-torznab-feed) |
 
 ## What CI has to run
 
@@ -799,11 +799,31 @@ and a PostgreSQL that is slow or fails. Its rules:
 
 An offset can't promise more, which two `known_limit_` models show. If a torrent in front of the next
 page goes away, one that did not change is on no page. If one arrives in front, one that did not
-change is on two pages. A client that reads again sees both right.
+change is on two pages. A client that reads again sees both right. This limit stays: a Torznab request
+names a page only by its offset, and the server can't tell which requests belong together.
 
-Four `bug_` models are how the code works today, read from its source: torrents of one date come in
-any order, the rows of a page are read after the page was found, and a request has no time limit and
-leaves its query behind when the client goes. The real server does not take these steps yet.
+### Driving the real Torznab server
+
+The `test` blocks in `torznab_feed.spock` have Spock pick the steps, and the real server take them, in
+a process of its own and with a database role that may only read. `feed_drive` in `bitmagnet-torznab`
+is the client, and it makes the trouble for real: a lock that a query waits for, a table that the role
+may not read, a connection that PostgreSQL ends, a client that closes its own. It reads every state
+back from PostgreSQL, from the XML and from `pg_stat_activity`.
+
+```sh
+BITMAGNET_SEARCH_TEST_DATABASE_URL=postgres://.. spock test docs/dev/rust-rewrite/spec/torznab_feed.spock
+```
+
+The URL names a migrated database, which the driver copies.
+
+The server fails five of these tests today. The shortest runs:
+
+| Test | Steps | What happens |
+| --- | --- | --- |
+| `known_bug_a_torrent_is_on_no_page`, `known_bug_a_torrent_is_on_two_pages` | read a page, a row is updated, read the next page | Three torrents have one date. The updated one is on both pages, and one that did not change is on none |
+| `known_bug_a_deleted_torrent_is_on_the_page` | a slow query for the rows, a torrent is reclassified or deleted, the query goes on | The torrent is on the page with an empty title |
+| `known_bug_the_query_goes_on_without_its_client` | a slow query, the client leaves | The query is still there after 8 seconds, and keeps its connection |
+| `known_bug_a_request_has_no_end` | a slow query | There is no answer |
 
 ## Comparing whole jobs with Go
 

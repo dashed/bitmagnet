@@ -8,6 +8,11 @@ license = "MIT"
 name = "bitmagnet-torznab"
 path = "src/main.rs"
 
+[[test]]
+name = "feed_drive"
+path = "tests/feed_drive.rs"
+harness = false
+
 [dependencies]
 bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
