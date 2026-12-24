@@ -686,19 +686,18 @@ impl Workers {
     }
 
     fn job(&self, row: &PgRow) -> Result<Job> {
-        let text: &str = row.try_get("payload")?;
+        let params: ProcessTorrentParams = serde_json::from_str(row.try_get("payload")?)?;
+        // The fingerprint is of the text that was queued. PostgreSQL stores it in another form.
+        let text = process_torrent_job(&params, QueueJobOptions::default())?.payload;
         let its_own: &str = row.try_get("fingerprint")?;
-        let suffixes = ["", "#2", "#3"];
-        let copy = suffixes
+        let copy = ["", "#2", "#3"]
             .into_iter()
             .position(|suffix| fingerprint(PROCESS_TORRENT, &format!("{text}{suffix}")) == its_own);
-        let payload: Value = serde_json::from_str(text)?;
-        let hashes: Vec<String> = serde_json::from_value(payload["InfoHashes"].clone())?;
         Ok(Job {
-            torrents: (hashes.iter())
-                .map(|hash| self.torrent(hash))
+            torrents: (params.info_hashes.iter())
+                .map(|id| self.torrent(&id.to_hex()))
                 .collect::<Result<_>>()?,
-            rematch: payload["ClassifyMode"] == 1,
+            rematch: params.classify_mode == 1,
             copy: copy.context("the fingerprint is not that of a third copy or less")?,
         })
     }
