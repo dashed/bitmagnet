@@ -85,8 +85,6 @@ pub enum InboundError {
         #[source]
         source: ScrapeBloomError,
     },
-    #[error("inbound KRPC field {field} is outside the admitted projection at byte {offset}")]
-    Unsupported { field: &'static str, offset: usize },
 }
 
 struct Cursor<'a> {
@@ -138,11 +136,8 @@ impl<'a> Cursor<'a> {
                 b"r" => message.response = Some(self.parse_return(2)?),
                 b"e" => message.error = Some(self.parse_error(2)?),
                 b"ip" => {
-                    let (offset, value) = self.parse_bytes("ip")?;
-                    message.observed_addr = Some(
-                        CompactAddr::decode(value)
-                            .map_err(|source| InboundError::Compact { offset, source })?,
-                    );
+                    // Some nodes leave out the port. We don't need it, so that doesn't cost the answer.
+                    message.observed_addr = CompactAddr::decode(self.parse_bytes("ip")?.1).ok();
                 }
                 b"ro" => message.read_only = self.parse_bool("ro", 2)?,
                 b"v" => message.client_id = ByteString::new(self.parse_scalar_bytes("v", 2)?.1),
@@ -202,7 +197,6 @@ impl<'a> Cursor<'a> {
                 b"k" | b"salt" | b"sig" => {
                     self.parse_bytes("BEP-44 byte string")?;
                 }
-                b"v" => self.reject_bep44_value("a.v", depth + 1, false)?,
                 _ => self.skip_generic(depth + 1)?,
             }
         }
@@ -287,7 +281,7 @@ impl<'a> Cursor<'a> {
                 b"k" | b"sig" => {
                     self.parse_bytes("BEP-44 byte string")?;
                 }
-                b"v" => self.reject_bep44_value("r.v", depth + 1, true)?,
+                b"v" => self.skip_raw(depth + 1)?,
                 _ => self.skip_generic(depth + 1)?,
             }
         }
@@ -379,21 +373,6 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn reject_bep44_value(
-        &mut self,
-        field: &'static str,
-        depth: usize,
-        raw: bool,
-    ) -> Result<(), InboundError> {
-        let offset = self.offset;
-        if raw {
-            self.skip_raw(depth)?;
-        } else {
-            self.skip_generic(depth)?;
-        }
-        Err(InboundError::Unsupported { field, offset })
-    }
-
     fn parse_byte_list(
         &mut self,
         field: &'static str,
@@ -413,11 +392,8 @@ impl<'a> Cursor<'a> {
         self.start_list("r.values", depth)?;
         let mut values = Vec::new();
         while !self.end_container()? {
-            let (offset, value) = self.parse_bytes("r.values entry")?;
-            values.push(
-                CompactAddr::decode(value)
-                    .map_err(|source| InboundError::Compact { offset, source })?,
-            );
+            // An odd entry doesn't cost the others.
+            values.extend(CompactAddr::decode(self.parse_bytes("r.values entry")?.1));
         }
         Ok(values)
     }
