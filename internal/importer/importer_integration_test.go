@@ -89,9 +89,11 @@ func newFixture(t *testing.T, bufferSize uint, maxWaitTime time.Duration) fixtur
 	}
 }
 
+// testItem has the number n in its hash, which itemNumber reads. The first byte keeps the hash of
+// item 0 from being all zeros.
 func testItem(n int, source string) Item {
 	var hash protocol.ID
-	hash[18], hash[19] = byte(n>>8), byte(n)
+	hash[0], hash[18], hash[19] = 1, byte(n>>8), byte(n)
 
 	return Item{Source: source, InfoHash: hash, Name: fmt.Sprintf("torrent %d", n), Size: 42}
 }
@@ -558,6 +560,7 @@ func TestGeneratedImports(t *testing.T) {
 		for _, situation := range []string{
 			"full group", "partly filled group", "fault", "cancelled group", "shared job", "repeated item",
 			"refused call", "clean answer", "saved after a rollback of its source",
+			"items refused beside one without a hash",
 		} {
 			require.NotZero(t, seen[situation], "no stream had a %s", situation)
 		}
@@ -642,6 +645,10 @@ func newSchedule(seed uint64) schedule {
 				c.items = append(c.items, item)
 			}
 
+			if chance(5) {
+				c.items = slices.Insert(c.items, r.IntN(len(c.items)+1), Item{Source: "source 0", Name: "no hash"})
+			}
+
 			s.senders[i] = append(s.senders[i], c)
 		}
 	}
@@ -684,9 +691,17 @@ func (s schedule) run(t *testing.T, f fixture, seen map[string]int) {
 				time.Sleep(c.wait)
 
 				callErr := ai.Import(c.items...)
+				unnamed := slices.ContainsFunc(c.items, func(item Item) bool { return item.InfoHash.IsZero() })
 
 				mutex.Lock()
 				switch {
+				case unnamed && errors.Is(callErr, ErrNoInfoHash):
+					// None of its items is accepted, so check finds each one that is saved all the same.
+					if len(c.items) > 1 {
+						seen["items refused beside one without a hash"]++
+					}
+				case unnamed && !errors.Is(callErr, ErrImportClosed):
+					t.Errorf("Import of an item without a hash: %v", callErr)
 				case callErr == nil:
 					for _, item := range c.items {
 						accepted = append(accepted, itemNumber(item.InfoHash))
