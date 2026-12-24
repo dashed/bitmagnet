@@ -42,6 +42,7 @@ on:
       - "testdata/parity/migrations.golden"
       - "testdata/roles/**"
       - "Makefile"
+      - ".github/actions/**"
       - ".github/workflows/rust.yml"
   pull_request:
     paths:
@@ -74,6 +75,7 @@ on:
       - "testdata/parity/migrations.golden"
       - "testdata/roles/**"
       - "Makefile"
+      - ".github/actions/**"
       - ".github/workflows/rust.yml"
 
 permissions:
@@ -160,7 +162,8 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           save-if: ${{ github.event_name == 'push' }}
-      - run: cargo test --workspace
+      # Without `--no-fail-fast` the first test program that fails hides what the later ones find.
+      - run: cargo test --workspace --no-fail-fast
       # That leaves out the tests that need a database, or minutes. every-test-ran compares this list
       # with what the other jobs ran, so that a new one cannot be forgotten.
       - name: List the ignored tests
@@ -212,7 +215,7 @@ jobs:
           retention-days: 1
 
   test-search-pg:
-    name: live-PG search (queries and index backfills)
+    name: live-PG search queries (against Go's fixtures, with index backfills)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -239,6 +242,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
       - name: Apply goose migrations (the Go schema is the source of truth)
         working-directory: ${{ github.workspace }}
         run: |
@@ -382,6 +386,13 @@ jobs:
           tags: bitmagnet-filesearch:ci
           cache-from: type=gha,scope=filesearch
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=filesearch' || '' }}
+      - name: Start each program of the image
+        run: |
+          for program in bitmagnet-filesearch bitmagnet-parquet bitmagnet-parity; do
+            docker run --rm --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges --entrypoint "/usr/local/bin/$program" \
+              bitmagnet-filesearch:ci --help | grep -F "Usage: $program"
+          done
       # Only this image has a bitmagnet-parquet that merges with DuckDB.
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: arduino/setup-protoc@v3
@@ -393,7 +404,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - name: Start the record of what runs
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      - name: Fold and merge segments in small containers
+      - name: Fold and merge segments in small containers, and ask the search server
         env:
           RUSTUP_TOOLCHAIN: "1.99.1"
           BITMAGNET_FILESEARCH_IMAGE: bitmagnet-filesearch:ci
@@ -538,6 +549,7 @@ jobs:
       - cargo-deny
       - test-pg
       - drive-pg
+      - search-service-pg
       - every-test-ran
     runs-on: ubuntu-latest
     permissions:
@@ -978,6 +990,7 @@ jobs:
       BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PARQUET_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
@@ -987,6 +1000,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
       - name: Apply goose migrations (the Go schema is the source of truth)
         working-directory: ${{ github.workspace }}
         run: |
@@ -1072,6 +1086,82 @@ jobs:
           overwrite: true
           retention-days: 1
 
+  search-service-pg:
+    name: live-PG search service (Spock drives it, and Ephyra compares it with Go)
+    runs-on: ubuntu-latest
+    # A test that hangs would hold it for 6 hours.
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      # Both tests copy it.
+      BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The last step compares campaigns.txt with the base of a pull request.
+          fetch-depth: 2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
+      - name: Apply goose migrations (the Go schema is the source of truth)
+        working-directory: ${{ github.workspace }}
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres "$BITMAGNET_SEARCH_TEST_DATABASE_URL" up
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          save-if: ${{ github.event_name == 'push' }}
+      # From here on, a test binary in which no test runs fails its step.
+      - name: Start the record of what runs
+        working-directory: ${{ github.workspace }}
+        run: |
+          npm install --global spock-cli@0.18.0
+          docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      - name: Drive the real search through its Spock model
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py drivers
+      - name: Send generated searches to the JSON API and to Go's server
+        working-directory: ${{ github.workspace }}
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$RUNNER_TEMP/bitmagnet" .
+          BITMAGNET_GO_SERVER="$RUNNER_TEMP/bitmagnet" \
+            cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+              -p bitmagnet-api --test go_parity -- --ignored --nocapture
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py verdict
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-search-service-pg
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   test-pg:
     name: live-PG integration (db + queue + processor + DHT + GraphQL reads/mutations + Torznab)
     runs-on: ubuntu-latest
@@ -1122,6 +1212,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
       - name: Apply goose migrations (the Go schema is the source of truth)
         working-directory: ${{ github.workspace }}
         run: |
@@ -1204,6 +1295,14 @@ jobs:
           cargo test -p bitmagnet-processor --test batch_cleanup_pg -- --ignored
           cargo test --no-fail-fast -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded -- --include-ignored --test-threads=1
           exit "${failed:-0}"
+      - name: Save batches with the Rust crawler, and compare their rows with those of Go's
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/crawlerrows" ./internal/dhtcrawler)
+          BITMAGNET_CRAWLER_ROWS_GO="$RUNNER_TEMP/crawlerrows" \
+            cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored --test-threads=1
       - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         env:
@@ -1220,6 +1319,7 @@ jobs:
           BITMAGNET_CLEANUP_ORACLE="$RUNNER_TEMP/cleanuporacle" \
             cargo test -p bitmagnet-live-parity --test cleanup_parity -- --ignored --nocapture
       - name: Send generated requests to the Torznab feeds of Go and Rust, and compare the answers
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         env:
           CGO_ENABLED: "0"
         run: |
@@ -1417,6 +1517,10 @@ jobs:
             -p bitmagnet-graphql --test torrent_reprocess_mutations_pg -- \
             --ignored --exact real_pg_torrent_reprocess_refuses_banned_deletions_before_any_write \
             --test-threads=1
+          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-graphql --test torrent_reprocess_mutations_pg -- \
+            --ignored --exact real_pg_torrent_reprocess_queues_a_torrent_that_changed_meanwhile \
+            --test-threads=1
       - name: Run full GraphQL reader authority gate
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
@@ -1523,7 +1627,7 @@ jobs:
           retention-days: 1
 
   # Proofs about the Rust code's rules, and the definitions that they are about beside that code. It
-  # has no database, and takes only what official Lean, built from nothing, says.
+  # takes only what official Lean, built from nothing, says.
   lean:
     name: Lean proofs, and their definitions beside the Rust code
     runs-on: ubuntu-latest
@@ -1552,6 +1656,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
       - name: Apply goose migrations (the Go schema is the source of truth)
         working-directory: ${{ github.workspace }}
         run: |
@@ -1608,6 +1713,7 @@ jobs:
       - test
       - test-long
       - test-search-pg
+      - search-service-pg
       - live-go-parity
       - lean
       - drive-pg

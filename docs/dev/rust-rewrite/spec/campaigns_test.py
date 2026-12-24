@@ -356,6 +356,28 @@ esac
         self.assertIn("no `test` block starts drive-b.sh; ", broken[0])
         self.assertIn("s.spock --test b --json` gave no report (exit 150)", broken[0])
 
+    def test_a_job_runs_its_own_drivers_and_those_of_nobody(self):
+        listed = [{"spec": "s.spock", "name": name, "entry": "drive-a.sh"} for name in "abc"]
+        passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
+        with tempfile.TemporaryDirectory() as scratch:
+            spock, lines = Path(scratch) / "spock", Path(scratch) / "campaigns.txt"
+            lines.write_text("[one]\ndriver s::a  ok in 300 runs\n"
+                             "[two]\ndriver s::b  ok in 300 runs\n")
+            spock.write_text(f"""#!/bin/sh
+case "$*" in
+  --version) echo 'spock 0.18.0' ;;
+  *--list*) echo '{json.dumps(listed)}' ;;
+  *) echo '{json.dumps([passes])}' | sed "s/go_queue_server/$4/" ;;
+esac
+""")
+            spock.chmod(0o755)
+            for job, ran in ("one", "ac"), ("two", "bc"), ("other", "abc"), ("", "abc"):
+                with (mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=lines, SPOCK=spock),
+                      mock.patch.dict(os.environ, GITHUB_JOB=job)):
+                    results, _ = campaigns.collect(campaigns.drivers())
+                self.assertEqual([name for name, *_ in results[1:]],
+                                 [f"driver s::{name}" for name in ran])
+
     def test_a_job_may_come_more_than_once(self):
         first, second = "generated worker_loop  passed 60 tests", "model a::b  ok"
         jobs = campaigns.sections(f"[job]\n{first}\n[other]\n{first}\n[job]\n{second}\n")
@@ -485,6 +507,41 @@ class Theorems(unittest.TestCase):
         code, _ = self.judge(self.ZERO.replace("[]", '["sorryAx"]'),
                              {"theorem Queue.known_limit_zero": "error: rests on sorryAx"})
         self.assertEqual(code, 2)
+
+
+class Proofs(unittest.TestCase):
+    """The same for bitmagnet-proofs, where only the promises have lines."""
+
+    PROMISE = ('{"name":"tree.ends","module":"Tree.Promises","theorem":true,"replaced":false,'
+               '"axioms":["propext"]}\n')
+    LEMMA = PROMISE.replace("ends", "helps").replace("Tree.Promises", "Tree.Proof.Bits")
+    CODE = LEMMA.replace("helps", "put").replace("Proof.Bits", "Translated").replace("true", "false")
+
+    def judge(self, text):
+        results, broken = campaigns.collect(campaigns.from_proofs(text))
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            wanted = {"proof tree.ends": "propext"}
+            return campaigns.compare("proofs", wanted, results, broken), printed.getvalue()
+
+    def test_only_a_promise_needs_a_line(self):
+        code, printed = self.judge(self.PROMISE + self.LEMMA)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("Holds: 1\n  proof tree.ends  propext\n", printed)
+
+    def test_one_thing_wrong(self):
+        for what, text, want in (
+            ("a promise is gone", self.LEMMA, "DID NOT RUN proof tree.ends"),
+            ("a promise is new", self.PROMISE + self.PROMISE.replace("ends", "starts"),
+             "under [proofs]:\nproof tree.starts  propext"),
+            ("a lemma is left out", self.PROMISE + self.LEMMA.replace("propext", "sorryAx"),
+             "NO VERDICT  lemma tree.helps: error: rests on sorryAx"),
+            ("a function has no translation", self.PROMISE + self.CODE.replace("propext", "tree.put"),
+             "NO VERDICT  definition tree.put: error: rests on tree.put"),
+        ):
+            with self.subTest(what):
+                code, printed = self.judge(text)
+                self.assertIn(want, printed)
+                self.assertEqual(code, 2, printed)
 
 
 class TestBinaries(unittest.TestCase):

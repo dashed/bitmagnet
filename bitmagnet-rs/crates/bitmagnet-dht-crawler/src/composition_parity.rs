@@ -15,7 +15,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_composition.jsonl"
 ));
-const FIXTURE_SHA256: &str = "41ab30499a413b3f01716071a93bb8a319609af0a18b6f7db77e43b6e60d465e";
+const FIXTURE_SHA256: &str = "9ecb4ab60c8ce787001dfb90ca0a2885701eba4e65f8b151a02a4f3e54e5a7ba";
 const FIXTURE_BYTE_LENGTH: usize = 14_725;
 const FIXTURE_ID: &str = "production_construction_and_lifecycle_source_contract";
 
@@ -318,7 +318,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "2e7795597b1554baf5cbc124f76d0d1f716470db80ff2fc1af5385b3d545601a",
+        "343646a84b39aa4f3049d724076e605af5d56e21977bfd16798edca9b0937f86",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
@@ -378,17 +378,17 @@ const PREREQUISITES: [(&str, &[u8], &str); 9] = [
     (
         "testdata/parity/dht/dht_crawler_persist_sources.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_persist_sources.jsonl"),
-        "dfbfaef186adfc2f62f40ca1c59ddd0b617394132c3e44db17815516384100fc",
+        "77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f",
     ),
     (
         "testdata/parity/dht/dht_crawler_persist_torrents.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"),
-        "c73be4a48208a0fb032b62165915058cdc591d776b330a11f7e4b7e50403575d",
+        "c64d54995098196c46c62b8e4a86268fe0c34a784a9a67594ccfa98cb4300781",
     ),
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "1811c6f69eef93f6719d57f52609bab0079ccfc32ba2916a6ba08c73e271bee9",
+        "f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82",
     ),
     (
         "testdata/parity/dht/dht_crawler_scrape.jsonl",
@@ -1113,8 +1113,6 @@ mod tests {
                 "bitmagnet-dht-crawler".to_owned(),
                 "--expected-goose-version".to_owned(),
                 "29".to_owned(),
-                "--classifier-queue".to_owned(),
-                "shadow".to_owned(),
                 "--dht-crawler-scaling-factor".to_owned(),
                 scaling_factor.to_string(),
             ])
@@ -1269,10 +1267,7 @@ mod tests {
             );
             assert_eq!(
                 projection.downstream.persist_torrent,
-                crate::DhtPersistTorrentWorkerConfig {
-                    classifier_queue: crate::DhtCrawlerClassifierQueue::Shadow,
-                    ..crate::DhtPersistTorrentWorkerConfig::default()
-                },
+                crate::DhtPersistTorrentWorkerConfig::default(),
                 "ScalingFactor must not change persistence policy"
             );
         }

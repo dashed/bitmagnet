@@ -80,6 +80,44 @@ model ensure_job::bug_no_lock_on_the_job_that_waits                       invari
 model ensure_job::bug_the_own_job_is_not_marked_first                     invariant State::every_change_is_read
 model ensure_job::bug_no_fixed_order                                      invariant State::no_deadlock
 
+model crawler_save::crawler_save                                         ok
+model crawler_save::a_batch_that_keeps_failing                           ok
+model crawler_save::everything_is_read_once_the_crawlers_stop            ok
+model crawler_save::beside_workers_that_look_again                       ok
+model crawler_save::a_job_for_each_torrent                               ok
+model crawler_save::as_before                                            invariant State::no_batch_is_lost_for_nothing
+model crawler_save::as_before_keeps_the_other_rules                      ok
+model crawler_save::bug_an_active_job_is_enough                          invariant State::every_change_is_read
+model crawler_save::bug_an_active_job_is_enough_beside_a_last_look       invariant State::every_change_is_read
+model crawler_save::a_job_after_the_commit                               ok
+model crawler_save::bug_a_job_after_the_commit                           invariant State::every_change_is_read
+model crawler_save::bug_a_job_after_the_commit_beside_go                 invariant State::every_change_is_read
+model crawler_save::bug_saves_nothing                                    invariant State::no_batch_is_lost_for_nothing
+model crawler_save::bug_takes_silence_for_success                        invariant State::answers_are_true
+model crawler_save::bug_takes_silence_for_failure                        invariant State::answers_are_true
+model crawler_save::bug_forgets_that_it_heard_nothing                    invariant State::answers_are_true
+model crawler_save::bug_gives_up_at_once                                 invariant State::no_batch_is_lost_for_nothing
+model crawler_save::driven                                               ok in only 1 states
+model crawler_save::driven_as_before                                     ok in only 1 states
+model crawler_save::driven_with_several_jobs                             ok in only 1 states
+
+model dht_loop::dht                                  ok
+model dht_loop::bug_ends_at_a_failed_reply           invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_ends_at_a_failed_refusal         invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_ends_at_one_failed_receive       invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_ends_after_some_failures_in_all  invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_never_gives_up                   invariant State::a_socket_that_is_gone_ends_it
+model dht_loop::bug_does_not_pause                   invariant State::it_never_spins
+model dht_loop::bug_forgets_the_pause                invariant State::it_never_spins
+model dht_loop::bug_stays_quiet                      invariant State::it_tries_again_in_time
+model dht_loop::bug_stop_waits_for_the_pause         invariant State::a_stop_ends_it_at_once
+model dht_loop::bug_loses_the_count                  invariant State::every_query_is_accounted_for
+model dht_loop::bug_keeps_the_place                  invariant State::a_place_is_taken_only_by_a_send
+model dht_loop::bug_drops_the_siblings               invariant State::every_query_is_accounted_for
+model dht_loop::bug_leaves_a_send_behind             invariant State::no_send_outlives_it
+model dht_loop::real_limit                           ok
+model dht_loop::driven                               ok in only 1 states
+
 model crawler_stages::room_for_one                               ok
 model crawler_stages::room_for_two                               ok
 model crawler_stages::one_move_at_a_time                         ok
@@ -122,6 +160,28 @@ inductive stage_ledger::any_size~DropsUncounted                   refused State:
 inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::the_limit_holds
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
+model program_frame::program                                              ok
+model program_frame::bug_never_runs_the_work                              invariant State::it_runs_the_work
+model program_frame::bug_misses_a_signal_during_the_start                 invariant State::hears_every_reason_to_stop
+model program_frame::bug_misses_the_second_signal                         invariant State::time_is_up_at_a_second_signal
+model program_frame::bug_takes_the_first_signal_for_a_second              invariant State::time_is_not_up_early
+model program_frame::bug_clock_starts_late                                invariant State::ends_in_time
+model program_frame::bug_only_a_signal_starts_the_clock                   invariant State::ends_in_time
+model program_frame::bug_starts_the_clock_again                           step_property State::the_clock_starts_once
+model program_frame::bug_time_is_up_before_a_stop                         invariant State::time_is_not_up_early
+model program_frame::bug_leaves_no_time_to_count                          invariant State::there_is_time_to_count
+model program_frame::bug_waits_for_the_work                               invariant State::the_work_is_dropped_in_time
+model program_frame::bug_waits_for_clients                                invariant State::a_client_holds_nothing_up_for_long
+model program_frame::bug_cuts_clients_at_once                             step_property State::a_client_has_time
+model program_frame::bug_closes_http_first                                invariant State::http_answers_while_the_work_runs
+model program_frame::bug_closes_beside_the_work                           invariant State::nothing_closes_beside_the_work
+model program_frame::bug_closes_in_order                                  invariant State::what_was_opened_last_closes_first
+model program_frame::bug_stops_metrics_first                              invariant State::metrics_go_last
+model program_frame::bug_waits_for_metrics                                invariant State::ends_in_time
+model program_frame::bug_says_clean_whatever_was_dropped                  invariant State::a_clean_report_is_true
+model program_frame::bug_fails_for_a_client                               invariant State::a_good_end_is_reported_as_clean
+model program_frame::bug_closes_nothing_after_http_broke                  invariant State::nothing_is_left_while_there_is_time
+
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
 model queue_ownership::bug_wrong_order_strands_a_job                      property State::every_job_settles
@@ -157,17 +217,48 @@ model queue_worker::bug_refuses_everything                                proper
 model queue_worker::process_torrent_today                                 invariant State::takes_nothing_after_a_stop
 
 model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
-model same_torrent::one_worker_keeps_one_row                              ok in only 51 states
+model same_torrent::one_worker_keeps_one_row                              ok in only 59 states
 model same_torrent::bug_only_rust_deletes_all_others                      invariant State::at_most_one_row
-model same_torrent::bug_only_go_deletes_all_others                        invariant State::at_most_one_row
+model same_torrent::only_go_deletes_all_others                            ok
 model same_torrent::both_delete_all_others                                ok
 model same_torrent::known_limit_the_older_answer_can_win                  invariant State::the_row_is_current
-model same_torrent::both_lock_before_reading                              ok in only 77 states
+model same_torrent::both_lock_before_reading                              ok
+model same_torrent::bug_two_workers_that_do_not_compare                   invariant State::at_most_one_row
+model same_torrent::a_changed_torrent_runs_again                          ok
+model same_torrent::bug_a_change_fails_the_run                            invariant State::no_job_fails
+model same_torrent::bug_a_change_ends_the_job                             invariant State::the_row_is_current
+model same_torrent::bug_one_of_them_does_not_compare                      invariant State::at_most_one_row
+model same_torrent::bug_nothing_is_ever_written                           invariant State::each_run_has_a_cause
 model same_torrent::driven                                                ok
+model same_torrent::driven_without_a_comparison                           ok
+
+model stale_results::stale_results                                        ok
+model stale_results::stopped_before_it_ends                               ok
+model stale_results::a_slow_run                                           ok
+model stale_results::a_slow_write                                         ok
+model stale_results::a_split                                              ok
+model stale_results::one_more_job                                         ok
+model stale_results::every_job_ends                                       ok
+model stale_results::the_strong_lock                                      ok
+model stale_results::bug_a_source_puts_a_torrent_back                     invariant State::no_needless_rerun
+model stale_results::bug_a_request_is_refused_in_silence                  invariant State::the_rows_are_current
+model stale_results::bug_never_compares                                   invariant State::at_most_one_row
+model stale_results::bug_compares_without_locks                           invariant State::at_most_one_row
+model stale_results::bug_deletes_without_comparing                        invariant State::only_banned_ones_are_deleted
+model stale_results::bug_compares_only_the_torrent                        invariant State::the_rows_are_current
+model stale_results::bug_ignores_hints                                    invariant State::only_banned_ones_are_deleted
+model stale_results::ignores_hints_when_it_saves                          ok
+model stale_results::bug_puts_all_back                                    invariant State::no_needless_rerun
+model stale_results::bug_puts_back_every_time                             invariant State::no_needless_rerun
+model stale_results::bug_drops_the_changed                                invariant State::the_rows_are_current
+model stale_results::bug_takes_its_own_job                                invariant State::the_rows_are_current
+model stale_results::bug_forgets_the_request                              invariant State::a_rematch_stays_one
+model stale_results::beside_a_running_job                                 ok in only 15 states
+model stale_results::bug_refused_beside_a_running_job                     invariant State::the_rows_are_current
 
 model sole_settlement::sole_worker                                        ok
 model sole_settlement::bug_split_outside_the_settle                       invariant State::no_torrent_lost
-model sole_settlement::bug_split_a_single_torrent                         invariant State::no_torrent_lost
+model sole_settlement::bug_split_a_single_torrent                         property State::queue_drains
 model sole_settlement::bug_publish_after_the_settle                       invariant State::no_torrent_lost
 model sole_settlement::known_limit_carved_twice                           invariant State::fails_once
 model sole_settlement::no_redo_fails_once                                 ok
@@ -239,6 +330,30 @@ model index_follow::driven_path                                           ok
 model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
+
+model search_route::one_search                                            ok
+model search_route::two_searches                                          ok
+model search_route::a_search_that_does_not_wait                           ok
+model search_route::a_search_always_ends                                  ok
+model search_route::a_recovered_index_is_used                             ok
+model search_route::an_index_that_keeps_up_never_misses                   ok
+model search_route::driven_one                                            ok
+model search_route::driven_two                                            ok
+model search_route::driven_two_that_do_not_wait                           ok
+model search_route::known_limit_behind_until_the_next_check               invariant State::an_empty_answer_is_true
+model search_route::known_limit_the_next_page_comes_from_the_other_backend invariant State::all_pages_come_from_one_backend
+model search_route::bug_overload_is_empty_as_before                       invariant State::an_error_is_never_empty
+model search_route::bug_late_rows_are_empty_as_before                     invariant State::an_error_is_never_empty
+model search_route::bug_no_limit_for_postgresql_as_before                 invariant State::a_search_ends_in_time
+model search_route::bug_a_timeout_is_empty                                invariant State::an_error_is_never_empty
+model search_route::bug_a_failure_is_empty                                invariant State::an_error_is_never_empty
+model search_route::bug_always_refuses                                    invariant State::a_refusal_has_a_reason
+model search_route::bug_asks_again                                        invariant State::each_backend_searches_once
+model search_route::bug_a_late_reply_answers                              step_property State::an_answer_stays
+model search_route::bug_always_falls_back                                 property State::a_recovered_index_answers
+model search_route::bug_never_trusts_again                                property State::a_recovered_index_answers
+model search_route::bug_hides_the_fallback                                invariant State::an_empty_answer_is_true
+model search_route::bug_hides_lost_facets                                 invariant State::what_is_missing_is_said
 
 model parquet_publish::one_at_a_time                            ok
 model parquet_publish::segments                                 ok
@@ -345,7 +460,25 @@ driver queue_standby::bug_short_lag                               diverges
 driver queue_standby::bug_worker_without_a_lock                   diverges
 
 driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
-driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
+driver same_torrent::known_limit_go_leaves_two_rows                diverges
+driver same_torrent::rust_compares                                diverges
+
+driver stale_results::two_rust_workers                            ok in 30 runs
+driver stale_results::two_rust_workers_and_one_more_job           ok in 30 runs
+driver stale_results::a_worker_that_is_stopped_before_it_ends     ok in 30 runs
+driver stale_results::a_job_that_runs_out_of_time                 ok in 30 runs
+driver stale_results::a_job_that_fails_runs_again                 ok in 30 runs
+driver stale_results::a_job_beside_a_running_one                  ok in 3 runs
+driver stale_results::compares                                    diverges
+driver stale_results::is_not_refused_in_silence                   diverges
+driver stale_results::puts_back_only_what_changed                 diverges
+driver stale_results::bug_saves_nothing                           diverges
+
+driver dht_loop::dht_loop                              ok in 150 runs
+driver dht_loop::dht_loop_to_every_corner              ok in 50 runs
+driver dht_loop::bug_dht_loop_stops_at_a_failed_reply  diverges
+driver dht_loop::bug_dht_loop_never_tries_again        diverges
+driver dht_loop::bug_dht_loop_refuses_everything       refused_enabled before its first step
 
 driver batch_queue::batch_worker                  ok in 12 runs
 driver batch_queue::batch_worker_alone            ok in 12 runs
@@ -354,6 +487,14 @@ driver batch_queue::bug_strict_insert             diverges
 driver batch_queue::bug_skips_running             diverges
 driver batch_queue::bug_resets_active             refused_enabled
 driver batch_queue::bug_queues_nothing            diverges
+
+driver crawler_save::real_crawler                              ok in 60 runs
+driver crawler_save::real_crawler_with_several_jobs            ok in 20 runs
+driver crawler_save::the_crawler_as_before                     ok in 60 runs
+driver crawler_save::bug_real_crawler_fails_the_batch          diverges
+driver crawler_save::bug_real_crawler_saves_nothing            diverges
+driver crawler_save::bug_real_crawler_takes_silence_for_success  diverges
+driver crawler_save::bug_real_crawler_takes_success_for_silence  diverges
 
 driver crawler_stages::real_crawler                                     ok in 60 runs
 driver crawler_stages::real_crawler_with_room_for_two                   ok in 60 runs
@@ -373,6 +514,12 @@ driver stage_ledger::bug_refuses_everything                       refused_enable
 driver stage_ledger::bug_forgets_a_batch                          diverges
 driver stage_ledger::bug_has_a_higher_limit                       diverges
 driver stage_ledger::bug_has_a_lower_limit                        refused_enabled
+
+driver program_frame::frame                                               ok in 150 runs
+driver program_frame::frame_to_every_corner                               ok in 50 runs
+driver program_frame::bug_frame_misses_the_second_signal                  diverges
+driver program_frame::bug_frame_misses_a_signal_during_the_start          diverges
+driver program_frame::bug_frame_refuses_everything                        refused_enabled before its first step
 
 driver ensure_job::real_ensure_job                             ok in 60 runs
 driver ensure_job::real_ensure_job_for_each_torrent            ok in 60 runs
@@ -526,6 +673,8 @@ trace sole_settlement/generated_beside_go-left-to-go::generated              div
 # Ephyra, against the real code
 generated worker_loop             passed 60 tests
 generated deletes                 passed 80 tests
+generated crawler_saves           passed 60 tests
+generated crawler_rows            passed 200 tests
 generated job_parity              passed 1500 tests
 generated cleanup_parity          passed 600 tests
 generated feed_parity             passed 5000 tests
@@ -555,6 +704,10 @@ test worker_pg::deletes::a_hash_that_was_blocked_for_itself_goes_whatever_it_is 
 test worker_pg::deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
+test worker_pg::stale::a_torrent_that_changed_since_it_was_read_is_classified_again  ok
+test worker_pg::stale::the_new_job_keeps_the_request  ok
+test worker_pg::stale::a_busy_torrent_is_left_alone_for_a_while  ok
+test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok
 test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
 # This one does nothing here. The `driver lost_replies::` lines above are for what it does with spock.
 test worker_pg::lost_replies::drive  ok
@@ -658,6 +811,29 @@ test publish_pg::cases::a_first_compaction_can_be_cut_at_any_point              
 test publish_pg::histories::every_history_ends_with_what_postgresql_has          ok
 test publish_pg::versions::two_versions_can_take_turns                           ok
 
+[search-service-pg]
+
+tool spock  0.18.0
+
+# spock test, with the real torrent search.
+driver search_route::one_search_at_a_time                         ok in 40 runs
+driver search_route::two_searches_at_once                         ok in 40 runs
+driver search_route::two_searches_that_do_not_wait                ok in 40 runs
+driver search_route::before_an_overload_is_empty                  diverges
+driver search_route::before_late_rows_are_empty                   diverges
+driver search_route::before_postgresql_has_no_limit               diverges
+driver search_route::bug_a_failure_is_empty                       diverges
+driver search_route::bug_always_falls_back                        diverges
+driver search_route::bug_always_refuses                           diverges
+driver search_route::bug_never_trusts_again                       diverges
+driver search_route::bug_hides_the_fallback                       diverges
+driver search_route::bug_hides_lost_facets                        diverges
+
+# Ephyra, with the JSON API beside Go's GraphQL server.
+generated search_parity  passed 500 tests
+test go_parity::both_find_the_same_torrents  ok
+test go_parity::what_was_found_before_is_equal  ok
+
 [live-go-parity]
 
 generated video_content        passed 20000 tests
@@ -719,3 +895,23 @@ theorem Bitmagnet.Queue.EnsureJob.without_the_lock_until_the_end_a_change_is_los
 generated batch_planner  passed 10000 tests
 generated batch_runs     passed 10000 tests
 generated ensure_job     passed 3000 tests
+
+[proofs]
+
+tool lean  4.36.0
+
+# Each promise of bitmagnet-proofs, whose theorems are about Rust code that Aeneas translated.
+proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.branch_counts_are_true       Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.bucket_counts_are_true       Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.closest_is_distinct_members  Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.closest_is_the_first         Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.contains_is_membership       Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.count_is_true                Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.drop_removes_exactly         Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.each_id_has_its_bytes        Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.every_history                Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
