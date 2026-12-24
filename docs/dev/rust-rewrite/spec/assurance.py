@@ -34,7 +34,8 @@ LEVELS = {
 }
 # What can establish a level: kinds of lines in campaigns.txt.
 KINDS = {
-    2: ("model", "chart", "theorem"),
+    # `inductive` is a proof by Spock that a model keeps its rules at every size.
+    2: ("model", "chart", "theorem", "inductive"),
     3: ("driver", "trace", "generated", "test"),
     5: ("harness", "proof"),
     6: ("refinement",),
@@ -49,7 +50,7 @@ def campaigns():
         if not line or line.startswith(("#", "[")):
             continue
         kind, name, ended = line.split(maxsplit=2)
-        holds = kind in ("theorem", "proof") or re.match(r"ok|matches|passed|\d", ended)
+        holds = kind in ("theorem", "proof") or re.match(r"ok|matches|passed|proved|\d", ended)
         lines[f"{kind} {name}"] = bool(holds) and "known_limit" not in name
     return lines
 
@@ -248,7 +249,8 @@ def page(guarantees, abstractions, spare):
                 "| Level | Means | Established by |", "| --- | --- | --- |",
                 "| L1 | Formal specification | a model that states the rule |",
                 "| L2 | Model verified | Spock, Everystate, or a theorem about a definition. It says "
-                "nothing about the code |",
+                "nothing about the code, also where the line is `inductive`: a proof for every size "
+                "of the model |",
                 "| L3 | Implementation conforms | the real code, driven by Spock, recorded and judged, "
                 "or run on generated input. It holds for the runs that were tried |",
                 "| L4 | Correct by construction | types, and one place in the code that can do it |",
@@ -317,6 +319,9 @@ def controls(file, lines, sources):
         "level 5 needs a line of campaigns.txt that holds": claims(5),
         "level 4 needs `by_construction`": claims(4),
         "level 3 needs a line of campaigns.txt that holds": evidence("model lost_replies::*"),
+        # A proof about a model, for every size, still says nothing about the code.
+        "level 3 needs a line of campaigns.txt that holds, one of driver": evidence(
+            "inductive stage_ledger::*"),
         "level 3 needs something that is refused": evidence("driver batch_queue::batch_worker"),
         "campaigns.txt has no `driver nobody::*`": evidence("driver nobody::*"),
         "is built without bitmagnet-parquet": lambda at: first(at).update(

@@ -9,6 +9,7 @@
 
 tool spock       0.18.0
 tool everystate  0.4.6
+tool z3          4.8.12
 
 # spock check. A good model that ends after fewer than 100 states says so here.
 model batch_queue::batch_queue                                            ok
@@ -102,6 +103,24 @@ model crawler_stages::driven                                     ok in only 1 st
 model crawler_stages::driven_with_room_for_two                   ok in only 1 states
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
+
+model stage_ledger::small                                         ok
+model stage_ledger::small_one_at_a_time                           ok
+model stage_ledger::a_closed_stage_ends                           ok
+model stage_ledger::bug_drops_uncounted                           invariant State::no_hash_is_lost
+model stage_ledger::bug_forgets_results                           invariant State::no_result_is_lost
+model stage_ledger::bug_ends_twice                                invariant State::sums_are_right
+model stage_ledger::bug_ignores_the_limit                         invariant State::the_limit_holds
+model stage_ledger::bug_takes_when_closed                         step_property State::nothing_starts_once_closed
+model stage_ledger::bug_starts_when_closed                        step_property State::nothing_starts_once_closed
+model stage_ledger::bug_is_too_sure                               step_property State::is_not_too_sure
+model stage_ledger::driven                                        ok in only 1 states
+model stage_ledger::driven_one_at_a_time                          ok in only 1 states
+# spock prove, for every size. `~FLAW` puts that flaw into the model, and its proof has to fail.
+inductive stage_ledger::any_size                                  proved 144 obligations
+inductive stage_ledger::any_size~DropsUncounted                   refused State::end preserves State::no_hash_is_lost
+inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::the_limit_holds
+inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
@@ -371,6 +390,13 @@ driver crawler_stages::before_the_real_crawler_asked_on_after_a_stop    diverges
 driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  diverges
 driver crawler_stages::before_the_real_crawler_was_dropped              diverges
 driver crawler_stages::before_the_real_crawler_waited_for_a_signal      diverges
+
+driver stage_ledger::real_ledger                                  ok in 200 runs
+driver stage_ledger::real_ledger_one_at_a_time                    ok in 200 runs
+driver stage_ledger::bug_refuses_everything                       refused_enabled before its first step
+driver stage_ledger::bug_forgets_a_batch                          diverges
+driver stage_ledger::bug_has_a_higher_limit                       diverges
+driver stage_ledger::bug_has_a_lower_limit                        refused_enabled
 
 driver ensure_job::real_ensure_job                             ok in 60 runs
 driver ensure_job::real_ensure_job_for_each_torrent            ok in 60 runs
@@ -719,6 +745,21 @@ theorem Bitmagnet.Queue.known_limit_finalize_without_a_page_repeats_the_message 
 theorem Bitmagnet.Queue.known_limit_page_size_zero_selects_nothing               Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.known_limit_the_zero_hash_has_no_job                     Classical.choice, Quot.sound, propext
 
-# The definitions that the theorems are about, beside the real Rust code.
+theorem Bitmagnet.Queue.EnsureJob.a_call_adds_a_copy                              Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.a_call_adds_the_job                             Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.a_call_alone                                    Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.a_call_locks_a_job_that_waits                   Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.a_copy_is_added_beside_jobs_that_run            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.a_job_reads_what_was_committed                  Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.covers_loses_nothing                            propext
+theorem Bitmagnet.Queue.EnsureJob.known_limit_number_one_is_added_beside_a_copy_that_waits  Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.known_limit_one_worker_is_enough_to_reach_the_limit  Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.without_a_claim_first_a_change_is_lost          Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.without_a_lock_a_change_is_lost                 Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.without_a_look_a_change_is_lost                 Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.without_the_lock_until_the_end_a_change_is_lost  Quot.sound, propext
+
+# The definitions that the theorems are about, beside the real code.
 generated batch_planner  passed 10000 tests
 generated batch_runs     passed 10000 tests
+generated ensure_job     passed 3000 tests

@@ -38,6 +38,8 @@ members = [
     "crates/bitmagnet-blocking",
     "crates/bitmagnet-metainfo",
     "crates/bitmagnet-dht",
+    # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
+    "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-dht-crawler",
     "crates/bitmagnet-dht-crawler-app",
     "crates/bitmagnet-dht-observe",
