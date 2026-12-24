@@ -118,7 +118,7 @@ mod tests {
             "192.0.2.1:1".parse().unwrap(),
             ByteString::new(b"ping"),
             args(),
-            |_| Err(WireError::Invalid("synthetic encode failure".to_owned())),
+            |_| Err(WireError::Bencode("synthetic encode failure".to_owned())),
         )
         .await;
         assert!(matches!(result, Err(QuerySendError::Encode(_))));
