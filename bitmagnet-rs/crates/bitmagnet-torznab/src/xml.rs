@@ -13,43 +13,43 @@ const NEWZNAB_NAMESPACE: &str = "http://www.newznab.com/DTD/2010/feeds/attribute
 
 /// Failure while formatting a Torznab XML document.
 #[derive(Debug, Error)]
-pub enum XmlError {
+pub(crate) enum XmlError {
     #[error("failed to format XML")]
     Format(#[from] fmt::Error),
 }
 
 impl Caps {
     /// Serializes this caps response with Go-compatible whitespace and escaping.
-    pub fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_caps(self)
     }
 
     /// Alias matching the Go response method's name.
-    pub fn xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn xml(&self) -> Result<Vec<u8>, XmlError> {
         self.to_xml()
     }
 }
 
 impl SearchResult {
     /// Serializes this RSS response with Go-compatible whitespace and escaping.
-    pub fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_search_result(self)
     }
 
     /// Alias matching the Go response method's name.
-    pub fn xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn xml(&self) -> Result<Vec<u8>, XmlError> {
         self.to_xml()
     }
 }
 
 impl TorznabError {
     /// Serializes this Torznab error with Go-compatible whitespace and escaping.
-    pub fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn to_xml(&self) -> Result<Vec<u8>, XmlError> {
         render_error(self)
     }
 
     /// Alias matching the Go response method's name.
-    pub fn xml(&self) -> Result<Vec<u8>, XmlError> {
+    pub(crate) fn xml(&self) -> Result<Vec<u8>, XmlError> {
         self.to_xml()
     }
 }

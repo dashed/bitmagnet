@@ -1412,7 +1412,6 @@ dependencies = [
  "quick-xml",
  "serde",
  "serde_json",
- "sha1 0.10.7",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",

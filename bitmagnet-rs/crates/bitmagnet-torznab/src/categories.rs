@@ -2,29 +2,29 @@
 
 use crate::response::{Category, Subcategory};
 
-pub const CATEGORY_MOVIES: i32 = 2000;
-pub const CATEGORY_MOVIES_SD: i32 = 2030;
-pub const CATEGORY_MOVIES_HD: i32 = 2040;
-pub const CATEGORY_MOVIES_UHD: i32 = 2045;
-pub const CATEGORY_MOVIES_3D: i32 = 2060;
-pub const CATEGORY_AUDIO: i32 = 3000;
-pub const CATEGORY_AUDIO_AUDIOBOOK: i32 = 3030;
-pub const CATEGORY_PC: i32 = 4000;
-pub const CATEGORY_PC_GAMES: i32 = 4050;
-pub const CATEGORY_TV: i32 = 5000;
-pub const CATEGORY_TV_SD: i32 = 5030;
-pub const CATEGORY_TV_HD: i32 = 5040;
-pub const CATEGORY_TV_UHD: i32 = 5045;
-pub const CATEGORY_XXX: i32 = 6000;
-pub const CATEGORY_XXX_OTHER: i32 = 6070;
-pub const CATEGORY_BOOKS: i32 = 7000;
-pub const CATEGORY_BOOKS_EBOOK: i32 = 7020;
-pub const CATEGORY_BOOKS_COMICS: i32 = 7030;
-pub const CATEGORY_OTHER: i32 = 8000;
+pub(crate) const CATEGORY_MOVIES: i32 = 2000;
+pub(crate) const CATEGORY_MOVIES_SD: i32 = 2030;
+pub(crate) const CATEGORY_MOVIES_HD: i32 = 2040;
+pub(crate) const CATEGORY_MOVIES_UHD: i32 = 2045;
+pub(crate) const CATEGORY_MOVIES_3D: i32 = 2060;
+pub(crate) const CATEGORY_AUDIO: i32 = 3000;
+pub(crate) const CATEGORY_AUDIO_AUDIOBOOK: i32 = 3030;
+pub(crate) const CATEGORY_PC: i32 = 4000;
+pub(crate) const CATEGORY_PC_GAMES: i32 = 4050;
+pub(crate) const CATEGORY_TV: i32 = 5000;
+pub(crate) const CATEGORY_TV_SD: i32 = 5030;
+pub(crate) const CATEGORY_TV_HD: i32 = 5040;
+pub(crate) const CATEGORY_TV_UHD: i32 = 5045;
+pub(crate) const CATEGORY_XXX: i32 = 6000;
+pub(crate) const CATEGORY_XXX_OTHER: i32 = 6070;
+pub(crate) const CATEGORY_BOOKS: i32 = 7000;
+pub(crate) const CATEGORY_BOOKS_EBOOK: i32 = 7020;
+pub(crate) const CATEGORY_BOOKS_COMICS: i32 = 7030;
+pub(crate) const CATEGORY_OTHER: i32 = 8000;
 
 /// Returns a fresh category value for a known Torznab category ID.
 #[must_use]
-pub fn category_by_id(id: i32) -> Option<Category> {
+pub(crate) fn category_by_id(id: i32) -> Option<Category> {
     match id {
         CATEGORY_MOVIES => Some(movies()),
         CATEGORY_MOVIES_SD => Some(leaf(CATEGORY_MOVIES_SD, "Movies/SD")),
@@ -51,7 +51,7 @@ pub fn category_by_id(id: i32) -> Option<Category> {
 
 /// Returns the caps category tree in Go's `TopLevelCategories` order.
 #[must_use]
-pub fn top_level_categories() -> Vec<Category> {
+pub(crate) fn top_level_categories() -> Vec<Category> {
     vec![movies(), audio(), pc(), tv(), xxx(), books(), other()]
 }
 

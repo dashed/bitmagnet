@@ -22,7 +22,7 @@ const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
 
 /// Search failures surfaced by a [`SearchClient`] implementation.
 #[derive(Debug, Error)]
-pub enum SearchError {
+pub(crate) enum SearchError {
     #[error(transparent)]
     Query(#[from] SearchQueryError),
     #[error("{0}")]
@@ -32,7 +32,7 @@ pub enum SearchError {
 /// Search execution boundary. T3 supplies the real Lane Q/PgPool client;
 /// handler tests use an in-memory implementation.
 #[async_trait]
-pub trait SearchClient: Send + Sync + 'static {
+pub(crate) trait SearchClient: Send + Sync + 'static {
     async fn search(
         &self,
         params: TorznabSearchParams,
@@ -54,7 +54,7 @@ impl<C> Clone for ServiceState<C> {
 }
 
 /// Builds the dependency-injected Torznab and liveness routes.
-pub fn router<C>(config: Config, client: Arc<C>) -> Router
+pub(crate) fn router<C>(config: Config, client: Arc<C>) -> Router
 where
     C: SearchClient,
 {
