@@ -196,9 +196,12 @@ fn ascii_is_text(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
 }
 
 /// For every text of a number with up to 19 digits, so for every number of 64 bits.
-fn an_integer_is_the_number_that_is_written(sign: &[u8]) -> Option<i64> {
+fn an_integer_is_the_number_that_is_written(
+    sign: &[u8],
+    digits: std::ops::RangeInclusive<usize>,
+) -> Option<i64> {
     let mut input: [u8; 23] = kani::any();
-    let count = kani::any_where(|&count: &usize| 1 <= count && count <= 19);
+    let count = kani::any_where(|count| digits.contains(count));
     let first = 1 + sign.len();
     input[0] = b'i';
     if let [sign] = sign {
@@ -211,7 +214,11 @@ fn an_integer_is_the_number_that_is_written(sign: &[u8]) -> Option<i64> {
     for &digit in &input[first..end] {
         kani::assume(digit.is_ascii_digit());
         let digit = i128::from(digit - b'0');
-        number = 10 * number + if sign.is_empty() { digit } else { -digit };
+        number = if sign.is_empty() {
+            10 * number + digit
+        } else {
+            10 * number - digit
+        };
     }
     let as_bep_3_writes_it = is_a_number(&input[1..end]);
     let mut cursor = Cursor {
@@ -231,7 +238,7 @@ fn an_integer_is_the_number_that_is_written(sign: &[u8]) -> Option<i64> {
 #[kani::unwind(23)]
 #[kani::stub(std::str::from_utf8, ascii_is_text)]
 fn an_integer_without_a_sign_is_the_number_that_is_written() {
-    let read = an_integer_is_the_number_that_is_written(b"");
+    let read = an_integer_is_the_number_that_is_written(b"", 1..=19);
     kani::cover!(read == Some(0), "0");
     kani::cover!(read == Some(6881), "a port");
 }
@@ -240,7 +247,7 @@ fn an_integer_without_a_sign_is_the_number_that_is_written() {
 #[kani::unwind(23)]
 #[kani::stub(std::str::from_utf8, ascii_is_text)]
 fn an_integer_with_a_minus_is_the_number_that_is_written() {
-    let read = an_integer_is_the_number_that_is_written(b"-");
+    let read = an_integer_is_the_number_that_is_written(b"-", 1..=19);
     kani::cover!(read == Some(-1), "-1");
     kani::cover!(read == Some(-6881), "-6881");
 }
@@ -368,12 +375,21 @@ fn a_string_of_20_bytes_is_read_as_an_id() {
 
 #[kani::proof]
 #[kani::unwind(23)]
-#[kani::solver(kissat)]
 #[kani::stub(std::str::from_utf8, ascii_is_text)]
-fn try_kissat_plus() {
+fn try_minus_short() {
     kani::cover!(
-        an_integer_is_the_number_that_is_written(b"") == Some(0),
-        "0"
+        an_integer_is_the_number_that_is_written(b"-", 1..=15) == Some(-1),
+        "reached"
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(23)]
+#[kani::stub(std::str::from_utf8, ascii_is_text)]
+fn try_minus_long() {
+    kani::cover!(
+        an_integer_is_the_number_that_is_written(b"-", 16..=19) == Some(i64::MIN),
+        "reached"
     );
 }
 
@@ -381,9 +397,9 @@ fn try_kissat_plus() {
 #[kani::unwind(23)]
 #[kani::solver(kissat)]
 #[kani::stub(std::str::from_utf8, ascii_is_text)]
-fn try_kissat_minus() {
+fn try_minus_long_kissat() {
     kani::cover!(
-        an_integer_is_the_number_that_is_written(b"-") == Some(-1),
-        "-1"
+        an_integer_is_the_number_that_is_written(b"-", 16..=19) == Some(i64::MIN),
+        "reached"
     );
 }
