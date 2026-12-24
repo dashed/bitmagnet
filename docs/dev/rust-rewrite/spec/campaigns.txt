@@ -303,8 +303,8 @@ driver index_follow::known_limit_a_late_commit_for_real           invariant(Stat
 
 driver torznab_feed::the_feed                                         diverges
 driver torznab_feed::the_feed_with_a_short_limit                      diverges
-driver torznab_feed::a_failure_is_an_error                            ok
-driver torznab_feed::the_feed_changes                                 ok
+driver torznab_feed::a_failure_is_an_error                            ok in 20 runs
+driver torznab_feed::the_feed_changes                                 ok in 40 runs
 driver torznab_feed::known_bug_a_deleted_torrent_is_on_the_page       diverges
 driver torznab_feed::known_bug_the_query_goes_on_without_its_client   diverges
 driver torznab_feed::known_bug_a_request_has_no_end                   diverges
