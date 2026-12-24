@@ -108,6 +108,9 @@ pub enum ScrapeBloomError {
     InvalidLength(usize),
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
