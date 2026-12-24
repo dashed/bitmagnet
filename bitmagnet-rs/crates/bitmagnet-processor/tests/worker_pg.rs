@@ -41,6 +41,8 @@ use sqlx::{PgPool, Row};
 
 #[path = "worker_pg/beside_go.rs"]
 mod beside_go;
+#[path = "worker_pg/claims_first.rs"]
+mod claims_first;
 #[path = "worker_pg/commit_proxy.rs"]
 mod commit_proxy;
 #[path = "worker_pg/committed_effects.rs"]

@@ -6,6 +6,7 @@ license = "MIT"
 
 [dependencies]
 bitmagnet-common = { path = "../bitmagnet-common" }
+bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-proto = { path = "../bitmagnet-proto" }
 bitmagnet-search-query = { path = "../bitmagnet-search-query" }
@@ -20,6 +21,9 @@ tonic = { workspace = true, features = ["transport"] }
 tonic-prost = { workspace = true }
 tower = "0.5"
 tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

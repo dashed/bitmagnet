@@ -12,9 +12,15 @@ use bitmagnet_search_serve::{PathsearchMetrics, PgSearch, PgSearchBackend, Searc
 use sqlx::postgres::PgPoolOptions;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 
 fn info_hash(byte: u8) -> InfoHash {
     InfoHash::new([byte; bitmagnet_model::INFO_HASH_LEN])
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(60)
 }
 
 fn refine_candidate_count(state: &str) -> u64 {
@@ -103,7 +109,7 @@ async fn refine_metadata_candidate_metrics_are_conservative_across_schemas_and_f
     .expect("insert goose26 fallback rows");
     PgSearch::new(pool, SearchBuildConfig::default())
         .with_metrics(metrics.clone())
-        .refine_metadata(&[covered, null_bytes, covered, missing, null_bytes])
+        .refine_metadata(&[covered, null_bytes, covered, missing, null_bytes], soon())
         .await
         .expect("read duplicate-bearing goose26 metadata");
     assert_refine_candidate_counts([3, 2, 1, 1, 1, 0, 2]);
@@ -147,7 +153,7 @@ async fn refine_metadata_candidate_metrics_are_conservative_across_schemas_and_f
     .expect("insert pre-00026 fallback rows");
     PgSearch::new(pool, SearchBuildConfig::default())
         .with_metrics(metrics.clone())
-        .refine_metadata(&[summary, absent, summary])
+        .refine_metadata(&[summary, absent, summary], soon())
         .await
         .expect("read duplicate-bearing pre-00026 metadata");
     assert_refine_candidate_counts([5, 3, 1, 2, 1, 1, 4]);
@@ -183,7 +189,7 @@ async fn refine_metadata_candidate_metrics_are_conservative_across_schemas_and_f
     .expect("insert failed-fallback summary");
     let error = PgSearch::new(pool, SearchBuildConfig::default())
         .with_metrics(metrics)
-        .refine_metadata(&[failed, failed])
+        .refine_metadata(&[failed, failed], soon())
         .await
         .expect_err("incompatible torrents relation must fail fallback");
     assert!(error.to_string().contains("files_count"));
@@ -253,7 +259,7 @@ async fn refine_metadata_prefers_summary_and_falls_back_only_for_misses() {
     .expect("insert torrents rows");
 
     let metadata = PgSearch::new(pool, SearchBuildConfig::default())
-        .refine_metadata(&[covered, null_bytes, no_summary, unknown])
+        .refine_metadata(&[covered, null_bytes, no_summary, unknown], soon())
         .await
         .expect("read summary-first refine metadata");
 
@@ -327,7 +333,7 @@ async fn refine_metadata_skips_torrents_probe_when_fully_covered() {
     .expect("insert covered summary rows");
 
     let metadata = PgSearch::new(pool, SearchBuildConfig::default())
-        .refine_metadata(&[a, b])
+        .refine_metadata(&[a, b], soon())
         .await
         .expect("fully covered set must not query the (absent) torrents relation");
 
@@ -394,7 +400,7 @@ async fn refine_metadata_falls_back_when_summary_lacks_compressed_bytes_column()
     .expect("insert torrents rows");
 
     let metadata = PgSearch::new(pool, SearchBuildConfig::default())
-        .refine_metadata(&[has_summary, no_summary])
+        .refine_metadata(&[has_summary, no_summary], soon())
         .await
         .expect("pre-00026 schema must serve via the torrents fallback, not error");
 
