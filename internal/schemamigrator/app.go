@@ -18,6 +18,8 @@ import (
 	"go.uber.org/zap"
 )
 
+// The program moves a schema between these two versions, and to no other, so that it does exactly what
+// was reviewed. It has no part in migrations after UpVersion: bitmagnet applies those when it starts.
 const (
 	UpVersion   int64 = 36
 	DownVersion int64 = 29

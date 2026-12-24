@@ -18,7 +18,7 @@ const MAGNET_MIME_TYPE: &str = "application/x-bittorrent;x-scheme-handler/magnet
 /// (or the PK info_hash for legacy non-v2 rows), and a `urn:btmh:1220…`
 /// SHA-256 multihash topic for v2/hybrid torrents; then `&dn=`/`&xl=`.
 #[must_use]
-pub fn magnet(
+pub(crate) fn magnet(
     info_hash: &InfoHash,
     info_hash_v1: Option<&[u8; 20]>,
     info_hash_v2: Option<&[u8; 32]>,
@@ -52,7 +52,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 /// Maps a content classification to its Torznab numeric category ID.
 #[must_use]
-pub const fn content_type_category_id(content_type: Option<ContentType>) -> i32 {
+pub(crate) const fn content_type_category_id(content_type: Option<ContentType>) -> i32 {
     match content_type {
         Some(ContentType::Movie) => CATEGORY_MOVIES,
         Some(ContentType::TvShow) => CATEGORY_TV,
@@ -69,13 +69,13 @@ pub const fn content_type_category_id(content_type: Option<ContentType>) -> i32 
 
 /// Converts one hydrated Lane Q row into a Torznab RSS item.
 #[must_use]
-pub fn to_item(row: &SearchResultItem) -> Item {
+pub(crate) fn to_item(row: &SearchResultItem) -> Item {
     map_fields(ResultFields::from(row))
 }
 
 /// Builds the complete Torznab channel for a search response.
 #[must_use]
-pub fn to_search_result(
+pub(crate) fn to_search_result(
     request: &TorznabRequest,
     profile: &Profile,
     rows: Vec<SearchResultItem>,
@@ -91,60 +91,6 @@ pub fn to_search_result(
             ..Channel::default()
         },
     }
-}
-
-/// Owned field view used by the Lane G golden parity harness to build an
-/// [`Item`] straight from `testdata/parity/torznab/fixtures.jsonl` — the
-/// v1 [`SearchResultItem`] has no external constructor (it is only produced by
-/// Lane Q's `SearchQuery::fetch`), so the parity test hands these fields to the
-/// real [`map_fields`] to exercise byte-parity without a live query. Not part
-/// of the supported API.
-#[doc(hidden)]
-pub struct FixtureItemFields {
-    pub info_hash: [u8; 20],
-    pub info_hash_v1: Option<[u8; 20]>,
-    pub info_hash_v2: Option<[u8; 32]>,
-    pub name: String,
-    pub size: u64,
-    pub content_type: Option<ContentType>,
-    pub published_at: i64,
-    pub seeders: Option<u32>,
-    pub leechers: Option<u32>,
-    pub files_attr_count: Option<u32>,
-    pub video_resolution: Option<VideoResolution>,
-    pub video_codec: Option<String>,
-    pub release_group: Option<String>,
-    pub episodes: Episodes,
-    pub release_year: Option<i32>,
-    pub imdb_id: Option<String>,
-    pub tmdb_id: Option<String>,
-}
-
-/// Builds a Torznab [`Item`] from fixture fields through the production
-/// [`map_fields`] path. Parity-harness only (see [`FixtureItemFields`]).
-#[doc(hidden)]
-#[must_use]
-pub fn item_from_fixture_fields(fields: &FixtureItemFields) -> Item {
-    let info_hash = InfoHash::new(fields.info_hash);
-    map_fields(ResultFields {
-        info_hash: &info_hash,
-        info_hash_v1: fields.info_hash_v1.as_ref(),
-        info_hash_v2: fields.info_hash_v2.as_ref(),
-        name: &fields.name,
-        size: fields.size,
-        content_type: fields.content_type,
-        published_at: fields.published_at,
-        seeders: fields.seeders,
-        leechers: fields.leechers,
-        files_attr_count: fields.files_attr_count,
-        video_resolution: fields.video_resolution,
-        video_codec: fields.video_codec.as_deref(),
-        release_group: fields.release_group.as_deref(),
-        episodes: &fields.episodes,
-        release_year: fields.release_year,
-        imdb_id: fields.imdb_id.as_deref(),
-        tmdb_id: fields.tmdb_id.as_deref(),
-    })
 }
 
 struct ResultFields<'a> {
