@@ -142,7 +142,7 @@ pub use pipeline_supervisor::{
     DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelineObservabilityHandle,
     DhtCrawlerPipelineObservabilitySnapshot, DhtCrawlerPipelineObservedLifecycle,
     DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtCrawlerPipelineStartError,
-    DhtCrawlerPipelineSupervisor, DhtCrawlerPipelineTrigger,
+    DhtCrawlerPipelineSupervisor, DhtCrawlerPipelineTrigger, DhtCrawlerUnsaved,
 };
 pub use request_meta_info::{
     DefaultDhtMetaInfoBanningChecker, DhtInfoHashBlocker, DhtMetaInfoBanningChecker,

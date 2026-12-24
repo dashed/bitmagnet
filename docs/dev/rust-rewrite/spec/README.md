@@ -27,7 +27,8 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
-| `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | **Not if the stop takes too long.** See [below](#the-stages-of-the-crawler) |
+| `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
+| `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 
 ## What CI has to run
 
@@ -879,6 +880,62 @@ time into the watermark file: that costs a read and a commit per page. If deleti
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
 
+## The Torznab feed
+
+A client such as Sonarr reads the newest torrents of a category a page at a time, until a page is
+short. An empty page means to it that there is nothing. The server keeps nothing between two
+requests, but the torrents change between them, and while one is answered.
+
+`torznab_feed.spock` has a client that reads, a writer that adds, reclassifies and deletes torrents,
+and a PostgreSQL that is slow or fails. Its rules:
+
+- A page is what the feed was at one moment of the request, from the offset on, or the answer is an
+  error. An error needs a reason, so a server that always fails breaks a rule, as does one whose feed
+  is always empty.
+- A torrent that matches and does not change is on one page, as far as an offset can promise it.
+- A request ends, and its query with it, also if the client leaves.
+- No page has more than the maximum.
+
+An offset can't promise more, which two `known_limit_` models show. If a torrent in front of the next
+page goes away, one that did not change is on no page. If one arrives in front, one that did not
+change is on two pages. A client that reads again sees both right. This limit stays: a Torznab request
+names a page only by its offset, and the server can't tell which requests belong together.
+
+### Driving the real Torznab server
+
+The `test` blocks in `torznab_feed.spock` have Spock pick the steps, and the real server take them, in
+a process of its own and with a database role that may only read. `feed_drive` in `bitmagnet-torznab`
+is the client, and it makes the trouble for real: a lock that a query waits for, a table that the role
+may not read, rows with a value that makes no sense, a connection that PostgreSQL ends, a client that
+closes its own. It reads every state back from PostgreSQL, from the XML and from `pg_stat_activity`.
+
+```sh
+BITMAGNET_SEARCH_TEST_DATABASE_URL=postgres://.. spock test docs/dev/rust-rewrite/spec/torznab_feed.spock
+```
+
+The URL names a migrated database, which the driver copies.
+
+`a_failure_is_an_error` passes today: with any one table that it may not read, with rows that it can't
+make sense of, or with a connection that ends during a query, the server answers with an error and
+never with an empty or shorter page. An answer has its length in front of it, so a client can tell one
+that is cut off.
+
+`the_feed_changes` passes too. The crawler gives up to 1,000 torrents one date, and the feed sorts
+those by their id. Without that last key, after an update of one row, the next page had the updated
+torrent again, and one that did not change was on no page.
+
+Three more have little else to do than what the server once did wrong:
+
+- `a_page_is_of_one_moment`: a torrent that was reclassified or deleted between the query for a page
+  and the one for its rows was on the page with an empty title. All queries of a page now read one
+  snapshot of the database. A row that is missing within it means that the database is damaged. The
+  answer is then an error, and the log has the torrent's id. `a_torrent_goes_away_under_way` is the
+  same with nothing left to chance, so that every run gets there.
+- `a_query_ends_with_its_client`: when the client left, the query went on, and kept its connection.
+- `a_request_ends_at_its_limit`: a slow search had no end. `SEARCH_TIME_LIMIT` is 20 seconds unless it
+  is set, and at most an hour. Waiting for a connection counts too. The client then gets an error, and
+  never a shorter feed.
+
 ## The stages of the crawler
 
 Issue [#38](https://github.com/dashed/bitmagnet/issues/38). The DHT crawler in Rust is a chain of six
@@ -912,9 +969,11 @@ peer would have to be asked about is given up and counted, and what they gave be
 So the database is all that a stop waits for. With every queue full it answers for four batches in a row
 until the crawler ends. At a second for each that is 4 s, of the 15 that the process gives a stop.
 
-If one stage ends early or panics, all others are told to end at once: they drop their queues and what
-they work on, and count it. If the stop is not over 15 of the 20 seconds that the process has, the whole
-crawler is dropped.
+The crawler also stops by itself, if its network, its maintenance or a stage ends. If a stage does, all
+others are told to end at once: they drop their queues and what they work on, and count it. The same
+happens if a stop is not over after 15 of the 20 seconds that the process has. The crawler starts that
+clock itself, whoever has stopped it. A batch that the database is writing then is counted apart, as
+nobody knows whether it was saved.
 
 The way back makes the pipeline a loop: the maintenance gives the stages hashes, and they give it nodes.
 A stop opens the loop there, as the maintenance does not wait for the stages. All that comes after the
@@ -925,13 +984,14 @@ next queue, or it has left for a reason that a counter has. The steps are what h
 an answer, a timer, a stop. In between it does all it can. `one_move_at_a_time` checks that the order
 of its own moves makes no difference.
 
-**Three things were wrong with the stop,** and the third still is:
+**Four things were wrong with the stop:**
 
 | Model | What happened |
 | --- | --- |
 | `before_a_stop_waited_for_peers` | After a stop, nodes and peers were still asked about every hash that was in the crawler. The last peer of a hash can take minutes to fail |
 | `before_a_torrent_waited_for_a_timer` | Meanwhile, a torrent that a peer gave waited up to a minute for the timer of its batch. The process gives a stop 15 seconds, and then the torrent was lost |
-| `known_bug_a_cut_loses_hashes_silently` | A crawler that is dropped then says nothing about the hashes that it still had |
+| `before_a_cut_lost_hashes_silently` | The process dropped the crawler then, and nothing said how many hashes it still had |
+| `before_a_stop_from_inside_had_no_clock` | The process started that clock when it told the crawler to stop. If the network or the maintenance ended by itself and the database was silent, nobody did. The crawler stayed there, without a network, and `/livez` said that all was well |
 
 Go loses all of that at once: it cancels everything when it stops.
 
@@ -941,6 +1001,8 @@ The `test` blocks run the real stages, queues and supervisor in memory
 (`bitmagnet-dht-crawler/src/crawler_stages_drive.rs`). The driver plays the nodes, the peers, the
 database and the maintenance, and only a step moves the clock. After each step it waits until no stage
 moves any more. Then it compares who is asked about what, what is saved, and the stages' own counters.
+A stop comes from a signal, or because the network or the maintenance has ended. A stage that ends by
+itself is only in the tests of `pipeline_supervisor.rs`.
 
 In half of the runs there are 7 hashes and a stop at any time. Few hashes get far there, as every answer
 is as often a failure. In the other half (`busy_crawler`) there are 24, and the stop comes only after
@@ -1096,6 +1158,9 @@ longer needed. The model has two limits to keep in mind:
 - `crawler_save.spock` has two torrents, and up to three batches with one fault or two with three. A
   worker reads the torrents once, at the claim. A connection that is dead but not closed holds up the
   real crawler for as long as the system keeps it, which is in no model.
+- `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
+  five torrents and three changes without trouble. A client that begins again is not promised
+  anything about its last time. Orders other than by date are left out.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
   the driven runs. A hash comes only once, a batch fails or succeeds as a whole, and no stage panics. The
   nine tasks of the maintenance are one object there, and so are the routing table and the blocking

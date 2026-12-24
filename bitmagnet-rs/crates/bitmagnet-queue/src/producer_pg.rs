@@ -1,6 +1,6 @@
 //! Strict PostgreSQL insertion for constructed queue jobs.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::postgres::types::PgInterval;
 use sqlx::{Postgres, QueryBuilder, Transaction};
 
@@ -387,6 +387,9 @@ where
 /// that a job reads the change, not when: one that has failed waits for its next
 /// try, which can be hours away.
 ///
+/// New jobs with the same delay and priority are due in the order of `jobs`. That
+/// matters if one writes what the next one reads, such as the film that both name.
+///
 /// # The transaction
 ///
 /// - It must not have claimed one of these jobs itself. A transaction does not
@@ -413,11 +416,13 @@ pub async fn ensure_jobs_after_commit(
     jobs: &[QueueJob],
 ) -> Result<(), QueuePgError> {
     let now = Utc::now();
+    // PostgreSQL counts microseconds, so no two of them are due at the same time.
+    let order = (0..).map(|place| now + TimeDelta::microseconds(place));
     let mut payloads = Vec::with_capacity(jobs.len());
     let mut run_afters = Vec::with_capacity(jobs.len());
     let mut priorities = Vec::with_capacity(jobs.len());
     let mut max_retries = Vec::with_capacity(jobs.len());
-    for job in jobs {
+    for (job, from) in jobs.iter().zip(order) {
         if job.queue != PROCESS_TORRENT {
             return Err(QueuePgError::InvalidProducerJob(
                 "queue must be process_torrent",
@@ -425,7 +430,7 @@ pub async fn ensure_jobs_after_commit(
         }
         let values = prepare_pg_queue_job_values(job)?;
         payloads.push(job.payload.as_str());
-        run_afters.push(PreparedQueueJob::materialize_at(job.clone(), now)?.run_after);
+        run_afters.push(PreparedQueueJob::materialize_at(job.clone(), from)?.run_after);
         priorities.push(job.priority);
         max_retries.push(values.max_retries);
     }

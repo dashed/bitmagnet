@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::TcpListener;
 use std::process::Output;
+use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
@@ -95,7 +96,11 @@ async fn real_pg_router_matches_go_goldens_without_mutation() {
     ));
     assert_goose_mismatch_precedes_listener_bind(&reader_dsn).await;
 
-    let app = pg_router(Config::default().merge_defaults(), pool.clone());
+    let app = pg_router(
+        Config::default().merge_defaults(),
+        pool.clone(),
+        Duration::from_secs(20),
+    );
     let dir = goldens_dir();
     let corpus = load_corpus(&dir.join("corpus.jsonl"));
     assert_eq!(corpus.len(), 67, "the complete shared corpus is replayed");
@@ -207,7 +212,11 @@ fn values(xml: &str, start: &str, end: &str) -> BTreeSet<String> {
 async fn a_torrent_is_in_one_of_the_categories_that_are_asked_for() {
     let reader_dsn = test_dsn().expect("BITMAGNET_TORZNAB_TEST_DATABASE_URL");
     let pool = readonly_pool(&reader_dsn).await;
-    let app = pg_router(Config::default().merge_defaults(), pool.clone());
+    let app = pg_router(
+        Config::default().merge_defaults(),
+        pool.clone(),
+        Duration::from_secs(20),
+    );
 
     let caps = answer(&app, "t=caps").await;
     let mut offered = values(&caps, "<category id=\"", "\"");
