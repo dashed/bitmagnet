@@ -34,10 +34,8 @@ struct OracleCase {
 #[tokio::test]
 #[ignore = "requires Go-seeded disposable PostgreSQL 16"]
 async fn real_pg_queue_jobs_matches_go_without_mutation() {
-    let Some(reader_dsn) = test_dsn("BITMAGNET_GRAPHQL_TEST_DATABASE_URL") else {
-        eprintln!("BITMAGNET_GRAPHQL_TEST_DATABASE_URL not set; skipping queue.jobs PG parity");
-        return;
-    };
+    let reader_dsn = test_dsn("BITMAGNET_GRAPHQL_TEST_DATABASE_URL")
+        .expect("BITMAGNET_GRAPHQL_TEST_DATABASE_URL");
     let admin_dsn = test_dsn("POSTGRES_DSN")
         .expect("POSTGRES_DSN is required to fingerprint the disposable database");
 

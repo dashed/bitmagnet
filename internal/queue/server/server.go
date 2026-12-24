@@ -145,25 +145,79 @@ func (s *server) newServerHandler(h handler.Handler, listenerChan chan pgconn.No
 //	return conn, nil
 //}
 
+// cleanupBatch is how many jobs one statement deletes at most.
+const cleanupBatch = 1000
+
+// cleanupTimeoutSQL bounds each batch. It is generous, as a sweep that finds nothing reads the whole
+// table: that took 0.3 s for 400,000 jobs.
+const cleanupTimeoutSQL = "SET LOCAL statement_timeout = '1min'"
+
+// cleanupSQL deletes a batch of the finished jobs that have been kept for their archival_duration.
+//
+//   - It leaves a job that somebody has locked, such as another cleaner. A later sweep gets it.
+//   - A job that was finished by hand can lack a ran_at. It counts from when it could have run first.
+//   - ran_at + archival_duration would fail for all jobs if one of them is to be kept until after the
+//     last date that PostgreSQL has.
+const cleanupSQL = `
+WITH overdue AS MATERIALIZED (
+  SELECT job.id
+  FROM queue_jobs AS job
+  CROSS JOIN LATERAL (
+    SELECT coalesce(job.ran_at, greatest(job.run_after, job.created_at)) AS at
+  ) AS finished
+  WHERE job.status IN ('processed', 'failed')
+    AND isfinite(finished.at)
+    AND now() - finished.at > job.archival_duration
+  LIMIT ?
+  FOR UPDATE OF job SKIP LOCKED
+)
+DELETE FROM queue_jobs USING overdue WHERE queue_jobs.id = overdue.id`
+
 func (s *server) runGarbageCollection(ctx context.Context) {
 	for {
-		tx := s.query.QueueJob.WithContext(ctx).Where(
-			s.query.QueueJob.Status.In(string(model.QueueJobStatusProcessed), string(model.QueueJobStatusFailed)),
-		).
-			UnderlyingDB().Where(
-			"queue_jobs.ran_at + queue_jobs.archival_duration < ?::timestamptz",
-			time.Now(),
-		).Delete(&model.QueueJob{})
-		if tx.Error != nil {
-			s.logger.Errorw("error deleting old queue jobs", "error", tx.Error)
-		} else if tx.RowsAffected > 0 {
-			s.logger.Debugw("deleted old queue jobs", "count", tx.RowsAffected)
+		count, err := s.deleteOverdueJobs(ctx)
+		if err != nil {
+			s.logger.Errorw("error deleting old queue jobs", "error", err)
 		}
+
+		if count > 0 {
+			s.logger.Debugw("deleted old queue jobs", "count", count)
+		}
+
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(s.gcInterval):
 			continue
+		}
+	}
+}
+
+// deleteOverdueJobs commits each batch by itself, so that a sweep which fails, or is stopped, keeps
+// what it has got done. It returns how much that was.
+func (s *server) deleteOverdueJobs(ctx context.Context) (int64, error) {
+	var deleted int64
+
+	for {
+		var batch int64
+
+		if err := s.query.QueueJob.WithContext(ctx).UnderlyingDB().Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec(cleanupTimeoutSQL).Error; err != nil {
+				return err
+			}
+
+			result := tx.Exec(cleanupSQL, cleanupBatch)
+			batch = result.RowsAffected
+
+			return result.Error
+		}); err != nil {
+			return deleted, err
+		}
+
+		deleted += batch
+
+		if batch < cleanupBatch {
+			return deleted, nil
 		}
 	}
 }
