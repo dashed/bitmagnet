@@ -458,14 +458,20 @@ def Ledger.close (self : Ledger) : Result Ledger := do
         is_closed := true
     }
 
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Entry}::items]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 263:4-265:5
+    Visibility: public -/
+def Entry.impl.items (self : Entry) : Result Std.U64 := do
+  ok self.items
+
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Entry}::act]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 264:4-266:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 269:4-271:5
     Visibility: public -/
 def Entry.act (self : Entry) : Result Entry := do
   ok { self with acts := true }
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Entry}::has_acted]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 269:4-271:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 274:4-276:5
     Visibility: public -/
 def Entry.has_acted (self : Entry) : Result Entry := do
   ok { self with acts := false }

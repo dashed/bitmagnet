@@ -1809,7 +1809,6 @@ mod tests {
                         queued_dropped: 0,
                         preplan_dropped: 0,
                         write_abandoned: 1,
-                        write_scrapes_suppressed: 1,
                         scrape_abandoned: 0,
                     }
                 })
@@ -2137,7 +2136,6 @@ mod tests {
                                 queued_dropped: 0,
                                 preplan_dropped: 0,
                                 write_abandoned: 0,
-                                write_scrapes_suppressed: 0,
                                 scrape_abandoned: 0,
                             }
                         }
