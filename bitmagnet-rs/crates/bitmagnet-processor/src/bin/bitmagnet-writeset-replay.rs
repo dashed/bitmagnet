@@ -1,27 +1,25 @@
 //! Track E — offline write-set replay harness.
 //!
-//! The live ingest-shadow pilot proves write-set parity at the rate the crawler
-//! happens to enqueue eligible work. This harness proves the same property
-//! offline: it iterates *archived* `process_torrent` jobs, re-materializes the
-//! Rust write-set in memory, and diffs it against the settled live rows with
-//! the **same** comparison code the live shadow uses
-//! ([`bitmagnet_processor::compare_write_set`]). It never writes anything, so
-//! it needs neither the scratch queue nor the mirror.
+//! It iterates *archived* `process_torrent` jobs, re-materializes the Rust
+//! write-set in memory, and diffs it against the settled live rows
+//! ([`bitmagnet_processor::compare_write_set`]). It never writes anything. It
+//! took the place of a live ingest shadow, which proved the same property at the
+//! rate the crawler happened to enqueue eligible work.
 //!
-//! # Differences from the live shadow consumer (deliberate, documented)
+//! # Differences from that live shadow (deliberate, documented)
 //!
 //! 1. **Per-hash outcomes, not whole-job all-or-nothing.** `compare_write_set`
 //!    rejects an entire write-set when any hash lacks a comparable outcome
-//!    (`compare.rs` `CompareError::FailedHash`), and `ShadowRuntime::process_job`
-//!    rejects an entire job when any hash is attach-affected. For offline
+//!    (`compare.rs` `CompareError::FailedHash`), and the live shadow
+//!    rejected an entire job when any hash was attach-affected. For offline
 //!    evidence we want maximum signal, so this harness projects the canonical
 //!    job write-set onto **one hash at a time** and calls the unmodified
 //!    `compare_write_set` per hash. A hash that cannot be compared is recorded
 //!    as its own `unsupported` outcome and its clean siblings are still
 //!    compared. The projection is proven equivalent to the whole-set comparison
 //!    by `per_hash_split_matches_whole_set_comparison`.
-//! 2. **Per-hash admission.** The mirror's admission predicate
-//!    (`bitmagnet-queue/src/pg.rs`) is evaluated over a whole job with
+//! 2. **Per-hash admission.** The live shadow's admission predicate
+//!    was evaluated over a whole job with
 //!    `NOT EXISTS (...)`; here its conditions are evaluated per hash so one
 //!    excluded hash does not discard its 20 siblings. Three of them still
 //!    exclude (missing source row, recrawl, explicit hint); the fourth
@@ -66,7 +64,7 @@
 //! record that enrichment fired for that hash.
 //!
 //! The embedded classifier configuration digest must still match the live Go
-//! `effective_config_digest`, exactly as the live consumer requires.
+//! `effective_config_digest`.
 //!
 //! # Read-only safety
 //!
@@ -535,9 +533,8 @@ struct HashRecord {
     content_type: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     drift_fields: Vec<&'static str>,
-    /// Stable, low-cardinality exclusion label. Values mirror
-    /// `ShadowRuntimeError::unsupported_reason` so offline and live evidence
-    /// share one vocabulary.
+    /// Stable, low-cardinality exclusion label, from the vocabulary of the
+    /// live shadow, so that old and new evidence compare.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -588,7 +585,7 @@ impl GroupFailure {
     }
 }
 
-/// Mirrors `ShadowRuntimeError::unsupported_reason` for loader failures.
+/// The label of a loader failure.
 fn load_reason(error: &LoadError) -> &'static str {
     match error {
         LoadError::CompressedBlobTooLarge { .. } => "compressed_blob_limit",
@@ -598,7 +595,7 @@ fn load_reason(error: &LoadError) -> &'static str {
     }
 }
 
-/// Mirrors `ShadowRuntimeError::unsupported_reason` for materializer failures.
+/// The label of a materializer failure.
 fn materialize_reason(error: &MaterializeError) -> &'static str {
     match error {
         MaterializeError::AttachedContentUnsupported { .. } => "attached_content",
@@ -730,8 +727,8 @@ struct Admissions {
     job_classified_any: bool,
 }
 
-/// Per-hash admission, mirroring the mirror's job-level conditions
-/// (`bitmagnet-queue/src/pg.rs`) one hash at a time.
+/// Per-hash admission: the live shadow's job-level conditions, one hash at a
+/// time.
 ///
 /// Three conditions still *exclude* a hash, because Rust cannot produce a
 /// comparable image at all: the source row is gone, the torrent was recrawled
@@ -988,7 +985,7 @@ async fn compare_group(
 }
 
 /// The replay configuration: `default` workflow with the attach flags pinned
-/// off, matching `Classifier::flags_off` and the live shadow's supported subset.
+/// off, matching `Classifier::flags_off`.
 fn replay_params(hashes: &[String]) -> Result<ProcessTorrentParams, hex::FromHexError> {
     let info_hashes = hashes
         .iter()

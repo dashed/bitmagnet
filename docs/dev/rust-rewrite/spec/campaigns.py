@@ -9,6 +9,10 @@
 Each compares the lines of its own kind. In CI, `start DIR` comes first and prints the variables
 that make a job keep in DIR what it ran. `verdict` comes last and compares the job's whole section.
 
+    campaigns.py ignored         lists the tests that a plain `cargo test` leaves out
+    campaigns.py everywhere DIR  each of them has to have passed in one of the jobs, whose list and
+                                 records are in DIR/JOB
+
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
 has no line, ran twice or gave no verdict. SPOCK and EVERYSTATE name the binaries.
 """
@@ -336,6 +340,44 @@ def start(directory):
     print(f"GOFLAGS=-exec={SPEC / 'ran.sh'}")
 
 
+def ignored(workspace=SPEC.parents[3] / "bitmagnet-rs"):
+    """`test BINARY::TEST` for each ignored test, with the names that ran.sh keeps."""
+    built = run("cargo", "test", "--workspace", "--lib", "--bins", "--tests", "--no-run",
+                "--message-format=json", cwd=workspace)
+    binaries = [message["executable"] for message in map(json.loads, built.splitlines())
+                if message.get("executable") and message["profile"]["test"]]
+    if not binaries:
+        raise NoVerdict("cargo built no test")
+    for binary in sorted(binaries):
+        # A driver has a main of its own. Without spock it says so, and lists nothing.
+        name = re.sub(r"-[0-9a-f]{16}$", "", Path(binary).name)
+        printed = subprocess.run([binary, "--ignored", "--list"], stdout=subprocess.PIPE, text=True,
+                                 stdin=subprocess.DEVNULL, cwd=workspace, check=True).stdout
+        for test in re.findall(r"^(\S+): test$", printed, re.M):
+            yield f"test {name}::{test}"
+
+
+def everywhere(directory):
+    """Prints the ignored tests that no job ran. Returns the exit code."""
+    lists = list(directory.glob("*/ignored.txt"))
+    if len(lists) != 1 or not (wanted := lists[0].read_text().splitlines()):
+        print(f"NO VERDICT  {len(lists)} lists of ignored tests, or an empty one, in {directory}")
+        return 2
+    twice = sorted({test for test in wanted if wanted.count(test) > 1})
+    ended = {}
+    for file in sorted(set(directory.glob("*/*.txt")) - set(lists)):
+        for test, end, _ in from_test_binary(file.stem, file.read_text()):
+            ended.setdefault(test, set()).add(end)
+    never = [test for test in wanted if "ok" not in ended.get(test, ())]
+    for test in twice:
+        print(f"TWO TESTS   {test}: rename one, or nobody can tell which one ran")
+    for test in never:
+        print(f"RAN NOWHERE {test}: no job of rust.yml passed it. Add it to one, or take it out")
+    if not twice and not never:
+        print(f"Each of the {len(wanted)} ignored tests passed in a job.")
+    return 2 if twice or never else 0
+
+
 def verdict(job, directory):
     wanted = sections(LIST.read_text()).get(job, {})
     results, broken = [], []
@@ -372,6 +414,10 @@ def main():
     kept = os.environ.get("CAMPAIGNS")
     if command == "start" and len(sys.argv) == 3:
         start(sys.argv[2])
+    elif command == "ignored" and len(sys.argv) == 2:
+        print(*ignored(), sep="\n")
+    elif command == "everywhere" and len(sys.argv) == 3:
+        return everywhere(Path(sys.argv[2]))
     elif command == "verdict" and kept:
         code = verdict(os.environ["GITHUB_JOB"], Path(kept))
         no_longer_expected()

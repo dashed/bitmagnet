@@ -710,7 +710,7 @@ func (b optionBuilder) applySelect(db *gorm.DB, withOrderSelect bool) error {
 	}
 
 	if withOrderSelect {
-		for i, orderBy := range b.orderBy {
+		for i, orderBy := range b.totalOrder() {
 			alias := "_order_" + strconv.Itoa(i)
 
 			if orderBy.Column.Name == QueryStringRankField {
@@ -849,10 +849,10 @@ func applyJoins(sq SubQuery, joins ...TableJoin) {
 }
 
 func (b optionBuilder) applyPost(db *gorm.DB) error {
-	if len(b.orderBy) > 0 {
-		cols := make([]clause.OrderByColumn, 0, len(b.orderBy))
+	if columns := b.totalOrder(); len(columns) > 0 {
+		cols := make([]clause.OrderByColumn, 0, len(columns))
 
-		for i, orderBy := range b.orderBy {
+		for i, orderBy := range columns {
 			alias := orderBy.Column.Alias
 			if alias == "" {
 				alias = "_order_" + strconv.Itoa(i)

@@ -2,9 +2,8 @@
 //!
 //! This module joins the existing classifier hydration image to the raw
 //! volatile rows that [`crate::project_unattached_persistence`] needs. The
-//! public loader owns a read-only repeatable-read transaction; the ingest-shadow
-//! runtime uses the in-transaction form so source validation, planning, and
-//! comparison cannot observe a torn source/torrent image.
+//! loader owns a read-only repeatable-read transaction, so it cannot observe a
+//! torn source/torrent image.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,8 +92,7 @@ struct WriterPersistenceSnapshots {
 ///
 /// Missing requested torrents retain [`crate::load_torrents`] semantics: they
 /// are omitted. Request duplicates count toward the fail-closed input ceiling,
-/// then are deduplicated and sorted before any query. This standalone entry
-/// point owns its read-only repeatable-read transaction and does not persist.
+/// then are deduplicated and sorted before any query. It does not persist.
 pub async fn load_writer_torrents(
     pool: &PgPool,
     params: &ProcessTorrentParams,
@@ -108,9 +106,7 @@ pub async fn load_writer_torrents(
     Ok(result)
 }
 
-/// Load the classifier and writer snapshots from the caller's existing
-/// transaction. The caller owns its isolation/read-only contract.
-pub(crate) async fn load_writer_torrents_in(
+async fn load_writer_torrents_in(
     connection: &mut PgConnection,
     params: &ProcessTorrentParams,
 ) -> Result<Vec<WriterLoadedTorrent>, WriterLoadError> {

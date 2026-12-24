@@ -17,7 +17,7 @@ use bitmagnet_diff::{
     fixture::load_file,
     runner::{run, Options},
 };
-use bitmagnet_search_query::TorznabSearchParams;
+use bitmagnet_search_query::{Reader, TorznabSearchParams};
 use serde_json::Value;
 use sqlx::PgPool;
 use tokio::runtime::Handle;
@@ -35,7 +35,9 @@ impl Driver for SearchQueryDriver {
     fn run(&self, input: &Value) -> Result<Value> {
         let params: TorznabSearchParams = serde_json::from_value(input.clone())?;
         let query = bitmagnet_search_query::build_query(&params)?;
-        let items = self.handle.block_on(query.fetch(&self.pool))?;
+        let items = self
+            .handle
+            .block_on(query.fetch(Reader::without_limit(&self.pool)))?;
 
         Ok(Value::Array(
             items
@@ -70,13 +72,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[test]
 #[ignore = "requires Go-seeded live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
 fn search_query_parity_via_live_postgres() {
-    let dsn = match std::env::var("BITMAGNET_POSTGRES_DSN") {
-        Ok(dsn) if !dsn.is_empty() => dsn,
-        _ => {
-            eprintln!("BITMAGNET_POSTGRES_DSN not set; skipping live search-query parity test");
-            return;
-        }
-    };
+    let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("BITMAGNET_POSTGRES_DSN");
 
     let fixtures = load_file(concat!(
         env!("CARGO_MANIFEST_DIR"),

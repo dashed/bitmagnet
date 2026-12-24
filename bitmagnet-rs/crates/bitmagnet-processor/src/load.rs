@@ -1,4 +1,4 @@
-//! Read-only hydration for the processor shadow.
+//! Read-only hydration of the classifier input.
 //!
 //! This loader intentionally stays inside the frozen shadow-role boundary:
 //! `torrents` supplies the classifier image, `torrent_hints` supplies the
