@@ -1,0 +1,85 @@
+name: Proofs
+
+# The theorems about Rust code that Aeneas translates into Lean, see bitmagnet-proofs/README.md. This
+# takes minutes, so it only does so if one of the crates, the proofs or the way to check them changed.
+# Otherwise the job passes in seconds. It has no `paths` here, because a job that never starts gives
+# no result, and whatever waits for one would wait forever.
+
+on:
+  push:
+    branches: [alberto/my-fork]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proofs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  proofs:
+    name: Proofs about translated Rust code
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LEAN_ARCHIVE: lean-4.36.0-linux.tar.zst
+      LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      # campaigns.txt has the lines of the other jobs too. If there is nothing to compare with, all runs.
+      - name: See whether anything here changed
+        id: changed
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=HEAD^1 # of the merge that GitHub makes for a pull request
+          if [ -n "$BEFORE" ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            git fetch --quiet --depth=1 origin "$BEFORE" || true
+            base=$BEFORE
+          fi
+          lines() {
+            git show "$1:docs/dev/rust-rewrite/spec/campaigns.txt" |
+              awk '/^\[/ { here = $0 == "[proofs]" } here'
+          }
+          crates="$(awk '!/^#/ && NF { print "bitmagnet-rs/crates/" $1 }' bitmagnet-proofs/crates.txt)"
+          if git diff --quiet "$base" HEAD -- $crates bitmagnet-rs/Cargo.toml bitmagnet-proofs \
+            bitmagnet-lean/Theorems.lean docs/dev/rust-rewrite/spec/campaigns.py \
+            .github/workflows/proofs.yml && [ "$(lines "$base")" = "$(lines HEAD)" ]; then
+            echo "Nothing that the proofs are about has changed."
+          else
+            echo "proofs=true" >> "$GITHUB_OUTPUT"
+          fi
+      # The same archive and key as in the job `lean` of rust.yml, so it is kept once. The other
+      # downloads are not kept: they come from GitHub and from Mathlib as fast as from the cache.
+      - name: Keep the download of Lean
+        if: steps.changed.outputs.proofs
+        uses: actions/cache@v4
+        with:
+          path: ~/lean-download
+          key: lean-${{ env.LEAN_SHA256 }}
+      - name: Install Lean
+        if: steps.changed.outputs.proofs
+        run: |
+          mkdir -p ~/lean-download "$RUNNER_TEMP/lean"
+          cd ~/lean-download
+          [ -f "$LEAN_ARCHIVE" ] || curl --fail --silent --show-error --location --retry 3 \
+            --output "$LEAN_ARCHIVE" \
+            "https://github.com/leanprover/lean4/releases/download/v4.36.0/$LEAN_ARCHIVE"
+          echo "$LEAN_SHA256  $LEAN_ARCHIVE" | sha256sum --check
+          tar --zstd --extract --file "$LEAN_ARCHIVE" --directory "$RUNNER_TEMP/lean" --strip-components 1
+          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+      - name: Install Charon and Aeneas
+        if: steps.changed.outputs.proofs
+        run: bitmagnet-proofs/tools.sh translator
+      - name: Translate again, and compare with what is committed
+        if: steps.changed.outputs.proofs
+        run: bitmagnet-proofs/translate.sh --check
+      - name: Fetch the compiled libraries
+        if: steps.changed.outputs.proofs
+        run: bitmagnet-proofs/tools.sh libraries
+      - name: Build the proofs, and check which there are and what they rest on
+        if: steps.changed.outputs.proofs
+        run: docs/dev/rust-rewrite/spec/campaigns.py proofs
