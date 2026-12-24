@@ -20,6 +20,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? | **No.** See [below](#two-jobs-for-one-torrent) |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
+| `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
@@ -80,6 +81,7 @@ In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
+| A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
@@ -337,6 +339,55 @@ spock test docs/dev/rust-rewrite/spec/batch_queue.spock
 
 The worker polls once a second, so a run takes about 7 seconds. Groups of seeds can run at the same
 time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
+
+## A job for a change
+
+Whoever changes a torrent needs a job that reads it afterwards. The queue takes no second active job
+with the same fingerprint, and an insert that skips the conflict is not enough: the job that is there
+may be running, and have read the torrent before the change. `ensure_process_torrent_jobs` of
+migration 38 is for all of them, and `ensure_jobs_after_commit` in `bitmagnet-queue` calls it. It runs
+in the transaction that makes the change:
+
+1. Insert the job. If the queue takes it, that is all.
+2. Otherwise look at the job and its copies. If one waits, lock its row until the commit. No worker
+   can claim it before, so it reads the change.
+3. Otherwise each of them runs, or did so during the look. Insert the next copy, which has the same
+   payload and a fingerprint of its own, and start at 2 again if someone else was faster. After 1,000
+   rounds that is an error, so a call always ends.
+
+`ensure_job.spock` takes these steps one after the other, with two transactions that also fail, and
+with jobs that are claimed, end, fail, and put back what they did not do. The look is one statement,
+but PostgreSQL reads the queue first and locks the rows afterwards, one by one. So it is several steps
+too, and workers go on in between. Each `bug_` model leaves out one thing: the look, the lock, the
+fixed order of the jobs, or settling a job before its own transaction asks for the same one again.
+`bug_all_before_a_copy_run_at_once` is a rule that asks too much instead. One worker that ends number 1
+and claims number 2 during a look gets the caller to add number 3.
+
+### Driving the real operation
+
+For each step that `spock test` picks, `drive-ensure-job.sh` has the real code take it, on a copy of
+the migrated database:
+
+- **The transactions** call `ensure_jobs_after_commit`. A trigger in the copy holds each after every
+  insert, whether the queue took the job or not, so a job can end or be claimed between two
+  statements. One transaction hands in its jobs in the opposite order.
+- **The jobs** are claimed and settled by the Rust queue, or by Go's real queue server in a process
+  of its own (`real_ensure_job_beside_go`). The handler does nothing until a step ends it.
+
+The code is not held inside a look, so the tests use models in which the look is one step. Two cases in
+`tests/ensure_job` hold it there, in a copy of the function that waits after it has read the queue.
+
+After every step the driver reads from PostgreSQL which jobs are active, who has locked their rows,
+which jobs an open transaction has added, and which changes are committed. It knows itself what a job
+has read, since it reads the changes when the job is claimed.
+
+`bug_real_ensure_job_only_inserts` is the insert that skips active jobs, beside each of the two
+workers. It must fail.
+
+```sh
+export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
+spock test docs/dev/rust-rewrite/spec/ensure_job.spock
+```
 
 ## One loop for the queue workers
 
@@ -1056,6 +1107,10 @@ longer needed. The model has two limits to keep in mind:
   10-minute job timeout, which the model leaves out, ends that.
 - `batch_queue.spock` has two batches over the same four pages, and one batch worker. Its driven runs
   kill the worker between its insert and its settle, not in the middle of a statement.
+- `ensure_job.spock` has two torrents and no time. A job that waits for its next try counts as one that
+  waits, however long that takes. When a job puts torrents back, that and its end are one step, with
+  the look in it. The limits of 100 copies and 1,000 rounds are not in the model, but in the cases of
+  `tests/ensure_job`.
 - `queue_worker.spock` has two jobs, two stops, one kill, two errors and one claim that hangs. A pause
   is a step without a length, and the driver measures the real one. The driven programs run one at a
   time. The timed flush, the last flush and the health check are not in it, and the programs are not
