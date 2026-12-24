@@ -142,10 +142,12 @@ pub(crate) fn query_pairs(query: &str) -> impl Iterator<Item = (Cow<'_, str>, Co
         .flat_map(|pair| form_urlencoded::parse(pair.as_bytes()))
 }
 
-/// Resolves the first Torznab path segment to its lowercase profile name.
+/// Resolves the first segment of a Torznab path, as it is in the request, to its lowercase profile name.
 #[must_use]
 pub(crate) fn profile_name(path: &str) -> String {
-    path.trim_matches('/')
+    percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .trim_matches('/')
         .split('/')
         .next()
         .unwrap_or_default()
@@ -255,5 +257,14 @@ mod tests {
         assert_eq!(profile_name("/"), "");
         assert_eq!(profile_name("/Test/API/"), "test");
         assert_eq!(profile_name("DEFAULT"), "default");
+    }
+
+    #[test]
+    fn a_profile_name_can_need_escaping() {
+        assert_eq!(profile_name("/My%20Films/api"), "my films");
+        assert_eq!(profile_name("/%C3%9Cbung+1"), "übung+1");
+        // Go splits the path after it has decoded it.
+        assert_eq!(profile_name("/films%2Fapi"), "films");
+        assert_eq!(profile_name("/%ff"), "\u{fffd}");
     }
 }

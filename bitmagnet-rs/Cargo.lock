@@ -1410,6 +1410,7 @@ dependencies = [
  "chrono",
  "clap",
  "form_urlencoded",
+ "percent-encoding",
  "prometheus",
  "quick-xml",
  "serde",

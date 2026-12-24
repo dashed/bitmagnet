@@ -17,7 +17,8 @@ called out in §7.
 
 - Single route: `GET /torznab/*any` (`internal/torznab/httpserver/httpserver.go:36`).
 - **Profile resolution** (`handler.go:167` `getProfile`): take `c.Param("any")`,
-  `strings.Trim(.., "/")`, `strings.Split(.., "/")[0]`, `strings.ToLower`.
+  `strings.Trim(.., "/")`, `strings.Split(.., "/")[0]`, `strings.ToLower`. The path is
+  percent-decoded before that.
   - `""`, `"api"`, `"default"` → `ProfileDefault`.
   - else look up by ID via `Config.GetProfile` (case-insensitive `EqualFold`,
     `config.go:25`). Miss → `profileNotFoundError` → **HTTP 404**, plain-text
