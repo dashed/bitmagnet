@@ -1308,7 +1308,7 @@ mod tests {
             .connect_lazy("postgres://postgres@127.0.0.1:1/unused")
             .unwrap();
         let adapter = PgDhtTorrentBatchWriter::new(pool.clone());
-        let object: Arc<DhtTorrentBatchWriter> = Arc::new(adapter.clone());
+        let object: Arc<crate::DhtTorrentBatchWriter> = Arc::new(adapter.clone());
         let plan = valid_plan();
         assert_send_future(object.write_batch(&plan));
 

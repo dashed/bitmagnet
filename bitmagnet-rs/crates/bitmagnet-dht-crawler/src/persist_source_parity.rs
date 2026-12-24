@@ -1025,6 +1025,7 @@ async fn replay_runtime_row(row: &Fixture) {
         DhtPersistSourceWorkerConfig {
             batch_limit: NonZeroUsize::new(raw).unwrap(),
             batch_interval: Duration::from_secs(60),
+            ..DhtPersistSourceWorkerConfig::default()
         },
     );
 

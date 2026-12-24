@@ -6,7 +6,6 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bitmagnet_dht::Id20;
 use bitmagnet_stage_ledger::HandedOn;
 
@@ -314,9 +313,11 @@ mod tests {
     use std::sync::Mutex;
     use std::task::{Context, Poll};
 
+    use async_trait::async_trait;
     use bitmagnet_dht::ScrapeBloomFilter;
     use tokio::sync::Notify;
 
+    use crate::batch_write::DhtBatchWriteError;
     use crate::{dht_persist_source_channel, DhtPersistSourceInput};
 
     use super::*;
