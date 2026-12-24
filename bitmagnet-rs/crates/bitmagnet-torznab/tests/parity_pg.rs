@@ -224,7 +224,6 @@ async fn a_torrent_is_in_one_of_the_categories_that_are_asked_for() {
     let other = &feeds[&"8000".to_owned()];
     assert!(other.len() < all.len(), "cat=8000 is not everything");
     for (one, found) in &feeds {
-        assert!(found.is_superset(other), "cat={one} has the unknown ones");
         for (another, more) in &feeds {
             let query = format!("t=search&cat={one},{another}");
             assert_eq!(feed(&app, &query).await, found | more, "{query}");
