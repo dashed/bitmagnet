@@ -133,8 +133,7 @@ fn any_cell_of(name: u64, _: u64, ordinal: usize, _: usize) -> usize {
 /// last. That is what [`writing_a_cell_changes_its_bits_and_no_others`] and the proofs about reading
 /// say. What any other cell holds is not known, so no proof can rest on it.
 ///
-/// A place without a cell has an index that no cell has. The loops are written out, because Kani
-/// refuses a loop in a function that is called from a loop with an invariant.
+/// A place without a cell has an index that no cell has.
 static mut CELLS: [usize; 6] = [usize::MAX; 6];
 static mut HELD: [u8; 6] = [0; 6];
 static mut CELL_COUNT: usize = 0;
@@ -153,16 +152,15 @@ fn look_at(cells: &[usize], bits_per_cell: u8) {
 fn held(_: &[u8], bits_per_cell: u8, index: usize) -> u8 {
     unsafe {
         assert!(index < CELL_COUNT);
-        match index {
-            _ if index == CELLS[0] => HELD[0],
-            _ if index == CELLS[1] => HELD[1],
-            _ if index == CELLS[2] => HELD[2],
-            _ if index == CELLS[3] => HELD[3],
-            _ if index == CELLS[4] => HELD[4],
-            _ if index == CELLS[5] => HELD[5],
-            _ => kani::any::<u8>() & u8::MAX >> (8 - bits_per_cell),
+        let mut place = 0;
+        while place < 6 {
+            if CELLS[place] == index {
+                return HELD[place];
+            }
+            place += 1;
         }
     }
+    kani::any::<u8>() & u8::MAX >> (8 - bits_per_cell)
 }
 
 /// Stands for `set_cell`. It refuses what the proof about `set_cell` leaves out. An entry can have a
@@ -170,14 +168,36 @@ fn held(_: &[u8], bits_per_cell: u8, index: usize) -> u8 {
 fn hold(_: &mut [u8], bits_per_cell: u8, index: usize, value: u8) {
     unsafe {
         assert!(index < CELL_COUNT && value <= u8::MAX >> (8 - bits_per_cell));
-        let or = |place: usize| {
-            if index == CELLS[place] {
-                value
-            } else {
-                HELD[place]
+        let mut place = 0;
+        while place < 6 {
+            if CELLS[place] == index {
+                HELD[place] = value;
             }
-        };
-        HELD = [or(0), or(1), or(2), or(3), or(4), or(5)];
+            place += 1;
+        }
+    }
+}
+
+/// [`held`] for a proof that looks at one cell. Kani refuses a loop in what the body of a loop with an
+/// invariant calls.
+fn first_held_at(_: &[u8], bits_per_cell: u8, index: usize) -> u8 {
+    unsafe {
+        assert!(index < CELL_COUNT);
+        if CELLS[0] == index {
+            HELD[0]
+        } else {
+            kani::any::<u8>() & u8::MAX >> (8 - bits_per_cell)
+        }
+    }
+}
+
+/// [`hold`] for a proof that looks at one cell.
+fn hold_first_at(_: &mut [u8], bits_per_cell: u8, index: usize, value: u8) {
+    unsafe {
+        assert!(index < CELL_COUNT && value <= u8::MAX >> (8 - bits_per_cell));
+        if CELLS[0] == index {
+            HELD[0] = value;
+        }
     }
 }
 
@@ -186,8 +206,8 @@ pub(super) fn first_held() -> u8 {
     unsafe { HELD[0] }
 }
 
-/// For `loop_modifies`: all that `hold` changes.
-pub(super) fn all_that_hold_changes() -> *const [u8; 6] {
+/// For `loop_modifies`: all that [`hold_first_at`] changes.
+pub(super) fn all_that_changes() -> *const [u8; 6] {
     &raw const HELD
 }
 
@@ -346,8 +366,8 @@ fn writing_a_cell_changes_its_bits_and_no_others() {
 
 #[kani::proof]
 #[kani::unwind(7)]
-#[kani::stub(get_cell, held)]
-#[kani::stub(set_cell, hold)]
+#[kani::stub(get_cell, first_held_at)]
+#[kani::stub(set_cell, hold_first_at)]
 fn a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero() {
     let geometry = any_geometry();
     let cells = any_cells(geometry);

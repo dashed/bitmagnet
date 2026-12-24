@@ -562,7 +562,7 @@ fn decrement_adjacent(
             cell_count
         ))
     )]
-    #[cfg_attr(kani, kani::loop_modifies(proofs::all_that_hold_changes()))]
+    #[cfg_attr(kani, kani::loop_modifies(proofs::all_that_changes()))]
     for offset in 0..count {
         let ahead = start + offset;
         // The cell after the last one is the first.

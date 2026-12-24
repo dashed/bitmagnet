@@ -77,7 +77,7 @@ CONTROLS = {
         ("`test` is content with one cell", "test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero",
          "found == zeros == 0",
          ("(0..self.geometry.hash_functions()).all(", "(0..self.geometry.hash_functions()).any(")),
-        ("`test` finds everything", "a_new_filter_finds_nothing", "test(&entry)",
+        ("`test` finds everything", "a_new_filter_finds_nothing", "new(geometry).test(&[0])",
          ("self.geometry.bits_per_cell(), index) != 0\n", "self.geometry.bits_per_cell(), index) < 255\n")),
         ("`test_and_add` looks after the decrement", "test_and_add_answers_like_test_and_leaves_what_add_leaves",
          "answer == found",
