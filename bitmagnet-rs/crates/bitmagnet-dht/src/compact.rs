@@ -41,6 +41,12 @@ impl Id20 {
     }
 }
 
+impl From<[u8; 20]> for Id20 {
+    fn from(bytes: [u8; 20]) -> Self {
+        Self(bytes)
+    }
+}
+
 impl fmt::Debug for Id20 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_tuple("Id20").field(&self.to_hex()).finish()
