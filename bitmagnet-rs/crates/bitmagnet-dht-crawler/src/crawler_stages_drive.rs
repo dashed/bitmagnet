@@ -1084,6 +1084,7 @@ fn full_crawler() -> Crawler {
     for item in 0..100 {
         assert!(crawler.offer(item));
     }
+    crawler.settle(); // The timer starts when the stage takes the first one.
     crawler.pass_time(BATCH_INTERVAL);
     assert!(crawler.looked_up(true));
     crawler.settle();
