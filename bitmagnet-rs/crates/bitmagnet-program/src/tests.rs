@@ -283,6 +283,54 @@ fn a_handler_that_blocks_its_thread_does_not_keep_the_program() {
     assert!(!report.is_clean());
 }
 
+/// A frame that gets this wrong begins the closer and drops it at once. Whether it has done anything
+/// by then is chance, so this tries often.
+#[test]
+fn nothing_closes_beside_what_is_still_there() {
+    for is_handler in [false, true] {
+        for _ in 0..300 {
+            let listener = an_address();
+            let address = listener.local_addr().unwrap();
+            let begun = Arc::new(AtomicBool::new(false));
+            let begins = Arc::clone(&begun);
+            let (release, released) = mpsc::channel::<()>();
+            let released = Arc::new(Mutex::new(released));
+            let (blocks, blocked) = mpsc::channel();
+            let stop_within = Duration::from_millis(8);
+            let report = run_on(listener, LONG, stop_within, async move |start| {
+                start.close_at_the_end("the rest", async move {
+                    begins.store(true, Ordering::Relaxed);
+                });
+                let block = move || {
+                    blocks.send(()).unwrap();
+                    let _ = released.lock().unwrap().recv();
+                };
+                let blocks_too = block.clone();
+                let router =
+                    Router::new().route("/blocks", get(move || async move { blocks_too() }));
+                Ok(Work::new(
+                    router,
+                    move |stop| async move {
+                        let _client = is_handler.then(|| asks_for(address, "/blocks"));
+                        if is_handler {
+                            blocked.recv().unwrap();
+                        }
+                        stop.begin("on purpose");
+                        if !is_handler {
+                            block();
+                        }
+                    },
+                    |_| Ok(()),
+                ))
+            });
+            let begun = begun.load(Ordering::Relaxed);
+            drop(release);
+            assert!(!begun, "a handler: {is_handler}, {report:?}");
+            assert_eq!(report.not_closed, ["the rest"]);
+        }
+    }
+}
+
 #[test]
 fn a_closer_that_panics_does_not_keep_the_next_from_closing() {
     let closed = Arc::new(AtomicBool::new(false));

@@ -1264,9 +1264,9 @@ dependencies = [
  "bitmagnet-common",
  "hyper",
  "hyper-util",
- "reqwest",
  "serde_json",
  "tokio",
+ "tower",
  "tracing",
 ]
 
