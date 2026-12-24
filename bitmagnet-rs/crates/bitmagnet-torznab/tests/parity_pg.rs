@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::TcpListener;
 use std::process::Output;
+use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
@@ -94,7 +95,11 @@ async fn real_pg_router_matches_go_goldens_without_mutation() {
     ));
     assert_goose_mismatch_precedes_listener_bind(&reader_dsn).await;
 
-    let app = pg_router(Config::default().merge_defaults(), pool.clone());
+    let app = pg_router(
+        Config::default().merge_defaults(),
+        pool.clone(),
+        Duration::from_secs(20),
+    );
     let dir = goldens_dir();
     let corpus = load_corpus(&dir.join("corpus.jsonl"));
     assert_eq!(corpus.len(), 67, "the complete shared corpus is replayed");
