@@ -3,6 +3,7 @@ package metainfo
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/anacrolix/torrent/bencode"
 	mi "github.com/anacrolix/torrent/metainfo"
@@ -55,6 +56,10 @@ func ParseMetaInfoBytes(infoHash protocol.ID, metaInfoBytes []byte) (ParsedInfo,
 		return ParsedInfo{}, fmt.Errorf("error unmarshaling info bytes: %w", unmarshalErr)
 	}
 
+	if lengthErr := checkLengths(&info); lengthErr != nil {
+		return ParsedInfo{}, lengthErr
+	}
+
 	parsed := ParsedInfo{
 		Info:        info,
 		MetaVersion: 1,
@@ -76,6 +81,34 @@ func ParseMetaInfoBytes(infoHash protocol.ID, metaInfoBytes []byte) (ParsedInfo,
 	}
 
 	return parsed, nil
+}
+
+// checkLengths finds sizes that can't be saved: negative ones, and those that are more than 64 bits
+// together.
+func checkLengths(info *Info) error {
+	ok, v1, v2 := info.Length >= 0, int64(0), int64(0)
+	add := func(total *int64, length int64) {
+		if length < 0 || length > math.MaxInt64-*total {
+			ok = false
+			return
+		}
+
+		*total += length
+	}
+
+	for _, file := range info.Files {
+		add(&v1, file.Length)
+	}
+
+	info.FileTree.Walk(nil, func(_ []string, entry *mi.FileTree) {
+		add(&v2, entry.File.Length)
+	})
+
+	if !ok {
+		return errors.New("info has a file of a negative size, or too large a size in all")
+	}
+
+	return nil
 }
 
 const (

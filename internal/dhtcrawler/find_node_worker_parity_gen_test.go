@@ -33,7 +33,7 @@ var updateDHTCrawlerFindNodeWorkerParity = flag.Bool(
 	"rewrite the Rust DHT crawler find-node-worker parity fixture",
 )
 
-const crawlerFindNodeWorkerFixtureSHA256 = "e126ad26fd342b14ae0416b3610d991f927dbe9381ac11609ebeba96d67870b7"
+const crawlerFindNodeWorkerFixtureSHA256 = "0c5a936e5522fa01277d7f6e025e233b77acabd8368e8c7f572a340c5cc7b94e"
 
 var crawlerFindNodeWorkerFixtureIDs = [...]string{
 	"production_factory_producer_and_source_contract",
@@ -751,7 +751,7 @@ func (c *crawler) runFindNode(ctx context.Context) {
 	_ = c.nodesForFindNode.Run(ctx, func(p ktable.Node) {
 		res, err := c.client.FindNode(ctx, p.Addr(), c.soughtNodeID.Get())
 		if err != nil {
-			c.kTable.BatchCommand(ktable.DropNode{ID: p.ID(), Reason: fmt.Errorf("find_node failed: %w", err),})
+			c.dropUnanswered(err, ktable.DropNode{ID: p.ID(), Reason: fmt.Errorf("find_node failed: %w", err),})
 		} else {
 			c.kTable.BatchCommand(ktable.PutNode{ID: p.ID(), Addr: p.Addr(), Options: []ktable.NodeOption{ktable.NodeResponded()},})
 			for _, n := range res.Nodes {
