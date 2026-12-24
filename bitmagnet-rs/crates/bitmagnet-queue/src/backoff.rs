@@ -91,7 +91,7 @@ fn rand_int(max: u32) -> u32 {
 /// The runtime backoff delay: deterministic base + a live nondeterministic
 /// jitter draw. Callers add this to `now().UTC()` to get `run_after`.
 #[must_use]
-pub fn calculate_backoff(retry_count: u32) -> Duration {
+pub(crate) fn calculate_backoff(retry_count: u32) -> Duration {
     Duration::from_secs(backoff_seconds_with_jitter(
         retry_count,
         rand_int(JITTER_MODULUS),

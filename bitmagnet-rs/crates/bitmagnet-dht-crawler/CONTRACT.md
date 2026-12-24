@@ -319,13 +319,9 @@ silently choose a classifier destination.
 
 Shadow is only a routing-isolation seam at this checkpoint. It is not
 observe-only: torrent, file, summary, source, pieces, and queue rows remain one
-shared canonical PostgreSQL transaction. The direct DHT job also bypasses the
-existing processed-row mirror's sampling, eligibility, active-depth, and cursor
-admission contract. Its Go-default payload omits `ClassifierWorkflow` and
-`ClassifierFlags`, so the current `bitmagnet-ingest-shadow` runtime classifies
-it as unsupported and settles it without an A/B comparison. Mutating that
-payload to satisfy the flags-off consumer would break the byte-identical live
-producer contract and is outside this checkpoint.
+shared canonical PostgreSQL transaction. No program takes jobs from
+`process_torrent_shadow` since the ingest shadow is gone, so whatever the crawler
+puts there stays pending.
 
 The planner performs no lookup, route receive, clock read, database transaction,
 queue insertion, scrape send, retry, metric, logging, lifecycle, or shutdown
@@ -436,13 +432,11 @@ The SQL conflict policy is source-derived from Go:
 - `queue_jobs` is a plain insert with no conflict suppression, so an active
   fingerprint conflict fails and rolls back the whole transaction.
 
-That collision behavior is an activation blocker for direct Shadow routing.
-The mirror normally admits scratch jobs with a bounded depth and ignores an
-already-active fingerprint, while this atomic writer neither owns those gates
-nor suppresses the conflict. A mirror-created or undrained direct Shadow job
-with the same queue-plus-payload fingerprint can therefore roll back the whole
-six-collection DHT transaction. Shadow must remain inactive until one producer
-owns the queue and its admission, consumer compatibility, capacity, and
+That collision behavior is an activation blocker for direct Shadow routing. This
+atomic writer has no limit on the queue's depth and does not suppress the conflict,
+so an undrained Shadow job with the same queue-plus-payload fingerprint can roll back
+the whole six-collection DHT transaction. Shadow must remain inactive until one
+producer owns the queue and its admission, consumer compatibility, capacity, and
 collision policy are explicitly proven.
 
 Hashes are bound directly as 20- or 32-byte `bytea`. `files_data = None` binds
@@ -1902,8 +1896,8 @@ The following remain deliberately outside this checkpoint:
 - live peer-wire, DNS, UDP, throughput, backpressure, and shutdown-soak
   validation of the complete constructed graph;
 - activation of direct `process_torrent_shadow` routing, including exclusive
-  producer ownership, mirror coordination, bounded admission, compatible
-  consumer payload semantics, and active-fingerprint collision policy;
+  producer ownership, bounded admission, a consumer, and active-fingerprint
+  collision policy;
 - a producer-side `closed()` waiter on the typed triage input route;
 - image and deployment admission, dedicated network identity and policy,
   replicas-zero rollback rehearsal, fresh backup and isolated restore proof,

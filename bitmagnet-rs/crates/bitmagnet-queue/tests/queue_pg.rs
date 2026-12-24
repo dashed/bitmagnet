@@ -4,21 +4,17 @@
 //! disposable, fully migrated database name `bitmagnet_processor_writer_load_test`
 //! and explicit invocation with `--ignored --test-threads=1`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_db::NEWEST_MIGRATION;
-use bitmagnet_queue::pg::MirrorBootstrap;
 use bitmagnet_queue::worker::{work, Event, Flush, Pace, QueueWork, Stopped, WorkerCounts};
 use bitmagnet_queue::{
     fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim,
-    ConsumeOutcome, Consumer, ConsumerConfig, DequeuedJob, JobVerdict, MirrorConfig,
-    MirrorIneligibleReason, PreparedQueueJob, ProcessTorrentAdmission, ProtocolId, QueueJobOptions,
-    QueueJobStatus, QueuePgError, QueueStore, ShadowJobEnvelopeV1, PROCESS_TORRENT,
-    PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW, SHADOW_JOB_ENVELOPE_VERSION,
+    ConsumeOutcome, DequeuedJob, JobVerdict, PreparedQueueJob, ProcessTorrentAdmission, ProtocolId,
+    QueueJobOptions, QueueJobStatus, QueuePgError, QueueStore, PROCESS_TORRENT,
+    PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
 };
 use chrono::Utc;
 use prometheus::Encoder as _;
@@ -29,13 +25,6 @@ use tokio::sync::{oneshot, Mutex};
 const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
 
 async fn reset(pool: &PgPool) {
-    sqlx::query(
-        "ALTER TABLE queue_mirror_cursors \
-         DROP CONSTRAINT IF EXISTS queue_mirror_test_no_advance",
-    )
-    .execute(pool)
-    .await
-    .expect("drop test-only cursor constraint");
     sqlx::query("TRUNCATE queue_jobs, queue_mirror_cursors, torrents, content CASCADE")
         .execute(pool)
         .await
@@ -146,12 +135,7 @@ async fn connect() -> PgPool {
 #[tokio::test]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
 async fn every_kind_of_claim_gives_up_on_a_held_lock() {
-    const QUEUES: [&str; 4] = [
-        "another_queue",
-        PROCESS_TORRENT_SHADOW,
-        PROCESS_TORRENT_BATCH,
-        PROCESS_TORRENT,
-    ];
+    const QUEUES: [&str; 3] = ["another_queue", PROCESS_TORRENT_BATCH, PROCESS_TORRENT];
     let pool = connect().await;
     reset(&pool).await;
     let store = QueueStore::new(pool.clone());
@@ -1064,299 +1048,6 @@ async fn queue_runtime_matches_go_contract() {
             .is_err());
     }
 
-    // A shutdown observed before a claim must not start a fresh job.
-    reset(&pool).await;
-    seed(
-        &pool,
-        "idle-shutdown-parent",
-        PROCESS_TORRENT_BATCH,
-        "pending",
-        0,
-        -1,
-        0,
-        2,
-        "{}",
-    )
-    .await;
-    let idle_handler_called = Arc::new(AtomicBool::new(false));
-    let idle_handler_called_for_run = Arc::clone(&idle_handler_called);
-    let mut idle_config = ConsumerConfig::new(PROCESS_TORRENT_BATCH);
-    idle_config.check_interval = Duration::from_secs(60);
-    let idle_consumer = Consumer::new(store.clone(), idle_config);
-    idle_consumer
-        .run_until(
-            move |_| {
-                idle_handler_called_for_run.store(true, Ordering::SeqCst);
-                std::future::ready(Ok::<(), QueuePgError>(()))
-            },
-            std::future::ready(()),
-        )
-        .await
-        .expect("pre-signaled shutdown succeeds");
-    assert!(!idle_handler_called.load(Ordering::SeqCst));
-    assert_eq!(
-        sqlx::query_scalar::<_, String>(
-            "SELECT status::text FROM queue_jobs WHERE id = 'idle-shutdown-parent'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap(),
-        "pending"
-    );
-
-    let lifecycle_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&database_url())
-        .await
-        .expect("connect two-connection lifecycle pool");
-    let lifecycle_store = QueueStore::new(lifecycle_pool);
-
-    // Graceful shutdown stops after the current job: it must not cancel an
-    // in-flight handler or roll back its retained parent transaction.
-    reset(&pool).await;
-    seed(
-        &pool,
-        "drain-parent",
-        PROCESS_TORRENT_BATCH,
-        "pending",
-        0,
-        -1,
-        0,
-        2,
-        "{}",
-    )
-    .await;
-    seed(
-        &pool,
-        "drain-parent-next",
-        PROCESS_TORRENT_BATCH,
-        "pending",
-        1,
-        -1,
-        0,
-        2,
-        "{}",
-    )
-    .await;
-    let drain_child = new_queue_job(
-        "producer_contract",
-        &serde_json::json!({"child": "graceful-drain"}),
-        QueueJobOptions::default(),
-    )
-    .expect("construct graceful-drain child");
-    let drain_child = PreparedQueueJob::materialize_at(drain_child, materialized_at).unwrap();
-    let (drain_started_tx, drain_started_rx) = oneshot::channel();
-    let drain_started_tx = Arc::new(Mutex::new(Some(drain_started_tx)));
-    let (drain_release_tx, drain_release_rx) = oneshot::channel();
-    let drain_release_rx = Arc::new(Mutex::new(Some(drain_release_rx)));
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let mut drain_config = ConsumerConfig::new(PROCESS_TORRENT_BATCH);
-    drain_config.check_interval = Duration::from_secs(60);
-    drain_config.job_timeout = Duration::from_secs(5);
-    let drain_consumer = Consumer::new(lifecycle_store.clone(), drain_config);
-    let drain_store = lifecycle_store.clone();
-    let drain_task = tokio::spawn(async move {
-        drain_consumer
-            .run_until(
-                move |_| {
-                    let drain_store = drain_store.clone();
-                    let drain_child = drain_child.clone();
-                    let drain_started_tx = Arc::clone(&drain_started_tx);
-                    let drain_release_rx = Arc::clone(&drain_release_rx);
-                    async move {
-                        drain_store.insert_jobs_strict(&[drain_child]).await?;
-                        drain_started_tx
-                            .lock()
-                            .await
-                            .take()
-                            .expect("one drain notification")
-                            .send(())
-                            .expect("notify drain handler start");
-                        drain_release_rx
-                            .lock()
-                            .await
-                            .take()
-                            .expect("one drain release")
-                            .await
-                            .expect("release drain handler");
-                        Ok::<(), QueuePgError>(())
-                    }
-                },
-                async {
-                    let _ = shutdown_rx.await;
-                },
-            )
-            .await
-    });
-    drain_started_rx.await.expect("drain handler started");
-    shutdown_tx.send(()).expect("signal graceful shutdown");
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    assert!(
-        !drain_task.is_finished(),
-        "shutdown must await the in-flight handler"
-    );
-    drain_release_tx.send(()).expect("release drained handler");
-    drain_task
-        .await
-        .expect("join drained consumer")
-        .expect("drained consumer succeeds");
-    assert_eq!(
-        sqlx::query_scalar::<_, String>(
-            "SELECT status::text FROM queue_jobs WHERE id = 'drain-parent'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap(),
-        "processed"
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, String>(
-            "SELECT status::text FROM queue_jobs WHERE id = 'drain-parent-next'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap(),
-        "pending"
-    );
-
-    // A handler timeout after an independently committed child settles the
-    // parent to retry. Reprocessing then surfaces the strict 23505 collision
-    // and reaches the parent's terminal failure at max_retries=1.
-    reset(&pool).await;
-    seed(
-        &pool,
-        "timeout-parent",
-        PROCESS_TORRENT_BATCH,
-        "pending",
-        0,
-        -1,
-        0,
-        1,
-        "{}",
-    )
-    .await;
-    let timeout_child = new_queue_job(
-        "producer_contract",
-        &serde_json::json!({"child": "timeout-survivor"}),
-        QueueJobOptions::default(),
-    )
-    .expect("construct timeout child");
-    let timeout_child = PreparedQueueJob::materialize_at(timeout_child, materialized_at).unwrap();
-    let (timeout_inserted_tx, timeout_inserted_rx) = oneshot::channel();
-    let timeout_inserted_tx = Arc::new(Mutex::new(Some(timeout_inserted_tx)));
-    let (timeout_shutdown_tx, timeout_shutdown_rx) = oneshot::channel();
-    let mut timeout_config = ConsumerConfig::new(PROCESS_TORRENT_BATCH);
-    timeout_config.check_interval = Duration::from_secs(60);
-    // Long enough that the child is always committed before the job times out.
-    timeout_config.job_timeout = Duration::from_secs(2);
-    let timeout_consumer = Consumer::new(lifecycle_store.clone(), timeout_config);
-    let timeout_store = lifecycle_store.clone();
-    let timeout_task = tokio::spawn(async move {
-        timeout_consumer
-            .run_until(
-                move |_| {
-                    let timeout_store = timeout_store.clone();
-                    let timeout_child = timeout_child.clone();
-                    let timeout_inserted_tx = Arc::clone(&timeout_inserted_tx);
-                    async move {
-                        timeout_store.insert_jobs_strict(&[timeout_child]).await?;
-                        timeout_inserted_tx
-                            .lock()
-                            .await
-                            .take()
-                            .expect("one timeout notification")
-                            .send(())
-                            .expect("notify timeout child insert");
-                        std::future::pending::<Result<(), QueuePgError>>().await
-                    }
-                },
-                async {
-                    let _ = timeout_shutdown_rx.await;
-                },
-            )
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(30), timeout_inserted_rx)
-        .await
-        .expect("the child is committed before the job times out")
-        .expect("timeout child committed");
-    timeout_shutdown_tx
-        .send(())
-        .expect("stop after timed-out parent settles");
-    timeout_task
-        .await
-        .expect("join timeout consumer")
-        .expect("timeout settlement succeeds");
-    let timeout_parent = sqlx::query(
-        "SELECT status::text AS status, retries, error \
-         FROM queue_jobs WHERE id = 'timeout-parent'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("read timed-out parent");
-    assert_eq!(
-        timeout_parent.try_get::<String, _>("status").unwrap(),
-        "retry"
-    );
-    assert_eq!(timeout_parent.try_get::<i32, _>("retries").unwrap(), 0);
-    assert!(timeout_parent
-        .try_get::<String, _>("error")
-        .unwrap()
-        .contains("job exceeded its 2s timeout"));
-    make_ready(&pool, "timeout-parent").await;
-    let retry_child = new_queue_job(
-        "producer_contract",
-        &serde_json::json!({"child": "timeout-survivor"}),
-        QueueJobOptions::default(),
-    )
-    .expect("reconstruct timeout child");
-    let retry_child = PreparedQueueJob::materialize_at(retry_child, materialized_at).unwrap();
-    let retry_store = lifecycle_store.clone();
-    let (collision_code_tx, collision_code_rx) = oneshot::channel();
-    let retry_outcome = lifecycle_store
-        .consume_one(PROCESS_TORRENT_BATCH, move |_| {
-            let retry_store = retry_store.clone();
-            async move {
-                let result = retry_store.insert_jobs_strict(&[retry_child]).await;
-                let code = match &result {
-                    Err(QueuePgError::Database(sqlx::Error::Database(error))) => {
-                        error.code().map(|value| value.into_owned())
-                    }
-                    _ => None,
-                };
-                collision_code_tx
-                    .send(code)
-                    .expect("report retry collision SQLSTATE");
-                result
-            }
-        })
-        .await
-        .expect("settle strict retry collision");
-    assert_eq!(
-        collision_code_rx.await.expect("receive collision SQLSTATE"),
-        Some("23505".to_owned())
-    );
-    let ConsumeOutcome::Failed { job, error } = retry_outcome else {
-        panic!("retry collision must fail terminally");
-    };
-    assert_eq!(job.id, "timeout-parent");
-    assert_eq!(job.retries, 1);
-    assert!(error.contains("duplicate key value violates unique constraint"));
-    let failed_parent = sqlx::query(
-        "SELECT status::text AS status, retries, ran_at IS NOT NULL AS has_ran_at, error \
-         FROM queue_jobs WHERE id = 'timeout-parent'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("read terminal retry collision");
-    assert_eq!(
-        failed_parent.try_get::<String, _>("status").unwrap(),
-        "failed"
-    );
-    assert_eq!(failed_parent.try_get::<i32, _>("retries").unwrap(), 1);
-    assert!(failed_parent.try_get::<bool, _>("has_ran_at").unwrap());
-    assert_eq!(failed_parent.try_get::<String, _>("error").unwrap(), error);
-
     // A minimally granted batch-consumer role can claim and settle only the
     // fixed process_torrent_batch queue through migration-30 capabilities.
     // PUBLIC has no implicit EXECUTE, and the caller transaction retains the
@@ -2247,715 +1938,53 @@ async fn queue_runtime_matches_go_contract() {
             if job.id == "panic" && error.contains("poison payload")
     ));
 
-    // The production-safe first run starts at a deliberate database-time
-    // watermark and never silently replays retained archive history.
+    pool.close().await;
+}
+
+/// The database keeps the functions of migration 29, and the roles that may
+/// call them. No Rust program calls them any more, so this test does: such a
+/// role reaches the scratch queue and its one cursor, and nothing of the live
+/// queue.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
+async fn the_shadow_role_reaches_only_the_scratch_queue() {
+    let pool = connect().await;
     reset(&pool).await;
-    let eligible_payload = r#"{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":["dddddddddddddddddddddddddddddddddddddddd"]}"#;
-    seed(
-        &pool,
-        "historical-source",
-        PROCESS_TORRENT,
-        "processed",
-        0,
-        -1,
-        0,
-        2,
-        eligible_payload,
-    )
-    .await;
-    seed_torrent(&pool, "dddddddddddddddddddddddddddddddddddddddd").await;
-    sqlx::query(
-        "UPDATE queue_jobs SET ran_at = clock_timestamp() - interval '1 second' \
-         WHERE id = 'historical-source'",
-    )
-    .execute(&pool)
-    .await
-    .expect("settle historical source");
-    let latest = store
-        .mirror_processed_page(&MirrorConfig {
-            sample_basis_points: 10_000,
-            ..MirrorConfig::default()
-        })
-        .await
-        .expect("bootstrap at latest");
-    assert_eq!(latest.scanned, 0);
-    assert_eq!(latest.inserted, 0);
-    assert!(latest.cursor.is_some());
-    assert_eq!(
-        latest.cursor.as_ref().expect("latest cursor").id,
-        "",
-        "latest bootstrap uses the server-time lower bound"
-    );
-
-    // Scratch insertion and durable cursor advancement are one transaction.
-    // Force the final cursor update to fail and prove that neither write
-    // survives.
-    reset(&pool).await;
-    seed(
-        &pool,
-        "atomic-source",
-        PROCESS_TORRENT,
-        "processed",
-        0,
-        -1,
-        0,
-        2,
-        eligible_payload,
-    )
-    .await;
-    seed_torrent(&pool, "dddddddddddddddddddddddddddddddddddddddd").await;
-    sqlx::query(
-        "UPDATE queue_jobs SET ran_at = clock_timestamp() - interval '1 second' \
-         WHERE id = 'atomic-source'",
-    )
-    .execute(&pool)
-    .await
-    .expect("settle atomic source");
-    sqlx::query(
-        "ALTER TABLE queue_mirror_cursors \
-         ADD CONSTRAINT queue_mirror_test_no_advance CHECK (source_job_id IS NULL)",
-    )
-    .execute(&pool)
-    .await
-    .expect("install test-only cursor constraint");
-    let atomic_config = MirrorConfig {
-        bootstrap: MirrorBootstrap::ArchiveStart,
-        sample_basis_points: 10_000,
-        ..MirrorConfig::default()
-    };
-    assert!(
-        store.mirror_processed_page(&atomic_config).await.is_err(),
-        "forced cursor failure must abort the mirror transaction"
-    );
-    sqlx::query(
-        "ALTER TABLE queue_mirror_cursors \
-         DROP CONSTRAINT queue_mirror_test_no_advance",
-    )
-    .execute(&pool)
-    .await
-    .expect("remove test-only cursor constraint");
-    let atomic_rows: i64 = sqlx::query_scalar(
-        "SELECT \
-           (SELECT count(*) FROM queue_mirror_cursors) + \
-           (SELECT count(*) FROM queue_jobs WHERE queue = $1)",
-    )
-    .bind(PROCESS_TORRENT_SHADOW)
-    .fetch_one(&pool)
-    .await
-    .expect("count rolled-back mirror writes");
-    assert_eq!(atomic_rows, 0);
-
-    // Mirror only settled source rows, preserve the stored JSONB value, and
-    // stop without advancing past a sampled row when the active cap is full.
-    reset(&pool).await;
-    let payload_a = r#"{"ClassifyMode":1,"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}"#;
-    let payload_b = r#"{"ClassifyMode":0,"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]}"#;
-    let payload_default = r#"{"InfoHashes":["cccccccccccccccccccccccccccccccccccccccc"]}"#;
-    let payload_hinted = r#"{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]}"#;
-    let payload_content = r#"{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":["ffffffffffffffffffffffffffffffffffffffff"]}"#;
-    let payload_deleted = r#"{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":["9999999999999999999999999999999999999999"]}"#;
-    seed(
-        &pool,
-        "source-a",
-        PROCESS_TORRENT,
-        "processed",
-        4,
-        -1,
-        0,
-        2,
-        payload_a,
-    )
-    .await;
-    seed_torrent(&pool, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").await;
-    seed(
-        &pool,
-        "source-default",
-        PROCESS_TORRENT,
-        "processed",
-        4,
-        -1,
-        0,
-        2,
-        payload_default,
-    )
-    .await;
-    seed_torrent(&pool, "cccccccccccccccccccccccccccccccccccccccc").await;
-    seed(
-        &pool,
-        "source-hinted",
-        PROCESS_TORRENT,
-        "processed",
-        4,
-        -1,
-        0,
-        2,
-        payload_hinted,
-    )
-    .await;
-    seed_torrent(&pool, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").await;
-    sqlx::query(
-        "INSERT INTO torrent_hints \
-         (info_hash, content_type, release_group, created_at, updated_at) \
-         VALUES (decode($1, 'hex'), 'movie', 'ENRICHED', \
-                 clock_timestamp(), clock_timestamp())",
-    )
-    .bind("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
-    .execute(&pool)
-    .await
-    .expect("seed type-only explicit hint");
-    seed(
-        &pool,
-        "source-content",
-        PROCESS_TORRENT,
-        "processed",
-        4,
-        -1,
-        0,
-        2,
-        payload_content,
-    )
-    .await;
-    seed_torrent(&pool, "ffffffffffffffffffffffffffffffffffffffff").await;
-    sqlx::query(
-        "INSERT INTO content \
-           (type, source, id, title, created_at, updated_at) \
-         VALUES ('movie', 'tmdb', '603', 'fixture', \
-                 clock_timestamp(), clock_timestamp())",
-    )
-    .execute(&pool)
-    .await
-    .expect("seed source-backed content metadata");
-    sqlx::query(
-        "INSERT INTO torrent_contents \
-           (info_hash, content_type, content_source, content_id, languages, episodes, \
-            created_at, updated_at, tsv, published_at, size) \
-         VALUES (decode($1, 'hex'), 'movie', 'tmdb', '603', '[]'::jsonb, '{}'::jsonb, \
-                 clock_timestamp(), clock_timestamp(), ''::tsvector, \
-                 clock_timestamp(), 42)",
-    )
-    .bind("ffffffffffffffffffffffffffffffffffffffff")
-    .execute(&pool)
-    .await
-    .expect("seed source-backed content");
-    seed(
-        &pool,
-        "source-deleted",
-        PROCESS_TORRENT,
-        "processed",
-        4,
-        -1,
-        0,
-        2,
-        payload_deleted,
-    )
-    .await;
-    seed(
-        &pool,
-        "source-b",
-        PROCESS_TORRENT,
-        "processed",
-        5,
-        -1,
-        0,
-        2,
-        payload_b,
-    )
-    .await;
-    seed_torrent(&pool, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await;
-    sqlx::query(
-        "UPDATE queue_jobs SET ran_at = clock_timestamp() + \
-         CASE id WHEN 'source-a' THEN interval '-2 seconds' \
-                 WHEN 'source-default' THEN interval '-1800 milliseconds' \
-                 WHEN 'source-hinted' THEN interval '-1600 milliseconds' \
-                 WHEN 'source-content' THEN interval '-1400 milliseconds' \
-                 WHEN 'source-deleted' THEN interval '-1200 milliseconds' \
-                 ELSE interval '-1 second' END \
-         WHERE id IN ('source-a','source-default','source-hinted',\
-                      'source-content','source-deleted','source-b')",
-    )
-    .execute(&pool)
-    .await
-    .expect("settle mirror sources");
-    let unsafe_config = MirrorConfig {
-        shadow_queue: PROCESS_TORRENT.to_owned(),
-        sample_basis_points: 10_000,
-        ..MirrorConfig::default()
-    };
-    assert!(
-        store.mirror_processed_page(&unsafe_config).await.is_err(),
-        "mirror must reject the live queue as its target"
-    );
-    let live_active: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM queue_jobs \
-         WHERE queue = $1 AND status IN ('pending','retry')",
-    )
-    .bind(PROCESS_TORRENT)
-    .fetch_one(&pool)
-    .await
-    .expect("count live active jobs");
-    assert_eq!(live_active, 0, "unsafe mirror attempt must insert nothing");
-
-    let config = MirrorConfig {
-        bootstrap: MirrorBootstrap::ArchiveStart,
-        sample_basis_points: 10_000,
-        active_depth_cap: 1,
-        delay: Duration::from_secs(30),
-        ..MirrorConfig::default()
-    };
-    let first_page = store
-        .mirror_processed_page(&config)
-        .await
-        .expect("mirror first page");
-    assert_eq!(first_page.scanned, 5);
-    assert_eq!(first_page.inserted, 1);
-    assert!(first_page.capped);
-    // The admission funnel is attributable: every scanned candidate is either
-    // sampled or charged to exactly one supported-subset conjunct. Without this
-    // breakdown a mirror that scans steadily while admitting nothing is
-    // indistinguishable from a mirror with nothing to do.
-    assert_eq!(first_page.sampled, 1);
-    assert_eq!(
-        first_page.ineligible,
-        BTreeMap::from([
-            (MirrorIneligibleReason::PayloadShape, 1),
-            (MirrorIneligibleReason::TorrentMissing, 1),
-            (MirrorIneligibleReason::UnsupportedHint, 1),
-            (MirrorIneligibleReason::HasContentSource, 1),
-        ]),
-        "each refusal is attributed to its first failing conjunct"
-    );
-    assert_eq!(
-        first_page.sampled + first_page.ineligible.values().sum::<u32>(),
-        first_page.scanned,
-        "scanned candidates are fully partitioned into sampled and ineligible"
-    );
-    let scratch = sqlx::query(
-        "SELECT fingerprint, payload::text AS payload, \
-                (SELECT ran_at::text FROM queue_jobs WHERE id = 'source-a') \
-                  AS source_ran_at, \
-                run_after > created_at AS delayed \
-         FROM queue_jobs WHERE queue = $1",
-    )
-    .bind(PROCESS_TORRENT_SHADOW)
-    .fetch_one(&pool)
-    .await
-    .expect("read scratch row");
-    let scratch_payload: String = scratch.try_get("payload").expect("scratch payload");
-    let envelope: ShadowJobEnvelopeV1 =
-        serde_json::from_str(&scratch_payload).expect("decode exact-source envelope");
-    assert_eq!(envelope.schema_version, SHADOW_JOB_ENVELOPE_VERSION);
-    assert_eq!(envelope.source_job_id, "source-a");
-    assert_eq!(
-        envelope.source_payload,
-        serde_json::from_str::<serde_json::Value>(payload_a).unwrap()
-    );
-    assert_eq!(
-        envelope.source_ran_at,
-        scratch
-            .try_get::<String, _>("source_ran_at")
-            .expect("source timestamp")
-    );
-    assert!(scratch.try_get::<bool, _>("delayed").expect("delayed"));
-    assert_eq!(
-        scratch
-            .try_get::<String, _>("fingerprint")
-            .expect("fingerprint"),
-        fingerprint(
-            PROCESS_TORRENT_SHADOW,
-            &serde_json::to_string(&envelope).expect("re-encode exact-source envelope")
-        )
-    );
-    let capped = store
-        .mirror_processed_page(&config)
-        .await
-        .expect("observe cap");
-    assert_eq!(capped.scanned, 0);
-    assert_eq!(capped.cursor, first_page.cursor);
-
-    let durable_cursor = sqlx::query(
-        "SELECT ran_at::text AS ran_at, source_job_id \
-         FROM queue_mirror_cursors \
-         WHERE source_queue = $1 AND shadow_queue = $2",
-    )
-    .bind(PROCESS_TORRENT)
-    .bind(PROCESS_TORRENT_SHADOW)
-    .fetch_one(&pool)
-    .await
-    .expect("read durable cursor");
-    assert_eq!(
-        durable_cursor
-            .try_get::<String, _>("source_job_id")
-            .expect("cursor source job"),
-        "source-deleted"
-    );
-    assert_eq!(
-        durable_cursor
-            .try_get::<String, _>("ran_at")
-            .expect("cursor timestamp"),
-        first_page.cursor.as_ref().expect("first cursor").ran_at
-    );
-
-    // Terminal scratch rows free capacity. A fresh QueueStore (standing in for
-    // a restarted/stale replica) resumes from the durable position and mirrors
-    // the deferred source exactly once.
-    sqlx::query(
-        "UPDATE queue_jobs SET status = 'processed', ran_at = clock_timestamp() \
-         WHERE queue = $1 AND status IN ('pending','retry')",
-    )
-    .bind(PROCESS_TORRENT_SHADOW)
-    .execute(&pool)
-    .await
-    .expect("settle first scratch row");
-    let restarted = QueueStore::new(pool.clone());
-    let second_page = restarted
-        .mirror_processed_page(&config)
-        .await
-        .expect("resume durable mirror");
-    assert_eq!(second_page.scanned, 1);
-    assert_eq!(second_page.inserted, 1);
-    assert_eq!(second_page.sampled, 1);
-    assert!(second_page.ineligible.is_empty());
-    assert_eq!(
-        second_page.cursor.as_ref().expect("second cursor").id,
-        "source-b"
-    );
-    let complete = store
-        .mirror_processed_page(&config)
-        .await
-        .expect("stale replica rereads durable mirror cursor");
-    assert_eq!(complete.scanned, 0);
-    assert_eq!(complete.inserted, 0);
-    assert_eq!(complete.cursor, second_page.cursor);
-    let unsupported_scratch: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM queue_jobs \
-         WHERE queue = $1 \
-           AND payload->'sourcePayload' IN ($2::jsonb, $3::jsonb, $4::jsonb, $5::jsonb)",
-    )
-    .bind(PROCESS_TORRENT_SHADOW)
-    .bind(payload_default)
-    .bind(payload_hinted)
-    .bind(payload_content)
-    .bind(payload_deleted)
-    .fetch_one(&pool)
-    .await
-    .expect("count unsupported scratch rows");
-    assert_eq!(
-        unsupported_scratch, 0,
-        "unsupported default, explicit-hint, source-backed, and deleted inputs must fail closed"
-    );
-
-    // A physically bare type-only hint is reproducible and may enter the
-    // scratch queue, but its exact row must predate source settlement. This
-    // keeps mirror admission and the processor's repeatable-read causal fence
-    // on the same supported subset.
-    reset(&pool).await;
-    let payload_bare_hint = r#"{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":["1111111111111111111111111111111111111111"]}"#;
-    let payload_changed_hint = r#"{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":["2222222222222222222222222222222222222222"]}"#;
-    for (id, payload, hash) in [
-        (
-            "source-bare-hint",
-            payload_bare_hint,
-            "1111111111111111111111111111111111111111",
-        ),
-        (
-            "source-changed-hint",
-            payload_changed_hint,
-            "2222222222222222222222222222222222222222",
-        ),
-    ] {
-        seed(
-            &pool,
-            id,
-            PROCESS_TORRENT,
-            "processed",
-            0,
-            -1,
-            0,
-            2,
-            payload,
-        )
-        .await;
-        seed_torrent(&pool, hash).await;
-        sqlx::query(
-            "INSERT INTO torrent_hints \
-             (info_hash, content_type, created_at, updated_at) \
-             VALUES (decode($1, 'hex'), 'movie', \
-                     '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
-        )
-        .bind(hash)
-        .execute(&pool)
-        .await
-        .expect("seed bare type-only mirror hint");
-    }
-    sqlx::query(
-        "UPDATE queue_jobs SET ran_at = CASE id \
-           WHEN 'source-bare-hint' THEN '2026-01-01T00:00:00Z'::timestamptz \
-           ELSE '2026-01-01T00:00:01Z'::timestamptz END \
-         WHERE id IN ('source-bare-hint','source-changed-hint')",
-    )
-    .execute(&pool)
-    .await
-    .expect("settle bare-hint mirror sources");
-    sqlx::query(
-        "UPDATE torrents SET updated_at='2025-01-01T00:00:00Z'::timestamptz \
-         WHERE info_hash IN (decode('1111111111111111111111111111111111111111','hex'), \
-                             decode('2222222222222222222222222222222222222222','hex'))",
-    )
-    .execute(&pool)
-    .await
-    .expect("make bare-hint torrent images older than source settlement");
-    sqlx::query(
-        "UPDATE torrent_hints SET updated_at='2026-01-01T00:00:02Z'::timestamptz \
-         WHERE info_hash=decode('2222222222222222222222222222222222222222','hex')",
-    )
-    .execute(&pool)
-    .await
-    .expect("make one bare hint newer than source settlement");
-    let bare_hint_report = store
-        .mirror_processed_page(&MirrorConfig {
-            bootstrap: MirrorBootstrap::ArchiveStart,
-            sample_basis_points: 10_000,
-            ..MirrorConfig::default()
-        })
-        .await
-        .expect("mirror the unchanged bare type-only hint");
-    assert_eq!(bare_hint_report.scanned, 2);
-    assert_eq!(bare_hint_report.sampled, 1);
-    assert_eq!(bare_hint_report.inserted, 1);
-    assert_eq!(
-        bare_hint_report.ineligible,
-        BTreeMap::from([(MirrorIneligibleReason::HintUpdatedAfterRanAt, 1)])
-    );
-    let bare_source_id: String = sqlx::query_scalar(
-        "SELECT payload->>'sourceJobId' FROM queue_jobs \
-         WHERE queue=$1 AND payload->>'sourceJobId'='source-bare-hint'",
-    )
-    .bind(PROCESS_TORRENT_SHADOW)
-    .fetch_one(&pool)
-    .await
-    .expect("read admitted bare-hint envelope");
-    assert_eq!(bare_source_id, "source-bare-hint");
-
-    // Admission is all-or-nothing across a multi-hash payload, malformed wire
-    // shapes fail closed without aborting the page, and an explicit cursor is
-    // used only when the durable mirror identity is first created.
-    reset(&pool).await;
-    let payload_mixed = r#"{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]}"#;
-    let payload_invalid_hex = r#"{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":["not-an-info-hash"]}"#;
-    let payload_non_array = r#"{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#;
-    let payload_non_string = r#"{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},"InfoHashes":[42]}"#;
-    for (id, payload) in [
-        ("cursor-before", payload_a),
-        ("mixed-hint", payload_mixed),
-        ("invalid-hex", payload_invalid_hex),
-        ("non-array", payload_non_array),
-        ("non-string", payload_non_string),
-        ("cursor-eligible", payload_b),
-    ] {
-        seed(
-            &pool,
-            id,
-            PROCESS_TORRENT,
-            "processed",
-            0,
-            -1,
-            0,
-            2,
-            payload,
-        )
-        .await;
-    }
-    seed_torrent(&pool, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").await;
-    seed_torrent(&pool, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await;
-    seed_torrent(&pool, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").await;
-    sqlx::query(
-        "INSERT INTO torrent_hints \
-         (info_hash, content_type, release_group, created_at, updated_at) \
-         VALUES (decode($1, 'hex'), 'movie', 'ENRICHED', \
-                 clock_timestamp(), clock_timestamp())",
-    )
-    .bind("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
-    .execute(&pool)
-    .await
-    .expect("seed mixed-payload explicit hint");
-    sqlx::query(
-        "UPDATE queue_jobs SET ran_at = CASE id \
-           WHEN 'cursor-before' THEN '2026-01-01T00:00:00Z'::timestamptz \
-           WHEN 'mixed-hint' THEN '2026-01-01T00:00:02Z'::timestamptz \
-           WHEN 'invalid-hex' THEN '2026-01-01T00:00:03Z'::timestamptz \
-           WHEN 'non-array' THEN '2026-01-01T00:00:04Z'::timestamptz \
-           WHEN 'non-string' THEN '2026-01-01T00:00:05Z'::timestamptz \
-           ELSE '2026-01-01T00:00:06Z'::timestamptz END \
-         WHERE id IN ('cursor-before','mixed-hint','invalid-hex','non-array',\
-                      'non-string','cursor-eligible')",
-    )
-    .execute(&pool)
-    .await
-    .expect("position explicit-cursor sources");
-    sqlx::query("UPDATE torrents SET updated_at = '2025-12-31T00:00:00Z'::timestamptz")
-        .execute(&pool)
-        .await
-        .expect("make explicit-cursor source images older than their jobs");
-    let cursor_config = MirrorConfig {
-        bootstrap: MirrorBootstrap::Cursor(bitmagnet_queue::MirrorCursor {
-            ran_at: "2026-01-01T00:00:01Z".into(),
-            id: String::new(),
-        }),
-        sample_basis_points: 10_000,
-        ..MirrorConfig::default()
-    };
-    let cursor_report = store
-        .mirror_processed_page(&cursor_config)
-        .await
-        .expect("mirror from explicit cursor");
-    assert_eq!(cursor_report.scanned, 5);
-    assert_eq!(cursor_report.inserted, 1);
-    assert_eq!(
-        cursor_report.cursor.as_ref().expect("cursor report").id,
-        "cursor-eligible"
-    );
-    let scratch_payload_count: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM queue_jobs \
-         WHERE queue = $1 \
-           AND payload->>'sourceJobId' = 'cursor-eligible' \
-           AND payload->'sourcePayload' = $2::jsonb",
-    )
-    .bind(PROCESS_TORRENT_SHADOW)
-    .bind(payload_b)
-    .fetch_one(&pool)
-    .await
-    .expect("count explicit-cursor scratch payload");
-    assert_eq!(scratch_payload_count, 1);
-
-    let durable_wins = store
-        .mirror_processed_page(&MirrorConfig {
-            bootstrap: MirrorBootstrap::ArchiveStart,
-            sample_basis_points: 10_000,
-            ..MirrorConfig::default()
-        })
-        .await
-        .expect("retain existing durable cursor");
-    assert_eq!(durable_wins.scanned, 0);
-    assert_eq!(durable_wins.cursor, cursor_report.cursor);
-
-    // Concurrent replicas serialize on the database-owned checkpoint. Even
-    // though both begin with no process-local cursor, page_size=1 makes them
-    // claim consecutive source positions without replay or omission.
-    reset(&pool).await;
-    for id in ["concurrent-a", "concurrent-b"] {
-        seed(
-            &pool,
-            id,
-            PROCESS_TORRENT,
-            "processed",
-            0,
-            -1,
-            0,
-            2,
-            payload_a,
-        )
-        .await;
-    }
-    seed_torrent(&pool, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").await;
-    seed_torrent(&pool, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await;
-    sqlx::query(
-        "UPDATE queue_jobs SET ran_at = clock_timestamp() + \
-         CASE id WHEN 'concurrent-a' THEN interval '-2 seconds' \
-                 ELSE interval '-1 second' END \
-         WHERE id IN ('concurrent-a','concurrent-b')",
-    )
-    .execute(&pool)
-    .await
-    .expect("settle concurrent mirror sources");
-    let concurrent_config = MirrorConfig {
-        bootstrap: MirrorBootstrap::ArchiveStart,
-        sample_basis_points: 10_000,
-        page_size: 1,
-        active_depth_cap: 10,
-        ..MirrorConfig::default()
-    };
-    let replica_a = QueueStore::new(pool.clone());
-    let replica_b = QueueStore::new(pool.clone());
-    let (report_a, report_b) = tokio::join!(
-        replica_a.mirror_processed_page(&concurrent_config),
-        replica_b.mirror_processed_page(&concurrent_config)
-    );
-    let report_a = report_a.expect("first concurrent mirror");
-    let report_b = report_b.expect("second concurrent mirror");
-    assert_eq!(report_a.scanned + report_b.scanned, 2);
-    assert_eq!(report_a.inserted + report_b.inserted, 2);
-    let concurrent_scratch: (i64, i64) = sqlx::query_as(
-        "SELECT count(*)::bigint, count(DISTINCT fingerprint)::bigint FROM queue_jobs \
-         WHERE queue = $1 AND status IN ('pending','retry')",
-    )
-    .bind(PROCESS_TORRENT_SHADOW)
-    .fetch_one(&pool)
-    .await
-    .expect("count concurrent scratch rows");
-    assert_eq!(concurrent_scratch, (2, 2));
-
-    // A minimally granted runtime role can use the reviewed shadow
-    // capabilities, but it cannot directly write either queue or any cursor
-    // identity. Queue names and the cursor identity are hardcoded inside the
-    // SECURITY DEFINER functions.
-    reset(&pool).await;
-    seed(
-        &pool,
-        "boundary-source",
-        PROCESS_TORRENT,
-        "processed",
-        0,
-        -1,
-        0,
-        2,
-        payload_b,
-    )
-    .await;
-    seed_torrent(&pool, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await;
-    sqlx::query(
-        "UPDATE queue_jobs SET ran_at = clock_timestamp() - interval '1 second' \
-         WHERE id = 'boundary-source'",
-    )
-    .execute(&pool)
-    .await
-    .expect("settle boundary source");
-    sqlx::query(
-        "UPDATE torrents SET updated_at = clock_timestamp() - interval '2 seconds' \
-         WHERE info_hash = decode($1, 'hex')",
-    )
-    .bind("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-    .execute(&pool)
-    .await
-    .expect("prepare boundary source");
-    sqlx::query(
+    seed(&pool, "live", PROCESS_TORRENT, "pending", 0, -1, 0, 2, "{}").await;
+    sqlx::raw_sql(
         "DO $$ BEGIN \
          IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'bitmagnet_queue_shadow_test') THEN \
            EXECUTE 'DROP OWNED BY bitmagnet_queue_shadow_test'; \
            EXECUTE 'DROP ROLE bitmagnet_queue_shadow_test'; \
-         END IF; END $$",
+         END IF; END $$; \
+         CREATE ROLE bitmagnet_queue_shadow_test LOGIN PASSWORD 'queue-shadow-test-password' \
+           NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT; \
+         GRANT USAGE ON SCHEMA public TO bitmagnet_queue_shadow_test; \
+         GRANT SELECT ON queue_jobs TO bitmagnet_queue_shadow_test;",
     )
     .execute(&pool)
     .await
-    .expect("remove prior queue shadow role");
-    sqlx::query(
-        "CREATE ROLE bitmagnet_queue_shadow_test LOGIN PASSWORD 'queue-shadow-test-password' \
-         NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT",
-    )
-    .execute(&pool)
-    .await
-    .expect("create queue shadow role");
-    sqlx::query("GRANT USAGE ON SCHEMA public TO bitmagnet_queue_shadow_test")
-        .execute(&pool)
+    .expect("create the shadow role");
+    let options = PgConnectOptions::from_str(&database_url())
+        .expect("parse PostgreSQL URL")
+        .username("bitmagnet_queue_shadow_test")
+        .password("queue-shadow-test-password");
+    let shadow_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
         .await
-        .expect("grant public schema usage");
-    sqlx::query(
-        "GRANT SELECT ON goose_db_version, queue_jobs, torrents, torrent_hints, torrent_contents \
-         TO bitmagnet_queue_shadow_test",
-    )
-    .execute(&pool)
-    .await
-    .expect("grant bounded shadow reads");
-    sqlx::query(
+        .expect("connect as the shadow role");
+    let refused = async |sql: &'static str, code: &str| {
+        let error = sqlx::raw_sql(sql)
+            .execute(&shadow_pool)
+            .await
+            .expect_err(sql);
+        assert_database_code(error, code);
+    };
+
+    // PUBLIC may call none of them.
+    refused("SELECT * FROM public.ingest_shadow_claim_job()", "42501").await;
+    sqlx::raw_sql(
         "GRANT EXECUTE ON FUNCTION \
            public.ingest_shadow_lock_cursor(boolean, timestamptz, text), \
            public.ingest_shadow_advance_cursor(timestamptz, text), \
@@ -2968,159 +1997,84 @@ async fn queue_runtime_matches_go_contract() {
     )
     .execute(&pool)
     .await
-    .expect("grant reviewed shadow capabilities");
+    .expect("grant the functions");
 
-    let shadow_options = PgConnectOptions::from_str(&database_url())
-        .expect("parse PostgreSQL URL")
-        .username("bitmagnet_queue_shadow_test")
-        .password("queue-shadow-test-password");
-    let shadow_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(shadow_options)
-        .await
-        .expect("connect minimally granted queue shadow role");
-    let null_bootstrap = sqlx::query(
-        "SELECT * FROM public.ingest_shadow_lock_cursor(\
-           NULL::boolean, NULL::timestamptz, NULL::text\
-         )",
-    )
-    .execute(&shadow_pool)
-    .await
-    .expect_err("shadow cursor bootstrap mode must be explicit");
-    assert_database_code(null_bootstrap, "22023");
-    let direct_live_insert = sqlx::query(
+    // Neither queue and no cursor can be written directly.
+    for sql in [
         "INSERT INTO queue_jobs \
          (fingerprint, queue, payload, run_after, archival_duration, created_at) \
-         VALUES ('forbidden-live', 'process_torrent', '{}'::jsonb, \
+         VALUES ('forbidden', 'process_torrent', '{}'::jsonb, \
                  clock_timestamp(), interval '1 hour', clock_timestamp())",
-    )
-    .execute(&shadow_pool)
-    .await
-    .expect_err("shadow role must not directly insert into the live queue");
-    assert_insufficient_privilege(direct_live_insert);
-    let direct_scratch_insert = sqlx::query(
         "INSERT INTO queue_jobs \
          (fingerprint, queue, payload, run_after, archival_duration, created_at) \
-         VALUES ('forbidden-scratch', 'process_torrent_shadow', '{}'::jsonb, \
+         VALUES ('forbidden', 'process_torrent_shadow', '{}'::jsonb, \
                  clock_timestamp(), interval '1 hour', clock_timestamp())",
-    )
-    .execute(&shadow_pool)
-    .await
-    .expect_err("shadow role must not bypass the scratch enqueue capability");
-    assert_insufficient_privilege(direct_scratch_insert);
-    let direct_live_update =
-        sqlx::query("UPDATE queue_jobs SET status = 'failed' WHERE id = 'boundary-source'")
-            .execute(&shadow_pool)
-            .await
-            .expect_err("shadow role must not directly settle a live queue job");
-    assert_insufficient_privilege(direct_live_update);
-    let capability_live_settle = sqlx::query(
-        "SELECT public.ingest_shadow_settle_failed(\
-           'boundary-source', 0, 'forbidden live settlement'\
-         )",
-    )
-    .execute(&shadow_pool)
-    .await
-    .expect_err("shadow settle capability must reject a live queue job ID");
-    assert_database_code(capability_live_settle, "P0002");
-    let live_status: String =
-        sqlx::query_scalar("SELECT status::text FROM queue_jobs WHERE id = 'boundary-source'")
-            .fetch_one(&pool)
-            .await
-            .expect("read live source status after rejected capability call");
-    assert_eq!(live_status, "processed");
-    let caller_selected_enqueue = sqlx::query(
-        "SELECT public.ingest_shadow_enqueue_job(\
-           'process_torrent', 'forbidden-fingerprint', '{}'::jsonb, 0, 0, 3600, 0\
-         )",
-    )
-    .execute(&shadow_pool)
-    .await
-    .expect_err("enqueue capability must expose no caller-selected queue argument");
-    assert_database_code(caller_selected_enqueue, "42883");
-    let direct_cursor_insert = sqlx::query(
+        "UPDATE queue_jobs SET status = 'failed' WHERE id = 'live'",
         "INSERT INTO queue_mirror_cursors (source_queue, shadow_queue) \
          VALUES ('arbitrary_source', 'arbitrary_shadow')",
+        "UPDATE queue_mirror_cursors SET source_job_id = 'forbidden'",
+    ] {
+        refused(sql, "42501").await;
+    }
+    // The functions take no queue, and settle no live job.
+    refused(
+        "SELECT public.ingest_shadow_enqueue_job(\
+           'process_torrent', 'forbidden', '{}'::jsonb, 0, 0, 3600, 0)",
+        "42883",
+    )
+    .await;
+    for sql in [
+        "SELECT public.ingest_shadow_settle_processed('live', 0)",
+        "SELECT public.ingest_shadow_settle_retry('live', 0, 'forbidden', 0)",
+        "SELECT public.ingest_shadow_settle_failed('live', 0, 'forbidden')",
+    ] {
+        refused(sql, "P0002").await;
+    }
+    refused(
+        "SELECT * FROM public.ingest_shadow_lock_cursor(\
+           NULL::boolean, NULL::timestamptz, NULL::text)",
+        "22023",
+    )
+    .await;
+
+    // With a job of its own there, the live one is still not what it claims.
+    sqlx::raw_sql(
+        "SELECT * FROM public.ingest_shadow_lock_cursor(true, NULL::timestamptz, NULL::text); \
+         SELECT public.ingest_shadow_advance_cursor(clock_timestamp(), 'live'); \
+         SELECT public.ingest_shadow_enqueue_job('scratch', '{}'::jsonb, 0, 0, 3600, 0);",
     )
     .execute(&shadow_pool)
     .await
-    .expect_err("shadow role must not create an arbitrary cursor identity");
-    assert_insufficient_privilege(direct_cursor_insert);
-
-    let shadow_store = QueueStore::new(shadow_pool.clone());
-    let boundary_report = shadow_store
-        .mirror_processed_page(&MirrorConfig {
-            bootstrap: MirrorBootstrap::ArchiveStart,
-            sample_basis_points: 10_000,
-            delay: Duration::ZERO,
-            ..MirrorConfig::default()
-        })
-        .await
-        .expect("mirror through row-scoped capabilities");
-    assert_eq!(boundary_report.scanned, 1);
-    assert_eq!(boundary_report.inserted, 1);
-    let status = shadow_store
-        .ingest_shadow_status_snapshot()
-        .await
-        .expect("read fixed shadow status through existing bounded SELECT grants");
-    assert_eq!(status.goose_version, NEWEST_MIGRATION);
-    assert_eq!(status.pending, 1);
-    assert_eq!(status.retry, 0);
-    assert_eq!(status.failed, 0);
-    let families = shadow_store
-        .ingest_shadow_status_metric_families()
-        .await
-        .expect("collect fresh shadow metrics through the minimally granted role");
-    let mut encoded = Vec::new();
-    prometheus::TextEncoder::new()
-        .encode(&families, &mut encoded)
-        .expect("encode minimally granted shadow metrics");
-    let metrics_text = String::from_utf8(encoded).expect("Prometheus text is UTF-8");
-    assert!(metrics_text.contains(&format!(
-        "bitmagnet_ingest_shadow_goose_version {NEWEST_MIGRATION}"
-    )));
-    assert!(metrics_text.contains("bitmagnet_ingest_shadow_scratch_jobs{status=\"pending\"} 1"));
-    assert!(metrics_text.contains("bitmagnet_ingest_shadow_scratch_jobs{status=\"retry\"} 0"));
-    assert!(metrics_text.contains("bitmagnet_ingest_shadow_scratch_jobs{status=\"failed\"} 0"));
-    let direct_cursor_update = sqlx::query(
-        "UPDATE queue_mirror_cursors SET source_job_id = 'forbidden' \
-         WHERE source_queue = 'process_torrent' \
-           AND shadow_queue = 'process_torrent_shadow'",
-    )
-    .execute(&shadow_pool)
-    .await
-    .expect_err("shadow role must not directly advance the fixed cursor");
-    assert_insufficient_privilege(direct_cursor_update);
-
-    let consumed = shadow_store
-        .consume_one(PROCESS_TORRENT_SHADOW, |_| async { Ok::<(), String>(()) })
-        .await
-        .expect("claim and settle through row-scoped capabilities");
-    assert!(matches!(
-        consumed,
-        ConsumeOutcome::Processed { ref job }
-            if job.queue == PROCESS_TORRENT_SHADOW
-    ));
-    let boundary_status: String = sqlx::query_scalar(
-        "SELECT status::text FROM queue_jobs \
-         WHERE queue = 'process_torrent_shadow'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("read function-settled scratch status");
-    assert_eq!(boundary_status, "processed");
+    .expect("move the cursor and add a scratch job");
+    for expected in [Some(PROCESS_TORRENT_SHADOW), None] {
+        let claimed = sqlx::query("SELECT id, queue FROM public.ingest_shadow_claim_job()")
+            .fetch_optional(&shadow_pool)
+            .await
+            .expect("claim through the function");
+        assert_eq!(
+            claimed.as_ref().map(|job| job.get::<String, _>("queue")),
+            expected.map(str::to_owned)
+        );
+        if let Some(job) = claimed {
+            sqlx::query("SELECT public.ingest_shadow_settle_processed($1, 0)")
+                .bind(job.get::<String, _>("id"))
+                .execute(&shadow_pool)
+                .await
+                .expect("settle through the function");
+        }
+    }
+    assert_eq!(
+        job_row(&pool, "live").await,
+        ("pending".to_owned(), 0, true)
+    );
 
     shadow_pool.close().await;
-    sqlx::query("DROP OWNED BY bitmagnet_queue_shadow_test")
-        .execute(&pool)
-        .await
-        .expect("remove queue shadow grants");
-    sqlx::query("DROP ROLE bitmagnet_queue_shadow_test")
-        .execute(&pool)
-        .await
-        .expect("drop queue shadow role");
-
-    pool.close().await;
+    sqlx::raw_sql(
+        "DROP OWNED BY bitmagnet_queue_shadow_test; DROP ROLE bitmagnet_queue_shadow_test;",
+    )
+    .execute(&pool)
+    .await
+    .expect("drop the shadow role");
 }
 
 /// Whoever is the queue's only consumer has to take every job, or the ones it
