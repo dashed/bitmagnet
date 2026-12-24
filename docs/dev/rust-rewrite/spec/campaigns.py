@@ -496,7 +496,6 @@ def start(directory):
         sys.exit(f"{directory} exists: it may hold the results of another run")
     directory.mkdir(parents=True)
     print(f"CAMPAIGNS={directory}")
-    print(f"EPHYRA_REPORT_JSON={directory / 'ephyra.jsonl'}")
     print(f"SPOCK_TRACE_DIR={directory / 'traces'}")
     # Cargo and Go start every test binary through this.
     print(f"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER={SPEC / 'ran.sh'}")
@@ -557,8 +556,8 @@ def verdict(job, directory):
         broken += saved["broken"]
 
     def recorded():
-        if (reports := directory / "ephyra.jsonl").exists():
-            yield from from_ephyra(reports.read_text())
+        for file in sorted(directory.glob("ephyra/*.jsonl")):
+            yield from from_ephyra(file.read_text())
         # A listed test brings in all of its module, so a new one beside it needs a line too.
         modules = {name.rpartition("::")[0] for name in wanted if name.startswith("test ")}
         for file in sorted(directory.glob("tests/*.txt")):
