@@ -25,6 +25,7 @@
 //! measurement this crate exists to support.
 
 use bitmagnet_classifier::{ContentResultItem, ResolveError};
+use bitmagnet_fts::Tsquery;
 use bitmagnet_model::{Content, ContentType};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use tokio::sync::Semaphore;
@@ -188,14 +189,14 @@ impl PgContentSearch {
         // different question. (The tape cannot catch the second of those — it
         // records the search string, not the tsquery — so it has to be right by
         // construction here.)
-        let tsquery = bitmagnet_fts::app_query_to_tsquery(&content_search_string(base_title));
+        let tsquery = Tsquery::parse(&content_search_string(base_title));
 
         // Go's `model.Year` zero value is nil (`Year.IsNil()`), and
         // `contentBySearchOptions` adds the date filter only for a non-nil year.
         // `Some(0)` therefore has to mean "no year", not "the year 0".
         let range = year.filter(|y| *y != 0).map(date_range_from_year);
 
-        let sql = content_by_search_sql(!tsquery.is_empty(), range.is_some());
+        let sql = content_by_search_sql(tsquery.is_some(), range.is_some());
 
         let _permit = self.acquire().await;
         let mut snapshot = self.begin_association_snapshot().await?;
@@ -205,8 +206,8 @@ impl PgContentSearch {
         // literal limit. Every value — content type, tsquery, both date bounds —
         // is bound below, in the order `content_by_search_sql` numbered them.
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(content_type.as_str());
-        if !tsquery.is_empty() {
-            query = query.bind(&tsquery);
+        if let Some(tsquery) = &tsquery {
+            query = query.bind(tsquery.as_str());
         }
         if let Some((start, end)) = &range {
             query = query.bind(start).bind(end);
@@ -622,7 +623,7 @@ mod tests {
     /// base title and not merely defensive.
     #[test]
     fn a_word_free_title_compiles_to_an_empty_tsquery() {
-        assert!(bitmagnet_fts::app_query_to_tsquery(&content_search_string("...")).is_empty());
+        assert_eq!(Tsquery::parse(&content_search_string("...")), None);
     }
 
     /// Go's `NewDateRangeFromYear` is `[Jan 1 of year, Jan 1 of year+1)`, and

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+	"github.com/bitmagnet-io/bitmagnet/internal/database/databasetest"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/fts"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/query"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/search"
@@ -25,10 +26,8 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	migrationssql "github.com/bitmagnet-io/bitmagnet/migrations"
 	goose "github.com/pressly/goose/v3"
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
-	"gorm.io/gorm/logger"
 )
 
 const (
@@ -238,19 +237,6 @@ func TestGenerateSearchQueryParityFixtures(t *testing.T) {
 
 	fixtures := make([]Fixture, 0, len(scenarios))
 	for _, scenario := range scenarios {
-		// The "query_matrix_published_at" scenario (a text search ordered by a
-		// non-relevance column, with WithTotalCount(false)) triggers the Go
-		// search's count-bounding CTE strategy in internal/database/query
-		// (query.go shouldTryCteStrategy). That strategy races the default
-		// strategy and, in a freshly-migrated schema, fails fast with
-		// `relation "cte" does not exist`, aborting fixture generation. The
-		// defect is pre-existing and unrelated to the Rust search-query builder
-		// (which emits a single, CTE-free statement); it also blocked the
-		// original Q3 corpus. Skip it here so the committed corpus stays
-		// reproducible; re-enable once the CTE strategy is fixed upstream.
-		if scenario.ID == "query_matrix_published_at" {
-			continue
-		}
 		first := runGoSearchQueryOracle(ctx, t, searcher, scenario.Params)
 		second := runGoSearchQueryOracle(ctx, t, searcher, scenario.Params)
 		if !reflect.DeepEqual(first, second) {
@@ -299,12 +285,7 @@ func setupSearchQueryParityDB(ctx context.Context, t *testing.T) *gorm.DB {
 		t.Skip("POSTGRES_DSN not set, skipping search-query fixture generation")
 	}
 
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		t.Fatalf("open fixture PostgreSQL: %v", err)
-	}
+	db := databasetest.Open(t, dsn)
 	sqlDB, err := db.DB()
 	if err != nil {
 		t.Fatalf("get fixture sql.DB: %v", err)
