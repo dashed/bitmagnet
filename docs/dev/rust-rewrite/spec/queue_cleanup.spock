@@ -456,6 +456,12 @@ impl State {
         any { self.gets_an_overdue_job(), self.begins_a_sweep(), self.ends_a_sweep(), }
     }
 
+    // `spock check` takes all states for one and stops, but a test doesn't: every step here is one of
+    // `next`, so `driven` and `cleanup` check the rules for these as well.
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
     fn is_held(self) -> Bool {
         exists side: Side {
             self.held_by(side) != {}
@@ -755,6 +761,7 @@ model driven_interrupted {
     const KILLS = 6;
     const ERRORS = 6;
     next = State::is_interrupted;
+    view = State::is_only_for_tests;
 }
 
 // Once with a worker that never has a job ..

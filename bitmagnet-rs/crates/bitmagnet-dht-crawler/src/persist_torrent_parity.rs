@@ -12,7 +12,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"
 ));
-const FIXTURE_SHA256: &str = "2c74bcd42699d5277d7092af6b3a8ab4ba0b32e552cf238c12b14572b2349373";
+const FIXTURE_SHA256: &str = "8ad3af9b99c21e32a1cc16554a2473752dbe4211740c064c8f809e680b6e4996";
 
 const FIXTURE_IDS: [&str; 6] = [
     "production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -829,7 +829,7 @@ const PREREQUISITES: [(&str, &[u8], &str); 3] = [
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "888024154caff712158cb1e406aa966746db8ab2892ef61251176729a50c4f4c",
+        "e2e9812c56f7bd2e8b698687bd6584212e8fdc496b64f56ca0fa6a09e4e4f40f",
     ),
     (
         "testdata/parity/queue/fingerprints.jsonl",

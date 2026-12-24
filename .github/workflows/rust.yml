@@ -109,6 +109,16 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  # Whether each guarantee has the evidence that docs/dev/rust-rewrite/assurance.md claims, and
+  # whether there is a new way around the code that owns it.
+  assurance:
+    name: assurance matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ../docs/dev/rust-rewrite/spec/assurance.py check
+      - run: ../docs/dev/rust-rewrite/spec/assurance.py controls
+
   clippy:
     name: clippy
     runs-on: ubuntu-latest
@@ -251,6 +261,8 @@ jobs:
           (cd .. && go test -tags integration -count=1 ./internal/database/search \
             -run '^TestPeriodsMeetInPostgreSQL$')
           cargo test -p bitmagnet-search-query --test time_frames_pg -- --ignored
+      - name: Search for a text without a word
+        run: cargo test -p bitmagnet-search-query --test without_words_pg -- --ignored
       - name: Fill the indexes and a Parquet delta from that database
         run: |
           cargo test -p bitmagnet-search --bin backfill --bin bitmagnet-pathsearch-backfill -- \
@@ -934,6 +946,9 @@ jobs:
       - name: Run the Go importer's PostgreSQL tests
         working-directory: ${{ github.workspace }}
         run: go test -race -tags integration -count=1 ./internal/importer/...
+      - name: Run the Go blocking manager's PostgreSQL tests
+        working-directory: ${{ github.workspace }}
+        run: go test -tags integration -count=1 -run FailedDeletion ./internal/blocking
       - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
         working-directory: ${{ github.workspace }}
         run: |
@@ -1065,6 +1080,7 @@ jobs:
           cargo test -p bitmagnet-db -- --ignored
           cargo test -p bitmagnet-dht-crawler --test pipeline_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test queue_pg -- --ignored --test-threads=1
+          cargo test -p bitmagnet-queue --test ensure_job -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
@@ -1324,6 +1340,11 @@ jobs:
             -p bitmagnet-graphql --test full_reader_pg -- \
             --ignored --exact full_router_uses_one_exact_reader_without_mutation \
             --test-threads=1
+      - name: Read Go's lists of jobs and files page by page
+        working-directory: ${{ github.workspace }}
+        run: |
+          go test -tags integration -count=1 ./internal/database/search \
+            -run '^TestPagesShowEveryJobAndFileOnce$'
       - name: Read Go's Torznab feed page by page, and compare it with its goldens
         working-directory: ${{ github.workspace }}
         run: |
