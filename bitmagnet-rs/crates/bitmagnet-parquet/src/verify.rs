@@ -28,14 +28,14 @@ use bitmagnet_db::{batch_torrent_files_ext_agg, stream_torrents_with_files, PgPo
 use bitmagnet_model::{file_extension_from_path, BlobFile, InfoHash};
 
 /// Per-torrent expected aggregate: valid extension → max file size.
-pub type ExtAgg = BTreeMap<String, u64>;
+type ExtAgg = BTreeMap<String, u64>;
 
 /// Recompute the expected `(extension -> max_size)` aggregate from a decoded
 /// blob. G1: the extension is ALWAYS path-derived (never the stored `e`, which
 /// is empty for crawl-path torrents); files with no path-derived extension are
 /// skipped — mirroring both `torrent_files.extension` (generated column, NULL
 /// then) and the reader's `IS NOT NULL` filter.
-pub fn agg_from_files(files: &[BlobFile]) -> ExtAgg {
+fn agg_from_files(files: &[BlobFile]) -> ExtAgg {
     let mut agg = ExtAgg::new();
     for f in files {
         if let Some(ext) = file_extension_from_path(&f.path) {
@@ -48,7 +48,7 @@ pub fn agg_from_files(files: &[BlobFile]) -> ExtAgg {
 
 /// Compare one torrent's expected (blob) vs actual (`torrent_files`) aggregate.
 /// `None` = exact; `Some(detail)` = a human-readable first-differences summary.
-pub fn compare_torrent(expected: &ExtAgg, actual: &ExtAgg) -> Option<String> {
+fn compare_torrent(expected: &ExtAgg, actual: &ExtAgg) -> Option<String> {
     if expected == actual {
         return None;
     }
