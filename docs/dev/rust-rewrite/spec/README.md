@@ -25,6 +25,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
+| `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes in the design, as far as an offset can promise it. **Not in the code today,** as far as its source shows. See [below](#the-torznab-feed) |
 
 ## What CI has to run
 
@@ -780,6 +781,30 @@ time into the watermark file: that costs a read and a commit per page. If deleti
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
 
+## The Torznab feed
+
+A client such as Sonarr reads the newest torrents of a category a page at a time, until a page is
+short. An empty page means to it that there is nothing. The server keeps nothing between two
+requests, but the torrents change between them, and while one is answered.
+
+`torznab_feed.spock` has a client that reads, a writer that adds, reclassifies and deletes torrents,
+and a PostgreSQL that is slow or fails. Its rules:
+
+- A page is what the feed was at one moment of the request, from the offset on, or the answer is an
+  error. An error needs a reason, so a server that always fails breaks a rule, as does one whose feed
+  is always empty.
+- A torrent that matches and does not change is on one page, as far as an offset can promise it.
+- A request ends, and its query with it, also if the client leaves.
+- No page has more than the maximum.
+
+An offset can't promise more, which two `known_limit_` models show. If a torrent in front of the next
+page goes away, one that did not change is on no page. If one arrives in front, one that did not
+change is on two pages. A client that reads again sees both right.
+
+Four `bug_` models are how the code works today, read from its source: torrents of one date come in
+any order, the rows of a page are read after the page was found, and a request has no time limit and
+leaves its query behind when the client goes. The real server does not take these steps yet.
+
 ## Comparing whole jobs with Go
 
 The models say who runs a job and when. What a job writes has no model, because there Go's own code
@@ -916,5 +941,8 @@ longer needed. The model has two limits to keep in mind:
   has three windows of up to two pages, or one window of four. A power cut there leaves up to two
   files that are not listed, and takes back nothing: that is for the Spock model. It assumes that a
   merge ends.
+- `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
+  five torrents and three changes without trouble. A client that begins again is not promised
+  anything about its last time. Orders other than by date are left out.
 - The whole-job comparison runs one job at a time, on the default workflow, and its TMDB answers are
   made up. It generates no job of more than three torrents, and only short file lists.

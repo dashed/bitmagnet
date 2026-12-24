@@ -1,0 +1,719 @@
+// What a client of the Torznab feed may conclude from the pages that it reads.
+//
+// Code: bitmagnet-torznab service.rs and pg.rs, SearchQuery::fetch in bitmagnet-search-query.
+//
+// A client such as Sonarr asks for the newest torrents of a category, a page at a time, until a
+// page is short. An empty page means to it that there is nothing. Between two pages, and while
+// one is read, torrents are added, changed and deleted. PostgreSQL can be slow, or fail, and the
+// client can leave.
+//
+// The server keeps nothing between two requests. A page is the rows from an offset on, so what a
+// client sees of the whole feed depends on the order of the rows. It is by date, and many torrents
+// share a date: the crawler saves up to a thousand at once.
+
+const TORRENTS: Nat;
+const DATES: Nat;
+// How many torrents the client asks for at a time.
+const PAGE: Nat;
+// The most that a page may have, whatever a client asks for.
+const MOST: Nat;
+// How many changes happen.
+const CHANGES: Nat;
+// The time limit of a request can pass. Otherwise it is too far away to matter.
+const TIME_PASSES: Bool;
+const DESIGN: Design;
+
+type Design =
+// Torrents of one date are in the order of their hashes, all rows come from one moment, and a
+// request ends at its limit, with its query.
+    | Right
+    // As the code is now, in four parts. Torrents of one date are in any order, another one each time.
+    | AnyOrder
+    // The page is found first, and its rows are read later. A row that is gone by then is shown
+    // without a name.
+    | TwoMoments
+    | NoTimeLimit
+    // The query runs on when the client is gone.
+    | LeavesTheQuery
+    // Like TwoMoments, but the rows that are gone are left out.
+    | DropsWhatIsGone
+    | FailureIsEmpty
+    | AlwaysEmpty
+    | AlwaysFails
+    | IgnoresTheOffset
+    | NoMaximum
+
+type Torrent = 0..TORRENTS;
+
+type Date = 0..DATES;
+
+// A torrent in a page, and whether all that the page says of it is true.
+type Item = (Torrent, Bool);
+
+type Database =
+    | Up
+    // A query of the server fails.
+    | Broken
+    // The page is found at once, and reading its rows takes long.
+    | Slow
+    // Finding the page takes long. Here a lock is the reason, and nothing can be written either.
+    | Frozen
+
+type Phase =
+    | Idle
+    // A request is open.
+    | Waiting
+
+// Which of the tables that the server reads cannot be read.
+type Table =
+    | Contents
+    | Torrents
+    | Sources
+    | Tags
+
+// Page sizes that ask for more than the server gives, or for nothing that it knows.
+type Size =
+    | Missing
+    | Zero
+    | Negative
+    | NoNumber
+    | TooLarge
+    | FarTooLarge
+
+struct State {
+    // The torrents that there are, with their dates, and those of them that have another category
+    // than the client asks for.
+    dates: Map<Torrent, Date>,
+    others: Set<Torrent>,
+    database: Database,
+    phase: Phase,
+    // A query of the server runs in PostgreSQL.
+    query_runs: Bool,
+    // What the torrents were at each moment since the request began.
+    since: Set<(Map<Torrent, Date>, Set<Torrent>)>,
+    // What the client has read, and whether its last request ended with an error.
+    pages: Seq<Seq<Item>>,
+    failed: Bool,
+    // How many torrents came for a request with an odd page size.
+    most: Nat,
+    changes: 0..=CHANGES,
+    // Since the client began to read: the torrents that changed, those that another one arrived in
+    // front of, and those that one in front of them went away.
+    #changed: Set<Torrent>,
+    #pushed: Set<Torrent>,
+    #pulled: Set<Torrent>,
+}
+
+fn by_hash() -> Map<Torrent, Nat> {
+    {t -> t for t: Torrent}
+}
+
+fn any_order() -> Set<Map<Torrent, Nat>> {
+    {o for o in maps(0..TORRENTS, 0..TORRENTS) if {o[t] for t in o.keys()}.len() == TORRENTS}
+}
+
+const ORDERS: Set<Map<Torrent, Nat>> = if DESIGN == AnyOrder { any_order() } else { {by_hash()} };
+
+fn in_front(dates: Map<Torrent, Date>, order: Map<Torrent, Nat>, a: Torrent, b: Torrent) -> Bool {
+    dates[a] > dates[b] || dates[a] == dates[b] && order[a] > order[b]
+}
+
+// `count` torrents after the first `skip`, newest first.
+fn listing(
+    left: Set<Torrent>,
+    dates: Map<Torrent, Date>,
+    order: Map<Torrent, Nat>,
+    skip: Nat,
+    count: Nat
+) -> Seq<Torrent> {
+    if left == {} || count == 0 {
+        []
+    } else {
+        let first = choose a in left {
+            all b in left {
+                a == b || in_front(dates, order, a, b)
+            }
+        };
+        if skip > 0 {
+            listing(left - {first}, dates, order, (skip - 1).to_nat(), count)
+        } else {
+            [first] ++ listing(left - {first}, dates, order, 0, (count - 1).to_nat())
+        }
+    }
+}
+
+impl State {
+    // All torrents but the last share a date. The last one is not there yet.
+    action init() -> State {
+        State {
+            dates: {t -> 0 for t in 0..(TORRENTS - 1).to_nat()},
+            others: {},
+            database: Up,
+            phase: Idle,
+            query_runs: false,
+            since: {},
+            pages: [],
+            failed: false,
+            most: 0,
+            changes: 0,
+            #changed: {},
+            #pushed: {},
+            #pulled: {},
+        }
+    }
+
+    // --- The feed
+
+    fn matching(self) -> Set<Torrent> {
+        self.dates.keys() - self.others
+    }
+
+    fn moments(self) -> Set<(Map<Torrent, Date>, Set<Torrent>)> {
+        self.since | {(self.dates, self.others)}
+    }
+
+    fn is_at_the_end(self) -> Bool {
+        self.pages.len() > 0 && self.pages[self.pages.len() - 1].len() < PAGE
+    }
+
+    // The next page, if the torrents are as they were at one moment.
+    fn page_at(self, moment: (Map<Torrent, Date>, Set<Torrent>), order: Map<Torrent, Nat>) -> Seq<
+        Torrent
+    > {
+        let (dates, others) = moment;
+        let skip = if DESIGN == IgnoresTheOffset { 0 } else { PAGE * self.pages.len() };
+        listing(dates.keys() - others, dates, order, skip, PAGE)
+    }
+
+    // What the server can answer now.
+    fn answers(self) -> Set<Seq<Item>> {
+        let pages = {self.page_at(m, order) for m in self.moments(), order in ORDERS};
+        let is_there = self.matching();
+        if DESIGN == AlwaysEmpty {
+            {[]}
+        } else if DESIGN == TwoMoments {
+            {p.map(fn(t) { (t, t in is_there) }) for p in pages}
+        } else if DESIGN == DropsWhatIsGone {
+            {p.filter(fn(t) { t in is_there }).map(fn(t) { (t, true) }) for p in pages}
+        } else {
+            {p.map(fn(t) { (t, true) }) for p in pages}
+        }
+    }
+
+    // --- The client
+
+    // The request is over, and its query with it.
+    fn ended(self) -> State {
+        Self {
+            ..self,
+            phase: Idle,
+            query_runs: false,
+            since: {},
+        }
+    }
+
+    fn with_an_error(self) -> State {
+        if DESIGN == FailureIsEmpty {
+            Self {
+                ..self.ended(),
+                pages: self.pages.push([]),
+                failed: false,
+            }
+        } else {
+            Self {
+                ..self.ended(),
+                failed: true,
+            }
+        }
+    }
+
+    action answer(self) -> State {
+        if DESIGN == AlwaysFails {
+            self.with_an_error()
+        } else {
+            let page = one_of(self.answers());
+            Self {
+                ..self.ended(),
+                pages: self.pages.push(page),
+                failed: false,
+            }
+        }
+    }
+
+    // The client asks for the next page. After an error it asks for the same one again. A page
+    // for which the server does not need what is slow or broken comes as always.
+    action ask(self) -> State {
+        require self.phase == Idle && !self.query_runs && !self.is_at_the_end();
+        let next = self.asked();
+        // The client begins with the first page.
+        let begins = self.pages.len() == 0;
+        Self {
+            ..next,
+            #changed: if begins { {} } else { self.#changed },
+            #pushed: if begins { {} } else { self.#pushed },
+            #pulled: if begins { {} } else { self.#pulled },
+        }
+    }
+
+    action asked(self) -> State {
+        match self.database {
+            Up => self.answer(),
+            Broken => any { self.with_an_error(), self.answer(), },
+            _ => any {
+                Self {
+                    ..self,
+                    phase: Waiting,
+                    query_runs: true,
+                    since: {(self.dates, self.others)},
+                },
+                self.answer(),
+            },
+        }
+    }
+
+    // A client that is not at the end can also begin again.
+    action read_again(self) -> State {
+        require self.phase == Idle && self.pages.len() > 0;
+        Self {
+            ..self,
+            pages: [],
+            failed: false,
+        }
+    }
+
+    // More torrents of another category match than a page may have.
+    action ask_for_too_many(self, size: Size) -> State {
+        require self.phase == Idle && !self.query_runs && self.database == Up;
+        Self {
+            ..self,
+            most:
+                if DESIGN == NoMaximum && size in {TooLarge, FarTooLarge} {
+                    MOST + 1
+                } else {
+                    MOST
+                },
+        }
+    }
+
+    // The client closes its connection.
+    action leave(self) -> State {
+        require self.phase == Waiting;
+        Self {
+            ..self.ended(),
+            query_runs: DESIGN == LeavesTheQuery,
+        }
+    }
+
+    // --- PostgreSQL
+
+    action slow_down(self, frozen: Bool) -> State {
+        require self.phase == Idle && self.database == Up;
+        Self {
+            ..self,
+            database: if frozen { Frozen } else { Slow },
+        }
+    }
+
+    // It is as fast as before, and a request that waits goes on.
+    action speed_up(self) -> State {
+        require self.database in {Slow, Frozen};
+        let fast = Self {
+            ..self,
+            database: Up,
+            query_runs: false,
+        };
+        if self.phase == Waiting { any { fast.answer(), fast.fail_late(), } } else { fast }
+    }
+
+    // The limit has passed before the database was fast again.
+    action fail_late(self) -> State {
+        require TIME_PASSES && DESIGN != NoTimeLimit;
+        self.with_an_error()
+    }
+
+    // The query of the waiting request ends with an error.
+    action cut_off(self) -> State {
+        require self.phase == Waiting;
+        self.with_an_error()
+    }
+
+    action run_out_of_time(self) -> State {
+        require TIME_PASSES && DESIGN != NoTimeLimit && self.phase == Waiting;
+        self.with_an_error()
+    }
+
+    action break_down(self, table: Table) -> State {
+        require self.phase == Idle && self.database == Up;
+        Self {
+            ..self,
+            database: Broken,
+        }
+    }
+
+    action mend(self) -> State {
+        require self.database == Broken;
+        Self {
+            ..self,
+            database: Up,
+        }
+    }
+
+    // --- Changes
+
+    fn can_change(self) -> Bool {
+        self.changes < CHANGES && self.database != Frozen
+    }
+
+    // What PostgreSQL holds changes, and a waiting request may have seen it as it was.
+    fn with(self, dates: Map<Torrent, Date>, others: Set<Torrent>) -> State {
+        Self {
+            ..self,
+            dates,
+            others,
+            since: if self.phase == Waiting { self.since | {(dates, others)} } else { {} },
+            changes: self.changes + 1,
+        }
+    }
+
+    fn behind(self, t: Torrent) -> Set<Torrent> {
+        if t in self.matching() {
+            {x for x in self.matching() - {t} if in_front(self.dates, by_hash(), t, x)}
+        } else {
+            {}
+        }
+    }
+
+    action add(self, t: Torrent, date: Date) -> State {
+        require self.can_change() && !(t in self.dates.keys());
+        let next = self.with(self.dates.update(t, date), self.others);
+        Self {
+            ..next,
+            #changed: self.#changed | {t},
+            #pushed: self.#pushed | next.behind(t),
+        }
+    }
+
+    action delete(self, t: Torrent) -> State {
+        require self.can_change() && t in self.dates.keys();
+        Self {
+            ..self.with(self.dates.remove(t), self.others - {t}),
+            #changed: self.#changed | {t},
+            #pulled: self.#pulled | self.behind(t),
+        }
+    }
+
+    // The torrent gets another category, or this one back.
+    action reclassify(self, t: Torrent) -> State {
+        require self.can_change() && t in self.dates.keys();
+        let others = if t in self.others { self.others - {t} } else { self.others | {t} };
+        let next = self.with(self.dates, others);
+        Self {
+            ..next,
+            #changed: self.#changed | {t},
+            #pushed: self.#pushed | next.behind(t),
+            #pulled: self.#pulled | self.behind(t),
+        }
+    }
+
+    // Something that the feed does not show is written, such as the number of seeders. PostgreSQL
+    // puts the row in another place of the table.
+    action touch(self, t: Torrent) -> State {
+        require self.can_change() && t in self.dates.keys();
+        Self {
+            ..self,
+            changes: self.changes + 1,
+        }
+    }
+
+    action change(self) -> State {
+        any {
+            any t: Torrent {
+                any date: Date {
+                    self.add(t, date)
+                },
+                self.delete(t),
+                self.reclassify(t),
+                self.touch(t),
+            },
+        }
+    }
+
+    action read(self) -> State {
+        any { self.ask(), self.read_again(), }
+    }
+
+    action trouble_in_time(self) -> State {
+        any {
+            any frozen: Bool {
+                self.slow_down(frozen)
+            },
+            self.speed_up(),
+            self.cut_off(),
+            self.leave(),
+            any table: Table {
+                self.break_down(table)
+            },
+            self.mend(),
+        }
+    }
+
+    action trouble(self) -> State {
+        any { self.trouble_in_time(), self.run_out_of_time(), }
+    }
+
+    action next(self) -> State {
+        any {
+            self.read(),
+            self.change(),
+            self.trouble(),
+            any size: Size {
+                self.ask_for_too_many(size)
+            },
+        }
+    }
+
+    // The limit is far away.
+    action drive(self) -> State {
+        any {
+            self.read(),
+            self.change(),
+            self.trouble_in_time(),
+            any size: Size {
+                self.ask_for_too_many(size)
+            },
+        }
+    }
+
+    // The feed is read while rows only move within the table.
+    action read_and_touch(self) -> State {
+        any {
+            self.read(),
+            any t: Torrent {
+                self.touch(t)
+            },
+        }
+    }
+
+    action read_and_change(self) -> State {
+        any { self.read(), self.change(), }
+    }
+
+    // --- Rules. They do not ask how the server works.
+
+    // A page is what the feed was at one moment of the request: by date and hash, from the offset
+    // on, and as long as it can be.
+    fn a_page_is_right(self, next: State) -> Bool {
+        next.pages.len() > self.pages.len()
+        ==> {
+            let page = next.pages[next.pages.len() - 1];
+            exists moment in self.moments() {
+                let (dates, others) = moment;
+                let skip = PAGE * self.pages.len();
+                page == listing(dates.keys() - others, dates, by_hash(), skip, PAGE).map(
+                    fn(t) {
+                        (t, true)
+                    }
+                )
+            }
+        }
+    }
+
+    // An error has a reason. So a server that answers nothing else is wrong.
+    fn an_error_has_a_reason(self, next: State) -> Bool {
+        !self.failed && next.failed ==> self.database != Up
+    }
+
+    fn only_a_request_runs_a_query(self) -> Bool {
+        self.query_runs ==> self.phase == Waiting
+    }
+
+    fn no_page_is_too_large(self) -> Bool {
+        self.most in {0, MOST}
+    }
+
+    fn times_seen(self, t: Torrent) -> Nat {
+        {
+            i for i in 0..self.pages.len() if exists item in self.items(i) {
+                item == (t, true)
+            }
+        }.len()
+    }
+
+    fn items(self, page: Nat) -> Set<Item> {
+        {self.pages[page][i] for i in 0..self.pages[page].len()}
+    }
+
+    fn unchanged(self) -> Set<Torrent> {
+        self.matching() - self.#changed
+    }
+
+    // Offsets promise no more than the two rules here. The known limits below show both cases.
+    fn an_unchanged_torrent_is_seen(self) -> Bool {
+        self.is_at_the_end()
+        ==> all t in self.unchanged() {
+            self.times_seen(t) > 0 || t in self.#pulled
+        }
+    }
+
+    fn an_unchanged_torrent_is_not_repeated(self) -> Bool {
+        all t in self.unchanged() {
+            self.times_seen(t) <= 1 || t in self.#pushed
+        }
+    }
+
+    fn is_seen_whatever_goes_away(self) -> Bool {
+        self.is_at_the_end()
+        ==> all t in self.unchanged() {
+            self.times_seen(t) > 0
+        }
+    }
+
+    fn is_not_repeated_whatever_arrives(self) -> Bool {
+        all t in self.unchanged() {
+            self.times_seen(t) <= 1
+        }
+    }
+
+    fn every_request_ends() -> Temporal {
+        leads_to(fn(s: State) { s.phase == Waiting }, fn(s: State) { s.phase == Idle })
+    }
+}
+
+// Four torrents and pages of two, so a feed takes up to three pages.
+model feed {
+    const TORRENTS = 4;
+    const DATES = 2;
+    const PAGE = 2;
+    const MOST = 100;
+    const CHANGES = 2;
+    const TIME_PASSES = true;
+    const DESIGN = Right;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::only_a_request_runs_a_query,
+        State::no_page_is_too_large,
+        State::an_unchanged_torrent_is_seen,
+        State::an_unchanged_torrent_is_not_repeated,
+    ];
+    step_properties = [
+        State::a_page_is_right,
+        State::an_error_has_a_reason,
+    ];
+    properties = [State::every_request_ends];
+    fairness = [weakly_fair(fn(s: State) { s.run_out_of_time() })];
+    deadlock = false;
+}
+
+model feed_with_more_changes {
+    ..feed;
+    const TORRENTS = 5;
+    const CHANGES = 3;
+    next = State::read_and_change;
+    properties = [];
+    fairness = [];
+}
+
+// What an offset cannot promise. A torrent that goes away in front of the next page moves all the
+// others up, and the first of them is on no page ..
+model known_limit_one_goes_and_another_is_not_seen {
+    ..feed;
+    const CHANGES = 1;
+    next = State::read_and_change;
+    invariants = [State::is_seen_whatever_goes_away];
+    step_properties = [];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::is_seen_whatever_goes_away);
+}
+
+// .. and one that arrives in front moves them down, and the last one is on two pages.
+model known_limit_one_arrives_and_another_is_repeated {
+    ..known_limit_one_goes_and_another_is_not_seen;
+    invariants = [State::is_not_repeated_whatever_arrives];
+    expect = invariant(State::is_not_repeated_whatever_arrives);
+}
+
+// As the code is now: nothing arrives and nothing goes, and still a torrent is on no page.
+model bug_any_order {
+    ..feed;
+    const DESIGN = AnyOrder;
+    next = State::read_and_touch;
+    invariants = [State::an_unchanged_torrent_is_seen];
+    step_properties = [];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::an_unchanged_torrent_is_seen);
+}
+
+model bug_any_order_repeats {
+    ..bug_any_order;
+    invariants = [State::an_unchanged_torrent_is_not_repeated];
+    expect = invariant(State::an_unchanged_torrent_is_not_repeated);
+}
+
+// As the code is now: a torrent that is deleted while its page is read is shown without a name.
+model bug_two_moments {
+    ..feed;
+    const DESIGN = TwoMoments;
+    invariants = [];
+    step_properties = [State::a_page_is_right];
+    properties = [];
+    fairness = [];
+    expect = step_property(State::a_page_is_right);
+}
+
+// Leaving it out instead makes the page short, and the client stops there.
+model bug_drops_what_is_gone {
+    ..bug_two_moments;
+    const DESIGN = DropsWhatIsGone;
+}
+
+model bug_failure_is_empty {
+    ..bug_two_moments;
+    const DESIGN = FailureIsEmpty;
+}
+
+model bug_always_empty {
+    ..bug_two_moments;
+    const DESIGN = AlwaysEmpty;
+}
+
+model bug_ignores_the_offset {
+    ..bug_two_moments;
+    const DESIGN = IgnoresTheOffset;
+}
+
+model bug_always_fails {
+    ..bug_two_moments;
+    const DESIGN = AlwaysFails;
+    step_properties = [State::an_error_has_a_reason];
+    expect = step_property(State::an_error_has_a_reason);
+}
+
+// As the code is now.
+model bug_no_time_limit {
+    ..feed;
+    const DESIGN = NoTimeLimit;
+    invariants = [];
+    step_properties = [];
+    expect = property(State::every_request_ends);
+}
+
+// As the code is now.
+model bug_leaves_the_query {
+    ..feed;
+    const DESIGN = LeavesTheQuery;
+    invariants = [State::only_a_request_runs_a_query];
+    step_properties = [];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::only_a_request_runs_a_query);
+}
+
+model bug_no_maximum {
+    ..bug_leaves_the_query;
+    const DESIGN = NoMaximum;
+    invariants = [State::no_page_is_too_large];
+    expect = invariant(State::no_page_is_too_large);
+}

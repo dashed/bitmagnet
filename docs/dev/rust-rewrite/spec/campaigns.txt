@@ -161,6 +161,22 @@ model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
+model torznab_feed::feed                                             ok
+model torznab_feed::feed_with_more_changes                           ok
+model torznab_feed::known_limit_one_goes_and_another_is_not_seen     invariant State::is_seen_whatever_goes_away
+model torznab_feed::known_limit_one_arrives_and_another_is_repeated  invariant State::is_not_repeated_whatever_arrives
+model torznab_feed::bug_any_order                                    invariant State::an_unchanged_torrent_is_seen
+model torznab_feed::bug_any_order_repeats                            invariant State::an_unchanged_torrent_is_not_repeated
+model torznab_feed::bug_two_moments                                  step_property State::a_page_is_right
+model torznab_feed::bug_drops_what_is_gone                           step_property State::a_page_is_right
+model torznab_feed::bug_failure_is_empty                             step_property State::a_page_is_right
+model torznab_feed::bug_always_empty                                 step_property State::a_page_is_right
+model torznab_feed::bug_ignores_the_offset                           step_property State::a_page_is_right
+model torznab_feed::bug_always_fails                                 step_property State::an_error_has_a_reason
+model torznab_feed::bug_no_time_limit                                property State::every_request_ends
+model torznab_feed::bug_leaves_the_query                             invariant State::only_a_request_runs_a_query
+model torznab_feed::bug_no_maximum                                   invariant State::no_page_is_too_large
+
 # everystate, for each configuration of a chart
 chart worker_loop/WorkerLoop                              ok
 chart worker_loop/blocked_then_full_list                  ok
