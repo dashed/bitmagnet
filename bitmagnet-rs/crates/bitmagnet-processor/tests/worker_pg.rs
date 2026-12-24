@@ -89,8 +89,6 @@ async fn reset(pool: &PgPool) {
     .expect("reset worker fixture tables");
 }
 
-/// Seed one torrent with deterministic timestamps and one source row, so the
-/// writer projection (seeders/leechers/published_at) is reproducible.
 /// A copy of the test database for one driver, so that other tests can use the original.
 struct DatabaseCopy {
     options: PgConnectOptions,
@@ -135,6 +133,8 @@ impl DatabaseCopy {
     }
 }
 
+/// Seed one torrent with deterministic timestamps and one source row, so the
+/// writer projection (seeders/leechers/published_at) is reproducible.
 async fn seed_torrent(pool: &PgPool, info_hash: &str, name: &str, size: i64) {
     sqlx::query(
         "INSERT INTO torrents \
@@ -3334,7 +3334,7 @@ async fn flags_on_admission_claims_both_explicit_subsets_and_nothing_else() {
         async move {
             let mut claimed = Vec::new();
             while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) = store
-                .consume_admitted_process_torrent_with(admission, &[], None, |_| async {
+                .consume_admitted_process_torrent_with(admission, &[], |_| async {
                     JobVerdict::Complete
                 })
                 .await
@@ -3420,7 +3420,6 @@ async fn flags_on_claim_reads_only_admitted_rows_behind_an_organic_backlog() {
         .consume_admitted_process_torrent_with(
             ProcessTorrentAdmission::FlagsOffOrOn,
             &[],
-            None,
             |_| async { JobVerdict::Complete },
         )
         .await
@@ -4948,7 +4947,7 @@ async fn probe_claims(pool: &PgPool, admission: ProcessTorrentAdmission) -> Vec<
     let mut claimed: Vec<String> = Vec::new();
     loop {
         match store
-            .consume_admitted_process_torrent_with(admission, &claimed, None, |_| async {
+            .consume_admitted_process_torrent_with(admission, &claimed, |_| async {
                 JobVerdict::Abstain("probe".to_owned())
             })
             .await
@@ -5330,7 +5329,6 @@ async fn organic_claim_steps_over_higher_bands_on_gos_claim_index() {
         .consume_admitted_process_torrent_with(
             ProcessTorrentAdmission::Organic { max_priority: 0 },
             &excluded,
-            None,
             |_| async { JobVerdict::Abstain("probe".to_owned()) },
         )
         .await
@@ -6353,7 +6351,7 @@ async fn sole_claim_runs_on_gos_claim_index_whatever_the_payload() {
         (ProcessTorrentAdmission::Organic { max_priority: 20 }, false),
     ] {
         let outcome = store
-            .consume_admitted_process_torrent_with(admission, &excluded, None, |_| async {
+            .consume_admitted_process_torrent_with(admission, &excluded, |_| async {
                 JobVerdict::Abstain("probe".to_owned())
             })
             .await

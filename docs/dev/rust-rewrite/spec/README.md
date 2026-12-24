@@ -23,6 +23,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, and end? | Yes in Rust. **No in Go,** if one of its jobs is already waiting. See [below](#a-batch-that-meets-a-waiting-job) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
+| `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 
@@ -69,6 +70,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
+| When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its three programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
@@ -363,6 +365,71 @@ spock test docs/dev/rust-rewrite/spec/batch_queue.spock
 The worker polls once a second, so a run takes about 7 seconds. Groups of seeds can run at the same
 time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
 
+## One loop for the queue workers
+
+Three Rust programs take jobs from `queue_jobs`. `queue_worker.spock` says what their loop has to do, in
+`one_loop`. The batch worker runs on the shared loop (`worker::work` in `bitmagnet-queue`). The other
+two still have older ones ([#53](https://github.com/dashed/bitmagnet/issues/53)). This is what the
+programs do:
+
+| | Batch worker | Ingest shadow | `process_torrent` worker |
+| --- | --- | --- | --- |
+| No database at the start | exits with 1 | the same | the same |
+| Nothing is due | polls again after the interval | the same | the same, give or take a jitter if one is set |
+| A job is done | polls again at once | the same | the same |
+| The claim or the settle fails | logs it, and polls again after the interval | **exits with 1** | as the batch worker |
+| The handler fails or takes too long | the job is tried again later | the same | the same |
+| It cannot take a job | takes every job of its queue | the same | leaves it, and skips it for a while |
+| `SIGTERM` while it waits | exits with 0 | **dies of the signal** | exits with 0 |
+| `SIGTERM` during a claim | drops the claim, and exits with 0 | **dies of the signal** | **waits for the claim, and runs a job that it finds** |
+| `SIGTERM` during a job | waits for up to 20 seconds, and exits with 0 | **dies of the signal** | as the batch worker |
+| `SIGTERM` during a `COMMIT` | waits for up to 20 seconds, and exits with 0 | **dies of the signal** | as the batch worker |
+| Flush of the blocking filter | has none | has none | on a timer between jobs, and before it exits. If the last one fails, it exits with 1 |
+| Health check | none | none | `/livez` |
+
+Bold is what `one_loop` does not allow. The rest of the differences belong to the queues. A model
+that ends in `_today` is a program as it is.
+
+### Driving the real queue workers
+
+For each step that `spock test` picks, `drive-queue-worker.sh` has one of the real programs take it,
+in a process of its own, with a real `SIGTERM` or `SIGKILL`. The driver treats the three alike. It
+stops them only from outside:
+
+- All three handlers read `torrents`, which the driver has locked until the job may go on.
+- The program reaches PostgreSQL through a proxy. It can break a connection, leave a claim without an
+  answer, hold the `COMMIT` of a job, and lose the answer to it.
+- Only the job that Spock named is due. After a stop every job is, so a worker that still claims is
+  caught.
+
+The rows, who has them locked, and the exit status are read from PostgreSQL and the process. After
+each database error the batch worker's `/metrics` must have counted it.
+
+| Test | Result |
+| --- | --- |
+| `batch_worker` | It does what one loop has to |
+| `batch_worker_with_hanging_commits` | The same for a job that it drops during its `COMMIT`, which then gets through or does not |
+| `process_torrent_worker` | The same, as long as no stop meets a claim. The driver stops it between two claims |
+| `ingest_shadow_today` | It does what the table says |
+| `known_bug_ingest_shadow_ends_on_an_error` | Refused at the error |
+| `bug_batch_waits_for_its_job` | With a grace of an hour: refused when the time that a stop gives is over, as the worker still runs |
+| `known_bug_ingest_shadow_dies_of_a_stop` | Refused at the stop |
+| `known_bug_process_torrent_claims_after_a_stop` | With a claim that is on its way at the stop: breaks the rule `takes_nothing_after_a_stop` |
+| `bug_batch_is_restarted_at_once` | With a supervisor that ends it at an error and starts it again: refused at the error, as it polls without a pause |
+| `bug_process_torrent_refuses_everything` | Refused at the first job that it does not take |
+
+```sh
+export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
+spock test docs/dev/rust-rewrite/spec/queue_worker.spock
+```
+
+In the runs the interval is 1 second, and a stop gives a job 8 seconds.
+
+The model has no flush, and the batch worker refuses no job. The tests in `worker.rs` and
+`queue_pg.rs` of `bitmagnet-queue` check what the shared loop does then: a flush never runs beside a
+job, has a limit and is not skipped at the end, and a refused job is not polled again at once. They
+also check the limit of a job, and the count of dropped jobs.
+
 ## Driving the real worker through deletions
 
 In `delete_jobs.spock`, jobs name torrents that the classifier deletes, classifies or fails on, in
@@ -414,7 +481,9 @@ docs/dev/rust-rewrite/spec/campaigns.py charts
 | A job that deletes a torrent is processed only once the torrent is gone | Holds |
 | An exit that reports success leaves no hash in memory | Holds |
 | The loop sleeps before it takes a job that it has just refused | Holds |
-| No poll after a stop, and a stop always ends the loop | Holds |
+| No poll, job or timed flush starts after a stop | Holds in the model. The real worker may still take a job with a claim that is on its way ([#53](https://github.com/dashed/bitmagnet/issues/53)) |
+| A stop always ends the loop, also if the database never answers again | Holds. The batch worker has another loop, and waits for its job (`bug_waits_for_its_job`) |
+| The loop sleeps before it claims a job again that it lost with its connection | Holds |
 | A blocked hash reaches the filter while the worker runs | Holds |
 | A good job is settled | Holds until refused jobs fill the exclusion list (1,024) |
 
@@ -444,7 +513,7 @@ stateDiagram-v2
   s4 --> s2: it is told to stop
   s4 --> s3: a flush is due
   s5 --> s1: the worker refuses the job, and excludes it or the job fails, and is retried later or the job is processed
-  s5 --> s2: the grace of a stop ends, and the job stays queued
+  s5 --> s2: the grace of a stop ends
   s5 --> s4: the worker refuses the job, and its exclusion list is full
   s6 --> s1: it starts again
   s7 --> s1: it starts again
@@ -463,7 +532,12 @@ stateDiagram-v2
   class s8 pink
 ```
 
-The chart is `blocked_then_full_list.cfg` through `view.py`. Steps inside a job are not drawn.
+The chart is `blocked_then_full_list.cfg` through `view.py`. Steps inside a job are not drawn, and
+neither is an outage, which that configuration does not have.
+
+A stop waits at most for two things: what the loop is doing, and the last flush. Each has a time
+limit. A job that is dropped at the end of its time rolls back, unless its `COMMIT` was on the way:
+then the row may still end as processed, and the worker cannot know.
 
 ### Driving the real worker
 
@@ -843,6 +917,12 @@ longer needed. The model has two limits to keep in mind:
   10-minute job timeout, which the model leaves out, ends that.
 - `batch_queue.spock` has two batches over the same four pages, and one batch worker. Its driven runs
   kill the worker between its insert and its settle, not in the middle of a statement.
+- `queue_worker.spock` has two jobs, two stops, one kill, two errors and one claim that hangs. A pause
+  is a step without a length, and the driver measures the real one. The driven programs run one at a
+  time. The timed flush, the last flush and the health check are not in it, and the programs are not
+  process 1 of a container, where a signal that nothing handles is ignored. When a program ends while
+  a query of it waits for a lock, the driver ends that query. PostgreSQL alone notices it only when
+  the query ends, and the job stays locked until then.
 - Only `queue_standby.spock` and `both_workers.spock` have time, in whole ticks. Whether 15 minutes is the right lag is not
   modelled.
 - In `both_workers.spock` a move is one step, and Go moves only between its jobs. The guards are the
@@ -861,7 +941,8 @@ longer needed. The model has two limits to keep in mind:
   `a_flush_looks_at_what_was_committed_while_it_ran` and
   `a_torrent_that_changed_after_the_last_look_is_not_deleted`. The model has no rule for a torrent that comes back after its hash
   is in the filter: the crawler goes on passing it over, because the filter can't forget.
-- `WorkerLoop.tla` has at most four jobs, a list of one and one retry. It assumes that the cool-off
+- `WorkerLoop.tla` has at most four jobs, a list of one, one retry and one outage. A `COMMIT` that is
+  dropped has its result at once, not later. No driven run has an outage. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never
   expires, stop the worker with a signal's future rather than a signal, and do not kill it.
 - `lost_replies.spock` has one worker, and one job that a producer queued. Its connections break at a

@@ -587,10 +587,12 @@ fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
             .collect();
         format!("{{{}}}", of_kind.join(", "))
     };
+    // Today's worker may take a job with a claim that was on its way at the stop (#53).
     let config = format!(
         "INIT TraceInit\nNEXT TraceNext\nCONSTANTS\n Blocking = {}\n Stuck = {}\n Plain = {}\n \
          MaxExcluded = {}\n ForgetsOldest = FALSE\n NoTimedFlush = FALSE\n NoFinalFlush = FALSE\n \
-         DropsFailedFlush = FALSE\n PollsAfterStop = FALSE\n SkipsDeletes = FALSE\n\
+         DropsFailedFlush = FALSE\n PollsAfterStop = FALSE\n SkipsDeletes = FALSE\n \
+         WaitsForItsJob = FALSE\n ClaimsAfterStop = TRUE\n RetriesAtOnce = FALSE\n MayStall = FALSE\n\
          INVARIANTS TypeOK DeletedIsRemembered ProcessedMeansDeleted CleanExitFlushesAll NoSpin\n\
          PROPERTY NoPollAfterStop\n",
         numbers(Job::blocks),

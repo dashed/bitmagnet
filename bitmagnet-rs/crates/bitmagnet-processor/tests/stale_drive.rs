@@ -4,7 +4,7 @@
 //! it.
 //!
 //! What is real: `ProcessTorrentWorker::run_once` of both, with its claim,
-//! loader, classifier, writer, last look and settle. What stands in: TMDB, which
+//! loader, classifier, writer and settle. What stands in: TMDB, which
 //! knows nothing and fails what the driver says, and the blocking filter, which
 //! `delete_drive` has. The driver makes jobs due at once, and gives each the
 //! model's number of retries.
@@ -18,8 +18,9 @@
 //! that forgets: what a deleted torrent was, whose job is whose, and how often
 //! it has written.
 
+mod drive;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead as _, Write as _};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,12 +34,14 @@ use bitmagnet_processor::{
     ProcessTorrentWorkerConfig,
 };
 use bitmagnet_queue::{
-    insert_job_idempotent_with_executor, process_torrent_job, ActiveJobInsertReceipt,
+    fingerprint, insert_job_idempotent_with_executor, process_torrent_job, ActiveJobInsertReceipt,
     AdmittedConsumeOutcome, ProcessTorrentParams, ProtocolId, QueueJobOptions, QueueStore,
+    PROCESS_TORRENT,
 };
+use drive::{Database, Drive};
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::{Connection as _, PgConnection, PgPool, Row as _};
 use tokio::task::JoinHandle;
 
@@ -69,23 +72,15 @@ fn main() -> Result<()> {
 }
 
 async fn serve(variant: &str) -> Result<()> {
-    let template =
-        std::env::var(TEMPLATE_URL).with_context(|| format!("{TEMPLATE_URL} not set"))?;
-    let mut url = reqwest::Url::parse(&template)?;
-    let from = url.path().trim_start_matches('/').to_owned();
-    let copy = format!("bitmagnet_stale_drive_{}", std::process::id());
-    url.set_path("/postgres");
-    let mut admin = PgConnection::connect(url.as_str()).await?;
-    // Neither statement runs in a transaction.
-    let drop = format!(r#"DROP DATABASE IF EXISTS "{copy}" WITH (FORCE)"#);
-    let create = format!(r#"CREATE DATABASE "{copy}" TEMPLATE "{from}""#);
-    for statement in [&drop, &create] {
-        execute(&mut admin, statement).await?;
+    let database = Database::copy(TEMPLATE_URL, "bitmagnet_stale_drive").await?;
+    let served = async {
+        let mut workers = Workers::new(variant, &database.url).await?;
+        let answered = drive::answer(&mut workers).await;
+        answered.and(workers.release().await)
     }
-    url.set_path(&format!("/{copy}"));
-    let answered = answer_all(variant, url.as_str()).await;
-    execute(&mut admin, &drop).await?;
-    answered
+    .await;
+    let dropped = database.drop().await;
+    served.and(dropped)
 }
 
 async fn execute(connection: &mut PgConnection, sql: &str) -> Result<()> {
@@ -94,31 +89,6 @@ async fn execute(connection: &mut PgConnection, sql: &str) -> Result<()> {
         .await
         .with_context(|| sql.to_owned())?;
     Ok(())
-}
-
-async fn answer_all(variant: &str, url: &str) -> Result<()> {
-    let mut drive = Drive::new(variant, url).await?;
-    for line in std::io::stdin().lock().lines() {
-        let request: Value = serde_json::from_str(&line?)?;
-        let outcome = match request["op"].as_str() {
-            Some("quit") => break,
-            Some("reset") => drive.reset().await,
-            Some("step") => drive.step(&request).await,
-            _ => bail!("unknown request {request}"),
-        };
-        let reply = match outcome {
-            Ok(()) => drive
-                .state()
-                .await
-                .map(|state| json!({ "outcome": "took", "state": state })),
-            Err(error) => Err(error),
-        };
-        let reply = reply.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
-        let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{reply}")?;
-        stdout.flush()?;
-    }
-    drive.release().await
 }
 
 /// Where a worker is stopped. The numbers are those of the locks.
@@ -133,17 +103,9 @@ enum Step {
     Written,
     /// The same, for a job that failed.
     AllFailed,
-    /// In that statement, after the row has changed.
-    Ending,
 }
 
-const STEPS: [Step; 5] = [
-    Step::Asking,
-    Step::Writing,
-    Step::Written,
-    Step::AllFailed,
-    Step::Ending,
-];
+const STEPS: [Step; 4] = [Step::Asking, Step::Writing, Step::Written, Step::AllFailed];
 
 /// `drive_stop_at` waits for the lock of a step, and keeps nothing. Only the
 /// two workers' connections stop.
@@ -169,9 +131,7 @@ CREATE CONSTRAINT TRIGGER drive_delete AFTER DELETE ON torrents \
 CREATE TRIGGER drive_done BEFORE UPDATE ON queue_jobs FOR EACH ROW \
   WHEN (NEW.status = 'processed') EXECUTE FUNCTION drive_stop(3); \
 CREATE TRIGGER drive_failed BEFORE UPDATE ON queue_jobs FOR EACH ROW \
-  WHEN (NEW.status IN ('retry', 'failed')) EXECUTE FUNCTION drive_stop(4); \
-CREATE TRIGGER drive_marked AFTER UPDATE ON queue_jobs FOR EACH ROW \
-  WHEN (NEW.status IN ('processed', 'failed')) EXECUTE FUNCTION drive_stop(5)";
+  WHEN (NEW.status IN ('retry', 'failed')) EXECUTE FUNCTION drive_stop(4)";
 
 async fn stop_at_asking(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT drive_stop_at(1)")
@@ -279,11 +239,13 @@ impl BlockingManager for NoFilter {
 struct Job {
     torrents: BTreeSet<&'static str>,
     rematch: bool,
+    /// Jobs that ask for the same differ in this.
+    copy: usize,
 }
 
 impl Job {
     fn json(&self) -> Value {
-        json!({ "torrents": self.torrents, "rematch": self.rematch })
+        json!({ "torrents": self.torrents, "rematch": self.rematch, "copy": self.copy })
     }
 }
 
@@ -345,7 +307,7 @@ fn worker(
     Ok((Arc::new(worker), failures))
 }
 
-struct Drive {
+struct Workers {
     pool: PgPool,
     options: PgConnectOptions,
     /// Before a worker writes, someone writes each of its torrents, and the
@@ -374,7 +336,7 @@ const COUNTS: [&str; 6] = [
     "timeouts",
 ];
 
-impl Drive {
+impl Workers {
     /// `variant` is the model's MAX_RETRIES, and perhaps `busy`.
     async fn new(variant: &str, url: &str) -> Result<Self> {
         let mut words = variant.split_whitespace();
@@ -428,22 +390,6 @@ impl Drive {
         Ok(())
     }
 
-    async fn reset(&mut self) -> Result<()> {
-        self.release().await?;
-        let mut connection = self.pool.acquire().await?;
-        execute(
-            &mut connection,
-            "TRUNCATE queue_jobs, torrents, deleted_torrents CASCADE",
-        )
-        .await?;
-        self.run += 1;
-        self.counts = COUNTS.into_iter().map(|name| (name, 0)).collect();
-        for (torrent, title) in TORRENTS {
-            write_torrent(&mut connection, &self.hash(torrent), &name_of(title, false)).await?;
-        }
-        Ok(())
-    }
-
     fn hash(&self, torrent: &str) -> String {
         format!("{:08x}{:0>32}", self.run, torrent)
     }
@@ -454,87 +400,6 @@ impl Drive {
             .map(|(torrent, _)| torrent)
             .find(|torrent| self.hash(torrent) == hash)
             .with_context(|| format!("{hash} is no torrent of this run"))
-    }
-
-    async fn step(&mut self, request: &Value) -> Result<()> {
-        let action = request["action"].as_str().unwrap_or_default();
-        let args = &request["args"];
-        let name = |index: usize| args[index].as_str().context("a name");
-        let torrents = |index: usize| -> Result<BTreeSet<&'static str>> {
-            let names: BTreeSet<String> = serde_json::from_value(args[index].clone())?;
-            names.iter().map(|name| torrent_named(name)).collect()
-        };
-        let worker = || {
-            let index = WORKERS.iter().position(|worker| args[0] == *worker);
-            index.context("a worker")
-        };
-        let counts = match action.rsplit("::").next().unwrap_or_default() {
-            "import" => {
-                self.import(&torrents(0)?, name(1)?).await?;
-                Some("asked")
-            }
-            "ask_to_rematch" => {
-                let mut connection = self.pool.acquire().await?;
-                self.enqueue(&mut connection, &torrents(0)?, true).await?;
-                Some("asked")
-            }
-            "touch" => {
-                self.touch(name(0)?).await?;
-                Some("touches")
-            }
-            "source_comes" => {
-                self.source_comes(torrent_named(name(0)?)?).await?;
-                Some("sources_added")
-            }
-            "source_is_there" => {
-                let source = self.sources.remove(name(0)?);
-                execute(&mut source.context("an open transaction")?, "COMMIT").await?;
-                None
-            }
-            "reads" => {
-                self.reads(worker()?, false).await?;
-                None
-            }
-            "reads_and_is_slow" => {
-                self.reads(worker()?, true).await?;
-                Some("timeouts")
-            }
-            "runs_out_of_time" => {
-                self.runs_out_of_time(worker()?).await?;
-                None
-            }
-            "compares" => {
-                let failed = torrents(1)?;
-                self.compares(worker()?, &failed).await?;
-                (!failed.is_empty()).then_some("failures")
-            }
-            "commits" => {
-                self.pass_from(worker()?, &[Step::Writing]).await?;
-                None
-            }
-            "fails" => {
-                self.pass_from(worker()?, &[Step::AllFailed]).await?;
-                None
-            }
-            "marks" => {
-                self.pass_from(worker()?, &[Step::Written, Step::AllFailed])
-                    .await?;
-                None
-            }
-            "ends" => {
-                self.pass_from(worker()?, &[Step::Ending]).await?;
-                None
-            }
-            "crashes_before_it_ends" => {
-                self.crashes(worker()?).await?;
-                Some("crashes")
-            }
-            _ => bail!("the driver has no step {action}"),
-        };
-        if let Some(what) = counts {
-            *self.counts.get_mut(what).context("a count")? += 1;
-        }
-        Ok(())
     }
 
     /// What an importer or the crawler does in one transaction.
@@ -722,10 +587,7 @@ impl Drive {
     /// PostgreSQL ends the connection that has claimed the job.
     async fn crashes(&mut self, index: usize) -> Result<()> {
         let step = self.stopped(index).await?;
-        ensure!(
-            matches!(step, Some(Step::Written | Step::Ending)),
-            "the worker is at {step:?}"
-        );
+        ensure!(step == Some(Step::Written), "the worker is at {step:?}");
         let pid: i32 = sqlx::query_scalar(waiting("pid"))
             .bind(self.sides[index].key)
             .fetch_one(&self.pool)
@@ -816,26 +678,126 @@ impl Drive {
     async fn free_jobs(&self) -> Result<BTreeMap<String, Job>> {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
-            "SELECT id, payload::text AS payload FROM queue_jobs \
+            "SELECT id, payload::text AS payload, fingerprint FROM queue_jobs \
              WHERE status IN ('pending', 'retry') FOR UPDATE SKIP LOCKED",
         )
         .fetch_all(&mut *tx)
         .await?;
         tx.rollback().await?;
         rows.iter()
-            .map(|row| Ok((row.try_get("id")?, self.job(row.try_get("payload")?)?)))
+            .map(|row| Ok((row.try_get("id")?, self.job(row)?)))
             .collect()
     }
 
-    fn job(&self, payload: &str) -> Result<Job> {
-        let payload: Value = serde_json::from_str(payload)?;
+    fn job(&self, row: &PgRow) -> Result<Job> {
+        let text: &str = row.try_get("payload")?;
+        let its_own: &str = row.try_get("fingerprint")?;
+        let suffixes = ["", "#2", "#3"];
+        let copy = suffixes
+            .into_iter()
+            .position(|suffix| fingerprint(PROCESS_TORRENT, &format!("{text}{suffix}")) == its_own);
+        let payload: Value = serde_json::from_str(text)?;
         let hashes: Vec<String> = serde_json::from_value(payload["InfoHashes"].clone())?;
         Ok(Job {
             torrents: (hashes.iter())
                 .map(|hash| self.torrent(hash))
                 .collect::<Result<_>>()?,
             rematch: payload["ClassifyMode"] == 1,
+            copy: copy.context("the fingerprint is not that of a third copy or less")?,
         })
+    }
+}
+
+impl Drive for Workers {
+    async fn reset(&mut self) -> Result<()> {
+        self.release().await?;
+        let mut connection = self.pool.acquire().await?;
+        execute(
+            &mut connection,
+            "TRUNCATE queue_jobs, torrents, deleted_torrents CASCADE",
+        )
+        .await?;
+        self.run += 1;
+        self.counts = COUNTS.into_iter().map(|name| (name, 0)).collect();
+        for (torrent, title) in TORRENTS {
+            write_torrent(&mut connection, &self.hash(torrent), &name_of(title, false)).await?;
+        }
+        Ok(())
+    }
+
+    async fn step(&mut self, action: &str, args: &Value) -> Result<&'static str> {
+        let name = |index: usize| args[index].as_str().context("a name");
+        let torrents = |index: usize| -> Result<BTreeSet<&'static str>> {
+            let names: BTreeSet<String> = serde_json::from_value(args[index].clone())?;
+            names.iter().map(|name| torrent_named(name)).collect()
+        };
+        let worker = || {
+            let index = WORKERS.iter().position(|worker| args[0] == *worker);
+            index.context("a worker")
+        };
+        let counts = match action {
+            "import" => {
+                self.import(&torrents(0)?, name(1)?).await?;
+                Some("asked")
+            }
+            "ask_to_rematch" => {
+                let mut connection = self.pool.acquire().await?;
+                self.enqueue(&mut connection, &torrents(0)?, true).await?;
+                Some("asked")
+            }
+            "touch" => {
+                self.touch(name(0)?).await?;
+                Some("touches")
+            }
+            "source_comes" => {
+                self.source_comes(torrent_named(name(0)?)?).await?;
+                Some("sources_added")
+            }
+            "source_is_there" => {
+                let source = self.sources.remove(name(0)?);
+                execute(&mut source.context("an open transaction")?, "COMMIT").await?;
+                None
+            }
+            "reads" => {
+                self.reads(worker()?, false).await?;
+                None
+            }
+            "reads_and_is_slow" => {
+                self.reads(worker()?, true).await?;
+                Some("timeouts")
+            }
+            "runs_out_of_time" => {
+                self.runs_out_of_time(worker()?).await?;
+                None
+            }
+            "compares" => {
+                let failed = torrents(1)?;
+                self.compares(worker()?, &failed).await?;
+                (!failed.is_empty()).then_some("failures")
+            }
+            "commits" => {
+                self.pass_from(worker()?, &[Step::Writing]).await?;
+                None
+            }
+            "fails" => {
+                self.pass_from(worker()?, &[Step::AllFailed]).await?;
+                None
+            }
+            "ends" => {
+                self.pass_from(worker()?, &[Step::Written, Step::AllFailed])
+                    .await?;
+                None
+            }
+            "crashes_before_it_ends" => {
+                self.crashes(worker()?).await?;
+                Some("crashes")
+            }
+            _ => bail!("the driver has no step {action}"),
+        };
+        if let Some(what) = counts {
+            *self.counts.get_mut(what).context("a count")? += 1;
+        }
+        Ok("took")
     }
 
     async fn state(&mut self) -> Result<Value> {
@@ -869,19 +831,18 @@ impl Drive {
             rows.push(json!([torrent, contents.collect::<Result<BTreeSet<_>>>()?]));
         }
         let jobs = sqlx::query(
-            "SELECT payload::text AS payload, status::text AS status, retries \
+            "SELECT payload::text AS payload, fingerprint, status::text AS status, retries \
              FROM queue_jobs WHERE status IN ('pending', 'retry')",
         )
         .fetch_all(&self.pool)
         .await?;
         let mut active = BTreeMap::new();
         for row in &jobs {
-            let job = self.job(row.try_get("payload")?)?;
+            let job = self.job(row)?;
             let is_retry = row.try_get::<&str, _>("status")? == "retry";
             // The first failure is no retry yet.
             let failures = row.try_get::<i32, _>("retries")? + i32::from(is_retry);
-            let twice = active.insert(job, failures);
-            ensure!(twice.is_none(), "two active jobs are the same");
+            active.insert(job, failures);
         }
         let (mut claimed, mut steps) = (Vec::new(), Vec::new());
         for (index, side) in self.sides.iter().enumerate() {

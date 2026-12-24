@@ -81,9 +81,10 @@ pilot and must never be described as tenant isolation.
 Rust deliberately uses PostgreSQL `clock_timestamp()` for eligibility,
 deadline, settlement, and retry scheduling instead of binding the application
 clock as Go does. This keeps every decision on the database clock while still
-preserving the frozen ordering and retry-count semantics. The consumer returns
-database errors to its caller and currently requires an external supervisor to
-restart or back off; it does not silently spin on an unavailable database.
+preserving the frozen ordering and retry-count semantics. The shadow's consumer
+returns database errors to its caller and requires an external supervisor to
+restart or back off; it does not silently spin on an unavailable database. The
+batch worker outlives them: see [The worker loop](#the-worker-loop).
 
 The migration-backed PostgreSQL gate covers frozen dequeue ordering,
 `SKIP LOCKED` concurrency, retry and deadline settlement, JSONB-preserving
@@ -158,13 +159,14 @@ handler's defaults of a 30-second idle poll and 10-minute job timeout, bounds
 PostgreSQL pool acquisition, and refuses a configured connection maximum below
 two because the retained parent transaction and the handler's independent
 selection/insertion need separate connections. The binary is not copied into a
-shared serving image or wired into deployment automation. Its current shutdown
-path stops polling and drains the in-flight job through parent settlement; the
-migration-backed gate proves shutdown cannot cancel that handler. The 10-minute
-handler timeout still cancels work at its deadline. If a child committed first,
-it survives independently, the parent settles to retry, and the retry skips the
-jobs that are still active. The consumer test of this boundary uses the general
-strict producer, whose retry fails with SQLSTATE 23505.
+shared serving image or wired into deployment automation. On a stop it takes no
+other job, and gives the one in flight `--shutdown-grace-seconds` (default 20) to
+settle. Then it drops the job, whose row stays as it was, and exits with 0. The
+next run of a dropped job starts at the same page. The 10-minute handler timeout
+cancels work at its deadline. If a child committed first, it survives both
+independently, and the next run skips the jobs that are still active. After a
+timeout the parent settles to retry. The loop's test of this boundary uses the
+general strict producer, whose retry fails with SQLSTATE 23505.
 
 The PostgreSQL cleanup primitive now preserves Go's one-pass terminal-row
 predicate exactly: only `processed`/`failed` rows with
@@ -240,10 +242,6 @@ longer, as behind `queue_jobs` held `ACCESS EXCLUSIVE`, fails as a database erro
 held. Go's claim sets no lock timeout. The setting ends with the transaction, so
 the handler's own statements, on other connections, are unaffected.
 
-The consumers still differ in what follows such an error. The `process_torrent`
-worker counts it and polls again. `Consumer::run_until` returns it, which ends the
-batch and shadow programs.
-
 `ProcessTorrentAdmission::Sole { max_priority }`
 (`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is for a worker that is the queue's only
 consumer: Go's claim, bounded by `priority <= $2`, with no payload predicate,
@@ -264,3 +262,34 @@ Still outstanding before Go queue retirement: guarded single-consumer deployment
 wiring for the batch image, bounded multi-worker orchestration for queues that
 require concurrency greater than one, terminal-row cleanup ownership handoff,
 deployment metrics plumbing, and the Lane P shadow processor/runtime deployment.
+
+## The worker loop
+
+`worker::work` decides when a worker claims, waits, flushes and stops. A queue
+supplies what differs, as a `QueueWork`: which job to claim, what the handler does
+with it, whether a refused job is remembered, and what there is to flush. The batch
+worker runs on it. The `process_torrent` worker and the ingest shadow still have
+loops of their own ([#53](https://github.com/dashed/bitmagnet/issues/53)).
+
+- There is one claim, and it asks for the stop first. A stop drops a claim that is
+  on its way, so no job starts after it.
+- After a poll that found nothing, a database error, or a refusal that the queue
+  could not remember, the next poll waits for the check interval. No database error
+  ends the worker. Each is logged and counted in
+  `bitmagnet_queue_worker_database_errors_total{queue}`, which is what shows an
+  outage now that the program no longer restarts. A program that cannot connect when
+  it starts still exits with 1.
+- After a stop a job has the grace left, for its handler and its settle. Then the
+  claim rolls back. The worker logs a warning with the job's ID, counts it in
+  `bitmagnet_queue_worker_dropped_jobs_total{queue}`, and exits with 0. The process
+  ends soon after, so a scrape can miss that count. If the job's `COMMIT` was on its
+  way, it may still get through, and the job is settled.
+- A flush never runs beside a job. One that falls due during a job waits for its end,
+  and then runs before the next claim. After a stop only the last flush starts. A
+  stop takes at most the longer of the grace and the flush timeout, and then the
+  flush timeout once more.
+
+A claim that the database never answers still hangs until a stop. The batch worker
+has no health check that would show it.
+
+The shadow's `Consumer::run_until` returns a database error, which ends the program.
