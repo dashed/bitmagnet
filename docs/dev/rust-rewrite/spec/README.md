@@ -816,11 +816,14 @@ The URL names a migrated database, which the driver copies.
 `a_failure_is_an_error` passes today: with any one table that it may not read, or with a connection
 that ends during a query, the server answers with an error and never with an empty or shorter page.
 
-The server fails five of these tests today. The shortest runs:
+`the_feed_changes` passes too. The crawler gives up to 1,000 torrents one date, and the feed sorts
+those by their id. Without that last key, after an update of one row, the next page had the updated
+torrent again, and one that did not change was on no page.
+
+The server fails three of these tests today. The shortest runs:
 
 | Test | Steps | What happens |
 | --- | --- | --- |
-| `known_bug_a_torrent_is_on_no_page`, `known_bug_a_torrent_is_on_two_pages` | read a page, a row is updated, read the next page | Three torrents have one date. The updated one is on both pages, and one that did not change is on none |
 | `known_bug_a_deleted_torrent_is_on_the_page` | a slow query for the rows, a torrent is reclassified or deleted, the query goes on | The torrent is on the page with an empty title |
 | `known_bug_the_query_goes_on_without_its_client` | a slow query, the client leaves | The query is still there after 8 seconds, and keeps its connection |
 | `known_bug_a_request_has_no_end` | a slow query | There is no answer |

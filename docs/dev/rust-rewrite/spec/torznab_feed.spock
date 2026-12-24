@@ -28,7 +28,7 @@ type Design =
 // Torrents of one date are in the order of their hashes, all rows come from one moment, and a
 // request ends at its limit, with its query.
     | Right
-    // As the code is now, in four parts. Torrents of one date are in any order, another one each time.
+    // As the code was. Torrents of one date are in any order, another one each time.
     | AnyOrder
     // The page is found first, and its rows are read later. A row that is gone by then is shown
     // without a name.
@@ -684,7 +684,8 @@ model known_limit_one_arrives_and_another_is_repeated {
     expect = invariant(State::is_not_repeated_whatever_arrives);
 }
 
-// As the code is now: nothing arrives and nothing goes, and still a torrent is on no page.
+// Equal dates and no last key, as the code was: nothing arrives and nothing goes, and still a torrent
+// is on no page.
 model bug_any_order {
     ..feed;
     const DESIGN = AnyOrder;
@@ -809,6 +810,18 @@ test the_feed_with_a_short_limit {
     steps = 30;
 }
 
+// Torrents with one date keep their order from page to page, whatever changes between two requests.
+model driven_by_changes {
+    ..driven;
+    next = State::read_and_change;
+}
+
+test the_feed_changes {
+    ..the_feed;
+    model = driven_by_changes;
+    expect = ok;
+}
+
 // Whatever fails, a client never reads an empty or a shorter page in place of an error. The order of
 // the torrents is free here, so that this shows whatever the order does.
 model driven_with_failures {
@@ -831,18 +844,9 @@ test a_failure_is_an_error {
 // --- What the server does wrong today. Each of these has the order of the torrents free, so that
 // only one thing is wrong at a time.
 
-model driven_in_any_order {
+model driven_slowly {
     ..bug_any_order;
     const CHANGES = 3;
-}
-
-model driven_in_any_order_repeats {
-    ..bug_any_order_repeats;
-    const CHANGES = 3;
-}
-
-model driven_slowly {
-    ..driven_in_any_order;
     next = State::read_slowly_and_change;
     invariants = [];
     expect = ok;
@@ -860,18 +864,6 @@ model driven_with_a_client_that_waits {
     const CHANGES = 0;
     const TIME_PASSES = true;
     next = State::ask_and_wait;
-}
-
-test known_bug_a_torrent_is_on_no_page {
-    ..the_feed;
-    model = driven_in_any_order;
-    expect = invariant(State::an_unchanged_torrent_is_seen);
-}
-
-test known_bug_a_torrent_is_on_two_pages {
-    ..the_feed;
-    model = driven_in_any_order_repeats;
-    expect = invariant(State::an_unchanged_torrent_is_not_repeated);
 }
 
 test known_bug_a_deleted_torrent_is_on_the_page {
