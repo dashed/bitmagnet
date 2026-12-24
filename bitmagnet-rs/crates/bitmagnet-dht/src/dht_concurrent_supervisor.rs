@@ -479,10 +479,11 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use crate::{
-        dht_discovery_channel, ByteString, DhtDiscoveryStats, DhtInboundStatsSnapshot,
-        DhtResponder, DhtResponderLookup, DhtResponderSample, Id20, KTableCommand, KrpcMessage,
-        MessageArgs, MessageReturn, ReceivedDatagram, RoutingNode, TransactionId,
-        TransactionIdSourceError, TransactionWaitOutcome, MAX_INBOUND_DATAGRAM_BYTES,
+        dht_discovery_channel, ByteString, CompactAddr, CompactNode, DhtDiscoveryStats,
+        DhtInboundStatsSnapshot, DhtResponder, DhtResponderLookup, DhtResponderSample, Id20,
+        KTableCommand, KrpcMessage, MessageArgs, MessageReturn, ReceivedDatagram, RoutingNode,
+        TransactionId, TransactionIdSourceError, TransactionWaitOutcome,
+        MAX_INBOUND_DATAGRAM_BYTES,
     };
 
     use super::*;
@@ -1113,6 +1114,46 @@ mod tests {
             task.await.unwrap(),
             DhtConcurrentSupervisorExit::Shutdown
         ));
+    }
+
+    /// The responder makes no such reply, so no query brings this about.
+    #[tokio::test]
+    async fn a_reply_that_cannot_be_encoded_is_counted_apart() {
+        let mut reply = DhtReply::too_many_requests(QUERY_SOURCE, ByteString::new(b"E1"));
+        reply.message.response = Some(MessageReturn {
+            id: Id20::ZERO,
+            nodes: Some(vec![CompactNode {
+                id: Id20::ZERO,
+                addr: CompactAddr {
+                    ip: "2001:db8::1".parse().unwrap(),
+                    port: 6881,
+                },
+            }]),
+            nodes6: None,
+            token: None,
+            values: None,
+            interval: None,
+            num: None,
+            samples: None,
+            seeders_bloom: None,
+            peers_bloom: None,
+        });
+        let stats = DhtInboundStats::new();
+        let replies = Replies::new(stats.clone());
+        let (mut sender, _started) = ScriptedSender::new([]);
+        replies.refuse(&mut sender, &reply).await;
+        replies
+            .answer(&mut sender, &DhtDispatchOutcome::Reply(reply))
+            .await;
+        assert!(sender.records().is_empty());
+        assert_eq!(
+            stats.snapshot(),
+            DhtInboundStatsSnapshot {
+                rejection_encode_failed: 1,
+                reply_encode_failed: 1,
+                ..DhtInboundStatsSnapshot::default()
+            }
+        );
     }
 
     #[tokio::test]
