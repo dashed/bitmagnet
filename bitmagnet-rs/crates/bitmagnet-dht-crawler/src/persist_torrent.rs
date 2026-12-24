@@ -36,11 +36,9 @@ pub const DHT_TORRENT_SOURCE: &str = "dht";
 ///
 /// `Shadow` isolates classifier consumption from Go's live queue, but it does
 /// not make torrent persistence itself read-only: the surrounding transaction
-/// still writes every planned torrent, source, file, pieces, and queue row. It
-/// also bypasses the existing mirror's admission/depth/cursor policy, and the
-/// current shadow consumer rejects Go-default DHT payloads as unsupported.
-/// Shadow activation therefore requires a separate ownership, compatibility,
-/// and active-fingerprint collision gate.
+/// still writes every planned torrent, source, file, pieces, and queue row.
+/// Nothing takes jobs from that queue, so Shadow activation requires a consumer
+/// and an active-fingerprint collision gate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum DhtCrawlerClassifierQueue {
     Shadow,

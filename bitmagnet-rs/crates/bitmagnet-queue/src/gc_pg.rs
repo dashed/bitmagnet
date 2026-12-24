@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use crate::{QueuePgError, QueueStore};
 
 /// Go's completion-to-next-attempt queue garbage-collection interval.
-pub const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 impl QueueStore {
     /// Delete terminal jobs whose per-row archival window ended before `cutoff`.
