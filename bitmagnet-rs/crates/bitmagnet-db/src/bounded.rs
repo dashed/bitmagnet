@@ -1,0 +1,271 @@
+//! Transactions that end at a time limit, in this process and in PostgreSQL.
+
+use std::future::Future;
+use std::ops::{Deref, DerefMut};
+use std::time::Duration;
+
+use sqlx::pool::PoolConnection;
+use sqlx::postgres::{PgArguments, PgDatabaseError, PgRow, PgSeverity};
+use sqlx::query::Query;
+use sqlx::{PgConnection, PgPool, Postgres};
+use tokio::time::{timeout_at, Instant};
+
+/// How often PostgreSQL looks whether the client of a running query is still there.
+const CONNECTION_CHECK_MILLIS: u32 = 1_000;
+/// The first PostgreSQL that can look.
+const CHECKS_THE_CONNECTION: u32 = 140_000;
+/// PostgreSQL's code for a statement that it ended early.
+const QUERY_CANCELED: &str = "57014";
+
+/// Why a query has no answer. Nothing was saved.
+#[derive(Debug, thiserror::Error)]
+pub enum BoundedError {
+    /// The time limit was reached, or an administrator canceled the query.
+    #[error("the time limit was reached, or the query was canceled")]
+    TimedOut,
+    /// PostgreSQL, or the way to it, failed.
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// Why a commit gives out nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum CommitError {
+    /// PostgreSQL refused, such as for a deferred constraint, or there was no time left to ask it.
+    /// Nothing was saved.
+    #[error("rolled back instead of committed: {0}")]
+    RolledBack(#[source] BoundedError),
+    /// The answer did not arrive. Everything was saved, or nothing.
+    #[error("unknown whether PostgreSQL committed: {0}")]
+    Unknown(#[source] BoundedError),
+}
+
+/// A transaction that ends at a time limit, and keeps what it returns until it is committed.
+///
+/// Dropping the future of a query does not end the query: PostgreSQL works on, and the pool waits
+/// for it before it gives the connection to anybody else. So PostgreSQL is told how much time is
+/// left, and a transaction that is dropped closes its connection. PostgreSQL notices that within a
+/// second or so, and rolls back.
+///
+/// Every step uses the transaction up. After an error there is nothing left to commit, and no step
+/// but the commit gives out rows:
+///
+/// ```no_run
+/// # async fn delete(pool: &sqlx::PgPool) -> Result<usize, Box<dyn std::error::Error>> {
+/// use bitmagnet_db::BoundedTransaction;
+/// use tokio::time::{Duration, Instant};
+///
+/// let until = Instant::now() + Duration::from_secs(10);
+/// let deleted = BoundedTransaction::begin(pool, until)
+///     .await?
+///     .fetch_all(sqlx::query("DELETE FROM queue_jobs WHERE status = 'failed' RETURNING id"))
+///     .await?
+///     .commit()
+///     .await?;
+/// # Ok(deleted.len())
+/// # }
+/// ```
+#[must_use = "a transaction that is dropped is rolled back"]
+#[derive(Debug)]
+pub struct BoundedTransaction<T = ()> {
+    connection: ClosedIfDropped,
+    until: Instant,
+    returned: T,
+}
+
+impl BoundedTransaction {
+    /// Waits for a connection and begins. Everything has to be done at `until`.
+    ///
+    /// # Errors
+    ///
+    /// [`BoundedError::TimedOut`] at the limit, and otherwise what PostgreSQL reports.
+    pub async fn begin(pool: &PgPool, until: Instant) -> Result<Self, BoundedError> {
+        let mut connection = ClosedIfDropped(Some(in_time(until, pool.acquire()).await?));
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            connection.give_back();
+            return Err(BoundedError::TimedOut);
+        }
+        let begin = begin(left, connection.server_version_num());
+        run(&mut connection, until, sqlx::AssertSqlSafe(begin)).await?;
+        Ok(Self {
+            connection,
+            until,
+            returned: (),
+        })
+    }
+}
+
+impl<T> BoundedTransaction<T> {
+    /// Runs `query`. The commit gives out its rows, and not those of a query before it.
+    ///
+    /// # Errors
+    ///
+    /// As [`BoundedTransaction::begin`]. The transaction is rolled back.
+    pub async fn fetch_all(
+        mut self,
+        query: Query<'_, Postgres, PgArguments>,
+    ) -> Result<BoundedTransaction<Vec<PgRow>>, BoundedError> {
+        let rows = timeout_at(self.until, query.fetch_all(&mut *self.connection))
+            .await
+            .map_err(|_| BoundedError::TimedOut)?;
+        match rows {
+            Ok(returned) => Ok(BoundedTransaction {
+                connection: self.connection,
+                until: self.until,
+                returned,
+            }),
+            Err(sqlx::Error::Database(error)) => {
+                // The connection still works, unless this says otherwise.
+                if run(&mut self.connection, self.until, "ROLLBACK")
+                    .await
+                    .is_ok()
+                {
+                    self.connection.give_back();
+                }
+                // An administrator can end a query as well. That is no answer in time either.
+                if error.code().as_deref() == Some(QUERY_CANCELED) {
+                    return Err(BoundedError::TimedOut);
+                }
+                Err(sqlx::Error::Database(error).into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Commits, and gives out the rows of the last query.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitError::Unknown`] once PostgreSQL was asked, unless it says that it rolled back.
+    pub async fn commit(mut self) -> Result<T, CommitError> {
+        // A timeout looks at the clock only after it has sent the COMMIT.
+        if self.until <= Instant::now() {
+            return Err(CommitError::RolledBack(BoundedError::TimedOut));
+        }
+        match run(&mut self.connection, self.until, "COMMIT").await {
+            Ok(()) => {
+                self.connection.give_back();
+                Ok(self.returned)
+            }
+            Err(BoundedError::Database(error)) if refuses(&error) => {
+                self.connection.give_back();
+                Err(CommitError::RolledBack(error.into()))
+            }
+            Err(error) => Err(CommitError::Unknown(error)),
+        }
+    }
+
+    /// As [`Self::commit`], for a transaction that has written nothing.
+    ///
+    /// Its rows are here, and no COMMIT makes them better. So if that fails, it only says that the
+    /// connection is of no more use.
+    pub(crate) async fn end_read(mut self) -> Result<T, BoundedError> {
+        match run(&mut self.connection, self.until, "COMMIT").await {
+            Ok(()) => self.connection.give_back(),
+            Err(BoundedError::Database(_)) => {}
+            Err(BoundedError::TimedOut) => return Err(BoundedError::TimedOut),
+        }
+        Ok(self.returned)
+    }
+}
+
+/// Whether this answer to a `COMMIT` says that there was none.
+///
+/// A session that ends says so with a worse severity than `ERROR`. It may have committed before: a
+/// `COMMIT` that waits for a standby is durable here already.
+fn refuses(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.try_downcast_ref::<PgDatabaseError>())
+        .is_some_and(|error| matches!(error.severity(), PgSeverity::Error))
+}
+
+async fn in_time<T>(
+    until: Instant,
+    work: impl Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, BoundedError> {
+    Ok(timeout_at(until, work)
+        .await
+        .map_err(|_| BoundedError::TimedOut)??)
+}
+
+/// Runs what has no parameters and returns nothing.
+async fn run(
+    connection: &mut PgConnection,
+    until: Instant,
+    sql: impl sqlx::SqlSafeStr,
+) -> Result<(), BoundedError> {
+    in_time(until, sqlx::raw_sql(sql).execute(connection)).await?;
+    Ok(())
+}
+
+/// Starts a transaction whose settings end with it.
+fn begin(left: Duration, server_version: Option<u32>) -> String {
+    // Rounded up, as 0 is no limit at all.
+    let millis = left
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(i32::MAX.unsigned_abs().into());
+    let mut sql = format!("BEGIN; SET LOCAL statement_timeout = {millis}");
+    if server_version.is_some_and(|version| version >= CHECKS_THE_CONNECTION) {
+        sql.push_str(&format!(
+            "; SET LOCAL client_connection_check_interval = {CONNECTION_CHECK_MILLIS}"
+        ));
+    }
+    sql
+}
+
+/// A connection that goes back to the pool only when told to.
+#[derive(Debug)]
+struct ClosedIfDropped(Option<PoolConnection<Postgres>>);
+
+impl ClosedIfDropped {
+    fn give_back(mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Deref for ClosedIfDropped {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &PgConnection {
+        self.0.as_ref().expect("held until it is given back")
+    }
+}
+
+impl DerefMut for ClosedIfDropped {
+    fn deref_mut(&mut self) -> &mut PgConnection {
+        self.0.as_mut().expect("held until it is given back")
+    }
+}
+
+impl Drop for ClosedIfDropped {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            drop(connection.detach());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limit_is_never_sent_as_none() {
+        assert_eq!(
+            begin(Duration::from_nanos(1), None),
+            "BEGIN; SET LOCAL statement_timeout = 1"
+        );
+        assert_eq!(
+            begin(Duration::MAX, Some(130_011)),
+            "BEGIN; SET LOCAL statement_timeout = 2147483647"
+        );
+        assert_eq!(
+            begin(Duration::from_millis(20_000), Some(160_009)),
+            "BEGIN; SET LOCAL statement_timeout = 20000; \
+             SET LOCAL client_connection_check_interval = 1000"
+        );
+    }
+}

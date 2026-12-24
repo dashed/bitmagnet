@@ -7293,8 +7293,8 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION fail_split() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN \
-           IF (SELECT status FROM queue_jobs WHERE id = '{id}') = 'processed' \
-             AND (SELECT count(*) FROM queue_jobs) = 3 THEN \
+           IF (SELECT status FROM public.queue_jobs WHERE id = '{id}') = 'processed' \
+             AND (SELECT count(*) FROM public.queue_jobs) = 3 THEN \
              RAISE EXCEPTION 'crash after the settle'; \
            END IF; \
            RETURN NEW; \
