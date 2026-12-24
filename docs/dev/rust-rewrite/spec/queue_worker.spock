@@ -1,0 +1,722 @@
+// When a queue worker claims, waits, goes on after an error, and stops.
+//
+// Code: worker::work (bitmagnet-queue worker.rs), which the batch worker uses. `one_loop` is what it
+// has to do. Two older loops are left, and #53 replaces them: ProcessTorrentWorker::run_until
+// (bitmagnet-processor worker.rs), and Consumer::run_until (bitmagnet-queue pg.rs), which the ingest
+// shadow uses.
+//
+// What a job writes is not in here: see sole_settlement.spock and batch_queue.spock. The order of
+// the timed flush, the exclusion list and the last flush is in worker_loop/WorkerLoop.tla.
+
+type Job;
+
+// How often each of these happens at most.
+const STOPS: Nat;
+const KILLS: Nat;
+// Failing polls, and errors during a job.
+const BAD_POLLS: Nat;
+const ERRORS: Nat;
+const STALLS: Nat;
+// The COMMIT of a job is not answered while its worker lives.
+const COMMITS_HANG: Bool;
+// Each of these is wrong. The comment says who does it today.
+// A database error in the claim or the settle ends the process. Ingest shadow.
+const ENDS_ON_ERROR: Bool;
+// A stop waits for the job for as long as it runs. Ingest shadow, if it outlived a stop.
+const WAITS_FOR_ITS_JOB: Bool;
+// SIGTERM kills the process, as nothing handles it. Ingest shadow.
+const DIES_OF_A_STOP: Bool;
+// A stop waits for a claim that hangs or is slow, and that claim may still take a job.
+// process_torrent.
+const WAITS_FOR_A_CLAIM: Bool;
+// It polls again at once after an error. Nobody, unless a supervisor restarts it at once.
+const POLLS_AT_ONCE: Bool;
+// It never takes a job.
+const REFUSES_EVERYTHING: Bool;
+
+type Row =
+// Pending or retry, and nobody has claimed it.
+    | Waiting
+    // Locked by a claim.
+    | Taken
+    | Processed
+
+type Worker =
+// Waits for its next poll.
+    | Idle
+    // Its claim has been sent, and the database does not answer.
+    | Polling
+    // It has claimed the job, and the handler runs.
+    | Working { job: Job }
+    // The job's COMMIT has been sent, and there is no answer yet.
+    | Committing { job: Job }
+    // It ended by itself.
+    | Exited { ok: Bool }
+    | Killed
+
+struct State {
+    rows: Map<Job, Row>,
+    // The runs of each job that count against its retries.
+    failures: Map<Job, 0..=1>,
+    worker: Worker,
+    // This process has been told to stop.
+    stopping: Bool,
+    // It polled twice with less than its interval in between, after an error.
+    hurried: Bool,
+    // It took a job after it was told to stop.
+    late: Bool,
+    stops: 0..=STOPS,
+    kills: 0..=KILLS,
+    bad_polls: 0..=BAD_POLLS,
+    errors: 0..=ERRORS,
+    stalls: 0..=STALLS,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            rows: {},
+            failures: {},
+            worker: Idle,
+            stopping: false,
+            hurried: false,
+            late: false,
+            stops: 0,
+            kills: 0,
+            bad_polls: 0,
+            errors: 0,
+            stalls: 0,
+        }
+    }
+
+    fn alive(self) -> Bool {
+        match self.worker {
+            Exited { ok } => false,
+            Killed => false,
+            _ => true,
+        }
+    }
+
+    // The job that the worker has.
+    fn its_job(self) -> Set<Job> {
+        match self.worker {
+            Working { job } => ({job}),
+            Committing { job } => ({job}),
+            _ => ({}),
+        }
+    }
+
+    fn waiting(self) -> Set<Job> {
+        {j for j in self.rows.keys() if self.rows[j] == Waiting}
+    }
+
+    // Jobs whose worker is gone, while the database still has its COMMIT.
+    fn unanswered(self) -> Set<Job> {
+        {j for j in self.rows.keys() - self.its_job() if self.rows[j] == Taken}
+    }
+
+    // Where the loop goes once it has nothing in hand.
+    fn goes_on(self) -> Worker {
+        if self.stopping { Exited { ok: true } } else { Idle }
+    }
+
+    fn after_an_error(self) -> Worker {
+        if ENDS_ON_ERROR { Exited { ok: false } } else { self.goes_on() }
+    }
+
+    // ---- The queue
+
+    action enqueue(self, job: Job) -> State {
+        require !(job in self.rows.keys());
+        Self {
+            ..self,
+            rows: self.rows.update(job, Waiting),
+            failures: self.failures.update(job, 0),
+        }
+    }
+
+    // ---- The worker
+
+    action claim(self, job: Job) -> State {
+        require self.worker == Idle && !self.stopping && job in self.waiting();
+        require !REFUSES_EVERYTHING;
+        Self {
+            ..self,
+            rows: self.rows.update(job, Taken),
+            worker: Working { job },
+        }
+    }
+
+    // The handler is done, and the settle is on its way.
+    action settle(self) -> State {
+        require let Working { job } = self.worker;
+        Self {
+            ..self,
+            worker: Committing { job },
+        }
+    }
+
+    action commit(self) -> State {
+        require let Committing { job } = self.worker;
+        require !COMMITS_HANG;
+        Self {
+            ..self,
+            rows: self.rows.update(job, Processed),
+            worker: self.goes_on(),
+        }
+    }
+
+    // The handler fails. That is the job's error, not the loop's: it is tried again later.
+    action fail(self) -> State {
+        require let Working { job } = self.worker;
+        require self.failures[job] == 0;
+        Self {
+            ..self,
+            rows: self.rows.update(job, Waiting),
+            failures: self.failures.update(job, 1),
+            worker: self.goes_on(),
+        }
+    }
+
+    // ---- Database errors
+
+    // The claims of an idle worker fail, two in a row.
+    action polls_fail(self) -> State {
+        require self.worker == Idle && self.bad_polls < BAD_POLLS;
+        Self {
+            ..self,
+            worker: self.after_an_error(),
+            hurried: POLLS_AT_ONCE,
+            bad_polls: self.bad_polls + 1,
+        }
+    }
+
+    // The claim's connection breaks during the job, which goes back as it was.
+    action lose_connection(self) -> State {
+        require self.its_job() != {} && self.errors < ERRORS;
+        Self {
+            ..self,
+            rows:
+                {
+                    j -> if j in self.its_job() {
+                        Waiting
+                    } else {
+                        self.rows[j]
+                    } for j in self.rows.keys()
+                },
+            worker: self.after_an_error(),
+            errors: self.errors + 1,
+        }
+    }
+
+    // The connection breaks after the COMMIT, and before its answer.
+    action lose_answer(self) -> State {
+        require let Committing { job } = self.worker;
+        require self.errors < ERRORS;
+        Self {
+            ..self,
+            rows: self.rows.update(job, Processed),
+            worker: self.after_an_error(),
+            errors: self.errors + 1,
+        }
+    }
+
+    // The database stops answering while the worker claims, and comes back.
+    action stall(self) -> State {
+        require self.worker == Idle && self.stalls < STALLS;
+        Self {
+            ..self,
+            worker: Polling,
+            stalls: self.stalls + 1,
+        }
+    }
+
+    // A claim that hung may take a job after all, although the worker has been told to stop.
+    action answer(self) -> State {
+        require self.worker == Polling;
+        any {
+            Self {
+                ..self,
+                worker: self.goes_on(),
+            },
+            any job in self.taken_late() {
+                Self {
+                    ..self,
+                    rows: self.rows.update(job, Taken),
+                    worker: Working { job },
+                    late: true,
+                }
+            },
+        }
+    }
+
+    fn taken_late(self) -> Set<Job> {
+        if WAITS_FOR_A_CLAIM && self.stopping { self.waiting() } else { {} }
+    }
+
+    // ---- The end of a process
+
+    // The worker is told to stop. It takes no other job. One that it has gets some time to end.
+    action stop(self) -> State {
+        require self.alive() && !self.stopping && self.stops < STOPS;
+        let told = Self {
+            ..self,
+            stopping: true,
+            stops: self.stops + 1,
+        };
+        if DIES_OF_A_STOP {
+            Self {
+                ..told.drop_job(),
+                worker: Killed,
+            }
+        } else if self.its_job() != {} || (WAITS_FOR_A_CLAIM && self.worker == Polling) {
+            told
+        } else {
+            Self {
+                ..told,
+                worker: Exited { ok: true },
+            }
+        }
+    }
+
+    // The time that a stop gives is over.
+    action grace_ends(self) -> State {
+        require self.alive() && self.stopping && !WAITS_FOR_ITS_JOB;
+        Self {
+            ..self.drop_job(),
+            worker: Exited { ok: true },
+        }
+    }
+
+    // The job goes back as it was, unless its COMMIT is on the way: then nobody here knows.
+    fn drop_job(self) -> State {
+        match self.worker {
+            Working { job } => Self {
+                ..self,
+                rows: self.rows.update(job, Waiting),
+            },
+            _ => self,
+        }
+    }
+
+    action kill(self) -> State {
+        require self.alive() && self.kills < KILLS;
+        Self {
+            ..self.drop_job(),
+            worker: Killed,
+            kills: self.kills + 1,
+        }
+    }
+
+    // The COMMIT of a worker that is gone gets through, or it does not.
+    action commit_late(self, job: Job) -> State {
+        require job in self.unanswered();
+        Self {
+            ..self,
+            rows: self.rows.update(job, Processed),
+        }
+    }
+
+    action roll_back_late(self, job: Job) -> State {
+        require job in self.unanswered();
+        Self {
+            ..self,
+            rows: self.rows.update(job, Waiting),
+        }
+    }
+
+    action start(self) -> State {
+        require !self.alive();
+        Self {
+            ..self,
+            worker: Idle,
+            stopping: false,
+        }
+    }
+
+    // ---- What happens next
+
+    // The loop goes on, and the database answers in the end.
+    action work(self) -> State {
+        any {
+            any job in self.waiting() {
+                self.claim(job)
+            },
+            self.settle(),
+            self.commit(),
+            self.answer(),
+            any job in self.unanswered() {
+                self.roll_back_late(job)
+            },
+        }
+    }
+
+    // What the real workers are driven through.
+    action drive(self) -> State {
+        any {
+            any job in {j for j: Job} {
+                self.enqueue(job)
+            },
+            self.work(),
+            self.fail(),
+            self.polls_fail(),
+            self.lose_connection(),
+            self.lose_answer(),
+            self.stall(),
+            self.stop(),
+            self.grace_ends(),
+            self.kill(),
+            any job in self.unanswered() {
+                self.commit_late(job)
+            },
+            self.start(),
+        }
+    }
+
+    // ---- Rules
+
+    fn no_error_ends_it(self) -> Bool {
+        self.worker != Exited { ok: false }
+    }
+
+    fn waits_after_an_error(self) -> Bool {
+        !self.hurried
+    }
+
+    fn a_locked_row_has_a_claim(self) -> Bool {
+        self.its_job() <= {j for j in self.rows.keys() if self.rows[j] == Taken}
+    }
+
+    fn takes_nothing_after_a_stop(self) -> Bool {
+        !self.late
+    }
+
+    // A stop by itself takes no job away. Only its grace does, or a job that has none.
+    fn a_stop_leaves_the_job(self, next: State) -> Bool {
+        next.stops > self.stops ==> next.rows == self.rows && next.its_job() == self.its_job()
+    }
+
+    // Only a job's own failure counts against its retries.
+    fn counts_only_failures(self, next: State) -> Bool {
+        all job in self.rows.keys() {
+            next.failures[job] != self.failures[job]
+            ==> self.its_job() == {job} && next.rows[job] == Waiting && next.errors == self.errors
+        }
+    }
+
+    fn a_processed_job_stays_so(self, next: State) -> Bool {
+        all job in self.rows.keys() {
+            self.rows[job] == Processed ==> next.rows[job] == Processed
+        }
+    }
+
+    // Whatever the job does: nobody promises that it ends.
+    fn a_stop_ends() -> Temporal {
+        leads_to(fn(s: State) { s.alive() && s.stopping }, fn(s: State) { !s.alive() })
+    }
+
+    fn every_job_is_processed() -> Temporal {
+        all job: Job {
+            leads_to(
+                fn(s: State) {
+                    job in s.rows.keys()
+                },
+                fn(s: State) {
+                    job in s.rows.keys() && s.rows[job] == Processed
+                }
+            )
+        }
+    }
+}
+
+model one_loop {
+    type Job = {a, b};
+    const STOPS = 2;
+    const KILLS = 1;
+    const BAD_POLLS = 1;
+    const ERRORS = 2;
+    const STALLS = 1;
+    const COMMITS_HANG = false;
+    const ENDS_ON_ERROR = false;
+    const WAITS_FOR_ITS_JOB = false;
+    const DIES_OF_A_STOP = false;
+    const WAITS_FOR_A_CLAIM = false;
+    const POLLS_AT_ONCE = false;
+    const REFUSES_EVERYTHING = false;
+    init = State::init;
+    next = State::drive;
+    invariants = [
+        State::no_error_ends_it,
+        State::waits_after_an_error,
+        State::takes_nothing_after_a_stop,
+        State::a_locked_row_has_a_claim,
+    ];
+    step_properties = [
+        State::a_stop_leaves_the_job,
+        State::counts_only_failures,
+        State::a_processed_job_stays_so,
+    ];
+    deadlock = false;
+}
+
+// A stop ends, although no job and no answer from the database is promised to.
+model one_loop_stops {
+    ..one_loop;
+    invariants = [];
+    step_properties = [];
+    properties = [State::a_stop_ends];
+    fairness = [weakly_fair(fn(s: State) { s.grace_ends() })];
+}
+
+// Every job gets done, if the loop goes on, and somebody starts it again.
+model one_loop_gets_everything_done {
+    ..one_loop;
+    invariants = [];
+    step_properties = [];
+    properties = [State::every_job_is_processed];
+    fairness = [
+        weakly_fair(fn(s: State) { s.work() }),
+        weakly_fair(fn(s: State) { s.grace_ends() }),
+        weakly_fair(fn(s: State) { s.start() }),
+    ];
+}
+
+// For real workers that have a bug in what is left out.
+model one_loop_without_errors {
+    ..one_loop;
+    const BAD_POLLS = 0;
+    const ERRORS = 0;
+}
+
+model one_loop_without_stops {
+    ..one_loop;
+    const STOPS = 0;
+}
+
+model one_loop_without_stalls {
+    ..one_loop;
+    const STALLS = 0;
+}
+
+// Short runs of these get as far as a COMMIT whose answer is lost, or that a stop does not wait for.
+model one_loop_with_errors {
+    ..one_loop_without_stalls;
+    const STOPS = 0;
+    const KILLS = 0;
+    const ERRORS = 4;
+}
+
+model one_loop_with_stops {
+    ..one_loop_without_stalls;
+    const STOPS = 6;
+    const KILLS = 0;
+    const BAD_POLLS = 0;
+    const ERRORS = 0;
+}
+
+// Every COMMIT is still on its way when the worker is told to stop, and its grace ends.
+model one_loop_with_hanging_commits {
+    ..one_loop_with_stops;
+    const COMMITS_HANG = true;
+}
+
+// ---- Loops that are wrong, each in one way.
+
+model bug_ends_on_an_error {
+    ..one_loop;
+    const ENDS_ON_ERROR = true;
+    expect = invariant(State::no_error_ends_it);
+}
+
+model bug_waits_for_its_job {
+    ..one_loop_stops;
+    const WAITS_FOR_ITS_JOB = true;
+    expect = property(State::a_stop_ends);
+}
+
+model bug_dies_of_a_stop {
+    ..one_loop;
+    const DIES_OF_A_STOP = true;
+    expect = step_property(State::a_stop_leaves_the_job);
+}
+
+model bug_claims_after_a_stop {
+    ..one_loop;
+    const WAITS_FOR_A_CLAIM = true;
+    expect = invariant(State::takes_nothing_after_a_stop);
+}
+
+model bug_polls_at_once {
+    ..one_loop;
+    const POLLS_AT_ONCE = true;
+    expect = invariant(State::waits_after_an_error);
+}
+
+model bug_refuses_everything {
+    ..one_loop_gets_everything_done;
+    const REFUSES_EVERYTHING = true;
+    expect = property(State::every_job_is_processed);
+}
+
+// ---- The programs that are wrong today, as they are. The driver has to follow them through these.
+
+model ingest_shadow_today {
+    ..one_loop;
+    const ENDS_ON_ERROR = true;
+    const WAITS_FOR_ITS_JOB = true;
+    const DIES_OF_A_STOP = true;
+    invariants = [
+        State::waits_after_an_error,
+        State::takes_nothing_after_a_stop,
+        State::a_locked_row_has_a_claim,
+    ];
+    step_properties = [
+        State::counts_only_failures,
+        State::a_processed_job_stays_so,
+    ];
+}
+
+// Smaller, so that a short run gets to what is wrong.
+model process_torrent_today {
+    ..one_loop;
+    type Job = {a};
+    const STOPS = 1;
+    const KILLS = 0;
+    const BAD_POLLS = 0;
+    const ERRORS = 0;
+    const WAITS_FOR_A_CLAIM = true;
+    expect = invariant(State::takes_nothing_after_a_stop);
+}
+
+// ---- The real workers
+
+// The batch worker does what one loop has to.
+test batch_worker {
+    model = one_loop;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-queue-worker.sh";
+    args = ["batch", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=1"];
+    seeds = 4;
+    steps = 20;
+    strategy = random;
+    disabled_every = 10;
+    // A few short runs do not get to every action. Those of all its tests together do.
+    coverage = partial;
+}
+
+test batch_worker_with_errors {
+    ..batch_worker;
+    model = one_loop_with_errors;
+    args = ["batch", "stops=0", "kills=0", "polls=1", "errors=4", "stalls=0"];
+    strategy = coverage;
+    seeds = 2;
+}
+
+test batch_worker_with_stops {
+    ..batch_worker;
+    model = one_loop_with_stops;
+    args = ["batch", "stops=6", "kills=0", "polls=0", "errors=0", "stalls=0"];
+    strategy = coverage;
+    seeds = 4;
+}
+
+// The COMMIT of a job that it dropped gets through later, or it does not.
+test batch_worker_with_hanging_commits {
+    ..batch_worker_with_stops;
+    model = one_loop_with_hanging_commits;
+    args = ["batch", "stops=6", "kills=0", "polls=0", "errors=0", "stalls=0", "commits-hang"];
+    seeds = 1;
+    // Long enough for one of each.
+    steps = 28;
+}
+
+// With a grace of an hour it goes on with its job after a stop, as it did before #53:
+test bug_batch_waits_for_its_job {
+    ..batch_worker_with_stops;
+    args = ["batch", "stops=6", "kills=0", "polls=0", "errors=0", "stalls=0", "waits-for-its-job"];
+    // It stops at the first.
+    seeds = 30;
+    shrink = false;
+    expect = refused_enabled;
+}
+
+// A supervisor that ends it at an error and starts it again makes it poll without a pause:
+test bug_batch_is_restarted_at_once {
+    ..batch_worker_with_errors;
+    args = ["batch", "stops=0", "kills=0", "polls=1", "errors=4", "stalls=0", "restarted-at-once"];
+    shrink = false;
+    expect = diverges;
+}
+
+test ingest_shadow_today {
+    ..batch_worker;
+    model = ingest_shadow_today;
+    args = ["ingest-shadow", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=1"];
+}
+
+// That is not what one loop has to do. It ends on an error:
+test known_bug_ingest_shadow_ends_on_an_error {
+    ..ingest_shadow_today;
+    model = one_loop_without_stops;
+    args = ["ingest-shadow", "stops=0", "kills=1", "polls=1", "errors=2", "stalls=1"];
+    strategy = coverage;
+    shrink = false;
+    expect = diverges;
+}
+
+// And it dies of a stop:
+test known_bug_ingest_shadow_dies_of_a_stop {
+    ..known_bug_ingest_shadow_ends_on_an_error;
+    model = one_loop_without_errors;
+    args = ["ingest-shadow", "stops=2", "kills=1", "polls=0", "errors=0", "stalls=1"];
+    strategy = coverage;
+}
+
+// The process_torrent worker already does all that one loop has to, unless a stop meets a claim. The
+// driver stops it between two claims.
+test process_torrent_worker {
+    ..batch_worker;
+    model = one_loop_without_stalls;
+    args = ["process-torrent", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=0"];
+}
+
+test process_torrent_worker_with_errors {
+    ..process_torrent_worker;
+    model = one_loop_with_errors;
+    args = ["process-torrent", "stops=0", "kills=0", "polls=1", "errors=4", "stalls=0"];
+    strategy = coverage;
+}
+
+test process_torrent_worker_with_stops {
+    ..process_torrent_worker;
+    model = one_loop_with_stops;
+    args = ["process-torrent", "stops=6", "kills=0", "polls=0", "errors=0", "stalls=0"];
+    strategy = coverage;
+}
+
+// Then it takes a job after the stop:
+test known_bug_process_torrent_claims_after_a_stop {
+    ..batch_worker;
+    model = process_torrent_today;
+    args = ["process-torrent", "stops=1", "kills=0", "polls=0", "errors=0", "stalls=1"];
+    seeds = 30;
+    shrink = false;
+    expect = invariant(State::takes_nothing_after_a_stop);
+}
+
+// The jobs are of a kind that this worker leaves to Go:
+test bug_process_torrent_refuses_everything {
+    ..process_torrent_worker;
+    args = [
+        "process-torrent",
+        "stops=2",
+        "kills=1",
+        "polls=1",
+        "errors=2",
+        "stalls=0",
+        "refuses-everything"
+    ];
+    shrink = false;
+    expect = refused_enabled;
+}

@@ -28,8 +28,8 @@ use crate::backoff::calculate_backoff;
 use crate::pg::{panic_message, parse_status, to_u32, ConsumeOutcome, DequeuedJob};
 use crate::producer_pg::insert_job_idempotent_with_executor;
 use crate::{
-    ActiveJobInsertReceipt, ProcessTorrentAdmission, QueueJob, QueueJobStatus, QueuePgError,
-    PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
+    ActiveJobInsertReceipt, AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueJob,
+    QueueJobStatus, QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
 };
 
 pub(crate) const DEADLINE_ERROR: &str = "the job did not complete before its deadline";
@@ -98,7 +98,7 @@ const SETTLE_PROCESS_TORRENT_BATCH: SettleSql = SettleSql {
 
 /// Which job a consumer takes next.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Claim<'a> {
+pub enum Claim<'a> {
     /// The next due job of this queue.
     Next(&'a str),
     /// The next due `process_torrent` job that `admission` takes and that is
@@ -110,6 +110,15 @@ pub(crate) enum Claim<'a> {
 }
 
 impl<'a> Claim<'a> {
+    /// The queue that the job comes from.
+    #[must_use]
+    pub const fn queue(&self) -> &'a str {
+        match self {
+            Self::Next(queue) => queue,
+            Self::ProcessTorrent { .. } => PROCESS_TORRENT,
+        }
+    }
+
     /// The claim statement, and the statements that settle what it claims.
     /// Every difference between the queues is in this function.
     fn statements(self) -> (Query<'a, Postgres, PgArguments>, &'static SettleSql) {
@@ -201,6 +210,36 @@ impl Claimed {
                 settle,
             },
         }))
+    }
+
+    pub(crate) const fn job(&self) -> &DequeuedJob {
+        &self.ran.job
+    }
+
+    /// Run `handler` on the job, and do with the job what it decided.
+    pub(crate) async fn work<H, Fut>(
+        self,
+        handler: H,
+    ) -> Result<AdmittedConsumeOutcome, QueuePgError>
+    where
+        H: FnOnce(DequeuedJob) -> Fut,
+        Fut: Future<Output = JobVerdict>,
+    {
+        let (ran, verdict) = self.run(handler, JobVerdict::Fail).await;
+        let end = match verdict {
+            JobVerdict::Complete => End::Processed,
+            JobVerdict::Fail(error) => End::Failed(error),
+            JobVerdict::FailNow(error) => End::FailedForGood(error),
+            JobVerdict::Split(jobs) => {
+                let (job, children) = ran.split(&jobs).await?;
+                return Ok(AdmittedConsumeOutcome::Split { job, children });
+            }
+            JobVerdict::Abstain(reason) => {
+                let job = ran.release().await?;
+                return Ok(AdmittedConsumeOutcome::Abstained { job, reason });
+            }
+        };
+        ran.settle(end).await.map(AdmittedConsumeOutcome::Settled)
     }
 
     /// Run `handler` on the job, and return what it decided.

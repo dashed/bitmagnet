@@ -12,12 +12,13 @@ use std::time::Duration;
 
 use bitmagnet_db::NEWEST_MIGRATION;
 use bitmagnet_queue::pg::MirrorBootstrap;
+use bitmagnet_queue::worker::{work, Event, Flush, Pace, QueueWork, Stopped, WorkerCounts};
 use bitmagnet_queue::{
-    fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome,
-    Consumer, ConsumerConfig, JobVerdict, MirrorConfig, MirrorIneligibleReason, PreparedQueueJob,
-    ProcessTorrentAdmission, ProtocolId, QueueJobOptions, QueueJobStatus, QueuePgError, QueueStore,
-    ShadowJobEnvelopeV1, PROCESS_TORRENT, PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
-    SHADOW_JOB_ENVELOPE_VERSION,
+    fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim,
+    ConsumeOutcome, Consumer, ConsumerConfig, DequeuedJob, JobVerdict, MirrorConfig,
+    MirrorIneligibleReason, PreparedQueueJob, ProcessTorrentAdmission, ProtocolId, QueueJobOptions,
+    QueueJobStatus, QueuePgError, QueueStore, ShadowJobEnvelopeV1, PROCESS_TORRENT,
+    PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW, SHADOW_JOB_ENVELOPE_VERSION,
 };
 use chrono::Utc;
 use prometheus::Encoder as _;
@@ -3181,4 +3182,330 @@ async fn a_sole_worker_takes_a_job_at_every_priority() {
             assert_eq!(waiting, left, "{admission:?}, {status}");
         }
     }
+}
+
+/// What the loop did, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Did {
+    Claimed(String),
+    Ended(String),
+    Flushed(Flush),
+}
+
+/// A queue whose handler is `handle`, and which writes down what the loop does.
+struct Recorded<H> {
+    handle: H,
+    did: std::sync::Mutex<Vec<Did>>,
+}
+
+impl<H> Recorded<H> {
+    fn new(handle: H) -> Self {
+        Self {
+            handle,
+            did: std::sync::Mutex::default(),
+        }
+    }
+
+    fn did(&self) -> Vec<Did> {
+        self.did.lock().unwrap().clone()
+    }
+
+    fn note(&self, did: Did) {
+        self.did.lock().unwrap().push(did);
+    }
+}
+
+impl<H, Fut> QueueWork for Recorded<H>
+where
+    H: Fn(DequeuedJob) -> Fut + Sync,
+    Fut: std::future::Future<Output = JobVerdict> + Send,
+{
+    type FlushError = std::convert::Infallible;
+
+    fn claim(&self) -> Claim<'_> {
+        Claim::Next(LOOP_QUEUE)
+    }
+
+    fn handle(&self, job: DequeuedJob) -> impl std::future::Future<Output = JobVerdict> + Send {
+        (self.handle)(job)
+    }
+
+    async fn flush(&self, when: Flush) -> Result<(), Self::FlushError> {
+        self.note(Did::Flushed(when));
+        Ok(())
+    }
+
+    fn seen(&self, event: Event<'_, Self::FlushError>) {
+        match event {
+            Event::Claimed(job) => self.note(Did::Claimed(job.id.clone())),
+            Event::Polled(Ok(
+                AdmittedConsumeOutcome::Settled(
+                    ConsumeOutcome::Processed { job }
+                    | ConsumeOutcome::RetryScheduled { job, .. }
+                    | ConsumeOutcome::Failed { job, .. },
+                )
+                | AdmittedConsumeOutcome::Abstained { job, .. },
+            )) => self.note(Did::Ended(job.id.clone())),
+            _ => {}
+        }
+    }
+}
+
+const LOOP_QUEUE: &str = "worker_loop_test";
+
+/// Long pauses, so that a test sees at most one.
+const LOOP_PACE: Pace = Pace {
+    check_interval: Duration::from_secs(60),
+    check_jitter: Duration::ZERO,
+    job_timeout: Duration::from_secs(30),
+    stop_grace: Duration::from_secs(30),
+    flush_every: None,
+    flush_timeout: Duration::from_secs(5),
+};
+
+/// Runs the loop until `stop`, and returns how often it dropped a job too.
+async fn run_loop<H, Fut>(
+    pool: &PgPool,
+    queue: &Recorded<H>,
+    pace: &Pace,
+    stop: impl std::future::Future<Output = ()>,
+) -> (Stopped<std::convert::Infallible>, String)
+where
+    H: Fn(DequeuedJob) -> Fut + Sync,
+    Fut: std::future::Future<Output = JobVerdict> + Send,
+{
+    let registry = prometheus::Registry::new();
+    let counts = WorkerCounts::register(&registry, LOOP_QUEUE).unwrap();
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(60),
+        work(pool, queue, pace, &counts, stop),
+    )
+    .await
+    .expect("a stop ends the loop");
+    let mut text = String::new();
+    prometheus::TextEncoder::new()
+        .encode_utf8(&registry.gather(), &mut text)
+        .unwrap();
+    (stopped, text)
+}
+
+async fn seed_loop_jobs(pool: &PgPool, ids: &[&str]) {
+    reset(pool).await;
+    for (priority, id) in (0..).zip(ids) {
+        seed(pool, id, LOOP_QUEUE, "pending", priority, -1, 0, 2, "{}").await;
+    }
+}
+
+/// A job's status and retries, and whether nobody has it locked.
+async fn job_row(pool: &PgPool, id: &str) -> (String, i32, bool) {
+    let row = sqlx::query("SELECT status::text AS status, retries FROM queue_jobs WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let free = sqlx::query("SELECT 1 FROM queue_jobs WHERE id = $1 FOR UPDATE SKIP LOCKED")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .is_some();
+    (row.get("status"), row.get("retries"), free)
+}
+
+fn claimed(id: &str) -> Did {
+    Did::Claimed(id.to_owned())
+}
+
+fn ended(id: &str) -> Did {
+    Did::Ended(id.to_owned())
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_worker_that_is_told_to_stop_before_it_polls_takes_no_job() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["first"]).await;
+    let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+    let (stopped, _) = run_loop(&pool, &queue, &LOOP_PACE, std::future::ready(())).await;
+    assert_eq!(stopped.dropped, None);
+    assert_eq!(queue.did(), [Did::Flushed(Flush::Last)]);
+    assert_eq!(
+        job_row(&pool, "first").await,
+        ("pending".to_owned(), 0, true)
+    );
+}
+
+/// The job that runs at a stop ends, and the next one is left alone.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_stop_lets_the_job_end_and_takes_no_other() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["first", "second"]).await;
+    let (started, go_on) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+    let queue = Recorded::new(|_| async {
+        started.notify_one();
+        go_on.notified().await;
+        JobVerdict::Complete
+    });
+    let (stopped, metrics) = run_loop(&pool, &queue, &LOOP_PACE, async {
+        started.notified().await;
+        // The job ends only after the stop.
+        go_on.notify_one();
+    })
+    .await;
+    assert_eq!(stopped.dropped, None);
+    assert_eq!(
+        queue.did(),
+        [claimed("first"), ended("first"), Did::Flushed(Flush::Last)]
+    );
+    assert_eq!(job_row(&pool, "first").await.0, "processed");
+    assert_eq!(job_row(&pool, "second").await.0, "pending");
+    assert!(
+        metrics.contains("bitmagnet_queue_worker_dropped_jobs_total{queue=\"worker_loop_test\"} 0")
+    );
+}
+
+/// A job that does not end in time goes back to the queue as it was.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_job_that_outlives_the_grace_of_a_stop_is_dropped() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["first", "second"]).await;
+    let started = tokio::sync::Notify::new();
+    let queue = Recorded::new(|_| async {
+        started.notify_one();
+        std::future::pending().await
+    });
+    let pace = Pace {
+        stop_grace: Duration::from_millis(200),
+        ..LOOP_PACE
+    };
+    let (stopped, metrics) = run_loop(&pool, &queue, &pace, started.notified()).await;
+    assert_eq!(stopped.dropped.as_deref(), Some("first"));
+    assert!(stopped.flushed.is_ok());
+    assert_eq!(queue.did(), [claimed("first"), Did::Flushed(Flush::Last)]);
+    assert!(
+        metrics.contains("bitmagnet_queue_worker_dropped_jobs_total{queue=\"worker_loop_test\"} 1")
+    );
+    // The rollback is on its way when the loop returns.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !job_row(&pool, "first").await.2 {
+        assert!(tokio::time::Instant::now() < deadline, "the row is locked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        job_row(&pool, "first").await,
+        ("pending".to_owned(), 0, true)
+    );
+}
+
+/// What a job committed before its timeout stays, and the job is tried again.
+/// The strict producer then finds what is there already.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_job_that_takes_too_long_is_tried_again_and_its_children_stay() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["first"]).await;
+    let store = QueueStore::new(pool.clone());
+    let child = || {
+        let child = new_queue_job(
+            "producer_contract",
+            &serde_json::json!({"child": "timeout-survivor"}),
+            QueueJobOptions::default(),
+        )
+        .unwrap();
+        PreparedQueueJob::materialize_at(child, Utc::now()).unwrap()
+    };
+    let committed = tokio::sync::Notify::new();
+    let queue = Recorded::new(|_| async {
+        store.insert_jobs_strict(&[child()]).await.unwrap();
+        committed.notify_one();
+        std::future::pending().await
+    });
+    let pace = Pace {
+        job_timeout: Duration::from_secs(2),
+        ..LOOP_PACE
+    };
+    let (stopped, _) = run_loop(&pool, &queue, &pace, committed.notified()).await;
+    assert_eq!(stopped.dropped, None);
+    assert_eq!(job_row(&pool, "first").await, ("retry".to_owned(), 0, true));
+    let error: String = sqlx::query_scalar("SELECT error FROM queue_jobs WHERE id = 'first'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(error, "job exceeded its 2s timeout");
+    assert_queue_database_code(
+        store.insert_jobs_strict(&[child()]).await.unwrap_err(),
+        "23505",
+    );
+}
+
+/// The queue does not say that it remembers what it refused, so the loop waits
+/// before it would take the same job again.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_refused_job_that_is_not_remembered_is_not_taken_again_at_once() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["first"]).await;
+    let queue = Recorded::new(|_| std::future::ready(JobVerdict::Abstain("not mine".to_owned())));
+    let (_, _) = run_loop(
+        &pool,
+        &queue,
+        &LOOP_PACE,
+        tokio::time::sleep(Duration::from_millis(700)),
+    )
+    .await;
+    assert_eq!(
+        queue.did(),
+        [claimed("first"), ended("first"), Did::Flushed(Flush::Last)]
+    );
+    assert_eq!(
+        job_row(&pool, "first").await,
+        ("pending".to_owned(), 0, true)
+    );
+}
+
+/// A flush that falls due during a job waits for its end, and then runs before
+/// the next claim.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_flush_never_runs_beside_a_job() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["first", "second"]).await;
+    let queue = Recorded::new(|_| async {
+        // Several periods.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        JobVerdict::Complete
+    });
+    let pace = Pace {
+        flush_every: Some(Duration::from_millis(50)),
+        ..LOOP_PACE
+    };
+    let (_, _) = run_loop(&pool, &queue, &pace, async {
+        while queue.did().len() < 6 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let did = queue.did();
+    // The first claim can take longer than a period.
+    let from = did.iter().position(|did| *did == claimed("first")).unwrap();
+    let timed = Did::Flushed(Flush::Timed);
+    assert_eq!(
+        did[from..from + 5],
+        [
+            claimed("first"),
+            ended("first"),
+            timed.clone(),
+            claimed("second"),
+            ended("second"),
+        ]
+    );
+    assert_eq!(did.last(), Some(&Did::Flushed(Flush::Last)));
+    assert_eq!(
+        did.iter()
+            .filter(|did| **did == Did::Flushed(Flush::Last))
+            .count(),
+        1
+    );
 }
