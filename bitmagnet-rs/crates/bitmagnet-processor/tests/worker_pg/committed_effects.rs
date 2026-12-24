@@ -132,10 +132,31 @@ impl Stage {
 }
 
 async fn remove_fault(pool: &PgPool) {
-    sqlx::raw_sql("DROP FUNCTION IF EXISTS fault() CASCADE")
-        .execute(pool)
-        .await
-        .expect("remove the fault");
+    sqlx::raw_sql(
+        "DROP FUNCTION IF EXISTS fault() CASCADE; DROP FUNCTION IF EXISTS in_turn() CASCADE",
+    )
+    .execute(pool)
+    .await
+    .expect("remove the fault");
+}
+
+/// A split makes all its children due at the same moment, so the queue may give them out in any
+/// order. With this they come in the order of [`split_stage`], and a run always has the same lines.
+async fn give_out_in_turn(pool: &PgPool) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION in_turn() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           NEW.run_after := NEW.run_after + interval '1 microsecond' * coalesce(array_position( \
+             ARRAY['[\"{HASH_LOCAL}\"]', '[\"{HASH_UNKNOWN}\"]', '[\"{HASH_FOUND}\"]'], \
+             (NEW.payload->'InfoHashes')::text), 0); \
+           RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER in_turn BEFORE INSERT ON queue_jobs \
+         FOR EACH ROW EXECUTE FUNCTION in_turn();"
+    )))
+    .execute(pool)
+    .await
+    .expect("give out one child after the other");
 }
 
 /// The parent of a split names several torrents, and no other job here does.
@@ -146,6 +167,7 @@ const IS_PARENT: &str = "jsonb_array_length(NEW.payload->'InfoHashes') > 1";
 async fn split_stage(run: &str) -> Stage {
     let pool = connect().await;
     remove_fault(&pool).await;
+    give_out_in_turn(&pool).await;
     seed_tmdb_fixture(&pool).await;
     seed_too_many_sources(&pool).await;
     Stage::set(
@@ -192,7 +214,8 @@ fn row(text: Option<&String>) -> Value {
     serde_json::from_str(text.expect("a row")).expect("a row")
 }
 
-/// `commit`'s inserts into `queue_jobs`, without what differs from run to run.
+/// `commit`'s inserts into `queue_jobs`, without what differs from run to run. They are in the order
+/// of their fingerprints, as a split adds them.
 fn added_jobs(commit: &Commit) -> Vec<Value> {
     let added = commit
         .writes
@@ -270,10 +293,9 @@ async fn a_split_that_succeeds() -> Run {
         after[column] = before[column].clone();
     }
     assert_eq!(after, before);
-    assert_eq!(
-        added_jobs(split),
-        [HASH_LOCAL, HASH_UNKNOWN, HASH_FOUND].map(child_row)
-    );
+    let mut children = [HASH_LOCAL, HASH_UNKNOWN, HASH_FOUND];
+    children.sort_by_key(|hash| child_row(hash)["fingerprint"].to_string());
+    assert_eq!(added_jobs(split), children.map(child_row));
     // Each row keeps its identity to the end.
     let label = |hashes: &[&str]| {
         hashes
@@ -288,10 +310,10 @@ async fn a_split_that_succeeds() -> Run {
             .map(|job| job.torrents.clone())
             .collect::<Vec<BTreeSet<_>>>(),
         [
-            label(&[HASH_LOCAL, HASH_UNKNOWN, HASH_FOUND]),
-            label(&[HASH_LOCAL]),
-            label(&[HASH_UNKNOWN]),
-            label(&[HASH_FOUND]),
+            label(&children),
+            label(&children[..1]),
+            label(&children[1..2]),
+            label(&children[2..]),
         ]
     );
     assert_eq!(
@@ -511,8 +533,8 @@ async fn a_stop_during_a_split_leaves_all_of_it_or_nothing() {
         // The loop does not say what became of the job.
         let look = stage.recorder.polled(Reply::Failed).await;
         let look = look.expect("record the stopped worker");
-        // Undone are the mark on the job and the first insert.
-        let (commits, undone) = if expected == whole { (1, 0) } else { (0, 2) };
+        // Undone are the settle, and the three inserts of one statement.
+        let (commits, undone) = if expected == whole { (1, 0) } else { (0, 4) };
         assert_eq!(
             (look.commits.len(), look.undone),
             (commits, Some(undone)),
@@ -641,9 +663,15 @@ async fn a_worker_that_loses_or_misplaces_something_is_refused() {
         ),
         (
             "commits-missing-child",
-            ["BEFORE INSERT", "queue_jobs", &of_found, "RETURN NULL;"],
+            [
+                "AFTER INSERT",
+                "queue_jobs",
+                &of_found,
+                "DELETE FROM queue_jobs WHERE id = NEW.id;",
+            ],
             3,
-            "split_or_fail",
+            // The recorder names no step for a commit that adds a row and takes it away.
+            "?",
             Reason::fields(["active", "rows"]),
         ),
         (
