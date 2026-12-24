@@ -82,10 +82,12 @@ Per category (`torznab.Category*`):
 - **Audio/Audiobook (3030)** → `ContentTypeIn([Audiobook])`
 - **Audio (3000)** → `ContentTypeIn([Music])`
 - **Books/Comics (7030)** → `ContentTypeIn([Comic])`
-- **Books (7000)** → `ContentTypeIn([Ebook, Comic, Audiobook])` — **quirk:** this
-  case appends to the *top-level AND* (`options`), NOT to the OR group, unlike
-  every other category. Lane T must place a bare 7000 in the AND bucket, a 7030
-  in the OR bucket.
+- **Books (7000)** → `ContentTypeIn([Ebook, Comic, Audiobook])`, in the OR
+  group like every other category. (It used to be a condition of its own next to
+  the group, in Go too, so films and books together found neither.)
+- **Other (8000)** → `IsNull(ContentType)`
+- A category that Torznab doesn't offer stands for its main category or for
+  nothing. Lane T decides that; see §4 of its `MIRROR-SPEC.md`.
 
 Category-id → content-type/resolution knowledge is **Torznab-domain and lives in
 Lane T**; this crate only sees the resulting `ContentTypeIn`/`VideoResolutionIn`/
