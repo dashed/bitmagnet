@@ -1133,6 +1133,7 @@ dependencies = [
  "bitmagnet-torznab",
  "ephyra",
  "futures",
+ "prometheus",
  "serde",
  "serde_json",
  "sqlx",
@@ -1236,6 +1237,7 @@ name = "bitmagnet-queue"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitmagnet-db",
  "chrono",
  "ephyra",
  "fastrand",

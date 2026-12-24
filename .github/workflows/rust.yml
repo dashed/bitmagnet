@@ -40,6 +40,7 @@ on:
       - "testdata/parity/searchquery/**"
       - "testdata/parity/torznab/**"
       - "testdata/parity/migrations.golden"
+      - "testdata/roles/**"
       - "Makefile"
       - ".github/workflows/rust.yml"
   pull_request:
@@ -71,6 +72,7 @@ on:
       - "testdata/parity/searchquery/**"
       - "testdata/parity/torznab/**"
       - "testdata/parity/migrations.golden"
+      - "testdata/roles/**"
       - "Makefile"
       - ".github/workflows/rust.yml"
 
@@ -1137,6 +1139,7 @@ jobs:
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
+          cargo test -p bitmagnet-processor --test batch_cleanup_pg -- --ignored
           cargo test --no-fail-fast -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded -- --include-ignored --test-threads=1
           exit "${failed:-0}"
       - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
@@ -1147,6 +1150,13 @@ jobs:
           (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest)
           BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
             cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
+      # Go's cleaner and the Rust worker's sweep the same generated jobs.
+      - name: Compare the cleanup of finished jobs with Go
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          (cd .. && go test -tags integration -c -o "$RUNNER_TEMP/cleanuporacle" ./internal/queue/server)
+          BITMAGNET_CLEANUP_ORACLE="$RUNNER_TEMP/cleanuporacle" \
+            cargo test -p bitmagnet-live-parity --test cleanup_parity -- --ignored --nocapture
       - name: Send generated requests to the Torznab feeds of Go and Rust, and compare the answers
         env:
           CGO_ENABLED: "0"
