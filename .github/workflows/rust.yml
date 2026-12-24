@@ -378,8 +378,6 @@ jobs:
           file: bitmagnet-rs/docker/Dockerfile.search
           push: false
           tags: bitmagnet-search:ci
-          cache-from: type=gha,scope=search
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=search' || '' }}
 
   docker-filesearch:
     name: docker build (filesearch sidecar)
@@ -463,8 +461,6 @@ jobs:
           build-args: |
             REVISION=${{ steps.source.outputs.commit }}
             SOURCE_TREE=${{ steps.source.outputs.tree }}
-          cache-from: type=gha,scope=graphql
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=graphql' || '' }}
       - name: Verify image contract and executable smoke
         working-directory: ${{ github.workspace }}
         env:
@@ -755,8 +751,6 @@ jobs:
           build-args: |
             REVISION=${{ steps.source.outputs.commit }}
             SOURCE_TREE=${{ steps.source.outputs.tree }}
-          cache-from: type=gha,scope=process-torrent-batch
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=process-torrent-batch' || '' }}
       - name: Verify image contract and executable smoke
         working-directory: ${{ github.workspace }}
         env:
@@ -811,8 +805,6 @@ jobs:
           build-args: |
             REVISION=${{ steps.source.outputs.commit }}
             SOURCE_TREE=${{ steps.source.outputs.tree }}
-          cache-from: type=gha,scope=process-torrent-worker
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=process-torrent-worker' || '' }}
       - name: Verify image contract and executable smoke
         working-directory: ${{ github.workspace }}
         env:
@@ -867,8 +859,6 @@ jobs:
           build-args: |
             REVISION=${{ steps.source.outputs.commit }}
             SOURCE_TREE=${{ steps.source.outputs.tree }}
-          cache-from: type=gha,scope=dht-observe
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=dht-observe' || '' }}
       - name: Verify image contract and executable lifecycle
         working-directory: ${{ github.workspace }}
         env:
@@ -949,8 +939,6 @@ jobs:
           build-args: |
             REVISION=${{ steps.source.outputs.commit }}
             SOURCE_TREE=${{ steps.source.outputs.tree }}
-          cache-from: type=gha,scope=writeset-replay
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=writeset-replay' || '' }}
       - name: Run exact Go and Rust tape parity gate
         working-directory: ${{ github.workspace }}
         run: |
