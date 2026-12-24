@@ -423,7 +423,8 @@ impl Layout {
         let found = self.manifest()?;
         let mut segments = segments_of(found.as_ref()).to_vec();
         let same = segments.iter_mut().find(|other| *other == segment);
-        same.context("another command has replaced this segment")?.tier = next_tier(segment)?;
+        let same = same.context("another command has replaced this segment")?;
+        same.tier = next_tier(segment)?;
         let found = found.context("no manifest")?;
         self.write_manifest(Some(&found), found.base.clone(), segments)
     }
@@ -804,7 +805,10 @@ mod tests {
             let (sealed, compacted) = std::thread::scope(|scope| {
                 let seals = [(); 3].map(|()| scope.spawn(seal));
                 let compact = scope.spawn(compact);
-                (seals.map(|seal| seal.join().unwrap()), compact.join().unwrap())
+                (
+                    seals.map(|seal| seal.join().unwrap()),
+                    compact.join().unwrap(),
+                )
             });
             assert_eq!(sealed.iter().filter(|is_ok| **is_ok).count(), 1);
             assert!(compacted);

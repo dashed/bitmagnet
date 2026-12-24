@@ -102,7 +102,9 @@ pub(crate) fn manifest(root: &Path) -> Result<Option<Manifest>> {
     ensure!(has_base, "the manifest names no base");
     // The version of the program before this one refuses to fold otherwise.
     ensure!(
-        found.segments.is_sorted_by_key(|segment| Reverse(segment.tier)),
+        found
+            .segments
+            .is_sorted_by_key(|segment| Reverse(segment.tier)),
         "a newer segment has a higher tier: {text}"
     );
     Ok(Some(found))

@@ -297,7 +297,10 @@ mod tests {
     #[test]
     fn a_setting_that_the_process_can_bear_is_taken_as_it_is() {
         let machine = 64 * GIB;
-        assert_eq!(limits(machine, Some("8GB"), Some("8")), (8_000_000_000, 8, 0));
+        assert_eq!(
+            limits(machine, Some("8GB"), Some("8")),
+            (8_000_000_000, 8, 0)
+        );
         assert_eq!(limits(machine, Some("8GB"), None), (8_000_000_000, 4, 0));
         assert_eq!(limits(machine, None, Some("1")), (32 * GIB, 1, 0));
         assert_eq!(limits(machine, Some("100MB"), None), (100_000_000, 1, 0));
@@ -308,7 +311,10 @@ mod tests {
         assert_eq!(limits(4 * GIB, Some("8GB"), None), (2 * GIB, 2, 1));
         assert_eq!(limits(4 * GIB, Some("8GB"), Some("8")), (2 * GIB, 2, 2));
         // One of the two can be too much for the other.
-        assert_eq!(limits(8 * GIB, Some("2GB"), Some("4")), (2_000_000_000, 2, 1));
+        assert_eq!(
+            limits(8 * GIB, Some("2GB"), Some("4")),
+            (2_000_000_000, 2, 1)
+        );
         let lowered = Limits::of(4 * GIB, 4, Some("8GB"), Some("8")).unwrap();
         assert_eq!(
             lowered.lowered,

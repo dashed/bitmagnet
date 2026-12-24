@@ -175,14 +175,18 @@ impl Run<'_> {
     async fn run(&mut self, job: &[&str], after: usize, trouble: Trouble) -> Result<()> {
         let before = tree::manifest(self.world.root())?;
         let (program, mut stop) = self.start(job)?;
-        let after = if trouble == Trouble::None {
+        let mut left = if trouble == Trouble::None {
             usize::MAX
         } else {
             after
         };
-        for _ in 0..after {
+        loop {
             match stop {
-                Stop::At(_) => stop = program.run()?,
+                Stop::At(_) if left == 0 => break,
+                Stop::At(_) => {
+                    left -= 1;
+                    stop = program.run()?;
+                }
                 Stop::Locked => bail!("nobody else has a lock"),
                 Stop::Ended(status) => {
                     ensure!(status.success(), "{job:?} ended with {status}");

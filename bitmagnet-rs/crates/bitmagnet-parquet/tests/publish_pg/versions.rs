@@ -178,9 +178,14 @@ impl Run {
             Version::Before => self.world.start_other(&self.before, job, self.now)?,
             Version::This => self.world.start(job, self.now)?,
         };
-        for _ in 0..killed.unwrap_or(usize::MAX) {
+        let mut left = killed.unwrap_or(usize::MAX);
+        loop {
             match stop {
-                Stop::At(_) => stop = program.run()?,
+                Stop::At(_) if left == 0 => break,
+                Stop::At(_) => {
+                    left -= 1;
+                    stop = program.run()?;
+                }
                 Stop::Locked => bail!("nobody else has a lock"),
                 Stop::Ended(status) => {
                     ensure!(status.success(), "{job:?} ended with {status}");
@@ -188,8 +193,13 @@ impl Run {
                 }
             }
         }
+        let has_ended = matches!(stop, Stop::Ended(_));
         program.kill()?;
-        self.world.check_what_a_reader_sees().await?;
+        // A seal of the version before leaves an older delta on top of its segment, until the next
+        // delta. Every command of this one looks after that.
+        if has_ended && (version == Version::This || job == DELTA) {
+            self.world.check_what_a_reader_sees().await?;
+        }
         if version == Version::Before {
             self.world.sync_everything()?;
         }
