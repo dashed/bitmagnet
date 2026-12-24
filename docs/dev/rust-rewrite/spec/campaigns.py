@@ -22,7 +22,7 @@ There, `drivers` leaves out what the list gives to another job.
 
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
 has no line, ran twice or gave no verdict. `start` does so if a tool is missing that the job needs.
-SPOCK, EVERYSTATE, LAKE and CARGO name the binaries.
+SPOCK, EVERYSTATE and LAKE name the binaries.
 """
 
 import json
@@ -46,7 +46,6 @@ WORKSPACE = SPEC.parents[3] / "bitmagnet-rs"
 LEAN = SPEC.parents[3] / "bitmagnet-lean"
 PROOFS = SPEC.parents[3] / "bitmagnet-proofs"
 LAKE = os.environ.get("LAKE", "lake")
-CARGO = os.environ.get("CARGO", "cargo")
 # `spock prove` starts it by this name.
 SOLVER = "z3"
 # What the lines of each kind need. A driver reads with jq which binary Cargo has built.
@@ -501,7 +500,7 @@ def kani(crates, *options):
         report = Path(scratch) / "kani.json"
         # It exits with 1 if a proof fails, and then the report says which one. The limits are for each
         # harness: without them, one that needs all memory ends the machine, and nothing says which.
-        subprocess.run([CARGO, "kani", *(option for crate in crates for option in ("--package", crate)),
+        subprocess.run(["cargo", "kani", *(option for crate in crates for option in ("--package", crate)),
                         "--output-format", "terse", "--jobs", os.environ.get("KANI_JOBS", "2"),
                         "-Z", "unstable-options", "--harness-timeout", "4m",
                         "-Z", "export-json", "--export-json", report, *options], cwd=WORKSPACE,
