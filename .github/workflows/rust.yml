@@ -1628,9 +1628,9 @@ jobs:
             --ignored --exact real_pg_router_matches_go_goldens_without_mutation \
             a_torrent_is_in_one_of_the_categories_that_are_asked_for \
             --test-threads=1
-      # It fails if one of them did.
+      # It fails if one of them did, and runs even if a step before it failed.
       - name: Wait for the steps in the background
-        wait-all: true
+        wait-all:
       - name: Check the worker's recorded runs against the Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
