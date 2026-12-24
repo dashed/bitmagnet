@@ -1315,18 +1315,12 @@ async fn database_errors_are_counted_and_the_worker_keeps_polling() {
     let store = QueueStore::new(pool.clone());
     let id = enqueue(&store, &supported_params(&[HASH_A])).await;
 
-    // A worker pool the test can exhaust: while it holds both connections,
-    // every poll fails with PoolTimedOut, as when PostgreSQL is unreachable.
+    // Until the pool gets the database's right name, PostgreSQL refuses every
+    // connection, so every poll fails, however fast or slow the server is.
+    let options = pool.connect_options();
     let worker_pool = PgPoolOptions::new()
         .max_connections(2)
-        .acquire_timeout(Duration::from_millis(100))
-        .connect(&std::env::var(TEST_DATABASE_URL).unwrap())
-        .await
-        .expect("connect worker pool");
-    let held = (
-        worker_pool.acquire().await.unwrap(),
-        worker_pool.acquire().await.unwrap(),
-    );
+        .connect_lazy_with((*options).clone().database("no_such_database"));
     let registry = prometheus::Registry::new();
     let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
     let worker = worker(&worker_pool, fast_config()).with_metrics(metrics.clone());
@@ -1336,7 +1330,7 @@ async fn database_errors_are_counted_and_the_worker_keeps_polling() {
             metrics.with_label_values(&["error", ""]).get() >= 2
         })
         .await;
-        drop(held);
+        worker_pool.set_connect_options((*options).clone());
         eventually("the job to be processed", || {
             metrics.with_label_values(&["processed", ""]).get() == 1
         })
@@ -1636,14 +1630,10 @@ async fn progress_metrics_time_each_claimed_job_and_stamp_every_poll() {
     }
 }
 
-/// A pool whose acquire timeout, the claim's own liveness bound, is short.
-async fn short_acquire_pool() -> PgPool {
-    PgPoolOptions::new()
-        .max_connections(4)
-        .acquire_timeout(Duration::from_millis(100))
-        .connect(&std::env::var(TEST_DATABASE_URL).unwrap())
-        .await
-        .expect("connect worker pool")
+/// Whether the check is live and the loop waits for its next poll.
+fn idles(liveness: &bitmagnet_processor::WorkerLiveness) -> bool {
+    let check = liveness.check();
+    check.is_ok_and(|text| text.starts_with("ok: idle, "))
 }
 
 #[tokio::test]
@@ -1656,21 +1646,35 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     let id = enqueue(&store, &supported_params(&[HASH_A])).await;
     let registry = prometheus::Registry::new();
     let progress = bitmagnet_processor::register_progress_metrics(&registry).unwrap();
-    let worker_pool = short_acquire_pool().await;
-    let slack = Duration::from_millis(300);
+    // The claim's own liveness bound is the time to get a connection. The pool
+    // has all of them before the worker starts, and does not ask the server
+    // again, so no slow answer counts.
+    let bound = Duration::from_millis(100);
+    let worker_pool = PgPoolOptions::new()
+        .min_connections(4)
+        .max_connections(4)
+        .acquire_timeout(bound)
+        .test_before_acquire(false)
+        // Only a pool whose connections live for ever opens them at once.
+        .max_lifetime(None)
+        .idle_timeout(None)
+        .connect_lazy_with((*pool.connect_options()).clone());
+    eventually("the pool's connections", || worker_pool.num_idle() == 4).await;
+    // For the statements of a claim and a settle.
+    let slack = Duration::from_secs(1);
     let config = ProcessTorrentWorkerConfig {
         liveness_slack: slack,
         ..fast_config()
     };
 
-    // A job stalled on a table lock for a second, past the claim's bound
-    // (100 ms) plus the slack, but within its 1.5 s timeout, is live
-    // throughout: the claim armed it for the job timeout.
+    // A job stalled on a table lock past the claim's bound plus the slack, but
+    // within its own timeout, is live throughout: the claim armed it for that.
+    let job_timeout = Duration::from_secs(2);
     let lock = stall_handlers(&pool).await;
     let stalling = worker(
         &worker_pool,
         ProcessTorrentWorkerConfig {
-            job_timeout: Duration::from_millis(1_500),
+            job_timeout,
             ..config.clone()
         },
     )
@@ -1679,15 +1683,18 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     // The check names the claimed job.
     let named = format!("ok: job {id}, ");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let names_it =
+        |check: &Result<String, String>| check.as_ref().is_ok_and(|text| text.starts_with(&named));
+    let began = std::time::Instant::now();
     let observe = async {
-        wait_until_a_handler_is_stalled(&pool).await;
-        // For as long as the job is the one it names, however slowly this runs.
+        eventually("the job to be claimed", || names_it(&liveness.check())).await;
+        // For as long as the job is the one it names.
         let since = std::time::Instant::now();
         let mut stalled = Vec::new();
         let mut live_for = Duration::ZERO;
         loop {
             let check = liveness.check();
-            let names_it = check.as_ref().is_ok_and(|text| text.starts_with(&named));
+            let names_it = names_it(&check);
             stalled.push(check);
             if !names_it {
                 break;
@@ -1703,42 +1710,42 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         lock.rollback().await.expect("release torrent_contents");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let after = liveness.check();
+        eventually("the loop to go on", || idles(&liveness)).await;
         stop.send(()).expect("worker is still running");
-        (stalled, live_for, after)
+        (stalled, live_for)
     };
-    let (stopped, (stalled, live_for, after)) =
-        tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::join!(
-                stalling.run_until(async {
-                    let _ = stopped.await;
-                }),
-                observe
-            )
-        })
-        .await
-        .expect("the stalled job times out and the worker stops");
+    let (stopped, (stalled, live_for)) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            stalling.run_until(async {
+                let _ = stopped.await;
+            }),
+            observe
+        )
+    })
+    .await
+    .expect("the stalled job times out and the worker stops");
     stopped.unwrap();
     assert!(stalled.iter().all(Result::is_ok), "{stalled:?}");
     assert!(
-        live_for > Duration::from_millis(100) + slack,
+        live_for > bound + slack,
         "live for {live_for:?}: {stalled:?}"
     );
-    assert!(after.is_ok(), "{after:?}");
     let row = job_row(&pool, &id).await;
     assert_eq!(
         (row.status.as_str(), row.error.as_deref()),
         (
             "retry",
-            Some("job exceeded its 1.5s timeout: context deadline exceeded")
+            Some("job exceeded its 2s timeout: context deadline exceeded")
         )
     );
     // Timed from the claim through the stall to the settle.
     let metrics = scraped(&registry);
     assert_eq!(job_duration(&metrics, "count", "retry"), 1.0);
-    assert_eq!(job_duration_bucket(&metrics, "retry", "1"), 0.0);
-    assert_eq!(job_duration_bucket(&metrics, "retry", "2.5"), 1.0);
+    let timed = job_duration(&metrics, "sum", "retry");
+    assert!(
+        (job_timeout.as_secs_f64()..=began.elapsed().as_secs_f64()).contains(&timed),
+        "{timed} s"
+    );
 
     // A claim that waits on a table lock never ends by itself. Past the
     // pool's acquire timeout plus the slack it is stale, naming the claim,
@@ -1755,52 +1762,34 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     let observe = async {
         let first = liveness.check();
         wait_until_a_handler_is_stalled(&pool).await;
-        let mut stale = None;
-        for _ in 0..150 {
-            if let Err(text) = liveness.check() {
-                stale = Some((text, started.elapsed()));
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        wedge.rollback().await.expect("release queue_jobs");
-        let mut recovered = Err(String::new());
-        for _ in 0..150 {
-            recovered = liveness.check();
-            if recovered.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        stop.send(()).expect("worker is still running");
-        (first, stale, recovered)
-    };
-    let (stopped, (first, stale, recovered)) =
-        tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::join!(
-                wedged.run_until(async {
-                    let _ = stopped.await;
-                }),
-                observe
-            )
+        let mut stale = String::new();
+        eventually("a wedged claim to go stale", || {
+            liveness.check().map_err(|text| stale = text).is_err()
         })
-        .await
-        .expect("the claim completes once the lock is released");
+        .await;
+        let stale_at = started.elapsed();
+        wedge.rollback().await.expect("release queue_jobs");
+        eventually("the loop to go on", || idles(&liveness)).await;
+        stop.send(()).expect("worker is still running");
+        (first, stale, stale_at)
+    };
+    let (stopped, (first, text, at)) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            wedged.run_until(async {
+                let _ = stopped.await;
+            }),
+            observe
+        )
+    })
+    .await
+    .expect("the claim completes once the lock is released");
     stopped.unwrap();
     assert!(first.is_ok(), "{first:?}");
-    let (text, at) = stale.expect("a wedged claim goes stale");
     assert!(
         text.starts_with("stale: claiming, progress overdue by "),
         "{text}"
     );
-    // Not before the claim's bound plus the slack.
-    assert!(at >= Duration::from_millis(400), "{at:?}");
-    assert!(
-        recovered
-            .as_ref()
-            .is_ok_and(|text| text.starts_with("ok: idle, ")),
-        "{recovered:?}"
-    );
+    assert!(at >= bound + slack, "{at:?}");
 }
 
 /// The statement both Go and Rust blocking managers take before reading the
@@ -2436,6 +2425,7 @@ async fn claim_locks(pool: &PgPool) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM pg_locks \
          WHERE relation = 'queue_jobs'::regclass \
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
            AND mode IN ('RowShareLock', 'RowExclusiveLock') AND granted",
     )
     .fetch_one(pool)
@@ -2518,7 +2508,8 @@ const fn flushed_hashes(outcome: BlockingFinalizeOutcome) -> usize {
 
 /// A backlog that outlasts the flush period gets timed flushes between its
 /// jobs, never beside one, each a full period after the last ended; with the
-/// shutdown flush, each blocked hash is flushed exactly once.
+/// shutdown flush, each blocked hash is flushed exactly once. The backlog is
+/// long for a fast machine, and a slow one is stopped in the middle of it.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn timed_flushes_run_between_a_backlogs_jobs_never_beside_one() {
@@ -2535,29 +2526,22 @@ async fn timed_flushes_run_between_a_backlogs_jobs_never_beside_one() {
     let banned = enqueue_blocking_backlog(&pool, JOBS).await;
 
     let started = tokio::time::Instant::now();
-    let drained = Mutex::new(None);
     tokio::time::timeout(
         Duration::from_secs(60),
         worker.run_until(async {
-            while processed_jobs(&pool).await < JOBS {
+            // Two flushes that had something: a job ran between them.
+            let had_some = |flush: &ObservedFlush| flushed_hashes(flush.outcome) > 0;
+            while finalizer.flushes().into_iter().filter(had_some).count() < 2
+                && processed_jobs(&pool).await < JOBS
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            *drained.lock().expect("drained lock") = Some(started.elapsed());
-            // Idle a few periods.
-            tokio::time::sleep(PERIOD * 5).await;
         }),
     )
     .await
     .expect("the loop stops")
     .expect("the shutdown flush commits");
-    let drained = drained
-        .into_inner()
-        .expect("drained lock")
-        .expect("drained");
-    assert!(
-        drained >= PERIOD * 3,
-        "the backlog outlasts the period: {drained:?}"
-    );
+    let processed = processed_jobs(&pool).await;
 
     let flushes = finalizer.flushes();
     assert!(
@@ -2569,11 +2553,11 @@ async fn timed_flushes_run_between_a_backlogs_jobs_never_beside_one() {
         .iter()
         .map(|flush| flushed_hashes(flush.outcome))
         .sum();
-    assert_eq!(flushed, JOBS - 1, "{flushes:?}");
+    assert_eq!(flushed, processed - 1, "{flushes:?}");
     // The last one comes with the stop, whatever the period.
     let (_, flushes) = flushes.split_last().expect("the last flush");
     assert!(
-        flushes.iter().any(|flush| flush.processed < JOBS
+        flushes.iter().any(|flush| flush.processed < processed
             && matches!(flush.outcome, BlockingFinalizeOutcome::Flushed { .. })),
         "no timed flush before the last job settled: {flushes:?}"
     );
@@ -2584,9 +2568,10 @@ async fn timed_flushes_run_between_a_backlogs_jobs_never_beside_one() {
             "a timed flush began within a period of the last: {pair:?}"
         );
     }
+    // The jobs run in the order in which they were queued.
     assert_eq!(
         PersistentBlockingManager::new(pool.clone())
-            .filter(&banned)
+            .filter(&banned[..processed])
             .await
             .unwrap(),
         Vec::<InfoHash>::new()
@@ -2740,7 +2725,7 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> Vec<String> {
 }
 
 /// Sessions of the test database inside a transaction, and advisory locks
-/// held or awaited, other than the session asking.
+/// held or awaited in it, other than the session asking.
 async fn open_transactions_and_advisory_locks(pool: &PgPool) -> (i64, i64) {
     sqlx::query_as(
         "SELECT \
@@ -2748,7 +2733,8 @@ async fn open_transactions_and_advisory_locks(pool: &PgPool) -> (i64, i64) {
             WHERE datname = current_database() AND pid <> pg_backend_pid() \
               AND state LIKE 'idle in transaction%'), \
            (SELECT count(*) FROM pg_locks \
-            WHERE locktype = 'advisory' AND pid <> pg_backend_pid())",
+            WHERE locktype = 'advisory' AND pid <> pg_backend_pid() \
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
     )
     .fetch_one(pool)
     .await
