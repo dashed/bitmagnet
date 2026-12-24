@@ -31,13 +31,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SPEC = Path(__file__).resolve().parent
 LIST = SPEC / "campaigns.txt"
+WORKFLOWS = SPEC.parents[3] / ".github/workflows"
 SPOCK = os.environ.get("SPOCK", "spock")
 EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
+WORKSPACE = SPEC.parents[3] / "bitmagnet-rs"
 LEAN = SPEC.parents[3] / "bitmagnet-lean"
 PROOFS = SPEC.parents[3] / "bitmagnet-proofs"
 LAKE = os.environ.get("LAKE", "lake")
@@ -53,6 +56,20 @@ TOOLS = {
     "theorem": (LAKE,),
     "proof": (LAKE,),
 }
+
+
+# These drivers depend on real time, by a limit that is short for a machine with much to do. All others
+# wait for what they need to see, for 30 seconds or more.
+REAL_TIME = {
+    "drive-both-workers.sh": "it gives up after 5 s on a row that a worker still has",
+    "drive-go-importer.sh": "one mistake shows in what has no answer after 2 s",
+    "drive-go-queue.sh": "a poll has 10 s",
+    "drive-queue-cleanup.sh": "a cleaner has 3 s to stop, and 2 s to say that it has swept",
+    "drive-queue-worker.sh": "a worker has 3 s to stop, 8 s for its job, and polls each second",
+    "drive-torznab-feed.sh": "a query has 3 s, and 8 s to end after that",
+    "drive-two-rust-workers.sh": "a job has 1.5 s, and a lock 10 s",
+}
+REAL_TIME_AT_ONCE = 3
 
 
 class NoVerdict(Exception):
@@ -327,6 +344,31 @@ def traces():
                         + ", ".join(unused(names)))
 
 
+def cargo_builds(script):
+    """The arguments of each `cargo test` with which a script builds what it starts."""
+    code = re.sub(r"^\s*#.*", "", script.read_text(), flags=re.M)
+    builds = re.findall(r"\bcargo test (.+) --no-run", code)
+    if len(builds) != len(re.findall(r"\bcargo\b", code)):
+        raise NoVerdict(f"{script.name} calls cargo in another way than `cargo test ... --no-run`")
+    return builds
+
+
+def compile_first(scripts):
+    """Builds what the scripts start. Later a compiler would take the time of those in REAL_TIME."""
+    builds, broken = set(), []
+    for script in scripts:
+        try:
+            builds.update(cargo_builds(script))
+        except NoVerdict as error:
+            broken.append(str(error))
+    for build in sorted(builds):
+        try:
+            subprocess.run(["cargo", "test", *build.split(), "--no-run"], cwd=WORKSPACE, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            broken.append(f"`cargo test {build} --no-run` failed: {error}")
+    return broken
+
+
 def drivers():
     yield from version(SPOCK)
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
@@ -336,18 +378,38 @@ def drivers():
              if f"driver {Path(test['spec']).stem}::{test['name']}" not in others]
     broken = [f"no `test` block starts {script.name}"
               for script in sorted(SPEC.glob("drive-*.sh")) if script.name not in started]
+    needed = {Path(test["entry"]).name for test in tests}
+    broken += compile_first(script for script in SPEC.glob("drive-*.sh") if script.name in needed)
 
-    def drive(test):
-        return run(SPOCK, "test", test["spec"], "--test", test["name"], "--json", verdicts=(1,))
+    # Each driver has a database of its own, so they can run at once.
+    reports = [None] * len(tests)
+    in_real_time, others = deque(), deque()
+    for test in enumerate(tests):
+        (in_real_time if Path(test[1]["entry"]).name in REAL_TIME else others).append(test)
 
-    # Each driver has a database of its own and waits for what it needs to see, not for a time. So
-    # they can run at once, and a machine that is too slow gives an error and no other verdict.
-    with ThreadPoolExecutor(len(os.sched_getaffinity(0))) as pool:
-        for report in [pool.submit(drive, test) for test in tests]:
-            try:
-                yield from from_spock_test(report.result())
-            except NoVerdict as error:
-                broken.append(str(error))
+    def drive(*queues):
+        for queue in queues:
+            while queue:
+                try:
+                    number, test = queue.popleft()
+                except IndexError:  # Another thread took the last one.
+                    break
+                try:
+                    reports[number] = run(SPOCK, "test", test["spec"], "--test", test["name"],
+                                          "--json", verdicts=(1,))
+                except NoVerdict as error:
+                    broken.append(str(error))
+
+    at_once = len(os.sched_getaffinity(0))
+    takes = [(in_real_time, others)] * REAL_TIME_AT_ONCE + [(others,)] * at_once
+    with ThreadPoolExecutor(at_once) as pool:
+        for thread in [pool.submit(drive, *queues) for queues in takes[:at_once]]:
+            thread.result()
+    for report in reports:
+        try:
+            yield from from_spock_test(report or "[]")
+        except NoVerdict as error:
+            broken.append(str(error))
     if broken:
         raise NoVerdict("; ".join(broken))
 
@@ -502,7 +564,7 @@ def start(directory):
     print(f"GOFLAGS=-exec={SPEC / 'ran.sh'}")
 
 
-def ignored(workspace=SPEC.parents[3] / "bitmagnet-rs"):
+def ignored(workspace=WORKSPACE):
     """`test BINARY::TEST` for each ignored test, with the names that ran.sh keeps."""
     built = run("cargo", "test", "--workspace", "--lib", "--bins", "--tests", "--no-run",
                 "--message-format=json", cwd=workspace)
@@ -547,9 +609,20 @@ def everywhere(directory, skipped=()):
     return 2 if twice or never else 0
 
 
+def of_no_job():
+    """The sections of the list that no job compares with what it ran."""
+    comparing = re.compile(rf"campaigns\.py ({'|'.join(['verdict', *KINDS])})$", re.M)
+    compared = {job[1] for file in WORKFLOWS.glob("*.yml") for job in re.finditer(
+        r"(?ms)^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:$|\Z)", file.read_text())
+        if comparing.search(job[2])}
+    return [name for name in sections(LIST.read_text()) if name not in compared]
+
+
 def verdict(job, directory):
     wanted = sections(LIST.read_text()).get(job, {})
-    results, broken = [], []
+    results = []
+    broken = [f"[{name}] in {LIST.name}: no job of this name compares its lines, so nobody misses them"
+              for name in of_no_job()]
     for file in sorted(directory.glob("*.json")):
         saved = json.loads(file.read_text())
         results += saved["results"]
