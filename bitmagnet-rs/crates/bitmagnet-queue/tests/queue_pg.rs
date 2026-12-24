@@ -2147,7 +2147,8 @@ where
                     | ConsumeOutcome::RetryScheduled { job, .. }
                     | ConsumeOutcome::Failed { job, .. },
                 )
-                | AdmittedConsumeOutcome::Abstained { job, .. },
+                | AdmittedConsumeOutcome::Abstained { job, .. }
+                | AdmittedConsumeOutcome::Split { job, .. },
             )) => self.note(Did::Ended(job.id.clone())),
             Event::CleansUp => self.note(Did::CleansUp),
             _ => {}
@@ -2269,6 +2270,44 @@ async fn a_worker_that_is_told_to_stop_before_it_polls_takes_no_job() {
     assert_eq!(
         job_row(&pool, "first").await,
         ("pending".to_owned(), 0, true)
+    );
+}
+
+/// A job can leave others for what it did not do. Only the next claim finds them,
+/// so the loop does not pause first.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_job_that_another_leaves_is_taken_without_a_pause() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["first"]).await;
+    let takes_the_other = tokio::sync::Notify::new();
+    let queue = Recorded::new(|job: DequeuedJob| {
+        let verdict = if job.id == "first" {
+            let left = serde_json::json!({"left": "over"});
+            let left = new_queue_job(LOOP_QUEUE, &left, QueueJobOptions::default());
+            JobVerdict::Split(vec![left.unwrap()])
+        } else {
+            takes_the_other.notify_one();
+            JobVerdict::Complete
+        };
+        std::future::ready(verdict)
+    });
+    let pace = Pace {
+        check_interval: Duration::from_secs(3_600),
+        ..LOOP_PACE
+    };
+    let run = run_loop(&pool, &queue, &pace, takes_the_other.notified());
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("the loop takes the other job without a pause");
+    let did = queue.did();
+    assert_eq!(did[..2], [claimed("first"), ended("first")]);
+    assert!(
+        matches!(
+            &did[2..],
+            [Did::Claimed(other), Did::Ended(done), Did::Flushed(Flush::Last)] if other == done
+        ),
+        "{did:?}"
     );
 }
 
