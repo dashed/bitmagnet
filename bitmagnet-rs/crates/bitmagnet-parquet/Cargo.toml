@@ -32,7 +32,6 @@ thiserror.workspace = true
 tracing.workspace = true
 clap.workspace = true
 hex.workspace = true
-libc = "0.2"
 
 # `--sort external` only — gated by `duckdb-sort`.
 duckdb = { workspace = true, optional = true }
@@ -40,6 +39,8 @@ duckdb = { workspace = true, optional = true }
 [dev-dependencies]
 # tests/publish_pg and tests/publish_drive.rs run the program on a disk that loses what was not
 # synced.
+ephyra = "=0.0.1"
+libc = "0.2"
 serde_json.workspace = true
 tempfile = "3"
 

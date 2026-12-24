@@ -1,9 +1,4 @@
-//! Export orchestration — fans one blob stream into the fact + both rollups
-//! (+ the delta tombstone), and drives the base / delta / compaction jobs.
-//!
-//! The [`Sinks`] fan-out is pure and unit-testable (feed it decoded torrents,
-//! read the Parquet back). The `run_*` async functions wire it to the
-//! `bitmagnet-db` keyset readers — the production path (needs a live DB).
+//! Reads torrents from PostgreSQL, writes them to the files of a generation, and publishes it.
 
 use std::path::Path;
 
@@ -15,6 +10,7 @@ use crate::decode::{rows_from_files, DecodeStats};
 use crate::delta::TombstoneWriter;
 use crate::fact::{FactWriter, SortMode};
 use crate::generation::{artifact, Kind, Layout};
+use crate::publish::{Change, Draft};
 use crate::rollup::{AggExt, AggTorrentExt};
 
 /// Totals for one build (base or delta).
@@ -138,182 +134,146 @@ impl Sinks {
     }
 }
 
-/// Spilling global `(extension, size)` sort of the base fact — the ARCH-C
-/// row-group-pruning lever (collapse 1311→132 ms, exact-count 1024→17 ms
-/// class wins). Runs INSIDE the still-unpublished generation dir: DuckDB
-/// `COPY … ORDER BY` rewrites the fact (spill to `<dir>/.sort-tmp`, ZSTD,
-/// row_group 1 M, stats on / bloom off — DuckDB's defaults match the writer),
-/// then renames over the unsorted file. Knobs via env:
-/// `BITMAGNET_SORT_MEMORY` (default `8GB`), `BITMAGNET_SORT_THREADS`
-/// (default `8` — match the Job's CPU limit).
+/// Sorts the fact file of a draft by extension and size, on disk as far as it does not fit in
+/// memory. Readers then skip most row groups, which makes a query for one extension many times
+/// faster.
 #[cfg(feature = "duckdb-sort")]
-fn sort_fact_external(dir: &Path) -> Result<()> {
-    let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
+fn sort_on_disk(dir: &Path) -> Result<()> {
     let fact = dir.join(artifact::FACT);
-    let sorted = dir.join("fact.sorted.parquet");
-    let tmp = dir.join(".sort-tmp");
-    std::fs::create_dir_all(&tmp)?;
-    let mem = std::env::var("BITMAGNET_SORT_MEMORY").unwrap_or_else(|_| "8GB".to_owned());
-    let threads: u32 = std::env::var("BITMAGNET_SORT_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8);
-    let started = std::time::Instant::now();
-
-    let conn = duckdb::Connection::open_in_memory().context("opening duckdb for the sort")?;
-    conn.execute_batch(&format!(
-        "SET threads={threads};          SET memory_limit='{mem}';          SET temp_directory='{tmpdir}';          SET preserve_insertion_order=false;",
-        tmpdir = q(&tmp),
-    ))
-    .context("configuring the sort")?;
-    conn.execute_batch(&format!(
-        "COPY (SELECT info_hash, file_index, path, extension, size, is_padding          FROM read_parquet('{src}') ORDER BY extension, size)          TO '{dst}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 1000000);",
-        src = q(&fact),
-        dst = q(&sorted),
-    ))
-    .context("external (extension, size) sort")?;
-    drop(conn);
-
-    std::fs::rename(&sorted, &fact).context("swapping the sorted fact in")?;
-    let _ = std::fs::remove_dir_all(&tmp);
-    tracing::info!(
-        elapsed_secs = started.elapsed().as_secs(),
-        "external sort done"
-    );
-    Ok(())
+    let sorted = dir.join("sorted.parquet");
+    crate::duck::with_duckdb(dir, |duckdb| {
+        let sort = format!(
+            "COPY (SELECT info_hash, file_index, path, extension, size, is_padding \
+             FROM read_parquet('{}') ORDER BY extension, size) \
+             TO '{}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 1000000);",
+            crate::duck::text_of(&fact),
+            crate::duck::text_of(&sorted),
+        );
+        duckdb.execute_batch(&sort).context("sorting the files")
+    })?;
+    #[allow(clippy::disallowed_methods)] // Nothing leads to a draft.
+    std::fs::rename(&sorted, &fact).context("replacing the unsorted file")
 }
 
 #[cfg(not(feature = "duckdb-sort"))]
-fn sort_fact_external(_dir: &Path) -> Result<()> {
-    anyhow::bail!(
-        "--sort external requires the `duckdb-sort` feature (the production          image builds bitmagnet-parquet with it; the default workspace build          stays DuckDB-free)"
-    )
+fn sort_on_disk(_dir: &Path) -> Result<()> {
+    anyhow::bail!("`--sort external` needs a build with the `duckdb-sort` feature")
 }
 
-/// Full base export: stream every torrent → sorted fact + rollups → atomic
-/// base swap. V3: the returned [`BuildStats::is_clean`] must hold on the first
-/// production run.
-pub async fn run_base(
+/// A row gets its time when it is written, and can be seen only after its transaction has
+/// committed. So a command reads the changes up to this many seconds ago: whatever has an
+/// earlier time can be seen by then, if no transaction takes longer.
+pub const CARVE_LAG_SECS: i64 = 30;
+
+/// The changes of `(since, until]`: every torrent that was written and still exists, with its
+/// files, and those in `deleted`.
+pub(crate) async fn changes(
+    pool: &PgPool,
+    dir: &Path,
+    since: i64,
+    until: i64,
+    deleted: &[String],
+    page_size: i64,
+) -> Result<Sinks> {
+    let mut sinks = Sinks::create(dir, SortMode::InMemory, true)?;
+    let mut cursor = None;
+    loop {
+        let page = stream_changed_torrents(pool, since, until, cursor.as_ref(), page_size)
+            .await
+            .context("reading changed torrents")?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        cursor = Some(last.info_hash);
+        for row in &page {
+            sinks.push_torrent(&row.info_hash.to_string(), row.files())?;
+        }
+    }
+    for hash in deleted {
+        sinks.push_deleted(hash)?;
+    }
+    Ok(sinks)
+}
+
+/// Publishes a delta with everything that has changed between `since`, where the segments end,
+/// and `until`. It replaces the one before, so running it again does no harm.
+pub async fn run_delta(
     pool: &PgPool,
     layout: &Layout,
-    version: &str,
+    since: i64,
+    until: i64,
+    deleted: &[String],
+    page_size: i64,
+) -> Result<BuildStats> {
+    let draft = layout.draft(Kind::Delta)?;
+    let sinks = changes(pool, draft.dir(), since, until, deleted, page_size).await?;
+    let stats = sinks.finish(draft.dir())?;
+    let delta = draft.finish()?;
+    layout.publish(Change::Delta { delta, until })?;
+    Ok(stats)
+}
+
+/// Builds a new base out of every torrent in PostgreSQL. `until` is a time before it began to
+/// read, by at least [`CARVE_LAG_SECS`]. Whatever was there before may be damaged.
+pub async fn run_compaction(
+    pool: &PgPool,
+    layout: &Layout,
+    until: i64,
     sort: SortMode,
     page_size: i64,
 ) -> Result<BuildStats> {
-    layout.ensure_dirs()?;
-    let dir = layout.new_version_dir(Kind::Base, version)?;
-    let mut sinks = Sinks::create(&dir, sort, false)?;
-
+    let draft = layout.draft(Kind::Base)?;
+    let mut sinks = Sinks::create(draft.dir(), sort, false)?;
     let mut cursor = None;
     loop {
         let page = stream_torrents_with_files(pool, cursor.as_ref(), page_size)
             .await
-            .context("streaming base page")?;
-        if page.is_empty() {
+            .context("reading torrents")?;
+        let Some(last) = page.last() else {
             break;
-        }
+        };
+        cursor = Some(last.info_hash);
         for row in &page {
             sinks.push_torrent(&row.info_hash.to_string(), row.files())?;
         }
-        cursor = page.last().map(|r| r.info_hash);
     }
-
-    let stats = sinks.finish(&dir)?;
-    // The spilling global sort happens INSIDE the unpublished dir — readers
-    // never see the intermediate; a crash leaves the old generation current.
-    if sort == SortMode::External {
-        sort_fact_external(&dir)?;
-    }
-    layout.publish(Kind::Base, &dir)?;
-    Ok(stats)
+    publish_base(layout, draft, sinks, until, sort)
 }
 
-/// Commit-visibility lag for the delta carve window (seconds). The carve reads
-/// `(watermark, now − CARVE_LAG_SECS]` and persists the window END as the new
-/// watermark: rows whose transaction commits late (after the carve ran) still
-/// have `updated_at > window_end`, so the NEXT run picks them up — nothing can
-/// fall between runs as long as writer transactions are shorter than the lag.
-pub const CARVE_LAG_SECS: i64 = 30;
-
-/// CUMULATIVE delta tick: carve EVERYTHING changed in `(base watermark,
-/// window_end]` — plus the `deleted` hashes from the audit source over the
-/// same window — into a fresh delta generation that atomically REPLACES the
-/// current one. The base watermark is NOT advanced (compaction owns it):
-/// advancing it per tick would shrink the next carve to a sliver and un-hide
-/// stale base rows the moment the new delta swapped in (caught live on the
-/// first cadence, 2026-06-11). The published delta is therefore always
-/// "everything since the base", and the tick is idempotent.
-///
-/// `window_end` is the carve end — pass a lagged now
-/// (`now_epoch() − CARVE_LAG_SECS`), never a raw `now`; it is persisted as the
-/// `delta_mark` (freshness display). Tick cost grows with the window until a
-/// compaction folds the delta into a new base and resets the origin.
-pub async fn run_delta(
-    pool: &PgPool,
-    layout: &Layout,
-    version: &str,
-    window_end: i64,
-    deleted: &[String],
-    page_size: i64,
-) -> Result<BuildStats> {
-    layout.ensure_dirs()?;
-    // Cumulative: ALWAYS carve from the base watermark (compaction-owned).
-    let since = layout.read_watermark();
-    let dir = layout.new_version_dir(Kind::Delta, version)?;
-    // The delta stays bounded by the compaction cadence → in-memory sort keeps
-    // it (extension, size)-ordered too.
-    let mut sinks = Sinks::create(&dir, SortMode::InMemory, true)?;
-
-    let mut cursor = None;
-    loop {
-        let page = stream_changed_torrents(pool, since, window_end, cursor.as_ref(), page_size)
-            .await
-            .context("streaming delta page")?;
-        if page.is_empty() {
-            break;
+/// Builds a base without a database, out of lines `info_hash|files_count|blob` in hexadecimal.
+/// Only a tree that no other command has written to takes it.
+pub fn run_from_hex(layout: &Layout, input: &Path, sort: SortMode) -> Result<BuildStats> {
+    let draft = layout.draft(Kind::Base)?;
+    let mut sinks = Sinks::create(draft.dir(), sort, false)?;
+    let text =
+        std::fs::read_to_string(input).with_context(|| format!("reading {}", input.display()))?;
+    for line in text.lines() {
+        let mut fields = line.splitn(3, '|');
+        let (Some(hash), Some(blob)) = (fields.next(), fields.nth(1)) else {
+            continue;
+        };
+        if !blob.is_empty() {
+            let blob = hex::decode(blob).context("a blob is not hexadecimal")?;
+            sinks.push_torrent(hash, bitmagnet_model::deserialize_files(&blob))?;
         }
-        for row in &page {
-            sinks.push_torrent(&row.info_hash.to_string(), row.files())?;
-        }
-        cursor = page.last().map(|r| r.info_hash);
     }
-    for ih in deleted {
-        sinks.push_deleted(ih)?;
-    }
-
-    let stats = sinks.finish(&dir)?;
-    layout.publish(Kind::Delta, &dir)?;
-    // Freshness mark only — the carve ORIGIN (watermark) is compaction's.
-    layout.write_delta_mark(window_end)?;
-    Ok(stats)
+    publish_base(layout, draft, sinks, 0, sort)
 }
 
-/// Compaction: full base rebuild, then reset the delta to an EMPTY generation
-/// (everything up to `new_watermark` is now in the base). Returns the base
-/// build stats.
-pub async fn run_compaction(
-    pool: &PgPool,
+fn publish_base(
     layout: &Layout,
-    version: &str,
-    new_watermark: i64,
+    draft: Draft,
+    sinks: Sinks,
+    until: i64,
     sort: SortMode,
-    page_size: i64,
 ) -> Result<BuildStats> {
-    let stats = run_base(pool, layout, version, sort, page_size).await?;
-    publish_empty_delta(layout, version)?;
-    layout.write_watermark(new_watermark)?;
-    layout.write_delta_mark(new_watermark)?;
+    let stats = sinks.finish(draft.dir())?;
+    if sort == SortMode::External {
+        sort_on_disk(draft.dir())?;
+    }
+    let base = draft.finish()?;
+    layout.publish(Change::Rebuild { base, until })?;
     Ok(stats)
-}
-
-/// Publish an empty delta generation (used after compaction).
-pub fn publish_empty_delta(layout: &Layout, version: &str) -> Result<()> {
-    layout.ensure_dirs()?;
-    let dir = layout.new_version_dir(Kind::Delta, &format!("{version}-empty"))?;
-    let sinks = Sinks::create(&dir, SortMode::None, true)?;
-    sinks.finish(&dir)?;
-    layout.publish(Kind::Delta, &dir)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -392,8 +352,6 @@ mod tests {
         assert!(d.join(artifact::TOMBSTONES).exists());
     }
 
-    /// Feature-gated: the spilling external sort round-trip — runs on the
-    /// FSN1 builder (macOS can't compile bundled libduckdb).
     #[cfg(feature = "duckdb-sort")]
     #[test]
     fn external_sort_orders_ext_size_nulls_last_and_keeps_columns() {
@@ -409,7 +367,7 @@ mod tests {
             .unwrap();
         let stats = s.finish(&d).unwrap();
         assert_eq!(stats.fact_rows, 5);
-        sort_fact_external(&d).unwrap();
+        sort_on_disk(&d).unwrap();
 
         let f = std::fs::File::open(d.join(artifact::FACT)).unwrap();
         let reader = ParquetRecordBatchReaderBuilder::try_new(f).unwrap();

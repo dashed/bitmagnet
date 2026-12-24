@@ -11,7 +11,7 @@ use sqlx::postgres::PgConnectOptions;
 use super::disk::Contents;
 use super::traced::{Bug, Op, Stop, Traced};
 use super::tree::{self, Files, Layer};
-use super::world::{time_of, World, BEGIN, UNIT};
+use super::world::{self, time_of, World, BEGIN, UNIT};
 
 /// The model's atoms.
 const TORRENTS: [&str; 2] = ["a", "b"];
@@ -230,14 +230,22 @@ impl Drive {
             "MergeBase" => &["merge-base"],
             "Prune" => {
                 self.world.age_the_segments()?;
-                &["prune", "--keep-base", "0", "--keep-delta", "0", "--gc-grace-secs", "0"]
+                &[
+                    "prune",
+                    "--keep-base",
+                    "0",
+                    "--keep-delta",
+                    "0",
+                    "--gc-grace-secs",
+                    "0",
+                ]
             }
             _ => bail!("unknown job {job}"),
         };
         let (program, stop) = self.world.start(arguments, self.now)?;
         self.started += 1;
         let run = Run {
-            has_files: begins_to_sync(&stop, self.world.root()),
+            has_files: self.has_files(&program, &stop)?,
             program,
             stop,
         };
@@ -267,7 +275,7 @@ impl Drive {
             let run = &self.runs[&runner];
             let stop = next(&run.program)?;
             next = Traced::run;
-            let has_files = begins_to_sync(&stop, self.world.root());
+            let has_files = self.has_files(&run.program, &stop)?;
             let begins = has_files && !run.has_files;
             let goes_on = matches!(stop, Stop::At(_)) && !begins;
             let run = self.runs.get_mut(&runner).context("a run")?;
@@ -279,6 +287,17 @@ impl Drive {
         }
         self.settle(runner);
         Ok(())
+    }
+
+    /// Whether the command has written its files, and syncs them. While it has its turn, it may
+    /// write an empty delta for others.
+    fn has_files(&self, program: &Traced, stop: &Stop) -> Result<bool> {
+        Ok(match stop {
+            Stop::At(Op::Sync(path)) => {
+                world::is_in_a_version(self.world.root(), path) && !program.takes_its_turn()?
+            }
+            _ => false,
+        })
     }
 
     /// Writes down what the command does now, and forgets one that has ended.
@@ -302,7 +321,7 @@ impl Drive {
     fn go_to_a_later_sync(&mut self, runner: usize) -> Result<()> {
         for _ in 0..self.steps % 5 {
             let run = &self.runs[&runner];
-            if !begins_to_sync(&run.stop, self.world.root()) {
+            if !self.has_files(&run.program, &run.stop)? {
                 break;
             }
             let stop = run.program.run()?;
@@ -395,7 +414,6 @@ impl Drive {
             rows
         };
         let manifest = match tree::manifest(root) {
-            Ok(None) => json!("Unlisted"),
             Ok(Some(found)) => {
                 let segments: Result<Vec<Value>> = found
                     .segments
@@ -417,7 +435,7 @@ impl Drive {
                     Err(_) => json!("TornList"),
                 }
             }
-            Err(_) => json!("TornList"),
+            Ok(None) | Err(_) => json!("TornList"),
         };
         let layer = |name: &str, is_base: bool| {
             let read = || -> Result<Value> {
@@ -431,6 +449,7 @@ impl Drive {
         Ok(json!({
             "base": layer(tree::BASE, true),
             "delta": layer(tree::DELTA, false),
+            "delta_until": number_of_the_delta(root)?,
             "manifest": manifest,
             "watermark": change_at(watermark)?,
         }))
@@ -469,24 +488,12 @@ impl Drive {
     }
 }
 
-/// Whether the command is about to sync a file or a directory of a generation or a segment.
-fn begins_to_sync(stop: &Stop, root: &Path) -> bool {
-    let Stop::At(Op::Sync(path)) = stop else {
-        return false;
-    };
-    let below = path.strip_prefix(root).unwrap_or(path);
-    below
-        .components()
-        .nth(1)
-        .is_some_and(|name| name.as_os_str().as_encoded_bytes().starts_with(b"v"))
-}
-
 fn id(torrent: usize) -> u8 {
     u8::try_from(torrent + 1).expect("a few torrents")
 }
 
 fn hash(torrent: usize) -> String {
-    hex::encode([id(torrent); 20])
+    world::hash(id(torrent))
 }
 
 fn position(names: &[&str], name: &Value) -> Result<usize> {
@@ -504,6 +511,16 @@ fn name_of(name: &Value) -> Result<&'static str> {
         Some("TheWatermark") => tree::WATERMARK,
         _ => bail!("no name {name}"),
     })
+}
+
+/// Up to which change the delta goes, by the name of its directory. If a number was taken, it is
+/// a little higher.
+fn number_of_the_delta(root: &Path) -> Result<i64> {
+    let dir = tree::current(root, tree::DELTA)?.context("no delta")?;
+    let name = dir.file_name().and_then(|name| name.to_str());
+    let number = name.and_then(|name| name.strip_prefix('v')?.parse::<i64>().ok());
+    let number = number.with_context(|| format!("{} has no number", dir.display()))?;
+    Ok((number - BEGIN) / UNIT)
 }
 
 fn change_at(time: i64) -> Result<i64> {

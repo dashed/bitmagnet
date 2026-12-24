@@ -11,10 +11,7 @@
 //!
 //! Every reply is read back from the files, by code of the test ([`tree`]). The driver counts
 //! only the changes, the commands and the failures that it caused.
-#![cfg_attr(
-    not(all(target_os = "linux", target_arch = "x86_64")),
-    allow(unused)
-)]
+#![cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(unused))]
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "support/disk.rs"]

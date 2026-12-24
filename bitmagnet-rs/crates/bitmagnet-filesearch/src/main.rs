@@ -67,9 +67,8 @@ struct Args {
     /// Periodic generation re-resolve interval in seconds (0 = disabled).
     /// The refresh CronJob publishes new generations by atomic symlink swap;
     /// without a self-reload the sidecar would keep serving its open
-    /// generation until a Reload RPC or restart. `reload()` short-circuits
-    /// when the `current` pointers haven't moved, so the idle cost is two
-    /// readlinks per tick.
+    /// generation until a Reload RPC or restart. Each time it reads the names
+    /// and the end of each file that they lead to.
     #[arg(long, env = "BITMAGNET_FILESEARCH_RELOAD_SECS", default_value_t = 30)]
     reload_secs: u64,
 }
@@ -85,7 +84,7 @@ fn spawn_reload_loop(gens: Arc<GenerationManager>, reload_secs: u64) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            match gens.reload(None) {
+            match gens.reload() {
                 Ok((gen, true)) => tracing::info!(
                     base = %gen.base_version,
                     manifest_version = gen.manifest_version,

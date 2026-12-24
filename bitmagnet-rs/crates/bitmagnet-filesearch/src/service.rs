@@ -284,13 +284,12 @@ impl<E: Engine + 'static> proto::file_search_service_server::FileSearchService
 
     async fn reload(
         &self,
-        request: Request<proto::ReloadRequest>,
+        // The version that it expects only ever saved a look at the files.
+        _request: Request<proto::ReloadRequest>,
     ) -> Result<Response<proto::ReloadResponse>, Status> {
-        let expect = request.into_inner().expect_version;
-        let expect = (!expect.is_empty()).then_some(expect);
         let (gen, reloaded) = self
             .gens
-            .reload(expect.as_deref())
+            .reload()
             .map_err(|e| Status::internal(e.to_string()))?;
         if reloaded {
             tracing::info!(
@@ -332,40 +331,8 @@ mod tests {
     use super::*;
     use crate::engine::{FacetBucketRow, FileHitRow, InMemoryEngine, PreviewRows};
     use crate::query::{CountQuery, FileQuery, Filters};
-    use bitmagnet_parquet::generation::{artifact, Kind, Layout};
-
-    fn seed_layout(tag: &str) -> Layout {
-        let root = std::env::temp_dir().join(format!("bmfs-svc-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let layout = Layout::new(root);
-        layout.ensure_dirs().unwrap();
-        layout.write_watermark(0).unwrap();
-        for (kind, files) in [
-            (
-                Kind::Base,
-                vec![artifact::FACT, artifact::AGG_TORRENT_EXT, artifact::AGG_EXT],
-            ),
-            (
-                Kind::Delta,
-                vec![
-                    artifact::FACT,
-                    artifact::AGG_TORRENT_EXT,
-                    artifact::AGG_EXT,
-                    artifact::TOMBSTONES,
-                ],
-            ),
-        ] {
-            let dir = layout.new_version_dir(kind, "1").unwrap();
-            for f in files {
-                std::fs::write(dir.join(f), b"").unwrap();
-            }
-            layout.publish(kind, &dir).unwrap();
-        }
-        layout
-    }
-
     fn server(tag: &str) -> FileSearchServer<InMemoryEngine> {
-        let layout = seed_layout(tag);
+        let layout = crate::generation::tests::tree(tag);
         let gens = Arc::new(GenerationManager::open(layout).unwrap());
         let engine = Arc::new(InMemoryEngine::new(vec![
             FileHitRow {
@@ -591,7 +558,7 @@ mod tests {
         let probe = Duration::from_millis(80);
         let query_deadline = Duration::from_millis(600);
 
-        let layout = seed_layout("budget");
+        let layout = crate::generation::tests::tree("budget");
         let gens = Arc::new(GenerationManager::open(layout).unwrap());
         let engine = Arc::new(BudgetSpyEngine {
             probe,

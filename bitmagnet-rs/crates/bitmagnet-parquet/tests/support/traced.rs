@@ -31,6 +31,10 @@ use super::disk::Disk;
 /// How long a program may run without a system call that matters here.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The file that a command locks while it publishes. It also locks the directory it writes to,
+/// but nobody waits for that.
+const TURN: &str = ".manifest.lock";
+
 /// A system call that publishes something, or takes it back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -118,7 +122,11 @@ impl Traced {
             let failed = stops.recv().context("the tracer ended")?;
             return Err(failed.err().context("the tracer ended")?);
         };
-        let traced = Self { requests, stops, pid };
+        let traced = Self {
+            requests,
+            stops,
+            pid,
+        };
         let stop = traced.ask(Request::Run)?;
         Ok((traced, stop))
     }
@@ -138,8 +146,22 @@ impl Traced {
         self.ask(Request::Kill).map(|_| ())
     }
 
+    /// Whether it has the lock with which commands take turns, or waits for it.
+    pub(crate) fn takes_its_turn(&self) -> Result<bool> {
+        for file in std::fs::read_dir(format!("/proc/{}/fd", self.pid))? {
+            // Others may be closed in the meantime.
+            if std::fs::read_link(file?.path()).is_ok_and(|path| path.ends_with(TURN)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn ask(&self, request: Request) -> Result<Stop> {
-        self.requests.send(request).ok().context("the tracer ended")?;
+        self.requests
+            .send(request)
+            .ok()
+            .context("the tracer ended")?;
         match self.stops.recv_timeout(TIMEOUT) {
             Ok(stop) => stop,
             Err(_) => {
@@ -155,7 +177,7 @@ impl Traced {
 #[derive(Debug, Clone)]
 enum Call {
     Op(Op),
-    /// `flock` on this file.
+    /// `flock` on this file, which is the one for turns.
     Lock(PathBuf),
     /// The clock is written to this address.
     Clock(u64),
@@ -178,12 +200,7 @@ struct Tracer {
 }
 
 impl Tracer {
-    fn start(
-        mut command: Command,
-        disk: Arc<Mutex<Disk>>,
-        clock: i64,
-        bug: Bug,
-    ) -> Result<Self> {
+    fn start(mut command: Command, disk: Arc<Mutex<Disk>>, clock: i64, bug: Bug) -> Result<Self> {
         // SAFETY: between fork and exec, this only makes one system call.
         unsafe {
             command.pre_exec(|| check(libc::ptrace(libc::PTRACE_TRACEME)));
@@ -374,7 +391,9 @@ impl Tracer {
             libc::SYS_unlinkat => Op::Delete(self.path_at(a, b)?),
             libc::SYS_open if b as i32 & libc::O_TRUNC != 0 => return Ok(Call::Truncate),
             libc::SYS_openat if c as i32 & libc::O_TRUNC != 0 => return Ok(Call::Truncate),
-            libc::SYS_flock if b as i32 & libc::LOCK_EX != 0 => {
+            libc::SYS_flock
+                if b as i32 & libc::LOCK_EX != 0 && self.path_of(a)?.ends_with(TURN) =>
+            {
                 return Ok(Call::Lock(self.link_of(a as i32)));
             }
             libc::SYS_clock_gettime if a as i32 == libc::CLOCK_REALTIME => {
@@ -508,7 +527,8 @@ impl Tracer {
             #[allow(clippy::cast_possible_truncation)]
             Call::Truncate if result >= 0 => disk.truncate(&self.link_of(result as i32))?,
             Call::Clock(at) if result == 0 => {
-                self.memory()?.write_all_at(&self.clock.to_ne_bytes(), *at)?;
+                self.memory()?
+                    .write_all_at(&self.clock.to_ne_bytes(), *at)?;
             }
             _ => {}
         }

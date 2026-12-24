@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod metrics;
+pub mod on_disk;
 pub mod serve;
 pub mod strcase;
 

@@ -1172,6 +1172,7 @@ dependencies = [
  "bitmagnet-model",
  "clap",
  "duckdb",
+ "ephyra",
  "hex",
  "libc",
  "parquet",

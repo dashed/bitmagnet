@@ -402,9 +402,10 @@ mod tests {
     use crate::query::{Filters, Sort, SortDir, SortField};
     use crate::sql::{LayerPaths, LayerSet};
     use bitmagnet_model::BlobFile;
-    use bitmagnet_parquet::export::{publish_empty_delta, Sinks};
+    use bitmagnet_parquet::export::Sinks;
     use bitmagnet_parquet::fact::SortMode;
     use bitmagnet_parquet::generation::{Kind, Layout};
+    use bitmagnet_parquet::publish::Change;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -413,10 +414,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bmfs-duck-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let layout = Layout::new(root);
-        layout.ensure_dirs().unwrap();
-        layout.write_watermark(0).unwrap();
-        let dir = layout.new_version_dir(Kind::Base, "1").unwrap();
-        let mut sinks = Sinks::create(&dir, SortMode::InMemory, false).unwrap();
+        let draft = layout.draft(Kind::Base).unwrap();
+        let mut sinks = Sinks::create(draft.dir(), SortMode::InMemory, false).unwrap();
         let blob = |path: &str, size: u64| BlobFile {
             index: 0,
             path: path.to_owned(),
@@ -450,9 +449,9 @@ mod tests {
                 ]),
             )
             .unwrap();
-        sinks.finish(&dir).unwrap();
-        layout.publish(Kind::Base, &dir).unwrap();
-        publish_empty_delta(&layout, "1").unwrap();
+        sinks.finish(draft.dir()).unwrap();
+        let base = draft.finish().unwrap();
+        layout.publish(Change::Rebuild { base, until: 1 }).unwrap();
         GenerationManager::open(layout).unwrap()
     }
 

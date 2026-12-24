@@ -13,20 +13,18 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::export::Sinks;
 use crate::fact::SortMode;
+use crate::generation::Layer;
 use crate::schema::col;
-use crate::seal::FoldLayer;
 
 /// Of all layers together, compressed.
 const MAX_BYTES: u64 = 64 << 20;
 
 /// The oldest layer comes first. A layer hides what older ones say of each torrent in its
 /// tombstones.
-pub(crate) fn merge(layers: &[FoldLayer], out_dir: &Path, write_tombstones: bool) -> Result<()> {
+pub(crate) fn merge(layers: &[Layer], out_dir: &Path, write_tombstones: bool) -> Result<()> {
     let mut bytes = 0;
     for layer in layers {
-        bytes += std::fs::metadata(&layer.fact)
-            .with_context(|| format!("reading {}", layer.fact.display()))?
-            .len();
+        bytes += layer.size()?;
     }
     ensure!(
         bytes <= MAX_BYTES,

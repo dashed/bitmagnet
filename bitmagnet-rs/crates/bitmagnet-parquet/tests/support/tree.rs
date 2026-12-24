@@ -76,7 +76,10 @@ pub(crate) fn manifest(root: &Path) -> Result<Option<Manifest>> {
         lines.next() == Some("bmfs-manifest v1"),
         "the manifest begins with something else: {text:?}"
     );
-    let mut found = Manifest { base_cut: 0, segments: Vec::new() };
+    let mut found = Manifest {
+        base_cut: 0,
+        segments: Vec::new(),
+    };
     let mut has_base = false;
     for line in lines {
         match line.split_whitespace().collect::<Vec<_>>()[..] {
@@ -114,7 +117,10 @@ pub(crate) fn watermark(root: &Path) -> Result<Option<i64>> {
 }
 
 pub(crate) fn segment(root: &Path, segment: &Segment) -> Result<Layer> {
-    layer(&root.join("seg").join(format!("v{}", segment.version)), true)
+    layer(
+        &root.join("seg").join(format!("v{}", segment.version)),
+        true,
+    )
 }
 
 /// A generation or a segment. A base lists no torrents, and only has files.
@@ -162,12 +168,18 @@ pub(crate) fn layer(dir: &Path, lists: bool) -> Result<Layer> {
         let largest = numbers(&batch, "max_size")?;
         for row in 0..batch.num_rows() {
             aggregates.insert(
-                (hashes[row].clone().context("a hash")?, extensions[row].clone()),
+                (
+                    hashes[row].clone().context("a hash")?,
+                    extensions[row].clone(),
+                ),
                 (counts[row], sums[row], largest[row]),
             );
         }
     }
-    ensure!(aggregates == totals, "the aggregates are not those of the files");
+    ensure!(
+        aggregates == totals,
+        "the aggregates are not those of the files"
+    );
     Ok(found)
 }
 
@@ -188,7 +200,10 @@ pub(crate) fn spares(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut named = BTreeSet::new();
     named.extend(current(root, BASE)?);
     named.extend(current(root, DELTA)?);
-    for segment in manifest(root)?.map(|found| found.segments).unwrap_or_default() {
+    for segment in manifest(root)?
+        .map(|found| found.segments)
+        .unwrap_or_default()
+    {
         named.insert(root.join("seg").join(format!("v{}", segment.version)));
     }
     let mut spares = BTreeSet::new();

@@ -25,7 +25,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
-| `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Not checked against the program yet |
+| `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
 
 ## What CI has to run
 
@@ -73,6 +73,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/` | `campaigns.py drivers`, `cargo test --test publish_pg` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
 A change to any of these files, or to a migration, starts both jobs whole. There is no selection
@@ -780,6 +781,68 @@ watermark. A backlog drains by itself. To apply changes again, stop the server a
 time into the watermark file: that costs a read and a commit per page. If deletions since then have
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
+
+## The files of the Parquet store
+
+`bitmagnet-parquet` writes the files that the file search reads. Four names lead to them:
+`base/current`, `delta/current`, the `manifest` with its segments, and the `watermark`, up to which
+the base and the segments have every change. A power cut can take back a rename that was not synced,
+and what was written to a file that was not synced. So after each command every name must lead to
+files that are whole, and the watermark must be true, whatever a power cut takes back.
+
+None of that held. No command synced its files. A sync of a directory that failed was ignored. After a
+power cut the names led to empty files, and the next command went on from them.
+
+`bitmagnet-parquet/src/publish.rs` is now the only code that names or deletes a file, and
+`clippy.toml` forbids the calls that do so everywhere else in the crate. A command writes to a
+`Draft`. `finish` checks that its files are whole and syncs them, and only a `Finished` draft can go
+into a `Change`. `publish` takes that, and decides the order. It writes the watermark itself, from
+the manifest. Commands take turns while they publish or prune, and not while they write, so a long
+merge does not stop the others. `bitmagnet-common/src/on_disk.rs` has the syncs, and the search
+servers write their watermark with it too.
+
+The `test` blocks in `parquet_publish.spock` have Spock pick the steps, and the real program take
+them, on PostgreSQL. The program is not changed for that. The driver runs it under `ptrace`, and stops
+it before each sync, rename, link and deletion. There it can go on, be killed, or be told that the
+call failed. The driver keeps what each sync has put on disk, and makes the tree that a power cut
+would leave out of that: a file that was not synced is empty, cut short or full of zeros. After each
+step a reader of its own compares all of it with the model.
+
+Not shown: a disk that says it has synced and has not, a power cut in the middle of a sync, renames
+that reach the disk in another order than one directory after another, and damage to a file later.
+
+| Test | The program | Must |
+| --- | --- | --- |
+| `one_after_another`, `sealed_folded_and_merged` | As it is, with two failures or power cuts in a run | Agree at every step |
+| `two_at_the_same_time` | As it is, two commands at once | Agree at every step |
+| `bug_syncs_no_files`, `bug_syncs_no_directories` | Its syncs do nothing | Be caught |
+| `bug_ignores_failures` | Is told that a sync went well when it failed | Be caught |
+| `bug_names_nothing` | Its renames do nothing | Be caught |
+
+`bitmagnet-parquet/tests/publish_pg` runs the same program without the model:
+
+- `cases` has each bug that was found, one by one.
+- `histories` has Ephyra pick changes, commands, two at once, failures, kills and power cuts. In the
+  end one seal and one delta must be enough for the files to have what PostgreSQL has.
+
+```sh
+export BITMAGNET_PARQUET_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/a_migrated_database?sslmode=disable'
+spock test docs/dev/rust-rewrite/spec/parquet_publish.spock
+cargo test -p bitmagnet-parquet --test publish_pg -- --ignored --test-threads=1
+```
+
+`BITMAGNET_PARQUET_HISTORIES` sets how many histories.
+
+### Damaged files
+
+Every command and the file search check, before they use the store, that each file with a name has a
+whole Parquet footer. They stop with the name of the file if not. The file search goes on with what
+it had loaded. Damage between the first and the last bytes of a file is not noticed.
+
+- **A delta or the watermark:** the next command makes it again, from PostgreSQL and the manifest.
+- **A base, a segment or the manifest:** `bitmagnet-parquet compact` builds everything again. An older
+  copy of the base is no way back once `merge-base` has pruned deletions that it does not have: it
+  would keep those torrents for ever.
 
 ## Comparing whole jobs with Go
 

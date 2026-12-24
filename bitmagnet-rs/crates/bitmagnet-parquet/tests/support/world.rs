@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context as _, Result};
+use anyhow::{ensure, Context as _, Result};
 use bitmagnet_model::BlobFile;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions as _, PgPool};
 
 use super::disk::{Contents, Disk};
 use super::traced::{Bug, Stop, Traced};
-use super::tree::{self, Files};
+use super::tree::{self, Files, Layer};
 
 /// Names a migrated database. A [`World`] works in a copy of it.
 const TEMPLATE_URL: &str = "BITMAGNET_PARQUET_TEST_DATABASE_URL";
@@ -30,6 +30,21 @@ pub(crate) fn time_of(change: i64) -> i64 {
     BEGIN + UNIT * change
 }
 
+pub(crate) fn hash(torrent: u8) -> String {
+    hex::encode([torrent; 20])
+}
+
+/// Whether a path is the directory of a generation or of a segment, or lies in one. It may not
+/// have its last name yet.
+pub(crate) fn is_in_a_version(root: &Path, path: &Path) -> bool {
+    let below = path.strip_prefix(root).unwrap_or(path);
+    let version = below.components().nth(1);
+    version.is_some_and(|name| {
+        let name = name.as_os_str().as_encoded_bytes();
+        name.starts_with(b"v") || name.starts_with(b"draft")
+    })
+}
+
 pub(crate) struct World {
     pool: PgPool,
     database: PgConnectOptions,
@@ -39,6 +54,8 @@ pub(crate) struct World {
     root: PathBuf,
     disk: Arc<Mutex<Disk>>,
     bug: Bug,
+    /// The last change of each torrent, a deletion too.
+    changes: BTreeMap<String, i64>,
 }
 
 impl World {
@@ -80,6 +97,7 @@ impl World {
             cuts: 0,
             root,
             bug: Bug::None,
+            changes: BTreeMap::new(),
         })
     }
 
@@ -89,7 +107,8 @@ impl World {
     }
 
     /// Adds a torrent, or writes it again, with one file that says which change this is.
-    pub(crate) async fn put(&self, torrent: u8, change: i64) -> Result<()> {
+    pub(crate) async fn put(&mut self, torrent: u8, change: i64) -> Result<()> {
+        self.changes.insert(hash(torrent), change);
         let file = BlobFile {
             index: 0,
             path: format!("change{change}.mkv"),
@@ -111,17 +130,20 @@ impl World {
     }
 
     /// The trigger records the deletion, and this sets its time.
-    pub(crate) async fn delete(&self, torrent: u8, change: i64) -> Result<()> {
+    pub(crate) async fn delete(&mut self, torrent: u8, change: i64) -> Result<()> {
+        self.changes.insert(hash(torrent), change);
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM torrents WHERE info_hash = $1")
             .bind(vec![torrent; 20])
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE deleted_torrents SET deleted_at = to_timestamp($2) WHERE info_hash = $1")
-            .bind(vec![torrent; 20])
-            .bind(time_of(change))
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE deleted_torrents SET deleted_at = to_timestamp($2) WHERE info_hash = $1",
+        )
+        .bind(vec![torrent; 20])
+        .bind(time_of(change))
+        .execute(&mut *tx)
+        .await?;
         Ok(tx.commit().await?)
     }
 
@@ -152,7 +174,12 @@ impl World {
             .env("RUST_LOG", "warn")
             .stdin(Stdio::null())
             .stdout(Stdio::null());
-        Traced::start(command, Arc::clone(&self.disk), time_of(now) + LAG, self.bug)
+        Traced::start(
+            command,
+            Arc::clone(&self.disk),
+            time_of(now) + LAG,
+            self.bug,
+        )
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -192,10 +219,93 @@ impl World {
     }
 
     /// What a power cut would leave now, in a directory of its own.
-    pub(crate) fn left(&self, kept: &BTreeSet<&str>, contents: Contents) -> Result<tempfile::TempDir> {
+    pub(crate) fn left(
+        &self,
+        kept: &BTreeSet<&str>,
+        contents: Contents,
+    ) -> Result<tempfile::TempDir> {
         let left = tempfile::tempdir_in(self.dir.path())?;
         self.write_left(kept, contents, left.path())?;
         Ok(left)
+    }
+
+    /// Checks the promise of a tree, now and after each power cut that is possible now:
+    /// whatever has a name can be read in full, and the base and the segments have every change
+    /// up to the watermark.
+    pub(crate) async fn check(&self) -> Result<()> {
+        let torrents = self.torrents().await?;
+        self.check_tree(&self.root, &torrents).context("now")?;
+        let pending: Vec<&str> = self.pending()?.into_iter().collect();
+        for chosen in 0..1_u32 << pending.len() {
+            let kept = pending.iter().enumerate();
+            let kept: BTreeSet<&str> = kept
+                .filter(|(at, _)| chosen & 1 << at != 0)
+                .map(|(_, name)| *name)
+                .collect();
+            for contents in [Contents::Empty, Contents::CutShort, Contents::Zeros] {
+                let left = self.left(&kept, contents)?;
+                self.check_tree(left.path(), &torrents).with_context(|| {
+                    format!("after a power cut that kept the renames of {kept:?}")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A reader sees every change up to the watermark, too.
+    pub(crate) async fn check_what_a_reader_sees(&self) -> Result<()> {
+        let torrents = self.torrents().await?;
+        let mut layers = self.layers(&self.root)?;
+        if let Some(delta) = tree::current(&self.root, tree::DELTA)? {
+            layers.push(tree::layer(&delta, true)?);
+        }
+        self.check_layers(&self.root, layers, &torrents)
+    }
+
+    fn check_tree(&self, root: &Path, torrents: &BTreeMap<String, Files>) -> Result<()> {
+        if let Some(delta) = tree::current(root, tree::DELTA)? {
+            tree::layer(&delta, true)?;
+        }
+        self.check_layers(root, self.layers(root)?, torrents)
+    }
+
+    /// The base and the segments.
+    fn layers(&self, root: &Path) -> Result<Vec<Layer>> {
+        let mut layers = Vec::new();
+        if let Some(base) = tree::current(root, tree::BASE)? {
+            layers.push(tree::layer(&base, false)?);
+        }
+        let manifest = tree::manifest(root)?;
+        for segment in manifest
+            .map(|manifest| manifest.segments)
+            .unwrap_or_default()
+        {
+            layers.push(tree::segment(root, &segment)?);
+        }
+        Ok(layers)
+    }
+
+    fn check_layers(
+        &self,
+        root: &Path,
+        layers: Vec<Layer>,
+        torrents: &BTreeMap<String, Files>,
+    ) -> Result<()> {
+        let Some(watermark) = tree::watermark(root)? else {
+            return Ok(());
+        };
+        let found = tree::layered(layers);
+        for (hash, change) in &self.changes {
+            ensure!(
+                time_of(*change) > watermark || found.get(hash) == torrents.get(hash),
+                "torrent {hash} last changed in change {change}, and the watermark is {}. The \
+                 files have {:?}, and PostgreSQL has {:?}",
+                (watermark - BEGIN) as f64 / UNIT as f64,
+                found.get(hash),
+                torrents.get(hash)
+            );
+        }
+        Ok(())
     }
 
     fn write_left(&self, kept: &BTreeSet<&str>, contents: Contents, to: &Path) -> Result<()> {
