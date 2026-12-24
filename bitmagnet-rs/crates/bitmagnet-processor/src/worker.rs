@@ -75,7 +75,8 @@
 //! - **Split.** A job the loader or composer refuses whole, for a limit or
 //!   condition that a retry would meet again (conflicting content, a job
 //!   budget, another loader bound, a composer invariant), is replaced by one
-//!   job per distinct torrent. A single-torrent job fails at
+//!   job per distinct torrent. So is a job with a value that PostgreSQL refuses to
+//!   save, as it doesn't say whose value it is. A single-torrent job fails at
 //!   once instead: `unsupported process_torrent job: <error>` (reasons
 //!   `conflict`, `unsupported`).
 //! - **Unsupported payload.** A payload outside the organic admission
@@ -902,6 +903,18 @@ impl ProcessTorrentWorker {
                     JobVerdict::Split(jobs)
                 })
             }
+            Err(PersistWriterPlanError::Persist(error)) if sole && error.is_about_the_data() => {
+                let reason = AbstainReason::Unsupported;
+                let error = error.to_string();
+                Err(split_or_fail(
+                    job,
+                    &params,
+                    one_by_one(&params),
+                    reason,
+                    "",
+                    &error,
+                ))
+            }
             Err(error) => Ok(self.persist_failure(&job.id, &error)),
         }
     }
@@ -1372,13 +1385,27 @@ fn sole_plan_failure(
             let (unsupported, others) = params.info_hashes.iter().copied().partition(is_refused);
             (vec![unsupported, others], refusal_lines(refused))
         }
-        _ => {
-            let mut seen = BTreeSet::new();
-            let distinct = params.info_hashes.iter().filter(|id| seen.insert(**id));
-            let alone = distinct.map(|id| vec![*id]).collect();
-            (alone, error.to_string())
-        }
+        _ => (one_by_one(params), error.to_string()),
     };
+    Err(split_or_fail(job, params, groups, reason, detail, &error))
+}
+
+/// Each torrent of the job alone, for an error that doesn't say which one it is about.
+fn one_by_one(params: &ProcessTorrentParams) -> Vec<Vec<ProtocolId>> {
+    let mut seen = BTreeSet::new();
+    let distinct = params.info_hashes.iter().filter(|id| seen.insert(**id));
+    distinct.map(|id| vec![*id]).collect()
+}
+
+/// Replaces the job by one for each of these groups. If there is only one, it fails now.
+fn split_or_fail(
+    job: &DequeuedJob,
+    params: &ProcessTorrentParams,
+    groups: Vec<Vec<ProtocolId>>,
+    reason: AbstainReason,
+    detail: &str,
+    error: &str,
+) -> Refusal {
     match split_jobs(params, job.priority, groups) {
         Ok(jobs) if jobs.len() > 1 => {
             tracing::warn!(
@@ -1389,7 +1416,7 @@ fn sole_plan_failure(
                 jobs = jobs.len(),
                 "splitting unsupported process_torrent job"
             );
-            return Err(Refusal::Split(reason, jobs));
+            return Refusal::Split(reason, jobs);
         }
         Ok(_) => {}
         Err(split_error) => {
@@ -1403,10 +1430,10 @@ fn sole_plan_failure(
         detail,
         "failing unsupported process_torrent job"
     );
-    Err(Refusal::Fail(
+    Refusal::Fail(
         reason,
         format!("{GO_HANDLER_ERROR_PREFIX}unsupported process_torrent job: {error}"),
-    ))
+    )
 }
 
 /// One line for each of these torrents: the reason's name, then the refusal, with the

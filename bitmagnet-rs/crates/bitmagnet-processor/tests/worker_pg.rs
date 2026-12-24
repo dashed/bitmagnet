@@ -7008,6 +7008,130 @@ async fn other_jobs(pool: &PgPool, id: &str) -> BTreeMap<String, (String, i32, i
     .collect()
 }
 
+/// PostgreSQL refuses a value of one torrent, here for an index that has no room for it. No
+/// retry changes that, and PostgreSQL doesn't say whose value it is, so each torrent of the
+/// job gets a job of its own. The others are saved, and this one fails at once with
+/// PostgreSQL's reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_sole_worker_splits_a_job_that_postgresql_refuses_to_save() {
+    let pool = connect().await;
+    seed_tmdb_fixture(&pool).await;
+    let episodes = "(SELECT jsonb_build_object('1', jsonb_object_agg(n::text, '{}'::jsonb)) \
+                     FROM generate_series(1, 1000) AS n)";
+    seed_hint(&pool, HASH_UNKNOWN, "tv_show", &[("episodes", episodes)]).await;
+    sqlx::raw_sql(
+        "DROP INDEX IF EXISTS small_index; \
+         CREATE INDEX small_index ON torrent_contents (episodes)",
+    )
+    .execute(&pool)
+    .await
+    .expect("add an index without room for a thousand episodes");
+    let hashes = [HASH_LOCAL, HASH_UNKNOWN, HASH_FOUND];
+    let mut trace = SpecTrace::start(
+        &pool,
+        "refused-write",
+        &[
+            (HASH_LOCAL, "Good"),
+            (HASH_UNKNOWN, "Unwritable"),
+            (HASH_FOUND, "Good"),
+        ],
+    )
+    .await;
+    let payload = format!(r#"{{"InfoHashes":["{}"]}}"#, hashes.join("\",\""));
+    let id = enqueue_raw_at(&pool, &payload, 10).await;
+    trace.enqueued(&pool).await;
+    let tmdb = FakeTmdb::new(found_answers());
+    let (_, sole, registry) = sole_metrics();
+    let worker = sole_worker(&pool, &tmdb).with_sole_metrics(sole);
+
+    let outcome = worker.run_once().await.unwrap();
+    trace.polled(&pool).await;
+    assert!(
+        matches!(&outcome, AdmittedConsumeOutcome::Split { job, children: 3 } if job.id == id),
+        "{outcome:?}"
+    );
+    let mut errors = Vec::new();
+    for _ in hashes {
+        let outcome = worker.run_once().await.unwrap();
+        trace.polled(&pool).await;
+        match outcome {
+            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }) => {}
+            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error }) => {
+                assert!(job.payload.contains(HASH_UNKNOWN), "{}", job.payload);
+                errors.push(error);
+            }
+            other => panic!("expected a settled job, got {other:?}"),
+        }
+    }
+    sqlx::query("DROP INDEX small_index")
+        .execute(&pool)
+        .await
+        .expect("drop the index");
+    assert!(
+        matches!(&errors[..], [error] if error.contains("exceeds btree version 4 maximum 2704")),
+        "{errors:?}"
+    );
+    let image = live_image(&pool).await;
+    assert!(attached(&image, HASH_LOCAL, "\"42\""), "{image:#?}");
+    assert!(attached(&image, HASH_FOUND, "\"777\""), "{image:#?}");
+    assert_eq!(
+        sole_counts(&registry),
+        BTreeMap::from([
+            ("failed/deterministic/unsupported".to_owned(), 1),
+            ("split/unsupported".to_owned(), 1),
+        ])
+    );
+    assert_eq!(queue_job_count(&pool).await, 4);
+}
+
+/// Only an error about the data splits a job. After any other, the same job runs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_sole_worker_splits_a_job_only_for_what_no_retry_changes() {
+    let pool = connect().await;
+    let drop_fault = "DROP FUNCTION IF EXISTS refuse() CASCADE";
+    for (code, splits) in [
+        ("22021", true),  // a byte that the encoding doesn't have
+        ("22003", true),  // a number out of range
+        ("23502", true),  // a missing value
+        ("23514", true),  // a failed check
+        ("54000", true),  // a value that an index has no room for
+        ("23503", false), // a missing reference
+        ("23505", false), // a duplicate key
+        ("40P01", false), // a deadlock
+        ("53100", false), // a full disk
+        ("57014", false), // a cancelled statement
+    ] {
+        seed_tmdb_fixture(&pool).await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "{drop_fault}; \
+             CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '{code}'; END $$; \
+             CREATE TRIGGER refuse BEFORE INSERT ON torrent_contents \
+             FOR EACH ROW EXECUTE FUNCTION refuse()"
+        )))
+        .execute(&pool)
+        .await
+        .expect("refuse every row");
+        let payload = format!(r#"{{"InfoHashes":["{HASH_LOCAL}","{HASH_FOUND}"]}}"#);
+        enqueue_raw(&pool, &payload).await;
+        let worker = sole_worker(&pool, &FakeTmdb::new(found_answers()));
+        let outcome = worker.run_once().await;
+        sqlx::raw_sql(drop_fault)
+            .execute(&pool)
+            .await
+            .expect("remove the trigger");
+        let outcome = outcome.unwrap_or_else(|error| panic!("{code}: {error}"));
+        let is_expected = match &outcome {
+            AdmittedConsumeOutcome::Split { children: 2, .. } => splits,
+            AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. }) => !splits,
+            _ => false,
+        };
+        assert!(is_expected, "{code}: {outcome:?}");
+    }
+}
+
 /// A job the loader refuses whole, here for one torrent's sources: the
 /// queue's only consumer replaces it with Go's retry job for each distinct
 /// torrent and settles it processed. Each then runs alone: the two the

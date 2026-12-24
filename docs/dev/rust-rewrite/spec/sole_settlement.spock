@@ -22,8 +22,11 @@ const RETRY: Retry;
 // A job with torrents that the worker can't take is split into those and the others, before
 // anything else is done. Otherwise they go into the retry job.
 const CARVE_IS_A_SPLIT: Bool;
-// PostgreSQL can refuse any write of a job, as often as it likes.
+// The database can fail any write of a job, as often as it likes: a lost connection, a full disk.
 const WRITES_FAIL: Bool;
+// If PostgreSQL refuses a value, the job is split into one for each torrent. Otherwise it runs
+// again as a whole, until it fails.
+const REFUSED_WRITE_IS_A_SPLIT: Bool;
 // A torrent to delete is work, whatever its neighbours do. Go deletes it only beside one that
 // is persisted.
 const DELETES_ALONE: Bool;
@@ -42,6 +45,7 @@ const SOLE: Bool;
 
 // Good: persisted. Refused: the worker can't take its hint or association. Flaky: each run may
 // fail it. TooBig: the loader refuses the whole job it is in.
+// Unwritable: it is classified, and PostgreSQL refuses a value of its rows. It doesn't say whose.
 // Clashing: good alone, but two of them can't be persisted together, so their job is refused.
 // Doomed: the classifier deletes it.
 // Locked: TMDB has to be asked, and turns the worker's key down. Only a trace has one.
@@ -50,6 +54,7 @@ type Kind =
     | Refused
     | Flaky
     | TooBig
+    | Unwritable
     | Clashing
     | Doomed
     | Locked
@@ -110,7 +115,14 @@ impl State {
     // One job of every torrent, and perhaps a job of one of them already pending.
     action init() -> State {
         let kind = one_of(
-            maps({t for t: Torrent}, {Good, Refused, Flaky, TooBig, Clashing, Doomed})
+            maps(
+                {t for t: Torrent},
+                {Good, Refused, Flaky, TooBig, Clashing, Doomed} | if SOLE {
+                    {Unwritable}
+                } else {
+                    {}
+                }
+            )
         );
         let extra = one_of({t for t: Torrent}.subsets());
         require extra.len() <= (if OVERLAP { 1 } else { 0 });
@@ -255,6 +267,11 @@ impl State {
     action split_or_fail(self, job: Set<Torrent>) -> State {
         require self.phase == Idle && job in self.active.keys() && !self.claimed;
         require SOLE && self.refused_whole(job) && !self.is_carved(job);
+        self.split(job)
+    }
+
+    // A job for each torrent. One that is alone fails.
+    fn split(self, job: Set<Torrent>) -> State {
         let children = {{t} for t in job};
         if job.len() == 1 && SINGLE_FAILS {
             self.fail(job)
@@ -263,6 +280,7 @@ impl State {
             Self {
                 ..self.end(job, Processed).insert(children),
                 claimed: ONE_JOB_PER_POLL,
+                phase: Idle,
             }
         } else {
             Self {
@@ -406,6 +424,7 @@ impl State {
     action persist(self) -> State {
         let ready = one_of(self.ready_to_persist());
         let (job, bad, doomed) = ready;
+        require self.unwritable(job - bad - doomed) == {};
         let changed = {t for t in doomed if self.kind[t] != Doomed};
         let left = if RECHECKS { changed } else { {} };
         Self {
@@ -417,7 +436,19 @@ impl State {
         }
     }
 
-    // PostgreSQL refuses it, so none of the job is saved, and the whole job fails.
+    // One transaction writes all of the job, so nothing of it is saved. To try again doesn't help.
+    action refused_write(self) -> State {
+        let ready = one_of(self.ready_to_persist());
+        let (job, bad, doomed) = ready;
+        require self.unwritable(job - bad - doomed) != {};
+        if REFUSED_WRITE_IS_A_SPLIT { self.split(job) } else { self.retry_or_fail(job) }
+    }
+
+    fn unwritable(self, torrents: Set<Torrent>) -> Set<Torrent> {
+        {t for t in torrents if self.kind[t] == Unwritable}
+    }
+
+    // Nothing of the job is saved, and it is nobody's fault.
     action fail_to_persist(self) -> State {
         require WRITES_FAIL;
         let ready = one_of(self.ready_to_persist());
@@ -479,6 +510,7 @@ impl State {
             self.publish(),
             self.publish_nothing(),
             self.persist(),
+            self.refused_write(),
             self.fail_to_persist(),
             self.settle(),
             self.insert_owed(),
@@ -613,6 +645,7 @@ model sole_worker {
     const RETRY = InTheSettle;
     const CARVE_IS_A_SPLIT = true;
     const WRITES_FAIL = false;
+    const REFUSED_WRITE_IS_A_SPLIT = true;
     const DELETES_ALONE = true;
     const RECHECKS = true;
     const CHANGES = 1;
@@ -699,11 +732,19 @@ model no_redo_misses_nothing {
     expect = ok;
 }
 
-// Known limit: at the last run of a job, a write that PostgreSQL refuses fails every torrent of
-// the job, although one of them alone may be to blame. The worker can't tell which. To split the
-// job then would tell, but when all writes fail, as with a full disk, it leaves a failed row for
-// each torrent instead of one for the job. No torrent whose rows PostgreSQL refuses is known.
-model known_limit_a_refused_write_fails_the_job {
+// Go, and the worker before: one torrent that PostgreSQL refuses fails the others too.
+model bug_a_refused_write_fails_the_job {
+    ..sole_worker;
+    const REFUSED_WRITE_IS_A_SPLIT = false;
+    invariants = [State::good_torrents_never_fail];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::good_torrents_never_fail);
+}
+
+// Known limit: if the database fails every write of a job, at its last run too, the job fails.
+// That is not about a torrent, and a job for each would fail as well, with a row for each.
+model known_limit_a_failing_database_fails_the_job {
     ..sole_worker;
     const WRITES_FAIL = true;
     invariants = [State::good_torrents_never_fail];
@@ -712,8 +753,8 @@ model known_limit_a_refused_write_fails_the_job {
     expect = invariant(State::good_torrents_never_fail);
 }
 
-model a_refused_write_loses_nothing {
-    ..known_limit_a_refused_write_fails_the_job;
+model a_failing_database_loses_nothing {
+    ..known_limit_a_failing_database_fails_the_job;
     invariants = [
         State::no_torrent_lost,
         State::deletes_what_it_read,
@@ -759,7 +800,8 @@ model rows_agree {
     fairness = [];
 }
 
-// The worker beside Go: a job that it can't do is still there for Go, as it was.
+// The worker beside Go: a job that it can't do is still there for Go, as it was. If PostgreSQL
+// refuses a value there, the job runs again and then fails, as Go does it. That is not in here.
 model beside_go {
     ..sole_worker;
     type Torrent = {t1, t2};
@@ -811,6 +853,7 @@ model traces {
         State::publish,
         State::publish_nothing,
         State::persist,
+        State::refused_write,
         State::fail_to_persist,
         State::settle,
         State::insert_owed,
@@ -831,6 +874,12 @@ model traces_carves_into_the_retry_job {
     ..traces;
     const RETRY = BeforeTheWrite;
     const CARVE_IS_A_SPLIT = false;
+    invariants = [];
+}
+
+model traces_a_refused_write_fails_the_job {
+    ..traces;
+    const REFUSED_WRITE_IS_A_SPLIT = false;
     invariants = [];
 }
 

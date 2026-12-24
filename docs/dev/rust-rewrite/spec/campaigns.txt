@@ -133,11 +133,13 @@ model sole_settlement::bug_publish_after_the_settle                       invari
 model sole_settlement::fails_once                                         ok
 model sole_settlement::bug_retry_job_before_the_write                     invariant State::fails_once
 model sole_settlement::bug_carves_into_the_retry_job                      invariant State::fails_once
-model sole_settlement::known_limit_a_refused_write_fails_the_job          invariant State::good_torrents_never_fail
-model sole_settlement::a_refused_write_loses_nothing                      ok
+model sole_settlement::bug_a_refused_write_fails_the_job                  invariant State::good_torrents_never_fail
+model sole_settlement::known_limit_a_failing_database_fails_the_job       invariant State::good_torrents_never_fail
+model sole_settlement::a_failing_database_loses_nothing                   ok
 model sole_settlement::traces                                             ok in only 0 states
 model sole_settlement::traces_split_a_single_torrent                      ok in only 0 states
 model sole_settlement::traces_carves_into_the_retry_job                   ok in only 0 states
+model sole_settlement::traces_a_refused_write_fails_the_job               ok in only 0 states
 model sole_settlement::rows_agree                                         ok
 model sole_settlement::commits                                            ok in only 0 states
 model sole_settlement::bug_delete_needs_a_neighbour                       invariant State::no_torrent_lost
@@ -357,6 +359,7 @@ trace sole_settlement/delete-beside-good::traces                             mat
 trace sole_settlement/delete-changed::traces                                 matches all 5 lines
 trace sole_settlement/delete-redo::traces                                    matches all 6 lines
 trace sole_settlement/redo::traces                                           matches all 6 lines
+trace sole_settlement/refused-write::traces                                  matches all 6 lines
 trace sole_settlement/retry-key-check-500::traces                            matches all 5 lines
 trace sole_settlement/retry-transport::traces                                matches all 5 lines
 trace sole_settlement/split::traces                                          matches all 6 lines
@@ -365,6 +368,7 @@ trace sole_settlement/transport-error::traces                                mat
 
 trace sole_settlement/split::traces_split_a_single_torrent                   diverges at line 5
 trace sole_settlement/carve::traces_carves_into_the_retry_job                diverges at line 3
+trace sole_settlement/refused-write::traces_a_refused_write_fails_the_job    diverges at line 3
 trace sole_settlement/delete-alone::traces_delete_needs_a_neighbour          diverges at line 3
 trace sole_settlement/delete-beside-failed::traces_delete_needs_a_neighbour  diverges at line 3
 trace sole_settlement/delete-beside-good::traces_delete_needs_a_neighbour    matches all 3 lines

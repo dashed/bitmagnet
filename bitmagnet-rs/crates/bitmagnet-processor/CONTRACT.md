@@ -2005,6 +2005,25 @@ What differs from Go:
   other job for the ones that TMDB had failed. Go has one more job for those.
 - New jobs of a split have the priority of the old one. The job for failed torrents
   still has priority 0, as in Go.
+- In sole mode, a torrent with a value that PostgreSQL refuses fails alone (see below). In Go, its
+  whole job is tried again and then fails.
+
+**A value that PostgreSQL refuses.** All torrents of a job are written in one transaction, so one
+bad value undoes the others too, and PostgreSQL doesn't say whose it was. A retry meets it again.
+So a sole worker then does what it does with a job that the loader refuses: it splits
+it into one job for each torrent. The others are saved, and the one to blame fails at once with
+PostgreSQL's reason. This is for errors that are about the data:
+
+- SQLSTATE class 22 (a value that the type can't hold) and 54 (one that an index can't hold)
+- 23502 (a missing value) and 23514 (a failed check)
+- what the worker itself refuses before it writes
+
+Everything else is tried again as a whole, such as a lost connection or a full disk. So are
+23503 and 23505, a missing reference and a duplicate key, because someone who writes at the same time
+can cause them.
+
+A job has at most 100 torrents (`check_organic_payload`), so a split makes at most 100 jobs. They ask
+TMDB again for torrents that it had answered.
 
 `ConsumeOutcome::Processed` now means that no torrent is left. A job that leaves others behind is
 `AdmittedConsumeOutcome::Split` with their number. In the metrics both are `processed`.
@@ -2023,8 +2042,10 @@ What differs from Go:
   commits and settles fail. It must not fit a model in which the new job comes first.
 - `job_parity` runs both new jobs to their end and compares the rows with Go's.
 
-**Known limit.** At a job's last run, a write that PostgreSQL refuses fails every torrent of the
-job, although one of them alone may be to blame. The worker can't tell which. To split the job
-then would tell. But when all writes fail, as with a full disk, that leaves a failed job for each
-torrent instead of one. No torrent is known whose rows PostgreSQL refuses.
-`known_limit_a_refused_write_fails_the_job` in `sole_settlement.spock` is this case.
+- `a_sole_worker_splits_a_job_that_postgresql_refuses_to_save` has an index without room for one
+  torrent's value. In `sole_settlement.spock` no good torrent may fail for such a neighbour, and the
+  worker without the split breaks that (`bug_a_refused_write_fails_the_job`).
+
+**Known limit.** If the database fails every write of a job, at its last run too, the job fails
+with all its torrents (`known_limit_a_failing_database_fails_the_job`). That is about no torrent, and a
+job for each would fail as well.
