@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use bitmagnet_blocking::BlockingError;
-use bitmagnet_processor::{BlockingManager, BoxError, WorkerLiveness};
+use bitmagnet_processor::{BlockingManager, BoxError, DeleteTarget, WorkerLiveness};
 use ephyra::prelude::*;
 use ephyra::{gens, TestResult};
 use futures::future::BoxFuture;
@@ -343,20 +343,21 @@ impl Watched {
 }
 
 impl BlockingManager for Watched {
-    fn block<'a>(&'a self, info_hashes: &'a [String]) -> BoxFuture<'a, Result<(), BoxError>> {
+    fn block<'a>(&'a self, targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
         Box::pin(async move {
+            let named = targets.first().map(|target| target.info_hash.to_string());
             let job = self
                 .recorder
                 .banned
                 .iter()
-                .position(|banned| banned.as_ref() == info_hashes.first())
+                .position(|banned| *banned == named)
                 .expect("a blocking job of this run")
                 + 1;
             let phase = self.recorder.phase();
             let blocked = self
                 .run(
                     self.next_fails(),
-                    BlockingManager::block(&self.manager, info_hashes),
+                    BlockingManager::block(&self.manager, targets),
                 )
                 .await;
             let action = if blocked.is_ok() {
@@ -586,10 +587,12 @@ fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
             .collect();
         format!("{{{}}}", of_kind.join(", "))
     };
+    // Today's worker may take a job with a claim that was on its way at the stop (#53).
     let config = format!(
         "INIT TraceInit\nNEXT TraceNext\nCONSTANTS\n Blocking = {}\n Stuck = {}\n Plain = {}\n \
          MaxExcluded = {}\n ForgetsOldest = FALSE\n NoTimedFlush = FALSE\n NoFinalFlush = FALSE\n \
-         DropsFailedFlush = FALSE\n PollsAfterStop = FALSE\n SkipsDeletes = FALSE\n\
+         DropsFailedFlush = FALSE\n PollsAfterStop = FALSE\n SkipsDeletes = FALSE\n \
+         WaitsForItsJob = FALSE\n ClaimsAfterStop = TRUE\n RetriesAtOnce = FALSE\n MayStall = FALSE\n\
          INVARIANTS TypeOK DeletedIsRemembered ProcessedMeansDeleted CleanExitFlushesAll NoSpin\n\
          PROPERTY NoPollAfterStop\n",
         numbers(Job::blocks),

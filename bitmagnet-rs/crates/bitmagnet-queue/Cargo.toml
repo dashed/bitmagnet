@@ -9,6 +9,8 @@ description = "Phase-3 Lane Q — PG job-queue substrate for the bitmagnet Rust 
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# The jitter of a worker's pauses.
+fastrand = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

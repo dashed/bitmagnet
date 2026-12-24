@@ -14,6 +14,7 @@
 \* excluded   ProcessTorrentWorker::exclude and excluded_ids
 \* flushDue   the clock; cleared by flush_if_due
 \* stop       SIGTERM
+\* database   PostgreSQL, or the network to it
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
@@ -27,7 +28,12 @@ CONSTANTS
     NoFinalFlush,       \* the process exits without flushing
     DropsFailedFlush,   \* a failed flush empties the buffer
     PollsAfterStop,     \* a stop that arrives during a flush is not noticed
-    SkipsDeletes        \* a job may be processed without blocking and deleting its torrent
+    SkipsDeletes,       \* a job may be processed without blocking and deleting its torrent
+    WaitsForItsJob,     \* a stop waits until the job ends, however long that takes (Consumer, pg.rs)
+    ClaimsAfterStop,    \* a claim in flight at a stop may still take a job (run_until, worker.rs)
+    RetriesAtOnce,      \* a job whose claim was lost with its connection is claimed again at once
+    \* This one does not: it allows one outage of the database.
+    MayStall
 
 Jobs == Blocking \cup Stuck \cup Plain      \* numbers, in claim order
 None == 0
@@ -43,10 +49,11 @@ VARIABLES
     excluded,           \* the exclusion list, oldest first
     refused,            \* jobs refused since the loop last slept
     flushDue, stop,
-    outcome             \* what the shutdown reported
+    outcome,            \* what the shutdown reported
+    database            \* "up", "stalled" while it does not answer, "back" after that
 
 vars == <<loop, back, job, step, status, buffer, gone, filter, lost, excluded,
-          refused, flushDue, stop, outcome>>
+          refused, flushDue, stop, outcome, database>>
 jobVars == <<job, step, status>>
 hashVars == <<buffer, gone, filter, lost>>
 listVars == <<excluded, refused>>
@@ -54,6 +61,7 @@ listVars == <<excluded, refused>>
 Range(s) == {s[i] : i \in 1..Len(s)}
 Off == {"exited", "killed"}
 Settled == {"processed", "failed"}
+Answers == database # "stalled"
 Claimable == {j \in Jobs : status[j] \in {"pending", "retry"} /\ j \notin Range(excluded)}
 \* ORDER BY (status = 'retry'), priority, run_after
 ClaimedBefore(j, k) == \/ status[j] = "pending" /\ status[k] = "retry"
@@ -64,7 +72,7 @@ Init ==
     /\ status = [j \in Jobs |-> "pending"]
     /\ buffer = {} /\ gone = {} /\ filter = {} /\ lost = {}
     /\ excluded = <<>> /\ refused = {}
-    /\ flushDue = FALSE /\ stop = FALSE /\ outcome = "none"
+    /\ flushDue = FALSE /\ stop = FALSE /\ outcome = "none" /\ database = "up"
 
 ---------------------------------------------------------------------------
 \* The outside world
@@ -72,17 +80,17 @@ Init ==
 Terminate ==
     /\ loop \notin Off /\ ~stop
     /\ stop' = TRUE
-    /\ UNCHANGED <<loop, back, jobVars, hashVars, listVars, flushDue, outcome>>
+    /\ UNCHANGED <<loop, back, jobVars, hashVars, listVars, flushDue, outcome, database>>
 
 FlushFallsDue ==
     /\ ~NoTimedFlush /\ ~flushDue /\ loop \notin Off \cup {"final"}
     /\ flushDue' = TRUE
-    /\ UNCHANGED <<loop, back, jobVars, hashVars, listVars, stop, outcome>>
+    /\ UNCHANGED <<loop, back, jobVars, hashVars, listVars, stop, outcome, database>>
 
 RetryFallsDue(j) ==
     /\ status[j] = "waiting"
     /\ status' = [status EXCEPT ![j] = "retry"]
-    /\ UNCHANGED <<loop, back, job, step, hashVars, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<loop, back, job, step, hashVars, listVars, flushDue, stop, outcome, database>>
 
 \* The cool-off (10 minutes) outlasts a poll, so an exclusion ends only while the
 \* loop is in one of its long waits.
@@ -93,20 +101,31 @@ ExclusionExpires ==
     /\ loop \notin Off /\ excluded # <<>> /\ Assume_CoolOffOutlastsAPoll
     /\ excluded' = Tail(excluded)
     /\ refused' = refused \ {Head(excluded)}
-    /\ UNCHANGED <<loop, back, jobVars, hashVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<loop, back, jobVars, hashVars, flushDue, stop, outcome, database>>
+
+\* A lock, a broken network or a server that is gone. Steps that need an answer wait.
+Stall ==
+    /\ MayStall /\ database = "up"
+    /\ database' = "stalled"
+    /\ UNCHANGED <<loop, back, jobVars, hashVars, listVars, flushDue, stop, outcome>>
+
+Recover ==
+    /\ database = "stalled"
+    /\ database' = "back"
+    /\ UNCHANGED <<loop, back, jobVars, hashVars, listVars, flushDue, stop, outcome>>
 
 Kill ==
     /\ loop \notin Off
     /\ loop' = "killed" /\ job' = None /\ step' = "none"
     /\ lost' = lost \cup buffer /\ buffer' = {}
-    /\ UNCHANGED <<back, status, gone, filter, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<back, status, gone, filter, listVars, flushDue, stop, outcome, database>>
 
 Restart ==
     /\ loop \in Off
     /\ loop' = "top" /\ stop' = FALSE /\ flushDue' = FALSE /\ outcome' = "none"
     /\ excluded' = <<>> /\ refused' = {}
     /\ lost' = lost \cup buffer /\ buffer' = {}
-    /\ UNCHANGED <<back, jobVars, gone, filter>>
+    /\ UNCHANGED <<back, jobVars, gone, filter, database>>
 
 ---------------------------------------------------------------------------
 \* The loop
@@ -114,43 +133,50 @@ Restart ==
 StopAtTop ==
     /\ loop = "top" /\ stop
     /\ loop' = "final"
-    /\ UNCHANGED <<back, jobVars, hashVars, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<back, jobVars, hashVars, listVars, flushDue, stop, outcome, database>>
 
 FlushAtTop ==
     /\ loop = "top" /\ ~stop /\ flushDue
     /\ loop' = "flushing" /\ back' = "top"
-    /\ UNCHANGED <<jobVars, hashVars, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<jobVars, hashVars, listVars, flushDue, stop, outcome, database>>
 
 StartPoll ==
     /\ loop = "top" /\ ~stop /\ ~flushDue
     /\ loop' = "polling"
-    /\ UNCHANGED <<back, jobVars, hashVars, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<back, jobVars, hashVars, listVars, flushDue, stop, outcome, database>>
 
 Claim(j) ==
+    /\ Answers /\ (~stop \/ ClaimsAfterStop)
     /\ loop = "polling" /\ j \in Claimable /\ \A k \in Claimable : ClaimedBefore(j, k)
     /\ loop' = "job" /\ job' = j /\ step' = "claimed"
-    /\ UNCHANGED <<back, status, hashVars, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<back, status, hashVars, listVars, flushDue, stop, outcome, database>>
 
 \* No job is due, or the claim failed.
 PollWithoutJob ==
     /\ loop = "polling"
     /\ loop' = "idle" /\ refused' = {}
-    /\ UNCHANGED <<back, jobVars, hashVars, excluded, flushDue, stop, outcome>>
+    /\ UNCHANGED <<back, jobVars, hashVars, excluded, flushDue, stop, outcome, database>>
+
+\* The claim that is on its way is dropped, so its transaction rolls back.
+StopWhilePolling ==
+    /\ loop = "polling" /\ stop
+    /\ loop' = "final"
+    /\ UNCHANGED <<back, jobVars, hashVars, listVars, flushDue, stop, outcome, database>>
 
 IdleEnds ==
     /\ loop = "idle"
     /\ loop' = "top"
-    /\ UNCHANGED <<back, jobVars, hashVars, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<back, jobVars, hashVars, listVars, flushDue, stop, outcome, database>>
 
 FlushWhileIdle ==
-    /\ loop = "idle" /\ flushDue
+    /\ loop = "idle" /\ flushDue /\ ~stop
     /\ loop' = "flushing" /\ back' = "idle"
-    /\ UNCHANGED <<jobVars, hashVars, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<jobVars, hashVars, listVars, flushDue, stop, outcome, database>>
 
 StopWhileIdle ==
     /\ loop = "idle" /\ stop
     /\ loop' = "final"
-    /\ UNCHANGED <<back, jobVars, hashVars, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<back, jobVars, hashVars, listVars, flushDue, stop, outcome, database>>
 
 ---------------------------------------------------------------------------
 \* A job
@@ -162,21 +188,22 @@ MustBlock(j) == j \in Blocking /\ j \notin gone
 BlockBuffers(j) ==
     /\ loop = "job" /\ job = j /\ step = "claimed" /\ MustBlock(j)
     /\ step' = "blocked" /\ buffer' = buffer \cup {j}
-    /\ UNCHANGED <<loop, back, job, status, gone, filter, lost, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<loop, back, job, status, gone, filter, lost, listVars, flushDue, stop, outcome, database>>
 
 \* The manager flushes by itself on its first block, when full, or when late.
 BlockFlushes(j) ==
+    /\ Answers
     /\ loop = "job" /\ job = j /\ step = "claimed" /\ MustBlock(j)
     /\ step' = "blocked"
     /\ filter' = filter \cup buffer \cup {j} /\ gone' = gone \cup buffer \cup {j}
     /\ buffer' = {}
-    /\ UNCHANGED <<loop, back, job, status, lost, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<loop, back, job, status, lost, listVars, flushDue, stop, outcome, database>>
 
 \* The hash is buffered before the flush that fails.
 BlockFails(j) ==
     /\ loop = "job" /\ job = j /\ step = "claimed" /\ MustBlock(j)
     /\ step' = "failed" /\ buffer' = buffer \cup {j}
-    /\ UNCHANGED <<loop, back, job, status, gone, filter, lost, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<loop, back, job, status, gone, filter, lost, listVars, flushDue, stop, outcome, database>>
 
 \* The flush commits and its answer is lost: the connection broke, or the job was
 \* cut off while it waited. The worker still holds the hashes, and flushes them again.
@@ -184,34 +211,35 @@ BlockUnanswered(j) ==
     /\ loop = "job" /\ job = j /\ step = "claimed" /\ MustBlock(j)
     /\ step' = "failed" /\ buffer' = buffer \cup {j}
     /\ filter' = filter \cup buffer' /\ gone' = gone \cup buffer'
-    /\ UNCHANGED <<loop, back, job, status, lost, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<loop, back, job, status, lost, listVars, flushDue, stop, outcome, database>>
 
 Persist(j) ==
+    /\ Answers
     /\ loop = "job" /\ job = j /\ j \notin Stuck
     /\ step = "blocked" \/ (step = "claimed" /\ ~MustBlock(j))
     /\ step' = "persisted"
     /\ gone' = IF j \in Blocking THEN gone \cup {j} ELSE gone
-    /\ UNCHANGED <<loop, back, job, status, buffer, filter, lost, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<loop, back, job, status, buffer, filter, lost, listVars, flushDue, stop, outcome, database>>
 
 \* Go, and the worker before #47, when no other torrent of the job is classified.
 SkipDelete(j) ==
-    /\ SkipsDeletes
+    /\ SkipsDeletes /\ Answers
     /\ loop = "job" /\ job = j /\ step = "claimed" /\ MustBlock(j)
     /\ step' = "persisted"
-    /\ UNCHANGED <<loop, back, job, status, hashVars, listVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<loop, back, job, status, hashVars, listVars, flushDue, stop, outcome, database>>
 
 EndJob(j, next) ==
     /\ job' = None /\ step' = "none"
     /\ status' = [status EXCEPT ![j] = next]
-    /\ UNCHANGED <<back, hashVars, flushDue, stop, outcome>>
+    /\ UNCHANGED <<back, hashVars, flushDue, stop, outcome, database>>
 
 Settle(j) ==
-    /\ loop = "job" /\ job = j /\ step = "persisted"
+    /\ Answers /\ loop = "job" /\ job = j /\ step = "persisted"
     /\ loop' = "top" /\ EndJob(j, "processed") /\ UNCHANGED listVars
 
-\* A database error, a panic or the job timeout, at any step. One retry here.
+\* An error in the handler, a panic or the job timeout, at any step. One retry here.
 FailJob(j) ==
-    /\ loop = "job" /\ job = j /\ j \notin Stuck
+    /\ Answers /\ loop = "job" /\ job = j /\ j \notin Stuck
     /\ loop' = "top" /\ EndJob(j, IF status[j] = "pending" THEN "waiting" ELSE "failed") /\ UNCHANGED listVars
 
 Abstain(j) ==
@@ -226,10 +254,25 @@ Abstain(j) ==
        ELSE /\ excluded' = excluded /\ refused' = {}
             /\ loop' = "idle"
 
-\* The job outlived the shutdown grace. Its claim rolls back.
+\* Nobody waits for the claim's transaction any more. It rolls back, but for a COMMIT
+\* that was on its way: that one may still get through.
+DropJob(j) ==
+    \/ EndJob(j, status[j])
+    \/ step = "persisted" /\ EndJob(j, "processed")
+
+\* The job outlived the shutdown grace.
 Abandon(j) ==
+    /\ ~WaitsForItsJob
     /\ loop = "job" /\ job = j /\ stop
-    /\ loop' = "final" /\ EndJob(j, status[j]) /\ UNCHANGED listVars
+    /\ loop' = "final" /\ DropJob(j) /\ UNCHANGED listVars
+
+\* The claim's connection breaks. This counts as no retry, so the loop has to sleep.
+LoseJob(j) ==
+    /\ ~Answers /\ loop = "job" /\ job = j
+    /\ DropJob(j) /\ UNCHANGED excluded
+    /\ IF RetriesAtOnce
+       THEN loop' = "top" /\ refused' = refused \cup {j}
+       ELSE loop' = "idle" /\ refused' = {}
 
 ---------------------------------------------------------------------------
 \* The blocking manager's flush, on its timer or at shutdown
@@ -238,9 +281,10 @@ AfterTimedFlush ==
     /\ flushDue' = FALSE
     /\ loop' = IF back = "idle" THEN "idle"
                ELSE IF stop /\ ~PollsAfterStop THEN "final" ELSE "polling"
-    /\ UNCHANGED <<back, jobVars, listVars, stop, outcome>>
+    /\ UNCHANGED <<back, jobVars, listVars, stop, outcome, database>>
 
 TimedFlushCommits ==
+    /\ (Answers \/ buffer = {})
     /\ loop = "flushing" /\ AfterTimedFlush
     /\ filter' = filter \cup buffer /\ gone' = gone \cup buffer /\ buffer' = {}
     /\ UNCHANGED lost
@@ -250,6 +294,7 @@ FlushedOrNot ==
     \/ UNCHANGED <<gone, filter>>
     \/ filter' = filter \cup buffer /\ gone' = gone \cup buffer
 
+\* It fails, or its time is over.
 TimedFlushFails ==
     /\ loop = "flushing" /\ buffer # {} /\ AfterTimedFlush
     /\ buffer' = IF DropsFailedFlush THEN {} ELSE buffer
@@ -257,9 +302,10 @@ TimedFlushFails ==
 
 Exit(result) ==
     /\ loop' = "exited" /\ outcome' = result
-    /\ UNCHANGED <<back, jobVars, listVars, flushDue, stop>>
+    /\ UNCHANGED <<back, jobVars, listVars, flushDue, stop, database>>
 
 ExitFlushed ==
+    /\ Answers
     /\ loop = "final" /\ ~NoFinalFlush /\ buffer # {} /\ Exit("flushed")
     /\ filter' = filter \cup buffer /\ gone' = gone \cup buffer /\ buffer' = {}
     /\ UNCHANGED lost
@@ -274,7 +320,7 @@ ExitFlushFailed ==
 
 ---------------------------------------------------------------------------
 LoopStep ==
-    \/ StopAtTop \/ FlushAtTop \/ StartPoll \/ IdleEnds
+    \/ StopAtTop \/ FlushAtTop \/ StartPoll \/ StopWhilePolling \/ IdleEnds
     \/ \E j \in Jobs : Claim(j) \/ BlockBuffers(j) \/ BlockFlushes(j) \/ Persist(j)
                        \/ SkipDelete(j) \/ Settle(j) \/ Abstain(j)
     \/ TimedFlushCommits \/ ExitFlushed \/ ExitNothingPending
@@ -282,13 +328,15 @@ LoopStep ==
 Next ==
     \/ LoopStep
     \/ PollWithoutJob \/ FlushWhileIdle \/ StopWhileIdle
-    \/ \E j \in Jobs : BlockFails(j) \/ BlockUnanswered(j) \/ FailJob(j) \/ Abandon(j) \/ RetryFallsDue(j)
+    \/ \E j \in Jobs : BlockFails(j) \/ BlockUnanswered(j) \/ FailJob(j) \/ Abandon(j) \/ LoseJob(j)
+                       \/ RetryFallsDue(j)
     \/ TimedFlushFails \/ ExitFlushFailed
-    \/ Terminate \/ FlushFallsDue \/ ExclusionExpires \/ Kill \/ Restart
+    \/ Terminate \/ FlushFallsDue \/ ExclusionExpires \/ Stall \/ Recover \/ Kill \/ Restart
 
 \* The loop keeps running, a job whose block failed ends, and a flush that is tried
-\* again and again commits in the end.
-Spec ==
+\* again and again commits in the end. A grace, and the time for a flush, end whether
+\* or not the database answers. Nothing says that it ever does.
+OutageSpec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(LoopStep) /\ WF_vars(FlushFallsDue)
     /\ WF_vars(PollWithoutJob /\ Claimable = {})
@@ -297,6 +345,11 @@ Spec ==
     /\ SF_vars(TimedFlushCommits)
     /\ \A j \in Jobs : SF_vars(Claim(j)) /\ WF_vars(RetryFallsDue(j))
                        /\ WF_vars(FailJob(j) /\ step = "failed")
+                       /\ WF_vars(Abandon(j) /\ ~Answers)
+    /\ WF_vars((TimedFlushFails \/ ExitFlushFailed) /\ ~Answers)
+
+\* An outage ends.
+Spec == OutageSpec /\ WF_vars(Recover)
 
 ---------------------------------------------------------------------------
 \* Rules
@@ -308,6 +361,7 @@ TypeOK ==
     /\ buffer \subseteq Blocking /\ gone \subseteq Blocking /\ filter \subseteq Blocking
     /\ Len(excluded) <= MaxExcluded
     /\ (loop = "job") <=> (job # None)
+    /\ database \in {"up", "stalled", "back"}
 
 \* A deleted torrent's hash is in the filter or on its way there, so the crawler
 \* does not bring the torrent back. Only a kill or a failed last flush loses one.
@@ -319,13 +373,17 @@ ProcessedMeansDeleted == \A j \in Blocking : status[j] = "processed" => j \in go
 \* An exit that reports success leaves nothing in memory.
 CleanExitFlushesAll == loop = "exited" /\ outcome # "failed" => buffer = {}
 
-\* The loop sleeps before it takes a job that it has just refused.
+\* The loop sleeps before it takes a job that it has just refused or lost.
 NoSpin == loop = "job" => job \notin refused
 
 \* Known limit, as in Go: false.
 NeverLosesAHash == lost \cap gone = {}
 
 NoPollAfterStop == [][loop # "polling" /\ loop' = "polling" => ~stop]_vars
+
+\* So a stop waits at most for what the loop is doing, and for the last flush.
+NothingStartsAfterStop ==
+    [][loop' # loop /\ loop' \in {"polling", "job", "flushing"} => ~stop]_vars
 
 StopsWhenTold == stop ~> loop \in Off
 FilterCatchesUp == \A j \in Blocking : j \in buffer ~> (j \in filter \/ loop \in Off)

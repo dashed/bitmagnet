@@ -36,7 +36,8 @@ Unseen ==
     /\ UNCHANGED <<seen, rested>>
     /\ \/ (PollWithoutJob /\ slept' = TRUE)
        \/ /\ UNCHANGED slept
-          /\ \/ StopAtTop \/ StartPoll \/ IdleEnds \/ StopWhileIdle \/ FlushFallsDue
+          /\ \/ StopAtTop \/ StartPoll \/ StopWhilePolling \/ IdleEnds
+             \/ StopWhileIdle \/ FlushFallsDue
              \/ \E j \in Jobs : Persist(j) \/ Abandon(j) \/ CutOff(j)
 
 TraceNext ==

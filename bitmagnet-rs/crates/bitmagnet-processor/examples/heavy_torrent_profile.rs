@@ -22,7 +22,8 @@ use bitmagnet_processor::load::HintAdmission;
 use bitmagnet_processor::{
     compare_write_set, compose_writer_plan, load_torrents, load_writer_torrents,
     persist_writer_plan, project_unattached_persistence, read_live_snapshot, BlockingManager,
-    BoxError, LoadedTorrent, Materializer, RetryPublishReceipt, RetryPublisher, TorrentSnapshot,
+    BoxError, DeleteTarget, LoadedTorrent, Materializer, RetryPublishReceipt, RetryPublisher,
+    TorrentSnapshot,
 };
 use bitmagnet_queue::{ProcessTorrentParams, ProtocolId, QueueJob};
 use futures::future::BoxFuture;
@@ -271,7 +272,7 @@ impl RetryPublisher for Unused {
 }
 
 impl BlockingManager for Unused {
-    fn block<'a>(&'a self, _info_hashes: &'a [String]) -> BoxFuture<'a, Result<(), BoxError>> {
+    fn block<'a>(&'a self, _targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
         Box::pin(async { Err("the profile blocks nothing".into()) })
     }
 }
