@@ -42,8 +42,8 @@ async fn the_batch_worker_cleans_up_if_it_is_told_to() {
                run_after, ran_at, archival_duration, created_at) \
              SELECT id, id, 'process_torrent', 'processed', '{}', now(), now() - ago, '7 days', now() \
              FROM (VALUES ('overdue', interval '8 days'), ('finished', '6 days')) AS job (id, ago); \
-             INSERT INTO queue_jobs (id, fingerprint, queue, payload, max_retries) \
-             VALUES ('polled', 'polled', 'process_torrent_batch', '{}', 0)",
+             INSERT INTO queue_jobs (id, fingerprint, queue, payload, max_retries, run_after) \
+             VALUES ('polled', 'polled', 'process_torrent_batch', '{}', 0, now())",
         )
         .execute(&pool)
         .await

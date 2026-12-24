@@ -2528,6 +2528,59 @@ fn metric(metrics: &str, name: &str) -> f64 {
     line.parse().unwrap()
 }
 
+/// The worker's role needs `EXECUTE` and nothing else, and has it only if it was
+/// given. The roles go with the transaction.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_cleanup_needs_no_right_on_the_table() {
+    async fn refused(transaction: &mut sqlx::PgConnection, statement: &'static str) {
+        let error = sqlx::query(statement)
+            .execute(&mut *transaction)
+            .await
+            .expect_err(statement);
+        let code = error.as_database_error().and_then(|error| error.code());
+        assert_eq!(code.as_deref(), Some("42501"), "{statement}: {error}");
+        sqlx::raw_sql("ROLLBACK TO refused; SAVEPOINT refused")
+            .execute(transaction)
+            .await
+            .unwrap();
+    }
+
+    const SWEEP: &str = "SELECT * FROM public.queue_delete_overdue_jobs()";
+    let pool = connect().await;
+    reset(&pool).await;
+    seed_overdue_jobs(&pool, 3).await;
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE ROLE cleanup_test_owner NOLOGIN; CREATE ROLE cleanup_test_worker NOLOGIN; \
+         GRANT USAGE ON SCHEMA public TO cleanup_test_owner, cleanup_test_worker; \
+         GRANT SELECT, UPDATE, DELETE ON public.queue_jobs TO cleanup_test_owner; \
+         ALTER FUNCTION public.queue_delete_overdue_jobs() OWNER TO cleanup_test_owner; \
+         SET LOCAL ROLE cleanup_test_worker; SAVEPOINT refused",
+    )
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    refused(&mut transaction, SWEEP).await;
+
+    sqlx::raw_sql(
+        "RESET ROLE; \
+         GRANT EXECUTE ON FUNCTION public.queue_delete_overdue_jobs() TO cleanup_test_worker; \
+         SET LOCAL ROLE cleanup_test_worker; SAVEPOINT refused",
+    )
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    refused(&mut transaction, "DELETE FROM public.queue_jobs").await;
+    refused(&mut transaction, "SELECT id FROM public.queue_jobs").await;
+    let batch = sqlx::query(SWEEP)
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(batch.get::<i64, _>("deleted"), 3);
+    transaction.rollback().await.unwrap();
+}
+
 /// A backlog of several batches does not keep the jobs waiting, nor the jobs it.
 #[tokio::test]
 #[ignore = "requires the disposable migrated PostgreSQL database"]
