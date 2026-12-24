@@ -423,10 +423,9 @@ spock test docs/dev/rust-rewrite/spec/ensure_job.spock
 
 ## One loop for the queue workers
 
-Two Rust programs take jobs from `queue_jobs`. `queue_worker.spock` says what their loop has to do, in
-`one_loop`. The batch worker runs on the shared loop (`worker::work` in `bitmagnet-queue`). The
-`process_torrent` worker still has an older one ([#53](https://github.com/dashed/bitmagnet/issues/53)).
-This is what the programs do:
+Two Rust programs take jobs from `queue_jobs`, and both run on the same loop (`worker::work` in
+`bitmagnet-queue`). `queue_worker.spock` says what it has to do, in `one_loop`. This is what the
+programs do:
 
 | | Batch worker | `process_torrent` worker |
 | --- | --- | --- |
@@ -437,14 +436,13 @@ This is what the programs do:
 | The handler fails or takes too long | the job is tried again later | the same |
 | It cannot take a job | takes every job of its queue | leaves it, and skips it for a while |
 | `SIGTERM` while it waits | exits with 0 | the same |
-| `SIGTERM` during a claim | drops the claim, and exits with 0 | **waits for the claim, and runs a job that it finds** |
+| `SIGTERM` during a claim | drops the claim, and exits with 0 | the same |
 | `SIGTERM` during a job | waits for up to 20 seconds, and exits with 0 | the same |
 | `SIGTERM` during a `COMMIT` | waits for up to 20 seconds, and exits with 0 | the same |
 | Flush of the blocking filter | has none | on a timer between jobs, and before it exits. If the last one fails, it exits with 1 |
 | Health check | none | `/livez` |
 
-Bold is what `one_loop` does not allow. The rest of the differences belong to the queues. A model
-that ends in `_today` is a program as it is.
+What differs belongs to the queues.
 
 ### Driving the real queue workers
 
@@ -459,15 +457,16 @@ stops them only from outside:
   caught.
 
 The rows, who has them locked, and the exit status are read from PostgreSQL and the process. After
-each database error the batch worker's `/metrics` must have counted it.
+each database error the worker's `/metrics` must have counted it.
 
 | Test | Result |
 | --- | --- |
 | `batch_worker` | It does what one loop has to |
 | `batch_worker_with_hanging_commits` | The same for a job that it drops during its `COMMIT`, which then gets through or does not |
-| `process_torrent_worker` | The same, as long as no stop meets a claim. The driver stops it between two claims |
+| `process_torrent_worker` | The same |
+| `process_torrent_worker_with_a_stalled_claim` | The same for a stop while the claim has no answer. Until [#53](https://github.com/dashed/bitmagnet/issues/53) it waited for the claim, and ran its job |
+| `bug_process_torrent_waits_for_its_claim` | If it hears of the stop only when the claim has an answer: refused at the stop, as it still runs |
 | `bug_batch_waits_for_its_job` | With a grace of an hour: refused when the time that a stop gives is over, as the worker still runs |
-| `known_bug_process_torrent_claims_after_a_stop` | With a claim that is on its way at the stop: breaks the rule `takes_nothing_after_a_stop` |
 | `bug_batch_is_restarted_at_once` | With a supervisor that ends it at an error and starts it again: refused at the error, as it polls without a pause |
 | `bug_process_torrent_refuses_everything` | Refused at the first job that it does not take |
 
@@ -592,8 +591,8 @@ docs/dev/rust-rewrite/spec/campaigns.py charts
 | A job that deletes a torrent is processed only once the torrent is gone | Holds |
 | An exit that reports success leaves no hash in memory | Holds |
 | The loop sleeps before it takes a job that it has just refused | Holds |
-| No poll, job or timed flush starts after a stop | Holds in the model. The real worker may still take a job with a claim that is on its way ([#53](https://github.com/dashed/bitmagnet/issues/53)) |
-| A stop always ends the loop, also if the database never answers again | Holds. The batch worker has another loop, and waits for its job (`bug_waits_for_its_job`) |
+| No poll, job or timed flush starts after a stop | Holds |
+| A stop always ends the loop, also if the database never answers again | Holds |
 | The loop sleeps before it claims a job again that it lost with its connection | Holds |
 | A blocked hash reaches the filter while the worker runs | Holds |
 | A good job is settled | Holds until refused jobs fill the exclusion list (1,024) |

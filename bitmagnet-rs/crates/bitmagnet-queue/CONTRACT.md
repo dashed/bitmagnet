@@ -135,8 +135,8 @@ rest of the HTTP 200 metrics response intact. At the minimum two-connection pool
 size a scrape can contend with a retained parent transaction plus handler query;
 the bounded acquisition failure degrades only that scrape's queue family.
 
-`QueueStore::consume_admitted_process_torrent` is the claim used by the
-persisting Rust `process_torrent` worker. It is Go's generic claim, ordering,
+`Claim::ProcessTorrent` is the claim of the persisting Rust `process_torrent`
+worker. It is Go's generic claim, ordering,
 deadline, retry-count, backoff, and settlement path with a fixed, hardcoded
 admission predicate (explicit `default` workflow, all three attach flags
 JSON `false`, and no top-level payload key beyond `MessageParams`' four exact
@@ -152,8 +152,8 @@ claim provably implies its predicate, so the two change together; the
 20,000-row organic backlog. Rows outside the predicate are never locked, so the
 Go worker keeps processing them.
 
-`consume_admitted_process_torrent_with(ProcessTorrentAdmission::FlagsOffOrOn,
-…)` is the same claim with a wider admission: the containment is two OR'd
+With `ProcessTorrentAdmission::FlagsOffOrOn` it is the same claim with a wider
+admission: the containment is two OR'd
 containments, explicit flags-off and explicit flags-on (all three attach flags
 JSON `true`), still nested in the `CASE` with the same key allow-list, so both
 subsets are claimed in one Go order. The worker uses it only with
@@ -264,8 +264,7 @@ require concurrency greater than one, and deployment metrics plumbing. Go still
 `worker::work` decides when a worker claims, waits, flushes, cleans up and stops. A queue
 supplies what differs, as a `QueueWork`: which job to claim, what the handler does
 with it, whether a refused job is remembered, and what there is to flush. The batch
-worker runs on it. The `process_torrent` worker still has a loop of its own
-([#53](https://github.com/dashed/bitmagnet/issues/53)).
+worker and the `process_torrent` worker run on it.
 
 - There is one claim, and it asks for the stop first. A stop drops a claim that is
   on its way, so no job starts after it.

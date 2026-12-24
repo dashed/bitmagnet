@@ -38,8 +38,8 @@ guarantees = ["queue-covers-change", "every-change-asks", "crawler-save", "batch
 name = "One loop for all queues"
 owner = "bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs"
 rules_out = "A claim after a stop, a retry without a pause, a worker that ends on its first error"
-state = "The batch worker and the shadow use it. The cleanup is a step of it."
-next = "The `process_torrent` worker moves to it, see [#53](https://github.com/dashed/bitmagnet/issues/53)."
+state = "The batch worker and the `process_torrent` worker use it. The cleanup is a step of it."
+next = "Every new queue worker starts on it."
 guarantees = ["worker-loop", "queue-cleanup", "queue-one-owner"]
 
 [[abstraction]]
@@ -365,7 +365,7 @@ bypasses = "The `process_torrent` worker still has a loop of its own, which can 
 missing = "The second loop goes away."
 change = "One loop for all queues, which a queue can't change."
 technique = "The loop is the only one that can claim. The models and drivers stay."
-accept = "`known_bug_process_torrent_claims_after_a_stop` is gone from campaigns.txt, because it no longer happens."
+accept = "@@"
 priority = "P1"
 target = 4
 needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]

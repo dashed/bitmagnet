@@ -51,9 +51,8 @@ const GRACE: Duration = Duration::from_secs(8);
 /// A worker without a job that lives on for so long after a stop waits for something.
 const PROMPT: Duration = Duration::from_secs(3);
 const TIMEOUT: Duration = Duration::from_secs(60);
-/// How the batch worker says on `/metrics` that it had a database error.
-const ERRORS: &str =
-    "bitmagnet_queue_worker_database_errors_total{queue=\"process_torrent_batch\"} ";
+/// How a worker says on `/metrics` that it had a database error.
+const ERRORS: &str = "bitmagnet_queue_worker_database_errors_total";
 
 fn main() -> Result<()> {
     // `cargo test` runs this too. Only spock talks to it.
@@ -98,6 +97,8 @@ struct Settings {
     supervised: bool,
     /// The program gives a job an hour after a stop.
     patient: bool,
+    /// The program does not hear of a stop while a claim is on its way.
+    deaf: bool,
     /// The jobs are not of the kind that the program takes.
     refused: bool,
 }
@@ -115,6 +116,7 @@ impl Settings {
             commits_hang: false,
             supervised: false,
             patient: false,
+            deaf: false,
             refused: false,
         };
         for word in words {
@@ -125,6 +127,7 @@ impl Settings {
                 ("commits-hang", _) => read.commits_hang = true,
                 ("restarted-at-once", _) => read.supervised = true,
                 ("waits-for-its-job", _) => read.patient = true,
+                ("waits-for-its-claim", _) => read.deaf = true,
                 ("refuses-everything", _) => read.refused = true,
                 _ => bail!("unknown setting {word:?}"),
             }
@@ -288,9 +291,7 @@ impl Workers {
             Program::ProcessTorrent => env!("CARGO_BIN_EXE_bitmagnet-process-torrent-worker"),
         };
         let mut command = Command::new(program);
-        if self.settings.program == Program::Batch {
-            command.env("BITMAGNET_METRICS_ADDR", self.metrics().to_string());
-        }
+        command.env("BITMAGNET_METRICS_ADDR", self.metrics().to_string());
         command.args(["--postgres-dsn", dsn.as_str()]);
         command.args(["--check-interval-seconds", &INTERVAL.as_secs().to_string()]);
         if self.settings.program != Program::Batch {
@@ -331,7 +332,8 @@ impl Workers {
         stream.write_all(request).await?;
         let mut page = String::new();
         stream.read_to_string(&mut page).await?;
-        let count = page.lines().find_map(|line| line.strip_prefix(ERRORS));
+        let counter = format!("{ERRORS}{{queue=\"{}\"}} ", self.queue());
+        let count = page.lines().find_map(|line| line.strip_prefix(&counter));
         Ok(count.context("/metrics has no count of errors")?.parse()?)
     }
 
@@ -431,7 +433,7 @@ impl Workers {
         }
         self.goes_on(next).await?;
         // The other two programs have no such count yet.
-        if self.settings.program == Program::Batch && self.ended()?.is_none() {
+        if self.ended()?.is_none() {
             let (had, counted) = (self.process()?.errors, self.errors_counted().await?);
             ensure!(
                 counted >= had,
@@ -793,38 +795,17 @@ impl Workers {
             return Ok(false);
         }
         let at = self.at().await?;
-        // Its loop finishes a claim that is on its way at a stop, and may take a job with it. A
-        // test of its own shows that. Without this, the others would too, when a claim is slow.
-        if at == At::Idle && self.settings.program == Program::ProcessTorrent {
-            self.claim_is_answered().await?;
-        }
         self.counted("stops");
         self.process()?.stopping = true;
-        self.signal_term().await?;
+        if !(self.settings.deaf && at == At::Polling) {
+            self.signal_term().await?;
+        }
         self.make_due(&JOBS).await?;
         if matches!(at, At::Idle | At::Polling) {
             self.ends_within(PROMPT).await?;
         }
         self.after_the_end().await?;
         Ok(true)
-    }
-
-    /// Waits for the next claim and its answer. The one after that is an interval away.
-    async fn claim_is_answered(&mut self) -> Result<()> {
-        let next = self.proxy.polls();
-        self.goes_on(next).await?;
-        let name = self.process()?.name.clone();
-        self.wait_until("the claim has no answer", async |workers| {
-            let busy: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity \
-                 WHERE application_name = $1 AND state <> 'idle'",
-            )
-            .bind(&name)
-            .fetch_one(&workers.pool)
-            .await?;
-            Ok(busy == 0)
-        })
-        .await
     }
 
     /// Sends the signal, and waits until the process has got it, or has died of it.
