@@ -24,20 +24,28 @@ impl Id20 {
     }
 
     pub fn from_hex(value: &str) -> Result<Self, CompactCodecError> {
-        if value.len() != 40
-            || value
-                .bytes()
-                .any(|byte| !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte))
-        {
+        Self::from_digits(value.as_bytes())
+    }
+
+    fn from_digits(digits: &[u8]) -> Result<Self, CompactCodecError> {
+        let mut bytes = [0; 20];
+        hex::decode_to_slice(digits, &mut bytes).map_err(|_| CompactCodecError::InvalidIdHex)?;
+        // An ID has one text only, the one that Go writes.
+        if digits.iter().any(u8::is_ascii_uppercase) {
             return Err(CompactCodecError::InvalidIdHex);
         }
-        let decoded = hex::decode(value).map_err(|_| CompactCodecError::InvalidIdHex)?;
-        Self::from_slice(&decoded)
+        Ok(Self(bytes))
     }
 
     #[must_use]
     pub fn to_hex(self) -> String {
-        hex::encode(self.0)
+        self.digits().map(char::from).iter().collect()
+    }
+
+    fn digits(self) -> [u8; 40] {
+        let mut digits = [0; 40];
+        hex::encode_to_slice(self.0, &mut digits).expect("a byte has two digits");
+        digits
     }
 }
 
