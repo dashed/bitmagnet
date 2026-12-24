@@ -138,13 +138,13 @@ static mut HELD: [u8; 6] = [0; 6];
 static mut CELL_COUNT: usize = 0;
 
 /// Looks at these cells, whatever they hold.
-fn look_at(cells: &[usize]) {
+fn look_at(cells: &[usize], bits_per_cell: u8) {
     unsafe {
         LOOKED_AT = cells.len();
         let mut place = 0;
         while place < LOOKED_AT {
             CELLS[place] = cells[place];
-            HELD[place] = kani::any();
+            HELD[place] = kani::any::<u8>() & u8::MAX >> (8 - bits_per_cell);
             place += 1;
         }
     }
@@ -152,18 +152,17 @@ fn look_at(cells: &[usize]) {
 
 /// Stands for `get_cell`. It refuses what the proofs about `get_cell` leave out.
 fn held(_: &[u8], bits_per_cell: u8, index: usize) -> u8 {
-    let mask = u8::MAX >> (8 - bits_per_cell);
     unsafe {
         assert!(index < CELL_COUNT);
         let mut place = 0;
         while place < LOOKED_AT {
             if CELLS[place] == index {
-                return HELD[place] & mask;
+                return HELD[place];
             }
             place += 1;
         }
     }
-    kani::any::<u8>() & mask
+    kani::any::<u8>() & u8::MAX >> (8 - bits_per_cell)
 }
 
 /// Stands for `set_cell`. It refuses what the proof about `set_cell` leaves out.
@@ -180,16 +179,9 @@ fn hold(_: &mut [u8], bits_per_cell: u8, index: usize, value: u8) {
     }
 }
 
-/// What the cells hold that a proof looks at.
-pub(super) fn all_held(bits_per_cell: u8) -> [u8; 6] {
-    let mask = u8::MAX >> (8 - bits_per_cell);
-    let mut all = unsafe { HELD };
-    let mut place = 0;
-    while place < 6 {
-        all[place] &= mask;
-        place += 1;
-    }
-    all
+/// What the first cell holds that a proof looks at.
+pub(super) fn first_held() -> u8 {
+    unsafe { HELD[0] }
 }
 
 /// For `loop_modifies`: all that `hold` changes.
@@ -207,45 +199,27 @@ fn in_run(index: usize, start: usize, count: usize, cell_count: usize) -> bool {
     steps < count
 }
 
-/// The invariant of the loop in `decrement_adjacent`: of the cells that a proof looks at, those in
-/// the run so far hold one less than `before`, but not less than zero. The others are as they were.
+/// The invariant of the loop in `decrement_adjacent`, for the one cell that its proof looks at. If it
+/// is in the run so far, it holds one less than `before`, but not less than zero.
 pub(super) fn run_is_decremented(
-    before: [u8; 6],
-    bits_per_cell: u8,
+    before: u8,
     start: usize,
     count: usize,
     cell_count: usize,
 ) -> bool {
-    let now = all_held(bits_per_cell);
-    let mut place = 0;
-    unsafe {
-        while place < LOOKED_AT {
-            let hit = in_run(CELLS[place], start, count, cell_count);
-            if now[place] != before[place] - u8::from(hit && before[place] != 0) {
-                return false;
-            }
-            place += 1;
-        }
-    }
-    true
+    let hit = in_run(unsafe { CELLS[0] }, start, count, cell_count);
+    first_held() == before - u8::from(hit && before != 0)
 }
 
 /// Stands for `decrement_adjacent`, and does what
 /// [`a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero`] says.
-fn take_one_from_the_run(
-    _: &mut [u8],
-    bits_per_cell: u8,
-    start: usize,
-    count: usize,
-    cell_count: usize,
-) {
+fn take_one_from_the_run(_: &mut [u8], _: u8, start: usize, count: usize, cell_count: usize) {
     unsafe {
         assert!(cell_count == CELL_COUNT && start < cell_count && count <= cell_count);
-        let before = all_held(bits_per_cell);
         let mut place = 0;
         while place < LOOKED_AT {
             let hit = in_run(CELLS[place], start, count, cell_count);
-            HELD[place] = before[place] - u8::from(hit && before[place] != 0);
+            HELD[place] -= u8::from(hit && HELD[place] != 0);
             place += 1;
         }
     }
@@ -380,8 +354,8 @@ fn a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero() {
     let (start, index) = (any_index(geometry), any_index(geometry));
     let width = geometry.bits_per_cell();
     let count = geometry.decrement_cells();
-    look_at(&[index]);
-    let before = held(cells, width, index);
+    look_at(&[index], width);
+    let before = first_held();
 
     decrement_adjacent(cells, width, start, count, geometry.cell_count());
 
@@ -391,7 +365,7 @@ fn a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero() {
     } else {
         before
     };
-    assert_eq!(held(cells, width, index), expected);
+    assert_eq!(first_held(), expected);
     kani::cover!(hit && before == 0, "a cell that is zero already");
     kani::cover!(
         hit && index < start && before > 1,
@@ -440,7 +414,7 @@ fn add_fills_the_cells_of_the_entry_and_decrements_one_run() {
     let geometry = filter.geometry;
     let entry = any_entries(geometry)[0];
     let (start, index) = (any_index(geometry), any_index(geometry));
-    look_at(&[index]);
+    look_at(&[index], geometry.bits_per_cell());
     let before = held(&[], geometry.bits_per_cell(), index);
 
     filter.add(&[0], &mut Start(start));
@@ -465,7 +439,7 @@ fn test_and_add_answers_like_test_and_leaves_what_add_leaves() {
     let entry = any_entries(geometry)[0];
     let (start, index) = (any_index(geometry), any_index(geometry));
     let [a, b, c, d, e] = entry;
-    look_at(&[a, b, c, d, e, index]);
+    look_at(&[a, b, c, d, e, index], geometry.bits_per_cell());
     let before = held(&[], geometry.bits_per_cell(), index);
     let found = filter.test(&[0]);
 
@@ -488,7 +462,7 @@ fn test_and_add_answers_like_test_and_leaves_what_add_leaves() {
 fn test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero() {
     let filter = any_filter();
     let entry = any_entries(filter.geometry)[0];
-    look_at(&entry);
+    look_at(&entry, filter.geometry.bits_per_cell());
 
     let found = filter.test(&[0]);
 
@@ -511,7 +485,10 @@ fn test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero() {
 #[kani::stub(decrement_adjacent, take_one_from_the_run)]
 fn right_after_add_an_entry_is_found() {
     let mut filter = any_filter();
-    look_at(&any_entries(filter.geometry)[0]);
+    look_at(
+        &any_entries(filter.geometry)[0],
+        filter.geometry.bits_per_cell(),
+    );
     let found_before = filter.test(&[0]);
 
     filter.add(&[0], &mut AnyStart);
@@ -536,7 +513,10 @@ fn right_after_add_an_entry_is_found() {
 fn an_entry_outlives_two_more_but_not_always_three() {
     let mut filter = any_filter();
     kani::assume(filter.geometry.bits_per_cell() == 2);
-    look_at(&any_entries(filter.geometry)[0]);
+    look_at(
+        &any_entries(filter.geometry)[0],
+        filter.geometry.bits_per_cell(),
+    );
     filter.add(&[0], &mut AnyStart);
 
     for other in 1..3 {
@@ -562,8 +542,13 @@ fn a_new_filter_finds_nothing() {
     kani::cover!(geometry.cell_count() == 100_000_000, "the production size");
 }
 
+/// Stands for `SliceCursor::new`, with which the reading of a stream begins.
+fn nothing_is_read(_: &[u8]) -> SliceCursor<'_> {
+    panic!("a stream of a wrong length is read");
+}
+
 #[kani::proof]
-#[kani::unwind(9)]
+#[kani::stub(SliceCursor::new, nothing_is_read)]
 fn a_stream_of_a_wrong_length_is_an_error() {
     let expected = any_geometry();
     let bytes = kani::arbitrary::any_slice_ref_unbounded::<u8>();
@@ -612,34 +597,23 @@ const HEADER: usize = 91;
 /// Writing into a slice leaves out the growth of a `Vec`. The bytes are the same.
 #[kani::proof]
 #[kani::unwind(9)]
-fn a_filter_is_written_as_go_writes_it_and_read_back_unchanged() {
-    let mut filter = any_filter();
+fn a_filter_is_written_as_go_writes_it() {
+    let filter = any_filter();
     let geometry = filter.geometry;
-    let indexes: [usize; HASHES] = kani::any();
-    for index in indexes {
-        kani::assume(index < geometry.cell_count());
-    }
-    filter.index_buffer = Box::new(indexes);
     let bytes = kani::arbitrary::any_slice_mut_unbounded::<u8>();
     kani::assume(bytes.len() == geometry.encoded_bytes());
 
     let written = filter.write_to(&mut *bytes);
 
     assert!(matches!(written, Ok(count) if count == bytes.len()));
+    let indexes = [0, 1, 2, 3, 4].map(|ordinal| filter.index_buffer[ordinal]);
     assert!(is_header(bytes, geometry, &indexes));
     let at = kani::any_where(|&at: &usize| at < geometry.packed_bytes());
     assert_eq!(bytes[HEADER + at], filter.cells[at]);
-
-    let Ok(read) = StableBloomFilter::from_bytes(bytes, geometry) else {
-        panic!("what was written is refused");
-    };
-    assert_eq!(read.geometry, geometry);
-    assert_eq!(read.cells.len(), filter.cells.len());
-    assert_eq!(read.cells[at], filter.cells[at]);
-    assert!((0..HASHES).all(|ordinal| read.index_buffer[ordinal] == indexes[ordinal]));
     kani::cover!(geometry.cell_count() == 100_000_000, "the production size");
 }
 
+/// With [`a_filter_is_written_as_go_writes_it`]: what was written is read back unchanged.
 #[kani::proof]
 #[kani::unwind(9)]
 fn a_stream_is_accepted_if_and_only_if_its_header_is_right() {

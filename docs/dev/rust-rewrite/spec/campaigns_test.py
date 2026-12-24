@@ -602,6 +602,8 @@ class Harnesses(unittest.TestCase):
         for what, change, want_code, want in (
             ("a proof fails", refuted, 1,
              "WRONG END   harness bloom::proofs::cells: `refuted: attempt to subtract with overflow`"),
+            ("the solver gave up", lambda _, cells: cells["outcome"].update(verdict="FAILURE"), 2,
+             "cells: error: not every check has an answer"),
             ("a cover is gone", lost_cover, 1, "`1 covers`, not `2 covers`"),
             ("every cover is gone", no_cover, 2, "cells: error: it has no cover"),
             ("a cover is not reached", missed_cover, 2,
@@ -634,6 +636,11 @@ class Harnesses(unittest.TestCase):
                 code, printed = self.judge(change)
                 self.assertIn(want, printed)
                 self.assertEqual(code, want_code, printed)
+
+    def test_a_proof_need_not_use_all_of_what_stands_for_a_function(self):
+        code, printed = self.judge(lambda report, _: report["harnesses"][1]["checks"][
+            "unreachable"].append("proofs::any_cell_of.panic.6"))
+        self.assertEqual(code, 0, printed)
 
     def test_the_list_cannot_allow_a_proof_without_a_cover(self):
         def no_cover(_, cells):

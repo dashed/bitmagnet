@@ -200,18 +200,25 @@ def from_kani(text):
     for harness in report["harnesses"]:
         name = f"{harness['crate_name']}::{harness['name']}"
         covers, attributes = harness["covers"], harness["attributes"]
-        # What the harnesses assert themselves. That much of a library is never reached is normal.
-        own = [check for check in harness["checks"]["unreachable"] if "proofs::" in check]
+        stubs = {stub["original"].split("::")[-1]: stub["replacement"].split("::")[-1]
+                 for stub in attributes["stubs"]}
+        # What the harnesses assert themselves. That much of a library is never reached is normal, and
+        # that a proof does not need all of a stand-in is so too.
+        own = [check for check in harness["checks"]["unreachable"] if "proofs::" in check
+               and check.split(".")[0].split("::")[-1] not in stubs.values()]
         ended = f"{covers['total']} covers"
-        for stub in attributes["stubs"]:
-            ended += f", {stub['replacement'].split('::')[-1]} for {stub['original'].split('::')[-1]}"
+        for original, replacement in sorted(stubs.items()):
+            ended += f", {replacement} for {original}"
         for function in attributes["verified_stubs"]:
             ended += f", by the contract of {function.split('::')[-1]}"
         if harness["outcome"]["kind"] != "COMPLETED":
             ended = f"error: {harness['outcome']['kind']}"
-        elif harness["outcome"]["verdict"] != "SUCCESS":
+        elif harness["failed_properties"]:
             why = sorted({failed["description"] for failed in harness["failed_properties"]})
-            ended = f"refuted: {'; '.join(why) or 'Kani does not say why'}"
+            ended = f"refuted: {'; '.join(why)}"
+        # The solver gave up on the way, for want of memory for example.
+        elif harness["outcome"]["verdict"] != "SUCCESS":
+            ended = "error: not every check has an answer"
         # A harness that reaches nothing holds whatever it asserts. These are never a good end.
         elif not covers["total"]:
             ended = "error: it has no cover, so nothing shows that it reaches anything"

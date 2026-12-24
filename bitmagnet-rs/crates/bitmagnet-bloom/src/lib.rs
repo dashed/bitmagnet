@@ -556,17 +556,13 @@ fn decrement_adjacent(
     #[cfg_attr(
         kani,
         kani::loop_invariant(proofs::run_is_decremented(
-            on_entry(proofs::all_held(bits_per_cell)),
-            bits_per_cell,
+            on_entry(proofs::first_held()),
             start,
             kani::index,
             cell_count
         ))
     )]
-    #[cfg_attr(
-        kani,
-        kani::loop_modifies(&*cells, proofs::all_that_hold_changes())
-    )]
+    #[cfg_attr(kani, kani::loop_modifies(proofs::all_that_hold_changes()))]
     for offset in 0..count {
         let ahead = start + offset;
         // The cell after the last one is the first.
