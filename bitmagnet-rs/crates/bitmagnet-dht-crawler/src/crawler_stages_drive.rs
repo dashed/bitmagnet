@@ -19,7 +19,7 @@ use std::future::poll_fn;
 use std::io::{BufRead as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -247,6 +247,8 @@ fn failed(what: &str) -> AnyError {
 struct Database {
     items: BTreeMap<Id20, usize>,
     blocked: BTreeSet<usize>,
+    /// How many of these triage asked the filter about.
+    turned_away: Arc<AtomicUsize>,
     lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, AnyError>>,
     torrent_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
     source_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
@@ -258,9 +260,9 @@ struct Database {
 impl DhtInfoHashBlockFilter for Database {
     async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, AnyError> {
         let is_blocked = |hash: &Id20| self.blocked.contains(&self.items[hash]);
-        Ok((info_hashes.iter().copied())
-            .filter(|hash| !is_blocked(hash))
-            .collect())
+        let (blocked, others): (Vec<_>, Vec<_>) = info_hashes.iter().copied().partition(is_blocked);
+        self.turned_away.fetch_add(blocked.len(), Ordering::Relaxed);
+        Ok(others)
     }
 }
 
@@ -397,6 +399,7 @@ impl Crawler {
         let database = Database {
             items: items.clone(),
             blocked: setup.blocked.clone(),
+            turned_away: Arc::default(),
             lookups: Desk::default(),
             torrent_writes: Desk::default(),
             source_writes: Desk::default(),

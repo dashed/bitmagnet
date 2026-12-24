@@ -15,7 +15,7 @@ use ephyra::{gens, Status, TestResult};
 
 use super::*;
 
-const ITEMS: usize = 7;
+const ITEMS: usize = 8;
 const FIELDS: &[&str] = &[
     "asks",
     "failed_peers",
@@ -27,6 +27,7 @@ const FIELDS: &[&str] = &[
     "taken",
     "dropped",
     "ended",
+    "routed",
     "unsure",
     "saved",
     "torrents",
@@ -202,7 +203,7 @@ impl Run {
     fn new(has_room_for_two: bool, bug: Option<&str>) -> Self {
         let room = if has_room_for_two { 2 } else { 1 };
         let mut setup = Setup::parse(&format!(
-            "items={ITEMS} rescrape=5 known=6 queue=1 back=1 inflight={room} batch={room} peers={room}"
+            "items={ITEMS} rescrape=5 known=6 blocked=7 queue=1 back=1 inflight={room} batch={room} peers={room}"
         ));
         setup.bug = bug.map(str::to_owned);
         let crawler = Crawler::start(setup);
@@ -275,14 +276,15 @@ impl Run {
     }
 
     /// The crawler has to take the next hash unless it stops, if triage has asked about all
-    /// before. The database knows that, so no counter of the crawler has a say in it.
+    /// before. The filter and the database know that, so no counter of the crawler has a say in it.
     /// Otherwise one that takes nothing would lose nothing either.
     fn offer_the_next(&mut self) -> Result<bool, String> {
         let Some(next) = (0..ITEMS).find(|item| !self.crawler.offered.contains(item)) else {
             return Ok(false);
         };
         let asked = self.crawler.asks("Triage").as_array().unwrap().len();
-        let has_room = self.crawler.offered.len() == self.looked_up + asked;
+        let turned_away = self.crawler.database.turned_away.load(Ordering::Relaxed);
+        let has_room = self.crawler.offered.len() == turned_away + self.looked_up + asked;
         let has_to = has_room && !self.crawler.is_stopped();
         let took = self.take("offer", &json!([next]))?;
         if has_to && !took {
