@@ -1,10 +1,12 @@
 //! Takes connections from a listener, also when that fails for a while.
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use futures::Stream;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
@@ -13,19 +15,45 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// From one warning to the next.
 const QUIET: Duration = Duration::from_secs(60);
 
+/// Where connections come from.
+pub trait Listener: Send + Sync {
+    type Connection: Send;
+
+    /// Dropping the future must not lose a connection.
+    fn accept(&self) -> impl Future<Output = io::Result<Self::Connection>> + Send;
+}
+
+impl Listener for TcpListener {
+    type Connection = (TcpStream, SocketAddr);
+
+    async fn accept(&self) -> io::Result<Self::Connection> {
+        TcpListener::accept(self).await
+    }
+}
+
+#[cfg(unix)]
+impl Listener for tokio::net::UnixListener {
+    type Connection = tokio::net::UnixStream;
+
+    async fn accept(&self) -> io::Result<Self::Connection> {
+        let (stream, _unnamed) = tokio::net::UnixListener::accept(self).await?;
+        Ok(stream)
+    }
+}
+
 /// The connections of one listener.
 ///
 /// [`Self::next`] never fails, so a server cannot forget to pause after a failure.
 #[derive(Debug)]
-pub struct Connections {
-    listener: TcpListener,
+pub struct Connections<L> {
+    listener: L,
     trouble: Trouble,
 }
 
-impl Connections {
+impl<L: Listener> Connections<L> {
     /// `listener` names the listener in the log.
     #[must_use]
-    pub fn new(name: &'static str, listener: TcpListener) -> Self {
+    pub fn new(name: &'static str, listener: L) -> Self {
         Self {
             listener,
             trouble: Trouble::new(name),
@@ -40,8 +68,15 @@ impl Connections {
     ///
     /// Dropping the future loses no connection and ends the wait at once. The next call goes on
     /// with what was left of the wait.
-    pub async fn next(&mut self) -> (TcpStream, SocketAddr) {
+    pub async fn next(&mut self) -> L::Connection {
         self.trouble.outlast(|| self.listener.accept()).await
+    }
+
+    /// All connections, for a server that asks for a stream. It never ends, and has no errors.
+    pub fn into_stream(self) -> impl Stream<Item = Result<L::Connection, Infallible>> + Send {
+        futures::stream::unfold(self, |mut connections| async move {
+            Some((Ok(connections.next().await), connections))
+        })
     }
 }
 

@@ -147,8 +147,6 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls",
 ] }
-# UDS / TCP listener wrappers for the gRPC transport.
-tokio-stream = { version = "0.1", features = ["net"] }
 # Hex for info-hash <-> text at the export/Parquet boundary.
 hex = "0.4"
 

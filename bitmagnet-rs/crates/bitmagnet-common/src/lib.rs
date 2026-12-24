@@ -7,6 +7,8 @@ pub mod config;
 pub mod go;
 pub mod metrics;
 pub mod serve;
+#[cfg(all(test, target_os = "linux"))]
+mod shortage;
 pub mod strcase;
 
 use std::net::SocketAddr;
