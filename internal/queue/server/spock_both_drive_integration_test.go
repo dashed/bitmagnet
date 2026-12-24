@@ -187,7 +187,9 @@ func (d *bothDrive) answer(request spockdrive.Request) (map[string]any, error) {
 	case spockdrive.Reset:
 		err = d.reset()
 	case spockdrive.Step:
-		err = d.step(request.Action, request.Args)
+		if err = d.step(request.Action, request.Args); err == nil {
+			err = keepRetriesWaiting(d.exec)
+		}
 	default:
 		err = fmt.Errorf("unknown op %q", request.Op)
 	}

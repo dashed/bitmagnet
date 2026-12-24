@@ -87,7 +87,9 @@ func (d *queueDrive) answer(request spockdrive.Request) (map[string]any, error) 
 	case spockdrive.Reset:
 		err = d.reset()
 	case spockdrive.Step:
-		err = d.step(request.Action, request.Args)
+		if err = d.step(request.Action, request.Args); err == nil {
+			err = keepRetriesWaiting(d.exec)
+		}
 	default:
 		err = fmt.Errorf("unknown op %q", request.Op)
 	}
@@ -261,6 +263,20 @@ func (d *queueDrive) tick() error {
 	}
 
 	return d.age(1, "id <> ?", d.held)
+}
+
+// keepRetriesWaiting puts a retry that isn't due yet half a tick from now, like a job that enqueue
+// makes. The first retry is due after 16 seconds, and on a busy machine the next steps take longer.
+// One that is due already stays as it is, so a worker that doesn't wait is still noticed.
+func keepRetriesWaiting(exec func(sql string, args ...any) error) error {
+	half := (driveTick / 2).Seconds()
+
+	return exec(
+		`UPDATE queue_jobs SET run_after = clock_timestamp() + ? * interval '1 second'
+		 WHERE status = 'retry' AND run_after > clock_timestamp()
+		   AND run_after < clock_timestamp() + ? * interval '1 second'`,
+		half, half,
+	)
 }
 
 // age makes jobs older by moving their run_after back, since the code reads the real clock.
