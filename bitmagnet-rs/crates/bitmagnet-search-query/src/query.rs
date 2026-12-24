@@ -1425,7 +1425,7 @@ fn read_time_frame(time_frame: &str, now: DateTime<Utc>) -> Result<Option<TimeFr
                 .checked_sub_signed(Duration::days(7))
                 .ok_or_else(|| invalid_published_at("last week is out of range"))?;
             let end = start_of_day(this_week)
-                .checked_sub_signed(Duration::seconds(1))
+                .checked_sub_signed(Duration::microseconds(1))
                 .ok_or_else(|| invalid_published_at("last week is out of range"))?;
             Some((start_of_day(last_week), end))
         }
@@ -1441,7 +1441,7 @@ fn read_time_frame(time_frame: &str, now: DateTime<Utc>) -> Result<Option<TimeFr
                 .checked_sub_months(Months::new(1))
                 .ok_or_else(|| invalid_published_at("last month is out of range"))?;
             let end = start_of_day(this_month)
-                .checked_sub_signed(Duration::seconds(1))
+                .checked_sub_signed(Duration::microseconds(1))
                 .ok_or_else(|| invalid_published_at("last month is out of range"))?;
             Some((start_of_day(last_month), end))
         }
@@ -1457,7 +1457,7 @@ fn read_time_frame(time_frame: &str, now: DateTime<Utc>) -> Result<Option<TimeFr
                 .checked_sub_months(Months::new(12))
                 .ok_or_else(|| invalid_published_at("last year is out of range"))?;
             let end = start_of_day(this_year)
-                .checked_sub_signed(Duration::seconds(1))
+                .checked_sub_signed(Duration::microseconds(1))
                 .ok_or_else(|| invalid_published_at("last year is out of range"))?;
             Some((start_of_day(last_year), end))
         }
@@ -2498,7 +2498,7 @@ mod tests {
             (
                 "last week",
                 "2026-06-29T00:00:00.000000Z",
-                "2026-07-05T23:59:59.000000Z",
+                "2026-07-05T23:59:59.999999Z",
             ),
             (
                 "this month",
@@ -2508,7 +2508,7 @@ mod tests {
             (
                 "last month",
                 "2026-06-01T00:00:00.000000Z",
-                "2026-06-30T23:59:59.000000Z",
+                "2026-06-30T23:59:59.999999Z",
             ),
             (
                 "this year",
@@ -2518,7 +2518,7 @@ mod tests {
             (
                 "last year",
                 "2025-01-01T00:00:00.000000Z",
-                "2025-12-31T23:59:59.000000Z",
+                "2025-12-31T23:59:59.999999Z",
             ),
         ];
         let sql = "(torrent_contents.published_at >= $1::timestamptz AND torrent_contents.published_at <= $2::timestamptz)";

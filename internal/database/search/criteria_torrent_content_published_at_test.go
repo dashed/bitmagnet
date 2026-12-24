@@ -1,6 +1,7 @@
 package search
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -132,6 +133,34 @@ func TestParseTimeFrameWithFixedTime(t *testing.T) {
 				"Start time does not match expected for timeFrame: %s", tc.timeFrame)
 			assert.Equal(t, expectedLteTime, endTime,
 				"End time does not match expected for timeFrame: %s", tc.timeFrame)
+		})
+	}
+}
+
+// A torrent is published in the last period or in this one, however late in the last second.
+func TestPeriodsMeet(t *testing.T) {
+	originalTimeNow := timeNow
+
+	timeNow = func() time.Time {
+		return time.Date(2023, 1, 15, 10, 30, 0, 0, time.UTC)
+	}
+
+	defer func() { timeNow = originalTimeNow }()
+
+	for last, this := range map[string]string{
+		"yesterday":  "today",
+		"last week":  "this week",
+		"last month": "this month",
+		"last year":  "this year",
+	} {
+		t.Run(last, func(t *testing.T) {
+			_, end, err := parseTimeFrame(last)
+			assert.NoError(t, err)
+
+			start, _, err := parseTimeFrame(this)
+			assert.NoError(t, err)
+
+			assert.Equal(t, start, end.Add(time.Nanosecond))
 		})
 	}
 }
@@ -318,6 +347,7 @@ func TestParseRelativeTime(t *testing.T) {
 		{"2w", 2 * 7 * 24 * time.Hour, false},
 		{"3M", 3 * 30 * 24 * time.Hour, false},
 		{"1y", 365 * 24 * time.Hour, false},
+		{"300y", math.MaxInt64, false}, // Longer than a duration can be
 		{"invalid", 0, true},
 		{"10x", 0, true}, // Invalid unit
 		{"-5d", 0, true}, // Negative value will fail regex
