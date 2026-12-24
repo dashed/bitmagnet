@@ -20,6 +20,7 @@ use bitmagnet_queue::{
     process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
 };
 
+use crate::batch_write::Saved;
 use crate::DhtPersistTorrentRequest;
 
 /// Go's production default retained-file threshold.
@@ -270,6 +271,11 @@ pub(crate) struct DhtTorrentPlanCounts {
 }
 
 impl DhtTorrentPlanCounts {
+    /// Those that the transaction does not have.
+    pub(crate) const fn left_out(self) -> u64 {
+        self.input - self.projected
+    }
+
     /// Every input has exactly one terminal planner disposition.
     #[must_use]
     pub(crate) const fn conserves(self) -> bool {
@@ -305,11 +311,18 @@ pub(crate) struct DhtTorrentPersistPlan {
     pub transaction: DhtTorrentTransactionPlan,
     pub classifier_groups: Vec<Vec<Id20>>,
     /// Deterministic first-primary input order. Go sends the same set through
-    /// map iteration, whose order is unspecified.
-    pub scrape_candidates: Vec<DhtInfoHashTriageRequest>,
+    /// map iteration, whose order is unspecified. The way to them is [`Self::into_scrapes`].
+    scrape_candidates: Vec<DhtInfoHashTriageRequest>,
     pub projection_failures: Vec<DhtTorrentProjectionFailure>,
     pub diagnostics: Vec<DhtTorrentPlanDiagnostic>,
     pub counts: DhtTorrentPlanCounts,
+}
+
+impl DhtTorrentPersistPlan {
+    /// The torrents to scrape, once the batch is saved. The scrape finds nothing to update before.
+    pub(crate) fn into_scrapes(self, _: Saved) -> Vec<DhtInfoHashTriageRequest> {
+        self.scrape_candidates
+    }
 }
 
 type BlobEncoder<'a> = dyn FnMut(&[BlobFile]) -> Result<Vec<u8>, String> + 'a;
