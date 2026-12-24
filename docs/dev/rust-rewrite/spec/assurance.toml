@@ -14,7 +14,6 @@
 "bitmagnet-common/src/config.rs" = "Settings in layers, from the first days of the port. Each program reads its environment by itself. To be used by the one program of [#41](https://github.com/dashed/bitmagnet/issues/41) and [#59](https://github.com/dashed/bitmagnet/issues/59), or deleted there."
 "bitmagnet-common/src/strcase.rs" = "Goes with `config.rs`."
 "bitmagnet-graphql/src/normalize.rs" = "For one test. Goes with GraphQL, see [#44](https://github.com/dashed/bitmagnet/issues/44)."
-"bitmagnet-queue/src/gc_pg.rs" = "Not wired up yet, see `queue-cleanup`."
 
 # ---- One abstraction for each class of defects ----
 # `instead_of` is a pattern for the way around it, `left` are the files that still go that way.
@@ -39,8 +38,8 @@ guarantees = ["queue-covers-change", "crawler-save", "batch-jobs"]
 name = "One loop for all queues"
 owner = "bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs"
 rules_out = "A claim after a stop, a retry without a pause, a worker that ends on its first error"
-state = "The batch worker and the shadow use it."
-next = "The `process_torrent` worker moves to it, see [#53](https://github.com/dashed/bitmagnet/issues/53). The cleanup becomes a step of it."
+state = "The batch worker and the shadow use it. The cleanup is a step of it."
+next = "The `process_torrent` worker moves to it, see [#53](https://github.com/dashed/bitmagnet/issues/53)."
 guarantees = ["worker-loop", "queue-cleanup", "queue-one-owner"]
 
 [[abstraction]]
@@ -374,19 +373,25 @@ needs = ["queue-covers-change", "[#32](https://github.com/dashed/bitmagnet/issue
 [[guarantee]]
 id = "queue-cleanup"
 part = "Queue"
-promise = "A finished job is deleted once its time is up, no other job ever is, and one program does it"
-owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/gc_pg.rs"]
+promise = "A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/cleanup.rs"]
+spec = ["docs/dev/rust-rewrite/spec/queue_cleanup.spock", "docs/dev/rust-rewrite/spec/cleanup_owner.spock"]
 programs = ["bitmagnet-processor"]
-bypasses = "No Rust program calls it yet, so Go has to. A user can delete jobs over GraphQL."
-missing = "It is not wired up. Without Go, nobody would clean up."
-change = "A step of the shared loop, and one function in the database that chooses the jobs."
+levels = [1, 2, 3]
+state = "The batch worker does it if `--cleanup` is on, which it is not by default. The database chooses the jobs."
+evidence = ["model queue_cleanup::*", "model cleanup_owner::*", "driver queue_cleanup::*", "generated cleanup_parity"]
+bounds = "Two jobs, and in the model four switches, a kill and an error. The drivers take 120 runs of 40 steps, the comparison 600 generated tables."
+bypasses = "A user can delete jobs over GraphQL."
+missing = "Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off."
+change = "None."
 technique = "Spock drives both real cleaners through the switch. Ephyra compares them."
-accept = "A program calls it, its role can't delete anything else, and a metric tells a cleaner with nothing to do from none."
+accept = "Go's queue server is off, and the metric shows a sweep every ten minutes."
 priority = "P1"
 target = 3
-needs = ["[#93](https://github.com/dashed/bitmagnet/pull/93)", "[#33](https://github.com/dashed/bitmagnet/issues/33)"]
+needs = ["[#33](https://github.com/dashed/bitmagnet/issues/33)"]
 [guarantee.only_in]
-'DELETE FROM (public\.)?queue_jobs' = ["bitmagnet-graphql/src/schema/queue_mutations.rs", "bitmagnet-queue/src/gc_pg.rs"]
+'DELETE FROM (public\.)?queue_jobs' = ["bitmagnet-graphql/src/schema/queue_mutations.rs"]
+'FROM public\.queue_delete_overdue_jobs' = ["bitmagnet-queue/src/cleanup.rs"]
 
 [[guarantee]]
 id = "backoff"
