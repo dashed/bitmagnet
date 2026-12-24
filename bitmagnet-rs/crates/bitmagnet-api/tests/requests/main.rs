@@ -408,8 +408,7 @@ async fn facets_have_the_order_of_their_labels_and_unknown_at_the_end() {
                 })
                 .collect(),
         };
-        let mut result = SearchResult::default();
-        result.aggregations = [
+        let aggregations = [
             (
                 TorrentContentFacet::VideoResolution.key().to_owned(),
                 group(&[("V1080p", "1080p"), ("V720p", "720p"), ("null", "Unknown")]),
@@ -418,8 +417,11 @@ async fn facets_have_the_order_of_their_labels_and_unknown_at_the_end() {
                 TorrentContentFacet::TorrentTag.key().to_owned(),
                 group(&[("null", "null"), ("a", "a"), ("z", "z")]),
             ),
-        ]
-        .into();
+        ];
+        let result = SearchResult {
+            aggregations: aggregations.into(),
+            ..SearchResult::default()
+        };
         let source = Source::PostgreSql { fallback: None };
         Ok(TorrentAnswer { result, source })
     };
