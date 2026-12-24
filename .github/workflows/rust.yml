@@ -184,6 +184,8 @@ jobs:
 
   test-long:
     name: long tests (release)
+    needs: images
+    if: contains(fromJSON(needs.images.outputs.run), 'test-long')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -336,23 +338,44 @@ jobs:
           overwrite: true
           retention-days: 1
 
-  # A pull request builds only the images that it can change. The main line builds all of them.
+  # A pull request builds only the images that it can change, and runs the long tests only if it can
+  # change what they test. The main line builds and runs all of them.
   # Building one compiles all of its dependencies again, and DuckDB alone takes half an hour.
   images:
     name: which images have changed
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.changed.outputs.build }}
+      run: ${{ steps.changed.outputs.run }}
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          # The main line looks back to the last complete run.
+          fetch-depth: ${{ github.event_name == 'push' && 200 || 2 }}
       - run: ../.github/changed.py controls
       - id: changed
         run: |
           build="$(../.github/changed.py images search filesearch graphql \
-            process-torrent-batch process-torrent-worker dht-observe)"
-          echo "build=$build" | tee -a "$GITHUB_OUTPUT"
+            process-torrent-batch process-torrent-worker dht-observe writeset-replay)"
+          run="$(../.github/changed.py jobs rust.yml)"
+          printf '%s\n' "build=$build" "run=$run" | tee -a "$GITHUB_OUTPUT"
+      # If a job is red here and was left out there, the rule for it is wrong.
+      - name: Show which merges are new since the last complete run, and what each left out
+        if: github.event_name == 'push'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rust.yml/runs?branch=$GITHUB_REF_NAME&event=push&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha')"
+          git cat-file -e "$last^{commit}" || last=""
+          {
+            echo "Merges since the last complete run (${last:-not among the last 200 commits, so only this one}), and what each left out:"
+            ../.github/changed.py report $last
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   docker:
     name: docker build (search sidecar)
@@ -913,6 +936,8 @@ jobs:
 
   docker-writeset-replay:
     name: docker build (write-set and tape parity replay)
+    needs: images
+    if: contains(fromJSON(needs.images.outputs.build), 'writeset-replay')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1716,7 +1741,7 @@ jobs:
       - drive-pg
       - test-pg
       - docker-filesearch
-    # A pull request that can't change the image skips that job, and the test in it.
+    # A pull request that can't change what a job tests skips it, and the tests in it.
     if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     steps:
@@ -1728,3 +1753,4 @@ jobs:
       - run: >-
           ../docs/dev/rust-rewrite/spec/campaigns.py everywhere "$RUNNER_TEMP/ran"
           ${{ needs.docker-filesearch.result == 'skipped' && 'merge_memory' || '' }}
+          ${{ needs.test-long.result == 'skipped' && 'bitmagnet_fts bitmagnet_processor bitmagnet_classifier classifier_replay' || '' }}
