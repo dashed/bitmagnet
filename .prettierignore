@@ -22,6 +22,9 @@ testdata/parity/
 SITEM_SPEC.md
 handoff-*.md
 
+# Lake writes it.
+bitmagnet-proofs/lake-manifest.json
+
 # The React workspace owns a newer Prettier and its own configuration.
 webui-react/
 

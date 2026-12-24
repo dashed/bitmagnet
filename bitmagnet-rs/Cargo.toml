@@ -4,6 +4,7 @@ members = [
     "crates/bitmagnet-proto",
     "crates/bitmagnet-resolver",
     "crates/bitmagnet-common",
+    "crates/bitmagnet-program",
     "crates/bitmagnet-model",
     "crates/bitmagnet-db",
     "crates/bitmagnet-search",
@@ -37,6 +38,7 @@ members = [
     "crates/bitmagnet-bloom",
     "crates/bitmagnet-blocking",
     "crates/bitmagnet-metainfo",
+    "crates/bitmagnet-routing-tree",
     "crates/bitmagnet-dht",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
