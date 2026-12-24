@@ -394,9 +394,9 @@ fn fallback(reason: Reason) -> Result<TorrentAnswer> {
     })
 }
 
-/// A search is ordered by these numbers. Those of the sources can be others.
+/// A search is ordered by the content's own numbers. Those of its torrent and sources can differ.
 #[tokio::test]
-async fn an_item_has_the_seeders_of_the_content() {
+async fn an_item_and_its_torrent_have_their_own_numbers() {
     let answer: Answer = || {
         let info_hash = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
         let mut item = SearchResultItem::for_test(info_hash, "a film", 1);
@@ -404,6 +404,12 @@ async fn an_item_has_the_seeders_of_the_content() {
         item.torrent_content.leechers = Some(3);
         item.max_source_seeders = Some(11);
         item.max_source_leechers = Some(12);
+        item.size = 20;
+        item.torrent_content.size = 20;
+        item.files_count = Some(4);
+        item.torrent_content.files_count = Some(4);
+        item.torrent.size = 21;
+        item.torrent.files_count = Some(5);
         let result = SearchResult {
             items: vec![item],
             ..SearchResult::default()
@@ -413,10 +419,9 @@ async fn an_item_has_the_seeders_of_the_content() {
     };
     let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
     let item = &answer["items"][0];
-    assert_eq!(
-        (&item["seeders"], &item["leechers"]),
-        (&json!(0), &json!(3))
-    );
+    assert_eq!([&item["seeders"], &item["leechers"]], [0, 3]);
+    let torrent = &item["torrent"];
+    assert_eq!([&torrent["size"], &torrent["filesCount"]], [21, 5]);
 }
 
 #[tokio::test]

@@ -1557,15 +1557,16 @@ mod tests {
         }
     }
 
+    /// What a mapping could mix up has another value in each place.
     fn sample_item() -> SearchResultItem {
         let info_hash: bitmagnet_model::InfoHash =
             "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
-        let mut item = SearchResultItem::for_test(info_hash, "Movie Name", 5_000_000_000);
+        let mut item = SearchResultItem::for_test(info_hash, "Movie Name", 4_999_999_999);
         item.content_type = Some(ModelContentType::Movie);
         item.published_at = UnixMicros::from_seconds(1_700_000_000);
         item.max_source_seeders = Some(11);
         item.max_source_leechers = Some(2);
-        item.files_count = Some(1);
+        item.files_count = Some(3);
         item.video_resolution = Some(bitmagnet_search_query::VideoResolution::V1080p);
         item.video_codec = Some("x265".into());
         item.release_group = Some("GROUP".into());
@@ -1588,8 +1589,8 @@ mod tests {
             seeders: Some(9),
             leechers: Some(1),
             published_at: 1_700_000_000,
-            size: 5_000_000_000,
-            files_count: Some(1),
+            size: 4_999_999_999,
+            files_count: Some(3),
         };
         item.torrent_content_video_modifier = Some("REMUX".into());
         item.torrent_content_created_at = UnixMicros::from_seconds(1_600_000_000);
@@ -1611,8 +1612,8 @@ mod tests {
             extension: String::new(),
             size: 5_000_000_000,
         }];
-        item.torrent_created_at = UnixMicros::from_seconds(1_600_000_000);
-        item.torrent_updated_at = UnixMicros::from_seconds(1_700_000_001);
+        item.torrent_created_at = UnixMicros::from_seconds(1_610_000_000);
+        item.torrent_updated_at = UnixMicros::from_seconds(1_710_000_001);
         item.torrent_meta_version = Some(2);
         item.torrent_sources = vec![RuntimeTorrentSourceInfo {
             key: "dht".into(),
@@ -1620,10 +1621,10 @@ mod tests {
             import_id: None,
             seeders: Some(11),
             leechers: Some(2),
-            published_at: None,
-            seen_count: 7,
-            first_seen_at: UnixMicros::from_seconds(1_600_000_000),
-            last_seen_at: UnixMicros::from_seconds(1_700_000_001),
+            published_at: Some(UnixMicros::from_seconds(1_590_000_000)),
+            seen_count: 8,
+            first_seen_at: UnixMicros::from_seconds(1_620_000_000),
+            last_seen_at: UnixMicros::from_seconds(1_720_000_001),
         }];
         item.torrent_tags = vec!["trusted".into()];
         item.content = Some(ModelContent {
@@ -1651,8 +1652,8 @@ mod tests {
         item.content_updated_at = Some(UnixMicros(1_500_000_001_250_000));
         item.title = "Movie (2024)".into();
         item.dht_seen_count = 7;
-        item.dht_first_seen_at = Some(UnixMicros::from_seconds(1_600_000_000));
-        item.dht_last_seen_at = Some(UnixMicros::from_seconds(1_700_000_001));
+        item.dht_first_seen_at = Some(UnixMicros::from_seconds(1_630_000_000));
+        item.dht_last_seen_at = Some(UnixMicros::from_seconds(1_730_000_001));
         item.query_string_rank = 0.75;
         item
     }
@@ -1809,14 +1810,32 @@ mod tests {
         assert_eq!(mapped.languages.unwrap()[0].name, "English");
     }
 
-    /// Go does the same: `gqlmodel.TorrentContent` has the content's own numbers,
-    /// `gqlmodel.Torrent` the largest ones of its sources.
+    /// Go does the same: `gqlmodel.TorrentContent` has the content's own seeders, and
+    /// `gqlmodel.Torrent` the most that one of its sources reports.
     #[test]
-    fn an_item_has_the_seeders_of_the_content_and_its_torrent_those_of_the_sources() {
-        let mapped = map_search_item(sample_item(), false).unwrap();
-        assert_eq!((mapped.seeders, mapped.leechers), (Some(9), Some(1)));
-        let torrent = mapped.torrent;
+    fn an_item_and_its_torrent_have_their_own_numbers_and_times() {
+        let at = |seconds| timestamp(UnixMicros::from_seconds(seconds)).unwrap().0;
+        let item = map_search_item(sample_item(), false).unwrap();
+        assert_eq!((item.seeders, item.leechers), (Some(9), Some(1)));
+        assert_eq!(item.dht_seen_count, 7);
+        assert_eq!(item.dht_first_seen_at.unwrap().0, at(1_630_000_000));
+        assert_eq!(item.dht_last_seen_at.unwrap().0, at(1_730_000_001));
+        assert_eq!(item.published_at.0, at(1_700_000_000));
+        assert_eq!(item.created_at.0, at(1_600_000_000));
+        assert_eq!(item.updated_at.0, at(1_700_000_001));
+
+        let torrent = item.torrent;
         assert_eq!((torrent.seeders, torrent.leechers), (Some(11), Some(2)));
+        assert_eq!(
+            (torrent.size, torrent.files_count),
+            (5_000_000_000, Some(1))
+        );
+        assert_eq!(torrent.created_at.0, at(1_610_000_000));
+        assert_eq!(torrent.updated_at.0, at(1_710_000_001));
+        let source = &torrent.sources[0];
+        assert_eq!(source.seen_count, 8);
+        assert_eq!(source.first_seen_at.0, at(1_620_000_000));
+        assert_eq!(source.last_seen_at.0, at(1_720_000_001));
     }
 
     #[test]
