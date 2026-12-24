@@ -39,7 +39,7 @@ impl DatagramReceiver for Claimed {
         &'a mut self,
         buffer: &'a mut [u8],
     ) -> Pin<Box<dyn Future<Output = Result<ReceivedDatagram, Self::Error>> + Send + 'a>> {
-        Box::pin(async {
+        Box::pin(async move {
             let Some((source, wire)) = self.0.recv().await else {
                 return pending().await;
             };

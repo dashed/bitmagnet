@@ -528,13 +528,13 @@ impl Dht {
     }
 }
 
-fn ticks(time: Duration) -> u128 {
+fn ticks(time: Duration) -> u64 {
     assert_eq!(
         time.as_nanos() % TICK.as_nanos(),
         0,
         "only ticks move the clock"
     );
-    time.as_nanos() / TICK.as_nanos()
+    u64::try_from(time.as_nanos() / TICK.as_nanos()).unwrap()
 }
 
 const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
