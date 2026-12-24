@@ -552,7 +552,13 @@ fn decrement_adjacent(
     cell_count: usize,
 ) {
     for offset in 0..count {
-        let index = (start + offset) % cell_count;
+        let ahead = start + offset;
+        // The cell after the last one is the first.
+        let index = if ahead < cell_count {
+            ahead
+        } else {
+            ahead - cell_count
+        };
         let value = get_cell(cells, bits_per_cell, index);
         if value != 0 {
             set_cell(cells, bits_per_cell, index, value - 1);
