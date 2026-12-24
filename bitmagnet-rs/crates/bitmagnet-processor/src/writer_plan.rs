@@ -11,11 +11,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{
-    process_torrent_job, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJob,
-    QueueJobOptions, QueueStore,
+    process_torrent_job, JobError, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId,
+    QueueJob, QueueJobOptions, QueueStore,
 };
 use futures::future::BoxFuture;
 use sqlx::PgPool;
@@ -23,17 +24,15 @@ use sqlx::PgPool;
 use crate::live::ResolveScope;
 use crate::load::{ContentAmbiguity, HintAdmission};
 use crate::persist::{persist_write_set_with_episode_objects, validate_persistence_input};
-use crate::rerun::rerun_job;
 use crate::supported_subset::{
     has_explicit_attach_flags_off, has_explicit_attach_flags_on, has_explicit_default_workflow,
     has_only_boolean_attach_flags, has_organic_workflow,
 };
-use crate::writer_load::load_writer_torrents_observed;
 use crate::{
-    project_torrent_persistence, resolved_workflow, BlockingManager, BoxError, ContentPersistence,
-    ContentPersistenceKey, InputVersion, MaterializeError, Materializer, PersistError,
-    TorrentContentPersistence, WriteSet, WriterLoadError, WriterLoadedTorrent,
-    WriterProjectionError,
+    load_writer_torrents, project_torrent_persistence, resolved_workflow, BlockingManager,
+    BoxError, ContentPersistence, ContentPersistenceKey, InputVersion, MaterializeError,
+    Materializer, PersistError, TorrentContentPersistence, WriteSet, WriterLoadError,
+    WriterLoadedTorrent, WriterProjectionError,
 };
 
 pub use bitmagnet_queue::ActiveJobInsertReceipt as RetryPublishReceipt;
@@ -300,8 +299,8 @@ pub struct PersistWriterPlanReceipt {
 /// is queued before this returns. Go differs in that too: it writes what it
 /// worked out, whatever has happened to the torrent meanwhile.
 ///
-/// This is for a caller that is not a job itself. The worker's jobs queue the new
-/// one when they end.
+/// This is for a caller that is not a job itself. The worker queues the new job in
+/// the transaction that settles the old one.
 pub async fn persist_writer_plan<B, R>(
     pool: &PgPool,
     request: &ProcessTorrentParams,
@@ -313,37 +312,35 @@ where
     B: BlockingManager + ?Sized,
     R: RetryPublisher + ?Sized,
 {
-    let (receipt, changed) =
-        persist_unchanged(pool, plan, retry_publisher, blocking_manager).await?;
-    let queued = async {
-        let Some(job) = rerun_job(request, &changed, 0)? else {
-            return Ok(());
-        };
+    let (receipt, put_back) =
+        persist_for_job(pool, request, 0, plan, retry_publisher, blocking_manager).await?;
+    if let Some(PutBack { torrents, job }) = put_back {
         tracing::info!(
-            torrents = changed.len(),
+            torrents,
             "torrents changed while they were being classified; queueing a job for them"
         );
-        let store = QueueStore::new(pool.clone());
-        store.insert_job_idempotent(&job).await.map(drop)
-    };
-    match queued.await {
-        Ok(()) => Ok(receipt),
-        Err(source) => Err(PersistWriterPlanError::Rerun {
-            torrents: changed.len(),
-            source,
-        }),
+        QueueStore::new(pool.clone())
+            .insert_job_idempotent(&job)
+            .await
+            .map_err(|source| PersistWriterPlanError::PutBack {
+                torrents,
+                source: source.into(),
+            })?;
     }
+    Ok(receipt)
 }
 
-/// [`persist_writer_plan`] without the new job. Also returns the torrents that
-/// need one.
-#[must_use = "the changed torrents must be classified again"]
-pub(crate) async fn persist_unchanged<B, R>(
+/// [`persist_writer_plan`] for a job of this `priority`, which has to queue the
+/// returned job when it settles. If the settle fails, the job runs again as a
+/// whole.
+pub(crate) async fn persist_for_job<B, R>(
     pool: &PgPool,
+    request: &ProcessTorrentParams,
+    priority: i32,
     plan: &WriterPlan,
     retry_publisher: &R,
     blocking_manager: &B,
-) -> Result<(PersistWriterPlanReceipt, BTreeSet<InfoHash>), PersistWriterPlanError>
+) -> Result<(PersistWriterPlanReceipt, Option<PutBack>), PersistWriterPlanError>
 where
     B: BlockingManager + ?Sized,
     R: RetryPublisher + ?Sized,
@@ -352,7 +349,57 @@ where
         pool,
         blocking_manager,
     };
-    persist_writer_plan_with(plan, retry_publisher, &persister).await
+    let (receipt, changed) = persist_writer_plan_with(plan, retry_publisher, &persister).await?;
+    let put_back = PutBack::new(request, priority, &changed).map_err(|source| {
+        PersistWriterPlanError::PutBack {
+            torrents: changed.len(),
+            source: source.into(),
+        }
+    })?;
+    Ok((receipt, put_back))
+}
+
+/// How long a torrent that was put back is left alone. Whoever is writing it is
+/// done by then, so it is not put back time and again meanwhile.
+const PUT_BACK_PAUSE: Duration = Duration::from_secs(5);
+
+/// The torrents of a job that had changed, and the job that classifies them again.
+///
+/// That is no failure: it uses up no retry, and the other torrents of the job are
+/// not run again. It ends once the torrents are left alone, because only a write
+/// puts one back.
+#[derive(Debug, PartialEq)]
+#[must_use = "the job has to be queued"]
+pub(crate) struct PutBack {
+    pub(crate) torrents: usize,
+    pub(crate) job: QueueJob,
+}
+
+impl PutBack {
+    /// `None` if nothing has `changed`. The new job is `request` with only these
+    /// torrents, in the same order.
+    fn new(
+        request: &ProcessTorrentParams,
+        priority: i32,
+        changed: &BTreeSet<InfoHash>,
+    ) -> Result<Option<Self>, JobError> {
+        if changed.is_empty() {
+            return Ok(None);
+        }
+        let params = ProcessTorrentParams {
+            info_hashes: (request.info_hashes.iter().copied())
+                .filter(|id| changed.contains(&InfoHash::new(*id.as_bytes())))
+                .collect(),
+            ..request.clone()
+        };
+        let options = QueueJobOptions::default()
+            .with_priority(priority)
+            .with_delay(PUT_BACK_PAUSE);
+        Ok(Some(Self {
+            torrents: changed.len(),
+            job: process_torrent_job(&params, options)?,
+        }))
+    }
 }
 
 trait WriterPlanPersister: Send + Sync {
@@ -480,10 +527,10 @@ pub enum PersistWriterPlanError {
     },
     /// The other torrents are written.
     #[error("no job could be queued for {torrents} torrents that changed meanwhile: {source}")]
-    Rerun {
+    PutBack {
         torrents: usize,
         #[source]
-        source: QueuePgError,
+        source: BoxError,
     },
 }
 
@@ -500,26 +547,15 @@ pub async fn load_writer_plan(
     materializer: &Materializer,
     params: &ProcessTorrentParams,
 ) -> Result<WriterPlan, WriterPlanError> {
-    load_writer_plan_observed(pool, materializer, params, |_| {}).await
-}
-
-/// [`load_writer_plan`], which tells `has_read` the version of each torrent that
-/// it finds before it does anything else.
-pub(crate) async fn load_writer_plan_observed(
-    pool: &PgPool,
-    materializer: &Materializer,
-    params: &ProcessTorrentParams,
-    has_read: impl FnOnce(&BTreeMap<InfoHash, InputVersion>) + Send,
-) -> Result<WriterPlan, WriterPlanError> {
     if materializer.is_live() {
         return Err(WriterPlanError::LiveCompositionOnRuntimeThread);
     }
     validate_supported_params(params, ProcessTorrentAdmission::FlagsOff)?;
-    let loaded = load_writer_torrents_observed(pool, params, has_read).await?;
+    let loaded = load_writer_torrents(pool, params).await?;
     compose_writer_plan(materializer, params, &loaded)
 }
 
-/// [`load_writer_plan_observed`] for a live materializer: the same read, then the
+/// [`load_writer_plan`] for a live materializer: the same read, then the
 /// composition on tokio's blocking pool, where the classifications may drive
 /// the resolver's futures. `admission` is the claim the job came from; a
 /// non-live materializer is held to [`ProcessTorrentAdmission::FlagsOff`].
@@ -532,11 +568,10 @@ pub(crate) async fn load_live_writer_plan(
     materializer: &Arc<Materializer>,
     params: &ProcessTorrentParams,
     admission: ProcessTorrentAdmission,
-    has_read: impl FnOnce(&BTreeMap<InfoHash, InputVersion>) + Send,
 ) -> Result<WriterPlan, WriterPlanError> {
     let admission = served_admission(materializer, admission);
     validate_supported_params(params, admission)?;
-    let loaded = load_writer_torrents_observed(pool, params, has_read).await?;
+    let loaded = load_writer_torrents(pool, params).await?;
     let scope = Arc::new(match admission {
         ProcessTorrentAdmission::Sole => ResolveScope::sole(),
         _ => ResolveScope::default(),

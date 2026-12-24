@@ -40,7 +40,6 @@ mod liveness;
 pub mod load;
 mod panic_hook;
 mod persist;
-mod rerun;
 mod runtime;
 mod shadow;
 mod supported_subset;

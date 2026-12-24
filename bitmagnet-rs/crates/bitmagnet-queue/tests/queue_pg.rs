@@ -25,9 +25,6 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 use tokio::sync::{oneshot, Mutex};
 
-#[path = "queue_pg/last_look.rs"]
-mod last_look;
-
 const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
 
 async fn reset(pool: &PgPool) {
@@ -166,7 +163,7 @@ async fn every_kind_of_claim_gives_up_on_a_held_lock() {
             if queue == PROCESS_TORRENT {
                 let admission = ProcessTorrentAdmission::Sole;
                 store
-                    .consume_admitted_process_torrent_with(admission, &[], None, |_| async {
+                    .consume_admitted_process_torrent_with(admission, &[], |_| async {
                         JobVerdict::Complete
                     })
                     .await
@@ -3162,7 +3159,7 @@ async fn a_sole_worker_takes_a_job_at_every_priority() {
         }
         loop {
             let outcome = store
-                .consume_admitted_process_torrent_with(admission, &[], None, |_| async {
+                .consume_admitted_process_torrent_with(admission, &[], |_| async {
                     JobVerdict::Complete
                 })
                 .await

@@ -15,19 +15,14 @@
 //! - a job cannot be settled twice, or settled after it was released;
 //! - dropping either value rolls back, so the row keeps its status, retries and
 //!   error, and another consumer can claim it.
-//!
-//! However a job leaves the queue, its [`LastLook`] says whether something is
-//! left to be done, in the same transaction.
 
-use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 
-use futures::future::BoxFuture;
 use futures::FutureExt;
 use sqlx::postgres::PgArguments;
 use sqlx::query::Query;
-use sqlx::{Connection as _, PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::backoff::calculate_backoff;
 use crate::pg::{panic_message, parse_status, to_u32, ConsumeOutcome, DequeuedJob};
@@ -38,16 +33,6 @@ use crate::{
 };
 
 pub(crate) const DEADLINE_ERROR: &str = "the job did not complete before its deadline";
-/// What comes before the error for which nothing could take a job's place.
-const SUCCESSORS_ERROR: &str = "the jobs that take its place could not be queued: ";
-
-/// Each statement of the claim transaction has to see what was committed before
-/// it: see [`LastLook`].
-const BEGIN_CLAIM_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
-
-/// Ends each statement that follows the mark after 30 s, as a database error. The
-/// job's own timeout is over by then.
-const SUCCESSORS_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '30s'";
 
 /// The first statement of every claim transaction. A claim or settle that
 /// waits on a lock, such as `queue_jobs` held `ACCESS EXCLUSIVE`, then fails as
@@ -111,67 +96,6 @@ const SETTLE_PROCESS_TORRENT_BATCH: SettleSql = SettleSql {
               $1::text, $2::bigint, $3::text)",
 };
 
-/// Finds what a job leaves undone when it leaves the queue: processed, split, or
-/// failed for good.
-///
-/// The queue refuses a job if an identical one is active, also if a worker has
-/// that one and has already read what it needed. So whoever changes something
-/// and is refused relies on the active job, which may be past the point where it
-/// would notice. This is where it notices. The job is no longer active in this
-/// transaction, but nothing is committed yet:
-///
-/// - whoever was refused because of it was refused before, so what they had
-///   committed by then is visible here;
-/// - whoever inserts an identical job from now on waits for the commit, and is
-///   not refused.
-///
-/// So a change has to be committed before its job is inserted, or be undone if
-/// the job is refused. Every producer does one or the other.
-///
-/// A job that stays in the queue, to be tried again, reads everything anew.
-///
-/// The handler does not say what it has read: it may have panicked or run out of
-/// time. So whoever looks has to keep that outside the handler.
-pub trait LastLook: fmt::Debug + Send + Sync {
-    /// The job that takes the place of `job`, if something is left. It is
-    /// inserted as [`crate::QueueStore::insert_job_idempotent`] inserts one.
-    ///
-    /// If this fails for a reason that can pass, such as a lost connection or a
-    /// lock, the claim rolls back and `job` stays in the queue as it was. After
-    /// any other error `job` is `failed` and names the error, because it would
-    /// only come back to it, as the first job of each claim.
-    fn left_over<'a>(
-        &'a self,
-        connection: &'a mut PgConnection,
-        job: &'a DequeuedJob,
-    ) -> BoxFuture<'a, Result<Option<QueueJob>, QueuePgError>>;
-}
-
-/// SQLSTATE classes of errors that say nothing about the job: a lost connection,
-/// a serialization failure or a deadlock, a full server, a lock that was not to
-/// be had, a cancelled statement or a server that stops, and a system error.
-const PASSING_ERRORS: [&str; 6] = ["08", "40", "53", "55", "57", "58"];
-
-/// Whether the same step may succeed the next time.
-fn may_pass(error: &QueuePgError) -> bool {
-    use sqlx::Error;
-    let QueuePgError::Database(error) = error else {
-        return false;
-    };
-    match error {
-        Error::Database(server) => (server.code())
-            .is_some_and(|code| PASSING_ERRORS.iter().any(|class| code.starts_with(class))),
-        Error::RowNotFound
-        | Error::TypeNotFound { .. }
-        | Error::ColumnIndexOutOfBounds { .. }
-        | Error::ColumnNotFound(_)
-        | Error::ColumnDecode { .. }
-        | Error::Encode(_)
-        | Error::Decode(_) => false,
-        _ => true,
-    }
-}
-
 /// Which job a consumer takes next.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Claim<'a> {
@@ -182,20 +106,12 @@ pub(crate) enum Claim<'a> {
     ProcessTorrent {
         admission: ProcessTorrentAdmission,
         excluded_ids: &'a [String],
-        last_look: Option<&'a dyn LastLook>,
     },
 }
 
 impl<'a> Claim<'a> {
-    fn last_look(&self) -> Option<&'a dyn LastLook> {
-        match self {
-            Self::Next(_) => None,
-            Self::ProcessTorrent { last_look, .. } => *last_look,
-        }
-    }
-
     /// The claim statement, and the statements that settle what it claims.
-    /// Every other difference between the queues is in this function.
+    /// Every difference between the queues is in this function.
     fn statements(self) -> (Query<'a, Postgres, PgArguments>, &'static SettleSql) {
         match self {
             Self::Next(PROCESS_TORRENT_SHADOW) => (
@@ -210,7 +126,6 @@ impl<'a> Claim<'a> {
             Self::ProcessTorrent {
                 admission,
                 excluded_ids,
-                last_look: _,
             } => {
                 let claim = sqlx::query(admission.claim_sql()).bind(excluded_ids);
                 let claim = match admission.max_priority() {
@@ -235,33 +150,31 @@ pub(crate) enum End {
 
 /// A job that is claimed and whose handler has not run yet.
 #[must_use = "dropping a claimed job gives it back to the queue"]
-pub(crate) struct Claimed<'a> {
-    ran: Ran<'a>,
+pub(crate) struct Claimed {
+    ran: Ran,
     deadline_exceeded: bool,
 }
 
 /// A claimed job whose handler has run, or that was past its deadline.
 #[must_use = "dropping a job without settling it gives it back to the queue"]
-pub(crate) struct Ran<'a> {
+pub(crate) struct Ran {
     tx: Transaction<'static, Postgres>,
     job: DequeuedJob,
     /// The retry count in the row, before this attempt.
     stored_retries: u32,
     settle: &'static SettleSql,
-    last_look: Option<&'a dyn LastLook>,
 }
 
-impl<'a> Claimed<'a> {
+impl Claimed {
     /// Claim the next job, if there is one.
     pub(crate) async fn next(
         pool: &PgPool,
-        claim: Claim<'a>,
+        claim: Claim<'_>,
     ) -> Result<Option<Self>, QueuePgError> {
-        let mut tx = pool.begin_with(BEGIN_CLAIM_SQL).await?;
+        let mut tx = pool.begin().await?;
         sqlx::query(CLAIM_LOCK_TIMEOUT_SQL)
             .execute(&mut *tx)
             .await?;
-        let last_look = claim.last_look();
         let (claim, settle) = claim.statements();
         let Some(row) = claim.fetch_optional(&mut *tx).await? else {
             tx.commit().await?;
@@ -286,7 +199,6 @@ impl<'a> Claimed<'a> {
                 job,
                 stored_retries,
                 settle,
-                last_look,
             },
         }))
     }
@@ -301,7 +213,7 @@ impl<'a> Claimed<'a> {
         self,
         handler: H,
         failed: impl FnOnce(String) -> V,
-    ) -> (Ran<'a>, V)
+    ) -> (Ran, V)
     where
         H: FnOnce(DequeuedJob) -> Fut,
         Fut: Future<Output = V>,
@@ -325,24 +237,27 @@ impl<'a> Claimed<'a> {
     }
 }
 
-impl Ran<'_> {
+impl Ran {
     /// Settle the job and commit.
     pub(crate) async fn settle(mut self, end: End) -> Result<ConsumeOutcome, QueuePgError> {
-        let (outcome, _) = self.write(end, &[]).await?;
+        let outcome = self.write(end).await?;
         self.tx.commit().await?;
         Ok(outcome)
     }
 
-    /// Settle the job `processed`, insert `children` in its place, and commit all
-    /// of it at once. Returns how the job ended, and one receipt for each child, in
-    /// order.
+    /// Replace the job with `children`, settle it `processed`, and commit all of
+    /// it at once. Returns one receipt for each child, in order.
     pub(crate) async fn split(
         mut self,
         children: &[QueueJob],
-    ) -> Result<(ConsumeOutcome, Vec<ActiveJobInsertReceipt>), QueuePgError> {
-        let ended = self.write(End::Processed, children).await?;
+    ) -> Result<(DequeuedJob, Vec<ActiveJobInsertReceipt>), QueuePgError> {
+        let mut receipts = Vec::with_capacity(children.len());
+        for child in children {
+            receipts.push(insert_job_idempotent_with_executor(&mut *self.tx, child).await?);
+        }
+        self.write(End::Processed).await?;
         self.tx.commit().await?;
-        Ok(ended)
+        Ok((self.job, receipts))
     }
 
     /// Give the job back, unchanged. Returns it as it is in the table.
@@ -354,46 +269,7 @@ impl Ran<'_> {
         })
     }
 
-    /// Mark the job, and if it leaves the queue, insert what takes its place.
-    ///
-    /// Every end of a job comes through here, whether its handler has returned,
-    /// panicked, run out of time or not run at all.
-    async fn write(
-        &mut self,
-        end: End,
-        children: &[QueueJob],
-    ) -> Result<(ConsumeOutcome, Vec<ActiveJobInsertReceipt>), QueuePgError> {
-        let outcome = self.mark(end).await?;
-        let leaves = match &outcome {
-            ConsumeOutcome::RetryScheduled { .. } | ConsumeOutcome::Empty => false,
-            ConsumeOutcome::Processed { .. } | ConsumeOutcome::Failed { .. } => true,
-        };
-        if !leaves || (children.is_empty() && self.last_look.is_none()) {
-            return Ok((outcome, Vec::new()));
-        }
-        // The mark stays when this is undone, so nobody sees the job active again.
-        let mut attempt = self.tx.begin().await?;
-        match insert_successors(&mut attempt, &self.job, children, self.last_look).await {
-            Ok(receipts) => {
-                attempt.commit().await?;
-                Ok((outcome, receipts))
-            }
-            Err(error) if may_pass(&error) => Err(error),
-            Err(error) => {
-                attempt.rollback().await?;
-                let before = match outcome {
-                    ConsumeOutcome::Failed { error, .. } => format!("{error}; "),
-                    _ => String::new(),
-                };
-                let error = format!("{before}{SUCCESSORS_ERROR}{error}");
-                let outcome = self.mark(End::FailedForGood(error)).await?;
-                Ok((outcome, Vec::new()))
-            }
-        }
-    }
-
-    /// The only place where a job's row changes.
-    async fn mark(&mut self, end: End) -> Result<ConsumeOutcome, QueuePgError> {
+    async fn write(&mut self, end: End) -> Result<ConsumeOutcome, QueuePgError> {
         let job = self.job.clone();
         let retries = i64::from(job.retries);
         let (statement, outcome) = match end {
@@ -425,30 +301,4 @@ impl Ran<'_> {
         statement.execute(&mut *self.tx).await?;
         Ok(outcome)
     }
-}
-
-/// Insert `children`, and what the last look at `job` finds. That works only once
-/// `job` is no longer active: before, a job identical to it would be refused, and
-/// the look could miss a change.
-async fn insert_successors(
-    connection: &mut PgConnection,
-    job: &DequeuedJob,
-    children: &[QueueJob],
-    last_look: Option<&dyn LastLook>,
-) -> Result<Vec<ActiveJobInsertReceipt>, QueuePgError> {
-    sqlx::query(SUCCESSORS_TIMEOUT_SQL)
-        .execute(&mut *connection)
-        .await?;
-    let mut receipts = Vec::with_capacity(children.len());
-    for child in children {
-        receipts.push(insert_job_idempotent_with_executor(&mut *connection, child).await?);
-    }
-    let left = match last_look {
-        Some(last_look) => last_look.left_over(&mut *connection, job).await?,
-        None => None,
-    };
-    if let Some(left) = left {
-        insert_job_idempotent_with_executor(&mut *connection, &left).await?;
-    }
-    Ok(receipts)
 }

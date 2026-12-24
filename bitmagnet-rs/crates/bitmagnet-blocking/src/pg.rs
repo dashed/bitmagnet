@@ -173,7 +173,7 @@ impl AtomicBlockingStore for PostgresAtomicBlockingStore {
                 .map(|target| (target.info_hash, target.version.clone()))
                 .collect();
             // The job that named the others has looked at them, and puts them back.
-            let held = hold_unchanged(&mut transaction, &read, Hold::ToDeleteOnceFree)
+            let held = hold_unchanged(&mut transaction, &read, Hold::DeleteOnceFree)
                 .await
                 .map_err(PostgresBlockingStoreError::DeleteTorrents)?;
             delete(&mut transaction, &held.unchanged)

@@ -27,15 +27,6 @@ pub struct InputVersion {
     pub(crate) contents: String,
 }
 
-impl InputVersion {
-    /// Whether the torrent and its hint are the same in both. The associations
-    /// do not count: a worker writes those of the torrents that it saves.
-    #[must_use]
-    pub fn is_same_source(&self, other: &Self) -> bool {
-        self.torrent == other.torrent && self.hint == other.hint
-    }
-}
-
 /// A torrent to delete, and the version that was classified for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteTarget {
@@ -49,13 +40,13 @@ pub(crate) enum Hold {
     /// To write the torrent's associations. This lets in whoever adds a hint or
     /// a source, as a crawler does each time it finds the torrent again. A hint
     /// that comes in like this was written after the comparison.
-    ToSave,
+    Save,
     /// To delete the torrent. Nobody else can write it or anything that refers
     /// to it.
-    ToDelete,
-    /// As [`Self::ToDelete`], but wait for whoever is writing the torrent. Only
+    Delete,
+    /// As [`Self::Delete`], but wait for whoever is writing the torrent. Only
     /// for a transaction that nobody waits for in turn.
-    ToDeleteOnceFree,
+    DeleteOnceFree,
 }
 
 /// The torrents that a transaction holds until it ends, and those that were
@@ -96,8 +87,8 @@ impl UnchangedTorrents {
         delete: &BTreeMap<InfoHash, InputVersion>,
     ) -> Result<Self, sqlx::Error> {
         let mut transaction = pool.begin_with(BEGIN_SQL).await?;
-        let saves = hold_unchanged(&mut transaction, save, Hold::ToSave).await?;
-        let deletes = hold_unchanged(&mut transaction, delete, Hold::ToDelete).await?;
+        let saves = hold_unchanged(&mut transaction, save, Hold::Save).await?;
+        let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete).await?;
         Ok(Self {
             transaction,
             saves: saves.unchanged,
@@ -176,17 +167,17 @@ impl Hold {
     // an order of their own, and the job would be the victim.
     const fn lock_sql(self) -> LockSql {
         match self {
-            Self::ToSave => LockSql {
+            Self::Save => LockSql {
                 contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
                 hints: None,
                 torrents: lock_rows_of!("torrents", "FOR NO KEY UPDATE SKIP LOCKED"),
             },
-            Self::ToDelete => LockSql {
+            Self::Delete => LockSql {
                 contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
                 hints: Some(lock_rows_of!("torrent_hints", "FOR UPDATE SKIP LOCKED")),
                 torrents: lock_rows_of!("torrents", "FOR UPDATE SKIP LOCKED"),
             },
-            Self::ToDeleteOnceFree => LockSql {
+            Self::DeleteOnceFree => LockSql {
                 contents: lock_contents!("FOR UPDATE"),
                 hints: Some(lock_rows_of!("torrent_hints", "FOR UPDATE")),
                 torrents: lock_rows_of!("torrents", "FOR UPDATE"),

@@ -134,10 +134,9 @@ use futures::FutureExt;
 use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec};
 
 use crate::liveness::{WorkerLiveness, WorkerPhase};
-use crate::rerun::JobRun;
-use crate::writer_plan::{load_live_writer_plan, load_writer_plan_observed, split_jobs};
+use crate::writer_plan::{load_live_writer_plan, persist_for_job, split_jobs, PutBack};
 use crate::{
-    check_organic_payload, check_payload_key_set, persist_writer_plan, BlockingFailure,
+    check_organic_payload, check_payload_key_set, load_writer_plan, BlockingFailure,
     BlockingManager, CarveReason, LoadError, MaterializeError, Materializer,
     PersistWriterPlanError, WriterFailures, WriterLoadError, WriterPlanError,
 };
@@ -294,6 +293,8 @@ struct JobNotes {
     refused: OnceLock<AbstainReason>,
     /// The torrents carved out of the job, by reason, if it was persisted.
     carved: OnceLock<Vec<CarveReason>>,
+    /// How many torrents had changed and go into a new job, if there are any.
+    put_back: OnceLock<usize>,
 }
 
 /// Runtime knobs for [`ProcessTorrentWorker`].
@@ -568,21 +569,22 @@ impl ProcessTorrentWorker {
         let admission = self.admission();
         let notes = JobNotes::default();
         let claimed = OnceLock::new();
-        let (outcome, again) = JobRun::next(&self.store, admission, &excluded, |job, run| {
-            let _ = claimed.set(Instant::now());
-            self.liveness.arm_job(&job.id, self.config.job_timeout);
-            tracing::info!(
-                job_id = %job.id,
-                priority = job.priority,
-                retries = job.retries,
-                "claimed process_torrent job"
-            );
-            self.handle(job, run, admission, &notes)
-        })
-        .await;
+        let outcome = self
+            .store
+            .consume_admitted_process_torrent_with(admission, &excluded, |job| {
+                let _ = claimed.set(Instant::now());
+                self.liveness.arm_job(&job.id, self.config.job_timeout);
+                tracing::info!(
+                    job_id = %job.id,
+                    priority = job.priority,
+                    retries = job.retries,
+                    "claimed process_torrent job"
+                );
+                self.handle(job, admission, &notes)
+            })
+            .await;
         let sleep = match &outcome {
             Ok(outcome) => {
-                self.observe_rerun(outcome, again);
                 let unexcluded = self.observe(outcome, &notes);
                 unexcluded
                     || matches!(
@@ -782,11 +784,10 @@ impl ProcessTorrentWorker {
     async fn handle(
         &self,
         job: DequeuedJob,
-        run: Arc<JobRun>,
         admission: ProcessTorrentAdmission,
         notes: &JobNotes,
     ) -> JobVerdict {
-        let processed = AssertUnwindSafe(self.process(&job, &run, admission, notes)).catch_unwind();
+        let processed = AssertUnwindSafe(self.process(&job, admission, notes)).catch_unwind();
         let verdict = match tokio::time::timeout(self.config.job_timeout, processed).await {
             Ok(Ok(Ok(verdict))) => verdict,
             Ok(Ok(Err(Refusal::Abstain(reason, text)))) => {
@@ -818,7 +819,6 @@ impl ProcessTorrentWorker {
     async fn process(
         &self,
         job: &DequeuedJob,
-        run: &JobRun,
         admission: ProcessTorrentAdmission,
         notes: &JobNotes,
     ) -> Result<JobVerdict, Refusal> {
@@ -853,7 +853,12 @@ impl ProcessTorrentWorker {
             }
         };
         let pool = self.store.pool();
-        let plan = match run.load(pool, &self.materializer, &params, admission).await {
+        let plan = if self.materializer.is_live() {
+            load_live_writer_plan(pool, &self.materializer, &params, admission).await
+        } else {
+            load_writer_plan(pool, &self.materializer, &params).await
+        };
+        let plan = match plan {
             Ok(plan) => plan,
             Err(error) if is_transient_plan_error(&error) => return Ok(go_handler_failure(&error)),
             Err(WriterPlanError::Materialize(MaterializeError::ResolverFailed(failure))) => {
@@ -883,11 +888,16 @@ impl ProcessTorrentWorker {
             }
         };
         let blocking_manager = self.blocking_manager.as_ref();
-        match run
-            .persist(pool, &plan, &self.store, blocking_manager)
-            .await
-        {
-            Ok(receipt) => {
+        let persisted = persist_for_job(
+            pool,
+            &params,
+            job.priority,
+            &plan,
+            &self.store,
+            blocking_manager,
+        );
+        match persisted.await {
+            Ok((receipt, put_back)) => {
                 tracing::debug!(
                     job_id = %job.id,
                     persisted = receipt.persisted,
@@ -904,7 +914,11 @@ impl ProcessTorrentWorker {
                     );
                     let _ = notes.carved.set(carved);
                 }
-                Ok(JobVerdict::Complete)
+                let Some(PutBack { torrents, job }) = put_back else {
+                    return Ok(JobVerdict::Complete);
+                };
+                let _ = notes.put_back.set(torrents);
+                Ok(JobVerdict::Split(vec![job]))
             }
             Err(PersistWriterPlanError::AllFailed { failures })
                 if sole && failures.all_carved() =>
@@ -1030,12 +1044,11 @@ impl ProcessTorrentWorker {
         let label = match outcome {
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return false,
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
-                tracing::info!(job_id = %job.id, retries = job.retries, "process_torrent job processed");
-                if let (Some(carved), Some(sole)) = (notes.carved.get(), &self.sole) {
-                    for reason in carved {
-                        sole.carved.with_label_values(&[reason.label()]).inc();
-                    }
-                }
+                self.observe_processed(job, notes);
+                "processed"
+            }
+            AdmittedConsumeOutcome::Split { job, .. } if notes.put_back.get().is_some() => {
+                self.observe_processed(job, notes);
                 "processed"
             }
             AdmittedConsumeOutcome::Split { job, children } => {
@@ -1083,32 +1096,22 @@ impl ProcessTorrentWorker {
         false
     }
 
-    /// Count and log the `torrents` that the job has left for another one. A
-    /// torrent that is written all the time, and so never settles, shows here.
-    fn observe_rerun(&self, outcome: &AdmittedConsumeOutcome, torrents: Option<usize>) {
-        let (AdmittedConsumeOutcome::Settled(
-            ConsumeOutcome::Processed { job } | ConsumeOutcome::Failed { job, .. },
-        )
-        | AdmittedConsumeOutcome::Split { job, .. }) = outcome
-        else {
-            return;
-        };
-        let Some(torrents) = torrents else {
-            if let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, .. }) = outcome {
-                tracing::warn!(
-                    job_id = %job.id,
-                    "a process_torrent job has failed for good before it read its torrents; if one of them has changed meanwhile, no other job classifies it"
-                );
+    /// Count and log what a processed job has left for another one. A torrent that
+    /// is written all the time, and so never settles, shows here.
+    fn observe_processed(&self, job: &DequeuedJob, notes: &JobNotes) {
+        tracing::info!(job_id = %job.id, retries = job.retries, "process_torrent job processed");
+        if let (Some(carved), Some(sole)) = (notes.carved.get(), &self.sole) {
+            for reason in carved {
+                sole.carved.with_label_values(&[reason.label()]).inc();
             }
+        }
+        let Some(torrents) = notes.put_back.get().copied() else {
             return;
         };
-        if torrents == 0 {
-            return;
-        }
         tracing::info!(
             job_id = %job.id,
             torrents,
-            "torrents changed while their process_torrent job was running; they have to be classified again"
+            "torrents changed while their process_torrent job was running; a new job classifies them again"
         );
         if let Some(put_back) = &self.put_back {
             put_back.inc_by(u64::try_from(torrents).unwrap_or(u64::MAX));

@@ -46,7 +46,7 @@
 
 use std::future::Future;
 
-use crate::claim::{Claim, Claimed, End, LastLook};
+use crate::claim::{Claim, Claimed, End};
 use crate::pg::{ConsumeOutcome, DequeuedJob};
 use crate::{ActiveJobInsertReceipt, QueueJob, QueuePgError, QueueStore};
 
@@ -284,10 +284,10 @@ pub enum JobVerdict {
     /// ([`ProcessTorrentAdmission::Sole`]), for a job no consumer will
     /// process.
     FailNow(String),
-    /// The job is replaced by these jobs. The claim transaction settles the job
-    /// `processed`, and then inserts each as
+    /// The job is replaced by these jobs. Each is inserted as
     /// [`QueueStore::insert_job_idempotent`] inserts it, accepting an active
-    /// fingerprint. The settle and the inserts commit together or not at all,
+    /// fingerprint, but in the claim transaction, which then settles the job
+    /// `processed`. The inserts and the settle commit together or not at all,
     /// so a crash between them leaves the job to be claimed again and no
     /// replacement behind. Go has no such verdict; only the queue's only
     /// consumer gives it ([`ProcessTorrentAdmission::Sole`]), for a job it
@@ -320,10 +320,8 @@ impl QueueStore {
     /// [`QueueStore::consume_one`]. The handler's error text is stored verbatim,
     /// so callers own Go's `job failed to process: ` wrapping. A panic is
     /// recorded as a failure, never as an abstention, because the handler may
-    /// already have caused side effects.
-    ///
-    /// If a replacement job is refused for good, the job is `failed` with the
-    /// reason, and none of its replacements is queued.
+    /// already have caused side effects. A failed replacement insert is a
+    /// database error: the claim rolls back with whatever was inserted.
     ///
     /// The claim transaction's statements wait at most 30 s for a lock: a
     /// longer wait is a database error, and the claim rolls back.
@@ -339,19 +337,16 @@ impl QueueStore {
         self.consume_admitted_process_torrent_with(
             ProcessTorrentAdmission::FlagsOff,
             excluded_ids,
-            None,
             handler,
         )
         .await
     }
 
-    /// [`Self::consume_admitted_process_torrent`] with an explicit admission, and
-    /// with a last look at what the job leaves undone.
+    /// [`Self::consume_admitted_process_torrent`] with an explicit admission.
     pub async fn consume_admitted_process_torrent_with<H, Fut>(
         &self,
         admission: ProcessTorrentAdmission,
         excluded_ids: &[String],
-        last_look: Option<&dyn LastLook>,
         handler: H,
     ) -> Result<AdmittedConsumeOutcome, QueuePgError>
     where
@@ -361,7 +356,6 @@ impl QueueStore {
         let claim = Claim::ProcessTorrent {
             admission,
             excluded_ids,
-            last_look,
         };
         let Some(claimed) = Claimed::next(self.pool(), claim).await? else {
             return Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty));
@@ -372,13 +366,8 @@ impl QueueStore {
             JobVerdict::Fail(error) => End::Failed(error),
             JobVerdict::FailNow(error) => End::FailedForGood(error),
             JobVerdict::Split(jobs) => {
-                let (ended, children) = ran.split(&jobs).await?;
-                return Ok(match ended {
-                    ConsumeOutcome::Processed { job } => {
-                        AdmittedConsumeOutcome::Split { job, children }
-                    }
-                    ended => AdmittedConsumeOutcome::Settled(ended),
-                });
+                let (job, children) = ran.split(&jobs).await?;
+                return Ok(AdmittedConsumeOutcome::Split { job, children });
             }
             JobVerdict::Abstain(reason) => {
                 let job = ran.release().await?;
