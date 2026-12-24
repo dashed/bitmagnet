@@ -222,7 +222,7 @@ impl Database {
 }
 
 pub(crate) fn database(g: &mut Source) -> Database {
-    let films = *g.pick(&[0, 1, 2, 2]);
+    let films = *g.pick(&[0, 1, 1, 2, 2, 2]);
     let films: Vec<_> = (0..films)
         .map(|_| {
             let mut genres: BTreeSet<_> = some_of(g, &[0, 1, 2]).into_iter().collect();
@@ -305,7 +305,7 @@ fn contents(g: &mut Source, films: usize) -> Vec<Content> {
     let contents = *g.pick(&[1, 1, 1, 2]);
     let mut kinds = Vec::new();
     for _ in 0..contents {
-        let kind = if films > 0 && g.bool() {
+        let kind = if films > 0 && g.bool_with(0.6) {
             Ok(g.index(films))
         } else {
             Err(maybe(g, CONTENT_TYPES))

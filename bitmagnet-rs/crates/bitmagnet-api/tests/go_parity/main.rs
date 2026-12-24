@@ -291,7 +291,7 @@ struct Scenario {
 }
 
 /// How many databases there are, and how many searches in each.
-const DATABASES: u64 = 400;
+const DATABASES: u64 = 500;
 const SEARCHES: u64 = 4;
 
 const ON_THE_PAGE: &str = "torrents on the page";

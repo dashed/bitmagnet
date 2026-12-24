@@ -521,7 +521,7 @@ driver search_route::bug_hides_the_fallback                       diverges
 driver search_route::bug_hides_lost_facets                        diverges
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
-generated search_parity  passed 400 tests
+generated search_parity  passed 500 tests
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::what_was_found_before_is_equal  ok
 
