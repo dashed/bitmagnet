@@ -145,6 +145,8 @@ struct State {
     ended: Map<End, Nat>,
     // What the database was writing when the crawler was cut off. It may be saved or not.
     unsure: Map<Stage, Nat>,
+    // How many torrents SaveTorrent says it has saved.
+    saved: Nat,
     // How many torrents the peers have given, without the banned ones.
     #fetched: Nat,
     // What is in the database.
@@ -209,6 +211,7 @@ impl State {
             dropped: {s -> 0 for s in stages()},
             ended: {e -> 0 for e: End},
             unsure: {s -> 0 for s in stages()},
+            saved: 0,
             #fetched: 0,
             torrents: {},
             sources: {},
@@ -538,7 +541,10 @@ impl State {
             sources: self.sources | if s == SaveSource { written } else { ({}) },
         };
         if s == SaveTorrent && answer == Saved {
-            t.send_all(s, rest).settle()
+            Self {
+                ..t,
+                saved: t.saved + rest.len(),
+            }.send_all(s, rest).settle()
         } else {
             let end = match (s, answer) {
                 (SaveTorrent, Refused) => TorrentRefused,
@@ -867,6 +873,7 @@ impl State {
 
     fn saved_or_not(self) -> Bool {
         self.ended[SourceSaved] + self.ended[SourceUnheard] == self.sources.len()
+        && self.saved + self.ended[TorrentUnheard] == self.torrents.len()
         && self.ended[TorrentUnheard] + self.ended[TorrentRefused] <= self.taken[SaveTorrent]
         && self.sources <= self.torrents | RESCRAPE
     }

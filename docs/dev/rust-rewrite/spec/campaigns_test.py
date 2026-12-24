@@ -734,6 +734,32 @@ class Harnesses(unittest.TestCase):
             "unreachable"].append("proofs::any_cell_of.panic.6"))
         self.assertEqual(code, 0, printed)
 
+    def test_each_crate_is_in_a_job_and_a_job_misses_only_its_own(self):
+        def run(workflow, *crates):
+            with tempfile.TemporaryDirectory() as scratch:
+                (Path(scratch) / "proofs.yml").write_text(workflow)
+                (Path(scratch) / "list").write_text(
+                    "[kani]\nharness one_a::p::x  1 covers\nharness two::p::y  1 covers\n")
+                results = [("harness one_a::p::x", "1 covers", "")]
+                with (mock.patch.multiple(campaigns, LIST=Path(scratch) / "list", WORKFLOWS=Path(scratch),
+                                          WORKSPACE=Path(scratch), kani=mock.DEFAULT,
+                                          from_kani=lambda _: iter(results)) as patched,
+                      mock.patch.object(sys, "argv", ["campaigns.py", "harnesses", *crates]),
+                      mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()) as printed):
+                    os.environ.pop("CAMPAIGNS", None)
+                    code = campaigns.main()
+            return code, printed.getvalue(), [call.args[0] for call in patched["kani"].call_args_list]
+
+        split = "- campaigns.py harnesses one-a\n- campaigns.py harnesses two\n"
+        self.assertEqual(run(split, "one-a")[::2], (0, [["one-a"]]))
+        for workflow, crates in ((split, ()), ("- campaigns.py harnesses\n", ()), (split, ("one-a", "two"))):
+            code, printed, ran = run(workflow, *crates)
+            self.assertEqual((code, ran), (2, [["one-a", "two"]]))
+            self.assertIn("DID NOT RUN harness two::p::y", printed)
+        code, printed, ran = run("- campaigns.py harnesses one-a\n", "one-a")
+        self.assertEqual((code, ran), (2, []))
+        self.assertIn("NO VERDICT  no job runs the harnesses of two\n", printed)
+
     def test_the_list_cannot_allow_a_proof_without_a_cover(self):
         def no_cover(_, cells):
             cells["covers"].update(total=0, satisfied=[])

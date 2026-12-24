@@ -11,10 +11,12 @@ use bitmagnet_dht::{Id20, ScrapeBloomFilter};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::batch_write::DhtBatchWriteError;
+
 use super::{
     dht_persist_source_channel, DhtPersistSourceRequest, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
-    DhtSourceBatchWriteError, DhtSourceBatchWriter, DhtSourceWrite,
+    DhtSourceBatchWriter, DhtSourceWrite,
 };
 
 const FIXTURE_TEXT: &str = include_str!(concat!(
@@ -518,10 +520,7 @@ impl ScriptWriter {
 
 #[async_trait]
 impl DhtSourceBatchWriter for ScriptWriter {
-    async fn write_batch(
-        &self,
-        sources: &[DhtSourceWrite],
-    ) -> Result<(), DhtSourceBatchWriteError> {
+    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
         self.calls.lock().unwrap().push(sources.to_vec());
         Ok(())
     }

@@ -94,7 +94,7 @@ use crate::limiter::RateLimiter;
 use crate::request as requests;
 use crate::request::TmdbRequestSpec;
 use crate::transport::{
-    execute_with_retry, HttpResponse, ReqwestTransport, RetryPolicy, Transport,
+    execute_with_retry, nanos, HttpResponse, ReqwestTransport, RetryPolicy, Transport,
 };
 
 /// Go `semaphore.NewWeighted(2)` (`requester_lazy.go:76`).
@@ -168,7 +168,6 @@ impl KeyCheckRetry {
     /// The wait after `failures` failed validations in a row (at least one).
     #[must_use]
     pub fn after(self, failures: u32) -> Duration {
-        let nanos = |wait: Duration| u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
         Duration::from_nanos(doubled(nanos(self.initial), failures, nanos(self.max)))
     }
 }

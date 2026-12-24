@@ -7,11 +7,12 @@ use bitmagnet_db::PgPool;
 use bitmagnet_dht::Id20;
 use sqlx::{Postgres, QueryBuilder};
 
-use crate::pg_save::{inserts, save, NotSaved, PgSaveError};
-use crate::{DhtSourceBatchWriteError, DhtSourceBatchWriter, DhtSourceWrite};
+use crate::batch_write::DhtBatchWriteError;
+use crate::pg_save::{inserts, save};
+use crate::{DhtSourceBatchWriter, DhtSourceWrite};
 
 /// Maximum number of source rows emitted by one dynamic SQL statement.
-pub const PG_DHT_SOURCE_WRITE_CHUNK_LIMIT: usize = 100;
+pub(crate) const PG_DHT_SOURCE_WRITE_CHUNK_LIMIT: usize = 100;
 
 const DHT_SOURCE: &str = "dht";
 const UPSERT_PREFIX: &str = "\
@@ -30,9 +31,9 @@ published_at = EXCLUDED.published_at, \
 updated_at = EXCLUDED.updated_at, \
 seen_count = torrents_torrent_sources.seen_count + 1";
 
-/// Why a batch is not saved, or may not be.
+/// Why a batch is refused before PostgreSQL is asked.
 #[derive(Debug, thiserror::Error)]
-pub enum PgDhtSourceBatchWriterError {
+pub(crate) enum PgDhtSourceBatchWriterError {
     /// An info hash occurred more than once in the supposedly unique batch.
     #[error(
         "duplicate DHT source info hash {info_hash} at indexes {first_index} and {duplicate_index}"
@@ -49,8 +50,6 @@ pub enum PgDhtSourceBatchWriterError {
         field: &'static str,
         value: u32,
     },
-    #[error(transparent)]
-    Save(#[from] PgSaveError),
 }
 
 /// Saves each batch in one transaction of PostgreSQL.
@@ -78,29 +77,18 @@ impl PgDhtSourceBatchWriter {
 
 #[async_trait]
 impl DhtSourceBatchWriter for PgDhtSourceBatchWriter {
-    async fn write_batch(
-        &self,
-        sources: &[DhtSourceWrite],
-    ) -> Result<(), DhtSourceBatchWriteError> {
+    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
         if sources.is_empty() {
             return Ok(());
         }
-        let prepared = prepare_sources(sources).map_err(DhtSourceBatchWriteError::rejected)?;
+        let prepared = prepare_sources(sources).map_err(DhtBatchWriteError::rejected)?;
         let inserts = inserts(
             "torrents_torrent_sources",
             &prepared,
             PG_DHT_SOURCE_WRITE_CHUNK_LIMIT,
             build_upsert_query,
         );
-        let saved = save(&self.pool, inserts, &[]).await;
-        saved.map_err(|NotSaved { maybe_saved, error }| {
-            let error = PgDhtSourceBatchWriterError::Save(error);
-            if maybe_saved {
-                DhtSourceBatchWriteError::outcome_unknown(error)
-            } else {
-                DhtSourceBatchWriteError::rejected(error)
-            }
-        })
+        Ok(save(&self.pool, inserts, &[]).await?)
     }
 }
 
@@ -171,6 +159,7 @@ mod tests {
     use sqlx::{Arguments, Execute, Type, TypeInfo};
 
     use super::*;
+    use crate::pg_save::PgSaveError;
 
     fn id(value: usize) -> Id20 {
         let mut bytes = [0_u8; 20];
@@ -192,13 +181,13 @@ mod tests {
         drop(future);
     }
 
-    fn typed_source(error: &DhtSourceBatchWriteError) -> &PgDhtSourceBatchWriterError {
+    fn typed_source<E: std::error::Error + 'static>(error: &DhtBatchWriteError) -> &E {
         let source = match error {
-            DhtSourceBatchWriteError::Rejected { source }
-            | DhtSourceBatchWriteError::OutcomeUnknown { source } => source,
+            DhtBatchWriteError::Rejected { source }
+            | DhtBatchWriteError::OutcomeUnknown { source } => source,
         };
         source
-            .downcast_ref::<PgDhtSourceBatchWriterError>()
+            .downcast_ref()
             .expect("adapter preserves its typed source error")
     }
 
@@ -349,12 +338,9 @@ mod tests {
             DhtSourceBatchWriter::write_batch(&adapter, &[source(4), source(5), source(4)])
                 .await
                 .unwrap_err();
+        assert!(matches!(&duplicate, DhtBatchWriteError::Rejected { .. }));
         assert!(matches!(
-            &duplicate,
-            DhtSourceBatchWriteError::Rejected { .. }
-        ));
-        assert!(matches!(
-            typed_source(&duplicate),
+            typed_source::<PgDhtSourceBatchWriterError>(&duplicate),
             PgDhtSourceBatchWriterError::DuplicateInfoHash { .. }
         ));
 
@@ -371,18 +357,18 @@ mod tests {
             let count = DhtSourceBatchWriter::write_batch(&adapter, &[invalid])
                 .await
                 .unwrap_err();
-            assert!(matches!(&count, DhtSourceBatchWriteError::Rejected { .. }));
+            assert!(matches!(&count, DhtBatchWriteError::Rejected { .. }));
             assert!(matches!(
-                typed_source(&count),
+                typed_source::<PgDhtSourceBatchWriterError>(&count),
                 PgDhtSourceBatchWriterError::CountOutOfRange { .. }
             ));
         }
 
         let begin = object.write_batch(&one).await.unwrap_err();
-        assert!(matches!(&begin, DhtSourceBatchWriteError::Rejected { .. }));
+        assert!(matches!(&begin, DhtBatchWriteError::Rejected { .. }));
         assert!(matches!(
-            typed_source(&begin),
-            PgDhtSourceBatchWriterError::Save(PgSaveError::Begin(sqlx::Error::PoolClosed))
+            typed_source::<PgSaveError>(&begin),
+            PgSaveError::Begin(sqlx::Error::PoolClosed)
         ));
     }
 }

@@ -198,10 +198,7 @@ impl Crawler {
             since(|stats| stats.writer_rejected_projected),
             since(|stats| stats.writer_outcome_unknown_projected),
         );
-        let scrapes_ended = since(|stats| stats.scrape_sent)
-            + since(|stats| stats.scrape_suppressed_writer_rejected)
-            + since(|stats| stats.scrape_suppressed_writer_unknown);
-        if scrapes_ended < self.batch {
+        if outcomes.0 > 0 && since(|stats| stats.scrape_sent) < self.batch {
             return None;
         }
         assert_eq!(ended, 1, "one batch, one end: {now:?}");
