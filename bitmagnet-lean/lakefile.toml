@@ -1,0 +1,9 @@
+name = "bitmagnet"
+defaultTargets = ["Bitmagnet"]
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "Bitmagnet"
+globs = ["Bitmagnet.+"]
