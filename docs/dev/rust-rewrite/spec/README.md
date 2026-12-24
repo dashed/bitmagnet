@@ -1550,7 +1550,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 33 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 45 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes.
 
@@ -1595,8 +1595,16 @@ What this rests on:
   other is an error with its length.
 - An ID is written as 40 lowercase hexadecimal digits, and read back unchanged. No other text is an ID. The proofs are
   about the digits as an array. That `to_hex` makes a `String` of them is left to the tests.
+- In a list of any length, entry `n` is what stands `n` widths from its start. A list that ends with a part of an entry
+  is an error. What `decode_nodes` and `decode_samples` give out as a whole is proven for lists of up to 8 entries: for
+  longer ones, that `collect` keeps each entry and their order is a promise of the standard library.
+- A list of up to 8 nodes or IDs is written entry by entry. A node of the other family is an error, proven for lists of
+  three. Longer lists are written too, for example in the answer to `sample_infohashes`, and only tests cover those.
 
-Lists of nodes and IDs, and the messages around them, are not proven yet.
+`scrape.rs`, for every content: only 256 bytes are a scrape filter, and an index sets the bit that BEP 33 names and no
+other. Which indexes an address has comes from SHA-1, and is compared with Go for recorded cases.
+
+The messages around them are not proven yet.
 
 ### The wait before a job runs again
 
