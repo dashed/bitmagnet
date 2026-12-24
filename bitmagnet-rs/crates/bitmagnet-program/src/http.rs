@@ -131,6 +131,7 @@ mod tests {
     use tokio::time::{sleep, timeout};
 
     use super::*;
+    use crate::stop::{Reason, Stop, Times};
 
     const SECOND: Duration = Duration::from_secs(1);
     const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: program\r\n\r\n";
@@ -147,7 +148,14 @@ mod tests {
             .route("/", get(|| async { "well" }))
             .route("/slow", get(slow));
         let (tell, told) = oneshot::channel();
-        tokio::spawn(serve(Connections::new("http", listener), router, told));
+        let stop = Stop::new(Times::new(SECOND, SECOND));
+        let says = SaysThatItEnded::new(&stop, Reason::HttpEnded);
+        tokio::spawn(serve(
+            Connections::new("http", listener),
+            router,
+            told,
+            says,
+        ));
         (address, tell)
     }
 
