@@ -33,7 +33,7 @@ RUN apt-get update \
 # builds. So the compiler gets to see them under a name that stays.
 COPY --chmod=755 <<'EOF' /usr/local/bin/c++-for-cargo
 #!/bin/bash
-[[ $OUT_DIR == */libduckdb-sys-* && " $* " == *" -c "* ]] || exec c++ "$@"
+[[ $CARGO_MANIFEST_LINKS == duckdb && " $* " == *" -c "* ]] || exec c++ "$@"
 ln -sn "$OUT_DIR" /duckdb 2>/dev/null
 [[ $(readlink /duckdb) == "$OUT_DIR" ]] || { echo "DuckDB is compiled twice in this build" >&2; exit 1; }
 exec ccache c++ "${@//"$OUT_DIR"//duckdb}"
@@ -76,7 +76,7 @@ default-features = false
 features = ["$(echo "${duckdb#* }" | sed 's/,/", "/g')"]
 TOML
 # This takes everything out of Cargo.lock that DuckDB does not need.
-cargo metadata --format-version 1 > /dev/null
+cargo tree > /dev/null
 dpkg-query -W > packages
 EOF
 
