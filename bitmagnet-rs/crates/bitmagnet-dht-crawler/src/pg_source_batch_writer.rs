@@ -1,16 +1,15 @@
 //! PostgreSQL adapter for atomic DHT source-batch persistence.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::Id20;
 use sqlx::{Postgres, QueryBuilder};
 
-use crate::batch_write::DhtBatchWriteError;
-use crate::pg_save::{inserts, PgSaver};
-use crate::{DhtSourceBatchWriter, DhtSourceWrite};
+use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
+use crate::pg_save::{inserts, PgSaveLimits, PgSaver};
+use crate::DhtSourceWrite;
 
 /// Maximum number of source rows emitted by one dynamic SQL statement.
 pub(crate) const PG_DHT_SOURCE_WRITE_CHUNK_LIMIT: usize = 100;
@@ -57,10 +56,8 @@ pub(crate) enum PgDhtSourceBatchWriterError {
 ///
 /// - What PostgreSQL would refuse in the batch itself is an error before the transaction begins.
 /// - A torrent that is not in the database is left out, and that is no error.
-/// - A batch is not tried again, as each time counts as one more time that the torrent was seen. It has
-///   a time limit.
-/// - It is rejected if nothing of it can be saved, and its outcome is unknown if the `COMMIT` was not
-///   answered.
+/// - Each call is one try, with the limits of [`PgSaveLimits`]. A batch that is saved twice counts each of
+///   its torrents as seen twice.
 /// - The rows are written in the order of their info hashes. So two writers with the same torrents wait
 ///   for each other and don't deadlock.
 /// - They get the time of PostgreSQL, where Go sends its own.
@@ -74,23 +71,22 @@ pub struct PgDhtSourceBatchWriter {
 
 impl PgDhtSourceBatchWriter {
     /// Wrap an already configured, application-owned pool.
-    pub const fn new(pool: PgPool) -> Self {
+    pub fn new(pool: PgPool) -> Self {
         Self {
             saver: PgSaver::new(pool),
         }
     }
 
-    /// Gives up a batch after this long, instead of two minutes.
-    pub fn with_limit(self, limit: Duration) -> Self {
+    pub fn with_limits(self, limits: PgSaveLimits) -> Self {
         Self {
-            saver: self.saver.with_limit(limit),
+            saver: self.saver.with_limits(limits),
         }
     }
 }
 
 #[async_trait]
-impl DhtSourceBatchWriter for PgDhtSourceBatchWriter {
-    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
+impl DhtBatchWriter<Vec<DhtSourceWrite>> for PgDhtSourceBatchWriter {
+    async fn write_batch(&self, sources: &Vec<DhtSourceWrite>) -> Result<(), DhtBatchWriteError> {
         if sources.is_empty() {
             return Ok(());
         }
@@ -101,7 +97,11 @@ impl DhtSourceBatchWriter for PgDhtSourceBatchWriter {
             PG_DHT_SOURCE_WRITE_CHUNK_LIMIT,
             build_upsert_query,
         );
-        Ok(self.saver.save(inserts, &[]).await?)
+        self.saver.save(inserts, &[]).await
+    }
+
+    async fn can_save(&self) -> bool {
+        self.saver.can_save().await
     }
 }
 
@@ -174,6 +174,7 @@ mod tests {
 
     use super::*;
     use crate::pg_save::PgSaveError;
+    use crate::DhtSourceBatchWriter;
 
     fn id(value: usize) -> Id20 {
         let mut bytes = [0_u8; 20];
@@ -196,10 +197,11 @@ mod tests {
     }
 
     fn typed_source<E: std::error::Error + 'static>(error: &DhtBatchWriteError) -> &E {
-        let source = match error {
-            DhtBatchWriteError::Rejected { source }
-            | DhtBatchWriteError::OutcomeUnknown { source } => source,
-        };
+        let (DhtBatchWriteError::Busy { source }
+        | DhtBatchWriteError::Rejected { source }
+        | DhtBatchWriteError::TooMuch { source }
+        | DhtBatchWriteError::Failed { source }
+        | DhtBatchWriteError::OutcomeUnknown { source }) = error;
         source
             .downcast_ref()
             .expect("adapter preserves its typed source error")
@@ -339,19 +341,18 @@ mod tests {
             .connect_lazy("postgres://postgres@127.0.0.1:1/unused")
             .unwrap();
         let adapter = PgDhtSourceBatchWriter::new(pool.clone());
-        let object: Arc<dyn DhtSourceBatchWriter> = Arc::new(adapter.clone());
-        let one = [source(1)];
+        let object: Arc<DhtSourceBatchWriter> = Arc::new(adapter.clone());
+        let one = vec![source(1)];
         assert_send_future(object.write_batch(&one));
 
         pool.close().await;
-        DhtSourceBatchWriter::write_batch(&adapter, &[])
-            .await
-            .unwrap();
+        adapter.write_batch(&vec![]).await.unwrap();
+        assert!(!adapter.can_save().await);
 
-        let duplicate =
-            DhtSourceBatchWriter::write_batch(&adapter, &[source(4), source(5), source(4)])
-                .await
-                .unwrap_err();
+        let duplicate = adapter
+            .write_batch(&vec![source(4), source(5), source(4)])
+            .await
+            .unwrap_err();
         assert!(matches!(&duplicate, DhtBatchWriteError::Rejected { .. }));
         assert!(matches!(
             typed_source::<PgDhtSourceBatchWriterError>(&duplicate),
@@ -368,9 +369,7 @@ mod tests {
                 ..source(7)
             },
         ] {
-            let count = DhtSourceBatchWriter::write_batch(&adapter, &[invalid])
-                .await
-                .unwrap_err();
+            let count = adapter.write_batch(&vec![invalid]).await.unwrap_err();
             assert!(matches!(&count, DhtBatchWriteError::Rejected { .. }));
             assert!(matches!(
                 typed_source::<PgDhtSourceBatchWriterError>(&count),
@@ -379,7 +378,7 @@ mod tests {
         }
 
         let begin = object.write_batch(&one).await.unwrap_err();
-        assert!(matches!(&begin, DhtBatchWriteError::Rejected { .. }));
+        assert!(matches!(&begin, DhtBatchWriteError::Busy { .. }));
         assert!(matches!(
             typed_source::<PgSaveError>(&begin),
             PgSaveError::Begin(BoundedError::Database(sqlx::Error::PoolClosed))

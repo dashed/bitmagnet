@@ -37,18 +37,54 @@ pub(super) enum Stop {
     Commits,
     /// It waits for a transaction that another crawler has left open.
     Waits,
-    /// An attempt has failed, and it is about to begin the next one.
+    /// It is about to begin a try: the same torrents again, or the next part of its batch.
     Rests,
-    /// Its batch has ended, and this is what it counted.
-    Ended(Answer),
+    /// Its batch has ended.
+    Ended,
 }
 
-/// What the crawler made of a batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Answer {
-    Saved,
-    Rejected,
-    Unknown,
+/// What the crawler has counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Counted {
+    /// Torrents.
+    pub(super) saved: usize,
+    pub(super) rejected: usize,
+    pub(super) given_up: usize,
+    pub(super) unknown: usize,
+    /// Times that a part was halved.
+    pub(super) halved: usize,
+    /// Tries that say nothing about the batch.
+    pub(super) busy: usize,
+}
+
+impl Counted {
+    fn of(stats: &DhtPersistTorrentWorkerStats) -> Self {
+        let count = |count: u64| usize::try_from(count).expect("a count");
+        Self {
+            saved: count(stats.projected_persisted),
+            rejected: count(stats.writer_rejected_projected),
+            given_up: count(stats.writer_too_slow_projected),
+            unknown: count(stats.writer_outcome_unknown_projected),
+            halved: count(stats.writer_halvings),
+            busy: count(stats.writer_busy),
+        }
+    }
+
+    /// The torrents that have ended.
+    pub(super) const fn ended(self) -> usize {
+        self.saved + self.rejected + self.given_up + self.unknown
+    }
+
+    pub(super) const fn since(self, before: Self) -> Self {
+        Self {
+            saved: self.saved - before.saved,
+            rejected: self.rejected - before.rejected,
+            given_up: self.given_up - before.given_up,
+            unknown: self.unknown - before.unknown,
+            halved: self.halved - before.halved,
+            busy: self.busy - before.busy,
+        }
+    }
 }
 
 pub(super) struct Crawler {
@@ -63,7 +99,8 @@ pub(super) struct Crawler {
     batch: usize,
     scrapes: DhtScrapeReceiver,
     scraped: usize,
-    counted: DhtPersistTorrentWorkerStats,
+    /// When it got its batch.
+    before: Counted,
     stats: DhtPersistTorrentWorkerStatsHandle,
     task: JoinHandle<DhtPersistTorrentWorkerExit>,
 }
@@ -84,8 +121,7 @@ impl Crawler {
         let proxy = CommitProxy::before_transactions(server(database).await).await;
         let name = format!("crawler {name}");
         let pool = pool_through(&proxy, database, &name);
-        let writer =
-            PgDhtTorrentBatchWriter::new(pool.clone()).with_pause(Duration::from_millis(1));
+        let writer = PgDhtTorrentBatchWriter::new(pool.clone());
         let (input, requests) = dht_persist_torrent_channel();
         let (scrape, scrapes) = dht_scrape_channel();
         let (worker, stats) = DhtPersistTorrentWorker::with_config(
@@ -96,6 +132,7 @@ impl Crawler {
             DhtPersistTorrentWorkerConfig {
                 batch_limit: NonZeroUsize::new(batch_limit).expect("a batch"),
                 batch_interval: Duration::from_secs(3_600),
+                pause: Duration::from_millis(1),
                 plan_config: DhtTorrentPlanConfig {
                     save_pieces: true,
                     save_files_threshold: FILES,
@@ -113,7 +150,7 @@ impl Crawler {
             batch: 0,
             scrapes,
             scraped: 0,
-            counted: DhtPersistTorrentWorkerStats::default(),
+            before: Counted::default(),
             stats,
             task: tokio::spawn(worker.run(std::future::pending())),
         }
@@ -127,7 +164,7 @@ impl Crawler {
     ) -> Stop {
         assert!(self.held.is_none(), "it has a batch already");
         assert!((1..=self.batch_limit).contains(&torrents.len()));
-        self.batch = torrents.len();
+        (self.batch, self.before) = (torrents.len(), Counted::of(&self.stats.snapshot()));
         // It saves once it has `batch_limit` requests, and drops repeated ones.
         for request in torrents.iter().cycle().take(self.batch_limit) {
             self.input
@@ -145,7 +182,7 @@ impl Crawler {
         self.go_on(database).await
     }
 
-    /// Lets it run until it commits, waits, has failed or has ended its batch.
+    /// Lets it run until it commits, waits, is about to begin a try or has ended its batch.
     pub(super) async fn go_on(&mut self, database: &Database) -> Stop {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -159,8 +196,8 @@ impl Crawler {
                 self.begin = Some(begin);
                 return Stop::Rests;
             }
-            if let Some(answer) = self.answer() {
-                return Stop::Ended(answer);
+            if self.has_ended() {
+                return Stop::Ended;
             }
             if database.waits_for_another_save(&self.name).await {
                 return Stop::Waits;
@@ -188,45 +225,24 @@ impl Crawler {
         stop
     }
 
-    /// What it counted for its batch, once the batch has ended.
-    fn answer(&mut self) -> Option<Answer> {
-        let now = self.stats.snapshot();
-        let since = |count: fn(&DhtPersistTorrentWorkerStats) -> u64| {
-            usize::try_from(count(&now) - count(&self.counted)).expect("a count")
-        };
+    /// What it has counted for its batch.
+    pub(super) fn counted(&self) -> Counted {
+        Counted::of(&self.stats.snapshot()).since(self.before)
+    }
+
+    /// Whether each torrent of its batch has ended, and those that are saved have gone on to be scraped.
+    fn has_ended(&mut self) -> bool {
         while self.scrapes.try_recv().is_ok() {
             self.scraped += 1;
         }
-        let ended = since(|stats| stats.writer_successes)
-            + since(|stats| stats.writer_rejections)
-            + since(|stats| stats.writer_outcomes_unknown);
-        if ended == 0 {
-            return None;
+        let counted = self.counted();
+        assert!(self.scraped <= counted.saved, "{counted:?}");
+        if counted.ended() < self.batch || self.scraped < counted.saved {
+            return false;
         }
-        let outcomes = (
-            since(|stats| stats.projected_persisted),
-            since(|stats| stats.writer_rejected_projected),
-            since(|stats| stats.writer_outcome_unknown_projected),
-        );
-        if outcomes.0 > 0 && since(|stats| stats.scrape_sent) < self.batch {
-            return None;
-        }
-        assert_eq!(ended, 1, "one batch, one end: {now:?}");
-        let batch = self.batch;
-        let answer = match outcomes {
-            (saved, 0, 0) if saved == batch => Answer::Saved,
-            (0, rejected, 0) if rejected == batch => Answer::Rejected,
-            (0, 0, unknown) if unknown == batch => Answer::Unknown,
-            other => panic!("a batch of {batch} is counted as {other:?}"),
-        };
-        while self.scrapes.try_recv().is_ok() {
-            self.scraped += 1;
-        }
-        // It asks for the peers of the torrents that it knows are saved.
-        let expected = if answer == Answer::Saved { batch } else { 0 };
-        assert_eq!(self.scraped, expected, "scrapes after {answer:?}");
-        (self.scraped, self.counted) = (0, now);
-        Some(answer)
+        assert_eq!(counted.ended(), self.batch, "{counted:?}");
+        self.scraped = 0;
+        true
     }
 
     /// Ends it as `SIGKILL` would: at once, with all its connections.

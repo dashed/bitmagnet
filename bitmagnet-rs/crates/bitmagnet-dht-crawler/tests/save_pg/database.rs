@@ -102,7 +102,18 @@ impl Database {
              CREATE FUNCTION public.test_write() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN INSERT INTO public.test_writes VALUES (NEW.info_hash); RETURN NULL; END $$; \
              CREATE TRIGGER test_write AFTER INSERT OR UPDATE ON public.torrents \
-               FOR EACH ROW EXECUTE FUNCTION public.test_write()",
+               FOR EACH ROW EXECUTE FUNCTION public.test_write(); \
+             CREATE TABLE public.test_refused (info_hash text PRIMARY KEY); \
+             CREATE FUNCTION public.test_refuse_torrent() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF EXISTS (SELECT FROM public.test_refused \
+                 WHERE info_hash = encode(NEW.info_hash, 'hex')) THEN \
+                 RAISE EXCEPTION 'test: this torrent is refused' USING ERRCODE = '22021'; \
+               END IF; \
+               RETURN NEW; \
+             END $$; \
+             CREATE TRIGGER test_refuse_torrent BEFORE INSERT ON public.torrents \
+               FOR EACH ROW EXECUTE FUNCTION public.test_refuse_torrent()",
         )
         .execute(&pool)
         .await
@@ -145,7 +156,8 @@ impl Database {
         .expect("drop the copy");
     }
 
-    /// From now on a statement fails if [`Self::set_fault`] says so.
+    /// From now on a statement fails if [`Self::set_fault`] or [`Self::set_stuck`] says so. This is for
+    /// connections that are made after it.
     pub(super) async fn install_faults(&self) {
         let triggers: String = (STAGES.iter())
             .map(|table| {
@@ -157,17 +169,34 @@ impl Database {
             .collect();
         sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE TABLE public.test_faults (program text, stage text, code text); \
+             CREATE TABLE public.test_stuck (program text); \
              CREATE FUNCTION public.test_fault() RETURNS trigger LANGUAGE plpgsql AS $$ \
              DECLARE error text; \
              BEGIN \
                SELECT code INTO error FROM public.test_faults \
                WHERE stage = TG_TABLE_NAME AND current_setting('application_name') LIKE program; \
-               IF FOUND THEN \
+               IF NOT FOUND THEN \
+                 SELECT '53100' INTO error FROM public.test_stuck \
+                 WHERE current_setting('application_name') LIKE program; \
+               END IF; \
+               IF error IS NOT NULL THEN \
                  RAISE EXCEPTION 'test: this statement fails' USING ERRCODE = error; \
                END IF; \
                RETURN NULL; \
              END $$; \
-             {triggers}"
+             {triggers} \
+             CREATE SCHEMA test_first; \
+             CREATE FUNCTION test_first.pg_logical_emit_message(boolean, text, text) \
+               RETURNS pg_lsn LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF EXISTS (SELECT FROM public.test_stuck \
+                 WHERE current_setting('application_name') LIKE program) THEN \
+                 RAISE EXCEPTION 'test: nothing can be saved' USING ERRCODE = '53100'; \
+               END IF; \
+               RETURN pg_catalog.pg_logical_emit_message($1, $2, $3); \
+             END $$; \
+             ALTER DATABASE \"{}\" SET search_path = test_first, pg_catalog, public",
+            self.name
         )))
         .execute(&self.pool)
         .await
@@ -178,7 +207,9 @@ impl Database {
     pub(super) async fn refuse_commits(&self) {
         sqlx::raw_sql(
             "CREATE FUNCTION public.test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN RAISE EXCEPTION 'test: this commit is refused'; END $$; \
+             BEGIN \
+               RAISE EXCEPTION 'test: this commit is refused' USING ERRCODE = '23514'; \
+             END $$; \
              CREATE CONSTRAINT TRIGGER test_refuse \
                AFTER INSERT OR UPDATE ON public.torrents_torrent_sources \
                DEFERRABLE INITIALLY DEFERRED \
@@ -189,16 +220,41 @@ impl Database {
         .expect("refuse commits");
     }
 
-    /// The program's next insert into the table fails. `passes`: with an error
-    /// that may not come back.
-    pub(super) async fn set_fault(&self, program: &str, stage: &str, passes: bool) {
+    /// From now on the program's inserts into the table fail with this code of PostgreSQL.
+    pub(super) async fn set_fault(&self, program: &str, stage: &str, code: &str) {
         sqlx::query("INSERT INTO test_faults VALUES ($1, $2, $3)")
             .bind(program)
             .bind(stage)
-            .bind(if passes { "40P01" } else { "P0001" })
+            .bind(code)
             .execute(&self.pool)
             .await
             .expect("set a fault");
+    }
+
+    /// Whether PostgreSQL can save nothing for the program, as when its disk is full.
+    pub(super) async fn set_stuck(&self, program: &str, is_stuck: bool) {
+        let sql = if is_stuck {
+            "INSERT INTO test_stuck VALUES ($1)"
+        } else {
+            "DELETE FROM test_stuck WHERE program = $1"
+        };
+        sqlx::query(sql)
+            .bind(program)
+            .execute(&self.pool)
+            .await
+            .expect("set whether anything can be saved");
+    }
+
+    /// From now on PostgreSQL refuses these torrents and no others, whatever they come with.
+    pub(super) async fn refuse(&self, torrents: &[String]) {
+        sqlx::query(
+            "WITH others AS (DELETE FROM test_refused WHERE info_hash <> ALL ($1)) \
+             INSERT INTO test_refused SELECT unnest($1::text[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(torrents)
+        .execute(&self.pool)
+        .await
+        .expect("refuse torrents");
     }
 
     pub(super) async fn clear_fault(&self, program: &str) {

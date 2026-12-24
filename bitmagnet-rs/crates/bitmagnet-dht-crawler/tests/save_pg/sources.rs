@@ -1,7 +1,8 @@
 //! The other writer of the crawler: the real [`DhtPersistSourceWorker`], which notes how many peers
 //! a torrent has.
 //!
-//! It never tries a batch twice, so whatever happens to its transaction is what it counts.
+//! It never saves a batch again that may be saved, as each time counts as one more time that the torrent
+//! was seen.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use bitmagnet_db::PgPool;
 use bitmagnet_dht::{Id20, ScrapeBloomFilter};
 use bitmagnet_dht_crawler::{
     dht_persist_source_channel, DhtPersistSourceRequest, DhtPersistSourceWorker,
-    DhtPersistSourceWorkerStats, PgDhtSourceBatchWriter,
+    DhtPersistSourceWorkerStats, PgDhtSourceBatchWriter, PgSaveLimits,
 };
 use tokio::task::JoinHandle;
 
@@ -25,10 +26,10 @@ const NAME: &str = "crawler sources";
 /// Hands the crawler a batch, and returns what it has counted once the batch has ended.
 async fn save(
     pool: PgPool,
-    limit: Duration,
+    limits: PgSaveLimits,
     hashes: &[Id20],
 ) -> JoinHandle<DhtPersistSourceWorkerStats> {
-    let writer = PgDhtSourceBatchWriter::new(pool).with_limit(limit);
+    let writer = PgDhtSourceBatchWriter::new(pool).with_limits(limits);
     let (input, requests) = dht_persist_source_channel();
     let (worker, stats) = DhtPersistSourceWorker::new(requests, Arc::new(writer));
     for hash in hashes {
@@ -109,11 +110,11 @@ async fn a_batch_counts_as_saved_only_if_postgresql_says_so() {
     ] {
         let mut proxy = CommitProxy::before(server(&database).await).await;
         let pool = pool_through(&proxy, &database, NAME);
-        let limit = match ending {
-            Ending::Fate(_) => TIMEOUT,
-            Ending::Silence => Duration::from_secs(2),
-        };
-        let crawler = save(pool, limit, &hashes).await;
+        let mut limits = PgSaveLimits::default();
+        if let Ending::Silence = ending {
+            (limits.work, limits.answer) = (Duration::from_secs(1), Duration::from_secs(1));
+        }
+        let crawler = save(pool, limits, &hashes).await;
         let held = tokio::time::timeout(TIMEOUT, proxy.held())
             .await
             .expect("a COMMIT");
@@ -146,27 +147,40 @@ async fn a_batch_counts_as_saved_only_if_postgresql_says_so() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
-async fn a_batch_that_cannot_be_saved_is_rejected() {
+async fn a_batch_that_was_not_saved_is_saved_later_or_rejected() {
     let database = Database::copy("no_sources").await;
     let hashes = torrents(&database).await;
     let before = seen(&database).await;
 
-    // A statement waits for a lock that nobody lets go of.
+    // Several tries wait for a lock.
     let mut lock = database.pool.begin().await.expect("begin");
     sqlx::query("SELECT FROM torrents_torrent_sources FOR UPDATE")
         .execute(&mut *lock)
         .await
         .expect("lock the sources");
-    let limit = Duration::from_secs(2);
-    let stats = save(database.pool.clone(), limit, &hashes).await.await;
-    assert_eq!(counted(&stats.expect("the crawler")), Counted::Rejected);
-    lock.rollback().await.expect("let go of the sources");
-
-    // PostgreSQL refuses the COMMIT.
-    database.refuse_commits().await;
-    let stats = save(database.pool.clone(), TIMEOUT, &hashes).await.await;
-    assert_eq!(counted(&stats.expect("the crawler")), Counted::Rejected);
-
+    let limits = PgSaveLimits {
+        lock: Duration::from_millis(200),
+        ..PgSaveLimits::default()
+    };
+    let crawler = save(database.pool.clone(), limits, &hashes).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(seen(&database).await, before);
+    lock.rollback().await.expect("let go of the sources");
+    let stats = crawler.await.expect("the crawler");
+    assert_eq!(counted(&stats), Counted::Saved);
+    assert!(stats.writer_busy > 0, "{stats:?}");
+    let once_more: Vec<_> = before.iter().map(|(count, _)| (count + 1, true)).collect();
+    assert_eq!(seen(&database).await, once_more);
+
+    // PostgreSQL refuses the COMMIT, except for the torrent that it doesn't have.
+    database.refuse_commits().await;
+    let stats = save(database.pool.clone(), PgSaveLimits::default(), &hashes).await;
+    let stats = stats.await.expect("the crawler");
+    assert_eq!(
+        (stats.writer_rejected_sources, stats.sources_persisted),
+        (2, 1),
+        "{stats:?}"
+    );
+    assert_eq!(seen(&database).await, once_more);
     database.drop().await;
 }

@@ -2,13 +2,15 @@
 
 use std::time::Duration;
 
-use bitmagnet_dht_crawler::DhtPersistTorrentRequest;
+use bitmagnet_dht_crawler::{DhtPersistTorrentRequest, PgDhtTorrentBatchWriter, PgSaveLimits};
 use bitmagnet_queue::JobVerdict;
 
 use super::commit_proxy::Fate;
-use super::crawler::{hashes, save_directly, torrent, Answer, Crawler, Stop};
+use super::crawler::{hashes, save_directly, torrent, Counted, Crawler, Stop};
 use super::database::Database;
 use super::worker;
+
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Files, summaries, sources and pieces of one [`torrent`].
 pub(super) const PARTS: [i64; 4] = [2, 1, 1, 1];
@@ -34,7 +36,8 @@ async fn saved(database: &Database, batch: &[DhtPersistTorrentRequest]) -> usize
 /// Lets the `COMMIT` that is held succeed. The batch must be saved then.
 async fn commit(database: &Database, crawler: &mut Crawler, batch: &[DhtPersistTorrentRequest]) {
     let stop = crawler.end(database, Fate::Acknowledged).await;
-    assert_eq!(stop, Stop::Ended(Answer::Saved));
+    assert_eq!(stop, Stop::Ended);
+    assert_eq!(crawler.counted().saved, batch.len());
     assert_eq!(saved(database, batch).await, batch.len());
 }
 
@@ -122,7 +125,12 @@ async fn three_commits_without_a_reply_are_unknown() {
         assert_eq!(crawler.again(&database).await, Stop::Commits);
     }
     let stop = crawler.end(&database, Fate::RolledBack).await;
-    assert_eq!(stop, Stop::Ended(Answer::Unknown));
+    assert_eq!(stop, Stop::Ended);
+    let unknown = Counted {
+        unknown: 3,
+        ..Counted::default()
+    };
+    assert_eq!(crawler.counted(), unknown);
     assert_eq!(saved(&database, &batch).await, 0);
 
     let next = torrents("next", 3);
@@ -133,14 +141,19 @@ async fn three_commits_without_a_reply_are_unknown() {
     database.drop().await;
 }
 
-/// Without a time limit, each of these would hold up the crawler for as long as it lasts.
+/// Without a time limit, each of these would hold up the crawler for as long as it lasts. None of them says
+/// anything about the batch, so it stays whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
-async fn a_save_without_an_answer_is_given_up_and_tried_again() {
+async fn a_lock_and_silence_end_a_try_and_not_the_batch() {
     let database = Database::copy("silent").await;
-    let limit = Duration::from_secs(2);
-    let mut crawler =
-        Crawler::start_with(&database, "one", 3, |writer| writer.with_limit(limit)).await;
+    let limits = PgSaveLimits {
+        work: TIMEOUT,
+        lock: Duration::from_millis(300),
+        answer: Duration::from_secs(5),
+    };
+    let set = |writer: PgDhtTorrentBatchWriter| writer.with_limits(limits);
+    let mut crawler = Crawler::start_with(&database, "one", 3, set).await;
 
     // A statement waits for a lock that nobody lets go of.
     let mut lock = database.pool.begin().await.expect("begin");
@@ -150,17 +163,82 @@ async fn a_save_without_an_answer_is_given_up_and_tried_again() {
         .expect("lock a table");
     let batch = torrents("locked", 3);
     assert_eq!(crawler.save(&database, &batch).await, Stop::Rests);
+    // More often than a batch may fail.
+    for _ in 0..4 {
+        assert_eq!(crawler.again(&database).await, Stop::Rests);
+    }
+    let busy = Counted {
+        busy: 5,
+        ..Counted::default()
+    };
+    assert_eq!(crawler.counted(), busy);
     lock.rollback().await.expect("let go of the table");
     assert_eq!(saved(&database, &batch).await, 0);
     assert_eq!(crawler.again(&database).await, Stop::Commits);
     commit(&database, &mut crawler, &batch).await;
+    crawler.kill(&database).await;
 
     // The connection dies with the COMMIT, and nobody says so.
+    let limits = PgSaveLimits {
+        work: Duration::from_secs(1),
+        lock: TIMEOUT,
+        answer: Duration::from_secs(1),
+    };
+    let set = |writer: PgDhtTorrentBatchWriter| writer.with_limits(limits);
+    let mut crawler = Crawler::start_with(&database, "two", 3, set).await;
     let batch = torrents("silent", 3);
     assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
     assert_eq!(crawler.give_up(&database).await, Stop::Rests);
+    assert_eq!(crawler.counted(), Counted::default());
     assert_eq!(crawler.again(&database).await, Stop::Commits);
     commit(&database, &mut crawler, &batch).await;
+
+    crawler.kill(&database).await;
+    database.drop().await;
+}
+
+/// One torrent of five takes longer than a try may. PostgreSQL's own limit ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_torrent_that_takes_too_long_costs_no_other() {
+    let database = Database::copy("slow").await;
+    let batch = torrents("slow", 5);
+    let slow = &hashes(&batch)[2];
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION public.test_slow() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_sleep(60); RETURN NULL; END $$; \
+         CREATE TRIGGER test_slow AFTER INSERT ON public.torrents FOR EACH ROW \
+           WHEN (NEW.info_hash = '\\x{slow}') EXECUTE FUNCTION public.test_slow()"
+    )))
+    .execute(&database.pool)
+    .await
+    .expect("slow down one torrent");
+    let limits = PgSaveLimits {
+        work: Duration::from_secs(1),
+        ..PgSaveLimits::default()
+    };
+    let set = |writer: PgDhtTorrentBatchWriter| writer.with_limits(limits);
+    let mut crawler = Crawler::start_with(&database, "one", 5, set).await;
+
+    let mut stop = crawler.save(&database, &batch).await;
+    while stop != Stop::Ended {
+        stop = match stop {
+            Stop::Rests => crawler.again(&database).await,
+            Stop::Commits => crawler.end(&database, Fate::Acknowledged).await,
+            other => panic!("{other:?}"),
+        };
+    }
+    let expected = Counted {
+        saved: 4,
+        given_up: 1,
+        halved: 2,
+        ..Counted::default()
+    };
+    assert_eq!(crawler.counted(), expected);
+    assert_eq!(saved(&database, &batch).await, 4);
+    assert_eq!(saved(&database, &batch[2..3]).await, 0);
+    // Each part that is saved has a job of its own: the first two torrents, and the last two.
+    assert_eq!(database.jobs().await.len(), 2);
 
     crawler.kill(&database).await;
     database.drop().await;

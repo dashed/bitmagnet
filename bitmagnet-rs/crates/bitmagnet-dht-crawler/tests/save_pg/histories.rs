@@ -1,11 +1,11 @@
 //! Generated histories: two crawlers whose batches overlap, two workers and others
 //! who ask for jobs, all at once, with failing statements, lost replies and kills.
 //!
-//! What each crawler must count follows from what goes wrong with its batch. An
-//! attempt that fails for another reason, such as a deadlock, is an error. At the
-//! end the rows are read over a new connection: the torrents are those of the
-//! commits that PostgreSQL got, each whole, and a job has read the last change of
-//! each. These are the rules of `crawler_save.spock`, whose steps the driver takes
+//! What each crawler must do and count follows from what goes wrong with its tries
+//! ([`Part::ends`]). One that fails for another reason, such as a deadlock, is an
+//! error. At the end the rows are read over a new connection: the torrents are those
+//! of the commits that PostgreSQL got, each whole, and a job has read the last change
+//! of each. These are the rules of `crawler_save.spock`, whose steps the driver takes
 //! one by one.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +23,7 @@ use ephyra::{gens, TestResult};
 
 use super::cases::PARTS;
 use super::commit_proxy::Fate;
-use super::crawler::{hashes, torrent, Answer, Crawler, Stop};
+use super::crawler::{hashes, torrent, Counted, Crawler, Stop};
 use super::database::{Database, STAGES};
 use super::worker::{self, Read};
 
@@ -32,13 +32,25 @@ const CRAWLERS: [&str; 2] = ["one", "two"];
 /// 100 that fit in a statement and in a job.
 const GROUPS: usize = 4;
 const GROUP: usize = 45;
-const ATTEMPTS: usize = 3;
+/// How often the same torrents fail before they are to blame.
+const TRIES: usize = 3;
 
-/// How an attempt to save a batch ends, unless it succeeds.
+/// What PostgreSQL says when a statement fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Says {
+    Busy,
+    TooMuch,
+    /// A deadlock.
+    Little,
+    /// The same, and it can save nothing else either.
+    LittleAndStuck,
+}
+
+/// How a try to save torrents ends, unless it succeeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trouble {
-    /// The first insert into this table fails. With `true`, the error may pass.
-    Statement(usize, bool),
+    /// The first insert into this table fails.
+    Statement(usize, Says),
     CommitFails,
     ReplyLost,
     /// The crawler is killed when it commits.
@@ -50,10 +62,58 @@ struct Save {
     groups: BTreeSet<usize>,
     /// The torrents come in the opposite order.
     is_reversed: bool,
-    /// The first attempts.
+    /// The first tries, whichever part of the batch they are about.
     troubles: Vec<Trouble>,
     /// How many milliseconds pass before each commit.
     pause: u64,
+}
+
+/// Torrents that are saved together, and their tries so far.
+struct Part {
+    torrents: Vec<DhtPersistTorrentRequest>,
+    failed: usize,
+    unheard: bool,
+}
+
+/// What becomes of a part after a try.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Again,
+    Halved,
+    Saved,
+    Rejected,
+    GivenUp,
+    Unknown,
+}
+
+impl Part {
+    fn new(torrents: &[DhtPersistTorrentRequest]) -> Self {
+        Self {
+            torrents: torrents.to_vec(),
+            failed: 0,
+            unheard: false,
+        }
+    }
+
+    /// The rules, for a try that has failed. `None`: PostgreSQL refuses a torrent.
+    fn ends(&mut self, says: Option<Says>) -> End {
+        let is_one = self.torrents.len() == 1;
+        match says {
+            Some(Says::Busy) => return End::Again,
+            None if !self.unheard => return if is_one { End::Rejected } else { End::Halved },
+            Some(Says::TooMuch) if !self.unheard => {
+                return if is_one { End::GivenUp } else { End::Halved };
+            }
+            Some(Says::LittleAndStuck) => return End::Again,
+            _ => self.failed += 1,
+        }
+        match (self.failed == TRIES, self.unheard, is_one) {
+            (false, ..) => End::Again,
+            (true, true, _) => End::Unknown,
+            (true, false, true) => End::Rejected,
+            (true, false, false) => End::Halved,
+        }
+    }
 }
 
 /// What happens to a job that a worker has claimed, after some milliseconds.
@@ -68,6 +128,8 @@ enum Run {
 
 #[derive(Debug, Clone, PartialEq)]
 struct History {
+    /// PostgreSQL refuses these, each a place in a group.
+    refused: BTreeSet<(usize, usize)>,
     saves: [Vec<Save>; 2],
     /// Someone else asks for a job for these groups, after some milliseconds.
     requests: Vec<(u64, BTreeSet<usize>)>,
@@ -80,12 +142,20 @@ fn history(g: &mut Source) -> History {
             .len(1..=GROUPS)
             .map(|groups| groups.into_iter().collect::<BTreeSet<_>>())
     };
+    let says = || {
+        gens::frequency(vec![
+            (2, BoxGen::new(gens::constant(Says::Busy))),
+            (2, BoxGen::new(gens::constant(Says::TooMuch))),
+            (4, BoxGen::new(gens::constant(Says::Little))),
+            (1, BoxGen::new(gens::constant(Says::LittleAndStuck))),
+        ])
+    };
     let trouble = || {
-        let statement = (gens::int(0..=STAGES.len() - 1), gens::int(0..=3));
+        let statement = (gens::int(0..=STAGES.len() - 1), says());
         gens::frequency(vec![
             (
-                3,
-                BoxGen::new(statement.map(|(stage, n)| Trouble::Statement(stage, n > 0))),
+                5,
+                BoxGen::new(statement.map(|(stage, says)| Trouble::Statement(stage, says))),
             ),
             (2, BoxGen::new(gens::constant(Trouble::CommitFails))),
             (3, BoxGen::new(gens::constant(Trouble::ReplyLost))),
@@ -106,7 +176,7 @@ fn history(g: &mut Source) -> History {
                 groups: g.draw(&groups()),
                 is_reversed: g.draw(&gens::bool()),
                 troubles: if g.draw(&gens::bool()) {
-                    g.draw(&gens::vec(trouble()).len(1..=ATTEMPTS))
+                    g.draw(&gens::vec(trouble()).len(1..=5))
                 } else {
                     Vec::new()
                 },
@@ -116,15 +186,22 @@ fn history(g: &mut Source) -> History {
     };
     let saves = [saves(), saves()];
     let runs = || gens::vec((gens::int(0..=30u64), run())).len(0..=6);
+    let place = (gens::int(0..=GROUPS - 1), gens::int(0..=GROUP - 1));
     History {
+        refused: g.draw(&gens::vec(place).len(0..=2)).into_iter().collect(),
         saves,
         requests: g.draw(&gens::vec((gens::int(0..=60u64), groups())).len(0..=3)),
         runs: [g.draw(&runs()), g.draw(&runs())],
     }
 }
 
-/// Drop a batch, a request or a run, or take one trouble away.
+/// Drop a batch, a request or a run, or take one trouble or refusal away.
 fn shrink(history: &History, visit: &mut dyn FnMut(History) -> ControlFlow<()>) -> ControlFlow<()> {
+    for place in &history.refused {
+        let mut calmer = history.clone();
+        calmer.refused.remove(place);
+        visit(calmer)?;
+    }
     for at in 0..history.requests.len() {
         let mut shorter = history.clone();
         shorter.requests.remove(at);
@@ -153,10 +230,10 @@ fn shrink(history: &History, visit: &mut dyn FnMut(History) -> ControlFlow<()>) 
 /// What the test knows of a history that has run.
 #[derive(Default)]
 struct Seen {
-    /// The commits that PostgreSQL got, for each group.
-    commits: BTreeMap<usize, u64>,
+    /// The commits that PostgreSQL got, for each torrent.
+    commits: BTreeMap<String, u64>,
     waited: bool,
-    answers: BTreeSet<&'static str>,
+    happened: BTreeSet<&'static str>,
 }
 
 struct Stage {
@@ -174,47 +251,70 @@ impl Stage {
     }
 
     /// Runs one crawler's batches, one after the other.
-    async fn crawl(&self, name: &str, saves: &[Save], seen: &Mutex<Seen>) -> Result<(), String> {
+    async fn crawl(
+        &self,
+        name: &str,
+        history: &History,
+        saves: &[Save],
+        seen: &Mutex<Seen>,
+    ) -> Result<(), String> {
         let limit = GROUPS * GROUP;
+        let refused = self.refused(history);
         let mut crawler = Crawler::start(&self.database, name, limit).await;
         for save in saves {
-            let answer = self.save(&mut crawler, save, seen).await?;
-            let answer = match answer {
-                Some(Answer::Saved) => "a batch is saved",
-                Some(Answer::Rejected) => "a batch is rejected",
-                Some(Answer::Unknown) => "an unknown outcome",
-                None => {
-                    crawler.kill(&self.database).await;
-                    crawler = Crawler::start(&self.database, name, limit).await;
-                    "a crawler is killed"
-                }
-            };
-            seen.lock().expect("seen").answers.insert(answer);
+            if !self.save(&mut crawler, save, &refused, seen).await? {
+                crawler.kill(&self.database).await;
+                crawler = Crawler::start(&self.database, name, limit).await;
+                seen.lock()
+                    .expect("seen")
+                    .happened
+                    .insert("a crawler is killed");
+            }
         }
         crawler.kill(&self.database).await;
         Ok(())
     }
 
-    /// Saves one batch. `None` if the crawler has to be killed.
+    fn refused(&self, history: &History) -> BTreeSet<String> {
+        (history.refused.iter())
+            .flat_map(|(group, place)| hashes(&self.torrents[*group][*place..=*place]))
+            .collect()
+    }
+
+    /// Saves one batch. `false` if the crawler has to be killed.
     async fn save(
         &self,
         crawler: &mut Crawler,
         save: &Save,
+        refused: &BTreeSet<String>,
         seen: &Mutex<Seen>,
-    ) -> Result<Option<Answer>, String> {
+    ) -> Result<bool, String> {
         let database = &self.database;
+        let happened = |what| {
+            seen.lock().expect("seen").happened.insert(what);
+        };
         let mut batch = self.batch(&save.groups);
         if save.is_reversed {
             batch.reverse();
         }
-        let mut unheard = false;
-        for attempt in 1..=ATTEMPTS {
-            let trouble = save.troubles.get(attempt - 1).copied();
-            if let Some(Trouble::Statement(stage, passes)) = trouble {
-                let stage = STAGES[stage];
-                database.set_fault(&crawler.name, stage, passes).await;
+        let mut troubles = save.troubles.iter().copied();
+        let mut expected = Counted::default();
+        // The next one is the last.
+        let mut parts = vec![Part::new(&batch)];
+        let mut is_first = true;
+        while let Some(mut part) = parts.pop() {
+            let trouble = troubles.next();
+            if let Some(Trouble::Statement(stage, says)) = trouble {
+                let code = match says {
+                    Says::Busy => "55P03",
+                    Says::TooMuch => "57014",
+                    Says::Little | Says::LittleAndStuck => "40P01",
+                };
+                database.set_fault(&crawler.name, STAGES[stage], code).await;
+                let is_stuck = says == Says::LittleAndStuck;
+                database.set_stuck(&crawler.name, is_stuck).await;
             }
-            let mut stop = if attempt == 1 {
+            let mut stop = if std::mem::take(&mut is_first) {
                 crawler.save(database, &batch).await
             } else {
                 crawler.again(database).await
@@ -224,52 +324,83 @@ impl Stage {
                 stop = crawler.go_on(database).await;
             }
             database.clear_fault(&crawler.name).await;
+            database.set_stuck(&crawler.name, false).await;
 
-            let mut is_last = attempt == ATTEMPTS;
-            if let Some(Trouble::Statement(_, passes)) = trouble {
-                is_last |= !passes;
-            } else {
-                if stop != Stop::Commits {
-                    return Err(format!("attempt {attempt} of {save:?} ends with {stop:?}"));
+            let torrents = hashes(&part.torrents);
+            let is_refused = torrents.iter().any(|hash| refused.contains(hash));
+            let end = match trouble {
+                // The torrents are the first that a try writes.
+                Some(Trouble::Statement(stage, says)) if stage == 0 || !is_refused => {
+                    part.ends(Some(says))
                 }
-                tokio::time::sleep(Duration::from_millis(save.pause)).await;
-                let fate = match trouble {
-                    Some(Trouble::Killed) => return Ok(None),
-                    Some(Trouble::CommitFails) => Fate::RolledBack,
-                    Some(Trouble::ReplyLost) => Fate::ReplyLost,
-                    None | Some(Trouble::Statement(..)) => Fate::Acknowledged,
-                };
-                if fate != Fate::RolledBack {
-                    let mut seen = seen.lock().expect("seen");
-                    for group in &save.groups {
-                        *seen.commits.entry(*group).or_default() += 1;
+                _ if is_refused => part.ends(None),
+                _ => {
+                    if stop != Stop::Commits {
+                        return Err(format!("a try of {save:?} ends with {stop:?}"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(save.pause)).await;
+                    let fate = match trouble {
+                        Some(Trouble::Killed) => return Ok(false),
+                        Some(Trouble::CommitFails) => Fate::RolledBack,
+                        Some(Trouble::ReplyLost) => Fate::ReplyLost,
+                        None | Some(Trouble::Statement(..)) => Fate::Acknowledged,
+                    };
+                    if fate != Fate::RolledBack {
+                        let mut seen = seen.lock().expect("seen");
+                        for hash in &torrents {
+                            *seen.commits.entry(hash.clone()).or_default() += 1;
+                        }
+                    }
+                    stop = crawler.end(database, fate).await;
+                    if fate == Fate::Acknowledged {
+                        End::Saved
+                    } else {
+                        part.unheard = true;
+                        part.ends(Some(Says::Little))
                     }
                 }
-                stop = crawler.end(database, fate).await;
-                if fate == Fate::Acknowledged {
-                    return if stop == Stop::Ended(Answer::Saved) {
-                        Ok(Some(Answer::Saved))
-                    } else {
-                        Err(format!("a commit of {save:?} ends with {stop:?}"))
-                    };
-                }
-                unheard = true;
-            }
-            let expected = match (is_last, unheard) {
-                (false, _) => Stop::Rests,
-                (true, false) => Stop::Ended(Answer::Rejected),
-                (true, true) => Stop::Ended(Answer::Unknown),
             };
-            if stop != expected {
+            let count = part.torrents.len();
+            match end {
+                End::Again => parts.push(part),
+                End::Halved => {
+                    happened("a batch is halved");
+                    expected.halved += 1;
+                    let (first, second) = part.torrents.split_at(count / 2);
+                    parts.extend([Part::new(second), Part::new(first)]);
+                }
+                End::Saved => {
+                    happened("a batch is saved");
+                    expected.saved += count;
+                }
+                End::Rejected => {
+                    happened("a torrent is refused");
+                    expected.rejected += count;
+                }
+                End::GivenUp => expected.given_up += count,
+                End::Unknown => {
+                    happened("an unknown outcome");
+                    expected.unknown += count;
+                }
+            }
+            let next = if parts.is_empty() {
+                Stop::Ended
+            } else {
+                Stop::Rests
+            };
+            // The rest of the test does not depend on how often it was busy.
+            let counted = Counted {
+                busy: 0,
+                ..crawler.counted()
+            };
+            if (stop, counted) != (next, expected) {
                 return Err(format!(
-                    "attempt {attempt} of {save:?} ends with {stop:?} and not with {expected:?}"
+                    "{trouble:?} of {save:?} should end with {end:?}, {next:?} and {expected:?}, \
+                     and not with {stop:?} and {counted:?}"
                 ));
             }
-            if let Stop::Ended(answer) = stop {
-                return Ok(Some(answer));
-            }
         }
-        unreachable!("the last attempt ends the batch")
+        Ok(true)
     }
 
     /// Runs jobs until the crawlers have ended and none is left.
@@ -331,6 +462,8 @@ impl Stage {
 
     async fn run(&self, history: &History) -> Result<Seen, String> {
         self.database.empty().await;
+        let refused: Vec<_> = self.refused(history).into_iter().collect();
+        self.database.refuse(&refused).await;
         let (seen, read) = (Mutex::new(Seen::default()), Mutex::new(Read::new()));
         let is_over = AtomicBool::new(false);
         let crawls = async {
@@ -342,8 +475,8 @@ impl Stage {
                 Ok(())
             };
             let ended = tokio::join!(
-                self.crawl(CRAWLERS[0], &history.saves[0], &seen),
-                self.crawl(CRAWLERS[1], &history.saves[1], &seen),
+                self.crawl(CRAWLERS[0], history, &history.saves[0], &seen),
+                self.crawl(CRAWLERS[1], history, &history.saves[1], &seen),
                 asks,
             );
             is_over.store(true, Ordering::Release);
@@ -365,25 +498,23 @@ impl Stage {
 
     async fn check(&self, seen: &Seen, read: &Read) -> Result<(), String> {
         let torrents = self.database.reconnected().await.torrents().await;
-        let saved: usize = seen.commits.len() * GROUP;
-        if torrents.len() != saved {
+        if torrents.len() != seen.commits.len() {
             return Err(format!(
-                "{} torrents are there, not {saved}",
-                torrents.len()
+                "{} torrents are there, not {}",
+                torrents.len(),
+                seen.commits.len()
             ));
         }
-        for (group, commits) in &seen.commits {
-            for hash in hashes(&self.torrents[*group]) {
-                let torrent = (torrents.get(&hash)).ok_or(format!("{hash} is not saved"))?;
-                if torrent.version != *commits || torrent.parts != PARTS {
-                    return Err(format!("{commits} commits, and {hash} is {torrent:?}"));
-                }
-                let newest = read.get(&hash).copied().unwrap_or(0);
-                if newest != *commits {
-                    return Err(format!(
-                        "a job has read version {newest} of {hash}, which has {commits}"
-                    ));
-                }
+        for (hash, commits) in &seen.commits {
+            let torrent = (torrents.get(hash)).ok_or(format!("{hash} is not saved"))?;
+            if torrent.version != *commits || torrent.parts != PARTS {
+                return Err(format!("{commits} commits, and {hash} is {torrent:?}"));
+            }
+            let newest = read.get(hash).copied().unwrap_or(0);
+            if newest != *commits {
+                return Err(format!(
+                    "a job has read version {newest} of {hash}, which has {commits}"
+                ));
             }
         }
         Ok(())
@@ -424,8 +555,8 @@ fn every_change_is_read_in_the_end() {
         |history: History| match runtime.block_on(stage.run(&history)) {
             Ok(seen) => {
                 classify(seen.waited, "a crawler waits for the other");
-                for answer in seen.answers {
-                    classify(true, answer);
+                for what in seen.happened {
+                    classify(true, what);
                 }
                 TestResult::Pass
             }
@@ -437,7 +568,8 @@ fn every_change_is_read_in_the_end() {
     for common in [
         "a crawler waits for the other",
         "a batch is saved",
-        "a batch is rejected",
+        "a batch is halved",
+        "a torrent is refused",
         "an unknown outcome",
         "a crawler is killed",
     ] {

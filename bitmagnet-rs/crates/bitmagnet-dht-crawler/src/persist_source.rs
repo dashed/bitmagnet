@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use bitmagnet_dht::Id20;
 use bitmagnet_stage_ledger::HandedOn;
 
-use crate::batch_write::{DhtBatchWriteError, Writes};
+use crate::batch_write::{self, DhtBatchWriter, SavedTogether, Writes};
 use crate::persist_source_route::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
 use crate::stage::{self, as_usize, Batch, Batches, Books, Counter, Ended, Held, Stage};
 
@@ -36,29 +36,23 @@ pub struct DhtSourceWrite {
     pub leechers: u32,
 }
 
-/// Persistence boundary for one ordered, info-hash-unique DHT source batch.
-///
-/// A call is an atomic no-proper-subset unit over writer-eligible effects:
-/// `Ok(())` confirms that the whole-batch decision or transaction completed,
-/// while a typed error distinguishes definite rejection from an unknown
-/// none-or-whole outcome. Writer-owned predicates may skip supplied records as
-/// logical no-ops, so success never promises one affected row per input.
-/// Concrete writers may chunk their SQL internally, but must prevent a chunk
-/// failure from committing a proper subset of eligible effects (for example
-/// with one transaction). This is an intentional Rust hardening delta: Go
-/// writes nontransactional 100-row chunks, so a later chunk error can leave an
-/// earlier prefix committed.
-///
-/// A remote `COMMIT` can succeed before its acknowledgement is lost, so an
-/// error may mean either none or the whole batch committed. Likewise, dropping
-/// the future stops awaiting the call but does not prove that a remote database
-/// stopped or rolled back its work. Callers must not retry either ambiguous
-/// outcome as if rejection were certain.
-#[async_trait]
-pub trait DhtSourceBatchWriter: Send + Sync {
-    /// Persist one nonempty batch in slice order.
-    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError>;
+impl SavedTogether for Vec<DhtSourceWrite> {
+    /// Each time counts as one more time that the torrent was seen.
+    const MAY_BE_SAVED_TWICE: bool = false;
+
+    fn torrents(&self) -> Vec<Id20> {
+        self.iter().map(|source| source.info_hash).collect()
+    }
+
+    fn halves(mut self) -> (Self, Self) {
+        let second = self.split_off(self.len() / 2);
+        (self, second)
+    }
 }
+
+/// Saves what the scrapes have found, each torrent once per batch. Where Go saves each 100 rows for
+/// themselves, a batch is saved whole or not at all.
+pub type DhtSourceBatchWriter = dyn DhtBatchWriter<Vec<DhtSourceWrite>>;
 
 /// Owned batching policy for source persistence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +61,8 @@ pub struct DhtPersistSourceWorkerConfig {
     pub batch_limit: NonZeroUsize,
     /// Maximum delay measured from the first item in each nonempty batch.
     pub batch_interval: Duration,
+    /// The pause before a batch is saved again. It doubles each time, up to 30 times as much.
+    pub pause: Duration,
 }
 
 impl Default for DhtPersistSourceWorkerConfig {
@@ -74,6 +70,7 @@ impl Default for DhtPersistSourceWorkerConfig {
         Self {
             batch_limit: NonZeroUsize::new(DHT_PERSIST_SOURCE_BATCH_LIMIT).unwrap(),
             batch_interval: DHT_PERSIST_SOURCE_BATCH_INTERVAL,
+            pause: batch_write::PAUSE,
         }
     }
 }
@@ -90,7 +87,7 @@ pub struct DhtPersistSourceWorkerStatsHandle {
 ///
 /// At a terminal snapshot, every dequeued occurrence is classified by exactly
 /// one of `input_duplicates_dropped`, `sources_persisted`,
-/// `writer_rejected_sources`, `writer_outcome_unknown_sources`,
+/// `writer_rejected_sources`, `writer_too_slow_sources`, `writer_outcome_unknown_sources`,
 /// `shutdown_batch_dropped`, or `shutdown_write_abandoned`. Queued shutdown
 /// drops were never dequeued and are tracked separately. Persisted counts are
 /// records in confirmed-success writer calls, matching Go's logical metric;
@@ -104,32 +101,31 @@ pub struct DhtPersistSourceWorkerStats {
     pub batches: u64,
     /// Later occurrences of a hash discarded within the same raw batch.
     pub input_duplicates_dropped: u64,
-    /// Writer futures constructed for unique projected batches.
+    /// Batches that the writer was asked to save.
     pub writer_calls: u64,
-    /// Writer calls that completed successfully.
+    /// Batches that were halved, and halves. Each time adds one part. Every part ends as one of the next
+    /// four, unless the time is up.
+    pub writer_halvings: u64,
     pub writer_successes: u64,
-    /// Writer calls that reported rejection, proving no writer-eligible effect
-    /// committed.
+    /// The database refuses the source, or each try has failed.
     pub writer_rejections: u64,
-    /// Writer calls whose none-or-whole eligible-effect outcome is unknowable.
+    /// One source took too long by itself.
+    pub writer_too_slow: u64,
+    /// No reply came to a `COMMIT`. Such a part is not tried again, as it may be saved.
     pub writer_outcomes_unknown: u64,
-    /// Unique projected records supplied across all writer calls.
+    /// Tries that have failed because the database could save nothing.
+    pub writer_busy: u64,
+    /// How long a batch has been waiting for a database that can save nothing.
+    pub not_saving_for: Option<Duration>,
+    /// Unique projected records in all batches.
     pub writer_sources_submitted: u64,
-    /// Records in writer calls whose whole-batch success was confirmed.
     pub sources_persisted: u64,
-    /// Unique submitted records in calls classified as rejected.
-    ///
-    /// These records leave the worker pipeline without retry. The rejection
-    /// proves no writer-eligible effect committed, but the count can also
-    /// include records that a writer predicate would have treated as logical
-    /// no-ops.
     pub writer_rejected_sources: u64,
-    /// Unique submitted records in calls whose eligible-effect outcome is
-    /// unknowable.
+    pub writer_too_slow_sources: u64,
     pub writer_outcome_unknown_sources: u64,
     /// Still-queued raw occurrences drained after shutdown won.
     pub shutdown_queued_dropped: u64,
-    /// Dequeued raw occurrences dropped before deduplication and submission.
+    /// Dequeued, and dropped while no writer was at work on them. They are not saved.
     pub shutdown_batch_dropped: u64,
     /// Unique submitted records whose writer future was cancelled by shutdown.
     pub shutdown_write_abandoned: u64,
@@ -150,12 +146,17 @@ impl DhtPersistSourceWorkerStatsHandle {
             batches: writes.sent.batches,
             input_duplicates_dropped: self.duplicates.get(),
             writer_calls: writes.sent.batches,
+            writer_halvings: writes.halved,
             writer_successes: writes.saved.batches,
             writer_rejections: writes.rejected.batches,
+            writer_too_slow: writes.too_slow.batches,
             writer_outcomes_unknown: writes.unknown.batches,
+            writer_busy: writes.busy,
+            not_saving_for: writes.not_saving_since.map(|since| since.elapsed()),
             writer_sources_submitted: writes.sent.items,
             sources_persisted: writes.saved.items,
             writer_rejected_sources: writes.rejected.items,
+            writer_too_slow_sources: writes.too_slow.items,
             writer_outcome_unknown_sources: writes.unknown.items,
             shutdown_queued_dropped: items.queue_dropped,
             shutdown_batch_dropped: items.dropped,
@@ -171,8 +172,7 @@ pub enum DhtPersistSourceWorkerExit {
     /// Every input clone is gone and the final partial batch reached a writer
     /// outcome.
     ///
-    /// This does not imply every write succeeded: rejected and unknown-outcome
-    /// batches are counted separately and are not retried.
+    /// That says nothing about the outcomes. The counters do.
     InputClosed,
     /// Caller shutdown stopped intake, collection, or an in-flight writer call.
     Shutdown {
@@ -188,10 +188,9 @@ pub enum DhtPersistSourceWorkerExit {
 /// Owned sequential source-persistence worker.
 ///
 /// Raw input batches use the first occurrence of each info hash and retain that
-/// order. Definite rejection and unknown acceptance classify only their current
-/// atomic-contract batch, are never retried, and the worker continues. EOF
-/// flushes a final partial batch but does not convert either error class into
-/// success. Shutdown is biased ahead of intake, the batch deadline, and writer
+/// order. What follows from an error is the business of [`crate::batch_write`],
+/// and makes no difference to the next batch. EOF flushes a final partial batch.
+/// Shutdown is biased ahead of intake, the batch deadline, and writer
 /// completion; it closes and drains the input, drops a buffered raw batch, and
 /// cancels a pending writer. Cancelled writer records are reported as abandoned
 /// because Rust cannot infer whether a remote database committed work before
@@ -203,7 +202,7 @@ pub enum DhtPersistSourceWorkerExit {
 #[must_use = "the worker must be run to consume source-persistence requests"]
 pub struct DhtPersistSourceWorker {
     input: DhtPersistSourceReceiver,
-    writer: Arc<dyn DhtSourceBatchWriter>,
+    writer: Arc<DhtSourceBatchWriter>,
     config: DhtPersistSourceWorkerConfig,
     stats: DhtPersistSourceWorkerStatsHandle,
 }
@@ -212,7 +211,7 @@ impl DhtPersistSourceWorker {
     /// Construct a worker with production batching policy.
     pub fn new(
         input: DhtPersistSourceReceiver,
-        writer: Arc<dyn DhtSourceBatchWriter>,
+        writer: Arc<DhtSourceBatchWriter>,
     ) -> (Self, DhtPersistSourceWorkerStatsHandle) {
         Self::with_config(input, writer, DhtPersistSourceWorkerConfig::default())
     }
@@ -220,7 +219,7 @@ impl DhtPersistSourceWorker {
     /// Construct a worker with explicit batching policy.
     pub fn with_config(
         input: DhtPersistSourceReceiver,
-        writer: Arc<dyn DhtSourceBatchWriter>,
+        writer: Arc<DhtSourceBatchWriter>,
         config: DhtPersistSourceWorkerConfig,
     ) -> (Self, DhtPersistSourceWorkerStatsHandle) {
         let stats = DhtPersistSourceWorkerStatsHandle::default();
@@ -242,6 +241,7 @@ impl DhtPersistSourceWorker {
     {
         let stage = SaveSourceStage {
             writer: Arc::clone(&self.writer),
+            pause: self.config.pause,
             writes: Arc::clone(&self.stats.writes),
             duplicates: Arc::clone(&self.stats.duplicates),
         };
@@ -264,7 +264,8 @@ impl DhtPersistSourceWorker {
 }
 
 struct SaveSourceStage {
-    writer: Arc<dyn DhtSourceBatchWriter>,
+    writer: Arc<DhtSourceBatchWriter>,
+    pause: Duration,
     writes: Arc<Writes>,
     duplicates: Arc<Counter>,
 }
@@ -290,8 +291,9 @@ impl Stage for SaveSourceStage {
             });
         }
 
-        let write = self.writer.write_batch(&sources);
-        self.writes.run(held, write).await;
+        self.writes
+            .run(held, sources, &*self.writer, self.pause, |_, _| {})
+            .await;
         Some(())
     }
 
@@ -323,6 +325,7 @@ mod tests {
         Ok,
         Rejected(&'static str),
         OutcomeUnknown(&'static str),
+        Busy,
     }
 
     struct ScriptWriter {
@@ -344,9 +347,12 @@ mod tests {
     }
 
     #[async_trait]
-    impl DhtSourceBatchWriter for ScriptWriter {
-        async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
-            self.calls.lock().unwrap().push(sources.to_vec());
+    impl DhtBatchWriter<Vec<DhtSourceWrite>> for ScriptWriter {
+        async fn write_batch(
+            &self,
+            sources: &Vec<DhtSourceWrite>,
+        ) -> Result<(), DhtBatchWriteError> {
+            self.calls.lock().unwrap().push(sources.clone());
             match self
                 .steps
                 .lock()
@@ -358,10 +364,17 @@ mod tests {
                 Step::Rejected(message) => {
                     Err(DhtBatchWriteError::rejected(io::Error::other(message)))
                 }
-                Step::OutcomeUnknown(message) => Err(DhtBatchWriteError::outcome_unknown(
-                    io::Error::other(message),
-                )),
+                Step::OutcomeUnknown(message) => Err(DhtBatchWriteError::OutcomeUnknown {
+                    source: message.into(),
+                }),
+                Step::Busy => Err(DhtBatchWriteError::Busy {
+                    source: "busy".into(),
+                }),
             }
+        }
+
+        async fn can_save(&self) -> bool {
+            true
         }
     }
 
@@ -380,12 +393,19 @@ mod tests {
     }
 
     #[async_trait]
-    impl DhtSourceBatchWriter for BlockingWriter {
-        async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
-            self.calls.lock().unwrap().push(sources.to_vec());
+    impl DhtBatchWriter<Vec<DhtSourceWrite>> for BlockingWriter {
+        async fn write_batch(
+            &self,
+            sources: &Vec<DhtSourceWrite>,
+        ) -> Result<(), DhtBatchWriteError> {
+            self.calls.lock().unwrap().push(sources.clone());
             let _drop_flag = DropFlag(Arc::clone(&self.dropped));
             self.entered.notify_one();
             pending().await
+        }
+
+        async fn can_save(&self) -> bool {
+            true
         }
     }
 
@@ -395,13 +415,20 @@ mod tests {
     }
 
     #[async_trait]
-    impl DhtSourceBatchWriter for SignalingWriter {
-        async fn write_batch(&self, _sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
+    impl DhtBatchWriter<Vec<DhtSourceWrite>> for SignalingWriter {
+        async fn write_batch(
+            &self,
+            _sources: &Vec<DhtSourceWrite>,
+        ) -> Result<(), DhtBatchWriteError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             if let Some(signal) = self.signal.lock().unwrap().take() {
                 let _ = signal.send(());
             }
             Ok(())
+        }
+
+        async fn can_save(&self) -> bool {
+            true
         }
     }
 
@@ -461,6 +488,7 @@ mod tests {
         DhtPersistSourceWorkerConfig {
             batch_limit: NonZeroUsize::new(batch_limit).unwrap(),
             batch_interval: Duration::from_secs(60 * 60),
+            ..DhtPersistSourceWorkerConfig::default()
         }
     }
 
@@ -477,6 +505,7 @@ mod tests {
             stats.input_duplicates_dropped
                 + stats.sources_persisted
                 + stats.writer_rejected_sources
+                + stats.writer_too_slow_sources
                 + stats.writer_outcome_unknown_sources
                 + stats.shutdown_batch_dropped
                 + stats.shutdown_write_abandoned,
@@ -486,17 +515,19 @@ mod tests {
             stats.writer_sources_submitted,
             stats.sources_persisted
                 + stats.writer_rejected_sources
+                + stats.writer_too_slow_sources
                 + stats.writer_outcome_unknown_sources
                 + stats.shutdown_write_abandoned,
             "every submitted source must have one observed writer outcome: {stats:?}"
         );
         assert_eq!(
-            stats.writer_calls,
+            stats.writer_calls + stats.writer_halvings,
             stats.writer_successes
                 + stats.writer_rejections
+                + stats.writer_too_slow
                 + stats.writer_outcomes_unknown
                 + stats.shutdown_writer_calls_abandoned,
-            "every writer call must have one observed completion class: {stats:?}"
+            "every part of a batch must end once: {stats:?}"
         );
         assert_eq!(stats.batches, stats.writer_calls);
     }
@@ -538,9 +569,11 @@ mod tests {
 
         let rejected = DhtBatchWriteError::rejected(io::Error::other("rejected"));
         assert!(matches!(&rejected, DhtBatchWriteError::Rejected { .. }));
-        assert_eq!(rejected.to_string(), "the batch is not saved: rejected");
+        assert_eq!(rejected.to_string(), "the batch is refused: rejected");
         assert_eq!(rejected.source().unwrap().to_string(), "rejected");
-        let unknown = DhtBatchWriteError::outcome_unknown(io::Error::other("acknowledgement lost"));
+        let unknown = DhtBatchWriteError::OutcomeUnknown {
+            source: "acknowledgement lost".into(),
+        };
         assert!(matches!(
             &unknown,
             DhtBatchWriteError::OutcomeUnknown { .. }
@@ -851,6 +884,53 @@ mod tests {
         assert_conserved(snapshot);
     }
 
+    /// Each save counts the torrents as seen once more. So a part is saved again only if it certainly was
+    /// not: the first half here, and not the second.
+    #[tokio::test(start_paused = true)]
+    async fn sources_that_may_be_saved_are_not_saved_again() {
+        let writer = ScriptWriter::new([
+            Step::Rejected("one of them"),
+            Step::Busy,
+            Step::Busy,
+            Step::Ok,
+            Step::OutcomeUnknown("no reply"),
+        ]);
+        let (input, receiver) = dht_persist_source_channel();
+        let (worker, stats) =
+            DhtPersistSourceWorker::with_config(receiver, writer.clone(), config(4));
+        send_all(&input, (1..=4).map(request)).await;
+        drop(input);
+
+        assert_eq!(
+            worker.run(pending()).await,
+            DhtPersistSourceWorkerExit::InputClosed
+        );
+        let calls: Vec<Vec<_>> = (writer.calls().iter())
+            .map(|call| call.iter().map(|source| source.info_hash).collect())
+            .collect();
+        let (first, second) = (vec![id(1), id(2)], vec![id(3), id(4)]);
+        let all = [first.clone(), second.clone()].concat();
+        assert_eq!(calls, [all, first.clone(), first.clone(), first, second]);
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot,
+            DhtPersistSourceWorkerStats {
+                dequeued: 4,
+                batches: 1,
+                writer_calls: 1,
+                writer_halvings: 1,
+                writer_successes: 1,
+                writer_outcomes_unknown: 1,
+                writer_busy: 2,
+                writer_sources_submitted: 4,
+                sources_persisted: 2,
+                writer_outcome_unknown_sources: 2,
+                ..DhtPersistSourceWorkerStats::default()
+            }
+        );
+        assert_conserved(snapshot);
+    }
+
     #[tokio::test]
     async fn ready_shutdown_before_intake_drains_queue_and_rejects_later_sends() {
         let writer = ScriptWriter::new([]);
@@ -927,6 +1007,7 @@ mod tests {
             DhtPersistSourceWorkerConfig {
                 batch_limit: NonZeroUsize::new(1_000).unwrap(),
                 batch_interval: Duration::ZERO,
+                ..DhtPersistSourceWorkerConfig::default()
             },
         );
 

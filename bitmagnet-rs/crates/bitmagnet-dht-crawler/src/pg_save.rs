@@ -1,33 +1,43 @@
-//! Saves a batch in one PostgreSQL transaction, and says what became of it.
+//! Tries once to save a batch in one PostgreSQL transaction, and says what became of it.
 
 use std::ops::Range;
 use std::time::Duration;
 
-use bitmagnet_db::{BoundedError, BoundedTransaction, CommitError};
+use bitmagnet_db::{save_nothing, BoundedError, BoundedTransaction, CommitError};
 use bitmagnet_queue::{ensure_jobs_statement, QueueJob, QueuePgError};
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use tokio::time::Instant;
 
 use crate::batch_write::DhtBatchWriteError;
 
-/// How often [`PgSaver::save_again`] tries.
-const ATTEMPTS: usize = 3;
-/// How long one try may take, with the wait for a connection.
-///
-/// It is there for a lock that nobody lets go of, and for an answer that never comes, as either would
-/// hold up the stage. A batch that needs longer is never saved, so this is far more than one takes.
-const LIMIT: Duration = Duration::from_secs(120);
-/// How long [`PgSaver::save_again`] waits before it tries again.
-const PAUSE: Duration = Duration::from_secs(1);
-/// The classes of PostgreSQL's errors that the same transaction may not meet again: the connection, a
-/// rollback such as a deadlock's, resources, a shutdown, and the system.
-const PASSING: [&str; 5] = ["08", "40", "53", "57", "58"];
+/// How long one try to save a batch may take. Each limit means something else when it is reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PgSaveLimits {
+    /// For the statements. If they need longer, the batch is too much at once, and is halved.
+    pub work: Duration,
+    /// For each lock that somebody else has. The batch is not to blame, and waits.
+    pub lock: Duration,
+    /// How much later than it should an answer may come. After that the connection counts as broken.
+    pub answer: Duration,
+}
+
+impl Default for PgSaveLimits {
+    fn default() -> Self {
+        Self {
+            work: Duration::from_secs(120),
+            lock: Duration::from_secs(30),
+            answer: Duration::from_secs(30),
+        }
+    }
+}
 
 /// Why a batch is not saved, or may not be.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PgSaveError {
     #[error("begin: {0}")]
     Begin(#[source] BoundedError),
+    #[error("the statements take longer than {0:?}")]
+    TooLong(Duration),
     #[error("insert the rows {rows:?} of {table}: {source}")]
     Insert {
         table: &'static str,
@@ -42,50 +52,64 @@ pub(crate) enum PgSaveError {
     Commit(#[from] CommitError),
 }
 
+/// What an error says about the batch, if nothing of it is saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Says {
+    Busy,
+    Rejected,
+    TooMuch,
+    Little,
+}
+
+/// By PostgreSQL's code for an error, or the class that it begins with.
+fn code_says(code: &str) -> Says {
+    match code {
+        // Memory, and the limit for temporary files: a smaller batch needs less.
+        "53200" | "53400" => Says::TooMuch,
+        // Somebody keeps a lock.
+        "55P03" => Says::Busy,
+        _ => match code.get(..2) {
+            // A value or a constraint, and the limits for a row and an index.
+            Some("22" | "23" | "54") => Says::Rejected,
+            // The server is read-only, has no room, shuts down or starts, or the crawler lacks a right, a
+            // table or a column. Every batch meets that.
+            Some("25" | "28" | "3D" | "42" | "53" | "57") => Says::Busy,
+            _ => Says::Little,
+        },
+    }
+}
+
 impl PgSaveError {
-    /// Whether the same transaction may succeed later.
-    fn may_pass(&self) -> bool {
+    fn says(&self) -> Says {
         let error = match self {
-            Self::InvalidJob(_) => return false,
-            Self::Begin(error)
-            | Self::Insert { source: error, .. }
-            | Self::Jobs(error)
-            | Self::Commit(CommitError::RolledBack(error) | CommitError::Unknown(error)) => error,
+            Self::Begin(_) => return Says::Busy,
+            Self::TooLong(_) => return Says::TooMuch,
+            Self::InvalidJob(_) => return Says::Rejected,
+            Self::Insert { source, .. } | Self::Jobs(source) => source,
+            Self::Commit(CommitError::RolledBack(error) | CommitError::Unknown(error)) => error,
         };
         match error {
-            BoundedError::Database(sqlx::Error::Database(error)) => (error.code())
-                .is_some_and(|code| PASSING.iter().any(|class| code.starts_with(class))),
-            // Nobody opens it again.
-            BoundedError::Database(sqlx::Error::PoolClosed) => false,
-            // Something with the connection, or with the time.
-            BoundedError::Database(_) | BoundedError::TimedOut => true,
+            BoundedError::TooLong => Says::TooMuch,
+            BoundedError::Database(sqlx::Error::Database(error)) => {
+                error.code().map_or(Says::Little, |code| code_says(&code))
+            }
+            // The connection is broken, or no answer came.
+            BoundedError::Database(_) | BoundedError::TimedOut => Says::Little,
         }
     }
 }
 
-/// What a writer tells its stage, as a [`DhtBatchWriteError`].
-#[derive(Debug)]
-pub(crate) struct NotSaved {
-    /// A `COMMIT` was sent, and no answer came. PostgreSQL has saved all of the batch, or nothing.
-    maybe_saved: bool,
-    error: PgSaveError,
-}
-
-impl From<PgSaveError> for NotSaved {
+impl From<PgSaveError> for DhtBatchWriteError {
     fn from(error: PgSaveError) -> Self {
-        Self {
-            maybe_saved: matches!(error, PgSaveError::Commit(CommitError::Unknown(_))),
-            error,
-        }
-    }
-}
-
-impl From<NotSaved> for DhtBatchWriteError {
-    fn from(NotSaved { maybe_saved, error }: NotSaved) -> Self {
-        if maybe_saved {
-            Self::outcome_unknown(error)
-        } else {
-            Self::rejected(error)
+        let maybe_saved = matches!(error, PgSaveError::Commit(CommitError::Unknown(_)));
+        let says = error.says();
+        let source = Box::new(error);
+        match says {
+            _ if maybe_saved => Self::OutcomeUnknown { source },
+            Says::Busy => Self::Busy { source },
+            Says::Rejected => Self::Rejected { source },
+            Says::TooMuch => Self::TooMuch { source },
+            Says::Little => Self::Failed { source },
         }
     }
 }
@@ -114,29 +138,23 @@ pub(crate) fn inserts<'a, R>(
     })
 }
 
-/// Saves batches, each try in a transaction of its own that ends at a time limit.
+/// Saves batches, each try in a transaction of its own.
 #[derive(Clone, Debug)]
 pub(crate) struct PgSaver {
     pool: PgPool,
-    limit: Duration,
-    pause: Duration,
+    limits: PgSaveLimits,
 }
 
 impl PgSaver {
-    pub(crate) const fn new(pool: PgPool) -> Self {
+    pub(crate) fn new(pool: PgPool) -> Self {
         Self {
             pool,
-            limit: LIMIT,
-            pause: PAUSE,
+            limits: PgSaveLimits::default(),
         }
     }
 
-    pub(crate) fn with_limit(self, limit: Duration) -> Self {
-        Self { limit, ..self }
-    }
-
-    pub(crate) fn with_pause(self, pause: Duration) -> Self {
-        Self { pause, ..self }
+    pub(crate) fn with_limits(self, limits: PgSaveLimits) -> Self {
+        Self { limits, ..self }
     }
 
     /// Saves all of it, or nothing. Once it is saved, a job reads the torrents of each of `jobs`.
@@ -144,34 +162,17 @@ impl PgSaver {
         &self,
         inserts: impl Iterator<Item = Insert> + Send,
         jobs: &[QueueJob],
-    ) -> Result<(), NotSaved> {
+    ) -> Result<(), DhtBatchWriteError> {
         Ok(self.attempt(inserts, jobs).await?)
     }
 
-    /// As [`Self::save`], and again after an error that may pass, with a pause in between.
-    ///
-    /// If an earlier `COMMIT` was not answered, the batch may be there already. So this is only for
-    /// inserts that change nothing when they meet their own rows.
-    pub(crate) async fn save_again<I: Iterator<Item = Insert> + Send>(
-        &self,
-        inserts: impl Fn() -> I + Send + Sync,
-        jobs: &[QueueJob],
-    ) -> Result<(), NotSaved> {
-        let mut maybe_saved = false;
-        let mut attempt = 1;
-        loop {
-            let Err(mut not_saved) = self.save(inserts(), jobs).await else {
-                return Ok(());
-            };
-            maybe_saved |= not_saved.maybe_saved;
-            if attempt == ATTEMPTS || !not_saved.error.may_pass() {
-                not_saved.maybe_saved = maybe_saved;
-                return Err(not_saved);
-            }
-            tracing::warn!(attempt, error = %not_saved.error, "saving a batch of torrents again");
-            attempt += 1;
-            tokio::time::sleep(self.pause).await;
+    /// Whether PostgreSQL can save anything at the moment.
+    pub(crate) async fn can_save(&self) -> bool {
+        let saved = save_nothing(&self.pool, Instant::now() + self.limits.answer).await;
+        if let Err(error) = &saved {
+            tracing::warn!(%error, "PostgreSQL can't save anything");
         }
+        saved.is_ok()
     }
 
     /// Until the `COMMIT`, an error says that nothing is saved, whether PostgreSQL hears of it or not.
@@ -180,10 +181,24 @@ impl PgSaver {
         inserts: impl Iterator<Item = Insert> + Send,
         jobs: &[QueueJob],
     ) -> Result<(), PgSaveError> {
-        let until = Instant::now() + self.limit;
-        let mut transaction =
-            (BoundedTransaction::begin(&self.pool, until).await).map_err(PgSaveError::Begin)?;
+        let PgSaveLimits { work, lock, answer } = self.limits;
+        // One `answer` is for the connection, and one for the last statement.
+        let until = Instant::now() + answer + work + answer;
+        let begun = async {
+            BoundedTransaction::begin(&self.pool, until)
+                .await?
+                .with_limits(work, lock)
+                .await
+        };
+        let mut transaction = begun.await.map_err(PgSaveError::Begin)?;
+        // PostgreSQL has a limit for each statement, and none for all of them.
+        let work_until = (Instant::now() + work).min(until - answer);
+        let in_time = || match Instant::now() < work_until {
+            true => Ok(()),
+            false => Err(PgSaveError::TooLong(work)),
+        };
         for mut insert in inserts {
+            in_time()?;
             let query = insert.query.build().persistent(false);
             transaction =
                 transaction
@@ -195,6 +210,7 @@ impl PgSaver {
                         source,
                     })?;
         }
+        in_time()?;
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
         transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
         Ok(transaction.commit().await?)
@@ -209,48 +225,63 @@ mod tests {
         sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()).into()
     }
 
-    #[test]
-    fn only_what_has_nothing_to_do_with_the_batch_may_pass() {
-        for passing in [
-            PgSaveError::Begin(sqlx::Error::PoolTimedOut.into()),
-            PgSaveError::Begin(BoundedError::TimedOut),
-            PgSaveError::Insert {
-                table: "torrents",
-                rows: 100..200,
-                source: io(),
-            },
-            PgSaveError::Jobs(io()),
-            PgSaveError::Commit(CommitError::RolledBack(BoundedError::TimedOut)),
-            PgSaveError::Commit(CommitError::Unknown(io())),
-        ] {
-            assert!(passing.may_pass(), "{passing}");
-        }
-        for lasting in [
-            PgSaveError::Begin(sqlx::Error::PoolClosed.into()),
-            PgSaveError::InvalidJob(QueuePgError::InvalidProducerJob("status must be pending")),
-        ] {
-            assert!(!lasting.may_pass(), "{lasting}");
+    fn insert(source: BoundedError) -> PgSaveError {
+        PgSaveError::Insert {
+            table: "torrents",
+            rows: 100..200,
+            source,
         }
     }
 
     #[test]
-    fn only_a_commit_without_an_answer_is_unknown() {
-        for (error, unknown) in [
-            (PgSaveError::Begin(io()), false),
-            (PgSaveError::Jobs(BoundedError::TimedOut), false),
-            (PgSaveError::Commit(CommitError::RolledBack(io())), false),
-            (PgSaveError::Commit(CommitError::Unknown(io())), true),
+    fn a_code_says_whether_the_batch_is_to_blame() {
+        for (says, codes) in [
+            (Says::Rejected, &["22001", "22021", "23505", "54000"][..]),
+            (Says::TooMuch, &["53200", "53400"]),
             (
-                PgSaveError::Commit(CommitError::Unknown(BoundedError::TimedOut)),
-                true,
+                Says::Busy,
+                &[
+                    "55P03", "53100", "53300", "57P01", "57P03", "25006", "42501", "42P01",
+                ],
+            ),
+            (
+                Says::Little,
+                &["40P01", "40001", "08006", "58030", "XX000", "P0001", ""],
             ),
         ] {
+            for code in codes {
+                assert_eq!(code_says(code), says, "{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_error_gets_its_answer() {
+        let unknown = |error| PgSaveError::Commit(CommitError::Unknown(error));
+        let rolled_back = |error| PgSaveError::Commit(CommitError::RolledBack(error));
+        for (error, expected) in [
+            (PgSaveError::Begin(io()), "Busy"),
+            (PgSaveError::Begin(BoundedError::TimedOut), "Busy"),
+            (PgSaveError::Begin(sqlx::Error::PoolTimedOut.into()), "Busy"),
+            (PgSaveError::TooLong(Duration::from_secs(1)), "TooMuch"),
+            (insert(BoundedError::TooLong), "TooMuch"),
+            (insert(BoundedError::TimedOut), "Failed"),
+            (insert(io()), "Failed"),
+            (PgSaveError::Jobs(io()), "Failed"),
+            (
+                PgSaveError::InvalidJob(QueuePgError::InvalidProducerJob("status")),
+                "Rejected",
+            ),
+            (rolled_back(io()), "Failed"),
+            (unknown(io()), "OutcomeUnknown"),
+            (unknown(BoundedError::TimedOut), "OutcomeUnknown"),
+            (unknown(BoundedError::TooLong), "OutcomeUnknown"),
+        ] {
             let text = error.to_string();
-            let answer = DhtBatchWriteError::from(NotSaved::from(error));
-            assert_eq!(
-                matches!(answer, DhtBatchWriteError::OutcomeUnknown { .. }),
-                unknown,
-                "{text}"
+            let answer = format!("{:?}", DhtBatchWriteError::from(error));
+            assert!(
+                answer.starts_with(&format!("{expected} ")),
+                "{text}: {answer}"
             );
         }
     }

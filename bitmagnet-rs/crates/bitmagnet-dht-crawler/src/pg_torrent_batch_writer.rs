@@ -1,7 +1,6 @@
 //! Atomic PostgreSQL persistence for one planned DHT torrent batch.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_db::PgPool;
@@ -9,10 +8,10 @@ use bitmagnet_dht::Id20;
 use bitmagnet_model::InfoHash;
 use sqlx::{Postgres, QueryBuilder};
 
-use crate::batch_write::DhtBatchWriteError;
-use crate::pg_save::{inserts, Insert, PgSaver};
+use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
+use crate::pg_save::{inserts, Insert, PgSaveLimits, PgSaver};
 use crate::{
-    DhtTorrentBatchWriter, DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite,
+    DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite,
     DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan, DhtTorrentWrite,
     DHT_TORRENT_CLASSIFIER_BATCH_LIMIT,
 };
@@ -117,10 +116,7 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
 /// Saves each plan in one transaction of PostgreSQL, and makes sure that a job reads its torrents.
 ///
 /// - What PostgreSQL would refuse in the plan itself is an error before the transaction begins.
-/// - A plan is tried three times in all if the error may pass, such as a broken connection, with a pause
-///   in between. Saving a plan again changes nothing. Each try has a time limit.
-/// - It is rejected if no try can have saved it, and its outcome is unknown if a `COMMIT` was not
-///   answered.
+/// - Each call is one try, with the limits of [`PgSaveLimits`]. Saving a plan again changes nothing.
 /// - The torrents are written in the order of their info hashes. So two writers with the same torrents
 ///   wait for each other and don't deadlock.
 /// - The rows get the time of PostgreSQL, where Go sends its own. Only the time at which a job may run
@@ -135,36 +131,31 @@ pub struct PgDhtTorrentBatchWriter {
 
 impl PgDhtTorrentBatchWriter {
     /// Wrap an already configured, application-owned pool.
-    pub const fn new(pool: PgPool) -> Self {
+    pub fn new(pool: PgPool) -> Self {
         Self {
             saver: PgSaver::new(pool),
         }
     }
 
-    /// Gives up a try after this long, instead of two minutes.
-    pub fn with_limit(self, limit: Duration) -> Self {
+    pub fn with_limits(self, limits: PgSaveLimits) -> Self {
         Self {
-            saver: self.saver.with_limit(limit),
-        }
-    }
-
-    /// Waits this long before it tries again, instead of a second.
-    pub fn with_pause(self, pause: Duration) -> Self {
-        Self {
-            saver: self.saver.with_pause(pause),
+            saver: self.saver.with_limits(limits),
         }
     }
 }
 
 #[async_trait]
-impl DhtTorrentBatchWriter for PgDhtTorrentBatchWriter {
+impl DhtBatchWriter<DhtTorrentTransactionPlan> for PgDhtTorrentBatchWriter {
     async fn write_batch(
         &self,
         plan: &DhtTorrentTransactionPlan,
     ) -> Result<(), DhtBatchWriteError> {
         let prepared = prepare_plan(plan).map_err(DhtBatchWriteError::rejected)?;
-        let saved = (self.saver).save_again(|| prepared.inserts(), &plan.queue_jobs);
-        Ok(saved.await?)
+        self.saver.save(prepared.inserts(), &plan.queue_jobs).await
+    }
+
+    async fn can_save(&self) -> bool {
+        self.saver.can_save().await
     }
 }
 
@@ -761,10 +752,11 @@ mod tests {
     }
 
     fn typed_source<E: std::error::Error + 'static>(error: &DhtBatchWriteError) -> &E {
-        let source = match error {
-            DhtBatchWriteError::Rejected { source }
-            | DhtBatchWriteError::OutcomeUnknown { source } => source,
-        };
+        let (DhtBatchWriteError::Busy { source }
+        | DhtBatchWriteError::Rejected { source }
+        | DhtBatchWriteError::TooMuch { source }
+        | DhtBatchWriteError::Failed { source }
+        | DhtBatchWriteError::OutcomeUnknown { source }) = error;
         source
             .downcast_ref()
             .expect("adapter preserves its typed source")
@@ -1316,16 +1308,14 @@ mod tests {
             .connect_lazy("postgres://postgres@127.0.0.1:1/unused")
             .unwrap();
         let adapter = PgDhtTorrentBatchWriter::new(pool.clone());
-        let object: Arc<dyn DhtTorrentBatchWriter> = Arc::new(adapter.clone());
+        let object: Arc<DhtTorrentBatchWriter> = Arc::new(adapter.clone());
         let plan = valid_plan();
         assert_send_future(object.write_batch(&plan));
 
         pool.close().await;
         for plan in [DhtTorrentTransactionPlan::default(), valid_plan()] {
-            let error = DhtTorrentBatchWriter::write_batch(&adapter, &plan)
-                .await
-                .unwrap_err();
-            assert!(matches!(&error, DhtBatchWriteError::Rejected { .. }));
+            let error = adapter.write_batch(&plan).await.unwrap_err();
+            assert!(matches!(&error, DhtBatchWriteError::Busy { .. }));
             assert!(matches!(
                 typed_source::<PgSaveError>(&error),
                 PgSaveError::Begin(BoundedError::Database(sqlx::Error::PoolClosed))
@@ -1334,9 +1324,7 @@ mod tests {
 
         let mut without_job = valid_plan();
         without_job.queue_jobs.clear();
-        let error = DhtTorrentBatchWriter::write_batch(&adapter, &without_job)
-            .await
-            .unwrap_err();
+        let error = adapter.write_batch(&without_job).await.unwrap_err();
         assert!(matches!(&error, DhtBatchWriteError::Rejected { .. }));
         assert!(matches!(
             typed_source::<PgDhtTorrentBatchWriterError>(&error),
@@ -1348,9 +1336,7 @@ mod tests {
 
         let mut invalid = valid_plan();
         invalid.torrents[0].size = i64::MAX as u64 + 1;
-        let error = DhtTorrentBatchWriter::write_batch(&adapter, &invalid)
-            .await
-            .unwrap_err();
+        let error = adapter.write_batch(&invalid).await.unwrap_err();
         assert!(matches!(
             typed_source::<PgDhtTorrentBatchWriterError>(&error),
             PgDhtTorrentBatchWriterError::IntegerOutOfRange {
