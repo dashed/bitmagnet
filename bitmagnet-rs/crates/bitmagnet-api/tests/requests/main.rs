@@ -105,8 +105,16 @@ async fn an_empty_request_is_for_the_newest_torrents() {
     assert_eq!(order.field, TorrentContentOrderField::PublishedAt);
     assert_eq!(order.direction, OrderDirection::Descending);
 
-    let query = asked(json!({ "query": "matrix" })).await;
-    assert_eq!(query.order[0].field, TorrentContentOrderField::Relevance);
+    // Relevance has only one direction, so nobody has to name it.
+    for request in [
+        json!({ "query": "matrix" }),
+        json!({ "query": "matrix", "order": { "by": "relevance" } }),
+        json!({ "query": "matrix", "order": { "by": "relevance", "descending": true } }),
+    ] {
+        let query = asked(request).await;
+        assert_eq!(query.order[0].field, TorrentContentOrderField::Relevance);
+        assert_eq!(query.order[0].direction, OrderDirection::Descending);
+    }
 }
 
 #[tokio::test]
@@ -179,7 +187,7 @@ async fn a_request_that_makes_no_sense_is_refused_and_says_where() {
             Some("order.by"),
         ),
         (
-            json!({ "query": "a", "order": { "by": "relevance" } }),
+            json!({ "query": "a", "order": { "by": "relevance", "descending": false } }),
             Some("order.descending"),
         ),
         (json!({ "filters": { "size": {} } }), Some("filters.size")),

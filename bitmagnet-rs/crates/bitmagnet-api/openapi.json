@@ -373,9 +373,11 @@
             "$ref": "#/components/schemas/OrderBy"
           },
           "descending": {
-            "default": false,
-            "description": "The largest, the newest or the last in the alphabet first. The best match is always first.",
-            "type": "boolean"
+            "description": "The largest, the newest or the last in the alphabet first, and not the other way round, as it\nis without this. For `relevance` the best match is always first, and `false` is refused.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -733,6 +735,7 @@
             "description": "Why PostgreSQL found them, although this search could have used the path index. It knows\nthe names of a torrent's files only up to a size limit, and matches whole words. So an\nempty page here does not mean that there is nothing."
           },
           "hasNextPage": {
+            "description": "If `incomplete` has `time`, `false` does not mean that this is the end.",
             "type": "boolean"
           },
           "incomplete": {
