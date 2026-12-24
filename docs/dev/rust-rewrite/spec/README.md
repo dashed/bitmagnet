@@ -29,6 +29,25 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 
+## What is established, and what isn't
+
+[assurance.md](../assurance.md) lists each guarantee with its owner, the ways around it, its level of
+assurance now and its target. It is written from `assurance.toml`, which CI compares with the code and
+with `campaigns.txt`. It fails if
+
+- a level has no check that establishes it, or no control that such a check refuses
+- another file does what only the owner may do, for example `INSERT INTO queue_jobs`
+- a module is used by no program and isn't on the list of those
+
+**To move a guarantee up, or to close a way around its owner, change its block in `assurance.toml` and
+run `assurance.py write`.** These are searches in the text of the code: they find a new way around that
+looks like the old ones, not every one that can be written.
+
+```sh
+docs/dev/rust-rewrite/spec/assurance.py check
+docs/dev/rust-rewrite/spec/assurance.py controls   # plants one wrong thing of each kind
+```
+
 ## What CI has to run
 
 A tool can pass although it checked less than it should: `spock test` passes without a `test` block,
