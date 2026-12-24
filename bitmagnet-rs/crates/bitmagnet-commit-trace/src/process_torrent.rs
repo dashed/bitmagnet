@@ -5,6 +5,7 @@
 //! `torrent_contents`. What the worker says it did is only compared with that.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -115,14 +116,12 @@ pub enum RecordError {
     File(#[from] std::io::Error),
     #[error("the model has no words for this row: {why}: {row}")]
     Row { why: &'static str, row: String },
-    #[error(
-        "{label} is already filed under {content}, so a job that files it there would not show"
-    )]
-    AlreadyFiled { label: String, content: String },
     /// The worker can delete a torrent in a commit of its own, before it writes the rest, and
     /// the model has one step for both. `delete_jobs.spock` covers deletions.
-    #[error("{label} has no row in torrents, and deletions are not covered commit by commit")]
+    #[error("{label} was deleted, and deletions are not covered commit by commit")]
     DeletionNotCovered { label: String },
+    #[error("an earlier commit is not in the run, since the model has no words for it")]
+    NotWhole,
     #[error("the worker's reply is not what the database shows: {0:?}")]
     Contradicted(Poll),
 }
@@ -143,11 +142,20 @@ pub struct Recorder {
     trace: Trace,
     image: Image,
     torrents: Vec<Torrent>,
-    /// What each torrent was filed under before the run, by label.
-    filed_before: BTreeMap<String, BTreeSet<String>>,
+    before: Before,
     jobs: Vec<Job>,
     polls: Vec<Poll>,
     undecided: bool,
+    /// Whether every commit so far has a line.
+    whole: bool,
+}
+
+/// What the torrents were before the run.
+struct Before {
+    /// The labels of those that had a row. A job can also name one that never existed.
+    present: BTreeSet<String>,
+    /// The rows that filed each, by label.
+    filed: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Recorder {
@@ -156,8 +164,8 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// If the database refuses, a job's work could not be told from what is there, or the run has
-    /// a file already.
+    /// If the database refuses, or has a job that cannot be put in the terms of the model, or the
+    /// run has a file already.
     pub async fn start(
         run: &str,
         url: &str,
@@ -165,42 +173,47 @@ impl Recorder {
         torrents: Vec<Torrent>,
     ) -> Result<Self, RecordError> {
         let observer = Observer::start(url, database, TABLES).await?;
+        Self::record_with(observer, run, torrents)
+    }
+
+    /// Starts another run with the observer of an [earlier one](Self::pause), from the rows of
+    /// now.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub async fn resume(
+        run: &str,
+        mut observer: Observer,
+        torrents: Vec<Torrent>,
+    ) -> Result<Self, RecordError> {
+        observer.restart().await?;
+        Self::record_with(observer, run, torrents)
+    }
+
+    fn record_with(
+        observer: Observer,
+        run: &str,
+        torrents: Vec<Torrent>,
+    ) -> Result<Self, RecordError> {
         let image = observer.start_image().clone();
-        let filed_before = torrents
-            .iter()
-            .map(|torrent| Ok((torrent.label.clone(), filed_under(&image, torrent)?)))
-            .collect::<Result<BTreeMap<_, _>, RecordError>>()?;
-        for torrent in &torrents {
-            if let Some(content) = &torrent.content {
-                if filed_before[&torrent.label] == BTreeSet::from([content.clone()]) {
-                    return Err(RecordError::AlreadyFiled {
-                        label: torrent.label.clone(),
-                        content: content.clone(),
-                    });
-                }
-            }
-        }
+        let before = Before {
+            present: present(&image, &torrents)?,
+            filed: torrents
+                .iter()
+                .map(|torrent| Ok((torrent.label.clone(), filed_under(&image, torrent)?)))
+                .collect::<Result<_, RecordError>>()?,
+        };
         let mut recorder = Self {
             observer,
-            trace: match std::env::var_os(TRACE_DIR_ENV) {
-                Some(dir) if !dir.is_empty() => {
-                    let dir = PathBuf::from(dir).join("sole_settlement");
-                    let file = dir.join(format!("{run}.jsonl"));
-                    // `to_file` would replace an earlier run, and nothing would check that one.
-                    if file.exists() {
-                        let why = format!("{} is there already", file.display());
-                        return Err(std::io::Error::new(ErrorKind::AlreadyExists, why).into());
-                    }
-                    Trace::to_file(file)?
-                }
-                _ => Trace::new(),
-            },
+            trace: trace_of(run, std::env::var_os(TRACE_DIR_ENV))?,
             image,
             torrents,
-            filed_before,
+            before,
             jobs: Vec::new(),
             polls: Vec::new(),
             undecided: false,
+            whole: true,
         };
         for row in recorder.image.rows("queue_jobs") {
             let row = JobRow::read(row, &recorder.torrents)?;
@@ -228,6 +241,19 @@ impl Recorder {
         self.observer.connect_as(author)
     }
 
+    /// The rows after the commits so far. [`Self::finish`] checks them against the database.
+    #[must_use]
+    pub fn image(&self) -> &Image {
+        &self.image
+    }
+
+    /// Whether every commit so far has a line. If not, no more are written, and every later call
+    /// is a [`RecordError::NotWhole`].
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.whole
+    }
+
     /// Records what was committed since the last call, by somebody other than the worker.
     ///
     /// # Errors
@@ -235,9 +261,7 @@ impl Recorder {
     /// If it cannot be read, or put in the terms of the model.
     pub async fn committed(&mut self) -> Result<Look, RecordError> {
         let look = self.observer.look().await?;
-        for commit in &look.commits {
-            self.record(commit)?;
-        }
+        self.record_all(&look.commits)?;
         self.undecided = look.undone.is_none();
         Ok(look)
     }
@@ -252,11 +276,8 @@ impl Recorder {
     /// If the worker says that it settled a job and no job was settled, or that it did not and
     /// something was written. Otherwise as [`Self::committed`].
     pub async fn polled(&mut self, reply: Reply) -> Result<Look, RecordError> {
-        let mut settled = false;
         let look = self.observer.look().await?;
-        for commit in &look.commits {
-            settled |= self.record(commit)?;
-        }
+        let settled = self.record_all(&look.commits)?;
         self.undecided = look.undone.is_none();
         let poll = Poll {
             reply,
@@ -274,8 +295,10 @@ impl Recorder {
                 return Err(RecordError::Contradicted(poll));
             }
             let state = self.state(&self.image)?;
-            if reply == Reply::Failed && !settled {
-                self.trace.step("crash", (), state.clone());
+            match reply {
+                Reply::Failed if !settled => self.trace.step("crash", (), state.clone()),
+                Reply::Refused => self.trace.step("leave", (), state.clone()),
+                _ => {}
             }
             self.trace.step("polled", (), state);
         }
@@ -286,22 +309,34 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// If the commits do not lead to what is there, and as [`Self::committed`].
-    pub async fn finish(mut self) -> Result<Run, RecordError> {
+    /// If the commits do not lead to what is there, or one of them has no line. Otherwise as
+    /// [`Self::committed`].
+    pub async fn finish(self) -> Result<Run, RecordError> {
+        let (run, observer) = self.pause().await?;
+        observer.finish().await?;
+        Ok(run)
+    }
+
+    /// As [`Self::finish`], but keeps the observer for [another run](Self::resume).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::finish`].
+    pub async fn pause(mut self) -> Result<(Run, Observer), RecordError> {
         self.committed().await?;
         let Self {
-            observer,
+            mut observer,
             trace,
             torrents,
-            filed_before,
+            before,
             jobs,
             polls,
             undecided,
             ..
         } = self;
-        let history = observer.finish().await?;
-        let end = state(&history.end, &torrents, &filed_before, &jobs)?;
-        Ok(Run {
+        let history = observer.history().await?;
+        let end = state(&history.end, &torrents, &before, &jobs)?;
+        let run = Run {
             recording: Recording {
                 lines: trace.lines(),
                 end: (!undecided).then_some(Value::Object(end)),
@@ -309,12 +344,38 @@ impl Recorder {
             history,
             jobs,
             polls,
-        })
+        };
+        Ok((run, observer))
     }
 
-    /// Writes `commit`'s line. Returns whether it settled a job, or put one off.
+    /// Gives the run up, and keeps its observer for [another](Self::resume). This is for a run
+    /// that the model has no words for: [`Observer::history`] still checks all its commits.
+    #[must_use]
+    pub fn give_up(self) -> Observer {
+        self.observer
+    }
+
+    /// Writes a line for each of `commits`. Returns whether one of them settled a job, or put one
+    /// off. If one has no words in the model, the lines end there for good, since a file with a
+    /// gap would look like a whole run. [`Self::image`] still follows all of them.
+    fn record_all(&mut self, commits: &[Commit]) -> Result<bool, RecordError> {
+        let mut settled = if self.whole {
+            Ok(false)
+        } else {
+            Err(RecordError::NotWhole)
+        };
+        for commit in commits {
+            self.image.apply(commit).map_err(ObserverError::from)?;
+            if let Ok(before) = settled {
+                settled = self.record(commit).map(|now| before || now);
+            }
+        }
+        self.whole = settled.is_ok();
+        settled
+    }
+
+    /// Writes the line of `commit`, which [`Self::image`] has already.
     fn record(&mut self, commit: &Commit) -> Result<bool, RecordError> {
-        self.image.apply(commit).map_err(ObserverError::from)?;
         let effects = Effects::of(commit, &self.torrents)?;
         self.jobs.extend(effects.added.iter().cloned());
         let state = self.state(&self.image)?;
@@ -326,7 +387,7 @@ impl Recorder {
     }
 
     fn state(&self, image: &Image) -> Result<Map<String, Value>, RecordError> {
-        state(image, &self.torrents, &self.filed_before, &self.jobs)
+        state(image, &self.torrents, &self.before, &self.jobs)
     }
 }
 
@@ -390,22 +451,41 @@ impl JobRow {
     }
 }
 
-fn has_row(image: &Image, torrent: &Torrent) -> Result<bool, RecordError> {
+/// The lines of `run`, which also go to its file if there is a folder `dir`.
+fn trace_of(run: &str, dir: Option<OsString>) -> Result<Trace, RecordError> {
+    let Some(dir) = dir.filter(|dir| !dir.is_empty()) else {
+        return Ok(Trace::new());
+    };
+    let dir = PathBuf::from(dir).join("sole_settlement");
+    let file = dir.join(format!("{run}.jsonl"));
+    // `to_file` would replace an earlier run, and nothing would check that one.
+    if file.exists() {
+        let why = format!("{} is there already", file.display());
+        return Err(std::io::Error::new(ErrorKind::AlreadyExists, why).into());
+    }
+    Ok(Trace::to_file(file)?)
+}
+
+/// Those of `torrents` that have a row, by label.
+fn present(image: &Image, torrents: &[Torrent]) -> Result<BTreeSet<String>, RecordError> {
+    let mut hashes = BTreeSet::new();
     for text in image.rows("torrents") {
         let row: Value = serde_json::from_str(text).map_err(|_| RecordError::Row {
             why: "not JSON",
             row: text.to_owned(),
         })?;
-        if row["info_hash"] == format!("\\x{}", torrent.info_hash) {
-            return Ok(true);
-        }
+        hashes.insert(row["info_hash"].as_str().unwrap_or_default().to_owned());
     }
-    Ok(false)
+    let there = torrents
+        .iter()
+        .filter(|torrent| hashes.contains(&format!("\\x{}", torrent.info_hash)));
+    Ok(there.map(|torrent| torrent.label.clone()).collect())
 }
 
-/// What a torrent is filed under: `type/source/id` of each of its rows, with `-` for a NULL.
-fn filed_under(image: &Image, torrent: &Torrent) -> Result<BTreeSet<String>, RecordError> {
-    let mut filed = BTreeSet::new();
+/// The rows that file a torrent, each with what it is filed under: `type/source/id`, with `-`
+/// for a NULL.
+fn filed_under(image: &Image, torrent: &Torrent) -> Result<BTreeMap<String, String>, RecordError> {
+    let mut filed = BTreeMap::new();
     for text in image.rows("torrent_contents") {
         let row: Value = serde_json::from_str(text).map_err(|_| RecordError::Row {
             why: "not JSON",
@@ -413,12 +493,13 @@ fn filed_under(image: &Image, torrent: &Torrent) -> Result<BTreeSet<String>, Rec
         })?;
         if row["info_hash"] == format!("\\x{}", torrent.info_hash) {
             let part = |column: &str| row[column].as_str().unwrap_or("-").to_owned();
-            filed.insert(format!(
+            let under = format!(
                 "{}/{}/{}",
                 part("content_type"),
                 part("content_source"),
                 part("content_id")
-            ));
+            );
+            filed.insert(text.to_owned(), under);
         }
     }
     Ok(filed)
@@ -429,7 +510,7 @@ fn filed_under(image: &Image, torrent: &Torrent) -> Result<BTreeSet<String>, Rec
 fn state(
     image: &Image,
     torrents: &[Torrent],
-    filed_before: &BTreeMap<String, BTreeSet<String>>,
+    before: &Before,
     jobs: &[Job],
 ) -> Result<Map<String, Value>, RecordError> {
     let mut rows = BTreeMap::new();
@@ -480,21 +561,21 @@ fn state(
             row: (*text).to_owned(),
         });
     }
-    for torrent in torrents {
-        if !has_row(image, torrent)? {
-            return Err(RecordError::DeletionNotCovered {
-                label: torrent.label.clone(),
-            });
-        }
+    let present = present(image, torrents)?;
+    if let Some(label) = before.present.difference(&present).next() {
+        return Err(RecordError::DeletionNotCovered {
+            label: label.clone(),
+        });
     }
     let mut persisted = BTreeSet::new();
     let mut misfiled = BTreeSet::new();
     for torrent in torrents {
+        // Filing it again as it was filed before writes a new row, with a new time.
         let filed = filed_under(image, torrent)?;
-        if filed == filed_before[&torrent.label] {
+        if filed == before.filed[&torrent.label] {
             continue;
         }
-        if torrent.content.iter().eq(&filed) {
+        if torrent.content.iter().eq(filed.values()) {
             persisted.insert(&torrent.label);
         } else {
             misfiled.insert(&torrent.label);
@@ -588,5 +669,27 @@ impl Effects {
             (WORKER, [], [], true) => Some(("persist", json!([]))),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_run_replaces_another() {
+        let dir = std::env::temp_dir().join(format!("commit-trace-{}", std::process::id()));
+        let record = |run: &str| trace_of(run, Some(dir.clone().into()));
+        record("one").expect("a new run").init(Map::new());
+        let file = dir.join("sole_settlement/one.jsonl");
+        let lines = std::fs::read_to_string(&file).expect("its file");
+
+        let again = record("one").err().map(|error| error.to_string());
+        let another = record("folder/one").map(drop);
+        let left = std::fs::read_to_string(&file).expect("its file");
+        std::fs::remove_dir_all(&dir).expect("remove the folder");
+        assert!(again.is_some_and(|why| why.ends_with("one.jsonl is there already")));
+        another.expect("another run");
+        assert_eq!((lines.lines().count(), left), (1, lines));
     }
 }
