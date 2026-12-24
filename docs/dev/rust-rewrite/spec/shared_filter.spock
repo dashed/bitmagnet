@@ -11,7 +11,7 @@
 type Process;
 
 const GO: Set<Process>;
-// Go's manager keeps the hashes of a deletion that failed, and adds them to its next one.
+// These keep the hashes of a deletion that failed, and add them to their next one. Go's manager did.
 const KEEPS_WHAT_FAILED: Set<Process>;
 const TORRENTS: Set<Nat>;
 const FAULTS: Nat;
@@ -155,7 +155,7 @@ impl State {
             ..self.stops(p),
             there: self.there - self.holds[p],
             filter: self.filter | self.wants[p],
-            // Go's manager has nothing left to do later.
+            // Who keeps what failed has nothing left to do later.
             failed: self.failed.update(p, self.failed[p] - self.wants[p]),
         }.all_run()
     }
@@ -296,7 +296,7 @@ impl State {
 model shared_filter {
     type Process = {rust, go};
     const GO = {go};
-    const KEEPS_WHAT_FAILED = {go};
+    const KEEPS_WHAT_FAILED = {};
     const TORRENTS = {0, 1, 2};
     const FAULTS = 2;
     const RETURNS = 1;
@@ -306,6 +306,7 @@ model shared_filter {
         State::deleted_means_blocked,
         State::no_deadlock,
         State::nobody_waits_for_nothing,
+        State::what_failed_is_left_alone,
     ];
     step_properties = [State::no_write_undoes_another];
     deadlock = false;
@@ -315,18 +316,12 @@ model shared_by_two_of_ours {
     ..shared_filter;
     type Process = {rust, rust2};
     const GO = {};
-    const KEEPS_WHAT_FAILED = {};
-    invariants = [
-        State::deleted_means_blocked,
-        State::no_deadlock,
-        State::nobody_waits_for_nothing,
-        State::what_failed_is_left_alone,
-    ];
 }
 
-// A user is told that a deletion failed, and Go does it later, with the next one.
-model known_limit_go_deletes_later_what_failed {
+// A user is told that a deletion failed, and Go does it later, with the next one. It did, until #112.
+model bug_go_deletes_later_what_failed {
     ..shared_filter;
+    const KEEPS_WHAT_FAILED = {go};
     invariants = [State::what_failed_is_left_alone];
     expect = invariant(State::what_failed_is_left_alone);
 }
@@ -340,6 +335,7 @@ model known_limit_a_torrent_is_saved_while_it_is_blocked {
     expect = step_property(State::what_was_blocked_is_gone);
 }
 
+// Which torrents each transaction holds is read from the database.
 test ours_and_go {
     model = shared_filter;
     mode = drive;
@@ -357,15 +353,6 @@ test two_of_ours {
     args = ["rust2"];
 }
 
-// Which torrents Go's transaction holds is read from the database.
-test known_limit_go_really_deletes_later_what_failed {
-    ..ours_and_go;
-    model = known_limit_go_deletes_later_what_failed;
-    coverage = partial;
-    shrink = false;
-    expect = invariant(State::what_failed_is_left_alone);
-}
-
 // Broken on purpose, so the tests must fail. Whoever has waited for the lock writes the filter as it
 // was when the wait began:
 test bug_reads_before_the_wait {
@@ -381,7 +368,7 @@ test bug_takes_the_filter_first {
     expect = diverges;
 }
 
-// It says that a deletion failed, and does it with the next one, as Go does:
+// It says that a deletion failed, and does it with the next one:
 test bug_keeps_what_failed {
     ..ours_and_go;
     model = shared_by_two_of_ours;

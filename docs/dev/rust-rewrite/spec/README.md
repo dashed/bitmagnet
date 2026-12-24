@@ -27,7 +27,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes in Rust, where the transaction that deletes the torrent also writes the hash. **No in Go.** See [below](#where-a-blocked-hash-is-kept) |
 | `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Go's flush can still take two torrents in another order. See [below](#where-a-blocked-hash-is-kept) |
-| `shared_filter.spock` | Can real processes, ours and Go's, delete and block side by side without undoing each other's work or waiting for each other? | Yes, also if they are killed. **Go deletes later what it reported as failed.** See [below](#where-a-blocked-hash-is-kept) |
+| `shared_filter.spock` | Can real processes, ours and Go's, delete and block side by side without undoing each other's work or waiting for each other? | Yes, also if they are killed. Nobody deletes later what it reported as failed. See [below](#where-a-blocked-hash-is-kept) |
 | `stable_filter.spock` | Is a blocked hash found in the filter from then on? | **No.** The filter has a fixed size and forgets. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
 | `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes. **Before #33 not in every part.** See [below](#cleaning-up-finished-jobs) |
@@ -715,8 +715,7 @@ a job. Nothing waits in memory, so there is no flush, on a timer or at the end. 
 find a torrent of its job asks the filter: a blocked one is done, and only the others have failed.
 
 Go stays as it is. Its own deletions can still be forgotten, and a job that Go takes over after Rust
-has deleted its torrent still fails. If it reports that a deletion failed, it keeps the hash in memory
-and deletes the torrent with the next one.
+has deleted its torrent still fails.
 
 A torrent that is saved in the moment in which its hash is blocked stays, though it is blocked. Whoever
 saves a torrent does not ask the filter in the same transaction.

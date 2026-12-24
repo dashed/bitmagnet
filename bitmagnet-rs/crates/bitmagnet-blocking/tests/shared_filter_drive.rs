@@ -361,8 +361,6 @@ struct Process {
     refused: bool,
     /// It answered that it could not delete these, and was not asked again.
     failed: BTreeSet<u8>,
-    /// Go's manager keeps those, and deletes them with the next ones.
-    keeps_what_failed: bool,
     url: String,
     mistake: String,
 }
@@ -395,7 +393,6 @@ impl Process {
             asked: None,
             refused: false,
             failed: BTreeSet::new(),
-            keeps_what_failed: name == "go",
             url: url.to_owned(),
             mistake: mistake.to_owned(),
         })
@@ -415,11 +412,7 @@ impl Process {
     /// What its transaction is to delete, going by the code. What it does delete is read from the
     /// database.
     fn wants(&self) -> BTreeSet<u8> {
-        match &self.asked {
-            None => BTreeSet::new(),
-            Some(asked) if self.keeps_what_failed => asked | &self.failed,
-            Some(asked) => asked.clone(),
-        }
+        self.asked.clone().unwrap_or_default()
     }
 
     /// Takes its answer, if one comes in this time.
@@ -431,12 +424,7 @@ impl Process {
             return Ok(());
         };
         match reply?.as_deref() {
-            Some("done") => {
-                if self.keeps_what_failed {
-                    self.failed.clear();
-                }
-                self.asked = None;
-            }
+            Some("done") => self.asked = None,
             Some("refused") => (self.asked, self.refused) = (None, true),
             Some(error) if error.contains(REFUSAL) => {
                 self.failed.extend(asked);
