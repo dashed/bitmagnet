@@ -94,7 +94,8 @@ pub struct TorrentQuery {
     pub with_files: bool,
 }
 
-/// How many rows a page has. Both backends give as many, so the next page starts where this ends.
+/// How many rows a page has, from 1 on. Both backends give as many, so the next page starts where this
+/// ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageSize(u32);
 
@@ -102,11 +103,10 @@ impl PageSize {
     /// The most rows of a page.
     pub const MOST: u32 = 200;
 
-    /// Nothing if it is more than [`Self::MOST`]. No rows at all is possible, for someone who only
-    /// wants to count.
+    /// Nothing if it is 0, or more than [`Self::MOST`].
     #[must_use]
     pub const fn new(rows: u32) -> Option<Self> {
-        if rows <= Self::MOST {
+        if 1 <= rows && rows <= Self::MOST {
             Some(Self(rows))
         } else {
             None
@@ -537,8 +537,9 @@ mod tests {
     }
 
     #[test]
-    fn a_page_is_never_larger_than_both_backends_allow() {
-        assert_eq!(PageSize::new(0).map(PageSize::rows), Some(0));
+    fn a_page_is_never_empty_nor_larger_than_both_backends_allow() {
+        assert_eq!(PageSize::new(0), None);
+        assert_eq!(PageSize::new(1).map(PageSize::rows), Some(1));
         assert_eq!(PageSize::new(200).map(PageSize::rows), Some(200));
         assert_eq!(PageSize::new(201), None);
     }

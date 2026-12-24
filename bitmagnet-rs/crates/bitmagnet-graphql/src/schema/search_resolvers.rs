@@ -71,8 +71,14 @@ async fn search_with_runtime(
         with_files: include_files,
         ..torrent_query(&input)?
     };
-    let answer = runtime.search(query).await.map_err(backend_error)?;
-    map_search_result(answer.result, include_files)
+    let asks_for_next_page = query.has_next_page;
+    let mut result = runtime.search(query).await.map_err(backend_error)?.result;
+    if input.limit.value() == Some(&0) {
+        // See `torrent_query`. The one torrent that it asked for is on the next page.
+        result.has_next_page |= asks_for_next_page && !result.items.is_empty();
+        result.items.clear();
+    }
+    map_search_result(result, include_files)
 }
 
 pub(super) async fn collapse_paths(
@@ -284,10 +290,13 @@ fn backend_error(error: bitmagnet_service::Error) -> Error {
 
 fn torrent_query(input: &TorrentContentSearchQueryInput) -> Result<TorrentQuery> {
     let has_query_string = input.query_string.is_value();
-    let limit = match optional_nonnegative_u32(&input.limit, "limit")? {
+    let rows = optional_nonnegative_u32(&input.limit, "limit")?;
+    let limit = match rows {
+        // Only GraphQL can ask for no rows. It looks for one, and does not show it.
+        //
         // Go gives as many rows as somebody asks for, unless the path index answers. Then it stops
         // at the same number without a word, and whoever goes on after that misses some.
-        Some(rows) => PageSize::new(rows)
+        Some(rows) => PageSize::new(rows.max(1))
             .ok_or_else(|| Error::new(format!("limit {rows} is more than {}", PageSize::MOST)))?,
         None => PageSize::default(),
     };
@@ -297,7 +306,7 @@ fn torrent_query(input: &TorrentContentSearchQueryInput) -> Result<TorrentQuery>
         facets: resolved_facets(input.facets.value())?,
         filter: resolved_filter(input)?,
         limit,
-        offset: search_page_offset(input, input.limit.is_value(), limit.rows())?,
+        offset: search_page_offset(input, rows)?,
         total_count: input.total_count.value().copied().unwrap_or(false),
         has_next_page: input.has_next_page.value().copied().unwrap_or(false),
         aggregation_budget: input.aggregation_budget.value().copied(),
@@ -517,13 +526,9 @@ fn facet_logic(logic: &MaybeUndefined<GraphqlFacetLogic>) -> Option<FacetLogic> 
     })
 }
 
-fn search_page_offset(
-    input: &TorrentContentSearchQueryInput,
-    limit_is_explicit: bool,
-    limit: u32,
-) -> Result<u32> {
+fn search_page_offset(input: &TorrentContentSearchQueryInput, limit: Option<u32>) -> Result<u32> {
     let mut offset = 0_u32;
-    if limit_is_explicit {
+    if let Some(limit) = limit {
         if let Some(page) = optional_nonnegative_u32(&input.page, "page")?.filter(|page| *page > 0)
         {
             offset = page
@@ -1395,6 +1400,8 @@ mod tests {
 
     #[derive(Default)]
     struct MockRuntime {
+        /// How many a search finds.
+        torrents: u32,
         file_route_served: bool,
         collapse_served: bool,
         typeahead_served: bool,
@@ -1425,9 +1432,17 @@ mod tests {
     #[async_trait::async_trait]
     impl TorrentSearch for MockRuntime {
         async fn search(&self, query: TorrentQuery) -> bitmagnet_service::Result<TorrentAnswer> {
+            let end = query.offset + query.limit.rows();
+            let result = SearchResult {
+                items: (query.offset..end.min(self.torrents))
+                    .map(|_| sample_item())
+                    .collect(),
+                has_next_page: query.has_next_page && self.torrents > end,
+                ..SearchResult::default()
+            };
             self.captured_torrents.lock().unwrap().push(query);
             Ok(TorrentAnswer {
-                result: SearchResult::default(),
+                result,
                 source: Source::PostgreSql { fallback: None },
             })
         }
@@ -1767,6 +1782,34 @@ mod tests {
         let input = parse_input(serde_json::json!({ "limit": 201 }));
         let error = torrent_query(&input).unwrap_err();
         assert_eq!(error.message, "limit 201 is more than 200");
+    }
+
+    /// Every small page, also of no rows, which only GraphQL allows.
+    #[tokio::test]
+    async fn a_page_has_the_rows_that_someone_asks_for() {
+        for (torrents, limit) in (0..4).flat_map(|all| (0..4).map(move |limit| (all, limit))) {
+            let runtime = MockRuntime {
+                torrents,
+                ..MockRuntime::default()
+            };
+            for (page, offset) in (0..4).flat_map(|page| (0..3).map(move |skip| (page, skip))) {
+                for has_next_page in [false, true] {
+                    let input = parse_input(serde_json::json!({
+                        "limit": limit,
+                        "page": page,
+                        "offset": offset,
+                        "hasNextPage": has_next_page,
+                    }));
+                    let case = format!("{torrents} torrents, {input:?}");
+                    let answer = search_with_runtime(&runtime, input, false).await.unwrap();
+                    let start = page.max(1) * limit - limit + offset;
+                    let left = torrents.saturating_sub(start);
+                    assert_eq!(answer.items.len(), left.min(limit) as usize, "{case}");
+                    let is_next = has_next_page && left > limit;
+                    assert_eq!(answer.has_next_page, Some(is_next), "{case}");
+                }
+            }
+        }
     }
 
     #[test]
