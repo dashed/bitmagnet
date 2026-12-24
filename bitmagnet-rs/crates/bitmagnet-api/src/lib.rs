@@ -8,6 +8,7 @@
 mod endpoint;
 mod failure;
 mod input;
+mod json;
 mod search;
 mod version;
 

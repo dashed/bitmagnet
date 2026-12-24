@@ -8,12 +8,10 @@ use bitmagnet_service::files::{
     FileFacetsRequest, FilePathTypeaheadRequest, FileRowSort, FileRowsResult, FileSearchRequest,
     Filters, SearchRuntime,
 };
-use bitmagnet_service::present::{
-    by_label, bytes_hex, episodes_label, magnet_uri, natural_cmp, rfc3339_micros,
-};
+use bitmagnet_service::present::{by_label, bytes_hex, episodes_label, magnet_uri, rfc3339_micros};
 use bitmagnet_service::query::{
-    AggregationGroup, AggregationItem, Aggregations, Criteria, FacetLogic, FacetRequest,
-    OrderDirection, SearchResult, SearchResultItem, TorrentContentFacet, TorrentContentOrder,
+    AggregationItem, Aggregations, Criteria, FacetLogic, FacetRequest, OrderDirection,
+    SearchResult, SearchResultItem, TorrentContentFacet, TorrentContentOrder,
     TorrentContentOrderField,
 };
 use bitmagnet_service::{PageSize, TorrentQuery};
@@ -1383,8 +1381,10 @@ mod tests {
     use bitmagnet_service::files::{
         FileFacet, FileFacetBucket, FileFacetsResult, PathGroup, SearchFeatures,
     };
-    use bitmagnet_service::present::query_escape;
-    use bitmagnet_service::query::TorrentSourceInfo as RuntimeTorrentSourceInfo;
+    use bitmagnet_service::present::{natural_cmp, query_escape};
+    use bitmagnet_service::query::{
+        AggregationGroup, TorrentSourceInfo as RuntimeTorrentSourceInfo,
+    };
     use bitmagnet_service::{Source, TorrentAnswer, TorrentSearch};
 
     use super::*;

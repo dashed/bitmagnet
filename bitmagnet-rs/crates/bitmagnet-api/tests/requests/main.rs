@@ -1,5 +1,7 @@
 //! Requests over HTTP, answered by a search that says what the test wants.
 
+mod outside;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,6 +17,7 @@ use bitmagnet_service::query::{
 use bitmagnet_service::{
     Error, Missing, Reason, Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch,
 };
+use outside::Schema;
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
@@ -163,26 +166,14 @@ async fn every_part_of_a_request_reaches_the_search() {
     );
 }
 
+/// What comes from the types of a request is in the next test. This is the rest.
 #[tokio::test]
 async fn a_request_that_makes_no_sense_is_refused_and_says_where() {
-    let many = |value: Value, times: usize| Value::Array(vec![value; times]);
     for (request, field) in [
-        (json!([]), None),
         (json!({ "querry": "a" }), Some("querry")),
-        (json!({ "query": "" }), Some("query")),
         (json!({ "query": " \t" }), Some("query")),
         (json!({ "query": "a\0b" }), Some("query")),
-        (json!({ "query": "é".repeat(501) }), Some("query")),
-        (json!({ "query": 5 }), Some("query")),
-        (json!({ "page": 0 }), Some("page")),
-        (json!({ "page": 10_001 }), Some("page")),
-        (json!({ "page": "1" }), Some("page")),
-        (json!({ "limit": 0 }), Some("limit")),
-        (json!({ "limit": 101 }), Some("limit")),
-        (json!({ "limit": -1 }), Some("limit")),
-        (json!({ "limit": 1.5 }), Some("limit")),
         (json!({ "order": {} }), Some("order")),
-        (json!({ "order": { "by": "info_hash" } }), Some("order.by")),
         (
             json!({ "order": { "by": "relevance", "descending": true } }),
             Some("order.by"),
@@ -197,10 +188,6 @@ async fn a_request_that_makes_no_sense_is_refused_and_says_where() {
             Some("filters.size"),
         ),
         (
-            json!({ "filters": { "size": { "min": 9_007_199_254_740_992_u64 } } }),
-            Some("filters.size.min"),
-        ),
-        (
             json!({ "filters": { "publishedAt": "soon" } }),
             Some("filters.publishedAt"),
         ),
@@ -209,20 +196,8 @@ async fn a_request_that_makes_no_sense_is_refused_and_says_where() {
             Some("filters.publishedAt"),
         ),
         (
-            json!({ "filters": { "language": [] } }),
-            Some("filters.language"),
-        ),
-        (
             json!({ "filters": { "language": ["en", "xx"] } }),
             Some("filters.language[1]"),
-        ),
-        (
-            json!({ "filters": { "language": many(json!("en"), 101) } }),
-            Some("filters.language"),
-        ),
-        (
-            json!({ "filters": { "language": [null] } }),
-            Some("filters.language[0]"),
         ),
         (
             json!({ "filters": { "contentType": ["null"] } }),
@@ -233,17 +208,53 @@ async fn a_request_that_makes_no_sense_is_refused_and_says_where() {
             Some("filters.releaseYear"),
         ),
         (json!({ "facets": ["genre", "genre"] }), Some("facets")),
-        (json!({ "facets": ["year"] }), Some("facets[0]")),
     ] {
-        let (router, torrents) = server(Some(from_postgresql));
-        let (status, _, answer) = search(router, request.to_string()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{request}: {answer}");
-        let error = &answer["error"];
-        assert_eq!(error["code"], "invalid_request");
-        assert_eq!(error["temporary"], false);
-        assert_eq!(error["field"].as_str(), field, "{request}: {error}");
-        assert!(torrents.queries.lock().unwrap().is_empty(), "{request}");
+        refused("/api/torrents/search", &request.to_string(), field).await;
     }
+}
+
+/// Every endpoint refuses `request`, and calls nothing.
+async fn refused(path: &str, request: &str, field: Option<&str>) {
+    let (router, torrents) = server(Some(from_postgresql));
+    let post = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+    let post = post.body(Body::from(request.to_owned())).unwrap();
+    let (status, _, answer) = send(router, post).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{request}: {answer}");
+    let error = &answer["error"];
+    assert_eq!(error["code"], "invalid_request");
+    assert_eq!(error["temporary"], false);
+    assert_eq!(error["field"].as_str(), field, "{request}: {error}");
+    assert!(torrents.queries.lock().unwrap().is_empty(), "{request}");
+}
+
+/// Whoever adds an endpoint gets this for nothing: it takes only what its description says.
+#[tokio::test]
+async fn nothing_outside_the_description_is_taken() {
+    let api = Api::new();
+    let description = api.description();
+    let mut tried = 0;
+    for (path, operations) in description["paths"].as_object().expect("paths") {
+        let body = "/post/requestBody/content/application~1json/schema";
+        let Some(schema) = operations.pointer(body) else {
+            continue;
+        };
+        let mut wrong = Vec::new();
+        outside::find(
+            &Schema::new(description, schema),
+            "",
+            &|value| value,
+            &mut wrong,
+        );
+        for (request, field) in wrong {
+            let field = (!field.is_empty()).then_some(field.as_str());
+            refused(path, &request.to_string(), field).await;
+            tried += 1;
+        }
+    }
+    assert!(tried > 100, "only {tried} requests");
+
+    let twice = r#"{ "limit": 5, "limit": 10 }"#;
+    refused("/api/torrents/search", twice, Some("limit")).await;
 }
 
 #[tokio::test]

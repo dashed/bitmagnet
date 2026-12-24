@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::failure::{Code, ErrorAnswer, Failure};
+use crate::json::Json;
 use crate::Server;
 
 /// Larger than any request that makes sense: three lists of a hundred names each, and a query.
@@ -84,14 +85,13 @@ impl<T: DeserializeOwned + JsonSchema + Send + 'static> Request for Body<T> {
             return Err(Failure::new(Code::NotJson, message));
         }
 
-        let mut json = serde_json::Deserializer::from_slice(body);
-        let request = serde_path_to_error::deserialize(&mut json).map_err(|error| {
+        let json: Json = serde_json::from_slice(body)
+            .map_err(|error| Failure::invalid(error.to_string(), None))?;
+        let request = serde_path_to_error::deserialize(json).map_err(|error| {
             let field = error.path().to_string();
             let field = (field != ".").then_some(field);
             Failure::invalid(error.into_inner().to_string(), field)
         })?;
-        json.end()
-            .map_err(|error| Failure::invalid(error.to_string(), None))?;
         Ok(Self(request))
     }
 

@@ -334,7 +334,7 @@ struct TorrentItem {
     content_type: Option<String>,
     seeders: Option<u32>,
     leechers: Option<u32>,
-    dht_seen_count: u32,
+    dht_seen_count: i32,
     dht_first_seen_at: Option<String>,
     dht_last_seen_at: Option<String>,
     /// `null` for a time that has no year of four digits.
