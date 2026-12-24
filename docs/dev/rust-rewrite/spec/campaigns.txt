@@ -295,8 +295,8 @@ model index_follow::driven_late                                           invari
 model user_changes::changes                                      ok
 model user_changes::every_change_gets_done                       ok
 model user_changes::driven                                       ok
-model user_changes::driven_as_before                             invariant State::one_content
-model user_changes::purge_skips                                  invariant State::one_content
+model user_changes::driven_as_before                             ok
+model user_changes::purge_skips                                  ok
 model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
 model user_changes::bug_a_crawler_asked_too_early                invariant State::a_deleted_torrent_stays_away
