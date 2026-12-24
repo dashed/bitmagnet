@@ -19,7 +19,7 @@ pub struct Profile {
 impl Profile {
     /// The built-in profile selected by empty, `api`, and `default` paths.
     #[must_use]
-    pub fn default_profile() -> Self {
+    pub(crate) fn default_profile() -> Self {
         Self {
             id: "default".to_owned(),
             title: "bitmagnet".to_owned(),
@@ -54,7 +54,7 @@ impl Profile {
 
     /// Builds the capabilities document advertised for this profile.
     #[must_use]
-    pub fn caps(&self) -> Caps {
+    pub(crate) fn caps(&self) -> Caps {
         caps(&self.title, self.max_limit, self.default_limit)
     }
 }
@@ -81,7 +81,7 @@ impl Config {
     /// Finds a profile by ID using the case-insensitive profile lookup used by
     /// the Go server.
     #[must_use]
-    pub fn get_profile(&self, name: &str) -> Option<&Profile> {
+    pub(crate) fn get_profile(&self, name: &str) -> Option<&Profile> {
         self.profiles
             .iter()
             .find(|profile| equal_fold(&profile.id, name))

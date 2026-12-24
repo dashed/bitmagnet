@@ -52,7 +52,8 @@ pub async fn search(
         if options.limit == Some(0) && !options.has_next_page {
             Ok(Vec::new())
         } else {
-            membership.fetch_with(reader, hydrate).await
+            let snapshot = reader.snapshot().await?;
+            membership.fetch_with(snapshot, hydrate).await
         }
     };
 

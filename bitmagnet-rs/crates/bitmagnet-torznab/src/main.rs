@@ -1,13 +1,14 @@
 //! Entry point for the PostgreSQL-backed Torznab HTTP adapter.
 
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::extract::Request;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::Router;
+use bitmagnet_common::go::parse_go_duration;
 use bitmagnet_common::metrics::{
     maybe_spawn_metrics_server, register_histogram, register_int_counter,
 };
@@ -35,6 +36,15 @@ struct Args {
         value_parser = parse_positive_i64
     )]
     expected_goose_version: i64,
+
+    /// How long a search may take, up to an hour. After it, the client gets an error.
+    #[arg(
+        long,
+        env = "SEARCH_TIME_LIMIT",
+        default_value = "20s",
+        value_parser = parse_time_limit
+    )]
+    search_time_limit: Duration,
 }
 
 /// Request metrics for the Rust Torznab adapter.
@@ -82,7 +92,11 @@ async fn main() -> anyhow::Result<()> {
     let _metrics_server = maybe_spawn_metrics_server().await?;
     let request_metrics = TorznabMetrics::register();
 
-    let app = pg_router(Config::default().merge_defaults(), pool);
+    let app = pg_router(
+        Config::default().merge_defaults(),
+        pool,
+        args.search_time_limit,
+    );
     let app = with_request_metrics(app, request_metrics);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -103,6 +117,16 @@ fn parse_positive_i64(value: &str) -> Result<i64, String> {
         return Err(format!("expected a positive integer, got {parsed}"));
     }
     Ok(parsed)
+}
+
+fn parse_time_limit(value: &str) -> Result<Duration, String> {
+    let limit = parse_go_duration(value)?;
+    if limit.is_zero() || limit > Duration::from_secs(3_600) {
+        return Err(format!(
+            "expected more than 0 and at most 1h, got {value:?}"
+        ));
+    }
+    Ok(limit)
 }
 
 fn with_request_metrics(app: Router, metrics: TorznabMetrics) -> Router {
@@ -132,11 +156,12 @@ mod tests {
     use clap::Parser;
     use tower::ServiceExt;
 
-    use super::{with_request_metrics, Args, TorznabMetrics};
+    use super::{parse_time_limit, with_request_metrics, Args, Duration, TorznabMetrics};
 
     struct ArgsEnvRestore {
         listen_addr: Option<OsString>,
         expected_goose_version: Option<OsString>,
+        search_time_limit: Option<OsString>,
     }
 
     impl ArgsEnvRestore {
@@ -146,7 +171,9 @@ mod tests {
                 expected_goose_version: std::env::var_os(
                     "BITMAGNET_TORZNAB_EXPECTED_GOOSE_VERSION",
                 ),
+                search_time_limit: std::env::var_os("SEARCH_TIME_LIMIT"),
             };
+            std::env::remove_var("SEARCH_TIME_LIMIT");
             std::env::remove_var("LISTEN_ADDR");
             std::env::remove_var("BITMAGNET_TORZNAB_EXPECTED_GOOSE_VERSION");
             restore
@@ -160,6 +187,7 @@ mod tests {
                 "BITMAGNET_TORZNAB_EXPECTED_GOOSE_VERSION",
                 self.expected_goose_version.take(),
             );
+            restore_env("SEARCH_TIME_LIMIT", self.search_time_limit.take());
         }
     }
 
@@ -194,6 +222,15 @@ mod tests {
         .expect("explicit Torznab arguments parse");
         assert_eq!(overridden.listen_addr, "127.0.0.1:43336");
         assert_eq!(overridden.expected_goose_version, 2_026_071_101);
+        assert_eq!(overridden.search_time_limit, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_search_always_has_a_time_limit() {
+        assert_eq!(parse_time_limit("20s"), Ok(Duration::from_secs(20)));
+        for none in ["0", "0s", "-1s", "1h1ns", "20", ""] {
+            assert!(parse_time_limit(none).is_err(), "{none:?}");
+        }
     }
 
     #[tokio::test]
