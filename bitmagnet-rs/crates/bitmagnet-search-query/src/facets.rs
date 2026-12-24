@@ -1054,12 +1054,15 @@ fn effective_logic(facet: &FacetRequest) -> FacetLogic {
     facet.logic.unwrap_or_else(|| default_logic(facet.facet))
 }
 
+/// What several values of a filter mean if the request does not say. Go decides it for each facet,
+/// so a new one has to choose here.
 const fn default_logic(facet: TorrentContentFacet) -> FacetLogic {
+    use TorrentContentFacet::*;
+
     match facet {
-        TorrentContentFacet::TorrentTag
-        | TorrentContentFacet::ContentGenre
-        | TorrentContentFacet::FileType => FacetLogic::And,
-        _ => FacetLogic::Or,
+        TorrentTag | ContentGenre => FacetLogic::And,
+        ContentType | TorrentSource | FileType | Language | ReleaseYear | VideoResolution
+        | VideoSource | Video3D | VideoCodec | VideoModifier => FacetLogic::Or,
     }
 }
 
@@ -1504,10 +1507,7 @@ mod tests {
         );
         assert_eq!(
             facet_criteria(&request(TorrentContentFacet::FileType, &["audio", "video"])).unwrap(),
-            Criteria::And(vec![
-                Criteria::TorrentFileTypeIn(vec![FileType::Audio]),
-                Criteria::TorrentFileTypeIn(vec![FileType::Video]),
-            ])
+            Criteria::TorrentFileTypeIn(vec![FileType::Audio, FileType::Video])
         );
         assert_eq!(
             facet_criteria(&request(TorrentContentFacet::Language, &["en", "fr"])).unwrap(),
@@ -1597,10 +1597,13 @@ mod tests {
         );
 
         let mut facet = request(TorrentContentFacet::FileType, &["audio", "video"]);
-        facet.logic = Some(FacetLogic::Or);
+        facet.logic = Some(FacetLogic::And);
         assert_eq!(
             facet_criteria(&facet).unwrap(),
-            Criteria::TorrentFileTypeIn(vec![FileType::Audio, FileType::Video])
+            Criteria::And(vec![
+                Criteria::TorrentFileTypeIn(vec![FileType::Audio]),
+                Criteria::TorrentFileTypeIn(vec![FileType::Video]),
+            ])
         );
     }
 

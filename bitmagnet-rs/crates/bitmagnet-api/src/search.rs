@@ -77,8 +77,8 @@ enum OrderBy {
     Name,
 }
 
-/// Several values of one filter mean "one of them", but a torrent has to have each tag, genre and
-/// file type. `null` is "unknown".
+/// Several values of one filter mean "one of them", but a torrent has to have each tag and each
+/// genre. `null` is "unknown".
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 #[schemars(rename = "TorrentFilters")]
