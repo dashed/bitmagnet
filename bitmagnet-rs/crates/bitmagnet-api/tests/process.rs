@@ -32,6 +32,7 @@ fn a_signal_ends_an_api_that_waits_for_its_database() {
     );
 
     api.terminate();
-    assert_eq!(api.exit_code(), Some(0), "nothing was lost");
+    // Nothing was lost.
+    api.ends_with(0);
     drop(TcpListener::bind(http).expect("nobody has its address any more"));
 }
