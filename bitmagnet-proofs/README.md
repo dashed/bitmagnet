@@ -3,11 +3,13 @@
 The theorems here are about the Rust code itself. [Charon and Aeneas](https://github.com/AeneasVerif/aeneas) turn
 a crate of `bitmagnet-rs` into Lean, and official Lean checks what is proven about the result. In
 [`bitmagnet-lean`](../bitmagnet-lean) it is different: there the definitions are written by hand, and tests
-compare them with the code.
+compare them with the code. `BatchPlan` uses one of those definitions as its specification.
 
-| Crate                    | Promise                                                                                      | Folder                                                    |
-| ------------------------ | -------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree)) |
+| Crate                    | Promise                                                                                      | Folder                                                                |
+| ------------------------ | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `bitmagnet-batch-plan`   | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                |
+| `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))             |
+| `bitmagnet-stage-ledger` | The books of a crawler stage show what became of each item and each result                   | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage)) |
 
 Each folder has the same files:
 
@@ -37,7 +39,13 @@ name and not translate.
    `bitmagnet-routing-tree`.
 2. `crates.txt` gets a line with the crate and a folder, and `lakefile.toml` a `lean_lib` for the folder.
 3. `./translate.sh` writes `Translated.lean`. If Aeneas can't translate something, write it more plainly in Rust.
-   Never edit the translation.
+   Never edit the translation. The script fails if a function of the crate is not in it. One public function that
+   Aeneas can't translate may be named in `crates.txt`, if all it does is call another one that is translated.
+   A translation counts only once Lean has compiled it: Aeneas can report success for code that Lean refuses.
+   It did so for `ended: self.ended || count < page_size` in a struct literal. A small function of its own for
+   the expression helped.
+   A function of the standard library also needs a theorem in Aeneas's library, or nothing can be proven about
+   its result.
 4. `Spec.lean`, `Proof/` and `Promises.lean` are written by hand. Each file is a Lean module: `module`,
    `public import`, `@[expose] public section`. A plain `import Aeneas` needs several times the memory.
 5. Each theorem of `Promises.lean` that is not `private` gets a line in `campaigns.txt`, under `[proofs]`.
@@ -59,6 +67,99 @@ name and not translate.
 - Everything around a translated crate: locks, tasks, sockets, the database, and the code that calls it.
 - Time and memory. Lean's model of Rust has no stack and no allocator.
 - Whether `Spec.lean` says the right thing. It is short, so that a person can read it.
+
+## The batch planner
+
+The specification is [`BatchPlan.lean`](../bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean) of `bitmagnet-lean`:
+what one page does to a chunk. `Spec.lean` adds the loops around it, which ask a database for one page after the
+other. The database is a function that may give any answer to any question.
+
+The translated functions do what these definitions do, for every input and without a panic: `new`,
+`wants_a_page`, `page` and `finish` each by itself, and `every_history` for the whole loop, from any state of a
+chunk. _B_ is the page size and _C_ the chunk size.
+
+| Promise                                                                                                         | Theorems                                                      |
+| --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| 1. A page is taken exactly if it has at most _B_ torrents and ascends from the chunk's last one.                | `page_is_taken_iff`                                           |
+| 2. A page that is taken becomes one plan with exactly its torrents, at priority 4 without the APIs and 10 else. | `page_becomes_one_plan`                                       |
+| 3. A chunk ends after at most max(1, _C_) pages, whatever the database answers, for sizes of 0 too.             | `chunk_ends`                                                  |
+| 4. No torrent is planned twice, and the next chunk starts right after the last one.                             | `chunk_ascends`, `next_chunk_starts_after_the_last_torrent`   |
+| 5. A chunk has at most _C + B − 1_ torrents, and its count is true.                                             | `chunk_is_bounded`, `chunk_counts_its_torrents`               |
+| 6. A selection that doesn't change goes through as a whole: the batch ends, each torrent once, in order.        | `batch_goes_through`, `a_database_can_answer_so`              |
+| 7. Hashes are compared by their first different byte, as numbers from 0 to 255.                                 | `the_first_different_byte_decides`, `each_hash_has_its_bytes` |
+
+1 and 6 are there so that a planner that refuses everything would not pass. 4 and 5 need both sizes above 0. The
+handler refuses a message with a size of 0.
+
+**Left out of the translation:** the derived `Debug` of the crate's types. No function that is translated calls
+it.
+
+**Bounds and assumptions:**
+
+- **The loops are written by hand**, `runChunk` and `runBatch` in `Proof/Run.lean`. In Rust they are in
+  `batch_handler.rs`, with the database between two pages, and in the queue. Only the functions of the crate are
+  translated.
+- **`BatchPlanner` is not translated.** It turns a plan into a job, with its JSON, and adds the job for the next
+  chunk. `tests/lean_batch_planner.rs` compares it with the definition, and `drive-batch-worker.sh` drives the
+  real worker.
+- **PostgreSQL orders `bytea` as in 7.** That is tested, not proven: `tests/batch_selection_pg.rs` gives the real
+  planner pages of the real function, with hashes that differ in each of the 20 places.
+- The assumptions about the table are in [`bitmagnet-lean`](../bitmagnet-lean/README.md#the-batch-planner): a
+  table that changes meanwhile, and a hash of zeros.
+
+### Planted bugs in the batch planner
+
+Each of these bugs was put into `src/lib.rs` of the crate, one at a time. The crate was translated again, and Lean
+checked the proofs against that translation. An unmodified copy went the same way, and all of it passes.
+
+A proof that stops doesn't say that a promise is false. So each copy also ran in two programs, which have the rules
+written out in Rust. One gives 20,000 random histories to a chunk and prints the first wrong answer. The other checks
+each promise by itself, 20,000 times. The numbers are those of the promises above.
+
+| Bug in the Rust code                                              | Proof that stops      | Promises that are false | First wrong answer                                 |
+| ----------------------------------------------------------------- | --------------------- | ----------------------- | -------------------------------------------------- |
+| A hash counts as above an equal one                               | `is_below_spec`       | 1, 4, 7                 | a page that doesn't ascend is taken                |
+| Bytes are compared as signed numbers                              | `is_below_spec`\*     | 1, 4, 6, 7              | a page in order is refused                         |
+| The last byte that differs decides                                | `is_below_spec`\*     | 1, 4, 6, 7              | a page in order is refused                         |
+| The last byte is not compared                                     | `is_below_spec`\*     | 1, 6, 7                 | a page in order is refused                         |
+| Each hash is compared with the cursor, not with the one before it | `ascend_spec`         | 1, 4                    | a page that doesn't ascend is taken                |
+| The first hash of a page is not checked                           | `ascend_spec`         | 1, 4                    | a page that doesn't ascend is taken                |
+| A page may have one torrent more than its size                    | `page_spec`\*         | 1, 5                    | a page that is too large is taken                  |
+| A full page is refused                                            | `page_spec`\*         | 1, 6                    | a page in order is refused                         |
+| With a page size of 0, every page with torrents is refused        | `page_spec`\*         | 1                       | a page in order is refused                         |
+| The next page starts after the first torrent of this one          | `page_spec`\*         | 2, 4, 6                 | the next page doesn't start after the last torrent |
+| A full page ends the batch                                        | `ends_after_spec`     | 2, 6                    | it ends too early                                  |
+| A page that is not full does not end the batch                    | `ends_after_spec`\*   | 2                       | the end is missed                                  |
+| An empty page does not end the batch                              | `page_spec`           | 2, 3, 6                 | the end is missed                                  |
+| A full page after the end starts the batch again                  | `ends_after_spec`\*   | 2                       | the end is missed                                  |
+| The count starts again at 0 after 2<sup>64</sup> torrents         | `add_spec`\*          | none found              | none                                               |
+| The count overflows after 2<sup>64</sup> torrents                 | `add_spec`\*          | none found              | none                                               |
+| A chunk counts its pages, not its torrents                        | `page_spec`\*         | 5                       | the count is wrong                                 |
+| A chunk that has reached its size asks for one page more          | `wants_a_page_spec`   | 3, 5, 6                 | it wants a page too many                           |
+| With a chunk size of 0 no page is asked for                       | `wants_a_page_spec`\* | none                    | it wants a page too few                            |
+| The two priorities are swapped                                    | `page_spec`\*         | 2                       | the priority                                       |
+| Every page with torrents is refused                               | `page_spec`\*         | 1, 6                    | a page in order is refused                         |
+| The plan of a page has no torrents                                | `page_spec`\*         | 2, 4, 5, 6              | the plan has other torrents                        |
+
+\* The proof stops at the changed code, but only because its next step doesn't fit there any more. Right code in
+another form would stop it too. This is so for 16 of the 22. For 14 of them the programs are the evidence, and not the
+stop. The other two are those near 2<sup>64</sup>.
+
+- **The histories can't find the two bugs near 2<sup>64</sup>**, because it takes that many torrents. There Lean
+  proves instead that `add_spec` is false for the planted code: the largest count and one more torrent refute it.
+  The same proof fails for the right code.
+- **`every_history`** has no number. It is false for each of the others but one, and with a chunk size of 0 it is the
+  only one that is false.
+- **The one exception shows why `page_becomes_one_plan` is needed.** A chunk that has ended asks for no page, so no
+  loop gets to "A full page after the end starts the batch again". Only promise 2 says what a
+  page does to such a chunk.
+- **More promises lose their proof than are false.** All of 1 to 6 rest on `page_spec`, which rests on the other
+  lemmas. Only a bug that stops `wants_a_page_spec` leaves the proofs of 1 and 2 alone.
+
+Three mistakes in the definition, with the right code, stop a proof too: it takes a hash that is equal to the last
+one (`ascend_spec`), it ends a chunk at a full page (`page_spec`), it wants a page too many (`wants_a_page_spec`).
+
+CI doesn't run any of this again.
 
 ## The routing tree
 
@@ -86,3 +187,71 @@ something that is missing.
 - At most `usize::MAX` calls after `new`. With more, a count could overflow, on paper.
 - `bitmagnet-dht` wraps the crate and converts its own type for an ID. That is not translated. Tests with the
   recorded answers of Go go through it.
+
+### Planted bugs
+
+Proofs that accept any code would be worth nothing. So each of these bugs was put into `src/lib.rs`, one at a
+time. The crate was translated again, and Lean checked all proofs against that translation. An unmodified copy
+went the same way, and all of it passes.
+
+A proof that breaks says where, and not which promise is false: another way to write the same function can
+break a proof too. So each crate also ran 20,000 random histories against `Spec.lean` written out in Rust. The
+unmodified copy gave no wrong answer. Of the others, the last column has the first one.
+
+| Bug in the Rust code                                             | Proof that stops, at the changed step | Promises without a proof      | First wrong answer                    |
+| ---------------------------------------------------------------- | ------------------------------------- | ----------------------------- | ------------------------------------- |
+| A drop leaves the cached count of a branch as it was             | `remove_spec`                         | drop                          | the count is wrong                    |
+| A branch whose last member is in the second child stays a branch | `remove_spec`                         | drop                          | the rule of admission                 |
+| A drop leaves the count of the bucket as it was                  | `drop_spec`                           | drop                          | an ID with room is refused            |
+| `put` doesn't look whether the ID is a member                    | `put_spec`                            | put                           | it is not called a member, or a panic |
+| The origin is not refused, and goes into the last bucket         | `put_spec`                            | put                           | the origin gets in                    |
+| A bucket takes one more than its capacity                        | `put_spec`                            | put                           | the rule of admission                 |
+| A refused ID still raises the count of its bucket                | `put_spec`                            | put                           | an ID with room is refused            |
+| `put` refuses every ID that is not a member                      | `put_spec`                            | put                           | an ID with room is refused            |
+| A leaf counts by its distance, and not by the rule of Go         | `leaf_closer_spec`                    | put                           | the rule of admission                 |
+| The comparison with a leaf starts one bit too late               | `closer_spec`                         | put                           | the rule of admission                 |
+| `contains` stays one level behind after the first branch         | `contains_spec`                       | put, `contains_is_membership` | a member is not found                 |
+| `closest` asks the second child for the whole limit              | `closest_spec`                        | `closest`                     | more than the limit                   |
+| `closest` starts with the branch away from the target            | `closest_spec`                        | `closest`                     | not the first ones                    |
+
+- **put** stands for `every_history`, `put_adds_or_changes_nothing`, `admission_rule`, `origin_never_gets_in` and
+  `gets_in_while_there_is_room`. All five rest on one lemma, `put_spec`, and fall together. Only the histories
+  say which of them is false.
+- **drop** stands for `every_history` and `drop_removes_exactly`. `count_is_true` keeps its proof even if a drop
+  leaves a wrong count: it speaks of a tree that stands for a set, and after such a drop nothing says any more
+  that the tree does.
+- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`.
+
+A call of the derived `Debug` in `put` tests no promise: Aeneas already refuses to translate it.
+
+Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
+room for one more than its capacity.
+
+CI doesn't run these again. For another crate do both, the proofs and the histories. If a planted bug makes a
+function disappear, Lean only complains about a missing name. Plant it in another way then.
+
+## The books of a crawler stage
+
+`Spec.lean` has each item that a stage took and each result that it found there by itself, with one fate at a
+time: in the batch that fills up, at work in a certain batch, worked, given up, dropped, and so on. The code has
+only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit and any calls, no
+call has panicked or overflowed, each has answered like the specification, and each of the 15 numbers is how many
+items or results have that fate. The other theorems are about books that are those of such a stage (`Shows`):
+
+| Promise                                                                  | Theorems                                                            |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| 1. No item and no result is lost or counted twice.                       | `no_item_is_lost`, `no_result_is_lost`                              |
+| 2. No more batches work than the limit, and one starts if there is room. | `the_limit_holds`, `starts_while_there_is_room`, `has_room_is_true` |
+| 3. After the end nothing starts, and in the end nothing is left.         | `nothing_starts_after_the_end`, `nothing_is_left`                   |
+
+**Left out of the translation:** the derived `Debug`, and `Ledger::new`. It is one line, which gives the number in
+its `NonZeroU64` to `with_limit`: the translator does not know that type. Nothing is proven about that line. The
+driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `crates.txt` names it, and
+`complete.py` fails if any other function is missing.
+
+**Bounds and assumptions:**
+
+- At most `u64::MAX` calls after `new`. A stage that takes a million items a second needs 584,000 years for that.
+- An entry goes back to the ledger that made it, and is not copied. Rust sees to the second: an `Entry` can't be
+  cloned or made elsewhere, and `end` takes it. In the crawler `Held` keeps an entry and its ledger together.
+- The crawler's loop, which calls all this, is not translated. `crawler_stages.spock` drives it.

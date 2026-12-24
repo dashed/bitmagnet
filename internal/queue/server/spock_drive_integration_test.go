@@ -25,6 +25,8 @@ import (
 
 const (
 	driveQueue = "process_torrent"
+	// How the models call a job that is done.
+	driveProcessed = "Processed"
 	// The default lag is LAG = 3 of these in queue_standby.spock.
 	driveTick = 5 * time.Minute
 	// MAX_RETRIES and HORIZON in queue_standby.spock.
@@ -450,7 +452,7 @@ func driveStatus(status model.QueueJobStatus) (name string, waiting bool, err er
 	case model.QueueJobStatusRetry:
 		return "Retry", true, nil
 	case model.QueueJobStatusProcessed:
-		return "Processed", false, nil
+		return driveProcessed, false, nil
 	case model.QueueJobStatusFailed:
 		return "Failed", false, nil
 	default:

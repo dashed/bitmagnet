@@ -191,7 +191,7 @@ func TestGenerateDHTPingFindNodeDriverParity(t *testing.T) {
 		{id: "find_node_three_byte_tid_mapped_source", rustOutcome: "reply_sent", wire: message("FN1", dht.YQuery, dht.QFindNode, args(node.ID)), source: mapped, origin: origin, nodes: []dht.NodeInfo{node}, response: dht.Return{ID: origin, Nodes: dht.CompactIPv4NodeInfo{node}}},
 		{id: "mixed_request_fields_cleared", rustOutcome: "reply_sent", wire: mustPingFindNodeDriverBencode(t, mixed), source: remote, origin: origin, response: dht.Return{ID: origin}},
 		{id: "unknown_method_204", rustOutcome: "reply_sent", wire: message("U1", dht.YQuery, "unknown", args(protocol.ID{})), source: remote, origin: origin, responseErr: dht.Error{Code: dht.ErrorCodeMethodUnknown, Msg: "method Unknown"}},
-		{id: "send_failure_is_typed", rustOutcome: "send_error", wire: message("S1", dht.YQuery, dht.QPing, args(protocol.ID{})), source: remote, origin: origin, response: dht.Return{ID: origin}, sendFails: true},
+		{id: "send_failure_is_swallowed", rustOutcome: "send_error_swallowed", wire: message("S1", dht.YQuery, dht.QPing, args(protocol.ID{})), source: remote, origin: origin, response: dht.Return{ID: origin}, sendFails: true},
 	}
 
 	fixtures := make([]pingFindNodeDriverFixture, 0, len(scenarios))

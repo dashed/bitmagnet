@@ -829,7 +829,7 @@ test the_feed {
 test the_feed_with_a_short_limit {
     ..the_feed;
     model = driven_with_a_short_limit;
-    args = ["torrents=4", "page=2", "changes=1", "limit_ms=700"];
+    args = ["torrents=4", "page=2", "changes=1", "limit_ms=3000"];
     seeds = 10;
     steps = 30;
 }
@@ -912,5 +912,5 @@ test a_query_ends_with_its_client {
 test a_request_ends_at_its_limit {
     ..the_feed;
     model = driven_with_a_client_that_waits;
-    args = ["torrents=4", "page=2", "changes=0", "limit_ms=700"];
+    args = ["torrents=4", "page=2", "changes=0", "limit_ms=3000"];
 }

@@ -4,6 +4,7 @@ members = [
     "crates/bitmagnet-proto",
     "crates/bitmagnet-resolver",
     "crates/bitmagnet-common",
+    "crates/bitmagnet-program",
     "crates/bitmagnet-model",
     "crates/bitmagnet-db",
     "crates/bitmagnet-search",
@@ -18,6 +19,7 @@ members = [
     "crates/bitmagnet-service",
     "crates/bitmagnet-api",
     "crates/bitmagnet-graphql",
+    "crates/bitmagnet-batch-plan",
     "crates/bitmagnet-queue",
     "crates/bitmagnet-release",
     # Property tests against the running Go code; see its lib.rs.
@@ -187,6 +189,14 @@ fastrand = "2.4.1"
 [workspace.lints.rust]
 rust_2018_idioms = "warn"
 unreachable_pub = "warn"
+# `cargo kani` sets `kani`, for the proofs in `proofs.rs` of a crate.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
 all = "warn"
+
+# What the proofs use of `cargo kani` beyond its stable part. It reads this from the folder that it is
+# started in, so start it here.
+[workspace.metadata.kani.unstable]
+loop-contracts = true
+stubbing = true

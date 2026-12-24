@@ -353,7 +353,8 @@ async fn real_pg_torrent_reprocess_queues_a_torrent_that_changed_meanwhile() {
         .expect("lock torrent_hints");
     let change = async {
         let waits = "SELECT EXISTS (SELECT FROM pg_locks \
-                     WHERE relation = 'torrent_hints'::regclass AND NOT granted)";
+                     WHERE relation = 'torrent_hints'::regclass AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))";
         while !sqlx::query_scalar::<_, bool>(waits)
             .fetch_one(&admin_pool)
             .await

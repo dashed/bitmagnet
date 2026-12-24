@@ -1,0 +1,494 @@
+// How the maintenance of the DHT crawler ends, and what it says about it.
+//
+// Code: DhtCrawlerMaintenanceSupervisor in bitmagnet-dht. It has nine children that share queues. One
+// that ends closes its end of them. A sibling that sees this ends too, whether it has heard of a stop
+// or not. So the result of a child does not say why it ended, and the exit code of the program hangs on
+// that: a stop from outside is a good end, and a child that ended by itself is not.
+//
+// A step is something that happens to the supervisor or to a child. The supervisor then does at once
+// all that it can.
+
+type Child =
+    | Scheduler
+    | Ping
+    | FindNode
+    | SampleInfoHashesWorker
+    | OldestFind
+    | OldestPing
+    | BootstrapPing
+    | SampleInfoHashesProducer
+    // Shares no queue. It fails if the system gives it no random number.
+    | Target
+
+const CHILDREN: Set<Child>;
+
+type Flaw =
+// What it did until now.
+    | TakesAClosedQueueForAnOwnEnd
+    | IsCleanAfterEverySignal
+    | LooksAfterItHasTold
+    | LooksAtOneChildOnly
+    | HidesAFailedTarget
+    | HidesAPanic
+    | LeavesTheSiblings
+    | EndsBeforeItsChildren
+    | BeginsAfterAStop
+
+const FLAWS: Set<Flaw>;
+
+type End =
+    | HeardTheStop
+    | QueueClosed
+    | Failed
+    | Panicked
+
+type Over =
+    | Panics
+    // `first` is the child that made it stop, or nobody if the stop came from outside.
+    | Says { first: Option<Child>, early: Set<Child>, clean: Bool }
+
+struct State {
+    begun: Bool,
+    // It has said that all its children run.
+    ready: Bool,
+    // The stop from outside.
+    asked: Bool,
+    // It has told its children to stop.
+    told: Bool,
+    ended: Map<Child, Option<End>>,
+    // Who ended before it told anybody, which is only for the rules, and who it takes for that.
+    by_itself: Set<Child>,
+    early: Set<Child>,
+    first: Option<Child>,
+    over: Option<Over>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            begun: false,
+            ready: false,
+            asked: false,
+            told: false,
+            ended: {c -> None for c in CHILDREN},
+            by_itself: {},
+            early: {},
+            first: None,
+            over: None,
+        }
+    }
+
+    fn runs(self, c: Child) -> Bool {
+        self.begun && self.over == None && self.ended[c] == None
+    }
+
+    // ---- What the supervisor does
+
+    fn tell(self, first: Option<Child>) -> State {
+        Self {
+            ..self,
+            told: true,
+            first: first,
+        }.look()
+    }
+
+    // Is everybody back?
+    fn look(self) -> State {
+        let is_last = if EndsBeforeItsChildren in FLAWS {
+            exists c in CHILDREN {
+                self.ended[c] != None
+            }
+        } else {
+            all c in CHILDREN {
+                self.ended[c] != None
+            }
+        };
+        if self.told && self.over == None && is_last {
+            Self {
+                ..self,
+                over: Some(self.result()),
+            }
+        } else {
+            self
+        }
+    }
+
+    fn result(self) -> Over {
+        let panics = exists c in CHILDREN {
+            self.ended[c] == Some(Panicked)
+        };
+        let target_failed = exists c in CHILDREN {
+            self.ended[c] == Some(Failed)
+        };
+        let is_good = if TakesAClosedQueueForAnOwnEnd in FLAWS {
+            all c in CHILDREN {
+                self.ended[c] == Some(HeardTheStop)
+            }
+        } else if IsCleanAfterEverySignal in FLAWS {
+            true
+        } else {
+            self.early == {} && (!target_failed || HidesAFailedTarget in FLAWS)
+        };
+        if panics && !(HidesAPanic in FLAWS) {
+            Panics
+        } else {
+            Says { first: self.first, early: self.early, clean: self.first == None && is_good }
+        }
+    }
+
+    // These have ended, and it has told nobody yet. `first` is the one that it sees first, or nobody if
+    // it sees a stop from outside before.
+    fn end_by_themselves(self, who: Set<Child>, panics: Bool, first: Option<Child>) -> State {
+        let seen = if LooksAtOneChildOnly in FLAWS {
+            {c for c in who if first == Some(c)}
+        } else {
+            who
+        };
+        let s = Self {
+            ..self,
+            ended:
+                {
+                    c -> if c in who {
+                        Some(if panics { Panicked } else { self.own_end(c) })
+                    } else {
+                        self.ended[c]
+                    } for c in CHILDREN
+                },
+            by_itself: self.by_itself | who,
+            early: self.early | seen,
+        };
+        if LeavesTheSiblings in FLAWS && first != None { s } else { s.tell(first) }
+    }
+
+    fn own_end(self, c: Child) -> End {
+        if c == Target { Failed } else { QueueClosed }
+    }
+
+    // ---- What happens to it
+
+    action begin(self) -> State {
+        require !self.begun && self.over == None;
+        if self.asked && !(BeginsAfterAStop in FLAWS) {
+            // No child runs at all.
+            Self {
+                ..self,
+                over: Some(Says { first: None, early: {}, clean: true }),
+            }
+        } else {
+            Self {
+                ..self,
+                begun: true,
+                ready: true,
+            }
+        }
+    }
+
+    // The stop comes when the children exist, and none of them has run yet.
+    action begin_as_the_stop_comes(self) -> State {
+        require !self.begun && !self.asked;
+        Self {
+            ..self,
+            begun: true,
+            asked: true,
+        }.tell(None)
+    }
+
+    action stop_is_asked(self) -> State {
+        require !self.asked && self.over == None;
+        let s = Self {
+            ..self,
+            asked: true,
+        };
+        if s.begun && !s.told { s.tell(None) } else { s }
+    }
+
+    action child_hears_the_stop(self, c: Child) -> State {
+        require c in CHILDREN && self.told && self.runs(c);
+        let is_first = all d in CHILDREN {
+            self.ended[d] == None
+        };
+        Self {
+            ..self,
+            ended: self.ended.update(c, Some(HeardTheStop)),
+            early: self.early | if LooksAfterItHasTold in FLAWS && is_first { {c} } else { {} },
+        }.look()
+    }
+
+    // It has not heard the stop yet. But a sibling has, and is gone.
+    action child_finds_a_queue_closed(self, c: Child) -> State {
+        require c in CHILDREN - {Target} && self.told && self.runs(c);
+        require exists d in CHILDREN - {Target} {
+            self.ended[d] != None
+        };
+        Self {
+            ..self,
+            ended: self.ended.update(c, Some(QueueClosed)),
+        }.look()
+    }
+
+    action child_ends_by_itself(self, c: Child) -> State {
+        require c in CHILDREN && !self.told && self.runs(c);
+        self.end_by_themselves({c}, false, Some(c))
+    }
+
+    // Before the supervisor looks again, there is a stop from outside too, which goes first. The child
+    // may have taken a sibling with it.
+    action children_end_as_the_stop_comes(self, c: Child, d: Child) -> State {
+        require c in CHILDREN && d in CHILDREN - {Target};
+        require !self.told && !self.asked && self.runs(c) && self.runs(d);
+        Self {
+            ..self,
+            asked: true,
+        }.end_by_themselves({c, d}, false, None)
+    }
+
+    action child_panics_as_the_stop_comes(self, c: Child) -> State {
+        require c in CHILDREN && !self.told && !self.asked && self.runs(c);
+        Self {
+            ..self,
+            asked: true,
+        }.end_by_themselves({c}, true, None)
+    }
+
+    // It has been told, and fails before it hears it.
+    action target_fails_in_the_stop(self) -> State {
+        require Target in CHILDREN && self.told && self.runs(Target);
+        Self {
+            ..self,
+            ended: self.ended.update(Target, Some(Failed)),
+        }.look()
+    }
+
+    action child_panics(self, c: Child) -> State {
+        require c in CHILDREN && self.runs(c);
+        if self.told {
+            Self {
+                ..self,
+                ended: self.ended.update(c, Some(Panicked)),
+            }.look()
+        } else {
+            self.end_by_themselves({c}, true, Some(c))
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.begin(),
+            self.begin_as_the_stop_comes(),
+            self.stop_is_asked(),
+            any c in CHILDREN {
+                self.child_hears_the_stop(c),
+                self.child_finds_a_queue_closed(c),
+                self.child_ends_by_itself(c),
+                self.child_panics(c),
+                self.child_panics_as_the_stop_comes(c),
+                any d in CHILDREN {
+                    self.children_end_as_the_stop_comes(c, d)
+                },
+            },
+            self.target_fails_in_the_stop(),
+        }
+    }
+
+    // For the model that is only there for the tests on the real supervisor. `spock check` then takes
+    // all states for one and stops, but a test doesn't.
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
+    // ---- Rules
+
+    fn has_an_end(self, how: End) -> Bool {
+        exists c in CHILDREN {
+            self.ended[c] == Some(how)
+        }
+    }
+
+    // Whoever hears it first, and whatever the others see of that.
+    fn a_stop_from_outside_is_a_good_end(self) -> Bool {
+        match self.over {
+            Some(Says { first: _, early: _, clean }) => self.by_itself == {}
+            && !self.has_an_end(Failed)
+            ==> clean,
+            _ => true,
+        }
+    }
+
+    // Also if a stop came right after it.
+    fn a_good_end_is_true(self) -> Bool {
+        match self.over {
+            Some(Says { first: _, early: _, clean }) => clean
+            ==> self.by_itself == {} && !self.has_an_end(Failed),
+            _ => true,
+        }
+    }
+
+    fn it_names_who_ended_by_itself(self) -> Bool {
+        match self.over {
+            Some(Says { first, early, clean: _ }) => early == self.by_itself
+            && match first {
+                Some(c) => c in early,
+                None => self.asked,
+            },
+            _ => true,
+        }
+    }
+
+    fn a_panic_is_passed_on(self) -> Bool {
+        self.over != None ==> (self.over == Some(Panics)) == self.has_an_end(Panicked)
+    }
+
+    fn nobody_is_left(self) -> Bool {
+        self.over != None
+        && self.begun
+        ==> all c in CHILDREN {
+            self.ended[c] != None
+        }
+    }
+
+    fn the_siblings_of_an_ended_child_are_told(self) -> Bool {
+        (
+            exists c in CHILDREN {
+                self.ended[c] != None
+            }
+        )
+        ==> self.told
+    }
+
+    fn nobody_begins_after_a_stop(self) -> Bool {
+        self.asked && self.begun ==> self.told
+    }
+}
+
+model maintenance {
+    const CHILDREN = {Scheduler, Ping, FindNode, Target};
+    const FLAWS = {};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::a_stop_from_outside_is_a_good_end,
+        State::a_good_end_is_true,
+        State::it_names_who_ended_by_itself,
+        State::a_panic_is_passed_on,
+        State::nobody_is_left,
+        State::the_siblings_of_an_ended_child_are_told,
+        State::nobody_begins_after_a_stop,
+    ];
+    deadlock = false;
+}
+
+// ---- What it did until now
+
+model bug_takes_a_closed_queue_for_an_own_end {
+    ..maintenance;
+    const FLAWS = {TakesAClosedQueueForAnOwnEnd};
+    expect = invariant(State::a_stop_from_outside_is_a_good_end);
+}
+
+// ---- Other supervisors that are wrong, each in one way
+
+model bug_is_clean_after_every_signal {
+    ..maintenance;
+    const FLAWS = {IsCleanAfterEverySignal};
+    expect = invariant(State::a_good_end_is_true);
+}
+
+model bug_looks_after_it_has_told {
+    ..maintenance;
+    const FLAWS = {LooksAfterItHasTold};
+    expect = invariant(State::a_stop_from_outside_is_a_good_end);
+}
+
+model bug_looks_at_one_child_only {
+    ..maintenance;
+    const FLAWS = {LooksAtOneChildOnly};
+    expect = invariant(State::a_good_end_is_true);
+}
+
+model bug_hides_a_failed_target {
+    ..maintenance;
+    const FLAWS = {HidesAFailedTarget};
+    expect = invariant(State::a_good_end_is_true);
+}
+
+model bug_hides_a_panic {
+    ..maintenance;
+    const FLAWS = {HidesAPanic};
+    expect = invariant(State::a_panic_is_passed_on);
+}
+
+model bug_leaves_the_siblings {
+    ..maintenance;
+    const FLAWS = {LeavesTheSiblings};
+    expect = invariant(State::the_siblings_of_an_ended_child_are_told);
+}
+
+model bug_ends_before_its_children {
+    ..maintenance;
+    const FLAWS = {EndsBeforeItsChildren};
+    expect = invariant(State::nobody_is_left);
+}
+
+model bug_begins_after_a_stop {
+    ..maintenance;
+    const FLAWS = {BeginsAfterAStop};
+    expect = invariant(State::nobody_begins_after_a_stop);
+}
+
+// ---- The real supervisor
+
+// With all of its children. `spock check` stops at the first state.
+model driven {
+    ..maintenance;
+    const CHILDREN = {
+        Scheduler,
+        Ping,
+        FindNode,
+        SampleInfoHashesWorker,
+        OldestFind,
+        OldestPing,
+        BootstrapPing,
+        SampleInfoHashesProducer,
+        Target,
+    };
+    view = State::is_only_for_tests;
+}
+
+test maintenance_stop {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-maintenance-stop.sh";
+    seeds = 300;
+    steps = 25;
+    strategy = random;
+    disabled_every = 8;
+}
+
+test maintenance_stop_to_every_corner {
+    ..maintenance_stop;
+    strategy = coverage;
+    seeds = 50;
+}
+
+// What it did until now, from the outside:
+test bug_maintenance_stop_takes_a_closed_queue_for_an_own_end {
+    ..maintenance_stop;
+    args = ["bug=takes-a-closed-queue-for-an-own-end"];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_maintenance_stop_is_clean_after_every_signal {
+    ..maintenance_stop;
+    args = ["bug=is-clean-after-every-signal"];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_maintenance_stop_refuses_everything {
+    ..maintenance_stop;
+    args = ["bug=refuses-everything"];
+    shrink = false;
+    expect = refused_enabled;
+}
