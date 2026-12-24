@@ -160,8 +160,8 @@ def images_to_build(images):
 
 
 # What the jobs for Go do not read. A `*` stands for slashes, too.
-NO_GO = ["bitmagnet-rs/*", "bitmagnet-lean/*", "docs/*", ".github/workflows/*", "AGENTS.md",
-         "CLAUDE.md", "FORK_WORKFLOW.md", "README.md"]
+NO_GO = ["bitmagnet-rs/*", "bitmagnet-lean/*", "bitmagnet-proofs/*", "docs/*",
+         ".github/workflows/*", "AGENTS.md", "CLAUDE.md", "FORK_WORKFLOW.md", "README.md"]
 # What they do read there.
 GO_ALL_THE_SAME = [
     "bitmagnet-rs/proto/*",  # `generated` makes Go code from it.
@@ -169,8 +169,8 @@ GO_ALL_THE_SAME = [
     "bitmagnet-rs/fixtures/dht_runtime_lifecycle.json",  # tools/parity tests it.
 ]
 # JavaScript and Ruby stand in none of these. CodeQL looks for JavaScript in workflows, too.
-NO_SCRIPTS = ["bitmagnet-rs/*", "bitmagnet-lean/*", "docs/*", "internal/*", "cmd/*", "tools/*",
-              "migrations/*", "testdata/*", "go.mod", "go.sum", "*.go", "*.md"]
+NO_SCRIPTS = ["bitmagnet-rs/*", "bitmagnet-lean/*", "bitmagnet-proofs/*", "docs/*", "internal/*",
+              "cmd/*", "tools/*", "migrations/*", "testdata/*", "go.mod", "go.sum", "*.go", "*.md"]
 GO = NO_GO, GO_ALL_THE_SAME
 # For each workflow its jobs, with the paths that a job does not read, and exceptions from these.
 # `lint` is not here, because Prettier reads everything.
@@ -251,7 +251,8 @@ SCRIPTS = ["javascript-typescript", "ruby"]
 # Changed files, and what runs then of checks.yml and of codeql.yml.
 PATHS = [
     (["bitmagnet-rs/crates/bitmagnet-queue/src/lib.rs", "bitmagnet-rs/Cargo.lock"], [], []),
-    (["docs/dev/rust-rewrite/spec/batch_queue.spock", "bitmagnet-lean/lakefile.toml"], [], []),
+    (["docs/dev/rust-rewrite/spec/batch_queue.spock", "bitmagnet-lean/lakefile.toml",
+      "bitmagnet-proofs/tools.sh"], [], []),
     (["README.md"], [], []),
     (["internal/importer/importer.go"], GO_JOBS, ["go"]),
     (["bitmagnet-rs/README.md", "go.sum"], GO_JOBS, ["go"]),
