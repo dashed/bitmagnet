@@ -483,13 +483,13 @@ What the manifest names is complete and on disk, whenever the power fails.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-parquet/src/publish.rs`, `bitmagnet-rs/crates/bitmagnet-common/src/on_disk.rs`
 - **Programs:** `bitmagnet-parquet`
-- **Choke points:** `Synced::sync\(` only in `bitmagnet-parquet/src/publish.rs`; `on_disk::replace_link\(` only in `bitmagnet-parquet/src/publish.rs`; `on_disk::replace\(` only in `bitmagnet-parquet/src/publish.rs`, `bitmagnet-search/src/pathsearch/watermark.rs`
+- **Choke points:** `fs::rename\(` only in `bitmagnet-common/src/on_disk.rs`, `bitmagnet-parquet/src/export.rs`, `bitmagnet-search/src/pathsearch/prefix.rs`; `Synced::sync\(` only in `bitmagnet-parquet/src/publish.rs`; `on_disk::replace_link\(` only in `bitmagnet-parquet/src/publish.rs`; `on_disk::replace\(` only in `bitmagnet-parquet/src/publish.rs`, `bitmagnet-search/src/pathsearch/watermark.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4.
 - **Specification:** `docs/dev/rust-rewrite/spec/parquet_publish.spock`
 - **Evidence:** `model parquet_publish::*`, `driver parquet_publish::*`, `generated parquet_publish_histories`, `generated parquet_versions`, `test publish_pg::*`
 - **Controls:** in the same campaigns
-- **Bounds:** The disk keeps what it says it has synced, and renames reach it one directory after another. A small merge takes the place of DuckDB's.
+- **Bounds:** The disk keeps what it says it has synced, and renames reach it one directory after another. A small merge takes the place of DuckDB's. CI runs clippy without the feature `duckdb-sort`, so in the code of that feature only the searches in the text apply, and `export.rs` may rename a file in a draft.
 - **Missing:** Damage between the first and the last bytes of a file is not noticed.
 - **Architecture:** None.
 - **Way to L4:** None beyond this.
