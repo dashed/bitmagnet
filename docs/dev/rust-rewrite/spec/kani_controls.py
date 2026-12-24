@@ -336,8 +336,13 @@ def main():
                 print(f"{crate}: {bug}, refused by {harness}")
         return 0
     first, step = map(int, part.split("/"))
-    wrong = [one for (name, *rest), controls in CONTROLS.items() if crate in ("", name)
-             for one in run(name, *rest, controls[first - 1::step])]
+    # Each job gets as many as the others, from all files of the crate together.
+    mine = [(place, control) for place, controls in CONTROLS.items() if crate in ("", place[0])
+            for control in controls][first - 1::step]
+    if not mine:
+        sys.exit("no bug is planted in this part")
+    wrong = [one for place in CONTROLS if (here := [control for at, control in mine if at == place])
+             for one in run(*place, here)]
     print(*(["", "Not as predicted:", *wrong] if wrong else
             ["Each was refused, for the reason that was predicted."]), sep="\n")
     return 1 if wrong else 0

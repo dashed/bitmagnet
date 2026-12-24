@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -798,6 +799,25 @@ class KaniControls(unittest.TestCase):
                 with self.subTest(bug):
                     self.assertNotEqual(kani_controls.planted(code, edits), code)
                     self.assertIn(f"harness {crate.replace('-', '_')}::{module}::{harness}", lines)
+
+    def test_the_jobs_plant_each_once(self):
+        planted = []
+
+        def run(crate, _, module, controls):
+            self.assertTrue(controls)
+            planted.extend((crate, module, bug) for bug, *_ in controls)
+            return []
+
+        jobs = [job for file in campaigns.WORKFLOWS.glob("*.yml")
+                for job in re.findall(r"- kani_controls\.py ([a-z-]+) (\d+/\d+)$", file.read_text(), re.M)]
+        with mock.patch.object(kani_controls, "run", run), contextlib.redirect_stdout(io.StringIO()):
+            for job in jobs:
+                with mock.patch.object(sys, "argv", ["kani_controls.py", *job]):
+                    self.assertEqual(kani_controls.main(), 0)
+            self.assertCountEqual(planted, [(crate, module, bug) for (crate, _, module), controls
+                                            in kani_controls.CONTROLS.items() for bug, *_ in controls])
+            with mock.patch.object(sys, "argv", ["kani_controls.py", "bitmagnet-queue", "99/99"]):
+                self.assertRaises(SystemExit, kani_controls.main)
 
 
 class TestBinaries(unittest.TestCase):
