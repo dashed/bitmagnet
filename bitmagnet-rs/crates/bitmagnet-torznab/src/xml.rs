@@ -44,6 +44,7 @@ enum AttributeValue<'a> {
     Text(&'a str),
     I32(i32),
     U32(u32),
+    U64(u64),
 }
 
 type Attribute<'a> = (&'a str, AttributeValue<'a>);
@@ -133,6 +134,7 @@ impl XmlWriter {
                 AttributeValue::Text(value) => push_escaped_xml(&mut self.output, value),
                 AttributeValue::I32(value) => write!(self.output, "{value}")?,
                 AttributeValue::U32(value) => write!(self.output, "{value}")?,
+                AttributeValue::U64(value) => write!(self.output, "{value}")?,
             }
             self.output.push('"');
         }
@@ -276,7 +278,7 @@ fn render_channel(writer: &mut XmlWriter, channel: &Channel) -> fmt::Result {
     let mut response_attributes = Vec::with_capacity(3);
     response_attributes.push(("xmlns", AttributeValue::Text(NEWZNAB_NAMESPACE)));
     if channel.response.offset != 0 {
-        response_attributes.push(("offset", AttributeValue::U32(channel.response.offset)));
+        response_attributes.push(("offset", AttributeValue::U64(channel.response.offset)));
     }
     if channel.response.total != 0 {
         response_attributes.push(("total", AttributeValue::U32(channel.response.total)));

@@ -46,7 +46,7 @@ Exact keys — **no aliases**. Unknown params are ignored.
 | `season` | `ParamSeason` | int via `Atoi`; **only parsed when non-empty AND `Atoi` succeeds**; episode is only read *inside* a valid season block (`handler.go:70`) |
 | `ep` | `ParamEpisode` | int via `Atoi`; note the key is **`ep`**, not `episode` |
 | `limit` | `ParamLimit` | int via `Atoi`; set only when `err==nil && v>0` (`handler.go:85`) |
-| `offset` | `ParamOffset` | int via `Atoi`; set whenever `Atoi` succeeds (incl. 0/negative→uint wrap — mirror Go's `uint(intOffset)` cast) (`handler.go:91`) |
+| `offset` | `ParamOffset` | int via `Atoi`; set whenever `Atoi` succeeds (`handler.go:91`). A negative one finds the first page, and the feed repeats it as Go's `uint(intOffset)`: `-1` is `18446744073709551615` |
 
 Season/episode coupling: `episode` is captured only if `season` parsed OK first.
 A bare `ep=` with no `season=` is dropped.

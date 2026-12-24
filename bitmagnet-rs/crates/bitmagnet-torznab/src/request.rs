@@ -46,7 +46,7 @@ pub(crate) struct TorznabRequest {
     pub(crate) season: Option<i32>,
     pub(crate) episode: Option<i32>,
     pub(crate) limit: Option<u32>,
-    pub(crate) offset: Option<u32>,
+    pub(crate) offset: Option<u64>,
 }
 
 /// Parses decoded query-string pairs using the same first-value and validity
@@ -108,11 +108,10 @@ where
         // Any positive Go `int` above Rust's u32 search-limit domain will be
         // clamped by the profile, so saturating here preserves that outcome.
         .map(|value| u32::try_from(value).unwrap_or(u32::MAX));
-    // Go parses an `int` and casts it to an unsigned value. Parsing through
-    // i64 and using `as u32` intentionally preserves negative wrap behavior.
+    // Go casts it, and a negative one becomes a very large one, which the feed repeats.
     let offset = offset
         .and_then(|value| value.parse::<i64>().ok())
-        .map(|value| value as u32);
+        .map(|value| value as u64);
 
     TorznabRequest {
         type_: type_value.unwrap_or_default(),
@@ -193,10 +192,19 @@ mod tests {
             request,
             TorznabRequest {
                 query: "first".to_owned(),
-                offset: Some(u32::MAX),
+                offset: Some(u64::MAX),
                 ..TorznabRequest::default()
             }
         );
+    }
+
+    #[test]
+    fn an_offset_keeps_its_64_bits() {
+        let offset = |value| parse([("offset", value)]).offset;
+        assert_eq!(offset("4294967297"), Some(4_294_967_297));
+        assert_eq!(offset("-1"), Some(u64::MAX));
+        // Beyond 64 bits it is no number in Go either.
+        assert_eq!(offset("9223372036854775808"), None);
     }
 
     #[test]
