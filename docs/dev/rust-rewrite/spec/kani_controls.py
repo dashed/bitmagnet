@@ -124,7 +124,7 @@ CONTROLS = {
          "bytes[number * 20 + place] == ",
          ("        .map(Id20::from_slice)\n", "        .rev()\n        .map(Id20::from_slice)\n")),
         ("a node of IPv4 is written into a list of IPv6",
-         "a_list_with_a_node_of_the_other_family_is_an_error", "written.is_err() == ",
+         "a_node_of_ipv4_in_a_list_of_ipv6_is_an_error", "a node of the other family is written",
          ("node.addr.ip.is_ipv6() != ipv6", "node.addr.ip.is_ipv6() && !ipv6")),
         ("a list of nodes is written from its end", "up_to_8_ipv4_nodes_are_written_as_specified",
          "written[number * width + place] == ", ("for node in nodes {", "for node in nodes.iter().rev() {")),
