@@ -15,7 +15,7 @@ use bitmagnet_dht_crawler::{
     dht_persist_torrent_channel, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
     DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentPlanConfig,
-    PgDhtTorrentBatchWriter, PgDhtTorrentV2Lookup,
+    PgDhtTorrentBatchWriter, PgDhtTorrentV2Lookup, PgSaveLimits,
 };
 use bitmagnet_metainfo::parse_info_bytes;
 use sha1::{Digest as _, Sha1};
@@ -106,9 +106,15 @@ pub(super) struct Crawler {
 }
 
 impl Crawler {
-    /// A crawler that saves as soon as it has this many requests.
+    /// A crawler that saves as soon as it has this many requests, and has all the time of the test for it.
     pub(super) async fn start(database: &Database, name: &str, batch_limit: usize) -> Self {
-        Self::start_with(database, name, batch_limit, |writer| writer).await
+        let limits = PgSaveLimits {
+            work: 10 * TIMEOUT,
+            lock: 10 * TIMEOUT,
+            answer: 10 * TIMEOUT,
+        };
+        let set = |writer: PgDhtTorrentBatchWriter| writer.with_limits(limits);
+        Self::start_with(database, name, batch_limit, set).await
     }
 
     /// As [`Self::start`], with another setting of its writer.

@@ -475,7 +475,9 @@ impl Drive {
             self.is_left("faults")
         };
         let is_refused = fault.cause == "IsRefused" && (fault.sticks || self.is_stuck);
-        is_left && !is_refused && !self.is_open(batch)
+        // Where 100 torrents stand for one, the crawler halves those, and the model doesn't know that.
+        let is_a_cause = self.settings.size == 1 || fault.cause == "IsBusy";
+        is_a_cause && is_left && !is_refused && !self.is_open(batch)
     }
 
     async fn save(
@@ -809,7 +811,8 @@ impl Driven {
         } else if new.halved > 0 {
             ensure!(new.halved == 1 && batch.len() == 2, "{new:?} for {batch:?}");
             self.failed = Failed::default();
-            self.later = next.split_off(next.last().expect("two").as_str());
+            let second = next.last().expect("two").clone();
+            self.later = next.split_off(&second);
         } else if new.busy == 0 {
             self.failed.times += 1;
         }
