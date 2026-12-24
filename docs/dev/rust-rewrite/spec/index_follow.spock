@@ -9,6 +9,10 @@
 // the torrents that a page names in batches: it reads what PostgreSQL holds for them now, and
 // commits that to the index. When no page is left, it moves the watermark to the end of the
 // window.
+//
+// A watermark that is on disk implies that the commits it stands for are on disk. A commit
+// renames a file, and a power cut may undo the rename until the directory is synced. In which
+// order it undoes two renames depends on the filesystem, so nothing here relies on that.
 
 const TORRENTS: Nat;
 const LAST: Nat;
@@ -41,6 +45,8 @@ type Design =
     | MovesFirst
     // Before: a new row in torrent_contents alone is not a change.
     | IgnoresContents
+    // Before: the follower goes on without a sync after the commit.
+    | SkipsTheSync
 
 const DESIGN: Design;
 // Old rows of deleted_torrents are pruned, however far the index is behind.
@@ -78,12 +84,19 @@ type Phase =
         rest: Set<Row>,
         held: Map<Torrent, Document>
     }
+    // A search finds the batch, and a power cut may still take it back.
+    | Syncing { since: Time, until: Time, after: Row, rest: Set<Row> }
 
 // How a tick can end early.
 type Failure =
 // PostgreSQL does not answer, or the index does not commit.
     | ReadFails
     | CommitFails
+    // The files of the commit are written, and its last step fails. They must not be in the way
+    // when the next tick does the same work.
+    | RenameFails
+    // The index has the batch, a power cut may take it back, and the follower gets an error.
+    | SyncFails
     // The index has the batch, and the follower gets an error.
     | AnswerLost
     // The watermark file cannot be written, which matters after the last batch.
@@ -101,6 +114,8 @@ struct State {
     deleted: Map<Torrent, Time>,
     // What a search finds.
     index: Map<Torrent, Document>,
+    // What a power cut cannot take back.
+    on_disk: Map<Torrent, Document>,
     watermark: Time,
     // The torrents that the follower has asked the index to refresh.
     asked: Set<Torrent>,
@@ -147,6 +162,7 @@ impl State {
             contents: {t -> (0, 1) for t: Torrent},
             deleted: {},
             index: {t -> (1, if WITH_CONTENTS { 1 } else { 0 }) for t: Torrent},
+            on_disk: {t -> (1, if WITH_CONTENTS { 1 } else { 0 }) for t: Torrent},
             watermark: 0,
             asked: {},
             phase: Idle,
@@ -376,7 +392,24 @@ impl State {
         Self {
             ..self,
             index: self.with(held),
+            // Tantivy syncs the directory before the rename, so the commit before is safe.
+            on_disk: self.index,
             asked: {},
+            phase:
+                if DESIGN == SkipsTheSync {
+                    Reading { since, until, after: Some(after), rest }
+                } else {
+                    Syncing { since, until, after, rest }
+                },
+        }
+    }
+
+    // If this fails, the tick does (`stop`). The commit stays, and the next tick makes it again.
+    action sync(self) -> State {
+        require let Syncing { since, until, after, rest } = self.phase;
+        Self {
+            ..self,
+            on_disk: self.index,
             phase: Reading { since, until, after: Some(after), rest },
         }
     }
@@ -412,7 +445,7 @@ impl State {
     }
 
     action follow(self) -> State {
-        any { self.open(), self.read(), self.look_up(), self.commit(), self.refuse(), }
+        any { self.open(), self.read(), self.look_up(), self.commit(), self.sync(), self.refuse(), }
     }
 
     action change(self) -> State {
@@ -430,6 +463,29 @@ impl State {
         any { self.change(), self.follow(), self.stop(), }
     }
 
+    // The process ends, and what was not synced may be lost: the last commit, and any renames of
+    // the watermark file, which the follower never syncs.
+    action cut_power(self, keeps_the_commit: Bool, watermark: Time) -> State {
+        require self.failures < FAILURES && watermark <= self.watermark;
+        let left = if keeps_the_commit { self.index } else { self.on_disk };
+        Self {
+            ..self.stopped(),
+            index: left,
+            on_disk: left,
+            watermark,
+        }
+    }
+
+    action next_or_dark(self) -> State {
+        any {
+            self.next(),
+            any keeps_the_commit: Bool,
+            watermark: Time {
+                self.cut_power(keeps_the_commit, watermark)
+            },
+        }
+    }
+
     // --- The same follower in the steps that a driver can hold it to: it stops only where it
     // asks the index to refresh a batch.
 
@@ -438,22 +494,25 @@ impl State {
         self.go_on(self.watermark, self.now - LAG, None, {})
     }
 
-    action refresh(self) -> State {
-        require let Asked { since, until, after, rest } = self.phase;
+    fn with_batch(self, after: Row, is_synced: Bool) -> State {
+        let index = self.with(self.held(after));
         Self {
             ..self,
-            index: self.with(self.held(after)),
-        }.go_on(since, until, Some(after), rest)
+            index,
+            on_disk: if is_synced { index } else { self.index },
+        }
+    }
+
+    action refresh(self) -> State {
+        require let Asked { since, until, after, rest } = self.phase;
+        self.with_batch(after, true).go_on(since, until, Some(after), rest)
     }
 
     action fail(self, how: Failure) -> State {
         require self.failures < FAILURES;
         require let Asked { since, until, after, rest } = self.phase;
-        let is_kept = how in {AnswerLost, SaveFails, KilledAfterCommit};
-        let left = Self {
-            ..self,
-            index: if is_kept { self.with(self.held(after)) } else { self.index },
-        };
+        let is_kept = how in {SyncFails, AnswerLost, SaveFails, KilledAfterCommit};
+        let left = if is_kept { self.with_batch(after, how != SyncFails) } else { self };
         // The file is not written before the last batch.
         let next = left.go_on(since, until, Some(after), rest);
         if how == SaveFails && next.phase != Idle {
@@ -486,6 +545,18 @@ impl State {
                 self.fail(how)
             },
             self.restart(),
+        }
+    }
+
+    // The driver loses what it can, except for the watermark. Before the first window there is
+    // nothing to lose, and a cut would use up a failure.
+    action drive_with_cuts(self) -> State {
+        any {
+            self.drive(),
+            any keeps_the_commit: Bool {
+                require !keeps_the_commit && (self.phase != Idle || self.watermark > 0);
+                self.cut_power(keeps_the_commit, self.watermark)
+            },
         }
     }
 
@@ -562,6 +633,29 @@ model one_torrent {
     const PAGE = 1;
     const CHANGES = 5;
     const FAILURES = 2;
+}
+
+// A power cut at any moment, which may or may not take back what was not synced.
+model a_power_cut {
+    ..pages;
+    const TORRENTS = 2;
+    const FAILURES = 2;
+    next = State::next_or_dark;
+    // The watermark may go back, and then the follower repeats its work.
+    step_properties = [];
+    fairness = [
+        weakly_fair(fn(s: State) { s.pass_time() }),
+        weakly_fair(fn(s: State) { s.follow() }),
+    ];
+}
+
+// As the code was: the watermark can be on disk without the commit that it stands for.
+model bug_skips_the_sync {
+    ..a_power_cut;
+    const DESIGN = SkipsTheSync;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::the_watermark_is_true);
 }
 
 // As the code was. Three deletions at one time and a page of two: it tries for ever.
@@ -660,6 +754,20 @@ model driven_path {
     const WITH_CONTENTS = false;
 }
 
+// A sync that fails, or an error in a tick, and then a power cut.
+model driven_cuts {
+    ..driven;
+    const TORRENTS = 2;
+    const FAILURES = 2;
+    next = State::drive_with_cuts;
+}
+
+model driven_path_cuts {
+    ..driven_cuts;
+    const BATCH = 2;
+    const WITH_CONTENTS = false;
+}
+
 model driven_late {
     ..driven_longer;
     const LATE = 2;
@@ -721,6 +829,38 @@ test path_follower {
     ];
 }
 
+test main_follower_power_cuts {
+    ..main_follower;
+    model = driven_cuts;
+    args = [
+        "index=main",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=2",
+        "batch=1",
+        "changes=3",
+        "failures=2",
+        "late=1"
+    ];
+}
+
+test path_follower_power_cuts {
+    ..main_follower;
+    model = driven_path_cuts;
+    args = [
+        "index=path",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=2",
+        "batch=2",
+        "changes=3",
+        "failures=2",
+        "late=1"
+    ];
+}
+
 // The rule before: a window with more deletions than the read limit fails, and nothing happens.
 test before_a_large_window_is_refused {
     ..main_follower;
@@ -753,6 +893,24 @@ test before_a_classification_is_ignored {
         "failures=1",
         "late=1",
         "bug=ignores-contents"
+    ];
+    expect = diverges;
+}
+
+// The order before: the watermark moves after a commit that a power cut can take back.
+test before_the_sync_is_skipped {
+    ..main_follower;
+    args = [
+        "index=main",
+        "torrents=3",
+        "last=6",
+        "lag=2",
+        "page=2",
+        "batch=1",
+        "changes=3",
+        "failures=1",
+        "late=1",
+        "bug=skips-the-sync"
     ];
     expect = diverges;
 }

@@ -31,9 +31,11 @@ pub mod pg;
 mod process_torrent_pg;
 mod producer_pg;
 mod status_pg;
+pub mod worker;
 
 pub use batch::{BatchPlan, BatchPlanError, BatchPlanner, BatchSelection};
 pub use batch_handler::{BatchHandleError, BatchHandleReport};
+pub use claim::Claim;
 pub use gc_pg::DEFAULT_GC_INTERVAL;
 pub use id::ProtocolId;
 pub use job::{

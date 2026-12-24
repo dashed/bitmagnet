@@ -41,10 +41,14 @@ use sqlx::{PgPool, Row};
 
 #[path = "worker_pg/beside_go.rs"]
 mod beside_go;
+#[path = "worker_pg/commit_proxy.rs"]
+mod commit_proxy;
 #[path = "worker_pg/committed_effects.rs"]
 mod committed_effects;
 #[path = "worker_pg/deletes.rs"]
 mod deletes;
+#[path = "worker_pg/lost_replies.rs"]
+mod lost_replies;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
 
@@ -1857,24 +1861,44 @@ fn scraped_blocking_failures(registry: &prometheus::Registry) -> BTreeMap<String
         .collect()
 }
 
-/// A login role with DML on every public table but `deleted_torrents`, and no
-/// large-object privilege: a worker role missing both blocking grants.
-async fn probe_role_pool(pool: &PgPool) -> PgPool {
-    for sql in [
+async fn drop_probe_role(pool: &PgPool) {
+    sqlx::query(
         "DO $$ BEGIN \
          IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'bitmagnet_blocking_probe') THEN \
            EXECUTE 'DROP OWNED BY bitmagnet_blocking_probe'; \
            EXECUTE 'DROP ROLE bitmagnet_blocking_probe'; \
          END IF; END $$",
+    )
+    .execute(pool)
+    .await
+    .expect("drop the probe role");
+}
+
+/// The filter is a large object, which has rights of its own.
+async fn grant_the_filter(pool: &PgPool) {
+    sqlx::query(
+        "DO $$ BEGIN \
+         EXECUTE format('GRANT SELECT, UPDATE ON LARGE OBJECT %s TO bitmagnet_blocking_probe', \
+           (SELECT oid FROM bloom_filters WHERE key = 'blocked_torrents')); \
+         END $$",
+    )
+    .execute(pool)
+    .await
+    .expect("grant the filter's large object");
+}
+
+/// A login role with these rights in the schema and no others.
+async fn probe_role_pool(pool: &PgPool, grants: &[&'static str]) -> PgPool {
+    drop_probe_role(pool).await; // A failed test may have left it.
+    for sql in [
         "CREATE ROLE bitmagnet_blocking_probe LOGIN PASSWORD 'blocking-probe-password' \
          NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT",
         "GRANT USAGE ON SCHEMA public TO bitmagnet_blocking_probe",
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \
-         TO bitmagnet_blocking_probe",
-        "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO bitmagnet_blocking_probe",
-        "REVOKE ALL ON deleted_torrents FROM bitmagnet_blocking_probe",
-    ] {
-        sqlx::query(sql)
+    ]
+    .iter()
+    .chain(grants)
+    {
+        sqlx::query(*sql)
             .execute(pool)
             .await
             .unwrap_or_else(|error| panic!("`{sql}`: {error}"));
@@ -1902,7 +1926,14 @@ async fn a_blocking_failure_logs_and_counts_its_cause_and_keeps_gos_job_text() {
         &supported_params(&[HASH_A, HASH_B]),
     )
     .await;
-    let probe = probe_role_pool(&pool).await;
+    // A worker's role that lacks both grants for blocking.
+    let grants = [
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \
+         TO bitmagnet_blocking_probe",
+        "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO bitmagnet_blocking_probe",
+        "REVOKE ALL ON deleted_torrents FROM bitmagnet_blocking_probe",
+    ];
+    let probe = probe_role_pool(&pool, &grants).await;
     let registry = prometheus::Registry::new();
     let failures = bitmagnet_processor::register_blocking_failure_metrics(&registry).unwrap();
     let capture = Capture::default();
@@ -1990,15 +2021,7 @@ async fn a_blocking_failure_logs_and_counts_its_cause_and_keeps_gos_job_text() {
         .contains(&format!("torrent {HASH_A}")));
 
     // With both grants the same job blocks and deletes the torrent.
-    sqlx::query(
-        "DO $$ BEGIN \
-         EXECUTE format('GRANT SELECT, UPDATE ON LARGE OBJECT %s TO bitmagnet_blocking_probe', \
-           (SELECT oid FROM bloom_filters WHERE key = 'blocked_torrents')); \
-         END $$",
-    )
-    .execute(&pool)
-    .await
-    .expect("grant the filter's large object");
+    grant_the_filter(&pool).await;
     make_ready(&pool, &id).await;
     let outcome = probe_worker().run_once().await.unwrap();
     assert!(
@@ -2028,15 +2051,7 @@ async fn a_blocking_failure_logs_and_counts_its_cause_and_keeps_gos_job_text() {
     );
 
     probe.close().await;
-    for sql in [
-        "DROP OWNED BY bitmagnet_blocking_probe",
-        "DROP ROLE bitmagnet_blocking_probe",
-    ] {
-        sqlx::query(sql)
-            .execute(&pool)
-            .await
-            .unwrap_or_else(|error| panic!("`{sql}`: {error}"));
-    }
+    drop_probe_role(&pool).await;
 }
 
 // --- The timed blocking flush ------------------------------------------------

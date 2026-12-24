@@ -15,8 +15,9 @@
 //! Every reply is read back from the database. The driver keeps no copy of the
 //! model's state; it counts only the kills and the failures it caused.
 
+mod drive;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead as _, Write as _};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ use bitmagnet_queue::{
     ProcessTorrentBatchParams, QueueJobOptions, QueuePgError, QueueStore, PROCESS_TORRENT,
     PROCESS_TORRENT_BATCH,
 };
+use drive::{Database, Drive};
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection as _, PgConnection, PgPool, Row as _};
@@ -91,82 +93,16 @@ impl Settings {
 }
 
 async fn serve(settings: &Settings) -> Result<()> {
-    let template =
-        std::env::var(TEMPLATE_URL).with_context(|| format!("{TEMPLATE_URL} not set"))?;
-    let database = Database::copy(&template).await?;
-    let served = answer_all(settings, &database).await;
+    let database = Database::copy(TEMPLATE_URL, "bitmagnet_batch_drive").await?;
+    let served = async {
+        let mut worker = Worker::new(settings, database.url.clone()).await?;
+        let answered = drive::answer(&mut worker).await;
+        worker.stop().await?;
+        answered
+    }
+    .await;
     let dropped = database.drop().await;
     served.and(dropped)
-}
-
-async fn answer_all(settings: &Settings, database: &Database) -> Result<()> {
-    let mut drive = Drive::new(settings, database.url.clone()).await?;
-    for line in std::io::stdin().lock().lines() {
-        let request: Value = serde_json::from_str(&line?)?;
-        let reply = match request["op"].as_str() {
-            Some("quit") => break,
-            Some("reset") => drive.reset().await.map(|()| "took"),
-            Some("step") => drive.step(&request).await,
-            _ => bail!("unknown request {request}"),
-        };
-        let reply = match reply {
-            Ok(outcome) => drive
-                .state()
-                .await
-                .map(|state| json!({ "outcome": outcome, "state": state })),
-            Err(error) => Err(error),
-        };
-        let reply = reply.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
-        let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{reply}")?;
-        stdout.flush()?;
-    }
-    drive.stop().await
-}
-
-/// A copy of the migrated database, for this process alone.
-struct Database {
-    server: String,
-    name: String,
-    url: String,
-}
-
-impl Database {
-    async fn copy(template: &str) -> Result<Self> {
-        let mut url = reqwest::Url::parse(template)?;
-        let from = url.path().trim_start_matches('/').to_owned();
-        let name = format!("bitmagnet_batch_drive_{}", std::process::id());
-        url.set_path("/postgres");
-        let server = url.to_string();
-        url.set_path(&format!("/{name}"));
-        let mut admin = PgConnection::connect(&server).await?;
-        // One statement each: neither runs in a transaction.
-        for statement in [
-            format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#),
-            format!(r#"CREATE DATABASE "{name}" TEMPLATE "{from}""#),
-        ] {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
-                .execute(&mut admin)
-                .await
-                .with_context(|| format!("copy {from}"))?;
-        }
-        Ok(Self {
-            server,
-            name,
-            url: url.to_string(),
-        })
-    }
-
-    async fn drop(self) -> Result<()> {
-        let mut admin = PgConnection::connect(&self.server).await?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            r#"DROP DATABASE "{}" WITH (FORCE)"#,
-            self.name
-        )))
-        .execute(&mut admin)
-        .await?;
-        Ok(())
-    }
 }
 
 /// A `process_torrent` job that a worker has claimed and that has read its torrents.
@@ -177,7 +113,7 @@ struct Running {
 
 type Claim = JoinHandle<Result<AdmittedConsumeOutcome, QueuePgError>>;
 
-struct Drive {
+struct Worker {
     url: String,
     pool: PgPool,
     store: QueueStore,
@@ -196,7 +132,7 @@ struct Drive {
     most_failures: u64,
 }
 
-impl Drive {
+impl Worker {
     async fn new(settings: &Settings, url: String) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(12)
@@ -248,7 +184,9 @@ impl Drive {
             most_failures: settings.failures,
         })
     }
+}
 
+impl Drive for Worker {
     /// A new run. A worker that waits for work lives on, as it would.
     async fn reset(&mut self) -> Result<()> {
         for (_, job) in std::mem::take(&mut self.running) {
@@ -279,16 +217,14 @@ impl Drive {
         Ok(())
     }
 
-    async fn step(&mut self, request: &Value) -> Result<&'static str> {
-        let action = request["action"].as_str().unwrap_or_default();
-        let args = &request["args"];
+    async fn step(&mut self, action: &str, args: &Value) -> Result<&'static str> {
         let row = || -> Result<(String, u64)> {
             Ok((
                 args[0][0].as_str().context("a batch")?.to_owned(),
                 args[0][1].as_u64().context("a chunk")?,
             ))
         };
-        let took = match action.rsplit("::").next().unwrap_or_default() {
+        let took = match action {
             "start" => self.start(args[0].as_str().context("a batch")?).await?,
             "run" => self.run(row()?).await?,
             "fail" => self.fail(row()?).await?,
@@ -301,6 +237,88 @@ impl Drive {
         Ok(if took { "took" } else { "refused" })
     }
 
+    async fn state(&mut self) -> Result<Value> {
+        let batch_rows = self.jobs(PROCESS_TORRENT_BATCH).await?;
+        let mut started = BTreeSet::new();
+        let mut failed = Vec::new();
+        for job in &batch_rows {
+            let row = row_of(&job.payload)?;
+            started.insert(row.0.clone());
+            if job.status == "failed" {
+                failed.push(row);
+            }
+        }
+        let batches = self.batch_jobs().await?;
+        for (row, job) in &batches {
+            let expected = serde_json::to_value(request_of(&row.0, row.1)?)?;
+            ensure!(
+                serde_json::from_str::<Value>(&job.payload)? == expected,
+                "the job of {row:?} asks for {}, not {expected}",
+                job.payload
+            );
+        }
+
+        let mut pages = BTreeSet::new();
+        for job in self.jobs(PROCESS_TORRENT).await? {
+            // The whole payload, from what was asked for and not from the planner.
+            let page = page_of(&job.payload)
+                .with_context(|| format!("not a page of the request: {}", job.payload))?;
+            ensure!(
+                job.priority == 4,
+                "priority {} on page {page}",
+                job.priority
+            );
+            if job.active {
+                ensure!(pages.insert(page), "two active jobs for page {page}");
+            }
+        }
+        let locked = self.locked(PROCESS_TORRENT).await?;
+        let running: Vec<_> = locked
+            .iter()
+            .filter_map(|job| page_of(&job.payload))
+            .collect();
+
+        let phase = if self.at_barrier().await? {
+            let claimed = self.locked(PROCESS_TORRENT_BATCH).await?;
+            let [job] = claimed.as_slice() else {
+                bail!(
+                    "the worker waits to settle, with {} jobs claimed",
+                    claimed.len()
+                );
+            };
+            json!({ "Inserted": { "row": row_of(&job.payload)? } })
+        } else {
+            json!("Idle")
+        };
+        let unread: Vec<_> = self
+            .requested
+            .iter()
+            .flat_map(|(batch, version)| {
+                (0..CHUNKS * CHUNK)
+                    .filter(|page| self.read.get(page).copied().unwrap_or(0) < *version)
+                    .map(move |page| json!([batch, page]))
+            })
+            .collect();
+        let batches: Vec<_> = batches
+            .iter()
+            .map(|(row, job)| json!([row, job.failures]))
+            .collect();
+        Ok(json!({
+            "batches": batches,
+            "pages": pages,
+            "running": running,
+            "disturbed": self.disturbed,
+            "unread": unread,
+            "started": started,
+            "failed": failed,
+            "phase": phase,
+            "crashes": self.kills,
+            "failures": self.failures,
+        }))
+    }
+}
+
+impl Worker {
     /// The torrents change, and then someone asks for a reprocess of all of them.
     async fn start(&mut self, batch: &str) -> Result<bool> {
         if self.requested.contains_key(batch) {
@@ -342,7 +360,7 @@ impl Drive {
             if self.at_barrier().await? || self.runs_of(&job.id).await? != job.ran_at {
                 return Ok(true);
             }
-            if self.waits_for_a_row().await? {
+            if self.waits_for_a_running_job().await? {
                 return Ok(false);
             }
             if let Some(status) = self.worker.as_mut().context("a worker")?.try_wait()? {
@@ -522,86 +540,6 @@ impl Drive {
         }))
     }
 
-    async fn state(&self) -> Result<Value> {
-        let batch_rows = self.jobs(PROCESS_TORRENT_BATCH).await?;
-        let mut started = BTreeSet::new();
-        let mut failed = Vec::new();
-        for job in &batch_rows {
-            let row = row_of(&job.payload)?;
-            started.insert(row.0.clone());
-            if job.status == "failed" {
-                failed.push(row);
-            }
-        }
-        let batches = self.batch_jobs().await?;
-        for (row, job) in &batches {
-            let expected = serde_json::to_value(request_of(&row.0, row.1)?)?;
-            ensure!(
-                serde_json::from_str::<Value>(&job.payload)? == expected,
-                "the job of {row:?} asks for {}, not {expected}",
-                job.payload
-            );
-        }
-
-        let mut pages = BTreeSet::new();
-        for job in self.jobs(PROCESS_TORRENT).await? {
-            // The whole payload, from what was asked for and not from the planner.
-            let page = page_of(&job.payload)
-                .with_context(|| format!("not a page of the request: {}", job.payload))?;
-            ensure!(
-                job.priority == 4,
-                "priority {} on page {page}",
-                job.priority
-            );
-            if job.active {
-                ensure!(pages.insert(page), "two active jobs for page {page}");
-            }
-        }
-        let locked = self.locked(PROCESS_TORRENT).await?;
-        let running: Vec<_> = locked
-            .iter()
-            .filter_map(|job| page_of(&job.payload))
-            .collect();
-
-        let phase = if self.at_barrier().await? {
-            let claimed = self.locked(PROCESS_TORRENT_BATCH).await?;
-            let [job] = claimed.as_slice() else {
-                bail!(
-                    "the worker waits to settle, with {} jobs claimed",
-                    claimed.len()
-                );
-            };
-            json!({ "Inserted": { "row": row_of(&job.payload)? } })
-        } else {
-            json!("Idle")
-        };
-        let unread: Vec<_> = self
-            .requested
-            .iter()
-            .flat_map(|(batch, version)| {
-                (0..CHUNKS * CHUNK)
-                    .filter(|page| self.read.get(page).copied().unwrap_or(0) < *version)
-                    .map(move |page| json!([batch, page]))
-            })
-            .collect();
-        let batches: Vec<_> = batches
-            .iter()
-            .map(|(row, job)| json!([row, job.failures]))
-            .collect();
-        Ok(json!({
-            "batches": batches,
-            "pages": pages,
-            "running": running,
-            "disturbed": self.disturbed,
-            "unread": unread,
-            "started": started,
-            "failed": failed,
-            "phase": phase,
-            "crashes": self.kills,
-            "failures": self.failures,
-        }))
-    }
-
     async fn jobs(&self, queue: &str) -> Result<Vec<Job>> {
         let rows = sqlx::query(JOBS).bind(queue).fetch_all(&self.pool).await?;
         rows.iter().map(Job::read).collect()
@@ -689,11 +627,17 @@ impl Drive {
     }
 
     /// The worker waits for a job that someone else has claimed. No insert should.
-    async fn waits_for_a_row(&self) -> Result<bool> {
+    ///
+    /// Here, such a job is a transaction of this driver that stays open and idle until `finish`.
+    /// Any other wait ends by itself. An insert into the queue notifies, for one, and PostgreSQL
+    /// commits transactions that notify one at a time, whatever database they are in.
+    async fn waits_for_a_running_job(&self) -> Result<bool> {
         Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name = $1 \
-             AND datname = current_database() AND wait_event_type = 'Lock' \
-             AND wait_event <> 'advisory')",
+            "SELECT EXISTS (SELECT FROM pg_stat_activity AS worker \
+             JOIN pg_stat_activity AS other ON other.pid = ANY (pg_blocking_pids(worker.pid)) \
+             WHERE worker.application_name = $1 AND worker.datname = current_database() \
+             AND other.application_name <> $1 AND other.datname = current_database() \
+             AND other.state = 'idle in transaction')",
         )
         .bind(WORKER_NAME)
         .fetch_one(&self.pool)

@@ -46,7 +46,7 @@
 
 use std::future::Future;
 
-use crate::claim::{Claim, Claimed, End};
+use crate::claim::{Claim, Claimed};
 use crate::pg::{ConsumeOutcome, DequeuedJob};
 use crate::{ActiveJobInsertReceipt, QueueJob, QueuePgError, QueueStore};
 
@@ -360,21 +360,7 @@ impl QueueStore {
         let Some(claimed) = Claimed::next(self.pool(), claim).await? else {
             return Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty));
         };
-        let (ran, verdict) = claimed.run(handler, JobVerdict::Fail).await;
-        let end = match verdict {
-            JobVerdict::Complete => End::Processed,
-            JobVerdict::Fail(error) => End::Failed(error),
-            JobVerdict::FailNow(error) => End::FailedForGood(error),
-            JobVerdict::Split(jobs) => {
-                let (job, children) = ran.split(&jobs).await?;
-                return Ok(AdmittedConsumeOutcome::Split { job, children });
-            }
-            JobVerdict::Abstain(reason) => {
-                let job = ran.release().await?;
-                return Ok(AdmittedConsumeOutcome::Abstained { job, reason });
-            }
-        };
-        ran.settle(end).await.map(AdmittedConsumeOutcome::Settled)
+        claimed.work(handler).await
     }
 }
 

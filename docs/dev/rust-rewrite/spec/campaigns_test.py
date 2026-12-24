@@ -237,6 +237,7 @@ class Verdict(unittest.TestCase):
             spock = Path(scratch) / "spock"
             spock.write_text(f"""#!/bin/sh
 case "$*" in
+  --version) echo 'spock 0.18.0' ;;
   *--list*) echo '{json.dumps(listed)}' ;;
   *"--test a "*) echo '{json.dumps([passes | {"name": "a"}])}' ;;
   *) exit 150 ;;
@@ -246,9 +247,17 @@ esac
             (Path(scratch) / "drive-b.sh").touch()
             with mock.patch.multiple(campaigns, SPEC=Path(scratch), SPOCK=spock):
                 results, broken = campaigns.collect(campaigns.drivers())
-        self.assertEqual([result[:2] for result in results], [("driver s::a", "ok in 300 runs")])
+        self.assertEqual([result[:2] for result in results],
+                         [("tool spock", "0.18.0"), ("driver s::a", "ok in 300 runs")])
         self.assertIn("no `test` block starts drive-b.sh; ", broken[0])
         self.assertIn("s.spock --test b --json` gave no report (exit 150)", broken[0])
+
+    def test_a_job_may_come_more_than_once(self):
+        first, second = "generated worker_loop  passed 60 tests", "model a::b  ok"
+        jobs = campaigns.sections(f"[job]\n{first}\n[other]\n{first}\n[job]\n{second}\n")
+        self.assertEqual(list(jobs["job"]), ["generated worker_loop", "model a::b"])
+        with self.assertRaises(campaigns.NoVerdict):
+            campaigns.sections(f"[job]\n{first}\n[other]\n[job]\n{first}\n")
 
     def test_a_line_taken_out_or_changed_shows(self):
         def git(*command):
@@ -258,7 +267,10 @@ esac
         with tempfile.TemporaryDirectory() as scratch:
             listed = Path(scratch) / "campaigns.txt"
             git("init", "-q")
-            for text in LIST, LIST.replace("model sole", "# ").replace("in 300 runs", "in 1 runs"):
+            moved = "generated worker_loop  passed 60 tests\n"
+            now = LIST.replace("model sole", "# ").replace("in 300 runs", "in 1 runs")
+            now = now.replace(moved, "") + moved
+            for text in LIST, now:
                 listed.write_text(text)
                 git("add", ".")
                 git("commit", "-q", "-m", "a list")

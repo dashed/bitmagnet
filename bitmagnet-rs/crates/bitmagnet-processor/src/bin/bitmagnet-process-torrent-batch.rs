@@ -1,9 +1,11 @@
 //! Standalone, non-deployed Rust `process_torrent_batch` queue worker.
 
+use std::convert::Infallible;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bitmagnet_queue::{Consumer, ConsumerConfig, QueueStore, PROCESS_TORRENT_BATCH};
+use bitmagnet_queue::worker::{work, Pace, QueueWork, WorkerCounts};
+use bitmagnet_queue::{Claim, DequeuedJob, JobVerdict, QueueStore, PROCESS_TORRENT_BATCH};
 use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
 
@@ -24,6 +26,50 @@ struct Args {
     check_interval_seconds: u64,
     #[arg(long, default_value_t = 600)]
     job_timeout_seconds: u64,
+    /// How long an in-flight job may run after SIGTERM before it is abandoned
+    /// (0 abandons it at once). Keep it under the pod's
+    /// `terminationGracePeriodSeconds`.
+    #[arg(long, default_value_t = 20)]
+    shutdown_grace_seconds: u64,
+}
+
+/// The `process_torrent_batch` queue: every due job of it, one after the other.
+struct Batch {
+    store: QueueStore,
+}
+
+impl QueueWork for Batch {
+    type FlushError = Infallible;
+
+    fn claim(&self) -> Claim<'_> {
+        Claim::Next(PROCESS_TORRENT_BATCH)
+    }
+
+    async fn handle(&self, job: DequeuedJob) -> JobVerdict {
+        match self
+            .store
+            .handle_process_torrent_batch_payload(&job.payload)
+            .await
+        {
+            Ok(report) => {
+                tracing::info!(
+                    job_id = %job.id,
+                    selected = report.selected,
+                    child_jobs = report.child_jobs,
+                    already_active = report.already_active,
+                    continued = report.continued,
+                    max_info_hash = %report.max_info_hash.to_hex(),
+                    done = report.done,
+                    "Rust batch job planned and enqueued"
+                );
+                JobVerdict::Complete
+            }
+            Err(error) => {
+                tracing::error!(job_id = %job.id, %error, "Rust batch job failed");
+                JobVerdict::Fail(error.to_string())
+            }
+        }
+    }
 }
 
 #[tokio::main]
@@ -38,9 +84,11 @@ async fn main() -> Result<()> {
         .connect(&args.postgres_dsn)
         .await
         .context("connecting batch worker to PostgreSQL")?;
-    let store = QueueStore::new(pool);
-    let handler_store = store.clone();
+    let store = QueueStore::new(pool.clone());
     let metrics_store = store.clone();
+    let counts =
+        WorkerCounts::register(bitmagnet_common::metrics::registry(), PROCESS_TORRENT_BATCH)
+            .context("registering batch worker metrics")?;
     let _metrics_server =
         bitmagnet_common::metrics::maybe_spawn_metrics_server_with_async_gatherer(move || {
             let store = metrics_store.clone();
@@ -48,10 +96,15 @@ async fn main() -> Result<()> {
         })
         .await
         .context("starting batch worker metrics listener")?;
-    let mut config = ConsumerConfig::new(PROCESS_TORRENT_BATCH);
-    config.check_interval = Duration::from_secs(args.check_interval_seconds);
-    config.job_timeout = Duration::from_secs(args.job_timeout_seconds);
-    let consumer = Consumer::new(store, config);
+    let pace = Pace {
+        check_interval: Duration::from_secs(args.check_interval_seconds),
+        check_jitter: Duration::ZERO,
+        job_timeout: Duration::from_secs(args.job_timeout_seconds),
+        stop_grace: Duration::from_secs(args.shutdown_grace_seconds),
+        // The batch queue has nothing to flush.
+        flush_every: None,
+        flush_timeout: Duration::ZERO,
+    };
 
     tracing::info!(
         queue = PROCESS_TORRENT_BATCH,
@@ -59,42 +112,19 @@ async fn main() -> Result<()> {
         postgres_acquire_timeout_seconds = args.postgres_acquire_timeout_seconds,
         check_interval_seconds = args.check_interval_seconds,
         job_timeout_seconds = args.job_timeout_seconds,
+        shutdown_grace_seconds = args.shutdown_grace_seconds,
         "starting standalone Rust batch worker"
     );
-    consumer
-        .run_until(
-            move |job| {
-                let store = handler_store.clone();
-                async move {
-                    match store
-                        .handle_process_torrent_batch_payload(&job.payload)
-                        .await
-                    {
-                        Ok(report) => {
-                            tracing::info!(
-                                job_id = %job.id,
-                                selected = report.selected,
-                                child_jobs = report.child_jobs,
-                                already_active = report.already_active,
-                                continued = report.continued,
-                                max_info_hash = %report.max_info_hash.to_hex(),
-                                done = report.done,
-                                "Rust batch job planned and enqueued"
-                            );
-                            Ok(())
-                        }
-                        Err(error) => {
-                            tracing::error!(job_id = %job.id, %error, "Rust batch job failed");
-                            Err(error)
-                        }
-                    }
-                }
-            },
-            bitmagnet_common::serve::shutdown_signal(),
-        )
-        .await
-        .context("Rust batch consumer stopped")?;
-    Ok(())
+    work(
+        &pool,
+        &Batch { store },
+        &pace,
+        &counts,
+        bitmagnet_common::serve::shutdown_signal(),
+    )
+    .await
+    .flushed
+    .context("Rust batch worker stopped")
 }
 
 fn validate_args(args: &Args) -> Result<()> {
@@ -128,6 +158,7 @@ mod tests {
             postgres_acquire_timeout_seconds: 5,
             check_interval_seconds: 30,
             job_timeout_seconds: 600,
+            shutdown_grace_seconds: 20,
         }
     }
 
