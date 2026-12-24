@@ -3350,7 +3350,7 @@ async fn flags_on_admission_claims_both_explicit_subsets_and_nothing_else() {
         async move {
             let mut claimed = Vec::new();
             while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) =
-                consume_process_torrent(&store, admission, &[], |_| async { JobVerdict::Complete })
+                consume_process_torrent(store, admission, &[], |_| async { JobVerdict::Complete })
                     .await
                     .unwrap()
             {
