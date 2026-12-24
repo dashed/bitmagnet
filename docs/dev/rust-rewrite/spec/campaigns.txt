@@ -353,7 +353,7 @@ trace sole_settlement/split::traces                                          mat
 trace sole_settlement/split-rollback::traces                                 matches all 7 lines
 trace sole_settlement/transport-error::traces                                matches all 3 lines
 
-trace sole_settlement/split::traces_split_a_single_torrent                   diverges at line 5
+trace sole_settlement/split::traces_split_a_single_torrent                   diverges at line 6
 trace sole_settlement/redo::traces_publish_after_the_settle                  diverges at line 3
 trace sole_settlement/delete-alone::traces_delete_needs_a_neighbour          diverges at line 3
 trace sole_settlement/delete-beside-failed::traces_delete_needs_a_neighbour  diverges at line 3
