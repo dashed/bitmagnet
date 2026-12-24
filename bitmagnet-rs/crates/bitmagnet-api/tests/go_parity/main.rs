@@ -22,6 +22,7 @@ mod servers;
 
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result};
 use ephyra::prelude::*;
@@ -45,6 +46,8 @@ struct Sides {
     servers: Option<Servers>,
     /// To drop the copy.
     template: PgConnectOptions,
+    /// How many searches both have answered, with every part of the answers looked at.
+    compared: AtomicU64,
     copy: String,
 }
 
@@ -64,6 +67,7 @@ impl Sides {
             servers: None,
             copy,
             template,
+            compared: AtomicU64::new(0),
         };
         // The address as it was given. sqlx would add settings of its own, which Go doesn't know.
         let mut address = reqwest::Url::parse(&url)?;
@@ -231,6 +235,7 @@ async fn compare(sides: &Sides, search: &Search) -> Result<String> {
     }
 
     describe(search, &rust, &keys);
+    sides.compared.fetch_add(1, Ordering::Relaxed);
     Ok(wrong)
 }
 
@@ -274,10 +279,14 @@ struct Scenario {
     searches: Vec<Search>,
 }
 
+/// How many databases there are, and how many searches in each.
+const DATABASES: u64 = 400;
+const SEARCHES: u64 = 4;
+
 fn scenario(g: &mut Source) -> Scenario {
     Scenario {
         database: database::database(g),
-        searches: (0..4).map(|_| request::search(g)).collect(),
+        searches: (0..SEARCHES).map(|_| request::search(g)).collect(),
     }
 }
 
@@ -313,7 +322,7 @@ fn both_find_the_same_torrents() {
     let config = Config::default()
         .name("search_parity")
         .seed(20_261_224)
-        .tests(400)
+        .tests(DATABASES)
         .no_regressions();
     let report = check(&config, scenario.with_shrink(shrink), |it: Scenario| {
         let wrong = sides.runtime.block_on(async {
@@ -333,6 +342,9 @@ fn both_find_the_same_torrents() {
     });
     println!("{report}");
     report.assert_passed();
+    let compared = sides.compared.load(Ordering::Relaxed);
+    println!("{compared} searches compared");
+    assert_eq!(compared, DATABASES * SEARCHES, "not all were compared");
     let filters = FACETS.iter().map(|facet| format!("{facet} filters"));
     let counts = FACETS.iter().map(|facet| format!("{facet} counts"));
     let others = [
