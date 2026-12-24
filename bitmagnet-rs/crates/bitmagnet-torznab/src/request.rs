@@ -94,14 +94,8 @@ where
         }
     }
 
-    let season = season
-        .filter(|value| !value.is_empty())
-        .and_then(|value| value.parse::<i32>().ok());
-    let episode = season.and_then(|_| {
-        episode
-            .filter(|value| !value.is_empty())
-            .and_then(|value| value.parse::<i32>().ok())
-    });
+    let season = season.and_then(|value| number(&value));
+    let episode = season.and_then(|_| number(&episode?));
     let limit = limit
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|value| *value > 0)
@@ -124,6 +118,13 @@ where
         limit,
         offset,
     }
+}
+
+/// A season or an episode. No torrent has one that is too large for `i32`, and leaving the condition out
+/// would find every torrent.
+fn number(value: &str) -> Option<i32> {
+    let number = value.parse::<i64>().ok()?;
+    Some(number.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
 }
 
 /// Resolves the first Torznab path segment to its lowercase profile name.
@@ -205,6 +206,14 @@ mod tests {
         assert_eq!(offset("-1"), Some(u64::MAX));
         // Beyond 64 bits it is no number in Go either.
         assert_eq!(offset("9223372036854775808"), None);
+    }
+
+    #[test]
+    fn a_season_that_is_too_large_is_still_a_condition() {
+        let request = parse([("season", "2147483648"), ("ep", "-9223372036854775808")]);
+        assert_eq!(request.season, Some(i32::MAX));
+        assert_eq!(request.episode, Some(i32::MIN));
+        assert_eq!(parse([("season", "9223372036854775808")]).season, None);
     }
 
     #[test]
