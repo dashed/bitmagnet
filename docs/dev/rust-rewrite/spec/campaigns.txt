@@ -40,6 +40,22 @@ model both_workers::bug_unguarded_handoff                                 invari
 model both_workers::driven_alone                                          ok
 model both_workers::driven_handoff                                        ok
 
+model queue_cleanup::cleanup                                              ok
+model queue_cleanup::cleanup_of_two_asks                                  ok
+model queue_cleanup::every_overdue_job_goes                               ok
+model queue_cleanup::every_stop_ends                                      ok
+model queue_cleanup::before_one_statement_deletes_everything              property State::every_overdue_job_goes
+model queue_cleanup::before_a_cleaner_waits_for_the_other                 invariant State::no_cleaner_waits
+model queue_cleanup::before_a_job_without_a_time_stays                    step_property State::a_sweep_leaves_nothing_overdue
+model queue_cleanup::before_a_stop_waits_for_the_sweep                    property State::a_stop_ends
+model queue_cleanup::before_a_cleaner_says_nothing                        invariant State::it_says_what_it_did
+model queue_cleanup::before_no_program_cleans_up                          invariant State::someone_is_in_charge
+model queue_cleanup::an_image_that_ignores_the_setting                    ok
+model queue_cleanup::bug_ignores_the_status                               step_property State::only_overdue_jobs_go
+model queue_cleanup::bug_deletes_nothing                                  step_property State::a_sweep_leaves_nothing_overdue
+model queue_cleanup::bug_deletes_at_the_cutoff                            step_property State::only_overdue_jobs_go
+model queue_cleanup::bug_a_switch_leaves_nobody                           invariant State::someone_is_in_charge
+
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
 model queue_ownership::bug_wrong_order_strands_a_job                      property State::every_job_settles

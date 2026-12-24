@@ -23,6 +23,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
+| `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes in the design. **Not every part today.** See [below](#cleaning-up-finished-jobs) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 
@@ -389,6 +390,27 @@ The model has no flush, and the batch worker refuses no job. The tests in `worke
 `queue_pg.rs` of `bitmagnet-queue` check what the shared loop does then: a flush never runs beside a
 job, has a limit and is not skipped at the end, and a refused job is not polled again at once. They
 also check the limit of a job, and the count of dropped jobs.
+
+## Cleaning up finished jobs
+
+A finished job stays in `queue_jobs` for its `archival_duration` after it ran, 7 days by default. Then a
+cleaner deletes it. Go's queue server has one. Rust has the same statement and a loop that no program
+runs. `queue_cleanup.spock` has both, the switch from one to the other, and the way back. In `cleanup`
+
+- only finished jobs whose time is up are deleted, and a sweep that succeeds leaves none of them
+- a cleaner is turned off only while the other one is asked for, and has said that it has swept
+- a sweep waits for nobody, and a stop does not wait for a sweep for ever
+
+The `before_` models are how today's cleaners differ from that, one thing at a time:
+
+| Model | Today |
+| --- | --- |
+| `before_one_statement_deletes_everything` | One statement deletes all there is. If that is more than it gets done in its time, nothing is ever deleted again |
+| `before_a_cleaner_waits_for_the_other` | A sweep waits for a row that somebody has locked |
+| `before_a_job_without_a_time_stays` | A finished job without `ran_at` is kept for ever |
+| `before_a_stop_waits_for_the_sweep` | Rust's loop waits for its sweep, however long that takes |
+| `before_a_cleaner_says_nothing` | A sweep that deletes nothing and no sweep look the same |
+| `before_no_program_cleans_up` | With Go turned off, nobody cleans up |
 
 ## Driving the real worker through deletions
 
