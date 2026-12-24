@@ -90,6 +90,10 @@ defaults:
   run:
     working-directory: bitmagnet-rs
 
+# The two jobs that take longest, drive-pg and test-pg, go on after a step that failed, so that one
+# run shows everything that is wrong. If several fail, begin with the first: a later one can fail
+# because of what that one left in the database.
+#
 # All caches together get 10 GB, and the oldest go first. Only the main line saves any, because
 # another pull request cannot read what one has saved.
 jobs:
@@ -975,18 +979,22 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
+        id: ready
         working-directory: ${{ github.workspace }}
         run: |
           npm install --global --ignore-scripts everystate@0.4.6
           npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Run the Go importer's PostgreSQL tests
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: go test -race -tags integration -count=1 ./internal/importer/...
       - name: Run the Go blocking manager's PostgreSQL tests
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: go test -tags integration -count=1 -run FailedDeletion ./internal/blocking
       - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/queue/server ./internal/processor/batch/queue
@@ -994,6 +1002,7 @@ jobs:
       # follow_pg empties its database, runs the real backfills, and asks everystate
       # whether the model allows each run of the loop.
       - name: Run the search index followers on PostgreSQL
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
@@ -1092,11 +1101,13 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
+        id: ready
         working-directory: ${{ github.workspace }}
         run: |
           docs/dev/rust-rewrite/spec/campaigns_test.py
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Run process_torrent_batch PostgreSQL differential
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/parity \
@@ -1107,6 +1118,7 @@ jobs:
             --test-threads=1
       # worker_pg asks everystate whether the model allows each run of the worker.
       - name: Install Everystate, and check the charts
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           npm install --global --ignore-scripts everystate@0.4.6
@@ -1114,7 +1126,9 @@ jobs:
       # These #[ignore]d tests connect to migrated, sentinel-named writer
       # databases. They truncate and seed tables, so both remain disposable.
       - name: Run live-PG (ignored) tests
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
+          set +e; trap 'failed=1' ERR
           cargo test -p bitmagnet-db -- --ignored
           cargo test -p bitmagnet-dht-crawler --test pipeline_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test queue_pg -- --ignored --test-threads=1
@@ -1122,8 +1136,10 @@ jobs:
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
-          cargo test -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded -- --include-ignored --test-threads=1
+          cargo test --no-fail-fast -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded -- --include-ignored --test-threads=1
+          exit "${failed:-0}"
       - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         env:
           CGO_ENABLED: "0"
         run: |
@@ -1131,12 +1147,14 @@ jobs:
           BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
             cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
       - name: Check the Spock models, and the worker's recorded runs against them
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py models
           docs/dev/rust-rewrite/spec/campaigns.py traces
       - name: Run GraphQL PostgreSQL read parity
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/gql/gqlmodel \
@@ -1162,6 +1180,7 @@ jobs:
             --ignored --exact real_pg_queue_jobs_matches_go_without_mutation \
             --test-threads=1
       - name: Run GraphQL torrent-tag mutation differential
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/database/dao \
@@ -1184,6 +1203,7 @@ jobs:
             --ignored --exact real_pg_torrent_tag_mutations_match_go_with_isolated_writer \
             --test-threads=1
       - name: Run GraphQL queue mutation differential
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/queue/manager \
@@ -1209,6 +1229,7 @@ jobs:
             --ignored --exact real_pg_queue_mutations_match_go_with_isolated_writer \
             --test-threads=1
       - name: Run GraphQL torrent-delete Go-Rust-Go differential
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           psql -X "$BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_ADMIN_DATABASE_URL" \
@@ -1301,6 +1322,7 @@ jobs:
           go test -tags integration -count=1 ./internal/blocking \
             -run '^TestTorrentDeleteParityGoVerifyAfterRust$'
       - name: Run GraphQL torrent-reprocess Go-oracle differential
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/gql/resolvers \
@@ -1316,6 +1338,7 @@ jobs:
             --ignored --exact real_pg_torrent_reprocess_refuses_banned_deletions_before_any_write \
             --test-threads=1
       - name: Run full GraphQL reader authority gate
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/parity \
@@ -1372,11 +1395,13 @@ jobs:
             --ignored --exact full_router_uses_one_exact_reader_without_mutation \
             --test-threads=1
       - name: Read Go's lists of jobs and files page by page
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/database/search \
             -run '^TestPagesShowEveryJobAndFileOnce$'
       - name: Read Go's Torznab feed page by page, and compare it with its goldens
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/torznab \
@@ -1384,6 +1409,7 @@ jobs:
       # Run last: the Go oracle deliberately recreates and leaves the disposable
       # schema for the Rust real-router process.
       - name: Run Torznab real-router PostgreSQL parity
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/torznab \
