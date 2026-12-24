@@ -4,6 +4,7 @@ members = [
     "crates/bitmagnet-proto",
     "crates/bitmagnet-resolver",
     "crates/bitmagnet-common",
+    "crates/bitmagnet-program",
     "crates/bitmagnet-model",
     "crates/bitmagnet-db",
     "crates/bitmagnet-search",
@@ -18,6 +19,7 @@ members = [
     "crates/bitmagnet-service",
     "crates/bitmagnet-api",
     "crates/bitmagnet-graphql",
+    "crates/bitmagnet-batch-plan",
     "crates/bitmagnet-queue",
     "crates/bitmagnet-release",
     # Property tests against the running Go code; see its lib.rs.

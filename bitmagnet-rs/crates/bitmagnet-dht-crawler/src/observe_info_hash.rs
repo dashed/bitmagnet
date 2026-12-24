@@ -35,7 +35,7 @@ struct DhtInfoHashObservationStatsInner {
 
 /// Cloneable sender-free view of discard-only observation counters.
 #[derive(Clone, Default)]
-pub struct DhtInfoHashObservationStatsHandle {
+pub(crate) struct DhtInfoHashObservationStatsHandle {
     inner: Arc<DhtInfoHashObservationStatsInner>,
 }
 
@@ -59,7 +59,7 @@ pub struct DhtInfoHashObservationStats {
 impl DhtInfoHashObservationStatsHandle {
     /// Read the current counters without retaining the route or worker.
     #[must_use]
-    pub fn snapshot(&self) -> DhtInfoHashObservationStats {
+    pub(crate) fn snapshot(&self) -> DhtInfoHashObservationStats {
         DhtInfoHashObservationStats {
             observed: self.inner.observed.load(Ordering::Relaxed),
             input_closed: self.inner.input_closed.load(Ordering::Relaxed),
@@ -71,14 +71,16 @@ impl DhtInfoHashObservationStatsHandle {
 
 /// Owned terminal consumer for the first PostgreSQL-nonmutating DHT soak.
 #[must_use = "the observation worker must be run or deliberately dropped"]
-pub struct DhtInfoHashObservationWorker {
+pub(crate) struct DhtInfoHashObservationWorker {
     receiver: DhtInfoHashTriageReceiver,
     stats: DhtInfoHashObservationStatsHandle,
 }
 
 impl DhtInfoHashObservationWorker {
     /// Construct a taskless worker around the unique route receiver.
-    pub fn new(receiver: DhtInfoHashTriageReceiver) -> (Self, DhtInfoHashObservationStatsHandle) {
+    pub(crate) fn new(
+        receiver: DhtInfoHashTriageReceiver,
+    ) -> (Self, DhtInfoHashObservationStatsHandle) {
         let stats = DhtInfoHashObservationStatsHandle::default();
         (
             Self {
@@ -98,7 +100,7 @@ impl DhtInfoHashObservationWorker {
     /// Dropping this future returns no exit and makes no drain or accounting
     /// claim. Accepted queued observations may then be dropped with the owned
     /// receiver without contributing to either terminal counter.
-    pub async fn run<F>(mut self, shutdown: F) -> DhtInfoHashObservationWorkerExit
+    pub(crate) async fn run<F>(mut self, shutdown: F) -> DhtInfoHashObservationWorkerExit
     where
         F: Future<Output = ()>,
     {

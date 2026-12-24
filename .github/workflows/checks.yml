@@ -13,6 +13,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A pull request leaves out the jobs that read nothing of what it changes. The main line runs all.
+  changes:
+    name: which checks have to run
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.changes.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: .github/changed.py controls
+      - id: changes
+        run: |
+          run="$(.github/changed.py jobs checks.yml)"
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -40,6 +56,8 @@ jobs:
           args: --timeout=10m
 
   test:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'test')
     # The Ubuntu image has been downgraded and pinned for the `test` and `generated` jobs as they are broken on 24.04
     runs-on: ubuntu-22.04
     steps:
@@ -57,6 +75,8 @@ jobs:
 
   # This job runs all code generations and builds the WebUI, to check that everything is correctly committed
   generated:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'generated')
     runs-on: ubuntu-22.04
     services:
       # Label used to access the service container
@@ -102,6 +122,8 @@ jobs:
   # signal that a contract-surface golden has gone stale. Regenerate a stale
   # golden with the package's `-update` flag (see each test's header).
   golden-files:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'golden-files')
     name: parity golden files
     runs-on: ubuntu-latest
     steps:
@@ -123,6 +145,8 @@ jobs:
   # TODO(phase0 Lane C): remove `continue-on-error` and the directory guard once
   # internal/parity is committed and green.
   corpus:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'corpus')
     name: classifier corpus (Lane C runner)
     runs-on: ubuntu-latest
     continue-on-error: true
