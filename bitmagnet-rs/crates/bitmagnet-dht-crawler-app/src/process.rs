@@ -224,7 +224,7 @@ where
     } else {
         Box::pin(wait_for_stop(supervisor_stop_rx))
     };
-    let supervisor_run = supervisor.run(supervisor_shutdown);
+    let supervisor_run = supervisor.run(supervisor_shutdown, shutdown_timeout.time_to_finish());
     let snapshot = move || observability.snapshot();
     coordinate_tasks(
         signal,
@@ -490,10 +490,9 @@ where
     };
 
     let shutdown_started = Instant::now();
-    let total = shutdown_timeout.duration();
-    let reserve = Duration::from_secs((shutdown_timeout.seconds() / 4).min(5) as u64);
-    let graceful_deadline = shutdown_started + total - reserve;
-    let hard_deadline = shutdown_started + total;
+    // The supervisor ends by itself before that, unless something is wrong with it.
+    let graceful_deadline = shutdown_started + shutdown_timeout.time_to_end();
+    let hard_deadline = shutdown_started + shutdown_timeout.duration();
 
     let _ = supervisor_stop.send(true);
     let mut http_graceful_stop_sent = false;

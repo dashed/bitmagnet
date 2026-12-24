@@ -87,11 +87,11 @@ The owned scrape-worker checkpoint is
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`44c0a8fd4a015596a5ac13f70386281d020d08f916c9f98a02a85a34f746dbbb`.
+`888024154caff712158cb1e406aa966746db8ab2892ef61251176729a50c4f4c`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
-`990f4d503065ed08689df37881817386874f12cda2fdaeaeb56c05e12bbcc80e`.
+`e3b966631fcd035b721a6e505b2c368eb8c5c52f2e206c4465872f3d09ea0507`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
 `95e404de9539d54f102eb71dbc6687c9c4c29fe6d3f973b5def43fbd60f1833c`.
@@ -1041,9 +1041,9 @@ are completely consumed and must themselves be valid bounded bencode. After
 exact assembly, `bitmagnet_metainfo::parse_info_bytes` verifies the requested
 identity against the raw dictionary before returning `ParsedInfo`.
 
-The strict test-only consumer pins the seven-row, 35,547-byte LF JSONL oracle
+The strict test-only consumer pins the seven-row, 35,519-byte LF JSONL oracle
 at SHA-256
-`990f4d503065ed08689df37881817386874f12cda2fdaeaeb56c05e12bbcc80e`.
+`e3b966631fcd035b721a6e505b2c368eb8c5c52f2e206c4465872f3d09ea0507`.
 It recursively rejects unknown fields, rejects duplicate structural and map
 keys, requires explicit nullable branch keys, and pins the seven IDs,
 classifications, executions, five source digests, two dependency digests,
@@ -1052,9 +1052,9 @@ nonclaims. Runtime replay covers exact handshakes and validation precedence,
 metadata-size and extension-ID bounds, peer-ID-254 outbound requests versus
 local-ID-1 inbound responses, one/16,384/16,385-byte request grouping, the
 inclusive framed maximum, irrelevant and out-of-order piece traffic, malformed
-piece classifications, final requested-hash parsing, and the three controlled
-Go hazards. The source row is inspection-only; it is not upgraded to Rust
-runtime execution.
+piece classifications, final requested-hash parsing, a refused piece index, and
+the two controlled Go hazards. The source row is inspection-only; it is not
+upgraded to Rust runtime execution.
 
 The standalone peer-wire fixture makes no claim of retry, logging, metrics,
 DNS or hostname support, worker supervision, deployment, or production
@@ -1281,9 +1281,30 @@ So after a stop the pipeline waits only for the database. This is not what Go
 does: it cancels everything at once. `crawler_stages.spock` has the rules, and
 drives the real stages.
 
-The `run(shutdown)` of a single stage, which the rest of this section is about, is
-something else. It drops all that the stage has, and counts it. The supervisor uses
-it when another stage has failed.
+**A stop has a limit**, an argument of `run`. The supervisor starts the clock itself
+when the stop begins, whether it was told to stop, or the network, the maintenance
+or a stage has ended. So a crawler without a network does not stay there for good
+if the database is silent too.
+
+**When the time is up**, the supervisor tells every stage to drop what it has, and
+to count it. A batch that the database is writing counts as abandoned: it may be
+saved or not. The maintenance and the blocking finalizer are dropped, if they are
+still there. The runtime is told to stop after the stages, and has no limit of its
+own: it aborts its tasks then, and does not wait for the network. The writer
+process gives a stop 15 of its 20 seconds, and logs how many torrents and scrapes
+were not saved (`unsaved`). It drops the whole supervisor only if that has not
+ended 17.5 seconds after the process told it to stop.
+
+**How long a stop takes** is how long the database takes for the answers that it
+gives one after the other. With every queue full that is 4 batches, and at most 7
+answers if it is as slow with the v2 lookups before the batches and the last flush
+of the blocking manager (4 is measured, 7 is counted). So with a database that
+takes longer than about 2 seconds for an answer the time can be up first. Then the
+torrents and scrapes that were still queued are lost. The crawler asks for them
+again when it comes across their hashes again.
+
+For a single stage, that is the `run(shutdown)` which the rest of this section is
+about. The supervisor also uses it when another stage has failed.
 
 ### How a stage ends early
 
@@ -1619,7 +1640,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`44c0a8fd4a015596a5ac13f70386281d020d08f916c9f98a02a85a34f746dbbb`.
+`888024154caff712158cb1e406aa966746db8ab2892ef61251176729a50c4f4c`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the

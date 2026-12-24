@@ -14,6 +14,7 @@ on:
     branches: [main, develop, alberto/my-fork]
     paths:
       - "bitmagnet-rs/**"
+      - "bitmagnet-lean/**"
       - "docs/dev/rust-rewrite/spec/**"
       - "go.mod"
       - "go.sum"
@@ -44,6 +45,7 @@ on:
   pull_request:
     paths:
       - "bitmagnet-rs/**"
+      - "bitmagnet-lean/**"
       - "docs/dev/rust-rewrite/spec/**"
       - "go.mod"
       - "go.sum"
@@ -247,6 +249,8 @@ jobs:
           (cd .. && go test -tags integration -count=1 ./internal/database/search \
             -run '^TestPeriodsMeetInPostgreSQL$')
           cargo test -p bitmagnet-search-query --test time_frames_pg -- --ignored
+      - name: Search for a text without a word
+        run: cargo test -p bitmagnet-search-query --test without_words_pg -- --ignored
       - name: Fill the indexes and a Parquet delta from that database
         run: |
           cargo test -p bitmagnet-search --bin backfill --bin bitmagnet-pathsearch-backfill -- \
@@ -1313,6 +1317,11 @@ jobs:
             -p bitmagnet-graphql --test full_reader_pg -- \
             --ignored --exact full_router_uses_one_exact_reader_without_mutation \
             --test-threads=1
+      - name: Read Go's lists of jobs and files page by page
+        working-directory: ${{ github.workspace }}
+        run: |
+          go test -tags integration -count=1 ./internal/database/search \
+            -run '^TestPagesShowEveryJobAndFileOnce$'
       - name: Read Go's Torznab feed page by page, and compare it with its goldens
         working-directory: ${{ github.workspace }}
         run: |
@@ -1353,6 +1362,57 @@ jobs:
           overwrite: true
           retention-days: 1
 
+  # Proofs about the Rust code's rules, and the definitions that they are about beside that code. It
+  # has no database, and takes only what official Lean, built from nothing, says.
+  lean:
+    name: Lean proofs, and their definitions beside the Rust code
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      LEAN_ARCHIVE: lean-4.36.0-linux.tar.zst
+      LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+      - name: Keep the download of Lean
+        uses: actions/cache@v4
+        with:
+          path: ~/lean-download
+          key: lean-${{ env.LEAN_SHA256 }}
+      - name: Install Lean
+        run: |
+          mkdir -p ~/lean-download "$RUNNER_TEMP/lean"
+          cd ~/lean-download
+          [ -f "$LEAN_ARCHIVE" ] || curl --fail --silent --show-error --location --retry 3 \
+            --output "$LEAN_ARCHIVE" \
+            "https://github.com/leanprover/lean4/releases/download/v4.36.0/$LEAN_ARCHIVE"
+          echo "$LEAN_SHA256  $LEAN_ARCHIVE" | sha256sum --check
+          tar --zstd --extract --file "$LEAN_ARCHIVE" --directory "$RUNNER_TEMP/lean" --strip-components 1
+          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+      - name: Start the record of what runs
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      - name: Build the proofs, and check which theorems there are and what they rest on
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py theorems
+      - name: Compare the Rust code with the definitions
+        run: |
+          BITMAGNET_LEAN_BATCH_PLANNER="$GITHUB_WORKSPACE/bitmagnet-lean/.lake/build/bin/batch-planner" \
+            cargo test -p bitmagnet-queue --test lean_batch_planner -- --ignored --nocapture
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-lean
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   # `cargo test` leaves out what needs a database, or minutes, and passes. Each of those tests has to
   # have passed in one of the jobs here.
   every-test-ran:
@@ -1362,6 +1422,7 @@ jobs:
       - test-long
       - test-search-pg
       - live-go-parity
+      - lean
       - drive-pg
       - test-pg
     runs-on: ubuntu-latest

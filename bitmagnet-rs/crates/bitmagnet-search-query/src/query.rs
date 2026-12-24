@@ -21,6 +21,7 @@ use crate::order::{total_order, TorrentContentOrderField};
 use crate::params::TorznabSearchParams;
 use crate::result::{derive_title, dht_seen_stats, SearchResultItem, TorrentSourceInfo};
 use bitmagnet_db::{BoundedError, Reader, Snapshot};
+use bitmagnet_fts::Tsquery;
 use bitmagnet_model::{
     Content, ContentType, FileType, FilesStatus, InfoHash, Torrent, TorrentContent,
 };
@@ -86,8 +87,8 @@ pub enum Bind {
     Bytea(Vec<u8>),
     /// A `text` value (content type, resolution, source, id, tag ...).
     Text(String),
-    /// A pre-tokenised tsquery string, cast `::tsquery` at the placeholder.
-    Tsquery(String),
+    /// The words of a text, cast `::tsquery` at the placeholder.
+    Tsquery(Tsquery),
     /// An RFC3339 UTC timestamp string, cast `::timestamptz` at the placeholder.
     Timestamp(String),
     /// A PostgreSQL text array, cast `::text[]` at the placeholder.
@@ -344,9 +345,8 @@ impl SearchQuery {
         for bind in self.binds() {
             query = match bind {
                 Bind::Bytea(value) => query.bind(value),
-                Bind::Text(value) | Bind::Tsquery(value) | Bind::Timestamp(value) => {
-                    query.bind(value)
-                }
+                Bind::Text(value) | Bind::Timestamp(value) => query.bind(value),
+                Bind::Tsquery(value) => query.bind(value.as_str()),
                 Bind::TextArray(value) => query.bind(value),
             };
         }
@@ -665,10 +665,8 @@ pub fn build_query(_params: &TorznabSearchParams) -> Result<SearchQuery> {
         config: &config,
         now: Utc::now(),
     };
-    let tsquery_placeholder = _params.query.as_ref().and_then(|raw| {
-        (!raw.is_empty())
-            .then(|| state.push_bind(Bind::Tsquery(bitmagnet_fts::app_query_to_tsquery(raw))))
-    });
+    let tsquery = _params.query.as_deref().and_then(Tsquery::parse);
+    let tsquery_placeholder = tsquery.map(|tsquery| state.push_bind(Bind::Tsquery(tsquery)));
 
     let mut where_conditions = Vec::new();
     if let Some(placeholder) = &tsquery_placeholder {
@@ -1817,7 +1815,7 @@ mod tests {
         assert_query(
             params,
             "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE torrent_contents.tsv @@ $1::tsquery\nORDER BY ts_rank_cd(torrent_contents.tsv, $1::tsquery) DESC, torrent_contents.id DESC\nLIMIT 50",
-            &[Bind::Tsquery("foo".to_owned())],
+            &[Bind::Tsquery(Tsquery::parse("foo").unwrap())],
         );
     }
 

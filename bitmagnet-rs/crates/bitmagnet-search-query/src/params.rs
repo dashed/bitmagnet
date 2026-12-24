@@ -23,7 +23,8 @@ pub struct TorznabSearchParams {
     /// Raw free-text query in bitmagnet's app-query syntax (Go
     /// `torznab.SearchRequest.Query`, passed to `query.SearchString`). `None`
     /// or empty means no full-text predicate AND no relevance ordering is
-    /// applicable. Q tokenizes this to a `tsquery` internally (see
+    /// applicable. A text without a word, such as `*`, means no predicate, and
+    /// every row is as relevant. Q tokenizes this to a `tsquery` internally (see
     /// `CONTRACT.md` §Full-text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,

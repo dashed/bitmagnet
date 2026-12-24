@@ -332,6 +332,57 @@ class Everywhere(unittest.TestCase):
         self.assertIn("TWO TESTS   test persist_pg::saves:", printed)
 
 
+class Theorems(unittest.TestCase):
+    """What Theorems.lean prints, against lines for the job that builds the proofs."""
+
+    WANTED = {"theorem Queue.ends": "propext, Quot.sound",
+              "theorem Queue.known_limit_zero": "no axioms"}
+    ENDS = '{"name":"Queue.ends","theorem":true,"replaced":false,"axioms":["propext","Quot.sound"]}\n'
+    ZERO = '{"name":"Queue.known_limit_zero","theorem":true,"replaced":false,"axioms":[]}\n'
+
+    def judge(self, text, wanted=WANTED):
+        results, broken = campaigns.collect(campaigns.from_lean(text))
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            return campaigns.compare("lean", wanted, results, broken), printed.getvalue()
+
+    def test_each_is_proven(self):
+        code, printed = self.judge(self.ENDS + self.ZERO)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("Holds: 1\n  theorem Queue.ends  propext, Quot.sound\n", printed)
+        self.assertIn("Known limits: 1\n  theorem Queue.known_limit_zero  no axioms\n", printed)
+
+    def test_one_thing_wrong(self):
+        native = "Queue.ends._native.native_decide.ax_1"
+        definition = self.ENDS.replace("ends", "handle").replace("true", "false")
+        for what, text, want_code, want in (
+            ("a theorem is gone", self.ZERO, 2, "DID NOT RUN theorem Queue.ends"),
+            ("nothing was listed", "", 2, "DID NOT RUN theorem Queue.known_limit_zero"),
+            ("a theorem is new", self.ENDS + self.ZERO + self.ZERO.replace("zero", "one"), 2,
+             "under [lean]:\ntheorem Queue.known_limit_one  no axioms"),
+            ("it needs another axiom", self.ENDS + self.ZERO.replace("[]", '["propext"]'), 1,
+             "WRONG END   theorem Queue.known_limit_zero: `propext`, not `no axioms`"),
+            ("a proof is left out", self.ENDS.replace("propext", "sorryAx") + self.ZERO, 2,
+             "NO VERDICT  theorem Queue.ends: error: rests on sorryAx"),
+            ("a proof trusts the compiler", self.ENDS.replace("propext", native) + self.ZERO, 2,
+             f"error: rests on {native}"),
+            ("a definition is left out",
+             self.ENDS + self.ZERO + definition.replace("propext", "sorryAx"), 2,
+             "NO VERDICT  definition Queue.handle: error: rests on sorryAx"),
+            ("the program is another one",
+             self.ENDS + self.ZERO + definition.replace('"replaced":false', '"replaced":true'), 2,
+             "NO VERDICT  definition Queue.handle: error: the program runs other code"),
+        ):
+            with self.subTest(what):
+                code, printed = self.judge(text)
+                self.assertIn(want, printed)
+                self.assertEqual(code, want_code, printed)
+
+    def test_the_list_cannot_allow_an_axiom(self):
+        code, _ = self.judge(self.ZERO.replace("[]", '["sorryAx"]'),
+                             {"theorem Queue.known_limit_zero": "error: rests on sorryAx"})
+        self.assertEqual(code, 2)
+
+
 class TestBinaries(unittest.TestCase):
     """ran.sh, on stand-ins that print what a test binary of Cargo or Go prints."""
 
