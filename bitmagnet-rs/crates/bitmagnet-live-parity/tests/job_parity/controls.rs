@@ -217,6 +217,7 @@ fn each_outcome_is_a_run_of_the_model() {
             "insert_owed",
             "publish",
             "publish_nothing",
+            "refused_write",
         ],
         unobserved: UNOBSERVED,
     });

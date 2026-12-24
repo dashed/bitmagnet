@@ -32,8 +32,8 @@ pub(crate) fn checkers() -> [Mutex<Checker>; 2] {
 }
 
 /// The priority of a job that was queued beside the scenario's, so that it runs
-/// after it.
-const LAST: i32 = 20;
+/// after it. The jobs of a split have the scenario's own, which is 20 at most.
+const LAST: i32 = 21;
 
 /// More polls than any job here needs, with those that it queues.
 const MAX_POLLS: usize = 12;
