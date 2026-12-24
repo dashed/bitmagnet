@@ -1065,6 +1065,14 @@ jobs:
         run: |
           cargo test -p bitmagnet-dht-crawler --lib -- --nocapture \
             --exact pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model
+      # The job `test` runs this too, but shows nothing of a test that passes. Not recorded, as
+      # each broken crawler would be a campaign of its own.
+      - name: Show the shortest history that finds each broken crawler
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          env -u CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER \
+            cargo test -p bitmagnet-dht-crawler --lib -- --nocapture \
+            --exact pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
