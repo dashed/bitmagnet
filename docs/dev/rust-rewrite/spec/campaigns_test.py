@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 import campaigns
+import kani_controls
 
 LIST = """
 [job]
@@ -641,6 +642,17 @@ class Harnesses(unittest.TestCase):
         ended = "error: it has no cover, so nothing shows that it reaches anything"
         wanted = self.WANTED | {"harness bloom::proofs::cells": ended}
         self.assertEqual(self.judge(no_cover, wanted)[0], 2)
+
+
+class KaniControls(unittest.TestCase):
+    def test_each_fits_the_code_and_a_harness_that_runs(self):
+        lines = campaigns.expected("harness")
+        for (crate, file, module), controls in kani_controls.CONTROLS.items():
+            code = (kani_controls.RUST / "crates" / crate / file).read_text()
+            for bug, harness, _, *edits in controls:
+                with self.subTest(bug):
+                    self.assertNotEqual(kani_controls.planted(code, edits), code)
+                    self.assertIn(f"harness {crate.replace('-', '_')}::{module}::{harness}", lines)
 
 
 class TestBinaries(unittest.TestCase):

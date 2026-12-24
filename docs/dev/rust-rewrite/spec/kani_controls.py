@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Plants bugs in the Rust code that Kani proves something about, one at a time, and runs the proofs that
+have to refuse it.
+
+    kani_controls.py            all of them, after the unmodified code
+    kani_controls.py CRATE K/N  those of a crate, every Nth from the Kth on
+    kani_controls.py list       what there is, if each still fits the code
+
+Each control names the harness and the check in it that fails, from before it ran. Another check that
+fails, a proof that runs out of time and code that does not compile are not good enough. Run it on a copy
+or on a clean tree: it changes the files, and puts them back.
+"""
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+RUST = Path(__file__).resolve().parents[4] / "bitmagnet-rs"
+BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
+ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
+BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
+
+# The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
+CONTROLS = {
+    BLOOM: [
+        ("a read takes a bit of the next cell", "reading_a_cell_of_2_bits_gives_them",
+         "value >> place & 1 == 1",
+         ("data[byte_index] >> byte_offset) & mask)", "data[byte_index] >> byte_offset) & (mask << 1 | 1))")),
+        ("a read puts the bits of the second byte over those of the first",
+         "reading_a_cell_of_3_bits_gives_them", "value >> place & 1 == 1",
+         ("        output_shift += take;\n", "")),
+        ("a write clears a bit of the next cell", "writing_a_cell_changes_its_bits_and_no_others",
+         "bit(cells, position) == expected",
+         ("(data[byte_index] & !mask)", "(data[byte_index] & !(mask << 1 | mask))")),
+        ("a write puts the same bits into both bytes", "writing_a_cell_changes_its_bits_and_no_others",
+         "bit(cells, position) == expected",
+         ("value = if take == 8 { 0 } else { value >> take };", "value = if take == 8 { 0 } else { value };")),
+        ("an index can be the number of cells", "every_index_is_the_index_of_a_cell", "index < cell_count",
+         ("% cell_count as u64) as usize", "% (cell_count as u64 + 1)) as usize")),
+        ("the bytes of the cells are rounded down",
+         "a_geometry_is_accepted_if_and_only_if_it_keeps_the_documented_limits", "geometry == expected",
+         (".checked_add(7)", ".checked_add(0)")),
+        ("a filter can have one bit more than 2^32",
+         "a_geometry_is_accepted_if_and_only_if_it_keeps_the_documented_limits",
+         "geometry.is_ok() == within_limits",
+         ("packed_bits as u128 > GO_MUTATION_BIT_CAPACITY {", "packed_bits as u128 > GO_MUTATION_BIT_CAPACITY + 1 {")),
+        ("the number of bits wraps around",
+         "a_geometry_is_accepted_if_and_only_if_it_keeps_the_documented_limits",
+         "geometry.is_ok() == within_limits",
+         (".checked_mul(usize::from(bits_per_cell))\n            .ok_or(StableBloomGeometryError::PackedLengthOverflow)?",
+          ".wrapping_mul(usize::from(bits_per_cell))")),
+        ("a decrement goes below zero", "a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero",
+         "attempt to subtract with overflow", ("        if value != 0 {\n", "        if value != 0 || offset == 0 {\n")),
+        ("a decrement leaves out the last cell of its run",
+         "a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero", "held(cells, width, index) == expected",
+         ("for offset in 0..count {", "for offset in 0..count.saturating_sub(1) {")),
+        ("a decrement takes one cell too many",
+         "a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero", "held(cells, width, index) == expected",
+         ("for offset in 0..count {", "for offset in 0..count + 1 {")),
+        ("a decrement stops at the last cell of the filter",
+         "a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero", "invariant",
+         ("            ahead - cell_count\n", "            cell_count - 1\n")),
+        ("`add` leaves out a cell of the entry", "right_after_add_an_entry_is_found", "filter.test(&[0])",
+         ("for ordinal in 0..self.geometry.hash_functions() {\n            let index = bloom_index(low, high, ordinal, self.geometry.cell_count());\n            set_cell(",
+          "for ordinal in 1..self.geometry.hash_functions() {\n            let index = bloom_index(low, high, ordinal, self.geometry.cell_count());\n            set_cell(")),
+        ("`add` decrements after it has filled the cells",
+         "add_fills_the_cells_of_the_entry_and_decrements_one_run",
+         "after == after_an_add(&filter, &entry, start, index, before)",
+         ("        self.decrement(source);\n        let (low, high) = hash_kernel(data);\n        for ordinal",
+          "        let (low, high) = hash_kernel(data);\n        for ordinal"),
+         ("                self.geometry.max_cell_value(),\n            );\n        }\n        self\n",
+          "                self.geometry.max_cell_value(),\n            );\n        }\n        self.decrement(source);\n        self\n")),
+        ("`add` fills a cell with one less", "an_entry_outlives_two_more_but_not_always_three", "filter.test(&[0])",
+         ("                index,\n                self.geometry.max_cell_value(),\n            );",
+          "                index,\n                self.geometry.max_cell_value() - 1,\n            );")),
+        ("`test` is content with one cell", "test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero",
+         "found == (zeros == 0)",
+         ("(0..self.geometry.hash_functions()).all(", "(0..self.geometry.hash_functions()).any(")),
+        ("`test` finds everything", "a_new_filter_finds_nothing", "test(&entry)",
+         ("self.geometry.bits_per_cell(), index) != 0\n", "self.geometry.bits_per_cell(), index) < 255\n")),
+        ("`test_and_add` looks after the decrement", "test_and_add_answers_like_test_and_leaves_what_add_leaves",
+         "answer == found",
+         ("        let mut member = true;\n", "        let mut member = true;\n        self.decrement(source);\n"),
+         ("        self.decrement(source);\n        let max =", "        let max =")),
+        ("the numbers have their lowest byte first",
+         "a_filter_is_written_as_go_writes_it_and_read_back_unchanged", "is_header(bytes, geometry, &indexes)",
+         ("writer.write_all(&value.to_be_bytes())", "writer.write_all(&value.to_le_bytes())"),
+         ("u64::from_be_bytes(bytes)", "u64::from_le_bytes(bytes)")),
+        ("bytes after the end are accepted", "a_stream_of_a_wrong_length_is_an_error", "TrailingBytes",
+         ("            std::cmp::Ordering::Greater => {\n                return Err(StableBloomCodecError::TrailingBytes {\n                    expected: expected.encoded_bytes(),\n                    actual_at_least: bytes.len(),\n                })\n            }",
+          "            std::cmp::Ordering::Greater => {}")),
+        ("an index can be one too high", "a_stream_is_accepted_if_and_only_if_its_header_is_right",
+         "decoded.is_ok() == in_range", ("if index >= expected.cell_count() {", "if index > expected.cell_count() {")),
+    ],
+    ADDRESS: [
+        ("the port has its low byte first", "an_address_is_written_as_specified_and_read_back",
+         "written[place] == specified(address, place)",
+         ("self.port.to_be_bytes()", "self.port.to_le_bytes()"),
+         ("let port = u16::from_be_bytes(", "let port = u16::from_le_bytes(")),
+        ("the port of IPv6 is read from the address", "an_address_is_written_as_specified_and_read_back",
+         "CompactAddr::decode(&written) == Ok(address)",
+         ("(IpAddr::V6(Ipv6Addr::from(octets)), &value[16..])", "(IpAddr::V6(Ipv6Addr::from(octets)), &value[14..16])")),
+        ("7 bytes are an address", "only_strings_of_6_or_18_bytes_are_addresses", "value.len() == length(address)",
+         ("            6 => (\n", "            6 | 7 => (\n"), ("                &value[4..],\n", "                &value[4..6],\n")),
+        ("what follows an ID is left out", "only_strings_of_20_bytes_are_ids", "read.is_ok() == (value.len() == 20)",
+         ("        let bytes: [u8; 20] = value\n", "        let bytes: [u8; 20] = value[..value.len().min(20)]\n")),
+        ("the digits of an ID are capital letters", "an_id_is_40_lowercase_hexadecimal_digits_and_read_back",
+         "text.as_bytes()[place]", ("hex::encode(self.0)", "hex::encode_upper(self.0)")),
+        ("the ID of a node is read behind its address", "a_node_is_written_as_specified_and_read_back",
+         "CompactNode::decode(&written) == Ok(node)", ("&value[..20]", "&value[value.len() - 20..]")),
+    ],
+    BACKOFF: [
+        ("the wait has no limit, as it was", "the_wait_is_the_formula_up_to_the_longest_wait",
+         "attempt to multiply with overflow",
+         ("    limited(u64::from(counted).pow(4) + 16)\n",
+          "    let _ = counted;\n    u64::from(retry_count).pow(4) + 16\n")),
+        ("the wait wraps around", "the_wait_is_the_formula_up_to_the_longest_wait", "wait == expected",
+         ("    limited(u64::from(counted).pow(4) + 16)\n",
+          "    let _ = counted;\n    limited(u64::from(retry_count).wrapping_pow(4).wrapping_add(16))\n")),
+        ("the wait stops growing one retry too early", "the_wait_is_the_formula_up_to_the_longest_wait",
+         "wait == expected", ("RETRIES_FOR_THE_LONGEST_WAIT: u32 = 310;", "RETRIES_FOR_THE_LONGEST_WAIT: u32 = 309;")),
+        ("the random part comes on top of the longest wait", "every_wait_lies_within_its_envelope",
+         "wait <= envelope.max_seconds()",
+         ("    limited(deterministic_seconds(retry_count) + u64::from(jitter) * u64::from(retry_count))\n",
+          "    deterministic_seconds(retry_count) + u64::from(jitter) * u64::from(retry_count)\n")),
+        ("a draw can be its limit", "every_draw_is_below_its_limit", "drawn < limit",
+         ("(z % u64::from(max)) as u32", "(z % (u64::from(max) + 1)) as u32")),
+    ],
+}
+
+
+def kani(crate, harnesses):
+    """How each harness ended: the failed checks of one that is refuted, and None if it is proven."""
+    with tempfile.TemporaryDirectory() as scratch:
+        file = Path(scratch) / "kani.json"
+        done = subprocess.run(
+            ["cargo", "kani", "--package", crate, "--output-format", "terse", "--exact",
+             *(option for name in harnesses for option in ("--harness", name)),
+             "-Z", "unstable-options", "--harness-timeout", "15m",
+             "-Z", "export-json", "--export-json", file],
+            cwd=RUST, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        report = json.loads(file.read_text()) if file.exists() else {"harnesses": []}
+    ended = {}
+    for harness in report["harnesses"]:
+        if harness["outcome"]["kind"] != "COMPLETED":
+            ended[harness["name"]] = [f"no verdict: {harness['outcome']['kind']}"]
+        elif harness["outcome"]["verdict"] != "SUCCESS":
+            ended[harness["name"]] = sorted({check["description"] for check in harness["failed_properties"]})
+        else:
+            ended[harness["name"]] = None
+    for name in harnesses:
+        if name not in ended:
+            print(done.stdout[-6000:])
+            ended[name] = ["no verdict: it did not run"]
+    return ended
+
+
+def planted(text, edits):
+    for old, new in edits:
+        if text.count(old) != 1:
+            raise SystemExit(f"`{old}` is {text.count(old)} times in the code, so this control needs a change")
+        text = text.replace(old, new)
+    return text
+
+
+def run(crate, file, module, controls):
+    wrong = []
+    print(f"{crate}, unmodified", flush=True)
+    for name, failed in kani(crate, sorted({f"{module}::{harness}" for _, harness, *_ in controls})).items():
+        print(f"  {'proven' if failed is None else failed}  {name}", flush=True)
+        if failed is not None:
+            wrong.append(f"{name} fails without a bug")
+    path = RUST / "crates" / crate / file
+    original = path.read_text()
+    for bug, harness, check, *edits in controls:
+        try:
+            path.write_text(planted(original, edits))
+            failed = kani(crate, [f"{module}::{harness}"])[f"{module}::{harness}"]
+        finally:
+            path.write_text(original)
+        caught = failed is not None and any(check in one for one in failed)
+        print(f"{'refused' if caught else 'NOT AS PREDICTED'}: {bug}\n  {harness}: "
+              + ("proven" if failed is None else "; ".join(failed)), flush=True)
+        if not caught:
+            wrong.append(bug)
+    return wrong
+
+
+def main():
+    crate, part = (sys.argv[1:] + ["", "1/1"][len(sys.argv) - 1:])[:2]
+    if crate == "list":
+        for (crate, file, _), controls in CONTROLS.items():
+            for bug, harness, _, *edits in controls:
+                planted((RUST / "crates" / crate / file).read_text(), edits)
+                print(f"{crate}: {bug}, refused by {harness}")
+        return 0
+    first, step = map(int, part.split("/"))
+    wrong = [one for (name, *rest), controls in CONTROLS.items() if crate in ("", name)
+             for one in run(name, *rest, controls[first - 1::step])]
+    print(*(["", "Not as predicted:", *wrong] if wrong else
+            ["Each was refused, for the reason that was predicted."]), sep="\n")
+    return 1 if wrong else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
