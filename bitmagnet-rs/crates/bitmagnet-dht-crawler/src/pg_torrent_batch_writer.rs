@@ -10,7 +10,7 @@ use bitmagnet_model::InfoHash;
 use sqlx::{Postgres, QueryBuilder};
 
 use crate::batch_write::DhtBatchWriteError;
-use crate::pg_save::{inserts, save_again, Insert};
+use crate::pg_save::{inserts, Insert, PgSaver};
 use crate::{
     DhtTorrentBatchWriter, DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite,
     DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan, DhtTorrentWrite,
@@ -115,8 +115,8 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
 ///
 /// - What PostgreSQL would refuse in the plan itself is an error before the transaction begins.
 /// - A plan is tried three times in all if the error may pass, such as a broken connection, with a pause
-///   in between. Saving a plan again changes nothing.
-/// - It is rejected if every try has ended without a `COMMIT`, and its outcome is unknown if one was not
+///   in between. Saving a plan again changes nothing. Each try has a time limit.
+/// - It is rejected if no try can have saved it, and its outcome is unknown if a `COMMIT` was not
 ///   answered.
 /// - The torrents are written in the order of their info hashes. So two writers with the same torrents
 ///   wait for each other and don't deadlock.
@@ -127,22 +127,29 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
 #[derive(Clone, Debug)]
 #[must_use = "the adapter must be installed as a DHT torrent batch writer"]
 pub struct PgDhtTorrentBatchWriter {
-    pool: PgPool,
-    pause: Duration,
+    saver: PgSaver,
 }
 
 impl PgDhtTorrentBatchWriter {
     /// Wrap an already configured, application-owned pool.
     pub const fn new(pool: PgPool) -> Self {
         Self {
-            pool,
-            pause: Duration::from_secs(1),
+            saver: PgSaver::new(pool),
         }
     }
 
-    /// Waits this long before it tries again.
+    /// Gives up a try after this long, instead of two minutes.
+    pub fn with_limit(self, limit: Duration) -> Self {
+        Self {
+            saver: self.saver.with_limit(limit),
+        }
+    }
+
+    /// Waits this long before it tries again, instead of a second.
     pub fn with_pause(self, pause: Duration) -> Self {
-        Self { pause, ..self }
+        Self {
+            saver: self.saver.with_pause(pause),
+        }
     }
 }
 
@@ -153,12 +160,7 @@ impl DhtTorrentBatchWriter for PgDhtTorrentBatchWriter {
         plan: &DhtTorrentTransactionPlan,
     ) -> Result<(), DhtBatchWriteError> {
         let prepared = prepare_plan(plan).map_err(DhtBatchWriteError::rejected)?;
-        let saved = save_again(
-            &self.pool,
-            || prepared.inserts(),
-            &plan.queue_jobs,
-            self.pause,
-        );
+        let saved = (self.saver).save_again(|| prepared.inserts(), &plan.queue_jobs);
         Ok(saved.await?)
     }
 }
@@ -641,6 +643,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use bitmagnet_db::BoundedError;
     use bitmagnet_model::{FilesStatus, TorrentFileSummary};
     use bitmagnet_queue::{process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJobOptions};
     use sqlx::postgres::PgPoolOptions;
@@ -1318,7 +1321,7 @@ mod tests {
             assert!(matches!(&error, DhtBatchWriteError::Rejected { .. }));
             assert!(matches!(
                 typed_source::<PgSaveError>(&error),
-                PgSaveError::Begin(sqlx::Error::PoolClosed)
+                PgSaveError::Begin(BoundedError::Database(sqlx::Error::PoolClosed))
             ));
         }
 

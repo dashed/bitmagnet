@@ -143,7 +143,25 @@ impl<T> BoundedTransaction<T> {
         }
     }
 
-    /// Commits, and gives out the rows of the last query.
+    /// Runs `query`, whose rows nobody needs. The commit gives out what it would without it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::fetch_all`].
+    pub async fn execute(
+        self,
+        query: Query<'_, Postgres, PgArguments>,
+    ) -> Result<Self, BoundedError> {
+        let (returned, transaction) = self.split();
+        let (_, transaction) = transaction.fetch_all(query).await?.split();
+        Ok(Self {
+            connection: transaction.connection,
+            until: transaction.until,
+            returned,
+        })
+    }
+
+    /// Commits, and gives out the rows of the last [`Self::fetch_all`].
     ///
     /// # Errors
     ///

@@ -1,7 +1,8 @@
 //! What becomes of the torrents that the crawler saves, on PostgreSQL.
 //!
 //! The crawler's part is the real [`DhtPersistTorrentWorker`] with its real
-//! writer, and the jobs are claimed and settled by the real [`QueueStore`]. Each
+//! writer, and the jobs are claimed and settled by the real [`QueueStore`]. `sources`
+//! has the other worker of the crawler that saves. Each
 //! test works in a copy of the database that `BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL`
 //! names, and reads what is left over connections of its own.
 //!
@@ -17,4 +18,5 @@ mod database;
 mod drive;
 mod histories;
 mod rows;
+mod sources;
 mod worker;

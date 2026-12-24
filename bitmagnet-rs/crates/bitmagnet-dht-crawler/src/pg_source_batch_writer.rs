@@ -1,6 +1,7 @@
 //! PostgreSQL adapter for atomic DHT source-batch persistence.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_db::PgPool;
@@ -8,7 +9,7 @@ use bitmagnet_dht::Id20;
 use sqlx::{Postgres, QueryBuilder};
 
 use crate::batch_write::DhtBatchWriteError;
-use crate::pg_save::{inserts, save};
+use crate::pg_save::{inserts, PgSaver};
 use crate::{DhtSourceBatchWriter, DhtSourceWrite};
 
 /// Maximum number of source rows emitted by one dynamic SQL statement.
@@ -56,7 +57,10 @@ pub(crate) enum PgDhtSourceBatchWriterError {
 ///
 /// - What PostgreSQL would refuse in the batch itself is an error before the transaction begins.
 /// - A torrent that is not in the database is left out, and that is no error.
-/// - A batch is not tried again, as each time counts as one more time that the torrent was seen.
+/// - A batch is not tried again, as each time counts as one more time that the torrent was seen. It has
+///   a time limit.
+/// - It is rejected if nothing of it can be saved, and its outcome is unknown if the `COMMIT` was not
+///   answered.
 /// - The rows are written in the order of their info hashes. So two writers with the same torrents wait
 ///   for each other and don't deadlock.
 /// - They get the time of PostgreSQL, where Go sends its own.
@@ -65,13 +69,22 @@ pub(crate) enum PgDhtSourceBatchWriterError {
 #[derive(Clone, Debug)]
 #[must_use = "the adapter must be installed as a DHT source batch writer"]
 pub struct PgDhtSourceBatchWriter {
-    pool: PgPool,
+    saver: PgSaver,
 }
 
 impl PgDhtSourceBatchWriter {
     /// Wrap an already configured, application-owned pool.
     pub const fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            saver: PgSaver::new(pool),
+        }
+    }
+
+    /// Gives up a batch after this long, instead of two minutes.
+    pub fn with_limit(self, limit: Duration) -> Self {
+        Self {
+            saver: self.saver.with_limit(limit),
+        }
     }
 }
 
@@ -88,7 +101,7 @@ impl DhtSourceBatchWriter for PgDhtSourceBatchWriter {
             PG_DHT_SOURCE_WRITE_CHUNK_LIMIT,
             build_upsert_query,
         );
-        Ok(save(&self.pool, inserts, &[]).await?)
+        Ok(self.saver.save(inserts, &[]).await?)
     }
 }
 
@@ -155,6 +168,7 @@ mod tests {
     use std::future::Future;
     use std::sync::Arc;
 
+    use bitmagnet_db::BoundedError;
     use sqlx::postgres::PgPoolOptions;
     use sqlx::{Arguments, Execute, Type, TypeInfo};
 
@@ -368,7 +382,7 @@ mod tests {
         assert!(matches!(&begin, DhtBatchWriteError::Rejected { .. }));
         assert!(matches!(
             typed_source::<PgSaveError>(&begin),
-            PgSaveError::Begin(sqlx::Error::PoolClosed)
+            PgSaveError::Begin(BoundedError::Database(sqlx::Error::PoolClosed))
         ));
     }
 }

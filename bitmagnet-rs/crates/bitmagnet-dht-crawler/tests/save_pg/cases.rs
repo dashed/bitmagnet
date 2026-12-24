@@ -1,10 +1,12 @@
 //! One batch at a time, with one thing in its way.
 
+use std::time::Duration;
+
 use bitmagnet_dht_crawler::DhtPersistTorrentRequest;
 use bitmagnet_queue::JobVerdict;
 
 use super::commit_proxy::Fate;
-use super::crawler::{hashes, torrent, Answer, Crawler, Stop};
+use super::crawler::{hashes, save_directly, torrent, Answer, Crawler, Stop};
 use super::database::Database;
 use super::worker;
 
@@ -128,6 +130,54 @@ async fn three_commits_without_a_reply_are_unknown() {
     commit(&database, &mut crawler, &next).await;
 
     crawler.kill(&database).await;
+    database.drop().await;
+}
+
+/// Without a time limit, each of these would hold up the crawler for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_save_without_an_answer_is_given_up_and_tried_again() {
+    let database = Database::copy("silent").await;
+    let limit = Duration::from_secs(2);
+    let mut crawler =
+        Crawler::start_with(&database, "one", 3, |writer| writer.with_limit(limit)).await;
+
+    // A statement waits for a lock that nobody lets go of.
+    let mut lock = database.pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE torrent_pieces IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .expect("lock a table");
+    let batch = torrents("locked", 3);
+    assert_eq!(crawler.save(&database, &batch).await, Stop::Rests);
+    lock.rollback().await.expect("let go of the table");
+    assert_eq!(saved(&database, &batch).await, 0);
+    assert_eq!(crawler.again(&database).await, Stop::Commits);
+    commit(&database, &mut crawler, &batch).await;
+
+    // The connection dies with the COMMIT, and nobody says so.
+    let batch = torrents("silent", 3);
+    assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
+    assert_eq!(crawler.give_up(&database).await, Stop::Rests);
+    assert_eq!(crawler.again(&database).await, Stop::Commits);
+    commit(&database, &mut crawler, &batch).await;
+
+    crawler.kill(&database).await;
+    database.drop().await;
+}
+
+/// PostgreSQL has answered, so there is nothing unknown about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_refused_commit_is_a_refusal() {
+    let database = Database::copy("refused").await;
+    database.refuse_commits().await;
+    let batch = torrents("refused", 3);
+    let stats = save_directly(&database, &batch).await;
+    assert_eq!(stats.writer_rejected_projected, 3, "{stats:?}");
+    assert_eq!(stats.writer_outcomes_unknown, 0, "{stats:?}");
+    assert_eq!(saved(&database, &batch).await, 0);
+    assert!(database.jobs().await.is_empty());
     database.drop().await;
 }
 

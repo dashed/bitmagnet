@@ -9,6 +9,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bitmagnet_db::PgPool;
 use bitmagnet_dht::{dht_scrape_channel, DhtScrapeReceiver, Id20};
 use bitmagnet_dht_crawler::{
     dht_persist_torrent_channel, DhtPersistTorrentInput, DhtPersistTorrentRequest,
@@ -70,28 +71,28 @@ pub(super) struct Crawler {
 impl Crawler {
     /// A crawler that saves as soon as it has this many requests.
     pub(super) async fn start(database: &Database, name: &str, batch_limit: usize) -> Self {
-        let options = database.options.clone();
-        let server: SocketAddr = tokio::net::lookup_host((options.get_host(), options.get_port()))
-            .await
-            .expect("look up PostgreSQL")
-            .next()
-            .expect("PostgreSQL's address");
-        let proxy = CommitProxy::before_transactions(server).await;
+        Self::start_with(database, name, batch_limit, |writer| writer).await
+    }
+
+    /// As [`Self::start`], with another setting of its writer.
+    pub(super) async fn start_with(
+        database: &Database,
+        name: &str,
+        batch_limit: usize,
+        set: impl FnOnce(PgDhtTorrentBatchWriter) -> PgDhtTorrentBatchWriter,
+    ) -> Self {
+        let proxy = CommitProxy::before_transactions(server(database).await).await;
         let name = format!("crawler {name}");
-        let pool = PgPoolOptions::new().max_connections(2).connect_lazy_with(
-            options
-                .host(&proxy.address.ip().to_string())
-                .port(proxy.address.port())
-                .ssl_mode(PgSslMode::Disable)
-                .application_name(&name),
-        );
+        let pool = pool_through(&proxy, database, &name);
+        let writer =
+            PgDhtTorrentBatchWriter::new(pool.clone()).with_pause(Duration::from_millis(1));
         let (input, requests) = dht_persist_torrent_channel();
         let (scrape, scrapes) = dht_scrape_channel();
         let (worker, stats) = DhtPersistTorrentWorker::with_config(
             requests,
             scrape,
-            Arc::new(PgDhtTorrentV2Lookup::new(pool.clone())),
-            Arc::new(PgDhtTorrentBatchWriter::new(pool).with_pause(Duration::from_millis(1))),
+            Arc::new(PgDhtTorrentV2Lookup::new(pool)),
+            Arc::new(set(writer)),
             DhtPersistTorrentWorkerConfig {
                 batch_limit: NonZeroUsize::new(batch_limit).expect("a batch"),
                 batch_interval: Duration::from_secs(3_600),
@@ -178,6 +179,15 @@ impl Crawler {
         self.go_on(database).await
     }
 
+    /// Leaves the `COMMIT` that is held without an answer until the crawler gives it up. PostgreSQL
+    /// never gets it, and rolls back.
+    pub(super) async fn give_up(&mut self, database: &Database) -> Stop {
+        let held = self.held.take().expect("a commit is held");
+        let stop = self.go_on(database).await;
+        drop(held);
+        stop
+    }
+
     /// What it counted for its batch, once the batch has ended.
     fn answer(&mut self) -> Option<Answer> {
         let now = self.stats.snapshot();
@@ -226,6 +236,51 @@ impl Crawler {
         self.proxy.cut().await;
         database.no_transaction_of(&self.name).await;
     }
+}
+
+/// Saves one batch without a proxy, and returns what the crawler counted.
+pub(super) async fn save_directly(
+    database: &Database,
+    batch: &[DhtPersistTorrentRequest],
+) -> DhtPersistTorrentWorkerStats {
+    let (input, requests) = dht_persist_torrent_channel();
+    let (scrape, _scrapes) = dht_scrape_channel();
+    let (worker, stats) = DhtPersistTorrentWorker::new(
+        requests,
+        scrape,
+        Arc::new(PgDhtTorrentV2Lookup::new(database.pool.clone())),
+        Arc::new(PgDhtTorrentBatchWriter::new(database.pool.clone())),
+    );
+    for request in batch {
+        input.send(request.clone()).await.expect("a request");
+    }
+    drop(input);
+    tokio::time::timeout(TIMEOUT, worker.run(std::future::pending()))
+        .await
+        .expect("the crawler ends once nobody sends it anything");
+    stats.snapshot()
+}
+
+/// PostgreSQL's address.
+pub(super) async fn server(database: &Database) -> SocketAddr {
+    let options = &database.options;
+    tokio::net::lookup_host((options.get_host(), options.get_port()))
+        .await
+        .expect("look up PostgreSQL")
+        .next()
+        .expect("PostgreSQL's address")
+}
+
+/// Connections of a crawler with this name, all through the proxy.
+pub(super) fn pool_through(proxy: &CommitProxy, database: &Database, name: &str) -> PgPool {
+    let options = (database.options.clone())
+        .host(&proxy.address.ip().to_string())
+        .port(proxy.address.port())
+        .ssl_mode(PgSslMode::Disable)
+        .application_name(name);
+    PgPoolOptions::new()
+        .max_connections(2)
+        .connect_lazy_with(options)
 }
 
 /// A torrent with two files, as another peer sent it.

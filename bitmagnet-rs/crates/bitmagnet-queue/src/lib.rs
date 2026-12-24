@@ -53,7 +53,7 @@ pub use process_torrent_pg::{
     ORGANIC_PAYLOAD_PREDICATE, ORGANIC_PROCESS_TORRENT_CLAIM_SQL, SOLE_PROCESS_TORRENT_CLAIM_SQL,
 };
 pub use producer_pg::{
-    ensure_jobs_after_commit, insert_job_idempotent_with_executor,
+    ensure_jobs_after_commit, ensure_jobs_statement, insert_job_idempotent_with_executor,
     insert_jobs_strict_with_executor, ActiveJobInsertReceipt, PreparedQueueJob,
 };
 pub use status_pg::ProcessTorrentBatchStatusCount;

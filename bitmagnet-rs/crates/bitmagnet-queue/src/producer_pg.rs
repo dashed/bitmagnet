@@ -2,6 +2,8 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::postgres::types::PgInterval;
+use sqlx::postgres::PgArguments;
+use sqlx::query::Query;
 use sqlx::{Postgres, QueryBuilder, Transaction};
 
 use crate::{
@@ -416,6 +418,23 @@ pub async fn ensure_jobs_after_commit(
     transaction: &mut Transaction<'_, Postgres>,
     jobs: &[QueueJob],
 ) -> Result<(), QueuePgError> {
+    ensure_jobs_statement(jobs)?
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
+/// The one statement of [`ensure_jobs_after_commit`], for a transaction of another
+/// type, such as one with a time limit. All that is said there holds here too.
+///
+/// The jobs are due from the time of this call.
+///
+/// # Errors
+///
+/// An invalid job.
+pub fn ensure_jobs_statement(
+    jobs: &[QueueJob],
+) -> Result<Query<'_, Postgres, PgArguments>, QueuePgError> {
     let now = Utc::now();
     // PostgreSQL counts microseconds, so no two of them are due at the same time.
     let order = (0..).map(|place| now + TimeDelta::microseconds(place));
@@ -435,7 +454,7 @@ pub async fn ensure_jobs_after_commit(
         priorities.push(job.priority);
         max_retries.push(values.max_retries);
     }
-    sqlx::query(
+    Ok(sqlx::query(
         "SELECT public.ensure_process_torrent_jobs(\
            $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz\
          )",
@@ -444,10 +463,7 @@ pub async fn ensure_jobs_after_commit(
     .bind(run_afters)
     .bind(priorities)
     .bind(max_retries)
-    .bind(now)
-    .execute(&mut **transaction)
-    .await?;
-    Ok(())
+    .bind(now))
 }
 
 fn validate_common_job(job: &QueueJob) -> Result<serde_json::Value, QueuePgError> {

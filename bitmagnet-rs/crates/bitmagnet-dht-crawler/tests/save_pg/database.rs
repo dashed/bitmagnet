@@ -174,6 +174,21 @@ impl Database {
         .expect("install the faults");
     }
 
+    /// From now on PostgreSQL refuses each `COMMIT` of a transaction that has written a source.
+    pub(super) async fn refuse_commits(&self) {
+        sqlx::raw_sql(
+            "CREATE FUNCTION public.test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'test: this commit is refused'; END $$; \
+             CREATE CONSTRAINT TRIGGER test_refuse \
+               AFTER INSERT OR UPDATE ON public.torrents_torrent_sources \
+               DEFERRABLE INITIALLY DEFERRED \
+               FOR EACH ROW EXECUTE FUNCTION public.test_refuse()",
+        )
+        .execute(&self.pool)
+        .await
+        .expect("refuse commits");
+    }
+
     /// The program's next insert into the table fails. `passes`: with an error
     /// that may not come back.
     pub(super) async fn set_fault(&self, program: &str, stage: &str, passes: bool) {
