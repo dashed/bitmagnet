@@ -645,7 +645,6 @@ pub fn validate_supported_params(
 /// Index the loaded torrents, refusing any the plan cannot reproduce: an
 /// explicit hint the loader refused, a sourced one without a `live` resolver,
 /// or associations Go picks among by row order.
-#[cfg(test)]
 fn index_loaded_torrents(
     loaded: &[WriterLoadedTorrent],
     live: bool,
@@ -918,7 +917,6 @@ mod tests {
     use std::time::Duration;
 
     use bitmagnet_classifier::ClassifierInput;
-    use bitmagnet_model::InfoHash;
     use bitmagnet_queue::{
         ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJobStatus,
     };
@@ -934,9 +932,9 @@ mod tests {
     };
     use crate::load::{ContentAmbiguity, HintAdmission};
     use crate::{
-        BlockingManager, BoxError, ClassifierFailure, ContentPersistence, ContentPersistenceKey,
-        DeleteTarget, InputVersion, LoadedTorrent, PersistError, TorrentContentPersistence,
-        TorrentContentWrite, TorrentSnapshot, WriteSet, WriterLoadedTorrent, WriterProjectionError,
+        BlockingManager, BoxError, ClassifierFailure, DeleteTarget, InputVersion, LoadedTorrent,
+        PersistError, TorrentContentPersistence, TorrentContentWrite, TorrentSnapshot, WriteSet,
+        WriterLoadedTorrent, WriterProjectionError,
     };
 
     const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1564,15 +1562,14 @@ mod tests {
         let hashes = [&[HASH_B, HASH_A][..], &[HASH_C][..]];
         assert_eq!(jobs.len(), hashes.len());
         for (job, hashes) in jobs.iter().zip(hashes) {
-            let asked: ProcessTorrentParams =
-                serde_json::from_str(&job.payload).expect("decode the payload");
+            let asked = ProcessTorrentParams {
+                classifier_workflow: "default".to_owned(),
+                info_hashes: ids(hashes),
+                ..params.clone()
+            };
             assert_eq!(
-                asked,
-                ProcessTorrentParams {
-                    classifier_workflow: "default".to_owned(),
-                    info_hashes: ids(hashes),
-                    ..params.clone()
-                }
+                job.payload,
+                serde_json::to_string(&asked).expect("encode the request")
             );
             assert_eq!(
                 (job.queue.as_str(), job.max_retries, job.priority, job.delay),

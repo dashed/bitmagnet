@@ -24,7 +24,7 @@ use bitmagnet_processor::{
     persist_writer_plan, project_unattached_persistence, read_live_snapshot, BlockingManager,
     BoxError, DeleteTarget, LoadedTorrent, Materializer, TorrentSnapshot,
 };
-use bitmagnet_queue::{ProcessTorrentParams, ProtocolId, QueueJob};
+use bitmagnet_queue::{ProcessTorrentParams, ProtocolId};
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
