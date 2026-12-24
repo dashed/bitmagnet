@@ -63,16 +63,16 @@ func Check(data []byte) error {
 				return ErrIncomplete
 			}
 
-			size, err := strconv.ParseUint(string(data[:min(colon, maxIntLength)]), 10, 63)
+			size, err := strconv.Atoi(string(data[:min(colon, maxIntLength)]))
 			if err != nil {
 				return fmt.Errorf("size of a bencoded string: %w", err)
 			}
 
-			if size > uint64(len(data)-colon-1) {
+			if size > len(data)-colon-1 {
 				return ErrStringSize
 			}
 
-			skip = colon + 1 + int(size)
+			skip = colon + 1 + size
 		default:
 			return ErrUnknownType
 		}
