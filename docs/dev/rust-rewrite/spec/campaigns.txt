@@ -921,3 +921,42 @@ proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quo
 proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.the_limit_holds               propext
+
+[kani]
+
+tool kani  0.69.0
+tool cbmc  6.11.0
+
+# Each proof of Kani about the Rust code: how many covers it reaches, which is all that it has, and the
+# functions that it replaces, with what stands for them.
+harness bitmagnet_bloom::proofs::a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero          4 covers, held for get_cell, hold for set_cell
+harness bitmagnet_bloom::proofs::a_filter_is_written_as_go_writes_it_and_read_back_unchanged           1 covers
+harness bitmagnet_bloom::proofs::a_geometry_is_accepted_if_and_only_if_it_keeps_the_documented_limits  2 covers
+harness bitmagnet_bloom::proofs::a_new_filter_finds_nothing                                            1 covers
+harness bitmagnet_bloom::proofs::a_stream_is_accepted_if_and_only_if_its_header_is_right               3 covers
+harness bitmagnet_bloom::proofs::a_stream_of_a_wrong_length_is_an_error                                2 covers
+harness bitmagnet_bloom::proofs::add_fills_the_cells_of_the_entry_and_decrements_one_run               3 covers, name_of for hash_kernel, any_cell_of for bloom_index, held for get_cell, hold for set_cell, take_one_from_the_run for decrement_adjacent
+harness bitmagnet_bloom::proofs::an_entry_outlives_two_more_but_not_always_three                       2 covers, name_of for hash_kernel, any_cell_of for bloom_index, held for get_cell, hold for set_cell, take_one_from_the_run for decrement_adjacent
+harness bitmagnet_bloom::proofs::every_index_is_the_index_of_a_cell                                    1 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_1_bit_gives_it                                      2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_2_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_3_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_4_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_5_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_6_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_7_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_8_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::right_after_add_an_entry_is_found                                     2 covers, name_of for hash_kernel, any_cell_of for bloom_index, held for get_cell, hold for set_cell, take_one_from_the_run for decrement_adjacent
+harness bitmagnet_bloom::proofs::test_and_add_answers_like_test_and_leaves_what_add_leaves             2 covers, name_of for hash_kernel, any_cell_of for bloom_index, held for get_cell, hold for set_cell, take_one_from_the_run for decrement_adjacent
+harness bitmagnet_bloom::proofs::test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero          2 covers, name_of for hash_kernel, any_cell_of for bloom_index, held for get_cell, hold for set_cell, take_one_from_the_run for decrement_adjacent
+harness bitmagnet_bloom::proofs::writing_a_cell_changes_its_bits_and_no_others                         3 covers
+
+harness bitmagnet_dht::compact::proofs::a_node_is_written_as_specified_and_read_back            2 covers
+harness bitmagnet_dht::compact::proofs::an_address_is_written_as_specified_and_read_back        2 covers
+harness bitmagnet_dht::compact::proofs::an_id_is_40_lowercase_hexadecimal_digits_and_read_back  1 covers
+harness bitmagnet_dht::compact::proofs::only_strings_of_20_bytes_are_ids                        3 covers
+harness bitmagnet_dht::compact::proofs::only_strings_of_6_or_18_bytes_are_addresses             4 covers
+
+harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
+harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
+harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait  4 covers
