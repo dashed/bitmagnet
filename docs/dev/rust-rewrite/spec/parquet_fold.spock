@@ -1,0 +1,183 @@
+// How `bitmagnet-parquet fold` works off the segments that nobody has folded yet.
+//
+// Code: bitmagnet-parquet, src/seal.rs, `run_fold` and `next_to_fold`. The test
+// `folding_ends_when_no_two_fit_together` tries `next_to_fold` with every short list of sizes.
+//
+// The kernel kills a fold that needs more memory than there is, and what it had done is lost.
+// Seals go on, so if the next fold takes everything too, it needs even more.
+
+// How many segments are sealed.
+const SEALS: Nat;
+
+// What a segment can have.
+const SIZES: Set<Nat>;
+
+// What a fold takes at most, all inputs together.
+const MOST: Nat;
+
+// A fold with more than this is killed.
+const MEMORY: Nat;
+
+// How many folds are killed for another reason.
+const KILLS: Nat;
+
+type Design =
+// What the code does: the oldest that are next to each other and fit, one group after another.
+    | TakesWhatFits
+    // Before: all in one.
+    | TakesAll
+    // The oldest ones, and nothing if these do not fit.
+    | StopsAtALargeOne
+
+const DESIGN: Design;
+
+struct Segment {
+    size: Nat,
+    is_folded: Bool,
+}
+
+struct State {
+    // Oldest first.
+    segments: Seq<Segment>,
+    sealed: 0..=SEALS,
+    kills: 0..=KILLS,
+}
+
+fn size_of(segments: Seq<Segment>) -> Nat {
+    segments.fold(0, fn(sum, segment) { sum + segment.size })
+}
+
+impl State {
+    action init() -> State {
+        State { segments: [], sealed: 0, kills: 0 }
+    }
+
+    action seal(self, size: Nat) -> State {
+        require self.sealed < SEALS && size in SIZES;
+        Self {
+            ..self,
+            segments: self.segments.push(Segment { size, is_folded: false }),
+            sealed: self.sealed + 1,
+        }
+    }
+
+    // `count` segments that were not folded, from `at` on.
+    fn is_group(self, at: Int, count: Int) -> Bool {
+        count > 1 && at + count <= self.segments.len()
+        && !self.segments.slice(at, at + count).any(fn(segment) { segment.is_folded })
+    }
+
+    fn fits(self, at: Int, count: Int) -> Bool {
+        self.is_group(at, count) && size_of(self.segments.slice(at, at + count)) <= MOST
+    }
+
+    fn places(self) -> Set<Int> {
+        {at for at in 0..self.segments.len() if self.fits(at, 2)}
+    }
+
+    fn unfolded(self) -> Set<Int> {
+        {at for at in 0..self.segments.len() if !self.segments[at].is_folded}
+    }
+
+    // Where the group begins, and how many it has. None if there is nothing to do.
+    fn group(self) -> Option<(Int, Int)> {
+        let most = self.segments.len();
+        match DESIGN {
+            TakesAll => if self.unfolded().len() < 2 {
+                None
+            } else {
+                Some((self.unfolded().min(), self.unfolded().len()))
+            },
+            StopsAtALargeOne => {
+                let at = if self.unfolded() == {} { 0 } else { self.unfolded().min() };
+                let counts = {count for count in 2..=most if self.fits(at, count)};
+                if counts == {} { None } else { Some((at, counts.max())) }
+            },
+            TakesWhatFits => if self.places() == {} {
+                None
+            } else {
+                let at = self.places().min();
+                Some((at, {count for count in 2..=most if self.fits(at, count)}.max()))
+            },
+        }
+    }
+
+    action fold(self) -> State {
+        require self.group() != None;
+        let (at, count) = match self.group() {
+            Some(group) => group,
+            None => (0, 0),
+        };
+        let inputs = self.segments.slice(at, at + count);
+        if size_of(inputs) > MEMORY {
+            self
+        } else {
+            let output = Segment { size: size_of(inputs), is_folded: true };
+            let after = self.segments.slice(at + count, self.segments.len());
+            Self {
+                ..self,
+                segments: self.segments.slice(0, at).push(output) ++ after,
+            }
+        }
+    }
+
+    // What the folds before this one did stays.
+    action kill(self) -> State {
+        require self.kills < KILLS && self.group() != None;
+        Self {
+            ..self,
+            kills: self.kills + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any size in SIZES {
+                self.seal(size)
+            },
+            self.fold(),
+            self.kill(),
+        }
+    }
+
+    fn has_enough_memory(self) -> Bool {
+        match self.group() {
+            None => true,
+            Some((at, count)) => size_of(self.segments.slice(at, at + count)) <= MEMORY,
+        }
+    }
+
+    // Whatever can be folded is folded some time. A segment that is too large for that waits
+    // for `merge-base`.
+    fn the_backlog_shrinks() -> Temporal {
+        leads_to(fn(s: State) { s.places() != {} }, fn(s: State) { s.places() == {} })
+    }
+}
+
+model backlog {
+    const SEALS = 5;
+    const SIZES = {1, 2, 5};
+    const MOST = 4;
+    const MEMORY = 6;
+    const KILLS = 2;
+    const DESIGN = TakesWhatFits;
+    init = State::init;
+    next = State::next;
+    invariants = [State::has_enough_memory];
+    properties = [State::the_backlog_shrinks];
+    fairness = [weakly_fair(fn(s: State) { s.fold() })];
+    deadlock = false;
+}
+
+model before_all_at_once {
+    ..backlog;
+    const DESIGN = TakesAll;
+    invariants = [];
+    expect = property(State::the_backlog_shrinks);
+}
+
+model bug_stops_at_a_large_one {
+    ..backlog;
+    const DESIGN = StopsAtALargeOne;
+    expect = property(State::the_backlog_shrinks);
+}

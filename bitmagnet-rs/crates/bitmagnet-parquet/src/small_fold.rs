@@ -19,6 +19,11 @@ use crate::schema::col;
 /// Of all layers together, compressed.
 const MAX_BYTES: u64 = 64 << 20;
 
+#[allow(clippy::unnecessary_wraps)] // With DuckDB, this depends on the machine.
+pub(crate) fn most_bytes() -> Result<u64> {
+    Ok(MAX_BYTES)
+}
+
 /// The oldest layer comes first. A layer hides what older ones say of each torrent in its
 /// tombstones.
 pub(crate) fn merge(layers: &[Layer], out_dir: &Path, write_tombstones: bool) -> Result<()> {

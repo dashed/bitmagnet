@@ -26,6 +26,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
+| `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 
 ## What CI has to run
 
@@ -73,7 +74,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | Batches | `bitmagnet-queue`, migration 37, and `internal/processor/batch/queue`, which has one fixed case | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs` | `campaigns.py drivers`, `go test` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
-| The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/` | `campaigns.py drivers`, `cargo test --test publish_pg` |
+| The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, `parquet_fold.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/`, `merge_memory.rs` | `campaigns.py drivers`, `cargo test --test publish_pg`, and `--test merge_memory` in the job `docker-filesearch` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
 A change to any of these files, or to a migration, starts both jobs whole. There is no selection
@@ -832,6 +833,13 @@ cargo test -p bitmagnet-parquet --test publish_pg -- --ignored --test-threads=1
 ```
 
 `BITMAGNET_PARQUET_HISTORIES` sets how many histories.
+
+`fold` and `merge-base` use DuckDB, which was told to take 8 GB whatever the process may use, and a
+fold took every segment there was. Where that is too much the kernel kills it, and the next fold has
+even more to do. Now DuckDB gets half of what the process may use, and a fold takes the oldest
+segments that fit in a quarter of that, one group after another. `parquet_fold.spock` says why that
+is enough. DuckDB takes long to compile, so the tests above merge without it. The job
+`docker-filesearch` runs the real one in a container with 1 GB.
 
 ### Damaged files
 

@@ -197,9 +197,24 @@ jobs:
           context: bitmagnet-rs
           file: bitmagnet-rs/docker/Dockerfile.filesearch
           push: false
+          load: true
           tags: bitmagnet-filesearch:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # Only this image has a bitmagnet-parquet that merges with DuckDB.
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+      - name: Fold and merge segments in a container with 1 GB
+        env:
+          RUSTUP_TOOLCHAIN: "1.99.1"
+          BITMAGNET_FILESEARCH_IMAGE: bitmagnet-filesearch:ci
+        run: |
+          cargo test -p bitmagnet-parquet --test merge_memory -- --ignored --nocapture
 
   docker-graphql:
     name: docker build and smoke (GraphQL API, read default)

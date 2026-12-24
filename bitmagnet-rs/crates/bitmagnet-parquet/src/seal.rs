@@ -151,7 +151,7 @@ async fn count_changed_torrents_up_to(
 /// goes on until no two are left that fit together. Each is published by itself, so a run that
 /// is killed leaves less to do for the next.
 pub fn run_fold(layout: &Layout, tier: u8) -> Result<Vec<Merged<SegmentEntry>>> {
-    let most = u64::MAX;
+    let most = most_bytes_to_fold()?;
     let mut names = layout.begin()?;
     let mut done = Vec::new();
     loop {
@@ -382,8 +382,13 @@ fn write_merged(layers: &[Layer], dir: &Path, with_tombstones: bool) -> Result<(
     })
 }
 
+#[cfg(feature = "duckdb-sort")]
+fn most_bytes_to_fold() -> Result<u64> {
+    Ok(crate::duck::Limits::find()?.fold_inputs())
+}
+
 #[cfg(not(feature = "duckdb-sort"))]
-use crate::small_fold::merge as write_merged;
+use crate::small_fold::{merge as write_merged, most_bytes as most_bytes_to_fold};
 
 #[cfg(test)]
 mod tests {
@@ -399,6 +404,54 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    fn segments(tiers: &[u8]) -> Vec<SegmentEntry> {
+        let entry = |(at, tier): (usize, &u8)| SegmentEntry {
+            version: at as u64 + 101,
+            from: at as i64 + 100,
+            to: at as i64 + 101,
+            tier: *tier,
+        };
+        tiers.iter().enumerate().map(entry).collect()
+    }
+
+    #[test]
+    fn a_fold_takes_the_oldest_that_fit_together() {
+        let next = |tiers: &[u8], sizes: &[u64]| next_to_fold(&segments(tiers), sizes, 0, 10);
+        assert_eq!(next(&[0, 0, 0], &[3, 3, 3]), Some(0..3));
+        assert_eq!(next(&[0, 0, 0, 0], &[4, 4, 4, 4]), Some(0..2));
+        // Those that were folded before are older.
+        assert_eq!(next(&[1, 1, 0, 0, 0], &[9, 9, 4, 4, 4]), Some(2..4));
+        // One that is too large does not stop the others.
+        assert_eq!(next(&[0, 0, 0], &[11, 3, 3]), Some(1..3));
+        assert_eq!(next(&[0, 0, 0], &[3, 11, 3]), None);
+        assert_eq!(next(&[0, 1, 0], &[3, 3, 3]), None);
+        assert_eq!(next(&[0], &[3]), None);
+        assert_eq!(next(&[], &[]), None);
+    }
+
+    /// As in parquet_fold.spock, with every list of up to five segments.
+    #[test]
+    fn folding_ends_when_no_two_fit_together() {
+        const MOST: u64 = 4;
+        let choices = [(1, 0), (2, 0), (5, 0), (1, 1)];
+        let lists = (0..=5).flat_map(|count| (0..4_usize.pow(count)).map(move |list| (count, list)));
+        for (count, list) in lists {
+            let chosen = (0..count).map(|at| choices[list / 4_usize.pow(at) % 4]);
+            let (mut sizes, mut tiers): (Vec<u64>, Vec<u8>) = chosen.unzip();
+            while let Some(run) = next_to_fold(&segments(&tiers), &sizes, 0, MOST) {
+                assert!(run.len() > 1 && tiers[run.clone()].iter().all(|tier| *tier == 0));
+                let bytes = sizes[run.clone()].iter().sum();
+                assert!(bytes <= MOST);
+                sizes.splice(run.clone(), [bytes]);
+                tiers.splice(run, [1]);
+            }
+            for at in 1..sizes.len() {
+                let is_left = tiers[at - 1] == 0 && tiers[at] == 0;
+                assert!(!is_left || sizes[at - 1] + sizes[at] > MOST);
+            }
+        }
     }
 
     #[test]

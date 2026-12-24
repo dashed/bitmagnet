@@ -179,6 +179,10 @@ model parquet_publish::bug_skips_the_directory                  invariant State:
 model parquet_publish::bug_moves_the_watermark_first            invariant State::the_watermark_is_true
 model parquet_publish::bug_never_names                          invariant State::a_run_does_its_work
 
+model parquet_fold::backlog                   ok
+model parquet_fold::before_all_at_once        property State::the_backlog_shrinks
+model parquet_fold::bug_stops_at_a_large_one  property State::the_backlog_shrinks
+
 # everystate, for each configuration of a chart
 chart worker_loop/WorkerLoop                              ok
 chart worker_loop/blocked_then_full_list                  ok
