@@ -450,6 +450,53 @@ impl State {
         }
     }
 
+    // Only for tests of the real cleaners: every overdue job leads to a sweep that is held, and then
+    // something happens to that sweep.
+    action is_interrupted(self) -> State {
+        any { self.gets_an_overdue_job(), self.begins_a_sweep(), self.ends_a_sweep(), }
+    }
+
+    fn is_held(self) -> Bool {
+        exists side: Side {
+            self.held_by(side) != {}
+        }
+    }
+
+    action gets_an_overdue_job(self) -> State {
+        require !self.is_held() && self.found() == {};
+        any {
+            any job: Job { self.enqueue(job), self.claim(job), },
+            any job: Job,
+            end in {Processed, Failed} {
+                self.settle(job, end, 0),
+                self.finish_by_hand(job, end, 0),
+            },
+            self.tick(),
+        }
+    }
+
+    action begins_a_sweep(self) -> State {
+        require !self.is_held();
+        any side in {Go, Rust} { self.hold(side), self.turn_on(side), self.start_again(side), }
+    }
+
+    action ends_a_sweep(self) -> State {
+        require self.is_held();
+        any {
+            self.tick(),
+            any side in {Go, Rust} {
+                self.sweep(side),
+                self.let_go(side),
+                self.fail(side),
+                self.lose_answer(side),
+                self.turn_off(side),
+                any commits: Bool {
+                    self.kill(side, commits)
+                },
+            },
+        }
+    }
+
     // ---- Rules
 
     fn only_overdue_jobs_go(self, next: State) -> Bool {
@@ -506,7 +553,8 @@ impl State {
         all side in {Go, Rust} {
             // Another process counts from 0 again, and can end up with the number of the last one.
             let starts = !self.runs(side) && next.runs(side);
-            let did = next.committed[side] > 0 && (starts || next.committed[side] != self.committed[side]);
+            let did = next.committed[side] > 0
+            && (starts || next.committed[side] != self.committed[side]);
             let said = next.swept[side] > 0 && (starts || next.swept[side] != self.swept[side]);
             (said ==> did) && (did && next.errors == self.errors ==> said)
         }
@@ -701,6 +749,14 @@ model driven {
     const FITS = 100;
 }
 
+model driven_interrupted {
+    ..driven;
+    const SWITCHES = 12;
+    const KILLS = 6;
+    const ERRORS = 6;
+    next = State::is_interrupted;
+}
+
 // Once with a worker that never has a job ..
 test cleaners {
     model = driven;
@@ -719,6 +775,13 @@ test cleaners {
 test cleaners_beside_jobs {
     ..cleaners;
     args = ["sweeps=2", "jobs=always"];
+}
+
+// In those a cleaner is seldom told to stop, or killed, while its sweep is open. Here it often is.
+test cleaners_interrupted {
+    ..cleaners;
+    model = driven_interrupted;
+    disabled_every = 0;
 }
 
 // Broken on purpose, in both cleaners, so the test must fail. One that ignores the status:

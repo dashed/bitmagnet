@@ -687,7 +687,8 @@ func (d *cleanupDrive) end(side *cleanupSide) error {
 		return err
 	}
 
-	if err := d.lock("SELECT pg_advisory_unlock_all() FROM (SELECT $1) AS side", side); err != nil {
+	// Only its own: the other cleaner's sweep may be held as well.
+	if err := d.lock("SELECT pg_advisory_unlock(hashtext($1))", side); err != nil {
 		return err
 	}
 

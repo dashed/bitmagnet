@@ -298,6 +298,7 @@ driver queue_worker::bug_process_torrent_refuses_everything         refused_enab
 
 driver queue_cleanup::cleaners                                    ok in 40 runs
 driver queue_cleanup::cleaners_beside_jobs                        ok in 40 runs
+driver queue_cleanup::cleaners_interrupted                        ok in 40 runs
 driver queue_cleanup::bug_real_cleaners_ignore_the_status         diverges
 driver queue_cleanup::bug_real_cleaners_delete_nothing            diverges
 driver queue_cleanup::bug_real_cleaners_delete_at_the_cutoff      diverges

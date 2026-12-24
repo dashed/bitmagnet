@@ -429,12 +429,13 @@ everything before the next poll, or try again at once after an error.
 `drive-queue-cleanup.sh` has both real cleaners take the steps that `spock test` picks, on one
 PostgreSQL. Go's runs in the driver, and Rust's in a process of its own, as a step of the shared loop
 with the batch worker's queue. `cleaners` gives that worker no job, and `cleaners_beside_jobs` always
-one. The Rust process has the rights of the batch worker and no others
-(`testdata/roles/process_torrent_batch.sql`): it calls functions, and reaches no table. The driver sets
-the clock that both ask, and nothing else in them is changed. It holds a sweep in the middle of its
-statement, cancels one, cuts a connection once PostgreSQL has committed, and kills either side. After
-every step it reads the jobs, their locks and the committed sweeps from PostgreSQL, and from each
-cleaner the metric that it shows.
+one. In both a cleaner is seldom told to stop or killed while its sweep is open, so
+`cleaners_interrupted` picks its steps so that it often is. The Rust process has the rights of the
+batch worker and no others (`testdata/roles/process_torrent_batch.sql`): it calls functions, and
+reaches no table. The driver sets the clock that both ask, and nothing else in them is changed. It
+holds a sweep in the middle of its statement, cancels one, cuts a connection once PostgreSQL has
+committed, and kills either side. After every step it reads the jobs, their locks and the committed
+sweeps from PostgreSQL, and from each cleaner the metric that it shows.
 
 ```sh
 POSTGRES_DSN=postgres://... spock test docs/dev/rust-rewrite/spec/queue_cleanup.spock
