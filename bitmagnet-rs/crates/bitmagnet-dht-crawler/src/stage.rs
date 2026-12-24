@@ -42,7 +42,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_dht::{DhtGetPeersReceiver, DhtInfoHashTriageRequest, DhtScrapeReceiver};
+use bitmagnet_dht::{
+    DhtGetPeersReceiver, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeReceiver,
+};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
@@ -188,6 +190,7 @@ macro_rules! queues {
     )*};
 }
 queues! {
+    DhtInfoHashTriageReceiver => DhtInfoHashTriageRequest,
     DhtGetPeersReceiver => DhtInfoHashTriageRequest,
     DhtScrapeReceiver => DhtInfoHashTriageRequest,
     DhtRequestMetaInfoReceiver => DhtMetaInfoRequest,
@@ -422,8 +425,11 @@ impl<'a, Q: Queue> Intake<'a, Q> {
 
     /// Takes one more item, or waits until the batch is due. Gives the batch when it
     /// is ready to go to work. So a caller can look at its stop before each item. It
-    /// loses nothing if it is dropped before it ends. Only while the intake is open.
+    /// loses nothing if it is dropped before it ends.
     pub(crate) async fn fill(&mut self) -> Option<Batch<Q::Item>> {
+        if !self.is_open {
+            return None;
+        }
         tokio::select! {
             biased;
             () = sleep_until(self.due), if !self.batch.is_empty() => {}

@@ -1324,6 +1324,16 @@ where the results go.
   been told to end, counts them, and goes on in the caller. The supervisor sees
   it and tells the other stages to end. Before, a panic counted nothing.
 
+**Triage** takes its batches from the module too (`Intake`), so it shares when a
+batch goes to work, that the queue is taken until all senders are gone, and what
+happens to the queue and to a batch that fills up when the stage ends. It has a
+loop of its own, because it ends when a next route is closed, and gives back the
+request that it could not hand on. So it still has to see to these by itself:
+
+- It works on one batch at a time, and takes nothing meanwhile.
+- When it ends within a batch, it counts what is left of it, each request once.
+- It hands requests on one after the other and in order, and waits for room.
+
 ### How a stage ends early
 
 For `DhtInfoHashTriageWorker`, shutdown is biased before first input,
