@@ -4,6 +4,9 @@
 #   translate.sh           writes the files
 #   translate.sh --check   changes nothing, and fails if a file here is not what the translation gives
 #
+# A translation counts only once Lean has compiled it, as `campaigns.py proofs` does. Aeneas can report success
+# for code that Lean refuses, and --check only compares.
+#
 # Needs `tools.sh translator`.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
