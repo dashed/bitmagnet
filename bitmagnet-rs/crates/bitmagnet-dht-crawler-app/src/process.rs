@@ -219,12 +219,19 @@ where
     let router = writer_http_router(observability.clone(), pool.clone());
     let (supervisor_stop, supervisor_stop_rx) = watch::channel(false);
     let (signal, shutdown_before_start) = gate_supervisor_activation_on_signal(signal).await;
+    let time_is_up = {
+        let stop = supervisor_stop_rx.clone();
+        async move {
+            wait_for_stop(stop).await;
+            tokio::time::sleep(shutdown_timeout.time_to_finish()).await;
+        }
+    };
     let supervisor_shutdown: Pin<Box<dyn Future<Output = ()> + Send>> = if shutdown_before_start {
         Box::pin(std::future::ready(()))
     } else {
         Box::pin(wait_for_stop(supervisor_stop_rx))
     };
-    let supervisor_run = supervisor.run(supervisor_shutdown);
+    let supervisor_run = supervisor.run_in_time(supervisor_shutdown, time_is_up);
     let snapshot = move || observability.snapshot();
     coordinate_tasks(
         signal,
@@ -490,10 +497,9 @@ where
     };
 
     let shutdown_started = Instant::now();
-    let total = shutdown_timeout.duration();
-    let reserve = Duration::from_secs((shutdown_timeout.seconds() / 4).min(5) as u64);
-    let graceful_deadline = shutdown_started + total - reserve;
-    let hard_deadline = shutdown_started + total;
+    // The supervisor ends by itself before that, unless something is wrong with it.
+    let graceful_deadline = shutdown_started + shutdown_timeout.time_to_end();
+    let hard_deadline = shutdown_started + shutdown_timeout.duration();
 
     let _ = supervisor_stop.send(true);
     let mut http_graceful_stop_sent = false;

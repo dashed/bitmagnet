@@ -347,6 +347,9 @@ struct Crawler {
     lifecycle: DhtCrawlerPipelineLifecycleHandle,
     stop: Option<oneshot::Sender<()>>,
     supervisor: Option<JoinHandle<DhtCrawlerPipelineExit>>,
+    time_is_up: Option<oneshot::Sender<()>>,
+    /// The time for the stop was up.
+    is_cut_off: bool,
     /// How the supervisor ended.
     exit: Option<Result<DhtCrawlerPipelineExit, JoinError>>,
     runtime: Runtime,
@@ -484,6 +487,7 @@ impl Crawler {
             },
         );
 
+        let (time_is_up, is_up) = oneshot::channel::<()>();
         let maintenance = Arc::new(Mutex::new(Some(Maintenance {
             hashes: root.clone(),
             way_back,
@@ -515,6 +519,9 @@ impl Crawler {
             }),
             root_drop: Box::new(move || drop(root)),
             search_end,
+            time_is_up: Box::pin(async {
+                let _ = is_up.await;
+            }),
             triage: Box::new({
                 let over = Arc::clone(&over);
                 move |stop| noting(&over, STAGES[0], triage.run(wait_for_stop(stop)))
@@ -610,6 +617,8 @@ impl Crawler {
             over,
             lifecycle,
             stop: Some(stop),
+            time_is_up: Some(time_is_up),
+            is_cut_off: false,
             supervisor: Some(supervisor),
             exit: None,
             runtime,
@@ -637,7 +646,7 @@ impl Crawler {
                 let exit = self.runtime.block_on(supervisor);
                 assert!(
                     match &exit {
-                        Ok(exit) => exit.is_clean_external_shutdown(),
+                        Ok(exit) => self.is_cut_off || exit.is_clean_external_shutdown(),
                         Err(error) => error.is_cancelled(),
                     },
                     "{exit:?}"
@@ -656,10 +665,6 @@ impl Crawler {
 
     fn is_stopped(&self) -> bool {
         self.lifecycle.snapshot() != DhtCrawlerPipelineLifecycle::Ready
-    }
-
-    fn is_cut_off(&self) -> bool {
-        matches!(&self.exit, Some(Err(error)) if error.is_cancelled())
     }
 
     /// Whether the crawler could take the step.
@@ -690,7 +695,7 @@ impl Crawler {
                 .answer(|(i, _)| *i == item(0), |_| Err(failed("no such torrent"))),
             "wrote" => self.wrote(word(0), word(1)),
             "time_passes" => {
-                if self.is_cut_off() {
+                if self.is_cut_off {
                     return false;
                 }
                 self.runtime.block_on(tokio::time::advance(BATCH_INTERVAL));
@@ -707,10 +712,15 @@ impl Crawler {
                 took
             }
             "stop" => self.stop.take().is_some_and(|stop| stop.send(()).is_ok()),
-            // As the process does when the time for a stop is up.
             "cut" => match &self.supervisor {
-                Some(supervisor) if self.is_stopped() => {
-                    supervisor.abort();
+                Some(supervisor) if self.is_stopped() && !self.is_cut_off => {
+                    self.is_cut_off = true;
+                    if self.setup.has_bug("drops-the-crawler") {
+                        supervisor.abort();
+                    } else {
+                        let time_is_up = self.time_is_up.take().unwrap();
+                        time_is_up.send(()).unwrap();
+                    }
                     true
                 }
                 _ => false,
@@ -896,31 +906,47 @@ impl Crawler {
                 json!(scrape.persist_source_queued),
             ]),
             "taken": by_stage([
-                json!(triage.dequeued),
-                json!(get_peers.dequeued),
-                json!(meta_info.dequeued),
-                json!(torrent.dequeued),
-                json!(scrape.dequeued),
-                json!(source.dequeued),
+                json!(triage.dequeued
+                    + triage.shutdown_queued_dropped
+                    + triage.route_closed_queued_dropped),
+                json!(get_peers.dequeued + get_peers.shutdown_queued_dropped),
+                json!(meta_info.dequeued + meta_info.shutdown_queued_dropped),
+                json!(torrent.dequeued + torrent.shutdown_queued_dropped),
+                json!(scrape.dequeued + scrape.shutdown_queued_dropped),
+                json!(source.dequeued + source.shutdown_queued_dropped),
             ]),
+            // When the time is up, all stages end at once. Then it is chance whether one
+            // that waits for room finds the next queue closed, or is dropped before.
             "dropped": by_stage([
-                json!(triage.shutdown_queued_dropped + triage.shutdown_batch_dropped),
+                json!(triage.shutdown_queued_dropped
+                    + triage.shutdown_batch_dropped
+                    + triage.route_closed_queued_dropped
+                    + triage.route_closed_batch_dropped),
                 json!(get_peers.queries_stopped
                     + get_peers.shutdown_queued_dropped
-                    + get_peers.shutdown_tasks_cancelled),
+                    + get_peers.shutdown_tasks_cancelled
+                    + get_peers.meta_info_closed_dropped),
                 json!(meta_info.stopped
                     + meta_info.shutdown_queued_dropped
-                    + meta_info.shutdown_tasks_cancelled),
+                    + meta_info.shutdown_tasks_cancelled
+                    + meta_info.persist_closed_dropped),
                 json!(torrent.shutdown_queued_dropped
                     + torrent.shutdown_preplan_dropped
-                    + torrent.shutdown_write_abandoned
-                    + torrent.shutdown_scrape_abandoned),
+                    + torrent.shutdown_scrape_abandoned
+                    + torrent.scrape_send_failures),
                 json!(scrape.queries_stopped
                     + scrape.shutdown_queued_dropped
-                    + scrape.shutdown_tasks_cancelled),
-                json!(source.shutdown_queued_dropped
-                    + source.shutdown_batch_dropped
-                    + source.shutdown_write_abandoned),
+                    + scrape.shutdown_tasks_cancelled
+                    + scrape.persist_source_closed_dropped),
+                json!(source.shutdown_queued_dropped + source.shutdown_batch_dropped),
+            ]),
+            "unsure": by_stage([
+                json!(0),
+                json!(0),
+                json!(0),
+                json!(torrent.shutdown_write_abandoned),
+                json!(0),
+                json!(source.shutdown_write_abandoned),
             ]),
             "ended": [
                 ["IsKnown", triage.discarded],
@@ -940,7 +966,7 @@ impl Crawler {
             "sources": *self.database.sources.lock().unwrap(),
             "stopped": is_stopped,
             "over": *self.over.lock().unwrap(),
-            "cut_off": self.is_cut_off(),
+            "cut_off": self.is_cut_off,
         })
     }
 }
@@ -1144,6 +1170,46 @@ fn a_stop_with_full_queues_and_a_slow_database_ends_in_time() {
     assert_eq!(
         crawler.database.sources.lock().unwrap().len(),
         1_000 + 1_000 + 200
+    );
+}
+
+/// The database never says another word. Then only the time ends the stop, and
+/// each hash is counted: as dropped, or as one that may be saved or not.
+#[test]
+fn a_stop_ends_when_the_time_is_up_and_counts_what_it_drops() {
+    let mut crawler = full_crawler();
+    crawler.takes("stop", json!([]));
+    crawler.pass_time(Duration::from_secs(24 * 60 * 60));
+    assert!(crawler.exit.is_none(), "it waits for the database");
+    crawler.takes("cut", json!([]));
+    assert!(matches!(crawler.exit, Some(Ok(_))), "{:?}", crawler.exit);
+
+    let end = DhtCrawlerPipelineDownstreamObservabilitySnapshot {
+        triage: crawler.stats.triage.snapshot(),
+        get_peers: crawler.stats.get_peers.snapshot(),
+        request_meta_info: crawler.stats.request_meta_info.snapshot(),
+        persist_torrent: crawler.stats.persist_torrent.snapshot(),
+        scrape: crawler.stats.scrape.snapshot(),
+        persist_source: crawler.stats.persist_source.snapshot(),
+    };
+    // What the queue holds and what waits for room there. The rest is being written.
+    let unsaved = DhtCrawlerUnsaved {
+        torrents: 1_000 + 400,
+        torrents_unsure: 1_000,
+        scrapes: 1_000 + 200,
+        scrapes_unsure: 1_000,
+    };
+    assert_eq!(end.unsaved(), unsaved, "what the process logs");
+
+    let state = crawler.state();
+    let sum = |field: &str| -> u64 {
+        let pairs = state[field].as_array().unwrap();
+        pairs.iter().map(|pair| pair[1].as_u64().unwrap()).sum()
+    };
+    assert_eq!(sum("unsure"), 1_000 + 1_000);
+    assert_eq!(
+        crawler.offered.len() as u64,
+        sum("dropped") + sum("unsure") + sum("ended")
     );
 }
 
