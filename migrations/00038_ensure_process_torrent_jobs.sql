@@ -11,9 +11,9 @@
 --   1. insert it. If the queue takes it, done
 --   2. otherwise look at it and its copies. If one waits, lock its row until the
 --      transaction ends, so no worker claims it before. Done
---   3. otherwise all of them run. Insert the next copy: the same payload under
---      sha256(queue || payload || '#2'), then '#3' and so on. If someone else was
---      faster, go to 2
+--   3. otherwise each of them runs, or did so during the look. Insert the next
+--      copy: the same payload under sha256(queue || payload || '#2'), then '#3'
+--      and so on. If someone else was faster, go to 2
 -- Returns how many jobs it added.
 --
 -- - A payload comes as the exact text that Go and Rust hash. The stored jsonb is

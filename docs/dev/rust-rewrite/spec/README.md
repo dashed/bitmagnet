@@ -343,13 +343,16 @@ in the transaction that makes the change:
 1. Insert the job. If the queue takes it, that is all.
 2. Otherwise look at the job and its copies. If one waits, lock its row until the commit. No worker
    can claim it before, so it reads the change.
-3. Otherwise all of them run. Insert the next copy, which has the same payload and a fingerprint of
-   its own, and start at 2 again if someone else was faster.
+3. Otherwise each of them runs, or did so during the look. Insert the next copy, which has the same
+   payload and a fingerprint of its own, and start at 2 again if someone else was faster.
 
-`ensure_job.spock` takes these steps one statement at a time, with two transactions that also fail,
-and with jobs that are claimed, end, fail, and put back what they did not do. Each `bug_` model leaves
-out one thing: the look, the lock, the fixed order of the jobs, or settling a job before its own
-transaction asks for the same one again.
+`ensure_job.spock` takes these steps one after the other, with two transactions that also fail, and
+with jobs that are claimed, end, fail, and put back what they did not do. The look is one statement,
+but PostgreSQL reads the queue first and locks the rows afterwards, one by one. So it is several steps
+too, and workers go on in between. Each `bug_` model leaves out one thing: the look, the lock, the
+fixed order of the jobs, or settling a job before its own transaction asks for the same one again.
+`bug_all_before_a_copy_run_at_once` is a rule that asks too much instead. One worker that ends number 1
+and claims number 2 during a look gets the caller to add number 3.
 
 ### Driving the real operation
 
@@ -361,6 +364,9 @@ the migrated database:
   statements. One transaction hands in its jobs in the opposite order.
 - **The jobs** are claimed and settled by the Rust queue, or by Go's real queue server in a process
   of its own (`real_ensure_job_beside_go`). The handler does nothing until a step ends it.
+
+The code is not held inside a look, so the tests use models in which the look is one step. Two cases in
+`tests/ensure_job` hold it there, in a copy of the function that waits after it has read the queue.
 
 After every step the driver reads from PostgreSQL which jobs are active, who has locked their rows,
 which jobs an open transaction has added, and which changes are committed. It knows itself what a job
@@ -924,8 +930,9 @@ longer needed. The model has two limits to keep in mind:
 - `batch_queue.spock` has two batches over the same four pages, and one batch worker. Its driven runs
   kill the worker between its insert and its settle, not in the middle of a statement.
 - `ensure_job.spock` has two torrents and no time. A job that waits for its next try counts as one that
-  waits, however long that takes. When a job puts torrents back, that and its end are one step. The
-  limit of 100 copies is not in it, `there_is_a_limit_to_the_copies` in `tests/ensure_job` is.
+  waits, however long that takes. When a job puts torrents back, that and its end are one step, with
+  the look in it. The limit of 100 copies is not in the model, but in the cases of
+  `tests/ensure_job`.
 - `queue_worker.spock` has two jobs, two stops, one kill, two errors and one claim that hangs. A pause
   is a step without a length, and the driver measures the real one. The driven programs run one at a
   time. The timed flush, the last flush and the health check are not in it, and the programs are not

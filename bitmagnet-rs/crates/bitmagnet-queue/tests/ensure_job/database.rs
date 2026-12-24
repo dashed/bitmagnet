@@ -62,6 +62,22 @@ CREATE TRIGGER test_end AFTER UPDATE ON queue_jobs FOR EACH ROW
   WHEN (NEW.status = 'processed') EXECUTE FUNCTION test_end();
 ";
 
+/// Holds a look where it has read the queue and locked nothing yet, for as long
+/// as somebody has the lock 2.
+const PAUSE: &str = r"
+DO $do$
+DECLARE
+  source text := pg_get_functiondef('ensure_process_torrent_jobs'::regproc);
+  before text := 'WHERE fingerprint = ANY (copies)';
+BEGIN
+  IF strpos(source, before) = 0 THEN
+    RAISE 'the look is another one';
+  END IF;
+  EXECUTE replace(source, before,
+    'WHERE pg_advisory_xact_lock_shared(2) IS NOT NULL AND fingerprint = ANY (copies)');
+END $do$;
+";
+
 pub(super) struct Database {
     server: PgConnectOptions,
     name: String,
@@ -125,6 +141,40 @@ impl Database {
         // Other tests may have left jobs in the template.
         database.empty().await;
         database
+    }
+
+    /// Adds [`PAUSE`]. A call that has begun before goes on without it.
+    pub(super) async fn pause_looks(&self) {
+        sqlx::raw_sql(PAUSE)
+            .execute(&self.pool)
+            .await
+            .expect("add the pause");
+    }
+
+    /// Takes the lock that holds every look from now on.
+    pub(super) async fn hold_looks(&self) -> PgConnection {
+        let mut holder = PgConnection::connect_with(&self.options)
+            .await
+            .expect("connect to hold the look");
+        sqlx::query("SELECT pg_advisory_lock(2)")
+            .execute(&mut holder)
+            .await
+            .expect("hold the look");
+        holder
+    }
+
+    /// Waits until somebody is held in a look.
+    pub(super) async fn is_looked_at(&self) {
+        let is_held = "SELECT EXISTS (SELECT FROM pg_locks \
+             WHERE locktype = 'advisory' AND NOT granted AND objid = 2 AND objsubid = 1 \
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))";
+        while !sqlx::query_scalar::<_, bool>(is_held)
+            .fetch_one(&self.pool)
+            .await
+            .expect("ask for the locks")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     }
 
     pub(super) async fn drop(self) {

@@ -1,5 +1,6 @@
 //! One case for each thing that [`ensure_jobs_after_commit`] promises.
 
+use std::future::Future;
 use std::slice;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use bitmagnet_queue::{
     ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions, QueuePgError, QueueStore,
     PROCESS_TORRENT,
 };
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, Connection as _, PgPool};
 
 use super::caller::{job, Asks, Caller, Insert, Stop};
 use super::database::Database;
@@ -187,6 +188,94 @@ async fn a_copy_that_another_adds_first_is_held_until_the_commit() {
     );
     assert_eq!(database.changes().await[A], 3);
     assert_eq!(active_numbers(&database, &job).await, [1, 2]);
+    worker.abandon().await.unwrap();
+    database.drop().await;
+}
+
+/// Lets a caller look, and does this after the look has read the queue and before
+/// it locks a row. The database must [`pause_looks`](Database::pause_looks).
+async fn look_while(
+    database: &Database,
+    caller: &mut Caller,
+    meanwhile: impl Future<Output = ()>,
+) -> Stop {
+    let holder = database.hold_looks().await;
+    let (stop, ()) = tokio::join!(caller.go_on(database), async {
+        let begins = tokio::time::timeout(Duration::from_secs(30), database.is_looked_at());
+        begins.await.expect("the look begins");
+        meanwhile.await;
+        holder.close().await.expect("let the look go on");
+    });
+    stop.expect("look")
+}
+
+/// A look is one statement, but not one moment. One worker ends the first job and
+/// claims the second. So the look finds none that waits, and adds a third.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
+async fn a_look_can_pass_over_two_jobs_of_the_same_worker() {
+    let database = Database::copy("two_of_one").await;
+    database.pause_looks().await;
+    let (job, mut worker) = (job(&list(&[A])), Worker::rust());
+    ask(&database, "one", &[A]).await;
+    let first = id_of(&database, &job, 1).await;
+    assert!(worker.claim(&database, &first).await.unwrap());
+    ask(&database, "two", &[A]).await;
+    let second = id_of(&database, &job, 2).await;
+
+    let mut one = call(&database, "one", &[&[A]]).await;
+    let refused = inserted(&job, 1, Insert::Refused);
+    assert_eq!(one.stop(&database).await.unwrap(), refused);
+    let stop = look_while(&database, &mut one, async {
+        let end = End::Done { left: Vec::new() };
+        worker.end(&database, &first, end).await.unwrap();
+        assert!(worker.claim(&database, &second).await.unwrap());
+    })
+    .await;
+    assert_eq!(stop, inserted(&job, 3, Insert::Added));
+    assert_eq!(one.go_on(&database).await.unwrap(), Stop::Commits);
+    one.commit().await.unwrap();
+    assert_eq!(active_numbers(&database, &job).await, [2, 3]);
+
+    // The second job had begun before the last change. The third reads it.
+    let third = id_of(&database, &job, 3).await;
+    assert!(worker.claim(&database, &third).await.unwrap());
+    assert_eq!(database.changes().await[A], 3);
+    worker.abandon().await.unwrap();
+    database.drop().await;
+}
+
+/// A job that runs when the look begins fails before the look comes to its row.
+/// Then it waits, and is held like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
+async fn a_look_holds_a_job_that_has_begun_to_wait_since() {
+    let database = Database::copy("since").await;
+    database.pause_looks().await;
+    let (job, mut worker) = (job(&list(&[A])), Worker::rust());
+    ask(&database, "one", &[A]).await;
+    let id = id_of(&database, &job, 1).await;
+    assert!(worker.claim(&database, &id).await.unwrap());
+
+    let mut two = call(&database, "two", &[&[A]]).await;
+    let refused = inserted(&job, 1, Insert::Refused);
+    assert_eq!(two.stop(&database).await.unwrap(), refused);
+    let stop = look_while(&database, &mut two, async {
+        worker.end(&database, &id, End::Failed).await.unwrap();
+    })
+    .await;
+    assert_eq!(stop, Stop::Commits);
+    assert!(
+        !worker.claim(&database, &id).await.unwrap(),
+        "it was claimed"
+    );
+    two.commit().await.unwrap();
+    assert!(
+        worker.claim(&database, &id).await.unwrap(),
+        "it still waits"
+    );
+    assert_eq!(database.changes().await[A], 2);
+    assert_eq!(active_numbers(&database, &job).await, [1]);
     worker.abandon().await.unwrap();
     database.drop().await;
 }

@@ -228,13 +228,20 @@ column of `queue_jobs`. Everyone may execute it.
 `QueueStore::ensure_jobs(jobs)` does the same in a transaction of its own, for changes that
 are committed.
 
-How many copies there can be depends on the workers, and not on how often a torrent changes. A
-number is only taken if all before it run at that moment, and a copy that waits serves every later
-change. So the 100 copies are used up only if 100 workers run the same torrents at once, each on
-a connection of its own (`State::a_number_needs_workers` in the model). If that ever happens, the
-function raises `53400` with the fingerprint of the job, and the caller's transaction fails with
-all that it wants to write. Then look for claims that hang: sessions that stay `idle in
-transaction` with a lock on the rows of `queue_jobs` that have this payload.
+How many copies there can be depends on the workers, and not on how often a torrent changes, as a
+copy that waits serves every later change. The function looks at the job and its copies in one
+statement, which reads the queue first and then locks the rows one by one, while workers go on. It
+adds a copy only if each of them ran at some moment of that statement. If N workers run the same
+torrents at once, the next number is at most N + 1. Each number above that needs a job to end and
+another one to be claimed within the statement (`State::a_number_needs_workers` in the model): one
+worker that ends number 1 and claims number 2 just then gets the caller to add number 3.
+
+So the 100 copies are used up only if the jobs that run together and those that are claimed during
+one look are 100 in all. That takes about as many workers that run the same torrents, each on a
+connection of its own, or a look that takes very long. If it ever happens, the function raises
+`53400` with the fingerprint of the job, and the caller's transaction fails with all that it wants
+to write. Then look for claims that hang: sessions that stay `idle in transaction` with a lock on
+the rows of `queue_jobs` that have this payload.
 
 What it does not promise: when the job runs, since a job that has failed waits for its next
 try, and that only one job has a torrent. If number 1 has ended while a copy waits, the next

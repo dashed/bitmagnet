@@ -44,10 +44,13 @@ model ensure_job::ensure_job                                              ok
 model ensure_job::a_job_for_each_torrent                                  ok
 model ensure_job::everything_is_read_once_the_calls_stop                  ok
 model ensure_job::no_caller_waits_for_a_worker                            ok
+model ensure_job::a_look_at_once                                          ok
+model ensure_job::a_look_at_once_for_each_torrent                         ok
 model ensure_job::beside_go                                               ok
 model ensure_job::bug_an_active_job_is_enough                             invariant State::every_change_is_read
 model ensure_job::bug_another_job_beside_one_that_waits                   invariant State::no_job_is_needless
 model ensure_job::bug_one_more_job_for_each_change                        invariant State::a_number_needs_workers
+model ensure_job::bug_all_before_a_copy_run_at_once                       invariant State::all_before_a_copy_run_at_once
 model ensure_job::bug_no_lock_on_the_job_that_waits                       invariant State::every_change_is_read
 model ensure_job::bug_the_own_job_is_not_marked_first                     invariant State::every_change_is_read
 model ensure_job::bug_no_fixed_order                                      invariant State::no_deadlock
