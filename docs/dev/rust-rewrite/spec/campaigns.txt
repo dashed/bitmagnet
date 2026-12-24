@@ -132,6 +132,7 @@ model maintenance_stop::driven                                   ok in only 1 st
 
 model crawler_stages::room_for_one                               ok
 model crawler_stages::room_for_two                               ok
+model crawler_stages::every_route                                ok
 model crawler_stages::one_move_at_a_time                         ok
 model crawler_stages::every_hash_gets_through                    ok
 model crawler_stages::a_stop_ends                                ok
@@ -147,6 +148,11 @@ model crawler_stages::bug_takes_hashes_after_the_stop            step_property S
 model crawler_stages::bug_sends_twice                            invariant State::no_hash_is_twice
 model crawler_stages::bug_gives_up_silently                      invariant State::no_hash_is_lost
 model crawler_stages::bug_gives_up_what_it_has                   invariant State::a_stop_loses_no_torrent
+model crawler_stages::bug_takes_the_wrong_route                  invariant State::each_hash_takes_its_route
+model crawler_stages::bug_takes_both_routes                      invariant State::each_hash_takes_its_route
+model crawler_stages::bug_takes_no_route                         invariant State::triage_counts_each_hash_once
+model crawler_stages::bug_blocks_silently                        invariant State::triage_counts_each_hash_once
+model crawler_stages::bug_drops_what_is_for_the_other_route      invariant State::triage_drops_nothing_until_the_time_is_up
 model crawler_stages::bug_waits_for_the_way_back                 property State::every_hash_gets_through
 model crawler_stages::bug_maintenance_waits_for_the_way_back     property State::a_stop_ends
 model crawler_stages::driven                                     ok in only 1 states
