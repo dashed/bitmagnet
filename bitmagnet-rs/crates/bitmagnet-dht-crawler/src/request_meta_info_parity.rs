@@ -33,7 +33,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"
 ));
-const FIXTURE_SHA256: &str = "8243ef305497f5eff052163ae939b4cc763d62dd6117fe3ed4c84c60b83da61a";
+const FIXTURE_SHA256: &str = "e2e9812c56f7bd2e8b698687bd6584212e8fdc496b64f56ca0fa6a09e4e4f40f";
 
 const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
@@ -284,12 +284,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/protocol/metainfo/metainforequester/requester.go",
         include_bytes!("../../../../internal/protocol/metainfo/metainforequester/requester.go"),
-        "dd99f3e7e593be707638ae17a76d0587a099e532d74b9785dc481881965e145b",
+        "74dd71e4d9bd71e57f261b802665beb1896223f2f1d1673db057595096e2654b",
     ),
     (
         "internal/protocol/metainfo/parse.go",
         include_bytes!("../../../../internal/protocol/metainfo/parse.go"),
-        "edda62d0c67ae79ded3a03b77b5d6108ac42eeb3df9d83f5fb73cf16cabaea0c",
+        "7a8820b7549f3115ce6e9ce34f6f7e7ff94e9332ea168af2d1237dde7fde2b9c",
     ),
 ];
 
