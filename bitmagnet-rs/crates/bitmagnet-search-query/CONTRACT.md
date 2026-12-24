@@ -28,7 +28,7 @@ Two fixed options frame every Torznab query:
 
 - `search.TorrentContentDefaultOption()` = `query.DefaultOption()` (`Limit(10)` +
   aggregation budget 5000) + default hydration + **core joins registered** +
-  **default order `torrent_contents.published_at DESC` (single column)**.
+  **default order `torrent_contents.published_at DESC`** (§4).
 - `query.WithTotalCount(false)` — Torznab never counts. (`Total` is also
   commented out in `search_result.go`.) So `doCount` is skipped and no
   `has_next_page` +1 is applied: the page is a plain `LIMIT`/`OFFSET`.
@@ -172,22 +172,21 @@ collection criteria) and must not be emitted.
 aliases. The Torznab-reachable orders:
 
 1. **Default (no `q`)** — from `TorrentContentDefaultOption`:
-   `ORDER BY torrent_contents.published_at DESC` — **single column, NO
-   `info_hash` tie-break.** Selected when [`TorznabSearchParams::order`] is
-   `None`.
+   `torrent_contents.published_at DESC`. Selected when
+   [`TorznabSearchParams::order`] is `None`.
 2. **Relevance (`q`, relevance enabled)** — `TorrentContentOrderByRelevance`:
-   `ORDER BY query_string_rank DESC`, where the select adds
-   `ts_rank_cd(torrent_contents.tsv, $<n>::tsquery) AS _order_0` (or `0 AS _order_0`
-   when there is no tsquery). **Single column, NO tie-break.**
+   `ts_rank_cd(torrent_contents.tsv, $<n>::tsquery) DESC` (`0` when there is no
+   tsquery).
 3. **Published (`q`, `DisableOrderByRelevance`)** —
-   `TorrentContentOrderByPublishedAt`:
-   `ORDER BY torrent_contents.published_at DESC, torrent_contents.info_hash DESC`
-   (two columns, deterministic).
+   `TorrentContentOrderByPublishedAt`: `torrent_contents.published_at DESC,
+   torrent_contents.info_hash DESC`.
 
-⚠️ Orders (1) and (2) have **no tie-break**, so ties are resolved by physical row
-order — non-deterministic. **Parity fixtures MUST give matched rows distinct
-`published_at` (case 1) and distinct `ts_rank_cd` ranks (case 2)** or paginate
-unstably. Q3 seed design must guarantee this.
+**`torrent_contents.id` follows as the last column of every order, in the
+direction of the column before it.** `total_order` in `src/order.rs` adds it, and
+`totalOrder` in Go's `internal/database/query/total_order.go`. The crawler gives
+up to 1,000 torrents one date. PostgreSQL returns equal rows in any order, and in
+another one after an update, so without the id a client that reads page by page
+sees some torrents twice and others never.
 
 ### Deviations
 
@@ -229,14 +228,6 @@ where Torznab hits them" resolves to: it doesn't. Recorded as a deviation.)
   keyed on `torrent_contents.id = ANY($1)` (torrents.name, content year/imdb/tmdb, sources-max
   seeders/leechers), merged in memory preserving query-1 order. **Single-statement joined
   hydration is FORBIDDEN on any ordered+LIMITed path — binding precedent for Phase-2 Lane S.**
-- **OBSERVATION — explicit `published_at` order carries a `, info_hash DESC` tiebreak that Go's
-  logged statement lacked.** `build_query` appends `torrent_contents.info_hash` as a secondary
-  sort key on the explicit-`published_at` path; a `pg_stat_statements` capture showed Go emitting
-  plain `published_at DESC`. Evidence conflicts (`internal/database/search/order_torrent_content.go`
-  PublishedAt `Clauses()` DOES include an info_hash tiebreak, so a Go call-path emits it — the
-  plain form seen may be a different, e.g. GraphQL, path). No observable divergence in either live
-  gate round (every published_at-ordered query was set=1.0 and order-matched on unique data). Not
-  changed; first suspect if a future gate shows browse-query order drift on `published_at` ties.
 
 **CTE race strategy** (`doItems` / `shouldTryCteStrategy`): a performance
 optimisation that returns identical results to the default strategy. It triggers
@@ -255,7 +246,7 @@ output from a simpler query.
 pub struct TorznabSearchParams {
     pub query:  Option<String>,          // raw app-query text; None/"" => no FTS
     pub filter: Option<Criteria>,        // predicate tree (T builds from t=/cat=/id/tags)
-    pub order:  Option<TorrentContentOrder>, // None => default published_at DESC (single col)
+    pub order:  Option<TorrentContentOrder>, // None => published_at DESC
     pub limit:  u32,                     // resolved, clamped to MaxLimit
     pub offset: Option<u32>,
 }
@@ -388,21 +379,22 @@ The field strings and clauses come from
 `order_torrent_content_enum.go` and `TorrentContentOrderBy.Clauses()` in
 `order_torrent_content.go`.
 
-| Field | Serialized string | Primary expression | Tie-break |
+| Field | Serialized string | First column | Second column |
 |---|---|---|---|
-| `Relevance` | `relevance` | `query_string_rank` (`ts_rank_cd(...)`) | none |
+| `Relevance` | `relevance` | `query_string_rank` (`ts_rank_cd(...)`) | |
 | `PublishedAt` | `published_at` | `torrent_contents.published_at` | `torrent_contents.info_hash` |
 | `UpdatedAt` | `updated_at` | `torrent_contents.updated_at` | `torrent_contents.info_hash` |
 | `Size` | `size` | `torrent_contents.size` | `torrent_contents.info_hash` |
 | `FilesCount` | `files_count` | `COALESCE(torrent_contents.files_count, 0)` | `torrent_contents.info_hash` |
 | `Seeders` | `seeders` | `coalesce(torrent_contents.seeders, -1)` | `torrent_contents.info_hash` |
 | `Leechers` | `leechers` | `coalesce(torrent_contents.leechers, -1)` | `torrent_contents.info_hash` |
-| `Name` | `name` | `torrents.name` (requires the `torrents` join) | none |
-| `InfoHash` | `info_hash` | `torrent_contents.info_hash` | none (the primary is the key) |
+| `Name` | `name` | `torrents.name` (requires the `torrents` join) | |
+| `InfoHash` | `info_hash` | `torrent_contents.info_hash` | |
 
-Every tie-break inherits the **same direction** as its primary expression. An
-empty GraphQL order uses the Go default browse order,
-`torrent_contents.published_at DESC`, as one column. FIND-2's flag-gated
+A second column has the direction of the first. After all of them comes
+`torrent_contents.id` (§4). An empty GraphQL order is
+`torrent_contents.published_at DESC` here. Go does not sort such a search at
+all, so that PostgreSQL can stop at the first rows that match. FIND-2's flag-gated
 `popularity_sort_default` applies only to this GraphQL contract: with a query
 string, exactly one `relevance` clause rewrites to `seeders DESC`. It never
 applies to the direct Torznab path.

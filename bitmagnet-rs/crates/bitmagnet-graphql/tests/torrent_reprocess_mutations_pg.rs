@@ -54,11 +54,8 @@ struct ReprocessOutcome {
 #[tokio::test]
 #[ignore = "requires the Go-verified disposable PostgreSQL torrent-reprocess database"]
 async fn real_pg_torrent_reprocess_matches_go_with_isolated_writer() {
-    let Some(admin_dsn) = test_dsn("BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_ADMIN_DATABASE_URL")
-    else {
-        eprintln!("torrent reprocess parity admin DSN is not set; skipping");
-        return;
-    };
+    let admin_dsn = test_dsn("BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_ADMIN_DATABASE_URL")
+        .expect("BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_ADMIN_DATABASE_URL");
     let writer_dsn = test_dsn("BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_DATABASE_URL")
         .expect("torrent reprocess parity writer DSN is required with the admin DSN");
 
@@ -200,11 +197,8 @@ async fn real_pg_torrent_reprocess_matches_go_with_isolated_writer() {
 async fn real_pg_torrent_reprocess_refuses_banned_deletions_before_any_write() {
     const BANNED: &str = "b00000000000000000000000000000000000000b";
     const MISSING: &str = "e000000000000000000000000000000000000001";
-    let Some(admin_dsn) = test_dsn("BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_ADMIN_DATABASE_URL")
-    else {
-        eprintln!("torrent reprocess parity admin DSN is not set; skipping");
-        return;
-    };
+    let admin_dsn = test_dsn("BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_ADMIN_DATABASE_URL")
+        .expect("BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_ADMIN_DATABASE_URL");
     let writer_dsn = test_dsn("BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_DATABASE_URL")
         .expect("torrent reprocess parity writer DSN is required with the admin DSN");
     let admin_pool = PgPoolOptions::new()

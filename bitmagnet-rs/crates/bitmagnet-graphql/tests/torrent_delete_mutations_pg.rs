@@ -36,11 +36,8 @@ struct TorrentDeleteSnapshot {
 #[tokio::test]
 #[ignore = "requires a Go-seeded disposable PostgreSQL torrent-delete database"]
 async fn real_pg_torrent_delete_round_trip_matches_go_with_rollback() {
-    let Some(admin_dsn) = test_dsn("BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_ADMIN_DATABASE_URL")
-    else {
-        eprintln!("torrent-delete parity admin DSN is not set; skipping");
-        return;
-    };
+    let admin_dsn = test_dsn("BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_ADMIN_DATABASE_URL")
+        .expect("BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_ADMIN_DATABASE_URL");
     let writer_dsn = test_dsn("BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_DATABASE_URL")
         .expect("torrent-delete parity writer DSN is required with the admin DSN");
 

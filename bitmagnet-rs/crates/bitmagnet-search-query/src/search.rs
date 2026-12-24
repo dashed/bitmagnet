@@ -6,7 +6,7 @@
 //! independently budgeted total-count and facet queries.
 
 use crate::facets::{build_base_query, fetch_aggregations, fetch_total_count, BASE_SELECT};
-use crate::order::{OrderDirection, TorrentContentOrder, TorrentContentOrderField};
+use crate::order::{total_order, OrderDirection, TorrentContentOrder, TorrentContentOrderField};
 use crate::query::{
     Bind, BuildState, CriteriaCtx, HydrateOptions, Result, SearchQuery, SearchQueryError,
 };
@@ -14,12 +14,6 @@ use crate::result::SearchResult;
 use crate::{SearchBuildConfig, SearchOptions};
 use bitmagnet_db::Reader;
 use chrono::{DateTime, Utc};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OrderClause {
-    expression: String,
-    direction: OrderDirection,
-}
 
 /// Build the GraphQL torrent-content membership query without executing it.
 ///
@@ -163,36 +157,23 @@ fn build_search_query_at(
         .position(|bind| matches!(bind, Bind::Tsquery(_)))
         .map(|index| format!("${}", index + 1));
 
-    let clauses = if orders.is_empty() {
-        // Go's GraphQL browse default is deliberately a single column. This is
-        // distinct from an explicit `published_at`, which adds the info-hash
-        // tie-break below.
-        vec![OrderClause {
-            expression: "torrent_contents.published_at".to_owned(),
-            direction: OrderDirection::Descending,
-        }]
-    } else {
-        orders
-            .iter()
-            .flat_map(|order| order_clauses(*order, tsquery_placeholder.as_deref()))
-            .collect()
-    };
+    let columns = total_order(&orders, tsquery_placeholder.as_deref());
 
     let mut select = "SELECT torrent_contents.info_hash".to_owned();
-    for (index, clause) in clauses.iter().enumerate() {
+    for (index, column) in columns.iter().enumerate() {
         select.push_str(&format!(
             ",\n       {} AS _order_{index}",
-            clause.expression
+            column.expression
         ));
     }
     let mut sql = base.replacen(BASE_SELECT, &format!("{select}\nFROM torrent_contents"), 1);
 
     sql.push_str("\nORDER BY ");
     sql.push_str(
-        &clauses
+        &columns
             .iter()
             .enumerate()
-            .map(|(index, clause)| format!("_order_{index} {}", direction_sql(clause.direction)))
+            .map(|(index, column)| format!("_order_{index} {}", column.direction_sql()))
             .collect::<Vec<_>>()
             .join(", "),
     );
@@ -249,53 +230,6 @@ fn effective_orders(
     orders
 }
 
-fn order_clauses(order: TorrentContentOrder, tsquery: Option<&str>) -> Vec<OrderClause> {
-    let direction = order.direction;
-    let primary = match order.field {
-        TorrentContentOrderField::Relevance => tsquery.map_or_else(
-            || "0::bigint".to_owned(),
-            |placeholder| format!("ts_rank_cd(torrent_contents.tsv, {placeholder}::tsquery)"),
-        ),
-        TorrentContentOrderField::PublishedAt => "torrent_contents.published_at".to_owned(),
-        TorrentContentOrderField::UpdatedAt => "torrent_contents.updated_at".to_owned(),
-        TorrentContentOrderField::Size => "torrent_contents.size".to_owned(),
-        TorrentContentOrderField::FilesCount => {
-            "COALESCE(torrent_contents.files_count, 0)".to_owned()
-        }
-        TorrentContentOrderField::Seeders => "coalesce(torrent_contents.seeders, -1)".to_owned(),
-        TorrentContentOrderField::Leechers => "coalesce(torrent_contents.leechers, -1)".to_owned(),
-        TorrentContentOrderField::Name => "torrents.name".to_owned(),
-        TorrentContentOrderField::InfoHash => "torrent_contents.info_hash".to_owned(),
-    };
-
-    let mut clauses = vec![OrderClause {
-        expression: primary,
-        direction,
-    }];
-    if matches!(
-        order.field,
-        TorrentContentOrderField::PublishedAt
-            | TorrentContentOrderField::UpdatedAt
-            | TorrentContentOrderField::Size
-            | TorrentContentOrderField::FilesCount
-            | TorrentContentOrderField::Seeders
-            | TorrentContentOrderField::Leechers
-    ) {
-        clauses.push(OrderClause {
-            expression: "torrent_contents.info_hash".to_owned(),
-            direction,
-        });
-    }
-    clauses
-}
-
-const fn direction_sql(direction: OrderDirection) -> &'static str {
-    match direction {
-        OrderDirection::Ascending => "ASC",
-        OrderDirection::Descending => "DESC",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn all_order_fields_expand_with_go_tie_breaks() {
+    fn fields_of_an_order_follow_each_other_and_the_id_is_last() {
         let options = SearchOptions::new()
             .with_query("matrix")
             .with_order([
@@ -330,13 +264,51 @@ mod tests {
         let query = build_search_query(&options, &SearchBuildConfig::default()).unwrap();
 
         assert!(query.sql().starts_with(
-            "SELECT torrent_contents.info_hash,\n       torrent_contents.updated_at AS _order_0,\n       torrent_contents.info_hash AS _order_1,\n       COALESCE(torrent_contents.files_count, 0) AS _order_2,\n       torrent_contents.info_hash AS _order_3,\n       torrents.name AS _order_4,\n       torrent_contents.info_hash AS _order_5\nFROM torrent_contents\nINNER JOIN torrents"
+            "SELECT torrent_contents.info_hash,\n       torrent_contents.updated_at AS _order_0,\n       torrent_contents.info_hash AS _order_1,\n       COALESCE(torrent_contents.files_count, 0) AS _order_2,\n       torrent_contents.info_hash AS _order_3,\n       torrents.name AS _order_4,\n       torrent_contents.info_hash AS _order_5,\n       torrent_contents.id AS _order_6\nFROM torrent_contents\nINNER JOIN torrents"
         ));
         assert!(query.sql().contains(
-            "ORDER BY _order_0 ASC, _order_1 ASC, _order_2 DESC, _order_3 DESC, _order_4 ASC, _order_5 DESC"
+            "ORDER BY _order_0 ASC, _order_1 ASC, _order_2 DESC, _order_3 DESC, _order_4 ASC, _order_5 DESC, _order_6 DESC"
         ));
         assert!(!query.sql().contains("\nLIMIT "));
         assert!(query.sql().ends_with("\nOFFSET 7"));
+    }
+
+    /// Two torrents can be equal in all that a client can sort by, and a page may end between them.
+    #[test]
+    fn every_order_ends_with_the_id_in_its_direction() {
+        use TorrentContentOrderField::*;
+
+        let ends_with_the_id = |options: &SearchOptions, direction: &str| {
+            let query = build_search_query(options, &SearchBuildConfig::default()).unwrap();
+            let last = query.sql().matches(" AS _order_").count() - 1;
+            let id = format!("torrent_contents.id AS _order_{last}\n");
+            let order = format!(", _order_{last} {direction}\nLIMIT 10");
+            assert!(query.sql().contains(&id), "{}", query.sql());
+            assert!(query.sql().ends_with(&order), "{}", query.sql());
+        };
+
+        ends_with_the_id(&SearchOptions::new(), "DESC");
+        for field in [
+            Relevance,
+            PublishedAt,
+            UpdatedAt,
+            Size,
+            FilesCount,
+            Seeders,
+            Leechers,
+            Name,
+            InfoHash,
+        ] {
+            for (direction, sql) in [
+                (OrderDirection::Ascending, "ASC"),
+                (OrderDirection::Descending, "DESC"),
+            ] {
+                let options = SearchOptions::new()
+                    .with_query("matrix")
+                    .with_order([order(field, direction)]);
+                ends_with_the_id(&options, sql);
+            }
+        }
     }
 
     #[test]
@@ -361,14 +333,16 @@ mod tests {
             .contains("torrent_contents.info_hash AS _order_1"));
         assert!(query
             .sql()
-            .contains("ORDER BY _order_0 DESC, _order_1 DESC"));
+            .contains("ORDER BY _order_0 DESC, _order_1 DESC, _order_2 DESC"));
         assert!(!query.sql().contains("ts_rank_cd("));
 
         let disabled = build_search_query(&options, &SearchBuildConfig::default()).unwrap();
         assert!(disabled
             .sql()
             .contains("ts_rank_cd(torrent_contents.tsv, $1::tsquery) AS _order_0"));
-        assert!(disabled.sql().ends_with("ORDER BY _order_0 ASC\nLIMIT 10"));
+        assert!(disabled
+            .sql()
+            .ends_with("ORDER BY _order_0 ASC, _order_1 ASC\nLIMIT 10"));
 
         let multi = options.clone().with_order([
             relevance,
@@ -412,7 +386,7 @@ mod tests {
             .contains("torrent_contents.info_hash AS _order_1"));
         assert!(query
             .sql()
-            .contains("ORDER BY _order_0 DESC, _order_1 DESC"));
+            .contains("ORDER BY _order_0 DESC, _order_1 DESC, _order_2 DESC"));
         assert!(!query.sql().contains("ts_rank_cd("));
     }
 

@@ -35,6 +35,11 @@ Cargo and Go pass when a filter matches nothing, and `spock trace` accepts a rec
 early. So `campaigns.txt` lists each model, chart, driver, recorded run and generated campaign, and
 how it must end. The last step of a job compares that with what the tools reported, and fails if
 
+`campaigns.txt` covers the models and what is tested against them. For all other tests there is `every-test-ran`,
+the last job of `rust.yml`: `cargo test` leaves the `#[ignore]`d ones out and passes, so the job lists them all and
+fails if one of them passed in no job. A test that needs a database gets `#[ignore]` and fails without it. It never
+returns early.
+
 - a line did not run, or ended in another way: another rule, another step, fewer runs
 - something ran that has no line, or ran twice
 - a tool or a recording was missing or broken
