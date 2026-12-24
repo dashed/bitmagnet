@@ -118,6 +118,18 @@ model dht_loop::bug_leaves_a_send_behind             invariant State::no_send_ou
 model dht_loop::real_limit                           ok
 model dht_loop::driven                               ok in only 1 states
 
+model maintenance_stop::maintenance                              ok
+model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
+model maintenance_stop::bug_is_clean_after_every_signal          invariant State::a_good_end_is_true
+model maintenance_stop::bug_looks_after_it_has_told              invariant State::a_stop_from_outside_is_a_good_end
+model maintenance_stop::bug_looks_at_one_child_only              invariant State::a_good_end_is_true
+model maintenance_stop::bug_hides_a_failed_target                invariant State::a_good_end_is_true
+model maintenance_stop::bug_hides_a_panic                        invariant State::a_panic_is_passed_on
+model maintenance_stop::bug_leaves_the_siblings                  invariant State::the_siblings_of_an_ended_child_are_told
+model maintenance_stop::bug_ends_before_its_children             invariant State::nobody_is_left
+model maintenance_stop::bug_begins_after_a_stop                  invariant State::nobody_begins_after_a_stop
+model maintenance_stop::driven                                   ok in only 1 states
+
 model crawler_stages::room_for_one                               ok
 model crawler_stages::room_for_two                               ok
 model crawler_stages::one_move_at_a_time                         ok
@@ -480,6 +492,12 @@ driver dht_loop::bug_dht_loop_stops_at_a_failed_reply  diverges
 driver dht_loop::bug_dht_loop_never_tries_again        diverges
 driver dht_loop::bug_dht_loop_refuses_everything       refused_enabled before its first step
 
+driver maintenance_stop::maintenance_stop                                          ok in 300 runs
+driver maintenance_stop::maintenance_stop_to_every_corner                          ok in 50 runs
+driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_end  diverges
+driver maintenance_stop::bug_maintenance_stop_is_clean_after_every_signal          diverges
+driver maintenance_stop::bug_maintenance_stop_refuses_everything                   refused_enabled before its first step
+
 driver batch_queue::batch_worker                  ok in 12 runs
 driver batch_queue::batch_worker_alone            ok in 12 runs
 driver batch_queue::batch_worker_with_slow_pages  ok in 12 runs
@@ -682,6 +700,7 @@ generated feed_text               passed 5000 tests
 
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
+test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
 test worker_pg::worker_loop::an_altered_run_is_refused           ok
 test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
@@ -794,8 +813,10 @@ test follow_pg::loop_pg::classified_long_after_the_torrent_was_added            
 test follow_pg::loop_pg::a_deleted_v2_torrent                                         ok
 
 test publish_pg::cases::what_a_command_named_survives_a_power_cut                ok
+test publish_pg::cases::a_rename_that_the_disk_kept_leads_to_whole_files         ok
 test publish_pg::cases::a_command_fails_if_a_sync_or_a_rename_fails              ok
 test publish_pg::cases::a_seal_goes_on_from_a_manifest_that_is_on_disk           ok
+test publish_pg::cases::a_late_delta_goes_on_from_a_seal_that_was_killed         ok
 test publish_pg::cases::a_compaction_replaces_the_segments_too                   ok
 test publish_pg::cases::a_compaction_never_writes_to_files_that_have_a_name      ok
 test publish_pg::cases::a_prune_deletes_nothing_that_a_power_cut_can_name_again  ok
@@ -900,6 +921,19 @@ generated ensure_job     passed 3000 tests
 tool lean  4.36.0
 
 # Each promise of bitmagnet-proofs, whose theorems are about Rust code that Aeneas translated.
+proof bitmagnet_batch_plan.a_database_can_answer_so                  Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.batch_goes_through                        Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.chunk_ascends                             Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.chunk_counts_its_torrents                 Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.chunk_ends                                Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.chunk_is_bounded                          Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.each_hash_has_its_bytes                   Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.every_history                             Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.next_chunk_starts_after_the_last_torrent  Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
+proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
+
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.branch_counts_are_true       Classical.choice, Quot.sound, propext
@@ -923,3 +957,65 @@ proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quo
 proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.the_limit_holds               propext
+
+[kani]
+
+tool kani  0.69.0
+tool cbmc  6.11.0
+
+# Each proof of Kani about the Rust code: how many covers it reaches, which is all that it has, and the
+# functions that it replaces, with what stands for them.
+harness bitmagnet_bloom::proofs::a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero          4 covers, first_held_at for get_cell, hold_first_at for set_cell
+harness bitmagnet_bloom::proofs::a_filter_is_written_as_go_writes_it                                   1 covers
+harness bitmagnet_bloom::proofs::a_geometry_is_accepted_if_and_only_if_it_keeps_the_documented_limits  2 covers
+harness bitmagnet_bloom::proofs::a_new_filter_finds_nothing                                            1 covers, any_cell_of for bloom_index, name_of for hash_kernel
+harness bitmagnet_bloom::proofs::a_stream_is_accepted_if_and_only_if_its_header_is_right               3 covers
+harness bitmagnet_bloom::proofs::a_stream_of_a_wrong_length_is_an_error                                2 covers, nothing_is_read for new
+harness bitmagnet_bloom::proofs::add_fills_the_cells_of_the_entry_and_decrements_one_run               3 covers, any_cell_of for bloom_index, take_one_from_the_run for decrement_adjacent, held for get_cell, name_of for hash_kernel, hold for set_cell
+harness bitmagnet_bloom::proofs::an_entry_outlives_two_more_but_not_always_three                       2 covers, any_cell_of for bloom_index, take_one_from_the_run for decrement_adjacent, held for get_cell, name_of for hash_kernel, hold for set_cell
+harness bitmagnet_bloom::proofs::every_index_is_the_index_of_a_cell                                    1 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_1_bit_gives_it                                      2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_2_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_3_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_4_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_5_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_6_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_7_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::reading_a_cell_of_8_bits_gives_them                                   2 covers
+harness bitmagnet_bloom::proofs::right_after_add_an_entry_is_found                                     2 covers, any_cell_of for bloom_index, take_one_from_the_run for decrement_adjacent, held for get_cell, name_of for hash_kernel, hold for set_cell
+harness bitmagnet_bloom::proofs::test_and_add_answers_like_test_and_leaves_what_add_leaves             2 covers, any_cell_of for bloom_index, take_one_from_the_run for decrement_adjacent, held for get_cell, name_of for hash_kernel, hold for set_cell
+harness bitmagnet_bloom::proofs::test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero          2 covers, any_cell_of for bloom_index, take_one_from_the_run for decrement_adjacent, held for get_cell, name_of for hash_kernel, hold for set_cell
+harness bitmagnet_bloom::proofs::writing_a_cell_changes_its_bits_and_no_others                         3 covers
+
+harness bitmagnet_common::backoff::proofs::a_loop_always_pauses_and_after_a_failure_at_most_five_minutes  3 covers
+harness bitmagnet_common::backoff::proofs::each_further_failure_doubles_the_wait_up_to_the_longest        4 covers
+harness bitmagnet_common::backoff::proofs::the_first_failure_waits_the_first_wait                         3 covers
+
+harness bitmagnet_dht::compact::proofs::a_list_with_a_part_of_an_entry_is_an_error              3 covers
+harness bitmagnet_dht::compact::proofs::a_node_of_ipv4_in_a_list_of_ipv6_is_an_error            2 covers
+harness bitmagnet_dht::compact::proofs::a_node_of_ipv6_in_a_list_of_ipv4_is_an_error            2 covers
+harness bitmagnet_dht::compact::proofs::a_node_with_ipv4_is_written_as_specified_and_read_back  1 covers
+harness bitmagnet_dht::compact::proofs::a_node_with_ipv6_is_written_as_specified_and_read_back  1 covers
+harness bitmagnet_dht::compact::proofs::an_id_is_40_lowercase_hexadecimal_digits_and_read_back  1 covers
+harness bitmagnet_dht::compact::proofs::an_ipv4_address_is_written_as_specified_and_read_back   1 covers
+harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_as_specified_and_read_back   1 covers
+harness bitmagnet_dht::compact::proofs::each_id_of_a_list_is_read_from_its_place                3 covers
+harness bitmagnet_dht::compact::proofs::each_ipv4_node_of_a_list_is_read_from_its_place         3 covers
+harness bitmagnet_dht::compact::proofs::each_ipv6_node_of_a_list_is_read_from_its_place         3 covers
+harness bitmagnet_dht::compact::proofs::only_40_lowercase_hexadecimal_digits_are_an_id          3 covers
+harness bitmagnet_dht::compact::proofs::only_strings_of_20_bytes_are_ids                        3 covers
+harness bitmagnet_dht::compact::proofs::only_strings_of_26_or_38_bytes_are_nodes                3 covers
+harness bitmagnet_dht::compact::proofs::only_strings_of_6_or_18_bytes_are_addresses             4 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_read_as_specified                       2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_written_as_specified                    2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified                2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified             2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
+
+harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
+harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
+
+harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
+harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
+harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait  4 covers

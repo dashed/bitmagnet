@@ -96,9 +96,9 @@ defaults:
   run:
     working-directory: bitmagnet-rs
 
-# The jobs that take longest, drive-pg, stores-pg and test-pg, go on after a step that failed, so that
-# one run shows everything that is wrong. If several fail, begin with the first: a later one can fail
-# because of what that one left in the database.
+# The long jobs with PostgreSQL, drive-pg, stores-pg, test-pg and test-search-pg, go on after a step that
+# failed, so that one run shows everything that is wrong. If several fail, begin with the first: a later
+# one can fail because of what that one left in the database.
 #
 # All caches together get 10 GB, and the oldest go first. Only the main line saves any, because
 # another pull request cannot read what one has saved.
@@ -259,32 +259,42 @@ jobs:
           workspaces: bitmagnet-rs
           save-if: ${{ github.event_name == 'push' }}
       - name: Start the record of what runs
+        id: ready
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       # Go fills the database, and writes down what its own search finds there. The Rust search then
       # has to find the same.
       - name: Compare the search queries with Go
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           (cd .. && go test -tags integration -count=1 ./internal/parity \
             -run '^TestGenerateSearchQueryParityFixtures$')
           cargo test -p bitmagnet-search-query --test parity_pg --test candidate_hydration_pg -- \
             --ignored --test-threads=1
+      - name: Compare the whole search with Go
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
           (cd .. && go test -tags integration -count=1 ./internal/parity \
             -run '^TestGeneratePhase2SearchQueryParityFixtures$')
           cargo test -p bitmagnet-search-query --test phase2_parity_pg -- --ignored
       - name: Check that the committed fixtures are what Go finds
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: git diff --exit-code -- ../testdata/parity/searchquery
       - name: Search where a day, a week, a month and a year begin
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           (cd .. && go test -tags integration -count=1 ./internal/database/search \
             -run '^TestPeriodsMeetInPostgreSQL$')
           cargo test -p bitmagnet-search-query --test time_frames_pg -- --ignored
       - name: Search for a text without a word
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-search-query --test without_words_pg -- --ignored
       - name: Fill the indexes from that database
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           cargo test -p bitmagnet-search --bin backfill --bin bitmagnet-pathsearch-backfill -- \
             --ignored --test-threads=1
       - name: Refine search results from PostgreSQL
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-search-serve --test pg_adapter_pg -- --ignored --test-threads=1
       - name: Keep the record for every-test-ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -368,8 +378,6 @@ jobs:
           file: bitmagnet-rs/docker/Dockerfile.search
           push: false
           tags: bitmagnet-search:ci
-          cache-from: type=gha,scope=search
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=search' || '' }}
 
   docker-filesearch:
     name: docker build (filesearch sidecar)
@@ -379,6 +387,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
+      # Only the stage with DuckDB's objects is worth its place in the cache.
+      - name: Save the stage with DuckDB
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: bitmagnet-rs
+          file: bitmagnet-rs/docker/Dockerfile.filesearch
+          target: duckdb
+          cache-from: type=gha,scope=duckdb
+          cache-to: type=gha,mode=min,scope=duckdb
       - uses: docker/build-push-action@v6
         with:
           context: bitmagnet-rs
@@ -386,8 +404,7 @@ jobs:
           push: false
           load: true
           tags: bitmagnet-filesearch:ci
-          cache-from: type=gha,scope=filesearch
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=filesearch' || '' }}
+          cache-from: type=gha,scope=duckdb
       - name: Start each program of the image
         run: |
           for program in bitmagnet-filesearch bitmagnet-parquet bitmagnet-parity; do
@@ -453,8 +470,6 @@ jobs:
           build-args: |
             REVISION=${{ steps.source.outputs.commit }}
             SOURCE_TREE=${{ steps.source.outputs.tree }}
-          cache-from: type=gha,scope=graphql
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=graphql' || '' }}
       - name: Verify image contract and executable smoke
         working-directory: ${{ github.workspace }}
         env:
@@ -745,8 +760,6 @@ jobs:
           build-args: |
             REVISION=${{ steps.source.outputs.commit }}
             SOURCE_TREE=${{ steps.source.outputs.tree }}
-          cache-from: type=gha,scope=process-torrent-batch
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=process-torrent-batch' || '' }}
       - name: Verify image contract and executable smoke
         working-directory: ${{ github.workspace }}
         env:
@@ -801,8 +814,6 @@ jobs:
           build-args: |
             REVISION=${{ steps.source.outputs.commit }}
             SOURCE_TREE=${{ steps.source.outputs.tree }}
-          cache-from: type=gha,scope=process-torrent-worker
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=process-torrent-worker' || '' }}
       - name: Verify image contract and executable smoke
         working-directory: ${{ github.workspace }}
         env:
@@ -857,8 +868,6 @@ jobs:
           build-args: |
             REVISION=${{ steps.source.outputs.commit }}
             SOURCE_TREE=${{ steps.source.outputs.tree }}
-          cache-from: type=gha,scope=dht-observe
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=dht-observe' || '' }}
       - name: Verify image contract and executable lifecycle
         working-directory: ${{ github.workspace }}
         env:
@@ -900,7 +909,12 @@ jobs:
             -e BITMAGNET_DHT_OBSERVE_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS=3 \
             -e RUST_LOG=info \
             "$image")"
-          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          trap 'failed=$?
+            if [ "$failed" != 0 ]; then
+              docker inspect --format "{{.State.Status}}, exit code {{.State.ExitCode}}" "$container" || true
+              docker logs "$container" 2>&1 || true
+            fi
+            docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
           for attempt in $(seq 1 100); do
             if docker logs "$container" 2>&1 | grep -Fq 'bitmagnet-dht-observe started'; then
               break
@@ -934,8 +948,6 @@ jobs:
           build-args: |
             REVISION=${{ steps.source.outputs.commit }}
             SOURCE_TREE=${{ steps.source.outputs.tree }}
-          cache-from: type=gha,scope=writeset-replay
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=writeset-replay' || '' }}
       - name: Run exact Go and Rust tape parity gate
         working-directory: ${{ github.workspace }}
         run: |
@@ -968,7 +980,7 @@ jobs:
 
   # Beside test-pg and not in it, so that the two run at once.
   drive-pg:
-    name: live-PG programs (Spock drives the workers, the importer and the index followers)
+    name: live-PG programs (Spock drives them through their models)
     runs-on: ubuntu-latest
     # A test that hangs would hold it for 6 hours.
     timeout-minutes: 45

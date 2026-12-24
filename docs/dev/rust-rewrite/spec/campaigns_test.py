@@ -17,6 +17,7 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 import campaigns
+import kani_controls
 
 LIST = """
 [job]
@@ -634,6 +635,149 @@ class Proofs(unittest.TestCase):
                 code, printed = self.judge(text)
                 self.assertIn(want, printed)
                 self.assertEqual(code, 2, printed)
+
+
+class Harnesses(unittest.TestCase):
+    """Kani's report, against lines for the job that runs Kani."""
+
+    WANTED = {"tool kani": "0.69.0", "tool cbmc": "6.11.0",
+              "harness bloom::proofs::cells": "2 covers",
+              "harness bloom::proofs::entries": "1 covers, any_cell_of for bloom_index"}
+
+    def judge(self, change=lambda report, cells: None, wanted=WANTED):
+        def harness(name, covers, stubs):
+            return {
+                "name": f"proofs::{name}", "crate_name": "bloom",
+                "attributes": {"stubs": stubs, "verified_stubs": []},
+                "outcome": {"kind": "COMPLETED", "verdict": "SUCCESS"},
+                "failed_properties": [], "resources": {"verification_time_s": 1.5},
+                "checks": {"total": 40, "unreachable": ["alloc::free.assertion.1"]},
+                "covers": {"total": covers, "unsatisfiable": [], "unreachable": [],
+                           "undetermined": [],
+                           "satisfied": [f"proofs::{name}.cover.{n}" for n in range(covers)]}}
+        checks = ("memory_safety", "overflow", "unwinding", "undefined_function",
+                  "assertion_reach_checks")
+        report = {
+            "run_state": "COMPLETE",
+            "tools": {"kani": "0.69.0", "cbmc": "6.11.0 (cbmc-6.11.0)"},
+            "configuration": {"checks": dict.fromkeys(checks, True) | {"prove_safety_only": False}},
+            "harness_selection": {"requested_filters": []},
+            "harnesses": [
+                harness("cells", 2, []),
+                harness("entries", 1, [{"original": "bloom::bloom_index",
+                                        "replacement": "bloom::proofs::any_cell_of"}])]}
+        change(report, report["harnesses"][0])
+        results, broken = campaigns.collect(campaigns.from_kani(json.dumps(report)))
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            return campaigns.compare("kani", wanted, results, broken), printed.getvalue()
+
+    def test_each_is_proven(self):
+        code, printed = self.judge()
+        self.assertEqual(code, 0, printed)
+        self.assertIn("  harness bloom::proofs::cells  2 covers  (40 checks, 2 s)\n", printed)
+
+    def test_one_thing_wrong(self):
+        def refuted(_, cells):
+            cells["outcome"]["verdict"] = "FAILURE"
+            cells["failed_properties"] = [{"description": "attempt to subtract with overflow"}]
+
+        def lost_cover(_, cells):
+            cells["covers"].update(total=1, satisfied=["proofs::cells.cover.0"])
+
+        def no_cover(_, cells):
+            cells["covers"].update(total=0, satisfied=[])
+
+        def missed_cover(_, cells):
+            cells["covers"].update(satisfied=["proofs::cells.cover.0"],
+                                   unsatisfiable=["proofs::cells.cover.1"])
+
+        for what, change, want_code, want in (
+            ("a proof fails", refuted, 1,
+             "WRONG END   harness bloom::proofs::cells: `refuted: attempt to subtract with overflow`"),
+            ("the solver gave up", lambda _, cells: cells["outcome"].update(verdict="FAILURE"), 2,
+             "cells: error: not every check has an answer"),
+            ("a cover is gone", lost_cover, 1, "`1 covers`, not `2 covers`"),
+            ("every cover is gone", no_cover, 2, "cells: error: it has no cover"),
+            ("a cover is not reached", missed_cover, 2,
+             "error: not every cover is reached: proofs::cells.cover.1"),
+            ("its assertion is not reached",
+             lambda _, cells: cells["checks"]["unreachable"].append("proofs::cells.assertion.1"), 2,
+             "error: never reached: proofs::cells.assertion.1"),
+            ("it ran out of time", lambda _, cells: cells.update(outcome={"kind": "TIMEOUT"}), 2,
+             "cells: error: TIMEOUT"),
+            ("a harness is gone", lambda report, _: report["harnesses"].pop(0), 2,
+             "DID NOT RUN harness bloom::proofs::cells"),
+            ("a harness replaces more", lambda _, cells: cells["attributes"]["stubs"].append(
+                {"original": "bloom::get_cell", "replacement": "bloom::proofs::zero"}), 1,
+             "`2 covers, zero for get_cell`, not `2 covers`"),
+            ("a harness trusts a contract",
+             lambda _, cells: cells["attributes"]["verified_stubs"].append("bloom::decrement"), 1,
+             "`2 covers, by the contract of decrement`, not `2 covers`"),
+            ("a check is off",
+             lambda report, _: report["configuration"]["checks"].update(overflow=False), 2,
+             "NO VERDICT  Kani ran without overflow"),
+            ("a filter leaves proofs out",
+             lambda report, _: report["harness_selection"].update(requested_filters=["cells"]), 2,
+             "NO VERDICT  Kani ran only a part"),
+            ("it was stopped", lambda report, _: report.update(run_state="INCOMPLETE"), 2,
+             "NO VERDICT  Kani did not finish: INCOMPLETE"),
+            ("another version", lambda report, _: report["tools"].update(kani="0.70.0"), 1,
+             "WRONG END   tool kani: `0.70.0`, not `0.69.0`"),
+        ):
+            with self.subTest(what):
+                code, printed = self.judge(change)
+                self.assertIn(want, printed)
+                self.assertEqual(code, want_code, printed)
+
+    def test_a_proof_need_not_use_all_of_what_stands_for_a_function(self):
+        code, printed = self.judge(lambda report, _: report["harnesses"][1]["checks"][
+            "unreachable"].append("proofs::any_cell_of.panic.6"))
+        self.assertEqual(code, 0, printed)
+
+    def test_each_crate_is_in_a_job_and_a_job_misses_only_its_own(self):
+        def run(workflow, *crates):
+            with tempfile.TemporaryDirectory() as scratch:
+                (Path(scratch) / "proofs.yml").write_text(workflow)
+                (Path(scratch) / "list").write_text(
+                    "[kani]\nharness one_a::p::x  1 covers\nharness two::p::y  1 covers\n")
+                results = [("harness one_a::p::x", "1 covers", "")]
+                with (mock.patch.multiple(campaigns, LIST=Path(scratch) / "list", WORKFLOWS=Path(scratch),
+                                          WORKSPACE=Path(scratch), kani=mock.DEFAULT,
+                                          from_kani=lambda _: iter(results)) as patched,
+                      mock.patch.object(sys, "argv", ["campaigns.py", "harnesses", *crates]),
+                      mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()) as printed):
+                    os.environ.pop("CAMPAIGNS", None)
+                    code = campaigns.main()
+            return code, printed.getvalue(), [call.args[0] for call in patched["kani"].call_args_list]
+
+        split = "- campaigns.py harnesses one-a\n- campaigns.py harnesses two\n"
+        self.assertEqual(run(split, "one-a")[::2], (0, [["one-a"]]))
+        for workflow, crates in ((split, ()), ("- campaigns.py harnesses\n", ()), (split, ("one-a", "two"))):
+            code, printed, ran = run(workflow, *crates)
+            self.assertEqual((code, ran), (2, [["one-a", "two"]]))
+            self.assertIn("DID NOT RUN harness two::p::y", printed)
+        code, printed, ran = run("- campaigns.py harnesses one-a\n", "one-a")
+        self.assertEqual((code, ran), (2, []))
+        self.assertIn("NO VERDICT  no job runs the harnesses of two\n", printed)
+
+    def test_the_list_cannot_allow_a_proof_without_a_cover(self):
+        def no_cover(_, cells):
+            cells["covers"].update(total=0, satisfied=[])
+
+        ended = "error: it has no cover, so nothing shows that it reaches anything"
+        wanted = self.WANTED | {"harness bloom::proofs::cells": ended}
+        self.assertEqual(self.judge(no_cover, wanted)[0], 2)
+
+
+class KaniControls(unittest.TestCase):
+    def test_each_fits_the_code_and_a_harness_that_runs(self):
+        lines = campaigns.expected("harness")
+        for (crate, file, module), controls in kani_controls.CONTROLS.items():
+            code = (campaigns.WORKSPACE / "crates" / crate / file).read_text()
+            for bug, harness, _, *edits in controls:
+                with self.subTest(bug):
+                    self.assertNotEqual(kani_controls.planted(code, edits), code)
+                    self.assertIn(f"harness {crate.replace('-', '_')}::{module}::{harness}", lines)
 
 
 class TestBinaries(unittest.TestCase):
