@@ -31,6 +31,7 @@ bitmagnet-processor = { path = "../bitmagnet-processor" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-resolver = { path = "../bitmagnet-resolver" }
 bitmagnet-tmdb = { path = "../bitmagnet-tmdb" }
+prometheus = { workspace = true }
 # tests/feed_parity compares the feed with Go's.
 bitmagnet-torznab = { path = "../bitmagnet-torznab" }
 sqlx = { workspace = true }

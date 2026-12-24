@@ -8,7 +8,7 @@
 //! live PostgreSQL generated column byte-for-byte and is the uniform basis for
 //! `WHERE extension = 'mkv'`.
 
-use bitmagnet_model::{deserialize_files, file_extension_from_path, BlobError, BlobFile};
+use bitmagnet_model::{file_extension_from_path, BlobFile};
 
 /// BitTorrent padding-file classification (computed ONCE at export; queries
 /// filter on the materialized column instead of pattern-matching 880 M paths).
@@ -35,20 +35,20 @@ pub fn is_padding_path(path: &str) -> bool {
 /// extension), kept distinct from the empty string so the Parquet column's
 /// null/zone-map statistics stay correct.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileRow {
+pub(crate) struct FileRow {
     /// 40-char lowercase hex info hash of the owning torrent.
-    pub info_hash_hex: String,
+    pub(crate) info_hash_hex: String,
     /// Zero-based file index within the torrent.
-    pub file_index: u32,
+    pub(crate) file_index: u32,
     /// File path relative to the torrent root.
-    pub path: String,
+    pub(crate) path: String,
     /// G1 path-derived extension (lowercased, no dot), or `None`.
-    pub extension: Option<String>,
+    pub(crate) extension: Option<String>,
     /// File size in bytes.
-    pub size: u64,
+    pub(crate) size: u64,
     /// BitTorrent padding file ([`is_padding_path`]) — kept in the fact,
     /// excluded from rollups and (by default) from queries.
-    pub is_padding: bool,
+    pub(crate) is_padding: bool,
 }
 
 /// Running counters for an export, surfaced by V3 (the first production base
@@ -66,23 +66,10 @@ pub struct DecodeStats {
     pub padding_rows: u64,
 }
 
-impl DecodeStats {
-    /// Fold one torrent's outcome in.
-    fn record_ok(&mut self, rows: usize) {
-        self.torrents_ok += 1;
-        self.file_rows += rows as u64;
-    }
-
-    fn record_error(&mut self) {
-        self.decode_errors += 1;
-    }
-}
-
 /// Decode one torrent's blob into [`FileRow`]s, applying G1.
 ///
-/// `files` is the already-decompressed file list (callers that hold a raw blob
-/// use [`decode_blob`]). Returns the rows; the caller updates [`DecodeStats`].
-pub fn rows_from_files(info_hash_hex: &str, files: &[BlobFile]) -> Vec<FileRow> {
+/// `files` is the already-decompressed file list. The caller updates [`DecodeStats`].
+pub(crate) fn rows_from_files(info_hash_hex: &str, files: &[BlobFile]) -> Vec<FileRow> {
     files
         .iter()
         .map(|f| FileRow {
@@ -97,40 +84,9 @@ pub fn rows_from_files(info_hash_hex: &str, files: &[BlobFile]) -> Vec<FileRow> 
         .collect()
 }
 
-/// Decode a raw compressed blob into [`FileRow`]s (the offline/from-hex path).
-pub fn decode_blob(info_hash_hex: &str, blob: &[u8]) -> Result<Vec<FileRow>, BlobError> {
-    let files = deserialize_files(blob)?;
-    Ok(rows_from_files(info_hash_hex, &files))
-}
-
-/// Decode one torrent into a sink callback, folding the outcome into `stats`.
-///
-/// `decode` yields either the file list or the [`BlobError`]; a `None` blob (no
-/// files stored) decodes to an empty list and still counts as `torrents_ok`.
-pub fn decode_into<F>(
-    info_hash_hex: &str,
-    decode: Result<Vec<BlobFile>, BlobError>,
-    stats: &mut DecodeStats,
-    mut sink: F,
-) where
-    F: FnMut(FileRow),
-{
-    match decode {
-        Ok(files) => {
-            let rows = rows_from_files(info_hash_hex, &files);
-            stats.record_ok(rows.len());
-            for r in rows {
-                sink(r);
-            }
-        }
-        Err(_) => stats.record_error(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitmagnet_model::serialize_files;
 
     fn files() -> Vec<BlobFile> {
         vec![
@@ -182,31 +138,5 @@ mod tests {
         );
         assert!(rows[0].is_padding);
         assert_eq!(rows[0].extension, None);
-    }
-
-    #[test]
-    fn decode_blob_round_trips() {
-        let blob = serialize_files(&files()).unwrap();
-        let rows = decode_blob("bb", &blob).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].info_hash_hex, "bb");
-    }
-
-    #[test]
-    fn decode_into_counts_ok_and_errors() {
-        let mut stats = DecodeStats::default();
-        let mut n = 0;
-        decode_into("aa", Ok(files()), &mut stats, |_| n += 1);
-        decode_into("bb", Ok(Vec::new()), &mut stats, |_| n += 1); // empty list still OK
-        decode_into(
-            "cc",
-            Err(deserialize_files(b"garbage").unwrap_err()),
-            &mut stats,
-            |_| n += 1,
-        );
-        assert_eq!(stats.torrents_ok, 2);
-        assert_eq!(stats.decode_errors, 1);
-        assert_eq!(stats.file_rows, 2);
-        assert_eq!(n, 2);
     }
 }
