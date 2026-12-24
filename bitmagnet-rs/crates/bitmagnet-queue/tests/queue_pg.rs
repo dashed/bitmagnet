@@ -2328,19 +2328,19 @@ async fn a_job_that_outlives_the_grace_of_a_stop_is_dropped() {
 }
 
 /// A stop does not wait for a claim. PostgreSQL may have locked a job for it by
-/// then, and the worker not know yet. The job is free again once the answer or
-/// the end of the worker's connection gets through, and is as it was.
+/// then, and the worker not know yet. The job is free again, as it was, once the
+/// rollback gets through, or once the connection ends if nothing does.
 #[tokio::test]
 #[ignore = "requires the disposable migrated PostgreSQL database"]
 async fn a_stop_during_a_claim_gives_the_job_back() {
     const JOB: &str = "claimed-unheard";
     let pool = connect().await;
-    for answered in [true, false] {
+    for rollback_gets_through in [true, false] {
         seed_loop_jobs(&pool, &[JOB]).await;
-        let claim = UnheardClaim::of(JOB).await;
+        let claim = UnheardClaim::of(JOB, rollback_gets_through).await;
         let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
         let stop = async {
-            claim.held.notified().await;
+            claim.answered.notified().await;
             assert!(!job_row(&pool, JOB).await.2, "the claim has the job");
         };
         let run = run_loop(&claim.pool, &queue, &LOOP_PACE, stop);
@@ -2349,10 +2349,8 @@ async fn a_stop_during_a_claim_gives_the_job_back() {
             .expect("the stop does not wait for the claim");
         assert_eq!(stopped.dropped, None);
         assert_eq!(queue.did(), [Did::Flushed(Flush::Last)]);
-        assert!(!job_row(&pool, JOB).await.2, "nobody has answered yet");
-        if answered {
-            claim.goes_on.notify_one();
-        } else {
+        if !rollback_gets_through {
+            assert!(!job_row(&pool, JOB).await.2, "PostgreSQL knows of no stop");
             // As when the process ends.
             claim.link.abort();
         }
@@ -2360,45 +2358,50 @@ async fn a_stop_during_a_claim_gives_the_job_back() {
     }
 }
 
-/// A connection whose answer to a claim is held back: the one that names `job`.
+/// A connection on which the worker never hears that it has claimed `job`, nor
+/// anything after that.
 struct UnheardClaim {
     pool: PgPool,
-    /// The answer is here, so PostgreSQL has locked the job.
-    held: Arc<tokio::sync::Notify>,
-    goes_on: Arc<tokio::sync::Notify>,
+    /// PostgreSQL has locked the job, and said so.
+    answered: Arc<tokio::sync::Notify>,
     link: tokio::task::JoinHandle<()>,
 }
 
 impl UnheardClaim {
-    async fn of(job: &'static str) -> Self {
+    /// `still_heard` is whether PostgreSQL gets what the worker says after that.
+    async fn of(job: &'static str, still_heard: bool) -> Self {
         let options = PgConnectOptions::from_str(&database_url()).unwrap();
         let server = (options.get_host().to_owned(), options.get_port());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (held, goes_on) = <(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>::default();
-        let link = tokio::spawn({
-            let (held, goes_on) = (Arc::clone(&held), Arc::clone(&goes_on));
-            async move {
-                let (mut worker, _) = listener.accept().await.unwrap();
-                let mut server = TcpStream::connect(server).await.unwrap();
-                let (mut requests, mut to_worker) = worker.split();
-                let (mut answers, mut to_server) = server.split();
-                let answers = async {
-                    let mut answer = vec![0; 1 << 16];
-                    while let Ok(size @ 1..) = answers.read(&mut answer).await {
-                        let answer = &answer[..size];
-                        if answer.windows(job.len()).any(|part| part == job.as_bytes()) {
-                            held.notify_one();
-                            goes_on.notified().await;
+        let answered = Arc::new(tokio::sync::Notify::new());
+        let says = Arc::clone(&answered);
+        let link = tokio::spawn(async move {
+            let (mut worker, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(server).await.unwrap();
+            let (mut answer, mut request) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+            let mut claimed = false;
+            loop {
+                tokio::select! {
+                    size = server.read(&mut answer) => {
+                        let answer = &answer[..size.unwrap_or(0)];
+                        if answer.is_empty() {
+                            return;
                         }
-                        if to_worker.write_all(answer).await.is_err() {
-                            break;
+                        if answer.windows(job.len()).any(|part| part == job.as_bytes()) {
+                            claimed = true;
+                            says.notify_one();
+                        }
+                        if !claimed && worker.write_all(answer).await.is_err() {
+                            return;
                         }
                     }
-                };
-                tokio::select! {
-                    () = answers => {}
-                    _ = tokio::io::copy(&mut requests, &mut to_server) => {}
+                    size = worker.read(&mut request), if !claimed || still_heard => {
+                        let request = &request[..size.unwrap_or(0)];
+                        if request.is_empty() || server.write_all(request).await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         });
@@ -2409,8 +2412,7 @@ impl UnheardClaim {
             .unwrap();
         Self {
             pool,
-            held,
-            goes_on,
+            answered,
             link,
         }
     }
