@@ -276,3 +276,32 @@ injectable `SearchClient` boundary.
 
 These are the target invariants for T1's serializer; the marked
 `*.golden.xml` integration test is `#[ignore]`/skip-if-absent until G1 lands.
+
+## 9. The switch and the way back
+
+Go and this server read the same tables and write nothing. They can run side by
+side, and which one answers `/torznab/*` is only a question of the route in front
+of them. So a switch moves no data, and the way back is the old route.
+
+Before the switch:
+
+- `config.yml` of the Go app has no `torznab.profiles`. This server only knows the
+  default profile, and answers 404 for any other. Go takes profiles from that file.
+- `BITMAGNET_TORZNAB_EXPECTED_GOOSE_VERSION` is the migration that the database is
+  at. The server does not start with another one.
+- Its database role may only `SELECT`.
+- PostgreSQL is 14 or newer. With an older one, the query of a client that has left
+  goes on until the time limit.
+- `SEARCH_TIME_LIMIT` fits. It is 20 seconds unless it is set. Go has no limit.
+
+To check it: `t=caps` is the same from both, and so is a search that must find
+something, such as `t=search&limit=5`. An empty feed proves nothing, as clients
+take it for "nothing there".
+
+A client may be between two pages at that moment. Both servers sort in the same
+order, with the id last, so the next page fits. The
+[description of the model](../../../docs/dev/rust-rewrite/spec/README.md#the-torznab-feed)
+says what an offset can't promise.
+
+What a client then sees that Go does not do: a search that takes longer than the
+limit ends with status 500.
