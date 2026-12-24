@@ -35,6 +35,13 @@ pub fn dht_persist_source_channel() -> (DhtPersistSourceInput, DhtPersistSourceR
     route(NonZeroUsize::new(DHT_PERSIST_SOURCE_ROUTE_CAPACITY).unwrap())
 }
 
+#[cfg(test)]
+pub(crate) fn dht_persist_source_channel_with_capacity(
+    capacity: NonZeroUsize,
+) -> (DhtPersistSourceInput, DhtPersistSourceReceiver) {
+    route(capacity)
+}
+
 fn route(capacity: NonZeroUsize) -> (DhtPersistSourceInput, DhtPersistSourceReceiver) {
     let (sender, receiver) = mpsc::channel(capacity.get());
     (
