@@ -380,7 +380,8 @@ more than 100 info hashes (the loader bound, equal to Go's DHT batch and the
 default reprocess batch size) is therefore always left to Go.
 
 The binary refuses to start unless `--expected-classifier-config-digest`
-matches the embedded configuration and the Goose head is at least 35. The
+matches the embedded configuration and the Goose head is at least 38, which adds
+the function that replaces a job by others (`ensure_process_torrent_jobs`). The
 loader, writer, and generic queue SQL need only head 26; 35 adds
 `queue_jobs_admitted_process_torrent_claim_idx`, a partial index whose
 predicate is the claim's admission predicate, so a claim reads only admitted
@@ -644,8 +645,7 @@ The workflow must still be explicitly `default`, and the key allow-list is
 unchanged. Mixed, omitted, non-boolean, or inherited flags are never claimed,
 so organic payloads stay with Go. Both subsets come out of one claim in Go's
 order. Migration 00036's `queue_jobs_admitted_flags_on_process_torrent_claim_idx`
-repeats that predicate verbatim, so the binary requires Goose head 36 with the
-switch. The composer re-checks the same subset (`validate_supported_params`):
+repeats that predicate verbatim. The composer re-checks the same subset (`validate_supported_params`):
 a live materializer accepts uniform explicit flags, and the flags-off
 materializer still accepts only explicit `false`.
 
@@ -889,7 +889,7 @@ write, whose omitted attach flags the classifier resolves to the core
 defaults. `--organic-max-priority`
 (`BITMAGNET_PROCESS_TORRENT_WORKER_ORGANIC_MAX_PRIORITY`, default 0) is the
 highest job priority it claims.
-- `--admit-organic` refuses to start without `--admit-flags-on`, so it inherits Milestone 7's resolver stack and Goose head 36. It adds no migration.
+- `--admit-organic` refuses to start without `--admit-flags-on`, so it inherits Milestone 7's resolver stack. It adds no migration.
 - A negative bound is refused, and so is a bound without `--admit-organic`.
 - The start-up line logs `admission=Organic { max_priority: N }`.
 
@@ -1639,9 +1639,8 @@ request order, each Go's retry-job shape for its hash (`split_jobs`), and
 settles `processed`. Each then runs alone: the torrents the job could not
 hold together are persisted, and one that still trips a limit fails now
 with its own error. The jobs are inserted on the claim transaction
-(`JobVerdict::Split`), with `insert_job_idempotent`'s `ON CONFLICT DO
-NOTHING` for one already pending, and commit with the `processed` settle
-or not at all. A crash between the two leaves the original row to be
+(`JobVerdict::Split`), except for one that waits already, and commit with
+the `processed` settle or not at all. A crash between the two leaves the original row to be
 claimed again and no job behind, so no torrent is processed twice. A job
 of one torrent (duplicates included) fails now instead. More than 100
 hashes is an unsupported payload, failed before the loader (above).
