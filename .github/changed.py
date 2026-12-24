@@ -265,6 +265,8 @@ PATHS = [
     (["bitmagnet-rs/fixtures/another.json"], [], []),
     (["webui/src/app/app.component.ts"], GO_JOBS, ["go", "javascript-typescript"]),
     (["bitmagnet.io/_plugins/schemas.rb"], GO_JOBS, ["go", *SCRIPTS]),
+    # `generated` writes this one, so an edit by hand has to start it.
+    (["bitmagnet.io/schemas/classifier-0.1.json"], GO_JOBS, ["go", *SCRIPTS]),
     (["a-new-folder/file"], GO_JOBS, ["go", *SCRIPTS]),
     ([".github/actions/postgres-without-disk/action.yml"], GO_JOBS,
      ["go", "javascript-typescript"]),
