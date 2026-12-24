@@ -170,7 +170,8 @@ async fn makes_the_first_filter() {
     with_database("first", |pool| async move {
         for row in [
             "",
-            "INSERT INTO bloom_filters VALUES ('blocked_torrents', NULL, now(), now())",
+            "INSERT INTO bloom_filters (key, created_at, updated_at) \
+             VALUES ('blocked_torrents', now(), now())",
         ] {
             sql(&pool, "DELETE FROM bloom_filters").await;
             sql(&pool, row).await;
@@ -198,7 +199,7 @@ async fn many_at_once_make_one_filter_and_lose_nothing() {
         // Each has some torrents that others delete too, in another order.
         let tasks = (0..10).map(|task: usize| {
             let mut mine: Vec<InfoHash> = all.iter().skip(task * 7).take(17).copied().collect();
-            if task % 2 == 0 {
+            if task.is_multiple_of(2) {
                 mine.reverse();
             }
             let pool = pool.clone();

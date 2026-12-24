@@ -54,15 +54,22 @@ impl PartLayout {
         )
     }
 
-    /// The parts with these cells, and the first and the last one, which show
-    /// whether it is the filter that is expected.
+    /// The parts with these cells, and those that every filter is checked by.
     fn parts(&self, cells: impl Iterator<Item = usize>) -> BTreeSet<usize> {
         let bits = usize::from(self.geometry.bits_per_cell());
         cells
             .flat_map(|cell| [cell * bits / 8, (cell * bits + bits - 1) / 8])
             .map(|byte| (header_bytes(self.geometry) + byte) / self.part_bytes)
-            .chain([0, self.last_part()])
+            .chain(self.parts_to_check())
             .collect()
+    }
+
+    /// The parts with the header, with the last byte, and with what may come after
+    /// it. They show whether it is the filter that is expected. The last two are one
+    /// part, unless the filter fills its parts.
+    fn parts_to_check(&self) -> [usize; 3] {
+        let last_byte = self.geometry.encoded_bytes() - 1;
+        [0, last_byte / self.part_bytes, self.last_part()]
     }
 
     fn last_part(&self) -> usize {
@@ -105,14 +112,18 @@ impl PartialStableBloomFilter {
         Self { layout, parts }
     }
 
-    /// Parts that were read, each with the bytes that there are. The first and the
-    /// last one must be among them, and the filter must be the expected one.
+    /// Parts that were read, each with the bytes that there are. The filter must be
+    /// the expected one.
+    ///
+    /// # Panics
+    ///
+    /// If one of the parts is missing that [`PartLayout`] always asks for.
     pub fn from_parts(
         layout: PartLayout,
         parts: BTreeMap<usize, Vec<u8>>,
     ) -> Result<Self, StableBloomCodecError> {
         let expected = layout.geometry.encoded_bytes();
-        for part in [0, layout.last_part()] {
+        for part in layout.parts_to_check() {
             assert!(parts.contains_key(&part), "part {part} was not read");
         }
         for (&part, bytes) in &parts {
@@ -388,6 +399,7 @@ mod tests {
 
     /// The real one has 25 MB, so there are fewer of them.
     #[test]
+    #[ignore = "takes minutes without --release"]
     fn some_pages_change_as_the_whole_shared_filter_does() {
         check_both_ways("shared_bloom_pages", 100, shared);
     }

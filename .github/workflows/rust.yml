@@ -173,6 +173,7 @@ jobs:
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Compare long random inputs with the slow way to the same result
         run: |
+          cargo test --release -p bitmagnet-bloom --lib -- --ignored
           cargo test --release -p bitmagnet-fts --lib -- --ignored
           cargo test --release -p bitmagnet-processor --lib -- --ignored
           cargo test --release -p bitmagnet-classifier --lib -- --ignored
