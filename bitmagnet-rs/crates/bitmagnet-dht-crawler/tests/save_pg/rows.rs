@@ -7,7 +7,7 @@
 //! `BITMAGNET_CRAWLER_ROWS_GO` names its compiled tests.
 
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
@@ -15,11 +15,13 @@ use bitmagnet_model::deserialize_files;
 use ephyra::prelude::*;
 use ephyra::{gens, TestResult};
 use serde_json::{json, Value};
+use sha1::Sha1;
+use sha2::{Digest as _, Sha256};
 use sqlx::{AssertSqlSafe, ConnectOptions as _, Row as _};
 use tokio::sync::Mutex;
 
 use super::commit_proxy::Fate;
-use super::crawler::{hashes, request, Answer, Crawler, Stop, FILES};
+use super::crawler::{hashes, request_as, Answer, Crawler, Stop, FILES};
 use super::database::{Database, STAGES};
 
 const GO: &str = "BITMAGNET_CRAWLER_ROWS_GO";
@@ -68,6 +70,16 @@ fn dictionary(mut entries: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
 }
 
 impl Info {
+    /// What the network calls it. In version 2, that is the beginning of a longer hash.
+    fn hash(&self, raw: &[u8]) -> [u8; 20] {
+        if self.is_v2 {
+            let hash = Sha256::digest(raw);
+            hash[..20].try_into().expect("20 bytes")
+        } else {
+            Sha1::digest(raw).into()
+        }
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut entries = vec![
             ("name", string(self.name.as_bytes())),
@@ -198,9 +210,12 @@ struct Go {
 impl Go {
     fn start(database: &Database) -> Self {
         let program = std::env::var(GO).unwrap_or_else(|_| panic!("{GO} must name Go's tests"));
+        let mut address = database.options.to_url_lossy();
+        // sqlx has parameters of its own there, and Go would hand them to PostgreSQL.
+        address.set_query(None);
         let mut process = Command::new(program)
             .args(["-test.run", "^TestPersistRows$"])
-            .env("CRAWLER_ROWS_DSN", database.options.to_url_lossy().as_str())
+            .env("CRAWLER_ROWS_DSN", address.as_str())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -218,10 +233,14 @@ impl Go {
             .map(|(hash, info)| json!({ "hash": hash, "info": encode_hex(info) }))
             .collect();
         let requests = self.requests.as_mut().expect("Go runs");
-        writeln!(requests, "{}", Value::from(batch)).expect("ask Go");
+        let sent = writeln!(requests, "{}", Value::from(batch));
         let mut reply = String::new();
         self.replies.read_line(&mut reply).expect("Go's answer");
-        assert_eq!(reply.trim(), "saved", "Go's answer");
+        if sent.is_err() || reply != "saved\n" {
+            self.requests = None;
+            let _ = self.replies.read_to_string(&mut reply);
+            panic!("Go has failed: {reply}");
+        }
     }
 }
 
@@ -292,19 +311,21 @@ fn unpack(files: &str) -> String {
 }
 
 async fn compare(rust: &Database, go: &mut (Go, Database), batch: &[Info]) -> Result<(), String> {
-    let mut torrents: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut torrents: Vec<(Vec<u8>, &Info)> = Vec::new();
     for info in batch {
         let raw = info.encode();
         if torrents.iter().all(|(known, _)| *known != raw) {
-            torrents.push((raw, info.is_known));
+            torrents.push((raw, info));
         }
     }
-    let requests: Vec<_> = torrents.iter().map(|(raw, _)| request(raw)).collect();
+    let requests: Vec<_> = (torrents.iter())
+        .map(|(raw, info)| request_as(info.hash(raw), raw))
+        .collect();
     let hashes = hashes(&requests);
     for database in [rust, &go.1] {
         database.empty().await;
-        for (hash, (_, is_known)) in hashes.iter().zip(&torrents) {
-            if *is_known {
+        for (hash, (_, info)) in hashes.iter().zip(&torrents) {
+            if info.is_known {
                 sqlx::query(
                     "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at, files_status) \
                      VALUES (decode($1, 'hex'), 'an older name', 5, false, now(), now(), 'no_info')",

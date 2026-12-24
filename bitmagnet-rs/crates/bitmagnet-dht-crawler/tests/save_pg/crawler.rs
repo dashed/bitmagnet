@@ -254,7 +254,10 @@ pub(super) fn torrent(marker: &str) -> DhtPersistTorrentRequest {
 
 /// The torrent with this info dictionary.
 pub(super) fn request(raw_info: &[u8]) -> DhtPersistTorrentRequest {
-    let hash: [u8; 20] = Sha1::digest(raw_info).into();
+    request_as(Sha1::digest(raw_info).into(), raw_info)
+}
+
+pub(super) fn request_as(hash: [u8; 20], raw_info: &[u8]) -> DhtPersistTorrentRequest {
     DhtPersistTorrentRequest {
         info_hash: Id20::from_slice(&hash).expect("20 bytes"),
         source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
