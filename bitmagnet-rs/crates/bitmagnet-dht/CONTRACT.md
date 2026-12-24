@@ -85,19 +85,18 @@ untrusted inbound datagrams without adding a socket or receive loop:
   mutation and every-prefix truncation tests additionally exercise the Rust
   no-panic boundary.
 
-The existing `KrpcMessage::decode` remains the strict canonical fixture codec;
-its acceptance and encoding bytes are unchanged. The inbound parser is the
-admitted bounded wire boundary for a future receive loop, not authorization to
-dispatch a message or mutate DHT state.
+`KrpcMessage::decode_inbound` is the only decoder in this crate. Tests read
+recorded and captured wires with it too. An earlier second decoder,
+`KrpcMessage::decode`, was used only by tests and had other rules; it is gone.
+What this crate sends is always canonical: `KrpcMessage::encode` is compared
+with Go byte for byte.
 
-Go accepts more bencode syntax than the pinned `bendy =0.6.1` strict decoder. The
-fixture therefore probes unsorted/duplicate dictionary keys, noncanonical
+The fixture probes unsorted/duplicate dictionary keys, noncanonical
 integers, unknown fields, trailing values, missing `t`/`y`, `ro=0`, and the
 legacy bare-string error. It also records Go's unusual boolean compatibility:
 integers, byte strings, and recursively singleton lists canonicalize to an
-integer flag. Rust intentionally rejects unsorted and duplicate
-keys at the strict syntax boundary even though Go accepts them. This known
-compatibility difference is gated. Both codecs reject non-20-byte IDs. The
+integer flag. Like Go, Rust accepts unsorted and duplicate keys and rejects
+noncanonical integers. Both codecs reject non-20-byte IDs. The
 oracle also records one intentional shape hardening: Rust rejects non-6/18-byte
 compact peer addresses that Go's generic IP decoding accepts. It likewise
 records that Go's generic fixed-array decoder pads/truncates non-256-byte
@@ -200,106 +199,23 @@ node keyspace that directly consumes `RoutingTree`:
   zero `netip.AddrPort` rejection is recorded as a typed boundary: safe Rust
   `SocketAddr` has no corresponding invalid value.
 
-The eighth bounded source-only slice adds a deliberately partial pure responder
-over that node table:
+The eighth to eleventh slices built a responder, a dispatcher, a sender and a
+one-datagram driver for `ping` and `find_node` only. No program ran them: the
+full responder, dispatcher and sender of the nineteenth and twentieth slices and
+the concurrent supervisor of the twenty-fourth do all of it. The partial copies
+are gone. What they compared with Go is still compared, now on the code that the
+runtime runs:
 
-- `PingFindNodeResponder` owns only the exact raw byte methods `ping` and
-  `find_node`. It decides ownership before inspecting arguments and returns
-  `None` for empty, binary, case-changed, or any other method. A future full
-  router owns method-unknown error `204`;
-- either owned method with no argument dictionary returns the exact protocol
-  error `203`, `missing arguments`. Ping otherwise returns only the local node
-  ID. Find-node also requires a present nonzero target, then returns the node
-  table's exact singleton-or-closest-eight result. The responder does not
-  validate envelope type, transaction ID, sender ID, `want`, or unrelated
-  arguments, matching the separation in Go;
-- successful compact-node output remains only in Go's IPv4 `nodes` field and
-  never invents `nodes6`. IPv4-mapped IPv6 is canonicalized to the exact IPv4
-  wire address. A native or scoped native IPv6 result returns the typed local
-  `NativeIpv6Node` failure with no partial response or protocol error. This is
-  an explicit hardening of Go's later compact-IPv4 encoder panic, and Rust is
-  gated never to panic; and
-- a same-package oracle invokes the real Go responder over a real Go ktable,
-  then wraps its result in a fixed response envelope. Checked fixtures cover
-  argument precedence, ping, missing/zero targets, empty/exact/origin/absent
-  lookups, the full 80-node table and eight-node ceiling, ignored wants, port
-  zero, mapped IPv4, and native/scoped/mixed IPv6. They compare canonical
-  response and protocol-error bytes and explicitly record the native-IPv6 Go
-  panic/Rust typed-error boundary.
+- `ping_find_node.jsonl` (14 answers of the real Go responder over a real Go
+  ktable) replays on `DhtResponder`, `DhtDispatcher`, and `send_dht_reply`;
+- `ping_find_node_dispatch.jsonl` (10 envelopes of Go's `handleQuery`) replays
+  on `DhtDispatcher`, and `ping_find_node_send.jsonl` (6 calls of Go's `send`)
+  on `send_dht_reply`; and
+- `ping_find_node_driver.jsonl` (12 datagrams through Go's `server.read`)
+  replays on `DhtConcurrentSupervisor`.
 
-The ninth bounded source-only slice composes that partial responder into an
-offline dispatch envelope without sending it:
-
-- `PingFindNodeDispatcher` still owns only the exact raw `ping` and
-  `find_node` methods. Ownership is resolved before arguments, and envelope
-  type is deliberately not revalidated. Every other method returns `None` so
-  the unchanged request can be offered to a future router;
-- a successful result becomes an exact `y=r`, `r=<return>` envelope. Protocol
-  error `203` becomes a normal `y=r`, `e=<error>` reply. This unusual response
-  type on an error is current Go `handleQuery` behavior and is preserved;
-- a local `NativeIpv6Node` failure is retained in a `LocalFailure` outcome,
-  while the peer-visible reply is exactly Go's generic `202`, `server error`
-  envelope. No compact nodes or other partial response fields leak into that
-  reply, and neither dispatch nor encoding panics;
-- the response echoes transaction bytes at any width, including empty and
-  binary values. All other request-only envelope fields are cleared. The reply
-  destination is the exact supplied `SocketAddr`, including mapped form,
-  native scope, and even caller-visible IPv6 flowinfo; this pure layer does not
-  normalize or open a socket; and
-- a same-package Go oracle invokes the actual server `handleQuery`
-  synchronously with a scripted responder and capture-only fake socket. It
-  locks success, direct/wrapped protocol errors, the wrapped-pointer and
-  generic-error `202` boundary, raw transaction widths, exact IPv4/mapped/
-  scoped destinations, mixed request fields, and the native-IPv6 Go panic plus
-  Go-generated fallback bytes. The Rust differential also replays all fourteen
-  prior real-responder fixtures through the dispatcher and proves all three
-  native cases retain their cause, emit exact `202`, and leave the table
-  unchanged.
-
-The tenth bounded source-only slice adds only a fakeable prepared-reply send
-seam:
-
-- `send_ping_find_node_reply` borrows the already composed reply, encodes its
-  complete datagram before creating a sender future, then awaits exactly one
-  `DatagramSender::send` call. An encode error makes zero sender calls; a
-  transport error is returned as the sender's original typed value. There is
-  no implicit retry;
-- the exact reply destination is passed through without normalization,
-  including IPv4-mapped form, native IPv6 scope, and Rust-visible flowinfo.
-  The owned encoded buffer remains alive for the entire borrowed send future;
-- the async boundary preserves backpressure: the helper cannot complete while
-  the sender future is pending. It adds no timeout, queue, task, or detached
-  work; and
-- borrowing permits a caller to send the peer-visible generic `202` reply from
-  a `LocalFailure` while retaining the typed `NativeIpv6Node` cause. A
-  same-package Go oracle calls the actual server `send` method with capture and
-  failing sockets to lock canonical bytes, destinations, exact transport-error
-  propagation, and the native/mixed compact-node panic before any socket call.
-  Rust turns those encoder panics into typed zero-call encode errors and
-  composes the helper across the prior dispatch and responder matrices.
-
-The eleventh bounded source-only slice joins the existing offline boundaries
-for exactly one datagram:
-
-- `PingFindNodeDriver::drive_one` awaits exactly one `ReceiveDispatcher`
-  receive. Only its owned `Query` outcome is offered to the partial
-  `PingFindNodeDispatcher`; response and error delivery, zero-length,
-  decode-rejected, ignored, and typed receive failures never reach the
-  responder or sender;
-- an unowned query is returned intact as a typed `NoReply` for a future router.
-  An owned query produces the already specified response, protocol-error, or
-  local-failure envelope and awaits exactly one `DatagramSender` call;
-- successful sends and send/encode failures return the original atomic
-  `PingFindNodeDispatchOutcome`, so a peer reply can never be mismatched with
-  an optional local cause. Failures also retain the exact underlying send
-  error. The helper inherits exact destination/wire,
-  encode-before-send, and no-retry behavior from the sender seam; and
-- deterministic fake receiver/sender gates prove call counts, receive-before-
-  send ordering, and pending sender backpressure without sleeps. A same-package
-  Go oracle exercises the actual `server.read` to `handleQuery`/`handleResponse`
-  to `server.send` path with channel-observed completion. The bounded partial
-  router intentionally leaves unowned queries unsent even though Go's full
-  router returns method-unknown `204`.
+`DatagramSender`, the fakeable seam for one datagram, stays: the exact
+destination passes through without normalization, and no layer retries.
 
 The twelfth bounded source-only slice joins outbound transaction registration
 to the existing fakeable datagram sender:
@@ -330,7 +246,7 @@ to the existing fakeable datagram sender:
 The thirteenth bounded source-only slice adds only the production adapter's
 typed `ping` and `find_node` client projection:
 
-- `PingFindNodeClient` builds the exact raw `ping` arguments (local ID only)
+- `DhtClient` builds the exact raw `ping` arguments (local ID only)
   and `find_node` arguments (local ID plus target), then composes
   `register_and_send_query` with the existing `PendingTransaction::wait`.
   A zero target follows Go's non-pointer zero-value encoding and is omitted
@@ -378,41 +294,14 @@ also deliberately collapses nil and non-nil empty result node slices to one
 owned empty vector; the checked fixture retains the two Go inputs and proves
 their equal client projection.
 
-The fourteenth bounded source-only slice adds a finite supervisor around the
-existing fake one-datagram driver, still without opening a socket or creating
-an unbounded receive loop:
-
-- `PingFindNodeSupervisor::drive_batch` accepts an exact nonzero `u8` budget,
-  retains fully settled outcomes in receive order, and performs at most 255
-  sequential steps. Zero-length, decode-rejected, ignored, response, and error
-  datagrams each consume one step. A reply send must finish before the next
-  receive starts, so sender backpressure bounds both work and memory;
-- a biased `tokio::select!` checks the caller's shutdown future first before
-  every step. Shutdown cancels at most one in-flight driver future and returns
-  the settled prefix. `DatagramReceiver` and `DatagramSender` implementations
-  admitted to this supervisor must therefore both be cancellation-safe:
-  dropping either pending future may not poison its transport or make a later
-  batch unusable. A cancelled send is not settled, is absent from the returned
-  prefix, and is never implicitly retried; the transport must make the effect
-  of dropping its own pending send future safe and explicit;
-- exhausting the exact budget, shutdown, an intact unowned query, and a typed
-  driver failure are separate terminal states. Unowned queries stop before a
-  later receive and remain a single owned `ReceiveDispatchOutcome::Query` for
-  a future full router. Failures retain the ordered prefix plus the complete
-  receive error or inseparable prepared reply/local cause and send error; and
-- a same-package Go oracle exercises the actual `server.read` boundaries with
-  channel barriers. It records three deliberate lifecycle differences: Go's
-  full router sends method-unknown `204` where the partial Rust supervisor
-  pauses intact; Go logs and continues after a reply-send error where Rust
-  stops with the typed error; and Go panics on an active receive error where
-  Rust stops with the typed transport failure. No Go goroutine ordering is
-  claimed. Rust-only gates prove biased shutdown, receiver and sender
-  cancellation-safe reuse, shutdown/drop/task-abort at each pending boundary,
-  no implicit retry or double send,
-  strict sequential backpressure, batches of one and 255, resume across
-  batches, terminal-prefix retention, response/error registry delivery, local
-  failure identity, and a concurrent fake client ping/find-node round trip
-  ending with no pending transaction.
+The fourteenth slice added a finite, sequential supervisor for the partial
+driver. It is gone with the driver. Its three recorded differences from Go
+(`ping_find_node_supervisor.jsonl`) replay on `DhtConcurrentSupervisor`: Go's
+answer to an unknown method is matched byte for byte; Go logs and continues
+after a reply-send error where Rust stops with the typed error; and Go panics on
+an active receive error where Rust stops with the typed transport failure.
+Receivers and senders must be cancellation-safe: dropping a pending future has
+no effect on the datagrams that follow.
 
 The fifteenth bounded source-only slice adds the first real transport
 primitive, but still does not connect it to a production loop or binary:
@@ -426,7 +315,7 @@ primitive, but still does not connect it to a production loop or binary:
   socket, so a too-small buffer is rejected without consuming a datagram.
   Tokio documents both `recv_from` and `send_to` as cancellation-safe: a
   dropped pending operation has no datagram effect and either handle remains
-  reusable, satisfying the finite supervisor's explicit admission contract;
+  reusable, satisfying the supervisor's explicit admission contract;
 - send accepts only an IPv4 destination and rejects a payload over 65,507
   bytes before the syscall. Every admitted payload is passed to exactly one
   `send_to`, with no retry. A platform may still reject an admitted payload
@@ -439,8 +328,8 @@ primitive, but still does not connect it to a production loop or binary:
   pinning platform error text. Rust gates additionally prove local preflight
   rejection leaves no peer datagram, maximum-size success or preserved
   platform failure, cancellation-safe reuse without duplicate delivery, and
-  a bounded real-loopback typed-client-to-supervisor ping ending with an empty
-  transaction registry.
+  a real-loopback ping and find-node from the typed client to the supervisor,
+  ending with an empty transaction registry.
 
 The sixteenth bounded source-only slice adds Go's current-state hash keyspace
 and its shared reverse-address behavior without adding clocks, synchronization,
@@ -544,13 +433,9 @@ with production Go's `get_peers`, BEP-33 scrape, and `sample_infohashes`
 adapter projections:
 
 - `DhtClient` is the common five-method client over the existing
-  register/send/wait boundary. The original borrowed `PingFindNodeClient<'a,
-  I>` remains a true two-method compatibility wrapper with its const
-  constructor, and `PingFindNodeClientError` retains its prior variants and
-  display text. Existing lifetime annotations, calls, error matches, and error
-  rendering therefore remain compatible while the wrapper delegates the
-  shared ping/find-node behavior. This slice adds no socket, receive loop, rate
-  limiter, retry, scheduler, responder ownership, or table mutation;
+  register/send/wait boundary, and the only client. This slice adds no socket,
+  receive loop, rate limiter, retry, scheduler, responder ownership, or table
+  mutation;
 - ordinary peer lookup sends raw method `get_peers` with only local `id` and
   `info_hash`. Scrape uses that same method and arguments plus the exact signed
   integer `scrape=1`; it does not invent a `scrape` method, `want`, or `noseed`.
@@ -670,13 +555,7 @@ the shared KTable with `get_peers`, `announce_peer`, and
   typed local hardening. The Rust integration replays every row. A seven-party
   barrier releases two lookup, two sample, and two announce workers immediately
   before their first responder call; the cloned-KTable concurrency gate then
-  requires every worker to finish and verifies final hash/peer/count invariants;
-  and
-- the original `PingFindNodeResponder`, `PingFindNodeClient`, and
-  `PingFindNodeClientError` remain separate compatibility surfaces. Their
-  existing exhaustive public compile and behavioral gates remain authoritative;
-  the full responder does not compose or borrow the legacy responder, and this
-  slice neither widens legacy method ownership nor its error enums.
+  requires every worker to finish and verifies final hash/peer/count invariants.
 
 This pure responder is not connected to dispatch, reply construction, a UDP
 transport, or production runtime wiring. In particular, the slice makes no
@@ -705,8 +584,7 @@ The twentieth bounded source-only slice composes the full pure responder with
 one offline response envelope and one fakeable datagram send:
 
 - `DhtDispatcher` owns one `DhtResponder` and therefore owns all five exact raw
-  methods plus the method-unknown response. It does not compose or call the
-  partial ping/find-node dispatcher. Each call invokes the responder at most
+  methods plus the method-unknown response. Each call invokes the responder at most
   once, so an `announce_peer` request can perform at most one table mutation;
 - dispatch assumes that an outer server has already classified the envelope as
   a query. Like Go's `handleQuery`, it deliberately ignores the supplied `y`
@@ -759,11 +637,7 @@ one offline response envelope and one fakeable datagram send:
   calls and effects, partial-return discard, and protocol/local outcomes.
   Rust-only deterministic lifecycle gates cover backpressure, cancellation,
   abort, panic, exact one-call behavior, sender-owned oversize rejection,
-  retained local causes, and mutation-without-rollback; and
-- all legacy ping/find-node responder, dispatcher, reply, send, driver, client,
-  and error surfaces remain unchanged. Exhaustive enum matches and const
-  constructor gates prevent the new full types from widening or aliasing those
-  compatibility contracts.
+  retained local causes, and mutation-without-rollback.
 
 This slice still adds no receive call, receive loop, combined driver,
 supervisor, limiter, handler task, responder context or timeout, logger,
@@ -775,75 +649,22 @@ claim. `DatagramSender::Error` remains value-preserving without requiring a
 standard error source, so encode errors have their typed wire-error source
 while transport source chaining remains implementation-independent.
 
-The twenty-first bounded source-only slice connects the existing receive
-classifier, full dispatcher, and one-send helper into a finite full-DHT driver
-and supervisor:
+The twenty-first slice added a finite, sequential driver and supervisor for all
+methods. The runtime has not used them since the twenty-fourth slice, and they
+are gone. The checked 64-bit Go runtime-bridge oracle stays. It covers 12
+production read/handle/respond/send observations: ping, populated find-node,
+peer hit and miss, successful and failed announce, populated sampling, unknown
+and missing-argument protocol errors, duplicate unsorted query decoding, receive
+failure, and receive-length overreport. Every row replays through a fresh
+`DhtConcurrentSupervisor` and a scripted table with exact destination, canonical
+response bytes, call trace, send-time state, final state, and transport-error
+identity. An accepted announce mutates the table before the sender is called,
+and no typed send failure, backpressure, shutdown, task abort, or panic of the
+sender rolls it back or repeats the send.
 
-- `DhtDriver::from_dispatcher` owns one receiver, the caller's shared
-  transaction registry, one sender, and an already-configured
-  `DhtDispatcher`. `drive_one` performs exactly one receive and at most one
-  send. Queries reach the full responder, so all five exact methods plus
-  method-unknown and missing-arguments replies are owned; responses and KRPC
-  errors are delivered to the registry, while ignored, rejected, zero-length,
-  and other non-query outcomes return without responder table effects or a
-  send;
-- one successful reply returns the complete `DhtDispatchOutcome`, preserving a
-  typed local responder cause alongside its peer-visible fallback. Receive
-  failures retain the exact `ReceiveDispatchError`; send failures retain both
-  the exact prepared dispatch and the nested `DhtSendError`. The driver's
-  standard `Error` implementation exposes that immediate typed boundary when
-  the caller's receiver and sender errors implement `Error`; transport values
-  remain explicit enum payloads rather than asserted transitive sources.
-  Constructing the driver requires neither cloneable transports nor cloneable
-  table backends;
-- backpressure is inherited by awaiting the single sender future before
-  another receive can begin. Dropping or aborting that future performs no
-  retry. An accepted announce mutates synchronously during dispatch, before
-  sender construction, and is not rolled back by a typed send failure,
-  backpressure, future drop, supervisor shutdown, task abort, or sender
-  construction/poll panic. The receiver and sender cancellation gates require
-  their scripted handles to remain reusable after a dropped in-flight future;
-- `DhtSupervisor::from_driver` wraps that exact driver without adding another
-  routing or transport layer. `drive_batch` accepts a nonzero one-byte budget,
-  runs sequentially, and returns only `BudgetExhausted`, biased `Shutdown`, or
-  `Failed`. Every completed reply or no-reply outcome consumes one unit; a
-  failure does not enter the retained prefix. Budgets 1 and 255, repeated
-  resumed batches, an unknown method followed by later work, sender
-  backpressure, exact failure prefixes, and shutdown while receiving and
-  sending are locked by deterministic lifecycle gates;
-- a checked 64-bit Go runtime-bridge oracle covers 12 production
-  read/handle/respond/send observations: ping, populated find-node, peer hit
-  and miss, successful and failed announce, populated sampling, unknown and
-  missing-argument protocol errors, duplicate unsorted query decoding,
-  receive failure, and receive-length overreport. Fully typed Rust fixture
-  structs reject unknown fields at every object level, fix the row count and
-  ordered ID set, and exhaustively consume every serialized field. Ten
-  datagram rows replay through a fresh `DhtDriver` and scripted table with
-  exact destination, canonical response bytes, call trace, send-time state,
-  final state, and transport-error identity; the two receive failures replay
-  as their exact typed Rust boundaries;
-- the bridge also records deliberate outer-loop differences. Production Go
-  enters a second receive after each handled datagram, logs and swallows its
-  one scripted send failure, and panics on receive error or an overreported
-  length. This finite Rust driver performs only one receive, returns send
-  failure, and turns both receive conditions into typed errors. Those are
-  explicit hardenings, not wire-parity claims. Go's concurrent handler
-  goroutines, context timeout, log policy, and unbounded continuation remain
-  outer runtime evidence; and
-- one bounded Tokio IPv4 loopback composes the production adapter with the full
-  supervisor for a ping request and exact response routing. The original
-  `PingFindNodeDriver`, `PingFindNodeSupervisor`, their outcomes/errors/exits,
-  and every legacy responder, dispatcher, send, and client surface remain
-  distinct and exhaustively compile-gated; the full supervisor has no legacy
-  `UnownedQuery` exit because the full dispatcher owns unknown methods.
-
-This slice still does not install a production DHT runtime. It adds no socket
-binding policy, receive-loop spawn, concurrent handler fan-out, limiter,
-responder timeout, retry, send queue, metrics, logging, node discovery,
-shutdown signal owner, task supervision, crawler orchestration, external
-network traffic, or deployment wiring. The batch is caller-bounded and
-sequential, and its shutdown future and transport lifetime remain caller
-owned.
+Production Go logs and swallows its one scripted send failure, and panics on a
+receive error or an overreported length. Rust ends with the exact typed error in
+all three cases. Those are explicit hardenings, not wire-parity claims.
 
 The twenty-second bounded source-only slice adds the two production DHT rate
 policies as independent, cloneable values, without wiring either policy into a
@@ -918,7 +739,7 @@ client, responder, driver, supervisor, or socket runtime:
   exports policy primitives rather than wrapper types.
 
 No existing responder, client, query-send, driver, supervisor, transport,
-transaction, KTable, or legacy ping/find-node type is wrapped or changed by
+transaction, or KTable type is wrapped or changed by
 this slice, and it adds no Cargo dependency. In particular, admission is not
 yet enforced on inbound dispatch and outbound waits are not yet consulted by
 `DhtClient` or `register_and_send_query`. This slice adds no continuous receive
@@ -972,7 +793,7 @@ this slice. Those are subsequent runtime milestones, not claims made by this
 checkpoint.
 
 The twenty-fourth slice replaces that sequential runtime loop with bounded
-query fan-out while leaving every legacy finite driver and supervisor intact:
+query fan-out:
 
 - `DhtConcurrentSupervisor` owns one `ReceiveDispatcher`, one cloneable sender
   prototype, one shared dispatcher, and one `JoinSet`. Its continuous `run`
@@ -982,10 +803,9 @@ query fan-out while leaving every legacy finite driver and supervisor intact:
   reply is backpressured;
 - each admitted query owns one sender clone and one handler task through
   dispatch and its exact awaited send. `DhtRuntime` uses a fixed capacity of 64.
-  At capacity, Rust drops the newest query before responder dispatch, so it
-  causes no KTable mutation and produces no reply. This fixed bound and
-  drop-newest overload policy are deliberate hardenings over Go's unbounded
-  goroutine per decoded query;
+  At capacity, Rust refuses the newest query before responder dispatch, so it
+  causes no KTable mutation. This fixed bound and refuse-newest overload policy
+  are deliberate hardenings over Go's unbounded goroutine per decoded query;
 - shutdown stops admission, aborts every handler, and fully drains the owned
   task set before returning. The first observed receive or reply-send failure
   performs the same sibling cleanup and retains the existing exact
@@ -994,7 +814,7 @@ query fan-out while leaving every legacy finite driver and supervisor intact:
   Accepted responder mutations still precede send and are never rolled back by
   backpressure, send failure, or shutdown; and
 - deterministic channel gates hold one reply send pending while delivering a
-  later registered response, prove capacity-one drop-before-mutation and later
+  later registered response, prove capacity-one refusal before mutation and later
   slot reuse, retain an exact send failure while aborting a blocked sibling,
   preserve a handler panic payload, and prove shutdown drains the blocked
   handler. The checked Go concurrency/inbound oracle separately records Go's
@@ -1011,7 +831,7 @@ path are the next runtime checkpoint.
 The twenty-fifth slice adds bounded inbound admission and rejection to
 `DhtConcurrentSupervisor` and wires the production policy into `DhtRuntime`:
 
-- `DhtConcurrentSupervisor::with_inbound_policy` checks the bounded handler
+- `DhtConcurrentSupervisor::new` checks the bounded handler
   capacity before consulting the policy. A capacity rejection therefore
   consumes neither the peer's per-IP token nor a global token. Among queries
   that are capacity-eligible, the synchronous policy is evaluated in receive
@@ -1053,17 +873,13 @@ The twenty-fifth slice adds bounded inbound admission and rejection to
   bound; `rejection_sent` counts completed successful sends; and
   `rejection_encode_failed` and `rejection_transport_failed` classify the two
   terminal rejection-send failures. A snapshot uses independent relaxed loads
-  and is explicitly not transactional across fields. The legacy
-  `DhtConcurrentSupervisor::from_dispatcher` path consults no policy and leaves
-  all nine counters at zero.
+  and is explicitly not transactional across fields.
 
-`DhtRuntime::start` now constructs the production inbound limiter and selects
-`DhtConcurrentSupervisor::with_inbound_policy` with the existing fixed 64
-handler slots and a fixed 64 total outstanding rejections. It retains a clone
-of the shared stats and exposes that live handle through `inbound_stats`.
-This supersedes slice twenty-four's silent capacity drop only for the runtime's
-policy-enabled constructor. The legacy `from_dispatcher` path retains that
-silent drop and its all-zero stats.
+`DhtRuntime::start` constructs the production inbound limiter and the
+supervisor with the existing fixed 64 handler slots and a fixed 64 total
+outstanding rejections. It retains a clone of the shared stats and exposes that
+live handle through `inbound_stats`. There is no way to build a supervisor
+without a policy, so no query is dropped in silence.
 
 Deterministic supervisor gates cover capacity-before-policy token
 preservation, per-IP/global receive order, exact 201 wire shape and
@@ -1105,7 +921,7 @@ runtime client without changing its existing convenience surface:
   the existing concrete `DhtRuntimeClientError`, including registration,
   encode, weak-transport, remote-envelope, semantic, timeout, and registry-close
   data and sources. No admission variant was added to the closed generic
-  `DhtClientError` or either legacy ping/find-node error;
+  `DhtClientError`;
 - every client clone continues to share the runtime's production outbound
   limiter: one token per second per exact IP identity, burst four, a
   1,000-key access-recency bound, and strict twenty-second TTL. A controlled

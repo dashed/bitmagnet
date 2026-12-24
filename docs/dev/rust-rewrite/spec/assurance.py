@@ -54,6 +54,18 @@ def campaigns():
     return lines
 
 
+# Up to the first line that is only a brace. If a string of a test has such a line, the rest of
+# the module counts as production code, so that is a false alarm and hides nothing.
+TESTS = re.compile(r"^#\[cfg\((?:all\()?test\b[^\n]*\]\n(?:#\[[^\n]*\n)*"
+                   r"(?:pub(?:\([a-z]+\))? )?mod \w+ \{\n.*?^\}$", re.MULTILINE | re.DOTALL)
+
+
+def without_tests(text):
+    """A Rust file without its test modules and comments. What follows a module stays."""
+    return "\n".join(line for line in TESTS.sub("", text).splitlines()
+                     if not line.lstrip().startswith("//"))
+
+
 def production():
     """The text of the Rust programs and libraries, without tests and comments."""
     only_in_tests = set()
@@ -71,9 +83,7 @@ def production():
     for file, text in sources.items():
         if file in only_in_tests:
             continue
-        text = re.split(r"\n#\[cfg\((?:all\()?test\b[^\n]*\]\n(?:#\[[^\n]*\n)*mod \w+ \{", text)[0]
-        lines[str(file.relative_to(CRATES))] = "\n".join(
-            line for line in text.splitlines() if not line.lstrip().startswith("//"))
+        lines[str(file.relative_to(CRATES))] = without_tests(text)
     return lines
 
 
@@ -298,6 +308,10 @@ def controls(file, lines, sources):
             {"bitmagnet-dht/src/receive.rs": ""}),
         "new.rs goes around the owner": lambda at: at["sources"].update(
             {"bitmagnet-dht/src/new.rs": "let message = KrpcMessage::decode_inbound(bytes);"}),
+        "after.rs goes around the owner": lambda at: at["sources"].update(
+            {"bitmagnet-dht/src/after.rs": without_tests(
+                "#[cfg(test)]\nmod tests {\n    fn test() {}\n}\n\n"
+                "fn after() {\n    KrpcMessage::decode_inbound(bytes);\n}\n")}),
         "receive.rs has no": lambda at: at["sources"].update({"bitmagnet-dht/src/receive.rs":
             sources["bitmagnet-dht/src/receive.rs"].replace("decode_inbound", "decode")}),
     }
