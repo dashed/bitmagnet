@@ -17,7 +17,7 @@ use crate::node_query::{
     Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
-use crate::stage::{self, Counter, Ended, HandedOn, Held, Stage, StageCounts};
+use crate::stage::{self, Counter, Ended, HandedOn, Held, Singles, Stage, StageCounts};
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -368,6 +368,7 @@ impl DhtGetPeersWorkerCore {
         match stage::run(
             stage,
             &mut self.input,
+            Singles,
             self.max_inflight,
             counts,
             time_is_up,
@@ -393,10 +394,10 @@ struct GetPeersStage {
 }
 
 impl Stage for GetPeersStage {
-    type Item = DhtInfoHashTriageRequest;
+    type Input = DhtInfoHashTriageRequest;
     type Found = DhtMetaInfoRequest;
 
-    async fn work(&self, request: Self::Item, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
         let GetPeersResult { nodes, values, .. } = match self.node.ask(&request).await {
             Asked::Answer(answer) => answer,
             Asked::NoAnswer => return Some(()),

@@ -1,12 +1,16 @@
-//! The loop of a crawler stage that works on several items at once.
+//! The loop of a crawler stage.
 //!
-//! [`run`] takes the items from the stage's queue, works on each in a task of its
-//! own, hands on what was found, and counts. A stage decides what to do with one
-//! item and where its results go ([`Stage`]). It cannot change what follows here:
+//! [`run`] takes the items from the stage's queue, one by one or in batches
+//! ([`Singles`], [`Batches`]), works on each in a task of its own, hands on what was
+//! found, and counts. A stage decides what to do with an item or a batch, and where
+//! its results go ([`Stage`]). It cannot change what follows here:
 //!
 //! - **The limit.** An item has its place from the moment it is taken until its
 //!   last result is handed on. So a next queue that is full holds up this stage,
 //!   and the results that wait for room there are no more than the limit.
+//! - **A batch** goes to work when it is full, when its first item has waited long
+//!   enough, or when nobody can send any more. While all places are taken, the
+//!   stage takes nothing from its queue.
 //! - **The queue.** The stage takes items until nobody can send it any more, also
 //!   while the crawler stops. So no sender waits for a stage that no longer
 //!   receives.
@@ -20,45 +24,121 @@
 //!   leaves, also if the future of [`run`] is dropped. At the end
 //!
 //!   ```text
-//!   items:    taken = worked + gave_up + dropped + failed
+//!   items:    taken = worked + gave_up + dropped + unsure + failed
 //!   results:  found = handed_on + refused + results_dropped
 //!   ```
 //!
-//!   and what was still in the queue is `queue_dropped`. Before the end, the
-//!   difference is what the stage works on.
+//!   and what was still in the queue is `queue_dropped`. `unsure` is what a side
+//!   effect was about that was dropped ([`Held::act`]): nobody knows whether it
+//!   took place. Before the end, the difference is what the stage works on.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::num::NonZeroUsize;
+use std::ops::Deref;
 use std::panic::resume_unwind;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bitmagnet_dht::{DhtGetPeersReceiver, DhtInfoHashTriageRequest, DhtScrapeReceiver};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::{JoinError, JoinSet};
+use tokio::time::{sleep_until, Instant};
 
-/// What a stage does with an item. [`run`] does the rest.
+use crate::{
+    DhtMetaInfoRequest, DhtPersistSourceReceiver, DhtPersistSourceRequest,
+    DhtRequestMetaInfoReceiver,
+};
+
+/// What a stage does with what it takes. [`run`] does the rest.
 pub(crate) trait Stage: Send + Sync + 'static {
-    type Item: Send + 'static;
+    /// An item, or a [`Batch`] of them.
+    type Input: Send + 'static;
     /// What goes to the next stage.
     type Found: Send + 'static;
 
-    /// Works on one item, and puts what it finds into `held` as soon as it has it.
+    /// Works on its input, and puts what it finds into `held` as soon as it has it.
     ///
-    /// `None` if it gave up the item because the crawler stops
+    /// `None` if it gave up the input because the crawler stops
     /// ([`crate::search::Search::ask`]). What it had found is handed on all the
     /// same. When the time is up, this is dropped wherever it waits, and what it
     /// did until then stays.
     fn work(
         &self,
-        item: Self::Item,
+        input: Self::Input,
         held: &mut Held<Self::Found>,
     ) -> impl Future<Output = Option<()>> + Send;
 
     /// Puts a result into the next queue, and waits for room there.
     fn hand_on(&self, found: Self::Found) -> impl Future<Output = HandedOn> + Send;
+}
+
+/// How a stage takes its items, and so what it works on.
+pub(crate) trait Takes<T> {
+    type Input;
+
+    fn batches(self) -> Batches;
+    fn input(batch: Batch<T>) -> Self::Input;
+}
+
+/// One by one.
+pub(crate) struct Singles;
+
+impl<T> Takes<T> for Singles {
+    type Input = T;
+
+    fn batches(self) -> Batches {
+        Batches {
+            size: NonZeroUsize::MIN,
+            within: Duration::ZERO,
+        }
+    }
+
+    fn input(batch: Batch<T>) -> T {
+        let mut items = batch.0.into_iter();
+        items.next().expect("a batch is not empty")
+    }
+}
+
+/// In batches of up to `size` items. The first one waits no longer than `within`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Batches {
+    pub(crate) size: NonZeroUsize,
+    pub(crate) within: Duration,
+}
+
+impl<T> Takes<T> for Batches {
+    type Input = Batch<T>;
+
+    fn batches(self) -> Self {
+        self
+    }
+
+    fn input(batch: Batch<T>) -> Batch<T> {
+        batch
+    }
+}
+
+/// Items that go to work together. It is never empty: only [`Intake::fill`] makes one.
+pub(crate) struct Batch<T>(Vec<T>);
+
+impl<T> Deref for Batch<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T> IntoIterator for Batch<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
 }
 
 /// Whether the next stage took a result.
@@ -110,6 +190,8 @@ macro_rules! queues {
 queues! {
     DhtGetPeersReceiver => DhtInfoHashTriageRequest,
     DhtScrapeReceiver => DhtInfoHashTriageRequest,
+    DhtRequestMetaInfoReceiver => DhtMetaInfoRequest,
+    DhtPersistSourceReceiver => DhtPersistSourceRequest,
 }
 
 /// How a stage ended.
@@ -158,6 +240,9 @@ pub(crate) struct StageCounts {
     pub(crate) gave_up: Counter,
     /// Dropped with their task: the time was up, or another task panicked.
     pub(crate) dropped: Counter,
+    /// What a dropped side effect was about, and how many of those there were.
+    pub(crate) unsure: Counter,
+    pub(crate) acts_dropped: Counter,
     /// Their task panicked.
     pub(crate) failed: Counter,
     /// Never taken: still in the queue at the end.
@@ -168,10 +253,13 @@ pub(crate) struct StageCounts {
     pub(crate) results_dropped: Counter,
 }
 
-/// An item that a stage works on, by what it found. It is counted when this is
+/// A batch that a stage works on, by what it found. It is counted when this is
 /// dropped.
 pub(crate) struct Held<F> {
     counts: Arc<StageCounts>,
+    items: usize,
+    /// How many of them a side effect is about that runs now.
+    acting: Option<usize>,
     waiting: VecDeque<F>,
     /// The results that wait, and the one that is being handed on.
     left: usize,
@@ -185,10 +273,11 @@ enum Outcome {
 }
 
 impl<F> Held<F> {
-    fn new(counts: &Arc<StageCounts>) -> Self {
-        counts.taken.one();
+    fn new(items: usize, counts: &Arc<StageCounts>) -> Self {
         Self {
             counts: Arc::clone(counts),
+            items,
+            acting: None,
             waiting: VecDeque::new(),
             left: 0,
             outcome: None,
@@ -199,6 +288,16 @@ impl<F> Held<F> {
         self.counts.found.one();
         self.left += 1;
         self.waiting.push_back(result);
+    }
+
+    /// Runs a side effect that is about so many of the items. If it is dropped before
+    /// it ends, they are counted as `unsure`: it may have taken place or not. The other
+    /// items count as worked then. So there must be nothing left to do for them.
+    pub(crate) async fn act<T>(&mut self, items: usize, effect: impl Future<Output = T>) -> T {
+        self.acting = Some(items);
+        let result = effect.await;
+        self.acting = None;
+        result
     }
 
     fn handed_on(&mut self, how: HandedOn) {
@@ -212,32 +311,48 @@ impl<F> Held<F> {
 
 impl<F> Drop for Held<F> {
     fn drop(&mut self) {
-        self.counts.results_dropped.add(self.left);
-        let items = match self.outcome {
-            Some(Outcome::Worked) => &self.counts.worked,
-            Some(Outcome::GaveUp) => &self.counts.gave_up,
-            None if std::thread::panicking() => &self.counts.failed,
-            None => &self.counts.dropped,
+        let counts = &self.counts;
+        counts.results_dropped.add(self.left);
+        let unsure = match self.acting {
+            Some(items) if !std::thread::panicking() => {
+                counts.unsure.add(items);
+                counts.acts_dropped.one();
+                items
+            }
+            _ => 0,
         };
-        items.one();
+        let rest = match self.outcome {
+            Some(Outcome::Worked) => &counts.worked,
+            Some(Outcome::GaveUp) => &counts.gave_up,
+            None if std::thread::panicking() => &counts.failed,
+            // See `act`.
+            None if unsure > 0 => &counts.worked,
+            None => &counts.dropped,
+        };
+        rest.add(self.items - unsure);
     }
 }
 
 /// Runs a stage until its queue closes or `time_is_up` resolves, as the module's
-/// documentation says.
-pub(crate) async fn run<S: Stage>(
+/// documentation says. It works on so many inputs `at_once`.
+pub(crate) async fn run<S, Q, T>(
     stage: S,
-    queue: &mut impl Queue<Item = S::Item>,
+    queue: &mut Q,
+    takes: T,
     at_once: NonZeroUsize,
     counts: &Arc<StageCounts>,
     time_is_up: impl Future<Output = ()>,
-) -> Ended {
+) -> Ended
+where
+    S: Stage,
+    Q: Queue,
+    T: Takes<Q::Item, Input = S::Input>,
+{
     let stage = Arc::new(stage);
     let mut time_is_up = pin!(time_is_up);
-    let intake = Intake { queue, counts };
+    let mut intake = Intake::new(queue, takes.batches(), counts);
     let mut tasks = JoinSet::new();
-    let mut is_open = true;
-    while is_open || !tasks.is_empty() {
+    while intake.is_open() || !tasks.is_empty() {
         tokio::select! {
             biased;
             () = &mut time_is_up => {
@@ -250,13 +365,10 @@ pub(crate) async fn run<S: Stage>(
                     unreachable!("a panic goes on");
                 }
             }
-            item = intake.queue.recv(), if is_open && tasks.len() < at_once.get() => {
-                match item {
-                    Some(item) => {
-                        let held = Held::new(counts);
-                        tasks.spawn(see_through(Arc::clone(&stage), item, held));
-                    }
-                    None => is_open = false,
+            batch = intake.fill(), if intake.is_open() && tasks.len() < at_once.get() => {
+                if let Some(batch) = batch {
+                    let held = Held::new(batch.len(), counts);
+                    tasks.spawn(see_through(Arc::clone(&stage), T::input(batch), held));
                 }
             }
         }
@@ -264,9 +376,9 @@ pub(crate) async fn run<S: Stage>(
     Ended::Done
 }
 
-/// One item, until its last result is handed on.
-async fn see_through<S: Stage>(stage: Arc<S>, item: S::Item, mut held: Held<S::Found>) {
-    let worked = stage.work(item, &mut held).await;
+/// One input, until its last result is handed on.
+async fn see_through<S: Stage>(stage: Arc<S>, input: S::Input, mut held: Held<S::Found>) {
+    let worked = stage.work(input, &mut held).await;
     while let Some(result) = held.waiting.pop_front() {
         let how = stage.hand_on(result).await;
         held.handed_on(how);
@@ -277,14 +389,62 @@ async fn see_through<S: Stage>(stage: Arc<S>, item: S::Item, mut held: Held<S::F
     });
 }
 
-/// The receiving end. When it is dropped, nobody can send any more, and what is
-/// left in the queue is counted.
-struct Intake<'a, Q: Queue> {
+/// The receiving end: the queue, and the batch that fills up. When it is dropped,
+/// nobody can send any more, and what is left is counted.
+///
+/// For [`run`], and for a stage that has reasons for a loop of its own.
+pub(crate) struct Intake<'a, Q: Queue> {
     queue: &'a mut Q,
+    takes: Batches,
     counts: &'a StageCounts,
+    batch: Vec<Q::Item>,
+    /// When the batch goes to work, even if it is not full.
+    due: Instant,
+    is_open: bool,
 }
 
-impl<Q: Queue> Intake<'_, Q> {
+impl<'a, Q: Queue> Intake<'a, Q> {
+    pub(crate) fn new(queue: &'a mut Q, takes: Batches, counts: &'a StageCounts) -> Self {
+        Self {
+            queue,
+            takes,
+            counts,
+            batch: Vec::new(),
+            due: Instant::now(),
+            is_open: true,
+        }
+    }
+
+    /// Whether anybody can still send, as far as one can tell.
+    pub(crate) const fn is_open(&self) -> bool {
+        self.is_open
+    }
+
+    /// Takes one more item, or waits until the batch is due. Gives the batch when it
+    /// is ready to go to work. So a caller can look at its stop before each item. It
+    /// loses nothing if it is dropped before it ends. Only while the intake is open.
+    pub(crate) async fn fill(&mut self) -> Option<Batch<Q::Item>> {
+        tokio::select! {
+            biased;
+            () = sleep_until(self.due), if !self.batch.is_empty() => {}
+            item = self.queue.recv() => match item {
+                Some(item) => {
+                    self.counts.taken.one();
+                    if self.batch.is_empty() {
+                        self.due = Instant::now() + self.takes.within;
+                    }
+                    self.batch.push(item);
+                    if self.batch.len() < self.takes.size.get() {
+                        return None;
+                    }
+                }
+                None => self.is_open = false,
+            }
+        }
+        let batch = std::mem::take(&mut self.batch);
+        (!batch.is_empty()).then_some(Batch(batch))
+    }
+
     /// Ends the stage at once: empties the queue, drops the tasks, and waits until
     /// they are gone. A panic goes on, the first one if there are several.
     async fn finish(self, mut tasks: JoinSet<()>, mut panic: Option<JoinError>) {
@@ -314,12 +474,14 @@ impl<Q: Queue> Drop for Intake<'_, Q> {
         while self.queue.try_recv().is_ok() {
             self.counts.queue_dropped.one();
         }
+        self.counts.dropped.add(self.batch.len());
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::future::pending;
+    use std::future::{pending, poll_fn};
+    use std::task::Poll;
 
     use tokio::sync::{mpsc, oneshot};
     use tokio::task::{yield_now, JoinHandle};
@@ -342,18 +504,23 @@ mod tests {
         Finds(usize),
         FindsAndGivesUp(usize),
         FindsAndNeverEnds(usize),
+        /// Its side effect never ends.
+        ActsForEver,
         Panics,
     }
-    use Item::{Finds, FindsAndGivesUp, FindsAndNeverEnds, Panics};
+    use Item::{ActsForEver, Finds, FindsAndGivesUp, FindsAndNeverEnds, Panics};
 
     /// Hands a unit to the next stage for each result.
     struct Scripted(mpsc::Sender<()>);
 
     impl Stage for Scripted {
-        type Item = Item;
+        type Input = Item;
         type Found = ();
 
         async fn work(&self, item: Item, held: &mut Held<()>) -> Option<()> {
+            if matches!(item, ActsForEver) {
+                held.act(1, pending::<()>()).await;
+            }
             let (Finds(results) | FindsAndGivesUp(results) | FindsAndNeverEnds(results)) = item
             else {
                 panic!("on purpose");
@@ -376,6 +543,22 @@ mod tests {
         }
     }
 
+    /// The first item of a batch says what happens to all of it.
+    struct InBatches(Scripted);
+
+    impl Stage for InBatches {
+        type Input = Batch<Item>;
+        type Found = ();
+
+        async fn work(&self, batch: Batch<Item>, held: &mut Held<()>) -> Option<()> {
+            self.0.work(batch[0], held).await
+        }
+
+        async fn hand_on(&self, found: ()) -> HandedOn {
+            self.0.hand_on(found).await
+        }
+    }
+
     queues! {
         mpsc::Receiver<Item> => Item,
     }
@@ -393,6 +576,28 @@ mod tests {
         /// Gives it as many items as it can take. The queues have room for ten items
         /// and one result.
         async fn start(at_once: usize, items: &[Item]) -> Self {
+            Self::start_with(Scripted, Singles, at_once, items).await
+        }
+
+        /// One batch after the other, of up to three, or of what comes within a second.
+        async fn start_in_batches(items: &[Item]) -> Self {
+            let batches = Batches {
+                size: NonZeroUsize::new(3).unwrap(),
+                within: Duration::from_secs(1),
+            };
+            Self::start_with(|next| InBatches(Scripted(next)), batches, 1, items).await
+        }
+
+        async fn start_with<S, T>(
+            stage: impl FnOnce(mpsc::Sender<()>) -> S,
+            takes: T,
+            at_once: usize,
+            items: &[Item],
+        ) -> Self
+        where
+            S: Stage,
+            T: Takes<Item, Input = S::Input> + Send + 'static,
+        {
             let (input, mut queue) = mpsc::channel(10);
             let (next, output) = mpsc::channel(1);
             let (time_is_up, ends) = oneshot::channel();
@@ -402,12 +607,13 @@ mod tests {
             }
             let run = tokio::spawn({
                 let counts = Arc::clone(&counts);
+                let stage = stage(next);
                 let at_once = NonZeroUsize::new(at_once).unwrap();
                 async move {
                     let ends = async {
                         let _ = ends.await;
                     };
-                    run(Scripted(next), &mut queue, at_once, &counts, ends).await
+                    run(stage, &mut queue, takes, at_once, &counts, ends).await
                 }
             });
             let running = Self {
@@ -428,7 +634,8 @@ mod tests {
         }
 
         /// By the counters: the items that were taken, worked on, given up, dropped,
-        /// whose task panicked, and that never left the queue.
+        /// whose task panicked, and that never left the queue. Every test looks at
+        /// `unsure` by itself.
         fn items(&self) -> [u64; 6] {
             let counts = &self.counts;
             [
@@ -560,5 +767,85 @@ mod tests {
         assert_eq!((&mut stage.run).await.unwrap(), Ended::Done);
         assert_eq!(stage.items(), [2, 2, 0, 0, 0, 0]);
         assert_eq!(stage.results(), [3, 0, 3, 0]);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_side_effect_may_have_taken_place() {
+        let mut stage = Running::start_in_batches(&[ActsForEver, Finds(0), Finds(0)]).await;
+        stage.time_is_up.take().unwrap().send(()).unwrap();
+        assert_eq!((&mut stage.run).await.unwrap(), Ended::TimeIsUp);
+        // It was about one of the three.
+        assert_eq!(stage.items(), [3, 2, 0, 0, 0, 0]);
+        assert_eq!(stage.counts.unsure.get(), 1);
+        assert_eq!(stage.counts.acts_dropped.get(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_goes_to_work_when_it_is_full_or_its_first_item_has_waited() {
+        let stage = Running::start_in_batches(&[Finds(0); 4]).await;
+        assert_eq!(stage.items(), [4, 3, 0, 0, 0, 0], "the first three");
+        tokio::time::advance(Duration::from_millis(600)).await;
+        stage.input.as_ref().unwrap().send(Finds(0)).await.unwrap();
+        stage.settle().await;
+        assert_eq!(stage.items(), [5, 3, 0, 0, 0, 0]);
+        tokio::time::advance(Duration::from_millis(600)).await;
+        stage.settle().await;
+        assert_eq!(stage.items(), [5, 5, 0, 0, 0, 0], "since the fourth came");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_that_is_not_full_goes_to_work_when_nobody_can_send() {
+        let mut stage = Running::start_in_batches(&[Finds(1), Finds(0)]).await;
+        assert_eq!(stage.items(), [2, 0, 0, 0, 0, 0]);
+        let before = Instant::now();
+        stage.input = None;
+        assert_eq!((&mut stage.run).await.unwrap(), Ended::Done);
+        assert_eq!(before.elapsed(), Duration::ZERO, "not when its timer ends");
+        assert_eq!(stage.items(), [2, 2, 0, 0, 0, 0]);
+        assert_eq!(stage.results(), [1, 1, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn when_the_time_is_up_a_batch_that_fills_up_is_counted() {
+        let mut stage = Running::start_in_batches(&[Finds(0); 2]).await;
+        stage.time_is_up.take().unwrap().send(()).unwrap();
+        assert_eq!((&mut stage.run).await.unwrap(), Ended::TimeIsUp);
+        assert_eq!(stage.items(), [2, 0, 0, 2, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn it_looks_at_its_stop_before_each_item() {
+        let (input, mut queue) = mpsc::channel(10);
+        for _ in 0..3 {
+            input.try_send(Finds(0)).unwrap();
+        }
+        let batches = Batches {
+            size: NonZeroUsize::new(3).unwrap(),
+            within: Duration::from_secs(1),
+        };
+        let stage = InBatches(Scripted(mpsc::channel(1).0));
+        let counts = Arc::<StageCounts>::default();
+        let mut polls = 0;
+        let after_one_item = poll_fn(|_| {
+            polls += 1;
+            if polls == 2 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        let at_once = NonZeroUsize::MIN;
+        let ended = run(stage, &mut queue, batches, at_once, &counts, after_one_item).await;
+        assert_eq!(ended, Ended::TimeIsUp);
+        assert_eq!(counts.taken.get(), 1);
+        assert_eq!(counts.dropped.get(), 1);
+        assert_eq!(counts.queue_dropped.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn while_it_works_on_a_batch_the_rest_stays_in_the_queue() {
+        let items = [FindsAndNeverEnds(0), Finds(0), Finds(0), Finds(0), Finds(0)];
+        let stage = Running::start_in_batches(&items).await;
+        assert_eq!(stage.items(), [3, 0, 0, 0, 0, 0]);
     }
 }

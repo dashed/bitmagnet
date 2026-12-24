@@ -17,7 +17,7 @@ use crate::node_query::{
     Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
-use crate::stage::{self, Counter, Ended, HandedOn, Held, Stage, StageCounts};
+use crate::stage::{self, Counter, Ended, HandedOn, Held, Singles, Stage, StageCounts};
 use crate::{DhtPersistSourceInput, DhtPersistSourceRequest};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -352,6 +352,7 @@ impl DhtScrapeWorkerCore {
         match stage::run(
             stage,
             &mut self.input,
+            Singles,
             self.max_inflight,
             counts,
             time_is_up,
@@ -377,10 +378,10 @@ struct ScrapeStage {
 }
 
 impl Stage for ScrapeStage {
-    type Item = DhtInfoHashTriageRequest;
+    type Input = DhtInfoHashTriageRequest;
     type Found = DhtPersistSourceRequest;
 
-    async fn work(&self, request: Self::Item, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
         let answer = match self.node.ask(&request).await {
             Asked::Answer(answer) => answer,
             Asked::NoAnswer => return Some(()),

@@ -965,7 +965,9 @@ block_calls_started = banned + shutdown_block_calls_cancelled
 
 Completed tasks, completed block calls, and completed persistence sends retain
 their normal classification equations. Queued shutdown drops were never
-dequeued and remain separate. Every counter is saturating and monotonic;
+dequeued and remain separate. The peers of a request count from when the work on
+it begins. If a stop drops the request before that, it counts as cancelled, and
+its peers are in no counter. Every counter is saturating and monotonic;
 snapshots read fields independently with relaxed ordering, so conservation is
 promised only after exit.
 
@@ -1308,14 +1310,16 @@ about. The supervisor also uses it when another stage has failed.
 
 ### The loop of a stage
 
-Get-peers and scrape do not receive, limit, stop or count by themselves. That is
-`stage.rs`, whose documentation has the rules. A stage says what to do with one
-request and where the result goes.
+Get-peers, scrape, request-metainfo and source persistence do not receive, collect
+batches, limit, stop or count by themselves. That is `stage.rs`, whose
+documentation has the rules. A stage says what to do with a request or a batch and
+where the results go.
 
 - **The limit** covers a request until its result is in the next route. So the
   results that wait for room there are no more than `max_inflight`.
 - **The counts** are kept where a request or a result leaves the stage, whichever
-  way that is. So a request is counted once by construction.
+  way that is. So a request is counted once by construction. A dropped call that
+  blocks a hash or writes a batch is counted as such: it may have taken effect.
 - **A panic** in a task closes the route, drops the other tasks as if the stage had
   been told to end, counts them, and goes on in the caller. The supervisor sees
   it and tells the other stages to end. Before, a panic counted nothing.
