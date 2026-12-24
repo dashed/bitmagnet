@@ -228,6 +228,14 @@ column of `queue_jobs`. Everyone may execute it.
 `QueueStore::ensure_jobs(jobs)` does the same in a transaction of its own, for changes that
 are committed.
 
+How many copies there can be depends on the workers, and not on how often a torrent changes. A
+number is only taken if all before it run at that moment, and a copy that waits serves every later
+change. So the 100 copies are used up only if 100 workers run the same torrents at once, each on
+a connection of its own (`State::a_number_needs_workers` in the model). If that ever happens, the
+function raises `53400` with the fingerprint of the job, and the caller's transaction fails with
+all that it wants to write. Then look for claims that hang: sessions that stay `idle in
+transaction` with a lock on the rows of `queue_jobs` that have this payload.
+
 What it does not promise: when the job runs, since a job that has failed waits for its next
 try, and that only one job has a torrent. If number 1 has ended while a copy waits, the next
 caller adds number 1 once more, which costs a run and nothing else.
