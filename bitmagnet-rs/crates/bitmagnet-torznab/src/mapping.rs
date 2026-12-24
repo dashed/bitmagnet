@@ -108,7 +108,10 @@ pub(crate) fn to_search_params(
     if !criteria.is_empty() {
         params.filter = Some(Criteria::and(criteria));
     }
-    params.offset = request.offset;
+    // A negative one is none, as in Go: the client gets the first page.
+    params.offset = request
+        .offset
+        .filter(|offset| i64::try_from(*offset).is_ok());
 
     Ok(params)
 }
@@ -269,6 +272,25 @@ mod tests {
         };
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_negative_offset_is_none() {
+        for (offset, expected) in [
+            (0, Some(0)),
+            // The largest that PostgreSQL knows.
+            (i64::MAX as u64, Some(i64::MAX as u64)),
+            (-1_i64 as u64, None),
+            (i64::MIN as u64, None),
+        ] {
+            let request = TorznabRequest {
+                type_: "search".to_owned(),
+                offset: Some(offset),
+                ..TorznabRequest::default()
+            };
+            let params = to_search_params(&request, &Profile::default_profile());
+            assert_eq!(params.expect("a search").offset, expected, "{offset}");
+        }
     }
 
     #[test]

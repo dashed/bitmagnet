@@ -6148,7 +6148,7 @@ fn sole_worker(pool: &PgPool, tmdb: &Arc<FakeTmdb>) -> ProcessTorrentWorker {
 }
 
 /// An import can name any number of episodes. The worker saves them all, and could not when
-/// `torrent_contents` had a btree index on them (migration 39). Go's handler has the same test:
+/// `torrent_contents` had a btree index on them (migration 42). Go's handler has the same test:
 /// `TestASeriesOfAThousandEpisodesIsSaved` in internal/queue/server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
@@ -6163,12 +6163,12 @@ async fn a_series_of_a_thousand_episodes_is_saved() {
     let payload = format!(r#"{{"InfoHashes":["{HASH_UNKNOWN}"]}}"#);
 
     for had_the_index in [true, false] {
-        sqlx::raw_sql("DROP INDEX IF EXISTS before_39; DELETE FROM queue_jobs")
+        sqlx::raw_sql("DROP INDEX IF EXISTS before_42; DELETE FROM queue_jobs")
             .execute(&pool)
             .await
             .expect("start again");
         if had_the_index {
-            sqlx::query("CREATE INDEX before_39 ON torrent_contents (episodes)")
+            sqlx::query("CREATE INDEX before_42 ON torrent_contents (episodes)")
                 .execute(&pool)
                 .await
                 .expect("add the old index");
@@ -6186,7 +6186,7 @@ async fn a_series_of_a_thousand_episodes_is_saved() {
         .expect("count the episodes");
         if had_the_index {
             let error = job.error.expect("the job fails");
-            assert!(error.contains("for index \"before_39\""), "{error}");
+            assert!(error.contains("for index \"before_42\""), "{error}");
             assert_eq!(saved, 0);
         } else {
             assert_eq!((job.status.as_str(), job.error), ("processed", None));

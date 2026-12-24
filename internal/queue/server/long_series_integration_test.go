@@ -16,7 +16,7 @@ import (
 )
 
 // An import can name any number of episodes. The real handler saves them all, and could not when
-// torrent_contents had a btree index on them (migration 39).
+// torrent_contents had a btree index on them (migration 42).
 // The Rust worker has the same test: worker_pg.rs, a_series_of_a_thousand_episodes_is_saved.
 func TestASeriesOfAThousandEpisodesIsSaved(t *testing.T) {
 	const infoHash = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"
@@ -50,10 +50,10 @@ func TestASeriesOfAThousandEpisodesIsSaved(t *testing.T) {
 		infoHash,
 	).Error)
 
-	require.NoError(t, db.Exec("CREATE INDEX before_39 ON torrent_contents (episodes)").Error)
-	require.ErrorContains(t, handle(context.Background(), job), `for index "before_39"`)
+	require.NoError(t, db.Exec("CREATE INDEX before_42 ON torrent_contents (episodes)").Error)
+	require.ErrorContains(t, handle(context.Background(), job), `for index "before_42"`)
 
-	require.NoError(t, db.Exec("DROP INDEX before_39").Error)
+	require.NoError(t, db.Exec("DROP INDEX before_42").Error)
 	require.NoError(t, handle(context.Background(), job))
 
 	var saved int

@@ -15,10 +15,9 @@ use serde_json::{json, Value};
 use super::caller::{job, Asks, Caller, Insert, Stop};
 use super::cases::numbered;
 use super::database::{Changes, Database, Job};
-use super::worker::{End, Go, Worker};
+use super::worker::{End, Worker};
 
 const DRIVE: &str = "SPOCK_DRIVE_ENSURE_JOB";
-const GO_WORKER: &str = "SPOCK_DRIVE_GO_WORKER";
 const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
 
 const CALLERS: [&str; 2] = ["one", "two"];
@@ -30,7 +29,8 @@ type Torrents = BTreeSet<String>;
 type JobName = (Torrents, usize);
 
 /// What a test in the spec passes:
-/// `calls=N give-backs=N faults=N failures=N [splits] [go] [inserts-only | asks-for-nothing]`.
+/// `calls=N give-backs=N faults=N failures=N [splits] [go]
+/// [go-callers | inserts-only | asks-for-nothing]`.
 struct Settings {
     /// The model's bounds. The code has none, so the driver refuses what goes past them.
     most: BTreeMap<String, u64>,
@@ -51,6 +51,7 @@ impl Settings {
             match setting {
                 "splits" => read.splits = true,
                 "go" => read.go = true,
+                "go-callers" => read.asks = Asks::EnsuresJobsInGo,
                 "inserts-only" => read.asks = Asks::InsertsJobs,
                 "asks-for-nothing" => read.asks = Asks::Nothing,
                 bound => {
@@ -131,7 +132,7 @@ impl Drive {
     async fn start(settings: Settings) -> Result<Self> {
         let database = Database::copy("drive").await;
         let worker = if settings.go {
-            Worker::Go(Go::start(&std::env::var(GO_WORKER)?, &database)?)
+            Worker::go(&database)?
         } else {
             Worker::rust()
         };

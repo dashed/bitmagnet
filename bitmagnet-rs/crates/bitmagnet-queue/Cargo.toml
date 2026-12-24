@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Phase-3 Lane Q — PG job-queue substrate for the bitmagnet Rust rewrite."
 
 [dependencies]
+bitmagnet-db = { path = "../bitmagnet-db" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # The jitter of a worker's pauses.
 fastrand = { workspace = true }
@@ -27,6 +28,12 @@ anyhow = { workspace = true }
 # tests/lean_batch_planner: generated calls, for the planner and its Lean definition.
 ephyra = "=0.0.1"
 tokio = { workspace = true, features = ["test-util"] }
+
+# A program that the driver of queue_cleanup.spock starts.
+[[test]]
+name = "cleanup_drive"
+path = "tests/cleanup_drive.rs"
+harness = false
 
 [lints]
 workspace = true

@@ -12,7 +12,7 @@ use bitmagnet_search_query::{SearchQueryError, SearchResultItem, TorznabSearchPa
 
 use crate::config::{Config, Profile};
 use crate::mapping::to_search_params;
-use crate::request::{parse, profile_name, FUNCTION_CAPS};
+use crate::request::{parse, profile_name, query_pairs, FUNCTION_CAPS};
 use crate::response::TorznabError;
 use crate::result_map::to_search_result;
 use crate::xml::XmlError;
@@ -87,7 +87,7 @@ where
     };
 
     let raw_query = raw_query.unwrap_or_default();
-    let request = parse(form_urlencoded::parse(raw_query.as_bytes()));
+    let request = parse(query_pairs(&raw_query));
 
     if request.type_.is_empty() {
         return xml_response(
