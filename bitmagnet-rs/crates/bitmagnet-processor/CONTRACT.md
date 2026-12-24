@@ -2005,54 +2005,26 @@ others are saved as usual:
 
 - The new job has the old one's payload, with only these torrents in it, and its priority. So
   a rematch stays a rematch.
-- It is inserted in the transaction that settles the old one. If that fails, the old job runs
-  again as a whole.
-- It is due after 5 seconds (`RERUN_PAUSE`), so that whoever is writing the torrent is done.
+- It is inserted in the transaction that settles the old one, as the jobs of a split are. If that
+  fails, the old job runs again as a whole.
+- It is due after 5 seconds (`PUT_BACK_PAUSE`), so that whoever is writing the torrent is done.
   Without the pause, the worker would claim it again at once and ask TMDB time and again.
 - That is no failure. It uses up no retry, and the new job starts with all of its own.
-- If an identical job is already waiting, that one does the work.
+- If an identical job is already waiting, that one does the work. If a worker already has it, that
+  worker may have read the torrents before they changed. Then the new job is queued as a copy with
+  another fingerprint (`ensure_jobs_after_commit` in `bitmagnet-queue`).
 
 A torrent is put back only if it was written. So this ends when the torrent is left alone,
 and a torrent that is written all the time never holds up the others.
 
-**The last look.** The queue refuses a job if an identical one is active, also if a worker
-is already past its comparison with that one. Whoever was refused would rely on a job that no
-longer notices. So the transaction that takes a job out of the queue compares its torrents
-once more, after it has marked the job, in a statement of its own (`LastLook` in
-`bitmagnet-queue`'s `claim.rs`):
-
-- Whoever was refused was refused before the mark, and had committed the change by then. So
-  the look sees it.
-- Whoever inserts an identical job after the mark waits for the commit, and is not refused.
-
-The look covers every torrent that the job named: saved, deleted, failed, missing at first,
-or nothing to do. One that is gone needs nothing. It happens at every way out of the queue:
-`processed`, a split, and `failed` for good, also if the handler panicked or its time was up. So
-the versions are the first thing that a job reads, and they are kept outside the handler. A
-job that is retried reads everything anew.
-
-If the look or the insert fails, one of two things happens:
-
-- **The error can pass** (a lost connection, a deadlock, a lock or statement timeout, a
-  server that stops or is full): the claim rolls back, and the job stays as it was. Each
-  statement after the mark has 30 seconds, because the job's own timeout is over by then.
-- **It would be the same the next time:** the job is `failed` and names the error. If it
-  stayed, it would be the first job of each claim, and nothing else would be done. The same
-  goes for the jobs of a split.
-
-The comparison and the look can't be used apart. The worker has both in `JobRun` (`rerun.rs`):
-`JobRun::next` runs a handler on the next job, and nothing else makes a `JobRun`. The
-handler loads and persists its plan through it, and when the job leaves the queue, `next`
-looks at what was read. Without a job, `persist_writer_plan` queues the new job itself.
-
-The look compares the torrent's row and its hint, not its associations, because the job has
-just written those. If another worker wrote them last, it read the torrent as it is, or its own
-job puts the torrent back.
+**Every change has a job of its own.** Whoever writes a torrent or its hint queues a job for it in
+the same transaction, and that job is never refused in silence. So a job needs to look for changes
+only once, before it writes. What changes later has a job that runs later, however this one ends.
 
 **Locks.** To save a torrent, the worker locks its row `FOR NO KEY UPDATE` and its
 associations `FOR UPDATE`. A crawler that adds a source, or an importer that adds the first
-hint, does not wait for that. The last look sees such a hint. To delete a torrent, it takes
-`FOR UPDATE` on all of them, as in Milestone 15.
+hint, does not wait for that. Such a hint was written after the comparison, and its own job reads
+it. To delete a torrent, the worker takes `FOR UPDATE` on all of them, as in Milestone 15.
 
 A job never waits for these locks (`SKIP LOCKED`). A torrent that someone is writing counts
 as changed. One that has changed is not locked, so nobody waits for the worker because of it.
@@ -2074,15 +2046,14 @@ steady rise means that something writes the same torrents all the time.
 
 **Limits.**
 
-- A job that fails for good before it has read its torrents puts nothing back, because it
-  can't tell what changed. That is a job past its deadline, one whose first query fails each
-  time, or one whose payload is refused. A new job in its place could end the same way for
-  ever. It stays visible as `failed`, and the worker logs a warning.
-- Go neither compares nor looks. While Go runs the same queue, a torrent can still end with
+- A job that fails for good puts nothing back, as before. If one of its torrents changed, the job
+  that came with the change classifies it. But if somebody asked for a rematch, that request ends with
+  its job, which stays visible as `failed`.
+- Go does not compare. While Go runs the same queue, a torrent can still end with
   two rows, or with the older one.
 - A change of the torrent's files alone does not count, unless its row is written as well.
   The crawler writes both.
-- A torrent that both failed and changed can get two jobs: Go's retry job, which names the
-  workflow even if the old job did not, and this one. It is classified twice.
+- A torrent that failed and also changed can be classified twice, by its retry job and by the job
+  that came with the change.
 - If the worker is stopped between the write and the settle, the whole job runs again. It
   writes the same, or puts back what has changed since.

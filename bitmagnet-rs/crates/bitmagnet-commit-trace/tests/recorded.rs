@@ -13,7 +13,7 @@ const fn model(model: &'static str) -> Reader {
     Reader {
         spec: "docs/dev/rust-rewrite/spec/sole_settlement.spock",
         model,
-        fields: &["active", "deleted", "failed", "persisted"],
+        fields: &["active", "deleted", "failed", "persisted", "rows"],
     }
 }
 

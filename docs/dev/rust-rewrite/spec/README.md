@@ -64,7 +64,7 @@ In these two jobs, Cargo and Go start each test binary through `ran.sh`, which f
 | --- | --- | --- | --- | --- |
 | Go on standby | `internal/queue/server` | `queue_standby.spock` | `drive-go-queue.sh`, `spock_drive_integration_test.go` | `campaigns.py drivers` |
 | Both workers, the worker alone, the handoff, and one torrent | `internal/queue/server`, `internal/processor`, `bitmagnet-queue`, `bitmagnet-processor` | `both_workers.spock`, `same_torrent.spock` | `drive-both-workers.sh`, `spock_both_drive_integration_test.go`, `worker_pg/beside_go.rs` | `campaigns.py drivers` |
-| Torrents that change while a job runs | `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `stale_results.spock` | `drive-two-rust-workers.sh`, `stale_drive.rs`, `worker_pg/stale.rs`, `queue_pg/last_look.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` and `queue_pg` |
+| Torrents that change while a job runs | `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `stale_results.spock` | `drive-two-rust-workers.sh`, `stale_drive.rs`, `worker_pg/stale.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | A sole worker, after each poll and commit by commit | `bitmagnet-processor` | `sole_settlement.spock` | `SpecTrace` in `worker_pg.rs`, `worker_pg/committed_effects.rs`, `bitmagnet-commit-trace` | `cargo test --test worker_pg`, then `campaigns.py traces` and `cargo test -p bitmagnet-commit-trace` |
 | The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
@@ -276,30 +276,27 @@ there, because the queue refuses a job if an identical one is active:
    refuses the new job, because the first worker's is identical and still active.
 4. The first worker writes what it read, and its job ends. Nobody classifies the torrent again.
 
-So the transaction that takes a job out of the queue looks at the job's torrents once more, after it
-has marked the job as done. Whoever was refused was refused before the mark, so the look sees that
-change. Whoever comes later waits for the commit, and is not refused. The look covers every torrent
-of the job, and also a job that has failed for good. The same goes for the job that the torrents get
-for which TMDB failed: if it is refused, the active one reads them later, or looks at them.
+So whoever queues a job makes sure that one will run after the change is visible
+(`ensure_jobs_after_commit` in `bitmagnet-queue`). If an identical job waits, that one does the work.
+If a worker has it, the queue gets a copy with another fingerprint. In step 3 that is the job for the
+first torrent, so it is classified again. Nobody has to look for changes when a job ends, and it does
+not matter how the job ends.
+
+This holds because each change of a torrent comes with a job of its own. If an importer can't queue
+its job, its transaction fails, and nothing has changed.
 
 `drive-two-rust-workers.sh` takes the steps of that model with two real workers. PostgreSQL stops them
-in the middle of their own statements and commits, five times in a job, so imports, new sources and
-the other worker have to get past the locks that they hold there. Spock compares every state with the
-model. `a_job_that_is_refused` goes straight to the history above, and `looks_again` must fail: its
-model has a worker that does not look. `a_worker_that_is_stopped_before_it_ends` ends the connection
-that holds the job, after the worker has written and before the job is done.
-
-In `a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run, with all that the
-run knew. The job has no retry left, so only the last look can put back what changed.
-`looks_after_a_timeout` must fail: its model has a worker that does not look then.
+in the middle of their own statements and commits, so imports, new sources and the other worker have
+to get past the locks that they hold there. Spock compares every state with the model.
+`a_job_beside_a_running_one` goes straight to the history above, and `is_not_refused_in_silence` must
+fail: in its model the queue refuses the job of step 3. `a_worker_that_is_stopped_before_it_ends` ends
+the connection that holds the job, after the worker has written and before the job is done. In
+`a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run.
 
 ```sh
 export BITMAGNET_PROCESSOR_TEST_DATABASE_URL=...   # migrated, and used by nothing else
 spock test docs/dev/rust-rewrite/spec/stale_results.spock
 ```
-
-`queue_pg/last_look.rs` shows what the model takes for granted: an identical job is refused at once
-while a worker only has the job, and waits for the commit once it is marked.
 
 ## A batch that meets a waiting job
 
@@ -326,9 +323,8 @@ dropped and no batch job fails, with two batches of four pages and up to two cra
 handler and consumer.
 
 What skipping gives up is in `known_limit_a_running_job_is_enough`. A page whose job is running when
-the request comes is not run again. A change made after that job read its torrents waits for the next
-request, unless the Rust worker has the job: it looks for such changes when the job ends (see
-[Two Rust workers](#two-rust-workers)).
+the request comes is not run again, so a change made after that job read its torrents waits for the
+next request.
 
 The model leaves out changed flags and pages that overlap only in part. Those give different
 fingerprints, so they don't conflict. A torrent that arrives between the two batches shifts the pages
@@ -931,11 +927,10 @@ longer needed. The model has two limits to keep in mind:
   delete can change, and only before the persist, which never fails. There is one worker and no Go
   beside it.
 - `stale_results.spock` has two torrents, two workers, and at most three jobs from outside, one write
-  by something else, one new source, one failure of TMDB, one timeout and one crash, not all of them
-  in one model. One model has three torrents. It has no pause before a new job, no priorities and no
-  flags, and each commit is one step. A run is out of time only while it asks TMDB. `worker_pg/stale.rs`
-  has the pause, the priority, the flags, a worker that panics, and a job that ends before it has read
-  anything. The driver leaves the blocking filter out.
+  by something else, one new source, one failure of TMDB, one timeout, one split and one crash, not
+  all of them in one model. It has no pause before a new job, no priorities and no flags, and each
+  commit is one step. `worker_pg/stale.rs` has the pause, the priority and the flags. The driver leaves
+  the blocking filter out, and never splits a job.
 - `delete_jobs.spock` has three torrents and one job at a time. A write and a flush are one step each,
   so it can't see what another writer commits while one of them runs. `worker_pg` has tests for that:
   `a_flush_looks_at_what_was_committed_while_it_ran` and
