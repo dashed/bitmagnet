@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -27,6 +29,8 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/bitmagnet-io/bitmagnet/internal/spockdrive"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -44,8 +48,11 @@ const (
 	cleanupPrompt = 3 * time.Second
 	// How long a side may take to say that a sweep has succeeded, if it says so at all.
 	cleanupSays = 2 * time.Second
-	// Both sides are to have this metric. It is absent before their first sweep.
+	// Both sides have this metric. It is 0 before their first sweep.
 	cleanupMetric = "bitmagnet_queue_cleanup_last_success_timestamp_seconds"
+	// The connections of a cleaner that have a sweep open.
+	openSweeps = `FROM pg_stat_activity JOIN pg_locks USING (pid)
+		WHERE application_name = ? AND locktype = 'advisory' AND classid = 1`
 )
 
 // cleanupStage gives each cleaner a clock that the driver sets, and stops its sweeps where the driver
@@ -63,11 +70,16 @@ func TestSpockDriveCleanup(t *testing.T) {
 	}
 
 	mostSweeps, err := strconv.Atoi(strings.TrimPrefix(words[0], "sweeps="))
-	if err != nil {
+	if err != nil || len(words) < 2 {
 		t.Fatalf("SPOCK_DRIVE_CLEANUP=%q: %v", words, err)
 	}
 
-	mistake := strings.Join(words[1:], " ")
+	jobs := words[1]
+	if jobs != "jobs=none" && jobs != "jobs=always" {
+		t.Fatalf("SPOCK_DRIVE_CLEANUP=%q", words)
+	}
+
+	mistake := strings.Join(words[2:], " ")
 
 	switch mistake {
 	case "", "deletes-nothing", "ignores-the-status", "deletes-at-the-cutoff", "nobody-runs-rust":
@@ -101,6 +113,7 @@ func TestSpockDriveCleanup(t *testing.T) {
 
 	d := &cleanupDrive{
 		mistake:    mistake,
+		alwaysBusy: jobs == "jobs=always",
 		mostSweeps: mostSweeps,
 		db:         db,
 		holds:      holds,
@@ -170,7 +183,9 @@ func cleanupJobOf(id string) (cleanupJob, error) {
 
 // cleanupDrive is the queue, its two real cleaners, a worker, and the passing of time.
 type cleanupDrive struct {
-	mistake    string
+	mistake string
+	// The worker that has the Rust cleaner always finds a job. Otherwise it never does.
+	alwaysBusy bool
 	mostSweeps int
 	db         *gorm.DB
 	// Has the lock that a held sweep waits for.
@@ -204,7 +219,7 @@ type cleanupSide struct {
 	stopping bool
 	// The sweeps that were committed before this process started.
 	before int
-	// The metric when it was last read, and how often it has changed since the start.
+	// The metric when it was last read, or "0", and how often it has changed since the start.
 	said  string
 	swept int
 	// The sweeps whose answer was lost.
@@ -237,7 +252,7 @@ func (d *cleanupDrive) stop() error {
 		}
 
 		side.asked, side.stopping = false, false
-		side.before, side.said, side.swept, side.unheard = 0, "", 0, 0
+		side.before, side.said, side.swept, side.unheard = 0, "0", 0, 0
 	}
 
 	return d.worker.letGo()
@@ -259,6 +274,18 @@ func (d *cleanupDrive) reset() error {
 
 	if err := d.exec("UPDATE drive.cleaner SET mistake = ?", d.mistake); err != nil {
 		return err
+	}
+
+	if d.alwaysBusy {
+		// The worker gives it back each time. It is as old as a job that a wrong cleaner would delete.
+		if err := d.exec(
+			`INSERT INTO queue_jobs
+			 (id, fingerprint, queue, status, payload, run_after, ran_at, archival_duration, created_at)
+			 VALUES ('busy', 'busy', 'process_torrent_batch', 'retry', '{}', now() - interval '30 days',
+			   now() - interval '30 days', '1 hour', now() - interval '30 days')`,
+		); err != nil {
+			return err
+		}
 	}
 
 	// An hour ahead, so that a job can run now and has some time left.
@@ -426,7 +453,7 @@ func (d *cleanupDrive) start(side *cleanupSide) error {
 		return err
 	}
 
-	side.before, side.said, side.swept, side.unheard, side.stopping = committed, "", 0, 0, false
+	side.before, side.said, side.swept, side.unheard, side.stopping = committed, "0", 0, 0, false
 
 	if err := d.permit(side, false); err != nil {
 		return err
@@ -575,27 +602,19 @@ func (d *cleanupDrive) turnOff(side *cleanupSide) error {
 		return err
 	}
 
-	if at.sweeping || at.stuck {
-		if side.name == cleanupRust {
-			// It has to end its sweep first. If it does not, it is gone before long.
-			time.Sleep(100 * time.Millisecond)
-
-			return nil
-		}
-
-		if err := d.awaitNoWait(side); err != nil {
-			return err
-		}
-
-		if at.sweeping {
-			if err := d.lock("SELECT pg_advisory_unlock(hashtext($1))", side); err != nil {
-				return err
-			}
-		}
-	}
-
 	if err := side.ends(); err != nil {
 		return err
+	}
+
+	// PostgreSQL ends the statement too, though what that waits for is still there.
+	if err := d.awaitNoWait(side); err != nil {
+		return err
+	}
+
+	if at.sweeping {
+		if err := d.lock("SELECT pg_advisory_unlock(hashtext($1))", side); err != nil {
+			return err
+		}
 	}
 
 	return d.otherGoesOn(side)
@@ -615,7 +634,7 @@ func (d *cleanupDrive) kill(side *cleanupSide, commits bool) error {
 	}
 
 	committed, err := d.committed(side)
-	side.before, side.said, side.swept, side.unheard = committed, "", 0, 0
+	side.before, side.said, side.swept, side.unheard = committed, "0", 0, 0
 
 	if err != nil {
 		return err
@@ -692,8 +711,7 @@ func (d *cleanupDrive) at(side *cleanupSide) (cleanupAt, error) {
 	}
 
 	err := d.db.Raw(
-		`WITH cleaner AS (SELECT pid, backend_xid, wait_event_type, wait_event `+bothConnections+`
-		   AND state = 'active')
+		`WITH cleaner AS (SELECT DISTINCT pid, backend_xid, wait_event_type, wait_event `+openSweeps+`)
 		 SELECT EXISTS (SELECT FROM cleaner) AS open,
 		   EXISTS (SELECT FROM cleaner WHERE wait_event_type = 'Lock' AND wait_event = 'advisory') AS sweeping,
 		   EXISTS (SELECT FROM cleaner WHERE wait_event_type = 'Lock' AND wait_event <> 'advisory') AS stuck,
@@ -750,10 +768,10 @@ func (d *cleanupDrive) await(side *cleanupSide) error {
 	return fmt.Errorf("%s did not sweep", side.name)
 }
 
-// sweepIsOver asks first whether the sweep has begun, and then whether the cleaner is idle: the other
-// way round, all of it could happen in between.
+// sweepIsOver asks first whether the sweep has begun, and then whether it is still open: the other way
+// round, all of it could happen in between.
 func (d *cleanupDrive) sweepIsOver(side *cleanupSide) (bool, error) {
-	var begun, idle bool
+	var begun, over bool
 
 	if err := d.db.Raw(
 		"SELECT drive.begun(side) >= permitted FROM drive.cleaner WHERE side = ?", side.name,
@@ -761,9 +779,9 @@ func (d *cleanupDrive) sweepIsOver(side *cleanupSide) (bool, error) {
 		return false, err
 	}
 
-	err := d.db.Raw("SELECT count(*) = 0 "+bothConnections+" AND state <> 'idle'", side.name).Scan(&idle).Error
+	err := d.db.Raw("SELECT count(*) = 0 "+openSweeps, side.name).Scan(&over).Error
 
-	return idle, err
+	return over, err
 }
 
 // listen reads what a cleaner says after a sweep that has committed.
@@ -786,8 +804,7 @@ func (d *cleanupDrive) listen(side *cleanupSide) error {
 			return nil
 		}
 
-		// A cleaner without the metric will not have it soon.
-		if said == "" || committed-side.before-side.unheard == side.swept || time.Now().After(deadline) {
+		if committed-side.before-side.unheard == side.swept || time.Now().After(deadline) {
 			return nil
 		}
 	}
@@ -809,7 +826,7 @@ func (side *cleanupSide) says() (string, error) {
 		}
 	}
 
-	return "", nil
+	return "", fmt.Errorf("%s does not have %s", side.name, cleanupMetric)
 }
 
 // goesOn waits for the end of a sweep whose lock is free now. PostgreSQL says for a moment longer that it
@@ -964,8 +981,8 @@ func (d *cleanupDrive) rows() ([][2]any, error) {
 		`SELECT id, status, ran_at IS NOT NULL AS dated,
 		   xmax::text IN (SELECT backend_xid::text `+bothConnections+` AND backend_xid IS NOT NULL) AS locked,
 		   round(extract(epoch FROM `+cleanupRanAt+` + archival_duration - ?::timestamptz) * 1000000)::bigint AS left
-		 FROM queue_jobs ORDER BY id`,
-		cleanupWorker, d.now,
+		 FROM queue_jobs WHERE queue = ? ORDER BY id`,
+		cleanupWorker, d.now, driveQueue,
 	).Scan(&found).Error; err != nil {
 		return nil, err
 	}
@@ -1100,8 +1117,9 @@ type goCleaner struct {
 	t   *testing.T
 	dsn string
 
-	cancel context.CancelFunc
-	ended  chan struct{}
+	cancel   context.CancelFunc
+	ended    chan struct{}
+	registry *prometheus.Registry
 }
 
 func (c *goCleaner) start() error {
@@ -1109,10 +1127,14 @@ func (c *goCleaner) start() error {
 	ended := make(chan struct{})
 	c.cancel, c.ended = cancel, ended
 	srv := &server{
-		query:      openDriveQuery(c.t, c.dsn),
-		gcInterval: cleanupInterval,
-		logger:     zap.NewNop().Sugar(),
+		query:              openDriveQuery(c.t, c.dsn),
+		gcInterval:         cleanupInterval,
+		cleanupLastSuccess: newCleanupLastSuccess(),
+		logger:             zap.NewNop().Sugar(),
 	}
+
+	c.registry = prometheus.NewRegistry()
+	c.registry.MustRegister(srv.cleanupLastSuccess)
 
 	go func() {
 		defer close(ended)
@@ -1150,7 +1172,13 @@ func (c *goCleaner) running() bool {
 	}
 }
 
-func (*goCleaner) metrics() (string, error) { return "", nil }
+func (c *goCleaner) metrics() (string, error) {
+	answer := httptest.NewRecorder()
+	promhttp.HandlerFor(c.registry, promhttp.HandlerOpts{}).
+		ServeHTTP(answer, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+
+	return answer.Body.String(), nil
+}
 
 // rustCleaner is a process of its own: tests/cleanup_drive.rs in bitmagnet-queue.
 type rustCleaner struct {

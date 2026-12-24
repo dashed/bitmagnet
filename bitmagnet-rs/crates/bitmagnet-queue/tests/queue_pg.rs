@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bitmagnet_queue::worker::{work, Event, Flush, Pace, QueueWork, Stopped, WorkerCounts};
 use bitmagnet_queue::{
-    fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim,
+    fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim, Cleanup,
     ConsumeOutcome, DequeuedJob, JobVerdict, PreparedQueueJob, ProcessTorrentAdmission, ProtocolId,
     QueueJobOptions, QueueJobStatus, QueuePgError, QueueStore, PROCESS_TORRENT,
     PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
@@ -302,58 +302,6 @@ async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
 async fn queue_runtime_matches_go_contract() {
     let pool = connect().await;
     let store = QueueStore::new(pool.clone());
-
-    // Terminal-row cleanup uses Go's strict status, cutoff, and null
-    // semantics across the shared queue table.
-    reset(&pool).await;
-    let gc_cutoff = chrono::DateTime::parse_from_rfc3339("2026-08-12T07:15:00Z")
-        .expect("fixed cleanup cutoff")
-        .with_timezone(&Utc);
-    sqlx::query(
-        "INSERT INTO queue_jobs \
-         (id, fingerprint, queue, status, payload, run_after, ran_at, \
-          archival_duration, created_at, priority) VALUES \
-         ('gc-processed-expired', 'gc-fp-1', 'gc-a', 'processed', '{}', $1, $1 - interval '2 hours', interval '1 hour', $1, 0), \
-         ('gc-failed-expired', 'gc-fp-2', 'gc-b', 'failed', '{}', $1, $1 - interval '61 minutes', interval '1 hour', $1, 0), \
-         ('gc-processed-boundary', 'gc-fp-3', 'gc-a', 'processed', '{}', $1, $1 - interval '1 hour', interval '1 hour', $1, 0), \
-         ('gc-failed-future', 'gc-fp-4', 'gc-b', 'failed', '{}', $1, $1 - interval '59 minutes', interval '1 hour', $1, 0), \
-         ('gc-pending-expired', 'gc-fp-5', 'gc-a', 'pending', '{}', $1, $1 - interval '2 hours', interval '1 hour', $1, 0), \
-         ('gc-retry-expired', 'gc-fp-6', 'gc-b', 'retry', '{}', $1, $1 - interval '2 hours', interval '1 hour', $1, 0), \
-         ('gc-processed-null', 'gc-fp-7', 'gc-a', 'processed', '{}', $1, NULL, interval '1 hour', $1, 0)",
-    )
-    .bind(gc_cutoff)
-    .execute(&pool)
-    .await
-    .expect("seed terminal cleanup contract");
-    assert_eq!(
-        store
-            .delete_expired_terminal_jobs(gc_cutoff)
-            .await
-            .expect("delete expired terminal jobs"),
-        2
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, Vec<String>>(
-            "SELECT array_agg(id ORDER BY id) FROM queue_jobs WHERE queue LIKE 'gc-%'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("read retained cleanup rows"),
-        vec![
-            "gc-failed-future".to_owned(),
-            "gc-pending-expired".to_owned(),
-            "gc-processed-boundary".to_owned(),
-            "gc-processed-null".to_owned(),
-            "gc-retry-expired".to_owned(),
-        ]
-    );
-    assert_eq!(
-        store
-            .delete_expired_terminal_jobs(gc_cutoff)
-            .await
-            .expect("repeat terminal cleanup is empty"),
-        0
-    );
 
     // Batch-worker metric snapshots include only nonempty status groups for
     // their fixed queue. Other queues are invisible and zero-valued batch
@@ -2144,6 +2092,7 @@ enum Did {
     Claimed(String),
     Ended(String),
     Flushed(Flush),
+    CleansUp,
 }
 
 /// A queue whose handler is `handle`, and which writes down what the loop does.
@@ -2200,6 +2149,7 @@ where
                 )
                 | AdmittedConsumeOutcome::Abstained { job, .. },
             )) => self.note(Did::Ended(job.id.clone())),
+            Event::CleansUp => self.note(Did::CleansUp),
             _ => {}
         }
     }
@@ -2229,10 +2179,43 @@ where
     Fut: std::future::Future<Output = JobVerdict> + Send,
 {
     let registry = prometheus::Registry::new();
-    let counts = WorkerCounts::register(&registry, LOOP_QUEUE).unwrap();
+    run_loop_with(pool, queue, pace, &registry, None, stop).await
+}
+
+/// The same, for a worker that cleans up too.
+async fn run_cleaning_loop<H, Fut>(
+    pool: &PgPool,
+    queue: &Recorded<H>,
+    pace: &Pace,
+    stop: impl std::future::Future<Output = ()>,
+) -> String
+where
+    H: Fn(DequeuedJob) -> Fut + Sync,
+    Fut: std::future::Future<Output = JobVerdict> + Send,
+{
+    let registry = prometheus::Registry::new();
+    let cleanup = Cleanup::register(&registry).unwrap();
+    run_loop_with(pool, queue, pace, &registry, Some(&cleanup), stop)
+        .await
+        .1
+}
+
+async fn run_loop_with<H, Fut>(
+    pool: &PgPool,
+    queue: &Recorded<H>,
+    pace: &Pace,
+    registry: &prometheus::Registry,
+    cleanup: Option<&Cleanup>,
+    stop: impl std::future::Future<Output = ()>,
+) -> (Stopped<std::convert::Infallible>, String)
+where
+    H: Fn(DequeuedJob) -> Fut + Sync,
+    Fut: std::future::Future<Output = JobVerdict> + Send,
+{
+    let counts = WorkerCounts::register(registry, LOOP_QUEUE).unwrap();
     let stopped = tokio::time::timeout(
         Duration::from_secs(60),
-        work(pool, queue, pace, &counts, stop),
+        work(pool, queue, pace, &counts, cleanup, stop),
     )
     .await
     .expect("a stop ends the loop");
@@ -2462,4 +2445,208 @@ async fn a_flush_never_runs_beside_a_job() {
             .count(),
         1
     );
+}
+
+/// The clock stands still for both, as they are one transaction.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn only_a_finished_job_past_its_time_is_deleted() {
+    let pool = connect().await;
+    reset(&pool).await;
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, \
+           run_after, ran_at, archival_duration, created_at, priority) \
+         SELECT status || ' ' || age.name, status || ' ' || age.name, status, \
+           status::queue_job_status, '{}', now() - interval '3 hours', \
+           now() - interval '1 hour' - age.more::interval, '1 hour', \
+           now() - interval '2 hours', 0 \
+         FROM unnest(ARRAY['pending', 'retry', 'processed', 'failed']) AS status, \
+           (VALUES ('early', '-1 microsecond'), ('due', '0'), ('overdue', '1 microsecond'), \
+             ('undated', NULL)) AS age (name, more)",
+    )
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    let batch = sqlx::query("SELECT * FROM public.queue_delete_overdue_jobs()")
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(batch.get::<i64, _>("deleted"), 4);
+    assert!(!batch.get::<bool, _>("more"));
+    // Without a ran_at they count from when they were created here, two hours ago.
+    assert_eq!(batch.get::<f64, _>("oldest_overdue_seconds"), 3600.0);
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM queue_jobs WHERE status IN ('processed', 'failed') ORDER BY id",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .unwrap();
+    assert_eq!(
+        left,
+        [
+            "failed due",
+            "failed early",
+            "processed due",
+            "processed early"
+        ]
+    );
+    let waiting: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM queue_jobs WHERE status IN ('pending', 'retry')")
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+    assert_eq!(waiting, 8);
+}
+
+async fn seed_overdue_jobs(pool: &PgPool, count: i32) {
+    sqlx::query(
+        "INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, \
+           run_after, ran_at, archival_duration, created_at, priority) \
+         SELECT 'overdue-' || n, 'overdue-' || n, 'another queue', 'processed', '{}', \
+           now(), now() - interval '2 hours', '1 hour', now(), 0 \
+         FROM generate_series(1, $1) AS n",
+    )
+    .bind(count)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn overdue_jobs(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM queue_jobs WHERE id LIKE 'overdue-%'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn metric(metrics: &str, name: &str) -> f64 {
+    let line = metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("{name} in {metrics}"));
+    line.parse().unwrap()
+}
+
+/// A backlog of several batches does not keep the jobs waiting, nor the jobs it.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_cleanup_takes_turns_with_the_jobs() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["first", "second"]).await;
+    seed_overdue_jobs(&pool, 2_500).await;
+    let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+    let metrics = run_cleaning_loop(&pool, &queue, &LOOP_PACE, async {
+        while overdue_jobs(&pool).await > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Another batch, if there were one, would come at once.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await;
+    assert_eq!(
+        queue.did(),
+        [
+            Did::CleansUp,
+            claimed("first"),
+            ended("first"),
+            Did::CleansUp,
+            claimed("second"),
+            ended("second"),
+            Did::CleansUp,
+            Did::Flushed(Flush::Last)
+        ]
+    );
+    let metric = |name| metric(&metrics, name);
+    assert_eq!(
+        metric("bitmagnet_queue_cleanup_deleted_jobs_total"),
+        2_500.0
+    );
+    let oldest = metric("bitmagnet_queue_cleanup_oldest_overdue_seconds");
+    assert!((3600.0..3700.0).contains(&oldest), "{oldest}");
+    assert!(metric("bitmagnet_queue_cleanup_last_success_timestamp_seconds") > 1.7e9);
+}
+
+/// A sweep without a job to delete has succeeded, and one that has not been
+/// done has not.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn nothing_to_delete_does_not_look_like_no_cleanup() {
+    let pool = connect().await;
+    reset(&pool).await;
+    let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+    let success = "bitmagnet_queue_cleanup_last_success_timestamp_seconds";
+    let failures = |metrics: &str| {
+        ["rolled_back", "timed_out", "unknown"].map(|outcome| {
+            let name = format!("bitmagnet_queue_cleanup_failures_total{{outcome=\"{outcome}\"}}");
+            metric(metrics, &name)
+        })
+    };
+
+    let soon = tokio::time::sleep(Duration::from_millis(500));
+    let metrics = run_cleaning_loop(&pool, &queue, &LOOP_PACE, soon).await;
+    assert!(metric(&metrics, success) > 1.7e9);
+    assert_eq!(failures(&metrics), [0.0, 0.0, 0.0]);
+
+    // The table is locked for longer than a sweep may take. The next one is due
+    // only after the pause, and the worker goes on with its jobs.
+    seed_loop_jobs(&pool, &["first"]).await;
+    seed_overdue_jobs(&pool, 1).await;
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE queue_jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+    let pace = Pace {
+        stop_grace: Duration::from_secs(1),
+        ..LOOP_PACE
+    };
+    let metrics = run_cleaning_loop(&pool, &queue, &pace, async {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        lock.rollback().await.unwrap();
+        while job_row(&pool, "first").await.0 != "processed" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(metric(&metrics, success), 0.0);
+    assert_eq!(failures(&metrics), [0.0, 1.0, 0.0]);
+    assert_eq!(overdue_jobs(&pool).await, 1);
+    assert_eq!(
+        queue.did(),
+        [
+            Did::CleansUp,
+            claimed("first"),
+            ended("first"),
+            Did::Flushed(Flush::Last)
+        ]
+    );
+
+    // An administrator cancels one that still had time.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE queue_jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+    let metrics = run_cleaning_loop(&pool, &queue, &LOOP_PACE, async {
+        let cancel = "SELECT count(*) FROM (SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+                      WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                        AND query LIKE '%queue_delete_overdue_jobs()') AS canceled";
+        while sqlx::query_scalar::<_, i64>(cancel)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        lock.rollback().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await;
+    assert_eq!(metric(&metrics, success), 0.0);
+    assert_eq!(failures(&metrics), [1.0, 0.0, 0.0]);
+    assert_eq!(overdue_jobs(&pool).await, 1);
 }

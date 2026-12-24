@@ -42,6 +42,8 @@ BEGIN
     RAISE EXCEPTION 'the driver has not asked % for a sweep', cleaner.side;
   END IF;
   PERFORM nextval(format('drive.%I', 'begun_' || cleaner.side)::regclass);
+  -- PostgreSQL frees this once the sweep's transaction is over and its result is there to see.
+  PERFORM pg_advisory_xact_lock_shared(1, hashtext(cleaner.side));
   RETURN NULL;
 END $$;
 
@@ -77,22 +79,27 @@ CREATE TRIGGER drive_end AFTER DELETE ON public.queue_jobs
 CREATE TRIGGER drive_row BEFORE DELETE ON public.queue_jobs
   FOR EACH ROW EXECUTE FUNCTION drive.delete_row();
 
--- The clock. A cleaner that asks whether something is before now gets the answer for the time that
--- the driver has set. It has to ask for now, give or take a minute.
-CREATE FUNCTION drive.is_before(what timestamptz, cutoff timestamptz) RETURNS boolean
-LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+-- The clock. A cleaner that asks for the time gets the one that the driver has set.
+CREATE FUNCTION drive.now() RETURNS timestamptz LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   cleaner drive.cleaner := drive.cleaner();
 BEGIN
-  IF cleaner.side IS NULL THEN
-    RETURN what < cutoff;
-  END IF;
-  IF cutoff NOT BETWEEN clock_timestamp() - interval '1 minute' AND clock_timestamp() + interval '1 minute' THEN
-    RAISE EXCEPTION 'the cutoff % is not now', cutoff;
-  END IF;
-  IF cleaner.mistake = 'deletes-at-the-cutoff' THEN
-    RETURN what <= cleaner.now;
-  END IF;
-  RETURN what < cleaner.now;
+  RETURN CASE
+    WHEN cleaner.side IS NULL THEN now()
+    WHEN cleaner.mistake = 'deletes-at-the-cutoff' THEN cleaner.now + interval '1 microsecond'
+    ELSE cleaner.now
+  END;
 END $$;
-CREATE OPERATOR drive.< (LEFTARG = timestamptz, RIGHTARG = timestamptz, FUNCTION = drive.is_before);
+
+-- Go's statement finds it by the search path. Rust's function names PostgreSQL's own, so this one word
+-- of it is changed. The rest of it, its owner and its grants stay.
+DO $$
+DECLARE
+  sweep text := pg_get_functiondef('public.queue_delete_overdue_jobs()'::regprocedure);
+BEGIN
+  IF strpos(sweep, 'pg_catalog.now()') = 0 THEN
+    RAISE EXCEPTION 'queue_delete_overdue_jobs() does not ask for the time';
+  END IF;
+  EXECUTE replace(sweep, 'pg_catalog.now()', 'drive.now()');
+END $$;

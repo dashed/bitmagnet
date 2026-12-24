@@ -56,7 +56,7 @@ model queue_cleanup::bug_deletes_nothing                                  step_p
 model queue_cleanup::bug_deletes_at_the_cutoff                            step_property State::only_overdue_jobs_go
 model queue_cleanup::bug_says_so_before_it_commits                        step_property State::it_says_what_it_did
 model queue_cleanup::bug_a_switch_leaves_nobody                           invariant State::someone_is_in_charge
-model queue_cleanup::driven_before                                        ok
+model queue_cleanup::driven                                               ok
 
 model cleanup_owner::owner                                                ok in only 63 states
 model cleanup_owner::bug_sweeps_only_after_a_job                          property Owner::every_due_batch_goes
@@ -261,7 +261,8 @@ driver queue_worker::process_torrent_worker_with_stops              ok in 4 runs
 driver queue_worker::known_bug_process_torrent_claims_after_a_stop  invariant(State::takes_nothing_after_a_stop)
 driver queue_worker::bug_process_torrent_refuses_everything         refused_enabled
 
-driver queue_cleanup::before                                      ok in 60 runs
+driver queue_cleanup::cleaners                                    ok in 40 runs
+driver queue_cleanup::cleaners_beside_jobs                        ok in 40 runs
 driver queue_cleanup::bug_real_cleaners_ignore_the_status         diverges
 driver queue_cleanup::bug_real_cleaners_delete_nothing            diverges
 driver queue_cleanup::bug_real_cleaners_delete_at_the_cutoff      diverges

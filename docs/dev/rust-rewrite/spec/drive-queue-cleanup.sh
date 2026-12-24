@@ -3,10 +3,11 @@
 # one PostgreSQL database. POSTGRES_DSN names a PostgreSQL server. The driver uses a database of its
 # own there.
 #
-#   drive-queue-cleanup.sh sweeps=N [MISTAKE]
+#   drive-queue-cleanup.sh sweeps=N jobs=none|always [MISTAKE]
 #
-# N is the model's MOST_SWEEPS. MISTAKE breaks the sweeps of both in the database, or never starts the
-# Rust cleaner: deletes-nothing, ignores-the-status, deletes-at-the-cutoff or nobody-runs-rust.
+# N is the model's MOST_SWEEPS. `jobs` is what the worker with the Rust cleaner finds. MISTAKE breaks
+# the sweeps of both in the database, or never starts the Rust cleaner: deletes-nothing,
+# ignores-the-status, deletes-at-the-cutoff or nobody-runs-rust.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../.."

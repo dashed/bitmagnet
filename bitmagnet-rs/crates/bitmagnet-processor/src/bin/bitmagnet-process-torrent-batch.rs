@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bitmagnet_queue::worker::{work, Pace, QueueWork, WorkerCounts};
-use bitmagnet_queue::{Claim, DequeuedJob, JobVerdict, QueueStore, PROCESS_TORRENT_BATCH};
+use bitmagnet_queue::{Claim, Cleanup, DequeuedJob, JobVerdict, QueueStore, PROCESS_TORRENT_BATCH};
 use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
 
@@ -31,6 +31,11 @@ struct Args {
     /// `terminationGracePeriodSeconds`.
     #[arg(long, default_value_t = 20)]
     shutdown_grace_seconds: u64,
+    /// Also delete the finished jobs of all queues once they have been kept for
+    /// long enough, as Go's queue server does. The role needs `EXECUTE` on
+    /// `queue_delete_overdue_jobs()`.
+    #[arg(long, env = "BITMAGNET_QUEUE_CLEANUP")]
+    cleanup: bool,
 }
 
 /// The `process_torrent_batch` queue: every due job of it, one after the other.
@@ -89,6 +94,11 @@ async fn main() -> Result<()> {
     let counts =
         WorkerCounts::register(bitmagnet_common::metrics::registry(), PROCESS_TORRENT_BATCH)
             .context("registering batch worker metrics")?;
+    let cleanup = args
+        .cleanup
+        .then(|| Cleanup::register(bitmagnet_common::metrics::registry()))
+        .transpose()
+        .context("registering cleanup metrics")?;
     let _metrics_server =
         bitmagnet_common::metrics::maybe_spawn_metrics_server_with_async_gatherer(move || {
             let store = metrics_store.clone();
@@ -113,6 +123,7 @@ async fn main() -> Result<()> {
         check_interval_seconds = args.check_interval_seconds,
         job_timeout_seconds = args.job_timeout_seconds,
         shutdown_grace_seconds = args.shutdown_grace_seconds,
+        cleanup = args.cleanup,
         "starting standalone Rust batch worker"
     );
     work(
@@ -120,6 +131,7 @@ async fn main() -> Result<()> {
         &Batch { store },
         &pace,
         &counts,
+        cleanup.as_ref(),
         bitmagnet_common::serve::shutdown_signal(),
     )
     .await
@@ -159,6 +171,7 @@ mod tests {
             check_interval_seconds: 30,
             job_timeout_seconds: 600,
             shutdown_grace_seconds: 20,
+            cleanup: false,
         }
     }
 

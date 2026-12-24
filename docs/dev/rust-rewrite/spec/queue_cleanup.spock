@@ -1,9 +1,10 @@
 // Which finished jobs a cleaner deletes from queue_jobs, and who does it while that moves from Go to
 // Rust.
 //
-// Code: runGarbageCollection (internal/queue/server/server.go) and gc_pg.rs (bitmagnet-queue). Go's
-// cleaner runs as long as its queue server does, whatever queues that has. `cleanup` is what both
-// have to do. The `before_` models are how the two differed from that before #33.
+// Code: runGarbageCollection (internal/queue/server/server.go) and, for Rust, cleanup.rs
+// (bitmagnet-queue) with queue_delete_overdue_jobs() (migration 00038). Go's cleaner runs as long as
+// its queue server does, whatever queues that has. `cleanup` is what both do. The `before_` models are
+// how the two differed from that before #33.
 //
 // When the program that owns the cleanup gets to a sweep is in cleanup_owner.spock.
 //
@@ -693,63 +694,57 @@ model bug_a_switch_leaves_nobody {
 
 // ---- The real cleaners
 
-// What the driver takes the real cleaners through, as they were before #33. Rust's loop runs in a
-// process of its own here, as no program has it.
-model driven_before {
+// What the driver takes the real cleaners through: Go's, and Rust's as a step of the worker loop. A
+// batch of theirs has room for more jobs than there are here.
+model driven {
     ..cleanup;
-    const COPIES = 2;
-    const SWITCHES = 4;
-    const KILLS = 1;
-    const ERRORS = 1;
-    const MOST_SWEEPS = 2;
     const FITS = 100;
-    const TAKES_SEVERAL = false;
-    const SKIPS_LOCKED = false;
-    const STOPS_AT_ONCE = false;
-    const DATES_THE_UNDATED = false;
-    const SAYS_SO = false;
-    const WAITS_FOR_THE_OTHER = false;
-    invariants = [State::someone_is_in_charge];
-    step_properties = [State::only_overdue_jobs_go];
 }
 
-test before {
-    model = driven_before;
+// Once with a worker that never has a job ..
+test cleaners {
+    model = driven;
     mode = drive;
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-queue-cleanup.sh";
-    args = ["sweeps=2"];
-    seeds = 60;
+    args = ["sweeps=2", "jobs=none"];
+    seeds = 40;
     steps = 40;
     strategy = random;
     // What a sweep that waits has found is its own, so the driver leaves out `wanted`.
     coverage = partial;
 }
 
+// .. and once with one that always has a job.
+test cleaners_beside_jobs {
+    ..cleaners;
+    args = ["sweeps=2", "jobs=always"];
+}
+
 // Broken on purpose, in both cleaners, so the test must fail. One that ignores the status:
 test bug_real_cleaners_ignore_the_status {
-    ..before;
-    args = ["sweeps=2", "ignores-the-status"];
+    ..cleaners;
+    args = ["sweeps=2", "jobs=none", "ignores-the-status"];
     expect = diverges;
 }
 
 // .. one that never deletes anything:
 test bug_real_cleaners_delete_nothing {
-    ..before;
-    args = ["sweeps=2", "deletes-nothing"];
+    ..cleaners;
+    args = ["sweeps=2", "jobs=none", "deletes-nothing"];
     expect = diverges;
 }
 
 // .. one that deletes a job at the moment it is due, and not after:
 test bug_real_cleaners_delete_at_the_cutoff {
-    ..before;
-    args = ["sweeps=2", "deletes-at-the-cutoff"];
+    ..cleaners;
+    args = ["sweeps=2", "jobs=none", "deletes-at-the-cutoff"];
     expect = diverges;
 }
 
 // .. and a switch to a Rust cleaner that never starts:
 test bug_nobody_runs_the_rust_cleaner {
-    ..before;
-    args = ["sweeps=2", "nobody-runs-rust"];
+    ..cleaners;
+    args = ["sweeps=2", "jobs=none", "nobody-runs-rust"];
     expect = diverges;
 }
