@@ -15,7 +15,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | Spec | Question | Answer in the model |
 | --- | --- | --- |
 | `queue_ownership.spock` | Does some consumer settle every kind of job through the rollout and back, in any order the guards allow? | Yes, once a rejected TMDB key is replaced |
-| `sole_settlement.spock` | Can carving, splitting, a retry or a crash lose a torrent, fail a good one, skip a deletion or delete a torrent that changed? | No, with 3 torrents, up to 2 crashes and 1 change |
+| `sole_settlement.spock` | Can splitting, a retry or a crash lose a torrent, fail a good one, fail one twice, skip a deletion or delete a torrent that changed? | No, with 3 torrents, up to 2 crashes and 1 change |
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? And with both in Rust? | **No,** as long as Go runs. With both in Rust, yes. See [below](#two-jobs-for-one-torrent) |
@@ -107,7 +107,9 @@ What this does not show:
 - **A standby that ignores the lag, or a claim that ignores row locks:** Go takes jobs the worker
   should have, or is working on.
 - **Either side claiming a row the other has locked:** both work on the job, and it settles twice.
-- **Publishing the retry job after the settle:** a crash between the two loses the carved torrents.
+- **Publishing the retry job after the settle:** a crash between the two loses the torrents that failed.
+- **Publishing it before the write, as in Go:** if the settle fails, the job runs again beside the new
+  one, and a torrent can end in two failed jobs.
 - **A sole worker while Go still runs:** it fails jobs that Go could do.
 - **A deletion that needs a classified neighbour, as in Go:** a job that only deletes ends as
   processed with nothing done. Beside a torrent that fails, the deletion fails too.
@@ -603,25 +605,23 @@ two refused jobs and a list of one.
 
 ## A commit whose reply is lost
 
-A `process_torrent` job in the Rust worker has up to four commits, each on its own. If the
+A `process_torrent` job in the Rust worker has up to three commits, each on its own. If the
 connection breaks at one of them, the worker can't know whether PostgreSQL committed. It treats
 both cases as a failure, so the job runs again, or its claim ends as PostgreSQL left it. Each commit
 can be repeated, so every torrent of the job is still written, deleted or named by a job:
 
 | Commit | If it failed | If it succeeded and the reply was lost |
 | --- | --- | --- |
-| Publish the retry job for missing torrents | The job runs again and publishes it | The job runs again, and its insert skips the retry job if that is still active |
 | Write the filter of blocked torrents, which also deletes them | The job runs again. The hashes stay in memory for the next flush | The same, but the torrents are gone |
 | Persist the other torrents | The job runs again and writes them | The job runs again and writes the same |
-| Settle the job | The claim rolls back, and the job runs again | The job has settled |
+| Settle the job, and queue one for missing torrents | The claim rolls back, and the job runs again | The job has settled, and the new one is there |
 
 What can be left over:
 
 - **A failed job for a deleted torrent.** A job that runs again after it deleted a torrent finds it
-  missing, and publishes a retry job for it, which fails after its three runs. If the job has nothing
+  missing, and queues a job for it, which fails after its three runs. If the job has nothing
   else to write, it fails itself. `known_limit_a_deleted_torrent_fails` is this case. Go deletes before
   it settles too.
-- **A second retry job.** If the first one has ended when the job runs again, another is published.
 - **Used-up runs.** A fault before the settle costs the job one of its three runs. After three, a good
   job is `failed`. Its row names the torrents until the queue deletes it, after 7 days.
 - **A blocked hash for a torrent that is there.** After the filter's lost reply the worker still has
@@ -879,15 +879,15 @@ rematch, turn each classifier flag on or off, name torrents that are gone or nam
 have an importer's priority. TMDB can fail or send a bad date. In 40% of the jobs the worker runs
 with `--sole`.
 
-Go has no answer for a job that the worker leaves alone, splits or carves up. There the contract
+Go has no answer for a job that the worker leaves alone or splits. There the contract
 says what must happen, and the test works it out from the request, before the worker runs:
 
 - **Left to Go:** the job's row and every other table are as they were.
-- **Split:** the job is processed, and there is one new job for each torrent, with exactly the
-  request's mode and flags. A child that was queued already is not queued twice. Then the worker runs
-  the new jobs, and the result must be what Go commits for them one by one.
-- **Refused in part:** the rest of the job is as Go leaves it without those torrents, and a retry job
-  names exactly them.
+- **Split:** the job is processed, and there is one new job for each torrent. If the worker refuses
+  some of them by themselves, there is one for these and one for the others. The new jobs have exactly
+  the request's mode, flags and priority. One that was queued already is not queued twice. Then the
+  worker runs the new jobs, and the result must be what Go commits for the torrents that are not
+  refused.
 - **Failed for good:** only where each torrent is refused by itself.
 
 The rows are read on a new connection, not taken from the worker's answer. A tenth of the jobs
