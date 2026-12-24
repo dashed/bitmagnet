@@ -1319,7 +1319,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           go test -tags integration -count=1 ./internal/torznab \
-            -run '^(TestFeedShowsEveryTorrentOnce|TestTorznabSearchGoldens)$'
+            -run '^(TestFeedShowsEveryTorrentOnce|TestCategoriesOfAFeed|TestTorznabSearchGoldens)$'
       # Run last: the Go oracle deliberately recreates and leaves the disposable
       # schema for the Rust real-router process.
       - name: Run Torznab real-router PostgreSQL parity
@@ -1339,6 +1339,7 @@ jobs:
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-torznab --test parity_pg -- \
             --ignored --exact real_pg_router_matches_go_goldens_without_mutation \
+            a_torrent_is_in_one_of_the_categories_that_are_asked_for \
             --test-threads=1
       # A step above can pass although a model, a driver or a generated campaign is gone from it.
       - name: Compare what ran with campaigns.txt
