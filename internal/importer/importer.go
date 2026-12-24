@@ -4,14 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"math/rand/v2"
 	"sync"
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+	"github.com/bitmagnet-io/bitmagnet/internal/database/persist"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/queue"
+	"go.uber.org/zap"
 	"gorm.io/gorm/clause"
 )
 
@@ -46,6 +48,7 @@ type Info struct {
 }
 
 type importer struct {
+	logger      *zap.SugaredLogger
 	dao         *dao.Query
 	bufferSize  uint
 	maxWaitTime time.Duration
@@ -114,7 +117,8 @@ func (e ImportItemsError) Error() string {
 }
 
 // Whoever holds the mutex takes items in, saves a group or closes the import, and waits for
-// nothing but the database until it lets go. docs/dev/rust-rewrite/spec/import_close has the model.
+// nothing but the database, and before another attempt, until it lets go.
+// docs/dev/rust-rewrite/spec/import_close has the model.
 type activeImport struct {
 	importer
 	mutex   *sync.RWMutex
@@ -188,12 +192,6 @@ func (i *activeImport) persistItems(items ...Item) error {
 		infoHashes = append(infoHashes, item.InfoHash)
 	}
 
-	// An active job with the same payload refuses this one, which fails the group. A stream may be
-	// sent again while its jobs wait, so the same torrents don't come in the same order.
-	rand.Shuffle(len(infoHashes), func(a, b int) {
-		infoHashes[a], infoHashes[b] = infoHashes[b], infoHashes[a]
-	})
-
 	job, jobErr := processor.NewQueueJob(processor.MessageParams{
 		InfoHashes: infoHashes,
 	}, model.QueueJobPriority(20))
@@ -201,7 +199,7 @@ func (i *activeImport) persistItems(items ...Item) error {
 		return jobErr
 	}
 
-	return i.dao.Transaction(func(tx *dao.Query) error {
+	return persist.Transaction(i.ctx, i.logger, i.dao, func(tx *dao.Query) error {
 		if createSourcesErr := tx.TorrentSource.WithContext(i.ctx).Clauses(clause.OnConflict{
 			DoNothing: true,
 		}).CreateInBatches(sources, 100); createSourcesErr != nil {
@@ -228,7 +226,8 @@ func (i *activeImport) persistItems(items ...Item) error {
 			return createTorrentsTorrentSourcesErr
 		}
 
-		return tx.QueueJob.Create(&job)
+		// A stream may be sent again, perhaps with better hints, while its first jobs wait or run.
+		return queue.EnsureJobsAfterCommit(i.ctx, tx, job)
 	})
 }
 

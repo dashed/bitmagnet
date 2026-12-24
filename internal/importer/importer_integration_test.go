@@ -29,6 +29,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -66,13 +67,25 @@ func newFixture(t *testing.T, bufferSize uint, maxWaitTime time.Duration) fixtur
 		CREATE TRIGGER refuse BEFORE INSERT ON torrents FOR EACH ROW
 			WHEN (NEW.name = '` + badTorrent + `') EXECUTE FUNCTION refuse();
 		CREATE CONSTRAINT TRIGGER refuse_commit AFTER INSERT ON torrents DEFERRABLE INITIALLY DEFERRED
-			FOR EACH ROW WHEN (NEW.name = '` + badAtCommit + `') EXECUTE FUNCTION refuse()`)
+			FOR EACH ROW WHEN (NEW.name = '` + badAtCommit + `') EXECUTE FUNCTION refuse();
+		CREATE TABLE saved (n integer);
+		CREATE FUNCTION note_saved() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+			INSERT INTO saved VALUES (get_byte(NEW.info_hash, 18) * 256 + get_byte(NEW.info_hash, 19));
+			RETURN NULL;
+		END $$;
+		CREATE TRIGGER note_saved AFTER INSERT OR UPDATE ON torrents_torrent_sources
+			FOR EACH ROW EXECUTE FUNCTION note_saved()`)
 	require.NoError(t, err)
 
 	return fixture{
-		importer: importer{dao: dao.Use(db), bufferSize: bufferSize, maxWaitTime: maxWaitTime},
-		reader:   reader,
-		url:      url,
+		importer: importer{
+			logger:      zap.NewNop().Sugar(),
+			dao:         dao.Use(db),
+			bufferSize:  bufferSize,
+			maxWaitTime: maxWaitTime,
+		},
+		reader: reader,
+		url:    url,
 	}
 }
 
@@ -116,7 +129,24 @@ func (f fixture) links(t *testing.T) []string {
 		FROM torrents_torrent_sources JOIN torrents USING (info_hash) ORDER BY 1`)
 }
 
-// groups lists the torrents of each job, in the order of the jobs. A job names them in any order.
+// saved has the number of an item for each time that it was saved.
+func (f fixture) saved(t *testing.T) []int {
+	t.Helper()
+
+	rows := f.strings(t, "SELECT n FROM saved")
+	result := make([]int, 0, len(rows))
+
+	for _, s := range rows {
+		n, err := strconv.Atoi(s)
+		require.NoError(t, err)
+
+		result = append(result, n)
+	}
+
+	return result
+}
+
+// groups lists the torrents of each job, in the order of the jobs.
 func (f fixture) groups(t *testing.T) [][]int {
 	t.Helper()
 
@@ -423,23 +453,11 @@ func TestARolledBackSourceIsCreatedAgain(t *testing.T) {
 		first Item
 		err   string
 	}{
-		"after an error":              {first: bad, err: badTorrent},
-		"after an error in a commit":  {first: late, err: badAtCommit},
-		"after an active job's clash": {first: testItem(1, "new"), err: "queue_jobs_fingerprint_idx"},
+		"after an error":             {first: bad, err: badTorrent},
+		"after an error in a commit": {first: late, err: badAtCommit},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, 1, never)
-			links, groups := []string{"new:2", "new:3"}, [][]int{{2}, {3}}
-
-			if test.first.Name == testItem(1, "").Name {
-				// The torrent's job from an earlier import still waits.
-				earlier := f.importer.New(context.Background(), Info{ID: "earlier"})
-				require.NoError(t, earlier.Import(testItem(1, "old")))
-				require.NoError(t, earlier.Close())
-
-				links, groups = append(links, "old:1"), [][]int{{1}, {2}, {3}}
-			}
-
 			ai := f.importer.New(context.Background(), Info{ID: "import"})
 			require.NoError(t, ai.Import(test.first))
 			eventually(t, "the first group fails", func() bool { return ai.Err() != nil })
@@ -449,11 +467,73 @@ func TestARolledBackSourceIsCreatedAgain(t *testing.T) {
 			require.NoError(t, ai.Import(testItem(3, "new")))
 
 			failed := importErrors(t, ai.Close())
-			require.Equal(t, links, f.links(t))
-			require.Equal(t, groups, f.groups(t))
+			require.Equal(t, []string{"new:2", "new:3"}, f.links(t))
+			require.Equal(t, [][]int{{2}, {3}}, f.groups(t))
 			require.Len(t, failed, 1)
 			require.ErrorContains(t, failed[0], test.err)
 			require.Equal(t, []Item{test.first}, failed[0].Items)
+		})
+	}
+}
+
+// Two transactions that make sure of the same jobs can deadlock, and PostgreSQL ends one of them. The
+// other goes on, so the same group succeeds the next time.
+func TestADeadlockIsNoLostGroup(t *testing.T) {
+	f := newFixture(t, 2, never)
+	// A rollback does not take back what a sequence has counted.
+	_, err := f.reader.Exec(`
+		CREATE SEQUENCE attempts;
+		CREATE FUNCTION deadlock_once() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF nextval('public.attempts') = 1 THEN
+				RAISE deadlock_detected;
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER deadlock_once BEFORE INSERT ON queue_jobs FOR EACH ROW EXECUTE FUNCTION deadlock_once()`)
+	require.NoError(t, err)
+
+	ai := f.importer.New(context.Background(), Info{ID: "import"})
+	require.NoError(t, ai.Import(testItem(1, "s"), testItem(2, "s")))
+	require.NoError(t, ai.Close())
+	require.Equal(t, []string{"s:1", "s:2"}, f.links(t))
+	require.Equal(t, [][]int{{1, 2}}, f.groups(t))
+	require.Equal(t, []string{"2"}, f.strings(t, "SELECT last_value FROM attempts"))
+}
+
+// The same torrents come again while their job is active. If it waits, it reads what the second
+// import has written. If it runs, it may have read the torrents before.
+func TestAGroupThatMeetsAnActiveJob(t *testing.T) {
+	for name, test := range map[string]struct {
+		runs   bool
+		groups [][]int
+	}{
+		"that waits": {groups: [][]int{{1, 2}}},
+		"that runs":  {runs: true, groups: [][]int{{1, 2}, {1, 2}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, 2, never)
+			send := func(source string) {
+				ai := f.importer.New(context.Background(), Info{ID: source})
+				require.NoError(t, ai.Import(testItem(1, source), testItem(2, source)))
+				require.NoError(t, ai.Close())
+			}
+
+			send("old")
+
+			if test.runs {
+				claim, err := f.reader.Begin()
+				require.NoError(t, err)
+
+				defer func() { _ = claim.Rollback() }()
+
+				_, err = claim.Exec("SELECT FROM queue_jobs FOR UPDATE")
+				require.NoError(t, err)
+			}
+
+			finishes(t, "the second import", func() { send("new") })
+			require.Equal(t, []string{"new:1", "new:2", "old:1", "old:2"}, f.links(t))
+			require.Equal(t, test.groups, f.groups(t))
 		})
 	}
 }
@@ -476,7 +556,7 @@ func TestGeneratedImports(t *testing.T) {
 
 	if count >= 150 {
 		for _, situation := range []string{
-			"full group", "partly filled group", "fault", "cancelled group", "clash", "repeated item",
+			"full group", "partly filled group", "fault", "cancelled group", "shared job", "repeated item",
 			"refused call", "clean answer", "saved after a rollback of its source",
 		} {
 			require.NotZero(t, seen[situation], "no stream had a %s", situation)
@@ -572,7 +652,7 @@ func newSchedule(seed uint64) schedule {
 func (s schedule) run(t *testing.T, f fixture, seen map[string]int) {
 	t.Helper()
 
-	_, err := f.reader.Exec("TRUNCATE torrents, torrent_sources, queue_jobs CASCADE")
+	_, err := f.reader.Exec("TRUNCATE torrents, torrent_sources, queue_jobs, saved CASCADE")
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -644,9 +724,9 @@ func (s schedule) run(t *testing.T, f fixture, seen map[string]int) {
 
 	finishes(t, "the last Close", func() { err = ai.Close() })
 
-	groups, links, failed := f.groups(t), f.links(t), importErrors(t, err)
+	groups, links, saved, failed := f.groups(t), f.links(t), f.saved(t), importErrors(t, err)
 
-	s.check(t, seen, accepted, groups, links, failed, s.cancelAfter != never)
+	s.check(t, seen, accepted, groups, links, saved, failed, s.cancelAfter != never)
 
 	if refused > 0 {
 		seen["refused call"]++
@@ -658,6 +738,7 @@ func (s schedule) run(t *testing.T, f fixture, seen map[string]int) {
 
 	time.Sleep(min(2*s.maxWaitTime, 10*time.Millisecond))
 	require.Equal(t, groups, f.groups(t), "a group was saved after Close")
+	require.Len(t, f.saved(t), len(saved), "a group was saved after Close")
 }
 
 // check wants one outcome for each accepted item, and a reason for each group that failed.
@@ -667,14 +748,25 @@ func (s schedule) check(
 	accepted []int,
 	groups [][]int,
 	links []string,
+	saved []int,
 	failed ImportErrors,
 	cancelled bool,
 ) {
 	t.Helper()
 
-	outcomes, wantLinks := slices.Concat(groups...), map[string]struct{}{}
-	for _, n := range outcomes {
+	named := slices.Concat(groups...)
+	// Nil if nothing was saved, like the accepted items if there are none.
+	outcomes, wantLinks := append([]int(nil), saved...), map[string]struct{}{}
+
+	for _, n := range saved {
 		wantLinks[fmt.Sprintf("source %d:%d", n%3, n)] = struct{}{}
+
+		require.Contains(t, named, n, "no job names a saved torrent")
+	}
+
+	// A group with the torrents of one before it needs no job of its own.
+	if len(named) < len(saved) {
+		seen["shared job"]++
 	}
 
 	for _, group := range groups {
@@ -709,14 +801,8 @@ func (s schedule) check(
 			numbers = append(numbers, n)
 		}
 
-		slices.Sort(numbers)
-
-		sameGroup := func(group []int) bool { return slices.Equal(group, numbers) }
-
 		switch {
 		case reason != "":
-		case slices.ContainsFunc(groups, sameGroup) && strings.Contains(e.Error(), "queue_jobs_fingerprint_idx"):
-			reason = "clash"
 		case cancelled && isCancel(e.Err):
 			reason = "cancelled group"
 		default:

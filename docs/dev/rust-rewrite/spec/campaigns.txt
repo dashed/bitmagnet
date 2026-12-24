@@ -473,13 +473,15 @@ test importer.test::TestCloseSavesWhatImportTook                                
 test importer.test::TestCancelWhileASenderWaits                                       ok
 test importer.test::TestCancelWhileAQueryIsSent                                       ok
 test importer.test::TestARolledBackSourceIsCreatedAgain                               ok
+test importer.test::TestADeadlockIsNoLostGroup                                        ok
+test importer.test::TestAGroupThatMeetsAnActiveJob                                    ok
 test importer.test::TestGeneratedImports                                              ok
 test importer.test::TestSpockDrive                                                    skipped
 
 test httpserver.test::TestImport                                                      ok
 test httpserver.test::TestARepeatedImport                                             ok
 test httpserver.test::TestABadLineClosesTheImport                                     ok
-test httpserver.test::TestAClashDoesNotFailTheNextGroup                               ok
+test httpserver.test::TestAGroupThatFailsDoesNotFailTheNext                           ok
 test httpserver.test::TestADisconnectEndsTheImport                                    ok
 
 test follow_pg::cases::the_path_index_passes_as_many_deletions_as_its_limit_and_more  ok

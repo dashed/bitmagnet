@@ -29,7 +29,7 @@ var updateDHTCrawlerCompositionParity = flag.Bool(
 	"rewrite the Rust DHT crawler composition source fixture",
 )
 
-const crawlerCompositionFixtureSHA256 = "3797751961462303e5a2aa0efc3d936b8ee9d1c225e09e594de5dfa7b64644bb"
+const crawlerCompositionFixtureSHA256 = "737cacbc6832529516af82103b97956b4edf4e2253d41a86ba6e3080df16831e"
 
 const crawlerCompositionFixtureID = "production_construction_and_lifecycle_source_contract"
 
@@ -478,9 +478,9 @@ func crawlerCompositionPrerequisiteDigests(t *testing.T) map[string]string {
 		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":  "bcc5c944df25d8c5e4c9986f85711d73785c5e04cc8e16535c5eeb414e33274b",
 		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "876da2f05f4a76521ce389db2981f9854c97c03cbde7a322ed0b964e747c0b38",
 		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "3e4223123860ae420c3bd6ac0c8aaced27e9b4e0b68aad50053d63d12fa01845",
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "44c0a8fd4a015596a5ac13f70386281d020d08f916c9f98a02a85a34f746dbbb",
-		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "95e404de9539d54f102eb71dbc6687c9c4c29fe6d3f973b5def43fbd60f1833c",
-		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "a96fcd1b55608ba45000507b9823fac780ecd0603f2f166ded612155dbb44a16",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "2d5a31bd38b1e6f92ef3178616cb54db9fceb4ffc6c065cfe1fa72d3bfe09459",
+		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "b49e449ebd2dda9ba05a764f3bfca805ae9ae1852bcd9cc291816963c1fd9df1",
+		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "a034f4049ab017059c3b8fffffd78d77a5af4452ee60d6cb3c99fab5472a7f98",
 		"testdata/parity/dht/metainfo_requester.jsonl":            "990f4d503065ed08689df37881817386874f12cda2fdaeaeb56c05e12bbcc80e",
 		"testdata/parity/dht/keyed_limiter.jsonl":                 "53787bb82f1b4c51519a4e412848ead5d9e03a316bc8403a928004f2446bfac8",
 		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":    "d3c6c1727c59e7643f64c407837f429f69d32383e729115d0d4fac4677f6bde8",

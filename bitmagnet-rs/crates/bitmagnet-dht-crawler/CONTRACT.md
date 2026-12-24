@@ -87,14 +87,14 @@ The owned scrape-worker checkpoint is
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`44c0a8fd4a015596a5ac13f70386281d020d08f916c9f98a02a85a34f746dbbb`.
+`2d5a31bd38b1e6f92ef3178616cb54db9fceb4ffc6c065cfe1fa72d3bfe09459`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
 `990f4d503065ed08689df37881817386874f12cda2fdaeaeb56c05e12bbcc80e`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`95e404de9539d54f102eb71dbc6687c9c4c29fe6d3f973b5def43fbd60f1833c`.
+`b49e449ebd2dda9ba05a764f3bfca805ae9ae1852bcd9cc291816963c1fd9df1`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -419,7 +419,7 @@ at most 100 rows per dynamic non-persistent statement; pieces and queue jobs use
 at most 10. Every stage preserves planner order and each chunk restarts its bind
 numbers. A statement result's affected-row count is deliberately ignored.
 
-The SQL conflict policy is source-derived from Go:
+The SQL conflict policy is source-derived from Go, except for the last point:
 
 - `torrents` conflicts on `info_hash` and updates only `name`, `files_status`,
   `files_count`, `updated_at`, `files_data`, and `file_extensions`;
@@ -430,7 +430,9 @@ The SQL conflict policy is source-derived from Go:
   `has_subtitle`, `has_audio`, `compressed_bytes`, and `updated_at`, preserving
   `created_at`; and
 - `queue_jobs` is a plain insert with no conflict suppression, so an active
-  fingerprint conflict fails and rolls back the whole transaction.
+  fingerprint conflict fails and rolls back the whole transaction. Go did that
+  too. It now calls `ensure_process_torrent_jobs`, and saves a batch again after
+  an error that may pass. This writer does neither yet.
 
 That collision behavior is an activation blocker for direct Shadow routing. This
 atomic writer has no limit on the queue's depth and does not suppress the conflict,
@@ -617,7 +619,7 @@ state rather than across an arbitrary concurrent snapshot.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`95e404de9539d54f102eb71dbc6687c9c4c29fe6d3f973b5def43fbd60f1833c`,
+`b49e449ebd2dda9ba05a764f3bfca805ae9ae1852bcd9cc291816963c1fd9df1`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -1520,7 +1522,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`95e404de9539d54f102eb71dbc6687c9c4c29fe6d3f973b5def43fbd60f1833c`.
+`b49e449ebd2dda9ba05a764f3bfca805ae9ae1852bcd9cc291816963c1fd9df1`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1619,7 +1621,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`44c0a8fd4a015596a5ac13f70386281d020d08f916c9f98a02a85a34f746dbbb`.
+`2d5a31bd38b1e6f92ef3178616cb54db9fceb4ffc6c065cfe1fa72d3bfe09459`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the

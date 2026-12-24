@@ -36,7 +36,7 @@ var updateDHTCrawlerPersistTorrentsOracle = flag.Bool(
 	"rewrite the DHT crawler persist-torrents oracle fixture",
 )
 
-const crawlerPersistTorrentsFixtureSHA256 = "a96fcd1b55608ba45000507b9823fac780ecd0603f2f166ded612155dbb44a16"
+const crawlerPersistTorrentsFixtureSHA256 = "a034f4049ab017059c3b8fffffd78d77a5af4452ee60d6cb3c99fab5472a7f98"
 
 var crawlerPersistTorrentsFixtureIDs = [...]string{
 	"production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -80,11 +80,15 @@ var crawlerPersistTorrentsExpectedNormalizedASTSHA256 = map[string]string{
 	"persist.dropV2Duplicate":                "8f644dca197a59dd99b92c6f3648e2e4a31148be0db3b0aefa573c4e232a1b04",
 	"persist.filterV2Duplicates":             "dde18c5742a58b6290a578c1e397bb94587a40854e0a4b0250860e922df526f5",
 	"persist.lookupExistingV2":               "8e22d9abdb957e5f12a55187e834b0438ba907820160dda8d33a5542138d4b04",
-	"persist.runPersistTorrents":             "fb761e3ec7c805218cc826f978352c8ebf831ab35b329ef5d868b9d8d12be199",
+	"persist.Transaction":                    "06bc2ecc9691a327b970eb32e221182b87a7634de2e998056833656b5a67f692",
+	"persist.mayPass":                        "e92509ec55371dd833d96012e9ff1dc579f9ea7875eaa4c1a20b624def69f037",
+	"persist.persistBatch":                   "ae4418c4c2553d131f035d8eadf20654b784609f81f0fee4099f58b360a24ebb",
+	"persist.runPersistTorrents":             "51f94cf2ac0c826886153f7e9b2f11369e0fb00d17f8026a744c48930cac0259",
 	"persist.torrentFileSummaryPersistQuery": "dac2d8fa8853858404ddb89cd926f70ab04a014472a815af195361b5e0f0254f",
 	"processor.MessageParams":                "d440147bc9e96dac2e745fedbe4f8c1a64f5192a76bb9122d4614cccf1e78990",
 	"processor.NewQueueJob":                  "5ce97c9b684c7a1f1e18afcd873a7e162cc50c8a093c0b2276a6c94dc80fa0da",
 	"protocol.InfoHashV2.ToShort":            "3bc66809740dd16c9e4dfd8813d4a19667a1d9a1a353197de3f03144e68d457b",
+	"queue.EnsureJobsAfterCommit":            "8b4928fa692bbe8a2ae36f32b33c99ae6a57881cce3b59663b54f638abcb1c35",
 }
 
 type crawlerPersistTorrentsFixture struct {
@@ -495,7 +499,7 @@ func crawlerPersistTorrentsSourceFixture(t *testing.T) crawlerPersistTorrentsFix
 					{Order: 3, Table: "torrent_file_summary", Conditional: "only_when_nonempty", ChunkSize: 100, ConflictTarget: []string{"info_hash"}, ConflictAction: "update", UpdatedColumns: []string{"file_count", "total_size", "largest_file_size", "extensions", "has_video", "has_subtitle", "has_audio", "compressed_bytes", "updated_at"}},
 					{Order: 4, Table: "torrents_torrent_sources", Conditional: "always_called", ChunkSize: 100, ConflictTarget: []string{}, ConflictAction: "do_nothing", UpdatedColumns: []string{}},
 					{Order: 5, Table: "torrent_pieces", Conditional: "only_when_savePieces", ChunkSize: 10, ConflictTarget: []string{}, ConflictAction: "do_nothing", UpdatedColumns: []string{}},
-					{Order: 6, Table: "queue_jobs", Conditional: "always_called", ChunkSize: 10, ConflictTarget: []string{}, ConflictAction: "gorm_default_insert", UpdatedColumns: []string{}},
+					{Order: 6, Table: "queue_jobs", Conditional: "always_called", ChunkSize: 0, ConflictTarget: []string{}, ConflictAction: "ensure_process_torrent_jobs", UpdatedColumns: []string{}},
 				},
 				SchemaConstraints: []crawlerPersistTorrentsSchemaConstraint{
 					{Table: "torrents", Kind: "primary_key", Columns: []string{"info_hash"}, Predicate: "", Unique: true, SourceMigration: "migrations/00001_init.sql"},
@@ -526,7 +530,7 @@ func crawlerPersistTorrentsSourceFixture(t *testing.T) crawlerPersistTorrentsFix
 					ScrapeValuesFromPrimaryHashMap: true, ScrapeOrder: "unspecified_Go_map_iteration_order",
 					ScrapeSendContextAware: true, V2DuplicateMetricBeforeTransaction: true,
 					QueueJobDelayMillis: 60_000, QueueGroupsContainUniqueConvertedHashes: true,
-					QueueConflictRollsBackTransaction: true, TransactionRetry: false,
+					QueueConflictRollsBackTransaction: false, TransactionRetry: true,
 					MetricsOrScrapeOnTransactionError: false,
 				},
 				Dependencies:        crawlerPersistTorrentsDependencyLines(t),
@@ -1162,6 +1166,9 @@ func crawlerPersistTorrentsNormalizedASTDigests(t *testing.T) map[string]string 
 		{key: "factory.Result", path: "internal/dhtcrawler/factory.go", kind: "type", name: "Result"},
 		{key: "factory.New", path: "internal/dhtcrawler/factory.go", kind: "func", name: "New"},
 		{key: "persist.runPersistTorrents", path: "internal/dhtcrawler/persist.go", kind: "func", name: "runPersistTorrents", receiver: "*crawler"},
+		{key: "persist.persistBatch", path: "internal/dhtcrawler/persist.go", kind: "func", name: "persistBatch", receiver: "*crawler"},
+		{key: "persist.Transaction", path: "internal/database/persist/persist.go", kind: "func", name: "Transaction"},
+		{key: "persist.mayPass", path: "internal/database/persist/persist.go", kind: "func", name: "mayPass"},
 		{key: "persist.createTorrentModel", path: "internal/dhtcrawler/persist.go", kind: "func", name: "createTorrentModel"},
 		{key: "persist.buildTorrentFileSummary", path: "internal/dhtcrawler/persist.go", kind: "func", name: "buildTorrentFileSummary"},
 		{key: "persist.dropV2Duplicate", path: "internal/dhtcrawler/persist.go", kind: "func", name: "dropV2Duplicate"},
@@ -1185,6 +1192,7 @@ func crawlerPersistTorrentsNormalizedASTDigests(t *testing.T) map[string]string 
 		{key: "model.QueueJobDelayBy", path: "internal/model/queue_jobs.go", kind: "func", name: "QueueJobDelayBy"},
 		{key: "processor.MessageParams", path: "internal/processor/message.go", kind: "type", name: "MessageParams"},
 		{key: "processor.NewQueueJob", path: "internal/processor/message.go", kind: "func", name: "NewQueueJob"},
+		{key: "queue.EnsureJobsAfterCommit", path: "internal/queue/ensure_jobs.go", kind: "func", name: "EnsureJobsAfterCommit"},
 		{key: "protocol.InfoHashV2.ToShort", path: "internal/protocol/infohash_v2.go", kind: "func", name: "ToShort", receiver: "InfoHashV2"},
 	}
 	digests := make(map[string]string, len(specs))
@@ -1264,6 +1272,7 @@ func crawlerPersistTorrentsSourceDigests(t *testing.T) map[string]string {
 	t.Helper()
 	paths := []string{
 		"go.mod", "go.sum", "internal/blobmigration/serializer.go", "internal/concurrency/batching_channel.go",
+		"internal/database/persist/persist.go",
 		"internal/dhtcrawler/config.go", "internal/dhtcrawler/crawler.go", "internal/dhtcrawler/factory.go", "internal/dhtcrawler/persist.go",
 		"internal/dhtcrawler/request_meta_info.go", "internal/model/files_status.go", "internal/model/files_status_enum.go",
 		"internal/model/duration.go", "internal/model/file_type.go", "internal/model/file_type_enum.go", "internal/model/null.go",
@@ -1272,11 +1281,12 @@ func crawlerPersistTorrentsSourceDigests(t *testing.T) map[string]string {
 		"internal/model/torrent_files.go",
 		"internal/model/torrents.gen.go", "internal/model/torrents_torrent_sources.gen.go", "internal/processor/message.go",
 		"internal/protocol/id.go", "internal/protocol/metainfo/metainfo.go", "internal/protocol/metainfo/parse.go",
-		"internal/protocol/infohash_v2.go",
+		"internal/protocol/infohash_v2.go", "internal/queue/ensure_jobs.go",
 		"migrations/00001_init.sql", "migrations/00002_files_status.sql", "migrations/00012_queue.sql", "migrations/00013_torrent_pieces.sql",
 		"migrations/00015_queue_priority.sql", "migrations/00019_queue_fix_duplicate_key.sql",
 		"migrations/00016_files.sql", "migrations/00017_ordering_fields.sql", "migrations/00021_blob_storage.sql",
 		"migrations/00023_v2_infohash.sql", "migrations/00025_dht_seen_count.sql", "migrations/00026_summary_compressed_bytes.sql",
+		"migrations/00038_ensure_process_torrent_jobs.sql",
 	}
 	digests := make(map[string]string, len(paths))
 	for _, path := range paths {
@@ -1292,7 +1302,7 @@ func crawlerPersistTorrentsSourceDigests(t *testing.T) map[string]string {
 func crawlerPersistTorrentsPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl":        "44c0a8fd4a015596a5ac13f70386281d020d08f916c9f98a02a85a34f746dbbb",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl":        "2d5a31bd38b1e6f92ef3178616cb54db9fceb4ffc6c065cfe1fa72d3bfe09459",
 		"internal/dhtcrawler/testdata/bittorrent-v2-hybrid-test.torrent": "8ba7575e64e9046cac74ca6523bff6445ff5c3e369d5d132607a793a1834e93f",
 		"testdata/parity/queue/fingerprints.jsonl":                       "5636896337cf3c27cda78eae4d4315f48bc4c447300beecfef55b35a5f831a8b",
 	}
