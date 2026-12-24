@@ -135,10 +135,16 @@ pub enum Ending {
 impl Ledger {
     /// For a stage that works on no more than so many batches at once.
     pub fn new(limit: NonZeroU64) -> Self {
+        Self::with_limit(limit.get())
+    }
+
+    /// `bitmagnet-proofs` starts here and not at [`Self::new`], since the translator
+    /// does not know `NonZeroU64`. With a limit of 0 nothing would ever go to work.
+    fn with_limit(limit: u64) -> Self {
         Self {
             counts: Counts::default(),
             batches: 0,
-            limit: limit.get(),
+            limit,
             is_closed: false,
         }
     }
