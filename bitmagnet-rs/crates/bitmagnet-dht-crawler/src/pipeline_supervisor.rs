@@ -1458,6 +1458,10 @@ where
 }
 
 #[cfg(test)]
+#[path = "crawler_stages_drive.rs"]
+mod crawler_stages_drive;
+
+#[cfg(test)]
 mod tests {
     use std::error::Error;
     use std::fmt;
