@@ -49,7 +49,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Classification and deletion | [A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found](#filter-cells) | L5 | L5 | P0 |
 | Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | L3 | L3 | P2 |
 | Search and storage | [A search index has every change up to its watermark, also after a power cut, and catches up with a backlog of any size](#index-follows) | L1, L2, L3 | L5 | P2 |
-| Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | none | L5 | P2 |
+| Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | L5 | L5 | P2 |
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
@@ -610,10 +610,11 @@ A follower whose rounds fail always pauses, and never longer than five minutes, 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-common/src/backoff.rs`
 - **Programs:** `bitmagnet-search`, `bitmagnet-parquet`
 - **Ways around it:** none known
-- **Now:** none. Fixed cases, on the one function that both use.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Missing:** All other numbers.
+- **Now:** L5. Proven for every interval and every number of failures: the first failure waits the interval, each further one twice as long, up to five minutes, and nothing overflows.
+- **Evidence:** `harness bitmagnet_common::backoff::proofs::*`
+- **Controls:** 6 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-common`
+- **Bounds:** Level 5 is for the function that says how long. That a follower counts its failures and sleeps that long is only tested. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5 of the function.
 - **Architecture:** None. It has no I/O already.
 - **Way to L5:** Kani, for every value.
 - **Done when:** The harness runs in CI, and a pause of zero and an overflow planted in the code are each refused.
@@ -713,7 +714,7 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 | **One stage of the crawler**<br>`bitmagnet-dht-crawler/src/stage.rs` | A hash lost without a trace, a stage that misses the stop, a limit that one stage counts differently | Get-peers, scrape, request-meta-info and save-source say only what they do with a hash and where the result goes. Triage shares the queue's end and the books, and has a loop of its own. Save-torrent is a copy. Found in:<br>`bitmagnet-dht-crawler/src/persist_torrent_worker.rs` | Save-torrent. |
 | **A write for the version that was read**<br>`bitmagnet-blocking/src/versions.rs` | An old result over a new one, a deletion of what came back | The classifier's deletions and the save of classifications use it. | A deletion says who decided it, so that the classifier's cannot go without a version. |
 | **Proof that a file is on disk**<br>`bitmagnet-common/src/on_disk.rs` | A watermark or a manifest that names what a power cut can take back | The Parquet tool uses it for all files, and the search index for its watermark. The writer of the search index has an `OnDisk` of its own, for what Tantivy has written. | None. |
-| **The wait after a failure**<br>`bitmagnet-common/src/backoff.rs` | A loop without a pause, an overflow after many failures | One function for the followers of the search index and of Parquet, for the check of the TMDB key and for a receive that fails in the DHT. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves. Found in:<br>`bitmagnet-queue/src/backoff.rs`<br>`bitmagnet-tmdb/src/transport.rs` | A proof for every interval and every number of failures. |
+| **The wait after a failure**<br>`bitmagnet-common/src/backoff.rs` | A loop without a pause, an overflow after many failures | One function for the followers of the search index and of Parquet, for the check of the TMDB key and for a receive that fails in the DHT. The rules for a job and for a request to TMDB are Go's, with a random part, and stay by themselves. Found in:<br>`bitmagnet-queue/src/backoff.rs`<br>`bitmagnet-tmdb/src/transport.rs` | Nothing: what it says is proven for every interval and every number of failures, see [follower-wait](#follower-wait). |
 | **The frame of a program**<br>`bitmagnet-program/src/frame.rs` | A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit | The DHT observer runs in it. The DHT crawler still has its own, of about 680 lines. All others wait for a signal by themselves, without a limit for their stop. Found in:<br>`bitmagnet-api/src/main.rs`<br>`bitmagnet-common/src/serve.rs`<br>`bitmagnet-filesearch/src/main.rs`<br>`bitmagnet-graphql/src/main.rs`<br>`bitmagnet-parquet/src/bin/bitmagnet-parquet.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs`<br>`bitmagnet-search/src/bin/bitmagnet-pathsearch.rs`<br>`bitmagnet-search/src/main.rs`<br>`bitmagnet-torznab/src/main.rs` | The crawler. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame. |
 | **A decision without I/O**<br>`bitmagnet-batch-plan/src/lib.rs` | A rule that only a test with a database can check | The batch planner, the routing tree, the decoder, the filter and the books of the crawler's stages are like this already. The books are a crate without the standard library, so they can't do I/O. | The same for what the worker does with each torrent, and for the follower's next window. Only such code can be proven. |
 

@@ -123,7 +123,7 @@ In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The books of a crawler stage, for every history | `bitmagnet-stage-ledger` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
-| The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, and the wait of a retry, for every value | `bitmagnet-bloom`, `bitmagnet-dht`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
+| The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, and both waits after a failure, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
@@ -1550,7 +1550,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 46 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 52 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It gives the crates to two machines, and
 a crate with a harness that is in none of the jobs fails them.
@@ -1614,6 +1614,11 @@ The messages around them are not proven yet.
 the random part, up to the longest wait of 9,223,372,036 seconds. Nothing overflows. From 310 retries on this differs
 from Go on purpose: there Go's nanoseconds overflow, and after 310 retries the wait is negative. No job gets there
 today, because every producer allows two retries.
+
+`backoff.rs` in `bitmagnet-common`, for every interval, every number of failures and every longest wait: the first
+failure waits the first wait, each further one twice as long, and none more than the longest. Nothing overflows. A loop
+never runs without a pause, and after a failure it waits for at most five minutes. That a loop counts its failures and
+sleeps that long is not part of this.
 
 ### What is trusted
 

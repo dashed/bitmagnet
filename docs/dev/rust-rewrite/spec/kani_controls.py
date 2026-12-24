@@ -19,6 +19,7 @@ import campaigns
 BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
 SCRAPE = "bitmagnet-dht", "src/scrape.rs", "scrape::proofs"
+WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
@@ -149,6 +150,23 @@ CONTROLS = {
          "only_strings_of_256_bytes_are_scrape_filters", "filter.as_bytes()[place] == value[place]",
          ("let bytes: [u8; SCRAPE", "let mut bytes: [u8; SCRAPE"),
          ("Ok(Self(bytes))", "bytes.swap(0, 1);\n        Ok(Self(bytes))")),
+    ],
+    WAIT: [
+        ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",
+         "wait == ", ("failures.saturating_sub(1)", "failures")),
+        ("without a failure the number of doublings is below zero", "the_first_failure_waits_the_first_wait",
+         "attempt to subtract with overflow", ("failures.saturating_sub(1)", "failures - 1")),
+        ("the wait is doubled past the longest", "each_further_failure_doubles_the_wait_up_to_the_longest",
+         "u128::from(wait) == ", ("if first <= room =>", "if first <= room.max(longest) =>")),
+        ("the number of doublings starts again after 64", "each_further_failure_doubles_the_wait_up_to_the_longest",
+         "attempt to shift left with overflow",
+         ("match longest.checked_shr(doublings) {", "match Some(longest.wrapping_shr(doublings)) {")),
+        ("a loop with an interval of 0 does not pause",
+         "a_loop_always_pauses_and_after_a_failure_at_most_five_minutes", "wait != 0",
+         ("if interval_secs == 0 { 1 }", "if interval_secs == 0 { 0 }")),
+        ("the first failure keeps a long interval",
+         "a_loop_always_pauses_and_after_a_failure_at_most_five_minutes", "wait <= 300",
+         ("if failures == 0 {", "if failures <= 1 {")),
     ],
     BACKOFF: [
         ("the wait has no limit, as it was", "the_wait_is_the_formula_up_to_the_longest_wait",
