@@ -236,7 +236,7 @@ After a change of a torrent whose transaction calls `ensure_process_torrent_jobs
 - **Programs:** `bitmagnet-processor`
 - **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. The `process_torrent` worker calls it when it splits a job. That the others call it is `every-change-asks`.
+- **Now:** L1, L2, L3. The `process_torrent` worker calls it when it splits a job, and so do Go's crawler and importer when they save torrents. That every program does is `every-change-asks`.
 - **Specification:** `docs/dev/rust-rewrite/spec/ensure_job.spock`, `bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean`
 - **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `theorem Bitmagnet.Queue.EnsureJob.*`, `generated ensure_job`
 - **Controls:** in the same campaigns
@@ -253,15 +253,15 @@ Every program that changes a torrent calls `ensure_process_torrent_jobs` in the 
 - **Owner:** `migrations/00038_ensure_process_torrent_jobs.sql`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-queue/src/producer_pg.rs`; `(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b` only in `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`
-- **Ways around it:** Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)), and Go's crawler and importer ([#117](https://github.com/dashed/bitmagnet/pull/117)), insert their jobs themselves. Go's blob migration and its `extfix` write `files_data` without a job, and both can change what the classifier sees: the one gives a torrent the list of files that stood only in `torrent_files`, the other fills in missing extensions. The switch to Rust ends both. The batch job (until [#130](https://github.com/dashed/bitmagnet/pull/130)) and a reprocess, from the command line or the web UI, change no torrent but insert jobs by themselves too.
-- **Now:** none. No program does. Only the Rust programs are searched for new writers. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them.
+- **Ways around it:** Rust's crawler inserts its jobs itself, until [#89](https://github.com/dashed/bitmagnet/pull/89). Go's blob migration and its `extfix` write `files_data` without a job, and both can change what the classifier sees: the one gives a torrent the list of files that stood only in `torrent_files`, the other fills in missing extensions. The switch to Rust ends both. The batch job (until [#130](https://github.com/dashed/bitmagnet/pull/130)) and a reprocess, from the command line or the web UI, change no torrent but insert jobs by themselves too.
+- **Now:** none. Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)). Only the Rust programs are searched for new writers. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them.
 - **Evidence:** none that gives a level
 - **Controls:** none yet
-- **Missing:** The change of each writer. Then roles that can't insert into `queue_jobs`: `ensure_process_torrent_jobs` runs with the rights of its caller, so that takes a function around it that runs with those of its owner, as the batch job has one.
+- **Missing:** The change of Rust's crawler. Then roles that can't insert into `queue_jobs`: `ensure_process_torrent_jobs` runs with the rights of its caller, so that takes a function around it that runs with those of its owner, as the batch job has one.
 - **Architecture:** Each writer calls the function in the transaction that makes its change, and none inserts jobs by itself.
 - **Way to L4:** A test for each writer that fails if the call is left out. Then rights in the database, so that there is no other way.
 - **Done when:** `INSERT INTO queue_jobs` is left in one file of the workspace, and each writer is refused if it leaves the call out.
-- **Depends on:** queue-covers-change, [#89](https://github.com/dashed/bitmagnet/pull/89), [#117](https://github.com/dashed/bitmagnet/pull/117)
+- **Depends on:** queue-covers-change, [#89](https://github.com/dashed/bitmagnet/pull/89)
 
 ### worker-keeps-torrents
 
