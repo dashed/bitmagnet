@@ -20,14 +20,17 @@ use crate::facets::natural_cmp;
 use crate::order::{total_order, TorrentContentOrderField};
 use crate::params::TorznabSearchParams;
 use crate::result::{derive_title, dht_seen_stats, SearchResultItem, TorrentSourceInfo};
-use bitmagnet_db::{BoundedError, Reader};
+use bitmagnet_db::{BoundedError, Reader, Snapshot};
+use bitmagnet_fts::Tsquery;
 use bitmagnet_model::{
     Content, ContentType, FileType, FilesStatus, InfoHash, Torrent, TorrentContent,
 };
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveDateTime, SecondsFormat};
 use chrono::{Timelike, Utc};
 use serde::Deserialize;
-use sqlx::{postgres::PgRow, types::Json, Row};
+use sqlx::postgres::{PgArguments, PgRow};
+use sqlx::query::Query;
+use sqlx::{types::Json, Postgres, Row};
 use std::collections::BTreeMap;
 
 /// Controls optional, heavyweight result hydration.
@@ -54,6 +57,9 @@ pub enum SearchQueryError {
     /// The time limit of the [`Reader`] was reached.
     #[error("the search reached its time limit")]
     TimedOut,
+    /// A row that belongs to a result is not in the database. The log says which.
+    #[error("the database is damaged")]
+    Incomplete,
 }
 
 impl From<BoundedError> for SearchQueryError {
@@ -81,8 +87,8 @@ pub enum Bind {
     Bytea(Vec<u8>),
     /// A `text` value (content type, resolution, source, id, tag ...).
     Text(String),
-    /// A pre-tokenised tsquery string, cast `::tsquery` at the placeholder.
-    Tsquery(String),
+    /// The words of a text, cast `::tsquery` at the placeholder.
+    Tsquery(Tsquery),
     /// An RFC3339 UTC timestamp string, cast `::timestamptz` at the placeholder.
     Timestamp(String),
     /// A PostgreSQL text array, cast `::text[]` at the placeholder.
@@ -116,9 +122,7 @@ struct OrderedRow {
     query_string_rank: f64,
 }
 
-#[derive(Default)]
 struct Hydration {
-    name: Option<String>,
     info_hash_v1: Option<[u8; 20]>,
     info_hash_v2: Option<[u8; 32]>,
     release_year: Option<i32>,
@@ -127,7 +131,7 @@ struct Hydration {
     seeders: Option<u32>,
     leechers: Option<u32>,
     files_attr_count: Option<u32>,
-    torrent_content: Option<TorrentContent>,
+    torrent_content: TorrentContent,
     torrent_content_video_modifier: Option<String>,
     torrent_content_created_at: i64,
     torrent_content_updated_at: i64,
@@ -172,20 +176,7 @@ impl SearchQuery {
 
     /// Execute and return the ordered info-hash list — the Q3 parity output.
     pub async fn fetch_info_hashes(&self, reader: Reader<'_>) -> Result<Vec<InfoHash>> {
-        // The builder binds every user-supplied string; only typed integers and
-        // fixed SQL tokens are inlined, so the generated statement is audited.
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(self.sql()));
-        for bind in self.binds() {
-            query = match bind {
-                Bind::Bytea(value) => query.bind(value),
-                Bind::Text(value) | Bind::Tsquery(value) | Bind::Timestamp(value) => {
-                    query.bind(value)
-                }
-                Bind::TextArray(value) => query.bind(value),
-            };
-        }
-
-        let rows = reader.fetch_all(query).await?;
+        let rows = reader.fetch_all(self.bound(self.sql.clone())).await?;
         let mut info_hashes = Vec::with_capacity(rows.len());
         for row in rows {
             let raw: Vec<u8> = row.try_get("info_hash")?;
@@ -195,15 +186,18 @@ impl SearchQuery {
     }
 
     /// Execute and return fully-hydrated result rows for Lane T's XML.
-    pub async fn fetch(&self, reader: Reader<'_>) -> Result<Vec<SearchResultItem>> {
-        self.fetch_with(reader, HydrateOptions::default()).await
+    pub async fn fetch(&self, snapshot: Snapshot) -> Result<Vec<SearchResultItem>> {
+        self.fetch_with(snapshot, HydrateOptions::default()).await
     }
 
     /// Execute and return fully-hydrated result rows, optionally loading the
     /// heavyweight `torrents.files_data` blob in the id-keyed hydration pass.
+    ///
+    /// This takes several queries. They need a [`Snapshot`], as a torrent can be deleted or
+    /// reclassified between two of them.
     pub async fn fetch_with(
         &self,
-        reader: Reader<'_>,
+        snapshot: Snapshot,
         options: HydrateOptions,
     ) -> Result<Vec<SearchResultItem>> {
         // Query 1 — lean, ordered membership. NO hydration joins/subselects, so the
@@ -211,23 +205,14 @@ impl SearchQuery {
         // Gather Merge whose tie order is nondeterministic). See CONTRACT.md "Deviations".
         let ordering_sql = self.ordering_sql()?;
         let has_query_string_rank = self.query_string_rank_placeholder().is_some();
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(ordering_sql));
-        for bind in self.binds() {
-            query = match bind {
-                Bind::Bytea(value) => query.bind(value),
-                Bind::Text(value) | Bind::Tsquery(value) | Bind::Timestamp(value) => {
-                    query.bind(value)
-                }
-                Bind::TextArray(value) => query.bind(value),
-            };
-        }
-        let ordered_rows = reader.fetch_all(query).await?;
+        let (ordered_rows, snapshot) = snapshot.fetch_all(self.bound(ordering_sql)).await?;
 
         let mut ordered: Vec<OrderedRow> = Vec::with_capacity(ordered_rows.len());
         for row in ordered_rows {
             ordered.push(decode_ordered_row(&row, has_query_string_rank)?);
         }
         if ordered.is_empty() {
+            snapshot.end().await?;
             return Ok(Vec::new());
         }
 
@@ -235,7 +220,7 @@ impl SearchQuery {
         // BY/LIMIT, so its (possibly parallel) plan cannot affect membership or order.
         let ids: Vec<String> = ordered.iter().map(|row| row.id.clone()).collect();
         let hydration_sql = hydration_by_id_sql(options);
-        let hydration_rows = reader
+        let (hydration_rows, snapshot) = snapshot
             .fetch_all(sqlx::query(sqlx::AssertSqlSafe(hydration_sql)).bind(&ids))
             .await?;
         let mut hydration: std::collections::HashMap<String, Hydration> =
@@ -249,7 +234,7 @@ impl SearchQuery {
             .iter()
             .map(|row| row.info_hash.as_slice().to_vec())
             .collect();
-        let source_rows = reader
+        let (source_rows, snapshot) = snapshot
             .fetch_all(
                 sqlx::query(sqlx::AssertSqlSafe(TORRENT_SOURCES_BY_INFO_HASH_SQL))
                     .bind(&info_hashes),
@@ -287,11 +272,12 @@ impl SearchQuery {
                 });
         }
 
-        let tag_rows = reader
+        let (tag_rows, snapshot) = snapshot
             .fetch_all(
                 sqlx::query(sqlx::AssertSqlSafe(TORRENT_TAGS_BY_INFO_HASH_SQL)).bind(&info_hashes),
             )
             .await?;
+        snapshot.end().await?;
         let mut tags_by_hash: std::collections::HashMap<InfoHash, Vec<String>> =
             std::collections::HashMap::new();
         for tag_row in tag_rows {
@@ -305,12 +291,7 @@ impl SearchQuery {
             tags.sort_by(|left, right| natural_cmp(left, right));
         }
 
-        Ok(assemble_items(
-            ordered,
-            hydration,
-            &sources_by_hash,
-            &tags_by_hash,
-        ))
+        assemble_items(ordered, hydration, &sources_by_hash, &tags_by_hash)
     }
 
     /// Execute the composer-only, unpaginated candidate path in one statement.
@@ -318,7 +299,9 @@ impl SearchQuery {
     /// The caller must already have removed free text, pagination, count, and
     /// aggregate facets. The lean membership query remains the authoritative
     /// filter intersection inside a materialized CTE; hydration and keyed
-    /// associations are projected around those exact row identities. Composer
+    /// associations are projected around those exact row identities. A candidate
+    /// that the index still names but PostgreSQL no longer has is left out, and
+    /// that is no error. Composer
     /// restores L3 candidate order after this call, so the outer statement does
     /// not rely on PostgreSQL preserving CTE order.
     pub(crate) async fn fetch_candidates_with(
@@ -328,18 +311,7 @@ impl SearchQuery {
     ) -> Result<Vec<SearchResultItem>> {
         let has_query_string_rank = self.query_string_rank_placeholder().is_some();
         let sql = candidate_hydration_sql(&self.ordering_sql()?, options, has_query_string_rank)?;
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-        for bind in self.binds() {
-            query = match bind {
-                Bind::Bytea(value) => query.bind(value),
-                Bind::Text(value) | Bind::Tsquery(value) | Bind::Timestamp(value) => {
-                    query.bind(value)
-                }
-                Bind::TextArray(value) => query.bind(value),
-            };
-        }
-
-        let rows = reader.fetch_all(query).await?;
+        let rows = reader.fetch_all(self.bound(sql)).await?;
         let mut ordered = Vec::with_capacity(rows.len());
         let mut hydration = std::collections::HashMap::with_capacity(rows.len());
         let mut sources_by_hash = std::collections::HashMap::new();
@@ -363,12 +335,22 @@ impl SearchQuery {
             tags_by_hash.entry(info_hash).or_insert(tags);
         }
 
-        Ok(assemble_items(
-            ordered,
-            hydration,
-            &sources_by_hash,
-            &tags_by_hash,
-        ))
+        assemble_items(ordered, hydration, &sources_by_hash, &tags_by_hash)
+    }
+
+    /// `sql` with the binds of this query. The builder binds every string of a user, and writes
+    /// only integers and fixed text into the SQL.
+    fn bound(&self, sql: String) -> Query<'_, Postgres, PgArguments> {
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for bind in self.binds() {
+            query = match bind {
+                Bind::Bytea(value) => query.bind(value),
+                Bind::Text(value) | Bind::Timestamp(value) => query.bind(value),
+                Bind::Tsquery(value) => query.bind(value.as_str()),
+                Bind::TextArray(value) => query.bind(value),
+            };
+        }
+        query
     }
 
     fn ordering_sql(&self) -> Result<String> {
@@ -473,7 +455,7 @@ fn decode_hydration_row(row: &PgRow, options: HydrateOptions) -> Result<(String,
     };
 
     let torrent_name: Option<String> = row.try_get("name")?;
-    let torrent = if let Some(name) = torrent_name.clone() {
+    let torrent = if let Some(name) = torrent_name {
         let raw_files_status: String = row.try_get("torrent_files_status")?;
         let files_status = raw_files_status
             .parse::<FilesStatus>()
@@ -544,7 +526,6 @@ fn decode_hydration_row(row: &PgRow, options: HydrateOptions) -> Result<(String,
     Ok((
         id,
         Hydration {
-            name: torrent_name,
             info_hash_v1: decode_fixed_hash::<20>("info_hash_v1", info_hash_v1)?,
             info_hash_v2: decode_fixed_hash::<32>("info_hash_v2", info_hash_v2)?,
             release_year: release_year.filter(|year| *year != 0),
@@ -556,7 +537,7 @@ fn decode_hydration_row(row: &PgRow, options: HydrateOptions) -> Result<(String,
                 "files_attr_count",
                 row.try_get("files_attr_count")?,
             )?,
-            torrent_content: Some(torrent_content),
+            torrent_content,
             torrent_content_video_modifier: row.try_get("tc_video_modifier")?,
             torrent_content_created_at: row.try_get("tc_created_at")?,
             torrent_content_updated_at: row.try_get("tc_updated_at")?,
@@ -595,11 +576,19 @@ fn assemble_items(
     mut hydration: std::collections::HashMap<String, Hydration>,
     sources_by_hash: &std::collections::HashMap<InfoHash, Vec<TorrentSourceInfo>>,
     tags_by_hash: &std::collections::HashMap<InfoHash, Vec<String>>,
-) -> Vec<SearchResultItem> {
+) -> Result<Vec<SearchResultItem>> {
     let mut items = Vec::with_capacity(ordered.len());
     for row in ordered {
-        let h = hydration.remove(&row.id).unwrap_or_default();
-        let name = h.name.clone().unwrap_or_default();
+        let Some((h, torrent)) = hydration
+            .remove(&row.id)
+            .and_then(|mut h| h.torrent.take().map(|torrent| (h, torrent)))
+        else {
+            // All of this was read at one moment, and PostgreSQL deletes the rows of a torrent
+            // with it. So the database is damaged, and nobody should take it for an empty title.
+            tracing::error!(id = row.id, "a torrent of the search result is incomplete");
+            return Err(SearchQueryError::Incomplete);
+        };
+        let name = torrent.name.clone();
         // A torrent can have multiple torrent_content rows, so every row
         // sharing an info hash gets the same keyed association preload.
         let torrent_sources = sources_by_hash
@@ -614,34 +603,6 @@ fn assemble_items(
             dht_seen_stats(&torrent_sources);
         let content = h.content;
         let title = derive_title(&name, content.as_ref(), &row.episodes);
-        let torrent_content = h.torrent_content.unwrap_or_else(|| TorrentContent {
-            id: row.id.clone(),
-            info_hash: row.info_hash,
-            content_type: row.content_type,
-            content_source: None,
-            content_id: None,
-            languages: Vec::new(),
-            video_resolution: row.video_resolution.map(|value| value.as_str().to_owned()),
-            video_source: None,
-            video_codec: row.video_codec.clone(),
-            release_group: row.release_group.clone(),
-            seeders: None,
-            leechers: None,
-            published_at: row.published_at,
-            size: row.size,
-            files_count: row.files_count,
-        });
-        let torrent = h.torrent.unwrap_or_else(|| Torrent {
-            info_hash: row.info_hash,
-            name: name.clone(),
-            size: row.size,
-            private: false,
-            files_status: FilesStatus::NoInfo,
-            extension: None,
-            files_count: row.files_count,
-            files_data: None,
-            file_extensions: Vec::new(),
-        });
         items.push(SearchResultItem {
             info_hash: row.info_hash,
             name,
@@ -662,7 +623,7 @@ fn assemble_items(
             tmdb_id: h.tmdb_id,
             info_hash_v1: h.info_hash_v1,
             info_hash_v2: h.info_hash_v2,
-            torrent_content,
+            torrent_content: h.torrent_content,
             torrent_content_video_modifier: h.torrent_content_video_modifier,
             torrent_content_created_at: h.torrent_content_created_at,
             torrent_content_updated_at: h.torrent_content_updated_at,
@@ -681,7 +642,7 @@ fn assemble_items(
             query_string_rank: row.query_string_rank,
         });
     }
-    items
+    Ok(items)
 }
 
 /// Lower a [`TorznabSearchParams`] to a [`SearchQuery`].
@@ -704,10 +665,8 @@ pub fn build_query(_params: &TorznabSearchParams) -> Result<SearchQuery> {
         config: &config,
         now: Utc::now(),
     };
-    let tsquery_placeholder = _params.query.as_ref().and_then(|raw| {
-        (!raw.is_empty())
-            .then(|| state.push_bind(Bind::Tsquery(bitmagnet_fts::app_query_to_tsquery(raw))))
-    });
+    let tsquery = _params.query.as_deref().and_then(Tsquery::parse);
+    let tsquery_placeholder = tsquery.map(|tsquery| state.push_bind(Bind::Tsquery(tsquery)));
 
     let mut where_conditions = Vec::new();
     if let Some(placeholder) = &tsquery_placeholder {
@@ -1856,7 +1815,7 @@ mod tests {
         assert_query(
             params,
             "SELECT torrent_contents.info_hash\nFROM torrent_contents\nWHERE torrent_contents.tsv @@ $1::tsquery\nORDER BY ts_rank_cd(torrent_contents.tsv, $1::tsquery) DESC, torrent_contents.id DESC\nLIMIT 50",
-            &[Bind::Tsquery("foo".to_owned())],
+            &[Bind::Tsquery(Tsquery::parse("foo").unwrap())],
         );
     }
 

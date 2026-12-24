@@ -675,3 +675,83 @@ fn default_banning_rejects_and_exposes_invalid_file_projection() {
         Some(InfoFilesError::InvalidPiecesRootLength { actual: 1, .. })
     ));
 }
+
+/// The info of files that are all in the same directory, inside of others.
+fn shared_dirs(dirs: &[&str], files: usize) -> Vec<u8> {
+    let mut raw = b"d9:file treed".to_vec();
+    for dir in dirs {
+        raw.extend(format!("{}:{dir}d", dir.len()).into_bytes());
+    }
+    for file in 0..files {
+        raw.extend(format!("10:{file:06}.jpgd0:d6:lengthi123456eee").into_bytes());
+    }
+    raw.extend(vec![b'e'; dirs.len() + 1]);
+    raw.extend_from_slice(b"12:meta versioni2e4:name9:some name12:piece lengthi16384ee");
+    raw
+}
+
+/// The Go app has the same cases in `parse_test.go`, and the same length is the first refused one there.
+#[test]
+fn the_paths_of_a_file_tree_are_limited_by_the_size_of_the_info() {
+    const FILES: usize = 10_000;
+    const FIRST_REFUSED: usize = 657;
+
+    let raw = shared_dirs(&[&"x".repeat(FIRST_REFUSED - 1)], FILES);
+    let parsed = parse_info_bytes(sha1(&raw), &raw).expect("just below the limit");
+    assert_eq!(parsed.info().upverted_files().expect("files").len(), FILES);
+
+    let raw = shared_dirs(&[&"x".repeat(FIRST_REFUSED)], FILES);
+    assert_eq!(
+        parse_info_bytes(sha1(&raw), &raw),
+        Err(ParseInfoError::PathsTooLong)
+    );
+}
+
+#[test]
+fn a_file_tree_with_very_many_files_is_accepted() {
+    let raw = shared_dirs(
+        &[
+            "A collection of many small pictures from several years (complete, 2001-2024)",
+            "Pictures that somebody has sorted by the place where they were taken",
+            "2014 - some city with a long name, second visit",
+        ],
+        200_000,
+    );
+    let parsed = parse_info_bytes(sha1(&raw), &raw).expect("a large info");
+    assert_eq!(
+        parsed.info().upverted_files().expect("files").len(),
+        200_000
+    );
+}
+
+#[test]
+fn a_very_long_directory_name_is_not_written_for_each_file() {
+    let raw = shared_dirs(&[&"x".repeat(5_000_000)], 20_000);
+    assert_eq!(
+        parse_info_bytes(sha1(&raw), &raw),
+        Err(ParseInfoError::PathsTooLong)
+    );
+}
+
+/// The files of a v1 info share nothing: each has its whole path, however long the name of the info is.
+#[test]
+fn a_long_name_does_not_count_for_the_files_of_a_v1_info() {
+    let mut raw = b"d5:filesl".to_vec();
+    raw.extend(b"d6:lengthi123456e4:pathl8:some dir8:some.jpgee".repeat(10_000));
+    raw.extend(b"e4:name1000000:");
+    raw.extend(vec![b'x'; 1_000_000]);
+    raw.extend(b"12:piece lengthi16384e6:pieces0:e");
+    let parsed = parse_info_bytes(sha1(&raw), &raw).expect("a v1 info");
+    assert_eq!(parsed.info().upverted_files().expect("files").len(), 10_000);
+}
+
+#[test]
+fn an_invalid_field_in_a_file_tree_is_named_with_its_path() {
+    let raw = b"d9:file treed1:ad1:bd0:d6:length1:xeeee12:meta versioni2ee";
+    match parse_info_bytes(sha1(raw), raw) {
+        Err(ParseInfoError::InvalidField { field, .. }) => {
+            assert_eq!(field, "info.file tree.a.b.<properties>.length");
+        }
+        other => panic!("{other:?}"),
+    }
+}

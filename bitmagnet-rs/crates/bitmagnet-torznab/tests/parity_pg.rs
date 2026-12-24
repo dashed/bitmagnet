@@ -14,13 +14,15 @@
 //! serving are read-only, and this test fingerprints every table the Torznab
 //! query path can read before and after replaying the complete shared corpus.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::TcpListener;
 use std::process::Output;
+use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
+use axum::Router;
 use bitmagnet_db::{GooseHeadMismatch, PgPool};
 use bitmagnet_torznab::{admit_pg, pg_router, Config, PgAdmissionError};
 use sqlx::postgres::PgPoolOptions;
@@ -94,7 +96,11 @@ async fn real_pg_router_matches_go_goldens_without_mutation() {
     ));
     assert_goose_mismatch_precedes_listener_bind(&reader_dsn).await;
 
-    let app = pg_router(Config::default().merge_defaults(), pool.clone());
+    let app = pg_router(
+        Config::default().merge_defaults(),
+        pool.clone(),
+        Duration::from_secs(20),
+    );
     let dir = goldens_dir();
     let corpus = load_corpus(&dir.join("corpus.jsonl"));
     assert_eq!(corpus.len(), 67, "the complete shared corpus is replayed");
@@ -170,6 +176,93 @@ async fn real_pg_router_matches_go_goldens_without_mutation() {
     assert_eq!(after, before, "Torznab replay must not mutate PostgreSQL");
 
     drop(app);
+    pool.close().await;
+}
+
+/// The torrents of a feed.
+async fn feed(app: &Router, query: &str) -> BTreeSet<String> {
+    values(&answer(app, query).await, "<guid>", "</guid>")
+}
+
+async fn answer(app: &Router, query: &str) -> String {
+    let request = Request::builder()
+        .uri(format!("/torznab/?limit=100&{query}"))
+        .body(Body::empty())
+        .expect("a request");
+    let response = app.clone().oneshot(request).await.expect("a response");
+    assert_eq!(response.status(), StatusCode::OK, "{query}");
+    let body = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .expect("a body");
+    String::from_utf8(body.to_vec()).expect("UTF-8")
+}
+
+/// Whatever is between `start` and `end`.
+fn values(xml: &str, start: &str, end: &str) -> BTreeSet<String> {
+    xml.split(start)
+        .skip(1)
+        .filter_map(|rest| rest.split_once(end))
+        .map(|(value, _)| value.to_owned())
+        .collect()
+}
+
+/// The same as Go's `TestCategoriesOfAFeed`, on the same torrents.
+#[tokio::test]
+#[ignore = "requires Go-seeded disposable PostgreSQL (set BITMAGNET_TORZNAB_TEST_DATABASE_URL)"]
+async fn a_torrent_is_in_one_of_the_categories_that_are_asked_for() {
+    let reader_dsn = test_dsn().expect("BITMAGNET_TORZNAB_TEST_DATABASE_URL");
+    let pool = readonly_pool(&reader_dsn).await;
+    let app = pg_router(
+        Config::default().merge_defaults(),
+        pool.clone(),
+        Duration::from_secs(20),
+    );
+
+    let caps = answer(&app, "t=caps").await;
+    let mut offered = values(&caps, "<category id=\"", "\"");
+    offered.extend(values(&caps, "<subcat id=\"", "\""));
+    assert_eq!(offered.len(), 19, "{offered:?}");
+
+    let mut feeds = BTreeMap::new();
+    for category in &offered {
+        let found = feed(&app, &format!("t=search&cat={category}")).await;
+        assert!(!found.is_empty(), "cat={category}");
+        feeds.insert(category, found);
+    }
+    let all = feed(&app, "t=search").await;
+    let other = &feeds[&"8000".to_owned()];
+    assert!(other.len() < all.len(), "cat=8000 is not everything");
+    for (one, found) in &feeds {
+        for (another, more) in &feeds {
+            let query = format!("t=search&cat={one},{another}");
+            assert_eq!(feed(&app, &query).await, found | more, "{query}");
+        }
+    }
+
+    for function in ["search", "movie", "tvsearch", "music", "book"] {
+        for unknown in ["1000", "0", "-2000", "4294969296", "1000,9000"] {
+            let query = format!("t={function}&cat={unknown}");
+            assert_eq!(feed(&app, &query).await, BTreeSet::new(), "{query}");
+        }
+        for (one, same) in [
+            // One that is not offered doesn't change what the others find.
+            ("2000", "1000,2000,2010"),
+            ("2040", "2040,2070"),
+            // On its own it stands for its main category.
+            ("5000", "5070"),
+            ("5000", "1000,5070"),
+            ("2000,5000", "5070,2010"),
+            // No number is no condition.
+            ("", "x"),
+        ] {
+            let want = feed(&app, &format!("t={function}&cat={one}")).await;
+            let query = format!("t={function}&cat={same}");
+            assert_eq!(feed(&app, &query).await, want, "{query}");
+        }
+        let without = feed(&app, &format!("t={function}")).await;
+        let query = format!("t={function}&cat=");
+        assert_eq!(feed(&app, &query).await, without, "{query}");
+    }
     pool.close().await;
 }
 
