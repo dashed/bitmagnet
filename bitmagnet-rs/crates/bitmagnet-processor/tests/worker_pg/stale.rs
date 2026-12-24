@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use bitmagnet_blocking::{hold_unchanged, input_versions, Hold};
+use bitmagnet_blocking::{input_versions, UnchangedTorrents};
 use sqlx::PgConnection;
 use tokio::sync::oneshot;
 
@@ -479,9 +479,9 @@ async fn only_what_is_written_is_locked_and_no_more_than_it_takes() {
         HASH_A.parse().expect("a hash"),
         HASH_B.parse().expect("a hash"),
     );
-    for (hold, lets_in) in [
-        (Hold::ToSave, &["its first hint", "a new source"][..]),
-        (Hold::ToDelete, &[]),
+    for (saves, lets_in) in [
+        (true, &["its first hint", "a new source"][..]),
+        (false, &[]),
     ] {
         reset(&pool).await;
         for info_hash in [HASH_A, HASH_B] {
@@ -493,12 +493,16 @@ async fn only_what_is_written_is_locked_and_no_more_than_it_takes() {
             .await
             .expect("read the versions");
         touch(&mut connection, &[HASH_B]).await;
-        let mut tx = pool.begin().await.expect("begin");
-        let held = hold_unchanged(&mut tx, &read, hold).await.expect("lock");
-        assert_eq!(
-            (held.unchanged(), held.changed()),
-            (&[kept][..], &[changed][..])
-        );
+        let (save, delete) = if saves {
+            (read, BTreeMap::new())
+        } else {
+            (BTreeMap::new(), read)
+        };
+        let held = UnchangedTorrents::begin(&pool, &save, &delete)
+            .await
+            .expect("lock");
+        let to_save: &[_] = if saves { &[kept] } else { &[] };
+        assert_eq!(held.to_save(), to_save);
 
         for (name, sql) in WRITERS {
             for (info_hash, gets_in) in [(HASH_A, lets_in.contains(&name)), (HASH_B, true)] {
@@ -510,15 +514,24 @@ async fn only_what_is_written_is_locked_and_no_more_than_it_takes() {
                 let written = sqlx::query(sql).bind(info_hash).execute(&mut *other).await;
                 other.rollback().await.expect("roll back");
                 match written {
-                    Ok(_) => assert!(gets_in, "{hold:?}: {name} of {info_hash} gets in"),
+                    Ok(_) => assert!(gets_in, "saves={saves}: {name} of {info_hash} gets in"),
                     Err(error) => {
                         let code = error.as_database_error().and_then(|error| error.code());
-                        assert_eq!(code.as_deref(), Some("55P03"), "{hold:?}: {name}: {error}");
-                        assert!(!gets_in, "{hold:?}: {name} of {info_hash} has to wait");
+                        assert_eq!(
+                            code.as_deref(),
+                            Some("55P03"),
+                            "saves={saves}: {name}: {error}"
+                        );
+                        assert!(!gets_in, "saves={saves}: {name} of {info_hash} has to wait");
                     }
                 }
             }
         }
-        tx.rollback().await.expect("roll back");
+        assert_eq!(held.commit().await.expect("commit"), [changed]);
+        let left: Vec<_> = (input_versions(&mut connection, &[kept, changed]).await)
+            .expect("read the versions")
+            .into_keys()
+            .collect();
+        assert!(left.contains(&changed) && left.contains(&kept) == saves);
     }
 }

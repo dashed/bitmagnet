@@ -134,7 +134,7 @@ use futures::FutureExt;
 use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec};
 
 use crate::liveness::{WorkerLiveness, WorkerPhase};
-use crate::rerun::Rerun;
+use crate::rerun::JobRun;
 use crate::writer_plan::{load_live_writer_plan, load_writer_plan_observed, split_jobs};
 use crate::{
     check_organic_payload, check_payload_key_set, persist_writer_plan, BlockingFailure,
@@ -294,8 +294,6 @@ struct JobNotes {
     refused: OnceLock<AbstainReason>,
     /// The torrents carved out of the job, by reason, if it was persisted.
     carved: OnceLock<Vec<CarveReason>>,
-    /// What the job has read, and what it leaves to be classified again.
-    rerun: Rerun,
 }
 
 /// Runtime knobs for [`ProcessTorrentWorker`].
@@ -570,27 +568,21 @@ impl ProcessTorrentWorker {
         let admission = self.admission();
         let notes = JobNotes::default();
         let claimed = OnceLock::new();
-        let outcome = self
-            .store
-            .consume_admitted_process_torrent_with(
-                admission,
-                &excluded,
-                Some(&notes.rerun),
-                |job| {
-                    let _ = claimed.set(Instant::now());
-                    self.liveness.arm_job(&job.id, self.config.job_timeout);
-                    tracing::info!(
-                        job_id = %job.id,
-                        priority = job.priority,
-                        retries = job.retries,
-                        "claimed process_torrent job"
-                    );
-                    self.handle(job, admission, &notes)
-                },
-            )
-            .await;
+        let (outcome, again) = JobRun::next(&self.store, admission, &excluded, |job, run| {
+            let _ = claimed.set(Instant::now());
+            self.liveness.arm_job(&job.id, self.config.job_timeout);
+            tracing::info!(
+                job_id = %job.id,
+                priority = job.priority,
+                retries = job.retries,
+                "claimed process_torrent job"
+            );
+            self.handle(job, run, admission, &notes)
+        })
+        .await;
         let sleep = match &outcome {
             Ok(outcome) => {
+                self.observe_rerun(outcome, again);
                 let unexcluded = self.observe(outcome, &notes);
                 unexcluded
                     || matches!(
@@ -790,10 +782,11 @@ impl ProcessTorrentWorker {
     async fn handle(
         &self,
         job: DequeuedJob,
+        run: Arc<JobRun>,
         admission: ProcessTorrentAdmission,
         notes: &JobNotes,
     ) -> JobVerdict {
-        let processed = AssertUnwindSafe(self.process(&job, admission, notes)).catch_unwind();
+        let processed = AssertUnwindSafe(self.process(&job, &run, admission, notes)).catch_unwind();
         let verdict = match tokio::time::timeout(self.config.job_timeout, processed).await {
             Ok(Ok(Ok(verdict))) => verdict,
             Ok(Ok(Err(Refusal::Abstain(reason, text)))) => {
@@ -825,6 +818,7 @@ impl ProcessTorrentWorker {
     async fn process(
         &self,
         job: &DequeuedJob,
+        run: &JobRun,
         admission: ProcessTorrentAdmission,
         notes: &JobNotes,
     ) -> Result<JobVerdict, Refusal> {
@@ -859,13 +853,7 @@ impl ProcessTorrentWorker {
             }
         };
         let pool = self.store.pool();
-        let has_read = |versions: &_| notes.rerun.has_read(&params, versions);
-        let plan = if self.materializer.is_live() {
-            load_live_writer_plan(pool, &self.materializer, &params, admission, has_read).await
-        } else {
-            load_writer_plan_observed(pool, &self.materializer, &params, has_read).await
-        };
-        let plan = match plan {
+        let plan = match run.load(pool, &self.materializer, &params, admission).await {
             Ok(plan) => plan,
             Err(error) if is_transient_plan_error(&error) => return Ok(go_handler_failure(&error)),
             Err(WriterPlanError::Materialize(MaterializeError::ResolverFailed(failure))) => {
@@ -894,9 +882,12 @@ impl ProcessTorrentWorker {
                 return Err(Refusal::Abstain(reason, error.to_string()));
             }
         };
-        match persist_writer_plan(pool, &plan, &self.store, self.blocking_manager.as_ref()).await {
+        let blocking_manager = self.blocking_manager.as_ref();
+        match run
+            .persist(pool, &plan, &self.store, blocking_manager)
+            .await
+        {
             Ok(receipt) => {
-                notes.rerun.put_back(&receipt.changed);
                 tracing::debug!(
                     job_id = %job.id,
                     persisted = receipt.persisted,
@@ -1035,7 +1026,6 @@ impl ProcessTorrentWorker {
     /// Count and log `outcome`, and exclude an abstained job. `true` when the
     /// abstained job could not be excluded.
     fn observe(&self, outcome: &AdmittedConsumeOutcome, notes: &JobNotes) -> bool {
-        self.observe_rerun(outcome, notes.rerun.again());
         let refused = notes.refused.get().copied();
         let label = match outcome {
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return false,

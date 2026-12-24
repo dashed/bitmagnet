@@ -1995,9 +1995,10 @@ new job first, two things can go wrong:
 Go does both, and so did the worker before this.
 
 **The rule.** A classification is saved only if the torrent is still the version that was
-classified. That is the rule for deletions (Milestone 15), and it is the same function,
-`hold_unchanged`. `persist_write_set` gets a version for every torrent that it writes, calls
-it in the transaction that writes, and leaves out what it does not return.
+classified. That is the rule for deletions (Milestone 15), and the same code compares both.
+A job writes in the transaction that `bitmagnet-blocking`'s `UnchangedTorrents` opens. It
+begins with the version of every torrent to save or delete, names the ones that may be
+saved, and does the deletions itself. Its commit returns the torrents that were left out.
 
 The torrents that changed are **put back**. A new job classifies them again, and the
 others are saved as usual:
@@ -2006,7 +2007,7 @@ others are saved as usual:
   a rematch stays a rematch.
 - It is inserted in the transaction that settles the old one. If that fails, the old job runs
   again as a whole.
-- It is due after `RERUN_PAUSE`, 5 seconds, so that whoever is writing the torrent is done.
+- It is due after 5 seconds (`RERUN_PAUSE`), so that whoever is writing the torrent is done.
   Without the pause, the worker would claim it again at once and ask TMDB time and again.
 - That is no failure. It uses up no retry, and the new job starts with all of its own.
 - If an identical job is already waiting, that one does the work.
@@ -2039,6 +2040,11 @@ If the look or the insert fails, one of two things happens:
   stayed, it would be the first job of each claim, and nothing else would be done. The same
   goes for the jobs of a split.
 
+The comparison and the look can't be used apart. The worker has both in `JobRun` (`rerun.rs`):
+`JobRun::next` runs a handler on the next job, and nothing else makes a `JobRun`. The
+handler loads and persists its plan through it, and when the job leaves the queue, `next`
+looks at what was read. Without a job, `persist_writer_plan` queues the new job itself.
+
 The look compares the torrent's row and its hint, not its associations, because the job has
 just written those. If another worker wrote them last, it read the torrent as it is, or its own
 job puts the torrent back.
@@ -2058,8 +2064,9 @@ Without it, jobs fail with `permission denied`, so the grant has to come before 
 The role for the GraphQL mutation `torrent.reprocess` needs `UPDATE (updated_at)` on
 `torrents` too, and its list of exact rights has it.
 
-**`torrent.reprocess`** has no job of its own. It saves what is unchanged, queues a job for
-the rest, and reports success.
+**`torrent.reprocess`** has no job of its own. It saves what is unchanged, and
+`persist_writer_plan` queues a job for the rest before it reports success. If that job can't be
+queued, the caller gets an error, though the others are saved.
 
 **What to watch.** `bitmagnet_process_torrent_worker_put_back_torrents_total` counts the
 torrents that were put back, and each such job logs one line with their number and its id. A

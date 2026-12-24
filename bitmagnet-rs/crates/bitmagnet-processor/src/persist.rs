@@ -8,7 +8,7 @@
 //! before blocking or opening a transaction.
 //!
 //! A torrent is written or deleted only if it is still the one that was
-//! classified ([`hold_unchanged`]). The others are left as they are, and the
+//! classified ([`UnchangedTorrents`]). The others are left as they are, and the
 //! caller has to classify them again.
 
 use std::borrow::Cow;
@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
 use bitmagnet_blocking::{
-    hold_unchanged, input_versions, BlockingError, BlockingStoreOp, DeleteTarget, Hold,
+    input_versions, BlockingError, BlockingStoreOp, DeleteTarget, UnchangedTorrents,
 };
 use bitmagnet_fts::Tsvector;
 use futures::future::BoxFuture;
@@ -28,9 +28,6 @@ use bitmagnet_model::{Content, InfoHash};
 use super::{infer_id, validate_info_hash, InputVersion, TorrentContentWrite, WriteSet};
 
 const BATCH_SIZE: usize = 100;
-
-/// [`hold_unchanged`] needs it.
-const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
 /// Error type accepted from a blocking-manager implementation.
 pub type BoxError = Box<dyn Error + Send + Sync + 'static>;
@@ -205,41 +202,37 @@ where
         return Ok(changed);
     }
 
-    let mut tx = pool.begin_with(BEGIN_SQL).await?;
-
-    let saves = hold_unchanged(&mut tx, &prepared.saves, Hold::ToSave).await?;
-    let deletes = hold_unchanged(&mut tx, &prepared.deletes, Hold::ToDelete).await?;
-    changed.extend(saves.changed().iter().chain(deletes.changed()));
-    prepared.keep_only(saves.unchanged());
+    let mut unchanged = UnchangedTorrents::begin(pool, &prepared.saves, &prepared.deletes).await?;
+    prepared.keep_only(unchanged.to_save());
+    let saved: Vec<_> = (unchanged.to_save().iter())
+        .map(|info_hash| info_hash.as_slice().to_vec())
+        .collect();
+    let tx = unchanged.transaction();
 
     for chunk in prepared.contents.chunks(BATCH_SIZE) {
-        upsert_content_batch(&mut tx, chunk).await?;
+        upsert_content_batch(tx, chunk).await?;
     }
 
-    if !write_set.delete_ids.is_empty() && !saves.unchanged().is_empty() {
+    if !write_set.delete_ids.is_empty() && !saved.is_empty() {
         sqlx::query(
             "DELETE FROM torrent_contents \
              WHERE id = ANY($1::text[]) AND info_hash = ANY($2::bytea[])",
         )
         .bind(&write_set.delete_ids)
-        .bind((saves.unchanged().iter().map(InfoHash::as_slice)).collect::<Vec<_>>())
-        .execute(&mut *tx)
+        .bind(&saved)
+        .execute(&mut **tx)
         .await?;
     }
 
     for chunk in prepared.torrent_contents.chunks(BATCH_SIZE) {
-        upsert_torrent_contents(&mut tx, chunk).await?;
+        upsert_torrent_contents(tx, chunk).await?;
     }
 
     for chunk in prepared.tags.chunks(BATCH_SIZE) {
-        insert_tags(&mut tx, chunk).await?;
+        insert_tags(tx, chunk).await?;
     }
 
-    if !deletes.unchanged().is_empty() {
-        deletes.delete(&mut tx).await?;
-    }
-
-    tx.commit().await?;
+    changed.extend(unchanged.commit().await?);
     Ok(changed)
 }
 

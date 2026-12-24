@@ -64,7 +64,6 @@ pub use persist::{
     persist_write_set, BlockingFailure, BlockingManager, BoxError, ContentPersistence,
     ContentPersistenceKey, PersistError, TorrentContentPersistence,
 };
-pub use rerun::{rerun_job, RERUN_PAUSE};
 pub use runtime::{
     CausalShadowComparison, MirrorMetrics, ShadowMetrics, ShadowRuntime, ShadowRuntimeError,
 };

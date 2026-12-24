@@ -4,14 +4,14 @@
 //! A torrent is classified from rows that were read earlier: the answers of TMDB
 //! take a while, and a hash to delete can wait for a flush long after that. By
 //! then someone may have written the torrent, or brought it back. So whoever
-//! saves or deletes a classified torrent names the version that was read, and
-//! [`hold_unchanged`] compares it once nobody else can write the torrent. A bare
-//! hash is not enough to call it.
+//! saves or deletes a classified torrent names the version that was read, and it
+//! is compared once nobody else can write the torrent. [`UnchangedTorrents`] does
+//! that for a job, and a flush of the blocking manager for itself.
 
 use std::collections::BTreeMap;
 
 use bitmagnet_model::InfoHash;
-use sqlx::{Connection as _, PgConnection, Postgres, Row, Transaction};
+use sqlx::{Connection as _, PgConnection, PgPool, Postgres, Row, Transaction};
 
 /// Which committed rows a torrent was classified from: its own, its hint's and
 /// its associations'. Two are equal only if none of these was written, removed,
@@ -45,7 +45,7 @@ pub struct DeleteTarget {
 
 /// What the locks of [`hold_unchanged`] are for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hold {
+pub(crate) enum Hold {
     /// To write the torrent's associations. This lets in whoever adds a hint or
     /// a source, as a crawler does each time it finds the torrent again. A hint
     /// that comes in like this was written after the comparison.
@@ -58,44 +58,80 @@ pub enum Hold {
     ToDeleteOnceFree,
 }
 
-/// The torrents that a transaction holds, until it ends.
-///
-/// Those that are gone are in neither list.
+/// The torrents that a transaction holds until it ends, and those that were
+/// written since they were read, or that someone is writing. It does not hold
+/// the latter. Those that are gone are in neither list.
 #[derive(Debug, Default)]
-#[must_use = "a torrent that changed must be classified again"]
-pub struct Held {
-    unchanged: Vec<InfoHash>,
+pub(crate) struct Held {
+    pub(crate) unchanged: Vec<InfoHash>,
+    pub(crate) changed: Vec<InfoHash>,
+}
+
+/// A transaction that writes classified torrents, as long as they are still what
+/// was read.
+///
+/// Every job that saves or deletes a classification does it through this. It is
+/// [begun](Self::begin) with the versions that were read, and leaves out the
+/// torrents that have changed. [`Self::commit`] returns those. Without it nothing
+/// is written.
+#[derive(Debug)]
+#[must_use = "nothing is written until it is committed"]
+pub struct UnchangedTorrents {
+    transaction: Transaction<'static, Postgres>,
+    saves: Vec<InfoHash>,
+    deletes: Vec<InfoHash>,
     changed: Vec<InfoHash>,
-    can_delete: bool,
 }
 
-impl Held {
-    /// The torrents that are what was read, and stay it.
-    #[must_use]
-    pub fn unchanged(&self) -> &[InfoHash] {
-        &self.unchanged
+impl UnchangedTorrents {
+    /// Locks those of these torrents that are still the version that was read. It
+    /// waits for nobody: a torrent that someone is writing counts as changed.
+    ///
+    /// The role needs `SELECT`, and `UPDATE` on at least one column, which
+    /// PostgreSQL asks for to lock a row: on `torrents` and `torrent_contents`,
+    /// and to delete also on `torrent_hints`.
+    pub async fn begin(
+        pool: &PgPool,
+        save: &BTreeMap<InfoHash, InputVersion>,
+        delete: &BTreeMap<InfoHash, InputVersion>,
+    ) -> Result<Self, sqlx::Error> {
+        let mut transaction = pool.begin_with(BEGIN_SQL).await?;
+        let saves = hold_unchanged(&mut transaction, save, Hold::ToSave).await?;
+        let deletes = hold_unchanged(&mut transaction, delete, Hold::ToDelete).await?;
+        Ok(Self {
+            transaction,
+            saves: saves.unchanged,
+            deletes: deletes.unchanged,
+            changed: [saves.changed, deletes.changed].concat(),
+        })
     }
 
-    /// The torrents that were written since, or that someone is writing. They
-    /// are not held.
+    /// The torrents to save that have not changed. Nothing may be written for
+    /// another one.
     #[must_use]
-    pub fn changed(&self) -> &[InfoHash] {
-        &self.changed
+    pub fn to_save(&self) -> &[InfoHash] {
+        &self.saves
     }
 
-    /// Deletes the unchanged torrents, in the transaction that holds them.
-    pub async fn delete(
-        &self,
-        transaction: &mut Transaction<'_, Postgres>,
-    ) -> Result<(), sqlx::Error> {
-        assert!(self.can_delete, "these torrents are held to save them");
-        sqlx::query(DELETE_SQL)
-            .bind(raw(&self.unchanged))
-            .execute(&mut **transaction)
-            .await
-            .map(drop)
+    /// Where [these torrents](Self::to_save) are written.
+    pub fn transaction(&mut self) -> &mut Transaction<'static, Postgres> {
+        &mut self.transaction
+    }
+
+    /// Deletes the torrents to delete that have not changed, and commits.
+    ///
+    /// Returns the torrents that were left out because they had changed. They have
+    /// to be classified again.
+    #[must_use = "a torrent that changed must be classified again"]
+    pub async fn commit(mut self) -> Result<Vec<InfoHash>, sqlx::Error> {
+        delete(&mut self.transaction, &self.deletes).await?;
+        self.transaction.commit().await?;
+        Ok(self.changed)
     }
 }
+
+/// [`hold_unchanged`] needs it.
+const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
 const INPUT_VERSIONS_SQL: &str = "SELECT t.info_hash, t.xmin::text AS torrent, \
      coalesce((SELECT h.xmin::text FROM public.torrent_hints h \
@@ -188,19 +224,13 @@ pub async fn input_versions(
 /// Locks those of these torrents that are still the version that was read, and
 /// no others.
 ///
-/// Every write of a classification goes through here, a deletion too. The
-/// transaction must be `READ COMMITTED`. It needs `SELECT`, and `UPDATE` on at
-/// least one column, which PostgreSQL asks for to lock a row: on `torrents` and
-/// `torrent_contents`, and to delete also on `torrent_hints`.
-pub async fn hold_unchanged(
+/// The transaction must be `READ COMMITTED`.
+pub(crate) async fn hold_unchanged(
     transaction: &mut Transaction<'_, Postgres>,
     read: &BTreeMap<InfoHash, InputVersion>,
     hold: Hold,
 ) -> Result<Held, sqlx::Error> {
-    let mut held = Held {
-        can_delete: hold != Hold::ToSave,
-        ..Held::default()
-    };
+    let mut held = Held::default();
     let mut left = read.clone();
     while !left.is_empty() {
         let mut attempt = transaction.begin().await?;
@@ -277,8 +307,23 @@ async fn lock(
         .collect()
 }
 
+/// Deletes these torrents. The transaction has to hold them.
+pub(crate) async fn delete(
+    transaction: &mut Transaction<'_, Postgres>,
+    info_hashes: &[InfoHash],
+) -> Result<(), sqlx::Error> {
+    if info_hashes.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(DELETE_SQL)
+        .bind(raw(info_hashes))
+        .execute(&mut **transaction)
+        .await
+        .map(drop)
+}
+
 /// Which of these torrents exist, in whatever version.
-pub async fn still_there(
+pub(crate) async fn still_there(
     connection: &mut PgConnection,
     targets: &[DeleteTarget],
 ) -> Result<Vec<InfoHash>, sqlx::Error> {

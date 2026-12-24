@@ -20,13 +20,13 @@ use async_graphql::{Context, MaybeUndefined, PathSegment, ServerError};
 use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_processor::{
-    load_writer_plan, persist_writer_plan, rerun_job, BlockingManager as ProcessorBlockingManager,
-    BoxError, DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError,
-    RetryPublishReceipt, RetryPublisher, WriterPlanError,
+    load_writer_plan, persist_writer_plan, BlockingManager as ProcessorBlockingManager, BoxError,
+    DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError, RetryPublishReceipt,
+    RetryPublisher, WriterPlanError,
 };
 use bitmagnet_queue::{
     process_torrent_job, JobError, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
-    QueuePgError, QueueStore, CLASSIFY_MODE_DEFAULT, CLASSIFY_MODE_REMATCH,
+    QueueStore, CLASSIFY_MODE_DEFAULT, CLASSIFY_MODE_REMATCH,
 };
 use futures::future::BoxFuture;
 use serde_json::Value;
@@ -107,10 +107,6 @@ pub enum TorrentReprocessMutationsError {
     /// The Go-compatible retry job could not be built.
     #[error("torrent reprocess retry job construction failed: {0}")]
     Job(#[from] JobError),
-    /// Some torrents changed meanwhile, and no job could be queued for them. The
-    /// others are saved.
-    #[error("torrent reprocess could not queue the torrents that changed meanwhile: {0}")]
-    Rerun(#[source] QueuePgError),
     /// The kernel's retry ledger held a hash that is not 40 hex characters.
     #[error("torrent reprocess retry ledger has an invalid info hash {0}")]
     InvalidRetryHash(String),
@@ -226,23 +222,14 @@ impl TorrentReprocessMutationsRuntime for PgTorrentReprocessMutationsRuntime {
             store: &self.queue,
             job: retry_job,
         };
-        let receipt =
-            persist_writer_plan(&self.pool, &plan, &publisher, &RefusingBlockingManager).await?;
-        // The caller gets success: the queue does the rest of what they asked.
-        let params = ProcessTorrentParams {
+        // A torrent that has changed meanwhile goes into a job, and the caller gets
+        // success: the queue does the rest of what they asked.
+        let request = ProcessTorrentParams {
             classifier_workflow: DEFAULT_WORKFLOW.to_owned(),
             ..params
         };
-        if let Some(job) = rerun_job(&params, &receipt.changed, 0)? {
-            tracing::info!(
-                torrents = receipt.changed.len(),
-                "torrents changed while torrent.reprocess was running; queueing a job for them"
-            );
-            self.queue
-                .insert_job_idempotent(&job)
-                .await
-                .map_err(TorrentReprocessMutationsError::Rerun)?;
-        }
+        let blocking_manager = &RefusingBlockingManager;
+        persist_writer_plan(&self.pool, &request, &plan, &publisher, blocking_manager).await?;
         Ok(())
     }
 }

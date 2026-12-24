@@ -23,6 +23,7 @@ use sqlx::PgPool;
 use crate::live::ResolveScope;
 use crate::load::{ContentAmbiguity, HintAdmission};
 use crate::persist::{persist_write_set_with_episode_objects, validate_persistence_input};
+use crate::rerun::rerun_job;
 use crate::supported_subset::{
     has_explicit_attach_flags_off, has_explicit_attach_flags_on, has_explicit_default_workflow,
     has_only_boolean_attach_flags, has_organic_workflow,
@@ -216,13 +217,6 @@ impl WriterPlan {
         &self.content_persistence
     }
 
-    /// Borrow the classified version of each torrent that the write-set saves
-    /// or deletes. The writer touches no other version.
-    #[must_use]
-    pub fn versions(&self) -> &BTreeMap<String, InputVersion> {
-        &self.versions
-    }
-
     /// Hashes that a persisting writer must republish before persisting successes.
     ///
     /// Missing requested hashes form an order- and duplicate-preserving prefix;
@@ -280,16 +274,11 @@ impl RetryPublisher for QueueStore {
 
 /// Durable side-effect receipt from successful writer-plan coordination.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use = "the changed torrents must be classified again"]
 pub struct PersistWriterPlanReceipt {
     /// Present only for a partial-success plan that published retry intent.
     pub retry: Option<RetryPublishReceipt>,
     /// False only for a plan with nothing to classify, delete or retry.
     pub persisted: bool,
-    /// The torrents that were neither saved nor deleted, because someone has
-    /// written them since they were read, or is writing them. The caller has to
-    /// have them classified again ([`crate::rerun_job`]).
-    pub changed: BTreeSet<InfoHash>,
 }
 
 /// Persist one validated writer plan with Go's retry-before-persist ordering.
@@ -306,15 +295,55 @@ pub struct PersistWriterPlanReceipt {
 /// of the job to succeed. Go differs. It ignores the deletions of a job in which
 /// no torrent is classified, and acknowledges or fails that job without them.
 ///
-/// Every Rust writer of a classification comes through here, and a torrent is
-/// written only if it is still what was classified. Go differs in that too: it
-/// writes what it worked out, whatever has happened to the torrent meanwhile.
+/// A torrent is written only if it is still what was classified. If it is not, or
+/// if someone is writing it, a new job classifies it again, as `request` asks. It
+/// is queued before this returns. Go differs in that too: it writes what it
+/// worked out, whatever has happened to the torrent meanwhile.
+///
+/// This is for a caller that is not a job itself. The worker's jobs queue the new
+/// one when they end.
 pub async fn persist_writer_plan<B, R>(
     pool: &PgPool,
+    request: &ProcessTorrentParams,
     plan: &WriterPlan,
     retry_publisher: &R,
     blocking_manager: &B,
 ) -> Result<PersistWriterPlanReceipt, PersistWriterPlanError>
+where
+    B: BlockingManager + ?Sized,
+    R: RetryPublisher + ?Sized,
+{
+    let (receipt, changed) =
+        persist_unchanged(pool, plan, retry_publisher, blocking_manager).await?;
+    let queued = async {
+        let Some(job) = rerun_job(request, &changed, 0)? else {
+            return Ok(());
+        };
+        tracing::info!(
+            torrents = changed.len(),
+            "torrents changed while they were being classified; queueing a job for them"
+        );
+        let store = QueueStore::new(pool.clone());
+        store.insert_job_idempotent(&job).await.map(drop)
+    };
+    match queued.await {
+        Ok(()) => Ok(receipt),
+        Err(source) => Err(PersistWriterPlanError::Rerun {
+            torrents: changed.len(),
+            source,
+        }),
+    }
+}
+
+/// [`persist_writer_plan`] without the new job. Also returns the torrents that
+/// need one.
+#[must_use = "the changed torrents must be classified again"]
+pub(crate) async fn persist_unchanged<B, R>(
+    pool: &PgPool,
+    plan: &WriterPlan,
+    retry_publisher: &R,
+    blocking_manager: &B,
+) -> Result<(PersistWriterPlanReceipt, BTreeSet<InfoHash>), PersistWriterPlanError>
 where
     B: BlockingManager + ?Sized,
     R: RetryPublisher + ?Sized,
@@ -370,18 +399,18 @@ async fn persist_writer_plan_with<R, P>(
     plan: &WriterPlan,
     retry_publisher: &R,
     persister: &P,
-) -> Result<PersistWriterPlanReceipt, PersistWriterPlanError>
+) -> Result<(PersistWriterPlanReceipt, BTreeSet<InfoHash>), PersistWriterPlanError>
 where
     R: RetryPublisher + ?Sized,
     P: WriterPlanPersister + ?Sized,
 {
     if !plan.write_set.has_work() {
         return if plan.retry_info_hashes().is_empty() {
-            Ok(PersistWriterPlanReceipt {
+            let receipt = PersistWriterPlanReceipt {
                 retry: None,
                 persisted: false,
-                changed: BTreeSet::new(),
-            })
+            };
+            Ok((receipt, BTreeSet::new()))
         } else {
             Err(PersistWriterPlanError::AllFailed {
                 failures: plan.failures.clone(),
@@ -418,11 +447,13 @@ where
         )
         .await;
     match changed {
-        Ok(changed) => Ok(PersistWriterPlanReceipt {
-            retry,
-            persisted: true,
-            changed,
-        }),
+        Ok(changed) => {
+            let receipt = PersistWriterPlanReceipt {
+                retry,
+                persisted: true,
+            };
+            Ok((receipt, changed))
+        }
         Err(source) => Err(PersistWriterPlanError::Persist { retry, source }),
     }
 }
@@ -446,6 +477,13 @@ pub enum PersistWriterPlanError {
         retry: Option<RetryPublishReceipt>,
         #[source]
         source: PersistError,
+    },
+    /// The other torrents are written.
+    #[error("no job could be queued for {torrents} torrents that changed meanwhile: {source}")]
+    Rerun {
+        torrents: usize,
+        #[source]
+        source: QueuePgError,
     },
 }
 
@@ -1397,7 +1435,7 @@ mod tests {
             fail: false,
         };
 
-        let receipt = persist_writer_plan_with(&plan, &publisher, &persister)
+        let (receipt, _) = persist_writer_plan_with(&plan, &publisher, &persister)
             .await
             .expect("partial failure publishes then persists");
 
@@ -1447,7 +1485,7 @@ mod tests {
             fail: false,
         };
 
-        let receipt = persist_writer_plan_with(&plan, &publisher, &persister)
+        let (receipt, _) = persist_writer_plan_with(&plan, &publisher, &persister)
             .await
             .expect("active retry fingerprint is Go-compatible success");
 
@@ -1686,7 +1724,7 @@ mod tests {
             fail: false,
         };
 
-        let receipt = persist_writer_plan_with(&plan, &publisher, &persister)
+        let (receipt, _) = persist_writer_plan_with(&plan, &publisher, &persister)
             .await
             .expect("all-success plan persists without retry");
 
@@ -1793,7 +1831,7 @@ mod tests {
             let name = case.name;
             assert_eq!(outcome.is_ok(), case.ok, "{name}");
             assert_eq!(
-                outcome.is_ok_and(|receipt| receipt.persisted),
+                outcome.is_ok_and(|(receipt, _)| receipt.persisted),
                 case.events.contains(&"persist"),
                 "{name}"
             );
@@ -1832,7 +1870,7 @@ mod tests {
             .expect("parse lazy test pool URL");
         pool.close().await;
 
-        let error = persist_writer_plan(&pool, &plan, &publisher, &PanicBlocker)
+        let error = persist_writer_plan(&pool, &params, &plan, &publisher, &PanicBlocker)
             .await
             .expect_err("publish failure must precede blocker and closed pool access");
 

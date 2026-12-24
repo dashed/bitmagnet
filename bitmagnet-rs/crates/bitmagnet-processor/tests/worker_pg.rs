@@ -329,15 +329,15 @@ async fn success_persists_exactly_what_the_direct_writer_path_persists() {
         .await
         .expect("compose writer plan");
     assert_eq!(plan.write_set().torrent_contents.len(), 2);
-    let receipt = persist_writer_plan(
+    persist_writer_plan(
         &pool,
+        &params,
         &plan,
         &store,
         &PersistentBlockingManager::new(pool.clone()),
     )
     .await
     .expect("persist writer plan directly");
-    assert_eq!(receipt.changed, BTreeSet::new());
     let direct = live_image(&pool).await;
     assert!(direct.iter().filter(|row| row.starts_with("tc ")).count() == 2);
 
