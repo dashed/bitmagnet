@@ -321,7 +321,9 @@ def World.ours (rules : Rules) (ids : List Nat) (me : Tx) (w : World) : Event �
             gone := are .gone ++ w.mine.gone } }
         else
           some { w.letGo me call.left with mine := { w.mine with
-            call := some { hold := call.hold, code := call.code, left := are .unchanged, todo := call.code.statements }
+            -- Another round, with those that are left, if there are any.
+            call := if are .unchanged = [] then none else
+              some { hold := call.hold, code := call.code, left := are .unchanged, todo := call.code.statements }
             changed := are .changed ++ w.mine.changed
             gone := are .gone ++ w.mine.gone } }
       else none
@@ -1176,7 +1178,7 @@ private theorem ours_fine {rules : Rules} {ids : List Nat} {me : Tx} {w w' : Wor
         simp only [World.letGo]
         rw [ite_eq_right fun left => apart h left hold m]
         exact lock
-      · cases isNew
+      · split at isNew <;> cases isNew
         refine ⟨busy, ⟨callFine.code, fun r v l => (by cases l), .inl ⟨rfl, ?_⟩, fun rows v => (by cases v)⟩,
           fun h m => apart h (mem_are.1 m).1, rests⟩
         simp only [callFine.code]; exact code_fits call.hold
@@ -1442,18 +1444,23 @@ private theorem step_one {rules : Rules} {ids : List Nat} {me : Tx} {w w' : Worl
       · rcases one with ⟨asked, no⟩ | ⟨asked, what, is, only⟩
         · have left := asks.1 asked
           by_cases verdict : call.verdict ids (viewOf w.mine.read ids h) h = .unchanged
-          · refine .inl ⟨⟨_, rfl, mem.2 ⟨left, verdict⟩⟩, fun what a => ?_⟩
+          · have some := List.ne_nil_of_mem (mem.2 ⟨left, verdict⟩)
+            refine .inl ⟨⟨_, ite_eq_right some, mem.2 ⟨left, verdict⟩⟩, fun what a => ?_⟩
             rcases (between _).1 a with ⟨ne, _, is⟩ | is
             · exact ne (is.symm.trans verdict)
             · exact no what is
           · refine .inr ⟨fun ⟨_, is, m⟩ => ?_, call.verdict ids (viewOf w.mine.read ids h) h,
               (between _).2 (.inl ⟨verdict, left, rfl⟩), fun other a => ?_⟩
-            · cases is; exact verdict (mem.1 m).2
+            · simp only at is
+              split at is <;> cases is
+              exact verdict (mem.1 m).2
             · rcases (between _).1 a with ⟨_, _, is⟩ | is
               · exact is.symm
               · exact absurd is (no other)
         · refine .inr ⟨fun ⟨_, is, m⟩ => ?_, what, (between _).2 (.inr is), fun other a => ?_⟩
-          · cases is; exact asked (asks.2 (mem.1 m).1)
+          · simp only at is
+            split at is <;> cases is
+            exact asked (asks.2 (mem.1 m).1)
           · rcases (between _).1 a with ⟨_, left, _⟩ | is
             · exact absurd (asks.2 left) asked
             · exact only other is
@@ -1499,7 +1506,8 @@ theorem each_round_has_fewer_torrents {rules : Rules} {ids : List Nat} {me : Tx}
     split at ours <;> cases ours
     · cases again
     · rename_i some
-      cases again
+      simp only at again
+      split at again <;> cases again
       have ⟨h, m⟩ := List.exists_mem_of_ne_nil _ some
       have ⟨left, verdict⟩ := mem_are.1 m
       refine List.length_filter_lt_length_iff_exists.2 ⟨h, left, ?_⟩
@@ -1797,7 +1805,8 @@ private theorem step_quiet {ids : List Nat} {me : Tx} {h : Nat} {rows : Row → 
           split at m
           · exact quiet.locks p x (List.mem_filter.1 m).1
           · exact quiet.locks p x m
-        · cases isNew
+        · simp only at isNew
+          split at isNew <;> cases isNew
           simp only [callFine.code]
           exact first_gets
 
