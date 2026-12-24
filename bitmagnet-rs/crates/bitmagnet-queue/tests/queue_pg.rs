@@ -23,6 +23,8 @@ use consume::{consume_one, consume_process_torrent};
 use prometheus::Encoder as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 
 const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
@@ -2319,16 +2321,106 @@ async fn a_job_that_outlives_the_grace_of_a_stop_is_dropped() {
     assert!(
         metrics.contains("bitmagnet_queue_worker_dropped_jobs_total{queue=\"worker_loop_test\"} 1")
     );
-    // The rollback is on its way when the loop returns.
+    is_given_back(&pool, "first").await;
+}
+
+/// A stop does not wait for a claim. PostgreSQL may have locked a job for it by
+/// then, and the worker not know yet. The job is free again once the answer or
+/// the end of the worker's connection gets through, and is as it was.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_stop_during_a_claim_gives_the_job_back() {
+    const JOB: &str = "claimed-unheard";
+    let pool = connect().await;
+    for answered in [true, false] {
+        seed_loop_jobs(&pool, &[JOB]).await;
+        let claim = UnheardClaim::of(JOB).await;
+        let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+        let stop = async {
+            claim.held.notified().await;
+            assert!(!job_row(&pool, JOB).await.2, "the claim has the job");
+        };
+        let run = run_loop(&claim.pool, &queue, &LOOP_PACE, stop);
+        let (stopped, _) = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the stop does not wait for the claim");
+        assert_eq!(stopped.dropped, None);
+        assert_eq!(queue.did(), [Did::Flushed(Flush::Last)]);
+        assert!(!job_row(&pool, JOB).await.2, "nobody has answered yet");
+        if answered {
+            claim.goes_on.notify_one();
+        } else {
+            // As when the process ends.
+            claim.link.abort();
+        }
+        is_given_back(&pool, JOB).await;
+    }
+}
+
+/// A connection whose answer to a claim is held back: the one that names `job`.
+struct UnheardClaim {
+    pool: PgPool,
+    /// The answer is here, so PostgreSQL has locked the job.
+    held: Arc<tokio::sync::Notify>,
+    goes_on: Arc<tokio::sync::Notify>,
+    link: tokio::task::JoinHandle<()>,
+}
+
+impl UnheardClaim {
+    async fn of(job: &'static str) -> Self {
+        let options = PgConnectOptions::from_str(&database_url()).unwrap();
+        let server = (options.get_host().to_owned(), options.get_port());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (held, goes_on) = <(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>::default();
+        let link = tokio::spawn({
+            let (held, goes_on) = (Arc::clone(&held), Arc::clone(&goes_on));
+            async move {
+                let (mut worker, _) = listener.accept().await.unwrap();
+                let mut server = TcpStream::connect(server).await.unwrap();
+                let (mut requests, mut to_worker) = worker.split();
+                let (mut answers, mut to_server) = server.split();
+                let answers = async {
+                    let mut answer = vec![0; 1 << 16];
+                    while let Ok(size @ 1..) = answers.read(&mut answer).await {
+                        let answer = &answer[..size];
+                        if answer.windows(job.len()).any(|part| part == job.as_bytes()) {
+                            held.notify_one();
+                            goes_on.notified().await;
+                        }
+                        if to_worker.write_all(answer).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = answers => {}
+                    _ = tokio::io::copy(&mut requests, &mut to_server) => {}
+                }
+            }
+        });
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.host("127.0.0.1").port(port))
+            .await
+            .unwrap();
+        Self {
+            pool,
+            held,
+            goes_on,
+            link,
+        }
+    }
+}
+
+/// The rollback may still be on its way when the loop returns.
+async fn is_given_back(pool: &PgPool, job: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !job_row(&pool, "first").await.2 {
+    while !job_row(pool, job).await.2 {
         assert!(tokio::time::Instant::now() < deadline, "the row is locked");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(
-        job_row(&pool, "first").await,
-        ("pending".to_owned(), 0, true)
-    );
+    assert_eq!(job_row(pool, job).await, ("pending".to_owned(), 0, true));
 }
 
 /// What a job committed before its timeout stays, and the job is tried again.
