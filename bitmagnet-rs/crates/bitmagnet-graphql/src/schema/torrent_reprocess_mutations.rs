@@ -21,8 +21,8 @@ use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_processor::{
     load_writer_plan, persist_writer_plan, BlockingManager as ProcessorBlockingManager, BoxError,
-    DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError, RetryPublishReceipt,
-    RetryPublisher, WriterPlanError,
+    DeleteTarget, MaterializeError, Materializer, PersistWriterPlanError, RetryPublisher,
+    WriterPlanError,
 };
 use bitmagnet_queue::{
     process_torrent_job, JobError, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
@@ -65,12 +65,16 @@ const WRITER_TABLE_GRANTS: [(&str, &str); 14] = [
     ("torrents", "SELECT"),
     ("torrents_torrent_sources", "SELECT"),
 ];
-/// Column grants beyond the table grants: the idempotent retry insert's
-/// `RETURNING id` and its `ON CONFLICT (fingerprint) WHERE status ...` arbiter.
-const WRITER_COLUMN_GRANTS: [(&str, &str, &str); 3] = [
+/// Column grants beyond the table grants: what `ensure_process_torrent_jobs` reads
+/// to see whether a job waits. The writer locks such a job, and each torrent that
+/// it saves, and PostgreSQL asks for `UPDATE` on some column for that. No column is
+/// written.
+const WRITER_COLUMN_GRANTS: [(&str, &str, &str); 5] = [
     ("queue_jobs", "fingerprint", "SELECT"),
-    ("queue_jobs", "id", "SELECT"),
+    ("queue_jobs", "run_after", "SELECT"),
+    ("queue_jobs", "run_after", "UPDATE"),
     ("queue_jobs", "status", "SELECT"),
+    ("torrents", "updated_at", "UPDATE"),
 ];
 
 /// Normalized request for `torrent.reprocess`.
@@ -219,7 +223,14 @@ impl TorrentReprocessMutationsRuntime for PgTorrentReprocessMutationsRuntime {
             store: &self.queue,
             job: retry_job,
         };
-        persist_writer_plan(&self.pool, &plan, &publisher, &RefusingBlockingManager).await?;
+        // A torrent that has changed meanwhile goes into a job, and the caller gets
+        // success: the queue does the rest of what they asked.
+        let request = ProcessTorrentParams {
+            classifier_workflow: DEFAULT_WORKFLOW.to_owned(),
+            ..params
+        };
+        let blocking_manager = &RefusingBlockingManager;
+        persist_writer_plan(&self.pool, &request, &plan, &publisher, blocking_manager).await?;
         Ok(())
     }
 }
@@ -334,14 +345,14 @@ impl RetryPublisher for GoRetryPublisher<'_> {
     fn publish_retry<'a>(
         &'a self,
         _kernel_job: &'a QueueJob,
-    ) -> BoxFuture<'a, Result<RetryPublishReceipt, BoxError>> {
+    ) -> BoxFuture<'a, Result<(), BoxError>> {
         Box::pin(async move {
             let job = self
                 .job
                 .as_ref()
                 .ok_or("torrent reprocess retry job was not prepared")?;
             self.store
-                .insert_job_idempotent(job)
+                .ensure_jobs(std::slice::from_ref(job))
                 .await
                 .map_err(|error| Box::new(error) as BoxError)
         })
@@ -397,7 +408,8 @@ impl TorrentReprocessMutationsRuntimeData {
 ///
 /// The writer must be a plain non-inheriting login role with no membership,
 /// no object-creation authority, and exactly [`WRITER_TABLE_GRANTS`] plus
-/// [`WRITER_COLUMN_GRANTS`] (directly or through `PUBLIC`).
+/// [`WRITER_COLUMN_GRANTS`] (directly or through `PUBLIC`). The crate's
+/// CONTRACT.md has the list for a deployment.
 ///
 /// # Errors
 /// Returns an error describing the first authority mismatch.
@@ -702,6 +714,27 @@ mod tests {
                 .map(|(name, value)| ((*name).to_owned(), Value::Bool(*value)))
                 .collect(),
         )
+    }
+
+    /// Deployments are written from the contract, and one right more or less keeps the
+    /// API from starting.
+    #[test]
+    fn the_contract_lists_the_rights_that_are_checked() {
+        let listed: BTreeSet<(String, String)> = include_str!("../../CONTRACT.md")
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
+            .flat_map(|(name, rights)| {
+                let rights = rights
+                    .split([',', '|', ' '])
+                    .filter(|right| !right.is_empty());
+                rights.map(move |right| (name.to_owned(), right.to_owned()))
+            })
+            .collect();
+        let tables = WRITER_TABLE_GRANTS.map(|(table, right)| (table.to_owned(), right.to_owned()));
+        let columns = WRITER_COLUMN_GRANTS
+            .map(|(table, column, right)| (format!("{table}.{column}"), right.to_owned()));
+        let checked: BTreeSet<_> = tables.into_iter().chain(columns).collect();
+        assert_eq!(listed, checked);
     }
 
     #[tokio::test]

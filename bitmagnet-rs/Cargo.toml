@@ -4,6 +4,7 @@ members = [
     "crates/bitmagnet-proto",
     "crates/bitmagnet-resolver",
     "crates/bitmagnet-common",
+    "crates/bitmagnet-program",
     "crates/bitmagnet-model",
     "crates/bitmagnet-db",
     "crates/bitmagnet-search",

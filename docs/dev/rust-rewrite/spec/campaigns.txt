@@ -101,6 +101,23 @@ model crawler_save::driven                                               ok in o
 model crawler_save::driven_as_before                                     ok in only 1 states
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
 
+model dht_loop::dht                                  ok
+model dht_loop::bug_ends_at_a_failed_reply           invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_ends_at_a_failed_refusal         invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_ends_at_one_failed_receive       invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_ends_after_some_failures_in_all  invariant State::only_a_socket_that_is_gone_ends_it
+model dht_loop::bug_never_gives_up                   invariant State::a_socket_that_is_gone_ends_it
+model dht_loop::bug_does_not_pause                   invariant State::it_never_spins
+model dht_loop::bug_forgets_the_pause                invariant State::it_never_spins
+model dht_loop::bug_stays_quiet                      invariant State::it_tries_again_in_time
+model dht_loop::bug_stop_waits_for_the_pause         invariant State::a_stop_ends_it_at_once
+model dht_loop::bug_loses_the_count                  invariant State::every_query_is_accounted_for
+model dht_loop::bug_keeps_the_place                  invariant State::a_place_is_taken_only_by_a_send
+model dht_loop::bug_drops_the_siblings               invariant State::every_query_is_accounted_for
+model dht_loop::bug_leaves_a_send_behind             invariant State::no_send_outlives_it
+model dht_loop::real_limit                           ok
+model dht_loop::driven                               ok in only 1 states
+
 model crawler_stages::room_for_one                               ok
 model crawler_stages::room_for_two                               ok
 model crawler_stages::one_move_at_a_time                         ok
@@ -143,6 +160,28 @@ inductive stage_ledger::any_size~DropsUncounted                   refused State:
 inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::the_limit_holds
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
+model program_frame::program                                              ok
+model program_frame::bug_never_runs_the_work                              invariant State::it_runs_the_work
+model program_frame::bug_misses_a_signal_during_the_start                 invariant State::hears_every_reason_to_stop
+model program_frame::bug_misses_the_second_signal                         invariant State::time_is_up_at_a_second_signal
+model program_frame::bug_takes_the_first_signal_for_a_second              invariant State::time_is_not_up_early
+model program_frame::bug_clock_starts_late                                invariant State::ends_in_time
+model program_frame::bug_only_a_signal_starts_the_clock                   invariant State::ends_in_time
+model program_frame::bug_starts_the_clock_again                           step_property State::the_clock_starts_once
+model program_frame::bug_time_is_up_before_a_stop                         invariant State::time_is_not_up_early
+model program_frame::bug_leaves_no_time_to_count                          invariant State::there_is_time_to_count
+model program_frame::bug_waits_for_the_work                               invariant State::the_work_is_dropped_in_time
+model program_frame::bug_waits_for_clients                                invariant State::a_client_holds_nothing_up_for_long
+model program_frame::bug_cuts_clients_at_once                             step_property State::a_client_has_time
+model program_frame::bug_closes_http_first                                invariant State::http_answers_while_the_work_runs
+model program_frame::bug_closes_beside_the_work                           invariant State::nothing_closes_beside_the_work
+model program_frame::bug_closes_in_order                                  invariant State::what_was_opened_last_closes_first
+model program_frame::bug_stops_metrics_first                              invariant State::metrics_go_last
+model program_frame::bug_waits_for_metrics                                invariant State::ends_in_time
+model program_frame::bug_says_clean_whatever_was_dropped                  invariant State::a_clean_report_is_true
+model program_frame::bug_fails_for_a_client                               invariant State::a_good_end_is_reported_as_clean
+model program_frame::bug_closes_nothing_after_http_broke                  invariant State::nothing_is_left_while_there_is_time
+
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
 model queue_ownership::bug_wrong_order_strands_a_job                      property State::every_job_settles
@@ -178,17 +217,48 @@ model queue_worker::bug_refuses_everything                                proper
 model queue_worker::process_torrent_today                                 invariant State::takes_nothing_after_a_stop
 
 model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
-model same_torrent::one_worker_keeps_one_row                              ok in only 51 states
+model same_torrent::one_worker_keeps_one_row                              ok in only 59 states
 model same_torrent::bug_only_rust_deletes_all_others                      invariant State::at_most_one_row
-model same_torrent::bug_only_go_deletes_all_others                        invariant State::at_most_one_row
+model same_torrent::only_go_deletes_all_others                            ok
 model same_torrent::both_delete_all_others                                ok
 model same_torrent::known_limit_the_older_answer_can_win                  invariant State::the_row_is_current
-model same_torrent::both_lock_before_reading                              ok in only 77 states
+model same_torrent::both_lock_before_reading                              ok
+model same_torrent::bug_two_workers_that_do_not_compare                   invariant State::at_most_one_row
+model same_torrent::a_changed_torrent_runs_again                          ok
+model same_torrent::bug_a_change_fails_the_run                            invariant State::no_job_fails
+model same_torrent::bug_a_change_ends_the_job                             invariant State::the_row_is_current
+model same_torrent::bug_one_of_them_does_not_compare                      invariant State::at_most_one_row
+model same_torrent::bug_nothing_is_ever_written                           invariant State::each_run_has_a_cause
 model same_torrent::driven                                                ok
+model same_torrent::driven_without_a_comparison                           ok
+
+model stale_results::stale_results                                        ok
+model stale_results::stopped_before_it_ends                               ok
+model stale_results::a_slow_run                                           ok
+model stale_results::a_slow_write                                         ok
+model stale_results::a_split                                              ok
+model stale_results::one_more_job                                         ok
+model stale_results::every_job_ends                                       ok
+model stale_results::the_strong_lock                                      ok
+model stale_results::bug_a_source_puts_a_torrent_back                     invariant State::no_needless_rerun
+model stale_results::bug_a_request_is_refused_in_silence                  invariant State::the_rows_are_current
+model stale_results::bug_never_compares                                   invariant State::at_most_one_row
+model stale_results::bug_compares_without_locks                           invariant State::at_most_one_row
+model stale_results::bug_deletes_without_comparing                        invariant State::only_banned_ones_are_deleted
+model stale_results::bug_compares_only_the_torrent                        invariant State::the_rows_are_current
+model stale_results::bug_ignores_hints                                    invariant State::only_banned_ones_are_deleted
+model stale_results::ignores_hints_when_it_saves                          ok
+model stale_results::bug_puts_all_back                                    invariant State::no_needless_rerun
+model stale_results::bug_puts_back_every_time                             invariant State::no_needless_rerun
+model stale_results::bug_drops_the_changed                                invariant State::the_rows_are_current
+model stale_results::bug_takes_its_own_job                                invariant State::the_rows_are_current
+model stale_results::bug_forgets_the_request                              invariant State::a_rematch_stays_one
+model stale_results::beside_a_running_job                                 ok in only 15 states
+model stale_results::bug_refused_beside_a_running_job                     invariant State::the_rows_are_current
 
 model sole_settlement::sole_worker                                        ok
 model sole_settlement::bug_split_outside_the_settle                       invariant State::no_torrent_lost
-model sole_settlement::bug_split_a_single_torrent                         invariant State::no_torrent_lost
+model sole_settlement::bug_split_a_single_torrent                         property State::queue_drains
 model sole_settlement::bug_publish_after_the_settle                       invariant State::no_torrent_lost
 model sole_settlement::known_limit_carved_twice                           invariant State::fails_once
 model sole_settlement::no_redo_fails_once                                 ok
@@ -390,7 +460,25 @@ driver queue_standby::bug_short_lag                               diverges
 driver queue_standby::bug_worker_without_a_lock                   diverges
 
 driver same_torrent::both_workers_on_one_torrent                  ok in 100 runs
-driver same_torrent::known_limit_the_real_workers_leave_two_rows  diverges
+driver same_torrent::known_limit_go_leaves_two_rows                diverges
+driver same_torrent::rust_compares                                diverges
+
+driver stale_results::two_rust_workers                            ok in 30 runs
+driver stale_results::two_rust_workers_and_one_more_job           ok in 30 runs
+driver stale_results::a_worker_that_is_stopped_before_it_ends     ok in 30 runs
+driver stale_results::a_job_that_runs_out_of_time                 ok in 30 runs
+driver stale_results::a_job_that_fails_runs_again                 ok in 30 runs
+driver stale_results::a_job_beside_a_running_one                  ok in 3 runs
+driver stale_results::compares                                    diverges
+driver stale_results::is_not_refused_in_silence                   diverges
+driver stale_results::puts_back_only_what_changed                 diverges
+driver stale_results::bug_saves_nothing                           diverges
+
+driver dht_loop::dht_loop                              ok in 150 runs
+driver dht_loop::dht_loop_to_every_corner              ok in 50 runs
+driver dht_loop::bug_dht_loop_stops_at_a_failed_reply  diverges
+driver dht_loop::bug_dht_loop_never_tries_again        diverges
+driver dht_loop::bug_dht_loop_refuses_everything       refused_enabled before its first step
 
 driver batch_queue::batch_worker                  ok in 12 runs
 driver batch_queue::batch_worker_alone            ok in 12 runs
@@ -426,6 +514,12 @@ driver stage_ledger::bug_refuses_everything                       refused_enable
 driver stage_ledger::bug_forgets_a_batch                          diverges
 driver stage_ledger::bug_has_a_higher_limit                       diverges
 driver stage_ledger::bug_has_a_lower_limit                        refused_enabled
+
+driver program_frame::frame                                               ok in 150 runs
+driver program_frame::frame_to_every_corner                               ok in 50 runs
+driver program_frame::bug_frame_misses_the_second_signal                  diverges
+driver program_frame::bug_frame_misses_a_signal_during_the_start          diverges
+driver program_frame::bug_frame_refuses_everything                        refused_enabled before its first step
 
 driver ensure_job::real_ensure_job                             ok in 60 runs
 driver ensure_job::real_ensure_job_for_each_torrent            ok in 60 runs
@@ -610,6 +704,10 @@ test worker_pg::deletes::a_hash_that_was_blocked_for_itself_goes_whatever_it_is 
 test worker_pg::deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
+test worker_pg::stale::a_torrent_that_changed_since_it_was_read_is_classified_again  ok
+test worker_pg::stale::the_new_job_keeps_the_request  ok
+test worker_pg::stale::a_busy_torrent_is_left_alone_for_a_while  ok
+test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok
 test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
 # This one does nothing here. The `driver lost_replies::` lines above are for what it does with spock.
 test worker_pg::lost_replies::drive  ok
