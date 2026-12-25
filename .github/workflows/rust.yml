@@ -173,6 +173,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Whoever changes the line of a planted bug changes its list too. This doesn't say whether it is still caught.
+      - run: ../docs/dev/rust-rewrite/spec/planted_bugs.py fit
       - run: ../docs/dev/rust-rewrite/spec/assurance.py check
       - run: ../docs/dev/rust-rewrite/spec/assurance.py controls
 
