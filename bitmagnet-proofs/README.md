@@ -349,11 +349,44 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
 **Bounds and assumptions:**
 
 - At most `u64::MAX` calls after `new`. A stage that takes a million items a second needs 584,000 years for that.
+  `there_is_a_way_to_the_end` needs room for the calls that are still to come, so it is about a sixth of that.
 - An entry goes back to the ledger that made it, and is not copied. Rust sees to the second: an `Entry` can't be
   cloned or made elsewhere, and `end` takes it. In the crawler nobody outside `stage/books.rs` can
   reach either of them, and there `Held` keeps the two together.
-- `next` says what the crawler's loop does next, and that is proven. The loop around it, which does that and waits, is
-  not translated. `crawler_stages.spock` drives it.
+- The code that calls the ledger is not translated. For the loop of a stage, the next section says what the theorems
+  assume of it.
+
+### The loop of a stage
+
+A stage has one loop. It asks `next`, does the one thing that the answer says, and asks again. Beside it, the task of
+each batch calls the books whenever it likes. `Office.Goes` in `Loop.lean` has every order in which that can happen, and
+the theorems are about every history of that kind, for any limit and any size of a batch but 0:
+
+| Promise                                                                                                                      | Theorem                            |
+| ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| 4. `next` always has an answer, and the books agree to the call that belongs to it.                                          | `nothing_panics`                   |
+| 5. Until the stage ends, the loop can go on at once, or it waits for something that is still to come.                        | `it_is_never_stuck`                |
+| 5. While it waits, it hears of all that can happen. It takes items exactly while a place is free, or after its end.          | `it_waits_for_all_that_can_happen` |
+| 5. There is a way to the end from everywhere, without a new item.                                                            | `there_is_a_way_to_the_end`        |
+| 6. For `n` items it needs at most `4 n + 3` turns, whatever the tasks do.                                                    | `it_ends`                          |
+| 6. Once its time is up or a task has panicked, no batch goes to work. It has a turn for each task and each item, and 3 more. | `it_stops_soon`                    |
+| 7. At the end no batch is at work, all places are free, and each item and each result is in one counter.                     | `nothing_is_left_at_the_end`       |
+| 7. It says truly whether it is done, its time was up or a task has panicked.                                                 | `it_says_how_it_ended`             |
+| 8. No batch has more items than it may have.                                                                                 | `no_batch_is_too_large`            |
+
+So a stage only stands still if a batch never ends, or if somebody who can send neither sends nor goes. No theorem
+says how long a batch takes.
+
+**What this assumes of the loop**, which is `run` in `stage.rs` of `bitmagnet-dht-crawler`. It is not translated, and
+`crawler_stages.spock` drives it:
+
+- It makes the call that belongs to the answer, and no other. While it waits, it makes the call for what has happened.
+- It hears that a task has ended only after the batch of that task has gone back to `end`. If a task panics or is
+  aborted, that happens when its future is dropped. That Tokio drops it before `join_next` answers is not shown here.
+- It hears only once that its time is up.
+
+A loop that is dropped before its end closes the books and counts what is still in the queue. That is no history of a
+loop which does what `next` says, so only the promises 1 to 3 are about it.
 
 ## The places of the crawler's stages
 
