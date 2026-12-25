@@ -570,6 +570,18 @@ model m  ok
         with self.assertRaisesRegex(campaigns.NoVerdict, "without a campaign above it"):
             list(campaigns.entries("[a]\nmodel m  ok\n[b]\n    reached a label\n"))
 
+    def test_no_generated_job_is_left_out_of_the_replay(self):
+        """`job_parity` says of a job whether Spock replayed it, or why not. Today it replays each."""
+        source = campaigns.WORKSPACE / "crates/bitmagnet-live-parity/tests/job_parity/settlement.rs"
+        reason = re.search(r'FARES_OTHERWISE: &str = "([^"]+)"', source.read_text())[1]
+        name = "generated job_parity"
+        wanted = campaigns.expected("generated")[name]
+        self.assertNotIn(reason, wanted)
+        ran = "\n".join([wanted, f"reached {reason}"])
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(campaigns.compare("test-pg", {name: wanted}, [(name, ran, "")]), 1)
+        self.assertIn(f"WRONG END   {name}: the run has `reached {reason}`, and its line has not", printed.getvalue())
+
     def test_drivers_that_are_refused_only_late_are_shown(self):
         """And nothing fails for it."""
         runs = {"first": (1, 3), "early": (15, 150), "late": (41, 150), "bug_last": (150, 150), "fits": (150, 150)}

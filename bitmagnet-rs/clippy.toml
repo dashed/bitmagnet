@@ -5,3 +5,11 @@ disallowed-methods = [
   { path = "ephyra::label", reason = "return bitmagnet_campaign::Seen", allow-invalid = true },
   { path = "ephyra::classify", reason = "return bitmagnet_campaign::Seen", allow-invalid = true },
 ]
+
+# A test that starts a server gets its address from `a_free_address` in
+# crates/bitmagnet-common/tests/support/address.rs, which keeps the port. Whoever only looks which port is
+# free and gives it back can lose it to another program. What uses the listener itself says so with
+# `#[expect(clippy::disallowed_types, reason = "...")]`.
+disallowed-types = [
+  { path = "std::net::TcpListener", reason = "for a free address use a_free_address, see clippy.toml" },
+]

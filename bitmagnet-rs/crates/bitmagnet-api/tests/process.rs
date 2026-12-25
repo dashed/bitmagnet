@@ -6,7 +6,7 @@ mod silent_database;
 mod support;
 
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -48,8 +48,9 @@ fn greets(client: &mut TcpStream) -> std::io::Result<()> {
 }
 
 /// Its address, and the connections that have asked for something. They get no answer.
+#[expect(clippy::disallowed_types, reason = "it is the database")]
 fn a_database_that_only_greets() -> (String, mpsc::Receiver<TcpStream>) {
-    let database = TcpListener::bind("127.0.0.1:0").unwrap();
+    let database = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = database.local_addr().unwrap();
     let (asks, asked) = mpsc::channel();
     std::thread::spawn(move || {

@@ -553,8 +553,11 @@ fn kinds_of(case: &Case, outcome: &Value) -> BTreeSet<&'static str> {
         "an error after another job was added",
     );
     let jobs_of = |payload: usize| {
-        let added = outcome["adds"].as_array().into_iter().flatten();
-        added.filter(|job| job[0] == payload.to_string()).count()
+        let (added, payload) = (outcome["adds"].as_array(), payload.to_string());
+        let added = added.into_iter().flatten();
+        added
+            .filter(|job| job[0].as_str() == Some(&payload))
+            .count()
     };
     when(
         asked.iter().any(|payload| {

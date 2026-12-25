@@ -479,7 +479,9 @@ mod tests {
                 Ok(_) => {
                     let has = |wanted: char| texts.iter().any(|text| text.contains(wanted));
                     let mut seen = Seen::nothing();
-                    let replaced = feed.contains('\u{fffd}') && !has('\u{fffd}');
+                    let count = |text: &str| text.matches('\u{fffd}').count();
+                    let had: usize = texts.iter().map(|text| count(text)).sum();
+                    let replaced = count(&feed) > had;
                     seen.mark(replaced, "a character that XML can't hold is replaced");
                     seen.mark(has('<') && feed.contains("&lt;"), "markup is escaped");
                     return Ok(seen);
