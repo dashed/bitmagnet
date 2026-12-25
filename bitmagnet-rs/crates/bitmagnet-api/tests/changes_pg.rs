@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use bitmagnet_api::{Api, Server};
@@ -28,7 +29,6 @@ use bitmagnet_service::{Changes, TorrentAnswer, TorrentQuery, TorrentSearch};
 use drive::Database;
 use futures::FutureExt as _;
 use serde_json::{json, Value};
-use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tower::ServiceExt as _;
 
@@ -57,7 +57,7 @@ impl World {
     async fn ask(&self, path: &str, body: &Value) -> (StatusCode, Value) {
         let request = Request::post(path)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(body.to_string().into())
+            .body(Body::from(body.to_string()))
             .expect("a request");
         let answer = self.api.clone().oneshot(request).await.expect("an answer");
         let status = answer.status();
