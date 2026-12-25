@@ -76,7 +76,7 @@ struct Round {
 
 fn round(g: &mut Source) -> Round {
     let write = gens::pick_from(vec![Write::Save, Write::Save, Write::Remove]);
-    let mut writes = |g: &mut Source, most: usize| -> Vec<(usize, Write)> {
+    let writes = |g: &mut Source, most: usize| -> Vec<(usize, Write)> {
         let many = g.int(0..=most);
         (0..many)
             .map(|_| (g.int(0..=TORRENTS - 1), g.draw(&write)))

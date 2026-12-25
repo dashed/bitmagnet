@@ -410,9 +410,9 @@ impl Session {
                     run(held.transaction(), upsert).await?;
                 }
             }
-            sqlx::Result::Ok(())
+            Ok(())
         };
-        write.await.map_err(|error| error.to_string())?;
+        (write.await).map_err(|error: sqlx::Error| error.to_string())?;
         let changed = held.commit().await.map_err(|error| with_cause(&error))?;
         answers.changed = torrents_of(&changed);
         let known: BTreeSet<_> = [&answers.saves, &answers.deletes, &answers.changed]
