@@ -12,18 +12,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bitmagnet_dht::queue::{self, QueueInput};
 use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
-use bitmagnet_stage_ledger::HandedOn;
 
 use crate::batch_write::{Answer, DhtBatchWriteError, Writes};
 use crate::persist_torrent::{
     DhtResolvedExistingV2, DhtTorrentPersistPlan, DhtTorrentPlanConfig, DhtTorrentPlanDiagnostic,
     DhtTorrentPlanner, DhtTorrentTransactionPlan,
 };
-use crate::persist_torrent_route::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
+use crate::routes::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::stage::{
-    self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
-    Ended, Held, Rest, Stage,
+    self, as_usize, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed,
+    Held, Rest, Stage,
 };
 
 /// Maximum raw requests in one production torrent-persistence batch.
@@ -283,7 +283,7 @@ impl DhtPersistTorrentWorker {
     ) -> (Self, DhtPersistTorrentWorkerStatsHandle) {
         let stats = DhtPersistTorrentWorkerStatsHandle::default();
         let stage = SaveTorrentStage {
-            scrape,
+            scrape: scrape.sent_by(),
             lookup,
             lookup_chunk_limit: config.lookup_chunk_limit,
             planner: DhtTorrentPlanner::new(config.plan_config),
@@ -327,7 +327,7 @@ impl DhtPersistTorrentWorker {
 }
 
 struct SaveTorrentStage {
-    scrape: DhtScrapeInput,
+    scrape: QueueInput<queue::Scrape, DhtInfoHashTriageRequest, queue::PersistTorrent>,
     lookup: Arc<dyn DhtTorrentV2Lookup>,
     lookup_chunk_limit: NonZeroUsize,
     planner: DhtTorrentPlanner,
@@ -337,6 +337,7 @@ struct SaveTorrentStage {
 }
 
 impl Stage for SaveTorrentStage {
+    type At = queue::PersistTorrent;
     type Input = Batch<DhtPersistTorrentRequest>;
     type Found = DhtInfoHashTriageRequest;
     type Reason = Why;
@@ -358,8 +359,8 @@ impl Stage for SaveTorrentStage {
         rest
     }
 
-    async fn hand_on(&self, found: Self::Found) -> HandedOn {
-        handed_on(self.scrape.send(found).await)
+    async fn hand_on(&self, found: Self::Found) -> Handed<Self::At> {
+        Handed::to(&self.scrape, found).await
     }
 }
 
@@ -436,7 +437,7 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio::task::yield_now;
 
-    use crate::persist_torrent_route::dht_persist_torrent_channel;
+    use crate::routes::dht_persist_torrent_channel;
 
     use super::*;
 

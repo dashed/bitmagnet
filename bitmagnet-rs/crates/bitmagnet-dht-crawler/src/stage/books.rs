@@ -376,7 +376,7 @@ impl<S: Stage> Held<S> {
     pub(super) async fn hand_on(&mut self, stage: &S) {
         self.only_hands_on();
         while let Some(result) = self.waiting.pop_front() {
-            let how = stage.hand_on(result).await;
+            let how = stage.hand_on(result).await.how();
             let was_there = self.step(|ledger, entry| ledger.hand_on(entry, how));
             debug_assert_eq!(was_there, Some(true), "no result was waiting");
         }
