@@ -13,17 +13,7 @@ databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_t
 name = "a batch that may be saved or not is saved"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = """
-                count(match error {
-                    DhtBatchWriteError::Rejected { .. } => &mut counts.rejected,
-                    DhtBatchWriteError::OutcomeUnknown { .. } => &mut counts.unknown,
-                });
-                None
-""", new = """
-                let saved = matches!(error, DhtBatchWriteError::OutcomeUnknown { .. });
-                count(if saved { &mut counts.saved } else { &mut counts.rejected });
-                saved.then_some(Saved(()))
-""" },
+  { old = "DhtBatchWriteError::OutcomeUnknown { .. } => Answer::Unknown,", new = "DhtBatchWriteError::OutcomeUnknown { .. } => Answer::Saved," },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
@@ -34,7 +24,7 @@ caught_by = [
 name = "a batch that may be saved or not is counted as saved"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "=> &mut counts.unknown,", new = "=> &mut counts.saved," },
+  { old = "Answer::Unknown => (&mut counts.unknown, None),", new = "Answer::Unknown => (&mut counts.saved, None)," },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
@@ -44,7 +34,7 @@ caught_by = [
 name = "a batch that may be saved or not is counted as refused"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "=> &mut counts.unknown,", new = "=> &mut counts.rejected," },
+  { old = "Answer::Unknown => (&mut counts.unknown, None),", new = "Answer::Unknown => (&mut counts.rejected, None)," },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
@@ -55,13 +45,8 @@ caught_by = [
 name = "the torrents of a batch that is not saved are scraped"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = """
-                });
-                None
-""", new = """
-                });
-                Some(Saved(()))
-""" },
+  { old = "Answer::Rejected => (&mut counts.rejected, None),", new = "Answer::Rejected => (&mut counts.rejected, Some(Saved(())))," },
+  { old = "Answer::Unknown => (&mut counts.unknown, None),", new = "Answer::Unknown => (&mut counts.unknown, Some(Saved(())))," },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
@@ -72,11 +57,15 @@ caught_by = [
 name = "a batch is counted as saved before there is an answer"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "        count(&mut self.lock().sent);\n", new = """
-        count(&mut self.lock().sent);
-        count(&mut self.lock().saved);
+  { old = "            counts.sent += 1;\n", new = """
+            counts.sent += 1;
+            counts.saved += 1;
 """ },
-  { old = "                count(&mut counts.saved);\n", new = "" },
+  { old = "        *batches += 1;\n", new = """
+        if !matches!(answer, Answer::Saved) {
+            *batches += 1;
+        }
+""" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
@@ -90,13 +79,14 @@ name = "a stage finds the scrapes of a batch without an answer"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
 edits = [
   { old = """
-        if let Some(saved) = self.writes.run(held, write).await {
+        let (saved, rest) = self.writes.run(held, write).await;
+        if let Some(saved) = saved {
             for scrape in plan.into_scrapes(saved) {
                 held.found(scrape);
             }
         }
 """, new = """
-        self.writes.run(held, write).await;
+        let (_, rest) = self.writes.run(held, write).await;
         for scrape in plan.into_scrapes(crate::batch_write::Saved(())) {
             held.found(scrape);
         }
@@ -122,7 +112,7 @@ caught_by = [{ program = "crate", refused = "field `scrape_candidates` of struct
 name = "a saved torrent that waits for its scrape counts as dropped"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "        held.done(items);\n", new = "" },
+  { old = "let rest = held.all_leave(answer.into());", new = "let rest = Rest::Leave(answer.into());" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::a_saved_torrent_that_waits_for_its_scrape_is_not_counted_as_dropped", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 3, write_abandoned: 0, scrape_abandoned: 3 }" },
@@ -133,7 +123,11 @@ caught_by = [
 name = "a torrent that the plan leaves out counts as written"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
 edits = [
-  { old = "        held.done(as_usize(plan.counts.left_out()));\n", new = "" },
+  { old = """
+        held.leave(as_usize(plan.counts.v2_dropped), Why::V2Double);
+        held.leave(as_usize(plan.counts.primary_dropped), Why::Double);
+        held.leave(as_usize(plan.counts.projection_failed), Why::CantBeSaved);
+""", new = "" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved left: (InputClosed" },
