@@ -630,7 +630,7 @@ impl Frame {
                 // For the model both are the same. For hyper they are not.
                 let connection = match &self.setup.connection {
                     Some(connection) => connection,
-                    None if self.now % 2 == 0 => "close",
+                    None if self.now.is_multiple_of(2) => "close",
                     None => "keep-alive",
                 };
                 self.client = self.request("/slow", connection);
