@@ -7,14 +7,9 @@
 //! source composition has not yet passed live PostgreSQL, image, deployment, or
 //! restore/rollback admission gates.
 //!
-//! One signal future is polled throughout startup and steady state, including a
-//! biased activation gate before the supervisor can start workers. Startup
-//! cleanup and forced process joins are deadline-raced; missing terminal task
-//! evidence is retained as `None` rather than extending the hard deadline or
-//! claiming quiescence. The executable's runtime guard also uses a zero-wait
-//! shutdown on normal return or unwind so blocking OS resolution cannot extend
-//! process exit without bound. Unknown PostgreSQL DSN query keys fail before
-//! SQLx can log their values, and remaining DSN parse errors are redacted.
+//! How it starts, hears signals and ends in time is the same as for every other
+//! program, and is in `bitmagnet_program`. Unknown PostgreSQL DSN query keys fail
+//! before SQLx can log their values, and remaining DSN parse errors are redacted.
 
 mod app_config;
 mod http;
@@ -30,9 +25,4 @@ pub use http::{
     register_writer_metrics, writer_http_router, DhtCrawlerWriterDatabaseStatus,
     DhtCrawlerWriterRuntimeStatus, DhtCrawlerWriterStatusResponse, DhtCrawlerWriterWriteStatus,
 };
-pub use process::{
-    supervise_writer_process, DhtCrawlerWriterForcedStopReason,
-    DhtCrawlerWriterPoolCloseDisposition, DhtCrawlerWriterProcessExit,
-    DhtCrawlerWriterProcessSignal, DhtCrawlerWriterProcessTrigger, DhtCrawlerWriterSignalReceiver,
-    DhtCrawlerWriterTaskExit,
-};
+pub use process::crawl;

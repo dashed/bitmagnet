@@ -1,4 +1,4 @@
-//! Proofs about the smallest parts of the decoder, run by Kani. Whole messages are not proven here.
+//! Proofs about the smallest parts of the decoder, run by Kani. Those about messages are in `message`.
 //!
 //! The expected values come from BEP 3: "Strings are length-prefixed base ten followed by a colon and
 //! the string." "Integers are represented by an 'i' followed by the number in base 10 followed by an
@@ -7,6 +7,8 @@
 //! ones of the parent module.
 
 use super::*;
+
+mod message;
 
 /// Any datagram that is let in, and any place in it or right behind it.
 fn any_cursor() -> Cursor<'static> {

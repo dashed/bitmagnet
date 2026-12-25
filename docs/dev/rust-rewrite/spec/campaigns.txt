@@ -117,6 +117,8 @@ model dht_loop::bug_drops_the_siblings               invariant State::every_quer
 model dht_loop::bug_leaves_a_send_behind             invariant State::no_send_outlives_it
 model dht_loop::real_limit                           ok
 model dht_loop::driven                               ok in only 1 states
+model dht_loop::driven_one_failure_less              ok in only 1 states
+model dht_loop::driven_exactly_the_limit             ok in only 1 states
 
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
@@ -218,7 +220,7 @@ model queue_worker::one_loop_stops                                        ok
 model queue_worker::one_loop_gets_everything_done                         ok
 model queue_worker::one_loop_with_errors                                  ok
 model queue_worker::one_loop_with_stops                                   ok
-model queue_worker::one_loop_with_a_stalled_claim                         ok
+model queue_worker::one_loop_with_a_stalled_claim                         ok in only 74 states
 model queue_worker::one_loop_with_hanging_commits                         ok
 model queue_worker::bug_ends_on_an_error                                  invariant State::no_error_ends_it
 model queue_worker::bug_waits_for_its_job                                 property State::a_stop_ends
@@ -531,11 +533,13 @@ driver stale_results::is_not_refused_in_silence                   diverges
 driver stale_results::puts_back_only_what_changed                 diverges
 driver stale_results::bug_saves_nothing                           diverges
 
-driver dht_loop::dht_loop                              ok in 150 runs
-driver dht_loop::dht_loop_to_every_corner              ok in 50 runs
-driver dht_loop::bug_dht_loop_stops_at_a_failed_reply  diverges
-driver dht_loop::bug_dht_loop_never_tries_again        diverges
-driver dht_loop::bug_dht_loop_refuses_everything       refused_enabled before its first step
+driver dht_loop::dht_loop                                  ok in 150 runs
+driver dht_loop::dht_loop_to_every_corner                  ok in 50 runs
+driver dht_loop::dht_loop_one_failure_less_than_the_limit  ok in 5 runs
+driver dht_loop::dht_loop_exactly_the_limit                ok in 2 runs
+driver dht_loop::bug_dht_loop_stops_at_a_failed_reply      diverges
+driver dht_loop::bug_dht_loop_never_tries_again            diverges
+driver dht_loop::bug_dht_loop_refuses_everything           refused_enabled before its first step
 
 driver maintenance_stop::maintenance_stop                                          ok in 300 runs
 driver maintenance_stop::maintenance_stop_to_every_corner                          ok in 50 runs
@@ -1093,6 +1097,11 @@ harness bitmagnet_dht::inbound::proofs::a_string_of_20_bytes_is_read_as_an_id   
 harness bitmagnet_dht::inbound::proofs::a_string_with_a_long_length_is_an_error_unless_it_is_there      3 covers
 harness bitmagnet_dht::inbound::proofs::only_numbers_as_bep_3_writes_them_are_numbers                   5 covers
 harness bitmagnet_dht::inbound::proofs::the_text_of_a_number_ends_at_the_first_e                        3 covers
+
+harness bitmagnet_dht::inbound::proofs::message::a_list_of_one_address_brings_it              2 covers
+harness bitmagnet_dht::inbound::proofs::message::an_ip_without_a_port_costs_nothing           2 covers
+harness bitmagnet_dht::inbound::proofs::message::an_odd_entry_costs_no_other_address          1 covers
+harness bitmagnet_dht::inbound::proofs::message::three_addresses_of_a_list_come_out_in_order  1 covers
 
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers

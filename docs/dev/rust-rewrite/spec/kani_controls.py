@@ -20,6 +20,7 @@ BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
 SCRAPE = "bitmagnet-dht", "src/scrape.rs", "scrape::proofs"
 INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
+MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs::message"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 
@@ -206,6 +207,27 @@ CONTROLS = {
         ("every ID is zero", "a_string_of_20_bytes_is_read_as_an_id", "id.as_bytes()[place] == ",
          ("Id20::from_slice(value).map_err", "Id20::from_slice(value).map(|_| Id20::ZERO).map_err")),
     ],
+    MESSAGE: [
+        ("an odd entry costs the whole list", "an_odd_entry_costs_no_other_address", "a list of strings is refused",
+         ("values.extend(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1));",
+          "values.push(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1)"
+          ".map_err(|_| self.unexpected_end())?);")),
+        ("an odd entry costs the addresses before it", "an_odd_entry_costs_no_other_address", "next.next() == Some(&address)",
+         ("values.extend(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1));",
+          "match CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1) {"
+          " Ok(value) => values.push(value), Err(_) => values.clear() }")),
+        ("a list of addresses comes out backwards", "three_addresses_of_a_list_come_out_in_order", "next.next() == Some(&address)",
+         ("values.extend(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1));",
+          "values.insert(0, CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1)"
+          ".map_err(|_| self.unexpected_end())?);")),
+        ("an ip without a port costs the message", "an_ip_without_a_port_costs_nothing", "read == Ok(expected)",
+         ("message.observed_addr = CompactAddr::decode(self.parse_bytes(\"ip\")?.1).ok();",
+          "message.observed_addr = Some(CompactAddr::decode(self.parse_bytes(\"ip\")?.1)"
+          ".map_err(|_| self.unexpected_end())?);")),
+        ("an ip is left out", "an_ip_without_a_port_costs_nothing", "read == Ok(expected)",
+         ("message.observed_addr = CompactAddr::decode(self.parse_bytes(\"ip\")?.1).ok();",
+          "self.parse_bytes(\"ip\")?;")),
+    ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",
          "wait == ", ("failures.saturating_sub(1)", "failures")),
@@ -296,8 +318,13 @@ def main():
                 print(f"{crate}: {bug}, refused by {harness}")
         return 0
     first, step = map(int, part.split("/"))
-    wrong = [one for (name, *rest), controls in CONTROLS.items() if crate in ("", name)
-             for one in run(name, *rest, controls[first - 1::step])]
+    # Each job gets as many as the others, from all files of the crate together.
+    mine = [(place, control) for place, controls in CONTROLS.items() if crate in ("", place[0])
+            for control in controls][first - 1::step]
+    if not mine:
+        sys.exit("no bug is planted in this part")
+    wrong = [one for place in CONTROLS if (here := [control for at, control in mine if at == place])
+             for one in run(*place, here)]
     print(*(["", "Not as predicted:", *wrong] if wrong else
             ["Each was refused, for the reason that was predicted."]), sep="\n")
     return 1 if wrong else 0
