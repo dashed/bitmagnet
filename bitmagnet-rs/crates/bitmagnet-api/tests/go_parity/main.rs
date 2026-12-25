@@ -30,6 +30,7 @@ mod database;
 mod health;
 mod jobs;
 mod library;
+mod lists;
 mod reads;
 mod recorded;
 mod request;
@@ -62,6 +63,8 @@ struct Sides {
     runtime: Runtime,
     pool: PgPool,
     servers: Option<Servers>,
+    /// The database for the JSON API, with the rights that it has.
+    for_rust: String,
     /// To drop the copy, and the role that has its name.
     template: PgConnectOptions,
     /// How many searches both have answered, with every part of the answers looked at.
@@ -92,6 +95,7 @@ impl Sides {
             now,
             runtime,
             servers: None,
+            for_rust: String::new(),
             copy,
             template,
             compared: AtomicU64::new(0),
@@ -111,7 +115,8 @@ impl Sides {
         let who = sides.runtime.block_on(who_is(&as_role))?;
         ensure!(who == *role, "the JSON API would run as {who}");
 
-        let servers = Servers::start(&for_go, address.as_str());
+        sides.for_rust = address.to_string();
+        let servers = Servers::start(&for_go, &sides.for_rust);
         let servers = sides.runtime.block_on(servers)?;
         sides.servers = Some(servers);
         Ok(sides)
