@@ -18,6 +18,8 @@ pub(crate) enum Program {
 }
 
 impl Program {
+    pub(crate) const BOTH: [Self; 2] = [Self::Go, Self::Rust];
+
     /// Without a node to begin with, both would ask those of the real network. So here it is no
     /// option.
     pub(crate) fn start(
