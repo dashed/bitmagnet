@@ -35,7 +35,7 @@ var updateDHTCrawlerGetPeersParity = flag.Bool(
 	"rewrite the Rust DHT crawler get-peers parity fixture",
 )
 
-const crawlerGetPeersFixtureSHA256 = "353266239805b932abb55dc5cd1c8e6a4abf0b750fe2c00c53862af5002f2d14"
+const crawlerGetPeersFixtureSHA256 = "f518446e044a2a439a5d50a652cb80ba72568d1b2c4b66684ecf5b48adc73fc6"
 
 const crawlerGetPeersOrderSeed = 16
 
@@ -992,7 +992,7 @@ func crawlerGetPeersSourceDigests(t *testing.T) map[string]string {
 		"internal/dhtcrawler/crawler.go":                      "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
 		"internal/dhtcrawler/discovered_nodes.go":             "22806cabf39173df71010a54d874a4319458f1715308834be828dbdb99767027",
 		"internal/dhtcrawler/factory.go":                      "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
-		"internal/dhtcrawler/get_peers.go":                    "e0bd0f78833cc1f09d1fcfe3e46cda705674ff27ad0e7b480ab9d450831cba74",
+		"internal/dhtcrawler/get_peers.go":                    "0f0b9be954a18119a9c6d8c690714067f5f6a4ce686b215ee284ab1cccf34eae",
 		"internal/protocol/id.go":                             "e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f",
 		"internal/protocol/dht/client/interface.go":           "477139d727ea685538bccfb0be114ab4fa43556cbdb70d5492a074f24482389f",
 		"internal/protocol/dht/ktable/command.go":             "575e58a01856db0746281c3a66a95d6d5483452fb8ab20dc6379ffbc45cedf11",

@@ -27,7 +27,7 @@ var updateDHTQueryLimiterParity = flag.Bool(
 	"rewrite the Rust DHT query-limiter parity fixture",
 )
 
-const queryLimiterGoldenSHA256 = "4eb8f1e37048b18e2abae58c92d5d84ec45e2843803ef7ac6ec0cb88c04536c2"
+const queryLimiterGoldenSHA256 = "b43a8e099223a76f05ce7e06946f0581965ab0338afeb0018baa0831ac9d7131"
 
 // queryLimiterMaxWait is the production value.
 const queryLimiterMaxWait = 20 * time.Second
