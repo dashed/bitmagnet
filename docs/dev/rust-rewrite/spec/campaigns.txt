@@ -852,6 +852,7 @@ test worker_pg::deletes::a_deletion_needs_update_on_one_column_of_torrents_and_o
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
 test worker_pg::stale::a_torrent_that_changed_since_it_was_read_is_classified_again  ok
+test worker_pg::stale::a_job_does_not_wait_for_whoever_writes_one_of_its_torrents  ok
 test worker_pg::stale::the_new_job_keeps_the_request  ok
 test worker_pg::stale::a_busy_torrent_is_left_alone_for_a_while  ok
 test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok

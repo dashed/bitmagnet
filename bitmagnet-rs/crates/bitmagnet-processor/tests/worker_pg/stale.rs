@@ -26,7 +26,7 @@ pub(super) struct Queued {
     pub(super) max_retries: i32,
     pub(super) priority: i32,
     /// How long it waits before it may run, in seconds.
-    pub(super) pause: f64,
+    pub(super) pause: i64,
 }
 
 impl Queued {
@@ -43,7 +43,7 @@ impl Queued {
 pub(super) async fn queued_besides(pool: &PgPool, ids: &[&str]) -> Vec<Queued> {
     sqlx::query(
         "SELECT id, payload::text AS payload, status::text AS status, retries, max_retries, \
-                priority, EXTRACT(EPOCH FROM run_after - created_at)::float8 AS pause \
+                priority, EXTRACT(EPOCH FROM run_after - created_at)::bigint AS pause \
          FROM queue_jobs WHERE id <> ALL($1) ORDER BY created_at, id",
     )
     .bind(ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>())
@@ -168,6 +168,61 @@ async fn a_torrent_that_changed_since_it_was_read_is_classified_again() {
     }
 }
 
+/// Someone is still writing a torrent when the job comes to it. The job does not wait for that, and
+/// so its other torrents don't either. It leaves the torrent to a new job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_job_does_not_wait_for_whoever_writes_one_of_its_torrents() {
+    let pool = connect().await;
+    let outside = connect().await;
+    let rows = async || {
+        let mut image = live_image(&outside).await;
+        image.retain(|row| row.contains(HASH_DOOMED));
+        image
+    };
+    for deletes in [false, true] {
+        for change in changes() {
+            // The job can be done beside these. Whoever saves a torrent lets them in.
+            let is_done = match change.name {
+                // These two do hold up the job. A deletion takes the source along, and whoever
+                // updates that one holds nothing else of the torrent.
+                "a source's seeders" if deletes => continue,
+                // And this row is the one that the job saves. A worker holds the torrent as well.
+                "another worker's classification as something else" if !deletes => continue,
+                "a source's seeders" | "an importer's first hint" | "an importer's next hint" => {
+                    !deletes
+                }
+                _ => false,
+            };
+            let name = format!("{}, deletes={deletes}", change.name);
+            if deletes {
+                seed_before(&pool, &change).await;
+            } else {
+                seed_plain_before(&pool, &change).await;
+            }
+            let before = rows().await;
+            let id = enqueue_raw_at(&pool, &payload_of(&[HASH_DOOMED, HASH_LOCAL]), 10).await;
+            let tmdb = half_broken_tmdb();
+            let worker = tmdb_worker_with(&pool, &tmdb, 1, sole_config());
+            let mut hold = outside.begin().await.expect("begin a write");
+            change.make(&mut hold).await;
+
+            let ran = tokio::time::timeout(Duration::from_secs(20), worker.run_once()).await;
+
+            let ran = ran.unwrap_or_else(|_| panic!("{name}: the job waits for the writer"));
+            ran.expect("run the job");
+            assert_eq!(job_status(&pool, &id).await, "processed", "{name}");
+            assert_eq!(left(HASH_LOCAL).await.associations, 1, "{name}");
+            assert_eq!(rows().await != before, is_done, "{name}");
+            let again = queued_besides(&pool, &[&id]).await;
+            let torrents: Vec<_> = again.iter().flat_map(Queued::torrents).collect();
+            let expected: &[_] = if is_done { &[] } else { &[HASH_DOOMED] };
+            assert_eq!(torrents, expected, "{name}");
+            hold.rollback().await.expect("give up the change");
+        }
+    }
+}
+
 fn payload_of(info_hashes: &[&str]) -> String {
     serde_json::json!({ "InfoHashes": info_hashes }).to_string()
 }
@@ -209,7 +264,7 @@ impl Capture {
 }
 
 /// The new job asks for what the old one asked for, and says so to whoever
-/// watches the worker.
+/// watches the worker. What is not there gets another one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn the_new_job_keeps_the_request() {
@@ -219,7 +274,7 @@ async fn the_new_job_keeps_the_request() {
     // Not in the order of the hashes.
     let params = ProcessTorrentParams {
         classify_mode: 1,
-        ..flags_on_params(&[HASH_UNKNOWN, HASH_LOCAL, HASH_FOUND])
+        ..flags_on_params(&[HASH_UNKNOWN, HASH_MISSING, HASH_LOCAL, HASH_FOUND])
     };
     let options = QueueJobOptions::default().with_priority(7);
     let job = process_torrent_job(&params, options).expect("build the job");
@@ -236,21 +291,27 @@ async fn the_new_job_keeps_the_request() {
     .await;
 
     assert_eq!(job_status(&pool, &id).await, "processed");
-    let mut payload: Value = serde_json::from_str(&job.payload).expect("a payload");
-    payload["InfoHashes"] = serde_json::json!([HASH_UNKNOWN, HASH_FOUND]);
-    let mut again = queued_besides(&pool, &[&id]).await;
-    let pause = std::mem::take(&mut again[0].pause);
-    assert!((pause - 5.0).abs() < 1.0, "{pause}");
-    let expected = Queued {
-        id: again[0].id.clone(),
-        payload,
-        status: "pending".to_owned(),
-        retries: 0,
-        max_retries: 2,
-        priority: 7,
-        pause: 0.0,
+    let queued = |id: &str, torrents: &[&str], priority, pause| {
+        let mut payload: Value = serde_json::from_str(&job.payload).expect("a payload");
+        payload["InfoHashes"] = serde_json::json!(torrents);
+        Queued {
+            id: id.to_owned(),
+            payload,
+            status: "pending".to_owned(),
+            retries: 0,
+            max_retries: 2,
+            priority,
+            pause,
+        }
     };
-    assert_eq!(again, [expected]);
+    let mut new = queued_besides(&pool, &[&id]).await;
+    new.sort_by_key(|job| job.torrents().len());
+    let [missing, again] = &new[..] else {
+        panic!("not two new jobs, but {new:?}");
+    };
+    assert_eq!(missing, &queued(&missing.id, &[HASH_MISSING], 0, 0));
+    let changed = [HASH_UNKNOWN, HASH_FOUND];
+    assert_eq!(again, &queued(&again.id, &changed, 7, 5));
 
     assert_eq!(put_back.get(), 2);
     assert_eq!(
@@ -262,10 +323,12 @@ async fn the_new_job_keeps_the_request() {
     );
 
     // Left alone, they are done after that.
-    make_ready(&pool, &again[0].id).await;
-    worker.run_once().await.expect("run the new job");
-    assert_eq!(job_status(&pool, &again[0].id).await, "processed");
-    assert_eq!(queue_job_count(&pool).await, 2);
+    make_ready(&pool, &again.id).await;
+    for (job, status) in [(missing, "retry"), (again, "processed")] {
+        worker.run_once().await.expect("run a new job");
+        assert_eq!(job_status(&pool, &job.id).await, status);
+    }
+    assert_eq!(queue_job_count(&pool).await, 3);
     assert_eq!(put_back.get(), 2);
 }
 
