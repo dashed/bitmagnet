@@ -12,6 +12,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/metainforequester"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/outbound"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -23,9 +24,11 @@ func (c *crawler) runRequestMetaInfo(ctx context.Context) {
 		}
 		select {
 		case <-ctx.Done():
+			mi.Held.Release()
 		case c.persistTorrents.In() <- infoHashWithMetaInfo{
 			nodeHasPeersForHash: req.nodeHasPeersForHash,
 			metaInfo:            mi.ParsedInfo,
+			held:                mi.Held,
 		}:
 		}
 	})
@@ -37,7 +40,8 @@ const maxTimePerHash = 5 * time.Minute
 
 // newPeersAsked counts how many peers were asked for a hash. The result is "found" if the last of them
 // had the metadata, "none" if all peers were asked and none had it, "time" if the time was up, and "busy" if
-// too many others waited for some of them, and none of the others had it.
+// too many others waited for some of them, and none of the others had it. It is "no_room" if there was no memory
+// for what one of them sent.
 func newPeersAsked() *prometheus.HistogramVec {
 	return prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: "bitmagnet",
@@ -65,7 +69,7 @@ func (c *crawler) doRequestMetaInfo(
 	requestCtx, cancel := context.WithTimeout(ctx, c.maxTimePerHash)
 	defer cancel()
 
-	asked, busy := 0, 0
+	asked, busy, noRoom := 0, 0, 0
 	// Too many others may wait for the address of a peer. Then it was not asked, and gets a second turn after
 	// the others.
 	turns := slices.Clip(peers)
@@ -96,6 +100,10 @@ func (c *crawler) doRequestMetaInfo(
 
 		asked++
 
+		if errors.Is(err, untrusted.ErrNoRoom) {
+			noRoom++
+		}
+
 		if err != nil {
 			addErr(err)
 			continue
@@ -104,6 +112,8 @@ func (c *crawler) doRequestMetaInfo(
 		c.peersAsked.WithLabelValues("found").Observe(float64(asked))
 
 		if banErr := c.banningChecker.Check(res.Info); banErr != nil {
+			res.Held.Release()
+
 			_ = c.blockingManager.Block(ctx, []protocol.ID{hash}, false)
 			return metainforequester.Response{}, banErr
 		}
@@ -118,11 +128,18 @@ func (c *crawler) doRequestMetaInfo(
 		switch {
 		case requestCtx.Err() != nil:
 			result = "time"
+		case noRoom > 0:
+			result = "no_room"
 		case busy > 0:
 			result = "busy"
 		}
 
 		c.peersAsked.WithLabelValues(result).Observe(float64(asked))
+	}
+
+	// That is no fault of the torrent.
+	if noRoom > 0 {
+		c.ignoreHashes.takeAgain(hash)
 	}
 
 	return metainforequester.Response{}, errors.Join(errs...)

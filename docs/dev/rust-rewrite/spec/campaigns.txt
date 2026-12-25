@@ -177,6 +177,26 @@ model torrent_two_names::bug_remembers_before_it_is_saved              invariant
 model torrent_two_names::bug_never_asks_for_more_files                 invariant State::missing_files_are_asked_for
 model torrent_two_names::bug_skips_everything                          invariant State::what_we_do_not_have_is_asked_for
 
+model dht_memory_budget::budget                              ok
+model dht_memory_budget::tight                               ok
+model dht_memory_budget::bug_reserves_what_is_claimed        invariant State::only_what_has_come_takes_room
+model dht_memory_budget::bug_gives_back_before_it_is_saved   invariant State::all_that_is_held_has_room
+model dht_memory_budget::bug_keeps_the_room_of_a_failed_one  invariant State::only_what_has_come_takes_room
+model dht_memory_budget::bug_one_may_take_all                invariant State::one_has_a_limit
+model dht_memory_budget::bug_large_ones_may_take_all         invariant State::large_ones_leave_room_for_small_ones
+model dht_memory_budget::bug_goes_on_without_room            invariant State::all_together_have_a_limit
+model dht_memory_budget::bug_refuses_at_once                 invariant State::whoever_has_nothing_yet_may_wait
+model dht_memory_budget::bug_takes_it_from_a_whole_one       step_property State::a_whole_one_is_saved
+model dht_memory_budget::bug_takes_it_from_a_slow_one        step_property State::nobody_ends_for_another
+model dht_memory_budget::bug_all_wait_with_their_pieces      invariant State::they_do_not_wait_for_each_other
+model dht_memory_budget::bug_a_large_one_waits_for_all       step_property State::a_large_one_that_waits_costs_no_small_one
+model dht_memory_budget::bug_a_small_one_waits_for_all       step_property State::a_small_one_that_waits_costs_no_large_one
+model dht_memory_budget::bug_each_piece_brings_new_time      invariant State::no_request_takes_longer
+model dht_memory_budget::bug_waiting_takes_no_time           invariant State::no_request_takes_longer
+model dht_memory_budget::waiting_helps                       invariant State::whoever_waited_is_never_saved
+model dht_memory_budget::bug_waiting_never_helps             ok
+model dht_memory_budget::jam                                 ok
+
 model dht_loop::dht                                  ok
 model dht_loop::bug_ends_at_a_failed_reply           invariant State::only_a_socket_that_is_gone_ends_it
 model dht_loop::bug_ends_at_a_failed_refusal         invariant State::only_a_socket_that_is_gone_ends_it
@@ -660,6 +680,8 @@ model user_changes::changes                                      ok
 model user_changes::every_change_gets_done                       ok
 model user_changes::driven                                       ok
 model user_changes::driven_as_before                             ok
+model user_changes::endpoints                                    ok
+model user_changes::an_import_meets_a_job                        ok
 model user_changes::purge_skips                                  ok
 model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
@@ -869,6 +891,23 @@ driver dht_transactions::known_limit_a_slower_answer_on_the_real_registry   work
 driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  works  diverges
 driver dht_transactions::bug_dht_transactions_never_times_out               works  diverges
 driver dht_transactions::bug_dht_transactions_refuses_everything            works  refused_enabled before its first step
+
+driver dht_memory_budget::real_budget                                     works  ok in 200 runs
+driver dht_memory_budget::real_budget_in_a_jam                            works  ok in 500 runs
+driver dht_memory_budget::bug_real_budget_refuses_everything              works  refused_enabled before its first step
+driver dht_memory_budget::bug_real_budget_keeps_the_room_of_a_failed_one  works  diverges
+driver dht_memory_budget::bug_real_budget_goes_on_without_room            works  diverges
+driver dht_memory_budget::bug_real_budget_large_ones_may_take_all         works  diverges
+driver dht_memory_budget::bug_real_budget_one_may_take_all                works  diverges
+driver dht_memory_budget::bug_real_budget_nobody_is_small                 works  diverges
+driver dht_memory_budget::rust_budget                                     works  ok in 200 runs
+driver dht_memory_budget::rust_budget_in_a_jam                            works  ok in 500 runs
+driver dht_memory_budget::bug_rust_budget_refuses_everything              works  refused_enabled before its first step
+driver dht_memory_budget::bug_rust_budget_keeps_the_room_of_a_failed_one  works  diverges
+driver dht_memory_budget::bug_rust_budget_goes_on_without_room            works  diverges
+driver dht_memory_budget::bug_rust_budget_large_ones_may_take_all         works  diverges
+driver dht_memory_budget::bug_rust_budget_one_may_take_all                works  diverges
+driver dht_memory_budget::bug_rust_budget_nobody_is_small                 works  diverges
 
 driver dht_addresses::real_dht_addresses                           works  ok in 60 runs
 driver dht_addresses::bug_real_dht_addresses_asks_anybody          works  diverges
@@ -1386,6 +1425,26 @@ driver health::the_real_health_check_without_an_end     works  ok in 60 runs
 driver user_changes::as_before            works  ok in 30 runs
 driver user_changes::a_purge_waits        works  refused_enabled at State::commit
 driver user_changes::a_server_classifies  works  diverges at State::commit in contents
+driver user_changes::real_endpoints       works  ok in 30 runs
+driver user_changes::the_endpoints_beside_an_import  works  ok in 5 runs
+driver user_changes::bug_real_endpoints_only_read  works  diverges at State::send in requests
+
+# What a search that is over leaves behind in PostgreSQL.
+test limit_pg::after_the_answer_no_search_still_runs  ok
+
+# What one change of the web app does alone.
+test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok
+test changes_pg::a_deletion_looks_after_it_has_waited  ok
+test changes_pg::tags_change_on_all_torrents_or_on_none                 ok
+test changes_pg::two_that_set_the_tags_leave_those_of_one               ok
+test changes_pg::a_tag_is_taken_away_beside_a_deletion                 ok
+test changes_pg::tags_are_added_beside_a_request_that_sets_them        ok
+test changes_pg::a_reprocess_leaves_a_job_that_is_due_for_each_torrent  ok
+test changes_pg::a_job_says_where_to_look                               ok
+test changes_pg::a_repeated_request_queues_one_batch                    ok
+test changes_pg::a_purge_deletes_what_matches_and_nobody_has            ok
+test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok
+test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated queue_jobs_parity  passed 300 tests
@@ -1402,6 +1461,8 @@ test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
 
 # The program of the JSON API, from its start to its end.
+test program_pg::a_server_changes_something_only_with_a_role_for_it  ok
+test program_pg::a_server_does_not_start_if_it_could_change_another_database  ok
 test program_pg::a_server_for_another_schema_does_not_start  ok
 test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  ok
 
@@ -1736,7 +1797,8 @@ harness bitmagnet_dht_crawler::course::proofs::what_is_said_twice_changes_nothin
 harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state                           2 covers
 harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end                             3 covers
 
-harness bitmagnet_metainfo::proofs::metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, finds_nothing for parse, any_sha1 for sha1, any_sha256 for sha256
+harness bitmagnet_metainfo::proofs::metadata_is_read_exactly_if_it_has_the_hash_that_was_asked_for    3 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256
+harness bitmagnet_metainfo::proofs::the_metadata_that_was_compared_is_decoded                         1 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256
 
 harness bitmagnet_metainfo::verified::proofs::metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, any_sha1 for sha1, any_sha256 for sha256
 

@@ -32,6 +32,7 @@ type Result struct {
 	QueryErrorTotal      prometheus.Collector                    `group:"prometheus_collectors"`
 	QueryConcurrency     prometheus.Collector                    `group:"prometheus_collectors"`
 	ResponseDroppedTotal prometheus.Collector                    `group:"prometheus_collectors"`
+	UnreadableTotal      prometheus.Collector                    `group:"prometheus_collectors"`
 	RefusedAddresses     prometheus.Collector                    `group:"prometheus_collectors"`
 	Limiter              prometheus.Collector                    `group:"prometheus_collectors"`
 }
@@ -67,6 +68,7 @@ func New(p Params) Result {
 						idIssuer:         cryptoIDIssuer{},
 						pass:             door.Pass,
 						responseDropped:  collector.responseDroppedTotal,
+						unreadable:       collector.unreadableTotal,
 						logger:           p.Logger.Named(subsystem),
 					},
 					lastResponses: lastResponses,
@@ -97,6 +99,7 @@ func New(p Params) Result {
 		QueryErrorTotal:      collector.queryErrorTotal,
 		QueryConcurrency:     collector.queryConcurrency,
 		ResponseDroppedTotal: collector.responseDroppedTotal,
+		UnreadableTotal:      collector.unreadableTotal,
 		RefusedAddresses:     door.Collector(),
 		Limiter:              limiter.Collector(namespace, subsystem),
 	}
