@@ -916,9 +916,11 @@ model bug_a_source_puts_a_torrent_back {
     expect = invariant(State::no_needless_rerun);
 }
 
+// A job would also refuse its own rest, since it keeps its place until it ends.
 model bug_a_request_is_refused_in_silence {
     ..one_more_job;
     const INSERT = Refused;
+    invariants = [State::the_rows_are_current];
     expect = invariant(State::the_rows_are_current);
 }
 
