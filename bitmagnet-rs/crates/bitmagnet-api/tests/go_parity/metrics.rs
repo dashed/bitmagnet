@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Context as _, Result};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
@@ -110,19 +109,13 @@ impl Scenario {
             .iter()
             .map(|moment| moment.parse().expect("a moment"));
         let as_written: Vec<DateTime<Utc>> = as_written.collect();
-        let days = (now() - as_written[MOMENTS.len() - 1]).num_days() - 1;
+        let days = (Utc::now() - as_written[MOMENTS.len() - 1]).num_days() - 1;
         let later = TimeDelta::days(if self.recent { days } else { 0 });
         as_written
             .into_iter()
             .map(|moment| moment + later)
             .collect()
     }
-}
-
-fn now() -> DateTime<Utc> {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    let seconds = i64::try_from(since.expect("after 1970").as_secs()).expect("a small number");
-    DateTime::from_timestamp(seconds, 0).expect("a year of four digits")
 }
 
 fn text(moment: DateTime<Utc>) -> String {
@@ -336,7 +329,7 @@ async fn compare_jobs(
 
 /// Whether torrents can be counted for this time. Go counts them for any.
 fn a_few_days(asked: &Asked, moments: &[DateTime<Utc>]) -> bool {
-    let until = asked.until.map_or_else(now, |until| moments[until]);
+    let until = asked.until.map_or_else(Utc::now, |until| moments[until]);
     let from = asked.from.map(|from| moments[from]);
     from.is_some_and(|from| until - from <= TimeDelta::days(8))
 }
