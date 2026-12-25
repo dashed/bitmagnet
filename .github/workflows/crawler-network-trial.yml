@@ -30,7 +30,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           go build ./...
-          go test -tags integration -count=1 ./internal/queue ./internal/queue/server ./internal/processor/batch/queue \
+          go test -tags integration -count=1 ./internal/queue ./internal/queue/manager ./internal/queue/server ./internal/processor/batch/queue \
             ./internal/dhtcrawler ./internal/metrics/... ./internal/blocking ./internal/schemamigrator/...
       - name: Three planted bugs, each caught by its own test
         if: ${{ !cancelled() }}
@@ -48,6 +48,15 @@ jobs:
           planted "a statement's context does not lift the limit" 's/setLimit(conn, 0)/setLimit(conn, l.atWork)/; s/^func (lifter) TraceQueryStart/func (l lifter) TraceQueryStart/' TestAStatementEndsAtTheLimitUnlessItsContextLiftsIt
           planted "resting connections get the long limit" 's/setLimit(conn, limits.atRest)/setLimit(conn, limits.atWork)/' TestSilentConnectionsInThePoolAreNoticedQuickly
           planted "our limit looks like a timeout of pgx" 's/return errSilent$/return err/' TestSilenceEndsAtTheLimit
+      - name: A purge without its own limit is caught
+        if: ${{ !cancelled() }}
+        run: |
+          go test -tags integration -count=1 -v -run APurge ./internal/queue/manager
+          sed -i 's/SET LOCAL statement_timeout = %d", within.Milliseconds()/SET LOCAL statement_timeout = %d", 0*within/' internal/queue/manager/purge_jobs.go
+          git diff --exit-code && exit 1
+          if go test -tags integration -count=1 -timeout 60s -run APurge ./internal/queue/manager > out 2>&1; then exit 1; fi
+          grep -m1 'test timed out' out || { cat out; exit 1; }
+          git checkout internal
       - uses: golangci/golangci-lint-action@v8
         if: ${{ !cancelled() }}
         with:
