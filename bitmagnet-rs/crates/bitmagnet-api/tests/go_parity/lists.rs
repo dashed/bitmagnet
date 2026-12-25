@@ -173,9 +173,8 @@ async fn long_paths(sides: &Sides) -> Result<()> {
         );
         let files = files.bind(hash.to_vec()).bind(rows);
         files.execute(&sides.pool).await?;
-        let asked = sides
-            .servers()
-            .ask_rust("/api/torrents/files", &first_file(hash));
+        let request = first_file(hash);
+        let asked = sides.servers().ask_rust("/api/torrents/files", &request);
         let (status, answer) = asked.await?;
         let listed = answer["files"]["listed"].as_u64();
         let text = answer.to_string();
