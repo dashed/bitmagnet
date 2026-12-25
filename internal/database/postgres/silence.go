@@ -24,8 +24,8 @@ type patience struct {
 
 var defaultPatience = patience{atWork: 10 * time.Minute, atRest: 10 * time.Second}
 
-// errSilent leaves open whether PostgreSQL has done what it was asked for, a commit included.
-var errSilent = errors.New("no answer from PostgreSQL within the time limit")
+var errSilent = errors.New("PostgreSQL didn't answer within the time limit, " +
+	"so it may or may not have done what it was asked for, a commit included")
 
 type withoutLimit struct{}
 
