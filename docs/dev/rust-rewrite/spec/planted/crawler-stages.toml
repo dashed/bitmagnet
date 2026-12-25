@@ -339,7 +339,7 @@ caught_by = [
 name = "the crawler goes on asking nodes and peers after its stop"
 file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
 edits = [
-  { old = "    search_end.end();\n", new = "" },
+  { old = "            self.search_end.end();\n", new = "" },
 ]
 caught_by = [
   { program = "crawler", test = "pipeline_supervisor::tests::a_stop_ends_the_search_before_anything_else", message = "nobody is asked any more left: Some(()) right: None" },
@@ -349,13 +349,46 @@ caught_by = [
 name = "a stop ends all stages at once"
 file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
 edits = [
-  { old = "    search_end.end();\n", new = """
-    search_end.end();
-    let _ = downstream_stop.send(true);
+  { old = "            self.maintenance_stop.send_replace(true);\n", new = """
+            self.maintenance_stop.send_replace(true);
+            self.stages_stop.send_replace(true);
 """ },
 ]
 caught_by = [
   { program = "crawler", test = "pipeline_supervisor::tests::concurrent_start_and_external_staged_drain_are_exact", message = "assertion failed: exit.is_clean_external_shutdown()" },
+]
+
+[[bugs]]
+name = "nobody starts the clock of a stop"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "            self.time = self.stop_clock.take().map(|start| start());\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::a_stop_from_inside_ends_when_the_time_is_up", message = "the stop ends: Elapsed(())" },
+]
+
+[[bugs]]
+name = "the maintenance goes on when the time is up"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "                maintenance.abort();\n", new = "                let _ = maintenance;\n" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::a_maintenance_that_never_ends_is_dropped_when_the_time_is_up", message = "the stop ends: Elapsed(())" },
+]
+
+[[bugs]]
+name = "nobody hears that a stage has failed during the stop"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "        let badly = self.ended.record(part, result);\n", new = """
+        self.ended.record(part, result);
+        let badly = false;
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::a_stage_that_fails_during_the_stop_stops_the_others", message = "scripted pipeline lifecycle must remain bounded: Elapsed(())" },
 ]
 
 # Triage.

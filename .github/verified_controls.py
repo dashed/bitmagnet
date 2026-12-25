@@ -440,7 +440,8 @@ def control_lists():
                 archive.writestr(f"{name}.txt", text)
         return packed.getvalue()
 
-    # With the real campaigns.py.
+    # With the real campaigns.py. In CI, git only knows the commit itself, and not the main line.
+    line, verified.line = verified.line, lambda: ["HEAD"]
     listed, ran = zipped(ignored="test a::x\ntest merge_memory::y\n"), zipped(a="test x ... ok\n")
     more = zipped(merge_memory="test y ... ok\n")
     for what, lists, left_out, expected in (
@@ -458,7 +459,7 @@ def control_lists():
     if verified.everywhere({"test": listed}, []) != [
             ("failed", "rust.yml: campaigns.py can't compare the lists of the tests")]:
         yield "campaigns.py has failed without a word, and that is not said"
-    verified.git = real
+    verified.git, verified.line = real, line
 
 
 def control_compare():
