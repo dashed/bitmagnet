@@ -158,6 +158,11 @@ run into the pull request. Everybody can read both, so a list says nothing about
 open. If a test starts a program that is not Rust, such as Go's server, the list asks for it by its name in
 `HELPERS` in `planted_bugs.py`.
 
+`planted_bugs.py fit` compares all lists with the code and builds nothing. It runs in each pull request that changes
+Rust code or a list, so whoever changes the line of a planted bug changes its list too. A bug that fits may still be
+one that nothing catches any more: only a run of its list says that. So after you have given a bug its new line, start
+one.
+
 In a crate that Aeneas translates, a bug can also name the proof that has to stop. `proof_controls.py` plants those
 in the job for the Lean proofs, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md#planted-bugs). The
 same bug still needs a test that notices it: a proof also stops at right code that is written in another way.
@@ -1404,14 +1409,15 @@ ends its job, fails or is killed; the crawler finds the torrent; and someone imp
 | Requests that are sent again don't fill the queue | `bug_each_reprocess_adds_a_job` |
 | Every request gets done or hears why not, unless the database fails | `bug_refuses_everything` |
 
-`changes` is what [#36](https://github.com/dashed/bitmagnet/issues/36) is to build. The filter of
-deleted torrents is exact there. The real one forgets with age, and says "blocked" of a few hashes that
-nobody deleted.
+`changes` is what [#36](https://github.com/dashed/bitmagnet/issues/36) asks for, and `endpoints` is the same
+for what the driver can do. The filter of deleted torrents is exact in both. The real one forgets with age,
+and says "blocked" of a few hashes that nobody deleted.
 
-### Driving today's changes
+### Driving the changes
 
 `drive-changes.sh` has the changes of `bitmagnet-graphql`, as they are, take the steps that `spock test`
-picks, beside the real sole worker on PostgreSQL. Each request and the worker reach PostgreSQL through a
+picks, beside the real sole worker on PostgreSQL. With `--endpoints` it sends the requests of the JSON API
+instead. Each request and the worker reach PostgreSQL through a
 gate, which holds a request before its first statement, and the worker after it has read the torrent and
 before it ends its job. A request that fails does so in a trigger, or loses its connection. A job fails
 because the search for films does, or because the connection breaks that the worker reads with. If all
@@ -1424,12 +1430,24 @@ film that was found before stays.
 | `as_before` | The changes as they are: a purge waits for the worker, and the server classifies a torrent itself | Agree at every step |
 | `a_purge_waits` | A purge skips the job that a worker has | Refuse a step that the model allows, the commit of a purge. If any other request has to wait, the test ends with an error |
 | `a_server_classifies` | A reprocess only queues a job | Be left at the commit of a reprocess, in `contents` |
+| `real_endpoints` | `endpoints`: nobody waits for the worker, a reprocess queues a job that is due, a deletion leaves an import alone that its user has not seen, and an answer is true | Agree at every step |
+| `the_endpoints_beside_an_import` | `an_import_meets_a_job`: after the worker's read, a user deletes the torrent and someone imports it | Agree at every step |
+| `bug_real_endpoints_only_read` | The same, with a server that has no role for changes | Be left when a request is sent, in `requests`: it has its answer before it gets to PostgreSQL |
 
-`spock test` doesn't mind if a driver ends with an error. So `as_before` writes a file, only if each of
-these came up: every change but the purge between the worker's read and its write, every change a
-second time, a torrent that is gone, a database that fails, a deletion that hits an import, a reprocess
-with a job that waits for its next try, a torrent that the worker puts back, and a job that fails for
-each of the two reasons. CI looks for that file. That a purge has to wait is what `a_purge_waits` shows.
+`spock test` doesn't mind if a driver ends with an error. So `as_before` and `real_endpoints` each write a
+file, only if each of these came up: every change but the purge between the worker's read and its write, every
+change a second time, a torrent that is gone, a database that fails, a deletion that meets an import, a
+reprocess with a job that waits for its next try, and a job that fails for each of the two reasons. CI looks
+for both files. That a purge has to wait is what `a_purge_waits` shows. For the endpoints, a purge has to come
+between the worker's read and its write as well.
+
+A worker also puts a torrent back that somebody has written since its read. A mutation that classifies does
+that often, so `as_before` has to come across it too. With the endpoints only an import after a deletion does.
+Chance seldom puts both between a read and a write, so `the_endpoints_beside_an_import` goes there directly,
+and has a file of its own.
+
+The purge in parts is not driven, as one request deletes more jobs than there are here. `changes_pg.rs`
+of `bitmagnet-api` has it, with everything that one request does alone.
 
 ```sh
 export BITMAGNET_PROCESSOR_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable'
