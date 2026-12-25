@@ -1291,6 +1291,7 @@ promise = "A program takes all its settings at the start, or ends there and name
 owner = ["bitmagnet-rs/crates/bitmagnet-common/src/settings.rs"]
 spec = ["docs/dev/rust-rewrite/spec/program_settings.spock"]
 programs = ["bitmagnet-parquet"]
+rules = ["settings"]
 levels = [1, 2, 3]
 evidence = ["model program_settings::*", "driver program_settings::*"]
 bounds = "Two settings, each with five kinds of values, as a variable and as a flag. The driver starts the real program. What it then does with a good value is in tests of its own."

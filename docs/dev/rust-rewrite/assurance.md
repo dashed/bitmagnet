@@ -1035,6 +1035,7 @@ A program takes all its settings at the start, or ends there and names one that 
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-common/src/settings.rs`
 - **Programs:** `bitmagnet-parquet`
+- **Choke points:** Semguard's rule [`settings`](../../../bitmagnet-rs/.semguard/rules/settings.dl)
 - **Ways around it:** All other programs. The rule in `.semguard/rules/settings.dl` names the files that still read the environment by themselves.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_settings.spock`
