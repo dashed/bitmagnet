@@ -5,6 +5,7 @@
 //! indexes one path-bag document per torrent and returns candidate `info_hash`
 //! values for L1/L2 exact refinement.
 
+mod best;
 pub mod document;
 mod follow;
 pub mod index;
