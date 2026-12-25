@@ -30,8 +30,9 @@ runs:
         mkdir -p "$RUNNER_TEMP/enclosed"
         cat > "$RUNNER_TEMP/enclosed/enclosed" <<'EOF'
         #!/bin/bash
-        exec sudo --preserve-env ip netns exec enclosed \
-          sudo --preserve-env --user "$USER" env "PATH=$PATH" "HOME=$HOME" "$@"
+        # Not every sudo can keep the environment.
+        mapfile -d '' -t environment < <(env --null)
+        exec sudo ip netns exec enclosed sudo --user "$USER" env "${environment[@]}" "$@"
         EOF
         chmod +x "$RUNNER_TEMP/enclosed/enclosed"
         echo "$RUNNER_TEMP/enclosed" >> "$GITHUB_PATH"
