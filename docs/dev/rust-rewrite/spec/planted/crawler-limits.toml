@@ -197,7 +197,7 @@ caught_by = [
 name = "one more peer is asked when the time is up"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
-  { old = "let time_is_up = || Instant::now() >= until;", new = "let time_is_up = || Instant::now() > until;" },
+  { old = "let is_too_late = || Instant::now() >= until;", new = "let is_too_late = || Instant::now() > until;" },
 ]
 caught_by = [
   { program = "crawler", test = "request_meta_info::tests::no_hash_takes_longer_than_its_time", message = "200 peers of 15 seconds left: 21 right: 20" },
@@ -208,8 +208,8 @@ name = "the time counts for each peer and not for the hash"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
   { old = """
-        if time_is_up() {
-            break;
+        if is_too_late() {
+            break asked.too_late();
         }
         observer.request_started();
 """, new = """
@@ -226,7 +226,7 @@ caught_by = [
 name = "a hash whose time is up counts as one whose peers all failed"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
-  { old = "                Why::OutOfTime\n", new = "                Why::AllFailed\n" },
+  { old = "            observer.time_is_up();\n            Why::OutOfTime\n", new = "            observer.time_is_up();\n            Why::AllFailed\n" },
 ]
 caught_by = [
   { program = "crawler", test = "request_meta_info::tests::no_hash_takes_longer_than_its_time", message = "left: 0 right: 1" },
@@ -237,8 +237,8 @@ name = "the wait for a busy peer may take longer than the hash has left"
 file = "crates/bitmagnet-dht-crawler/src/rate_limited_meta_info_requester.rs"
 edits = [
   { old = "self.limiter.wait_until(peer, until).await", new = "self.limiter.wait(peer).await" },
-  { old = "ready(Err(too_late.into()))", new = "ready(Err(format!(\"{too_late:?}\").into()))" },
+  { old = "of_peer(too_late)", new = "of_peer(format!(\"{too_late:?}\"))" },
 ]
 caught_by = [
-  { program = "crawler", test = "rate_limited_meta_info_requester::tests::a_peer_whose_turn_would_come_too_late_fails_at_once", message = "assertion failed: error.is::<bitmagnet_dht::DhtRateLimitWaitError>()" },
+  { program = "crawler", test = "rate_limited_meta_info_requester::tests::a_peer_whose_turn_would_come_too_late_fails_at_once", message = "assertion failed: error.cause::<bitmagnet_dht::DhtRateLimitWaitError>().is_some()" },
 ]

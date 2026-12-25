@@ -56,6 +56,11 @@ impl DhtMetaInfoFailure {
     pub(crate) const fn reason(&self) -> Reason {
         self.reason
     }
+
+    #[cfg(test)]
+    pub(crate) fn cause<E: Error + 'static>(&self) -> Option<&E> {
+        self.error.downcast_ref()
+    }
 }
 
 impl fmt::Display for DhtMetaInfoFailure {
@@ -993,7 +998,7 @@ mod tests {
         let errors = observer.failures.iter();
         assert_eq!(
             errors
-                .map(|failure| failure.error.downcast_ref::<TestError>().unwrap().0)
+                .map(|failure| failure.cause::<TestError>().unwrap().0)
                 .collect::<Vec<_>>(),
             ["first", "second", "third"]
         );

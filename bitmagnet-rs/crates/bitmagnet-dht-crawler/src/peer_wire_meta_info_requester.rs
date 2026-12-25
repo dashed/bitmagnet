@@ -815,7 +815,7 @@ mod tests {
             .await
             .expect_err("IPv6 must be rejected");
         assert!(error
-            .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
+            .cause::<DhtPeerWireMetaInfoRequesterError>()
             .is_some_and(|error| matches!(
                 error,
                 DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(_)
@@ -835,7 +835,7 @@ mod tests {
             .await
             .expect_err("this machine must be refused");
         assert!(error
-            .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
+            .cause::<DhtPeerWireMetaInfoRequesterError>()
             .is_some_and(|error| matches!(
                 error,
                 DhtPeerWireMetaInfoRequesterError::Connect {

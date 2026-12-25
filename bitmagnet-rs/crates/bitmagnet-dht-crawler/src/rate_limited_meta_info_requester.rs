@@ -173,7 +173,9 @@ mod tests {
         let just_before = turn - Duration::from_millis(1);
         let answer = requester.its_turn(id(1), peer, just_before).await.await;
         let error = answer.expect_err("this is no answer of the peer");
-        assert!(error.is::<bitmagnet_dht::DhtRateLimitWaitError>());
+        assert!(error
+            .cause::<bitmagnet_dht::DhtRateLimitWaitError>()
+            .is_some());
         assert_eq!(
             (started.elapsed(), delegate.calls().len()),
             (Duration::ZERO, 4)
@@ -319,7 +321,7 @@ mod tests {
         for _ in 0..4 {
             let error = requester.request(id(6), peer).await.unwrap_err();
             assert!(error
-                .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
+                .cause::<DhtPeerWireMetaInfoRequesterError>()
                 .is_some_and(|error| matches!(
                     error,
                     DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(_)
@@ -338,7 +340,7 @@ mod tests {
             .expect("fifth IPv6 task")
             .expect_err("inner requester still rejects IPv6");
         assert!(error
-            .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
+            .cause::<DhtPeerWireMetaInfoRequesterError>()
             .is_some_and(|error| matches!(
                 error,
                 DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(_)

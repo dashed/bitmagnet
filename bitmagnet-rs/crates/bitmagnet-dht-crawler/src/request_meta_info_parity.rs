@@ -1375,8 +1375,8 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
             .iter()
             .enumerate()
             .map(|(index, failure)| {
-                (failure.source())
-                    .and_then(|error| error.downcast_ref::<FixtureError>())
+                failure
+                    .cause::<FixtureError>()
                     .is_some_and(|error| error.ordinal == index)
             })
             .collect::<Vec<_>>(),
