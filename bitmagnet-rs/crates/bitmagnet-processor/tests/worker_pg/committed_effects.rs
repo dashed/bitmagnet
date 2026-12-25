@@ -233,7 +233,7 @@ fn added_jobs(commit: &Commit) -> Vec<Value> {
         .collect()
 }
 
-/// The row of Go's retry job for `info_hash`, as [`added_jobs`] gives it.
+/// The row of a split's job for `info_hash`, as [`added_jobs`] gives it.
 fn child_row(info_hash: &str) -> Value {
     let job = &split_children(&[info_hash])[info_hash];
     json!({
@@ -391,24 +391,12 @@ async fn a_split_that_is_rolled_back() -> Run {
     };
     stage.recorder.committed().await.expect("record the child");
     let run = stage.play_out().await;
-    assert_eq!(
-        steps(&run.recording),
-        [
-            "enqueue",
-            "crash",
-            "polled", // the split that did not commit
-            "enqueue",
-            "split_or_fail",
-            "polled", // the one that did
-            "persist",
-            "settle",
-            "polled",
-            "persist",
-            "settle",
-            "polled",
-            "polled",
-        ]
-    );
+    // The split that did not commit, and the one that did. One child waits already then, so it
+    // adds a single job, as a settle can too, and has no name.
+    let parent_twice = ["enqueue", "crash", "polled", "enqueue", "?", "polled"];
+    let children = ["persist", "settle", "polled"].repeat(2);
+    let expected = [&parent_twice[..], &children, &["polled"]].concat();
+    assert_eq!(steps(&run.recording), expected);
     let split = &run.history.commits[2];
     assert_eq!(added_jobs(split), [child_row(HASH_LOCAL)]);
     assert_eq!(
@@ -453,10 +441,20 @@ async fn every_commit_of_a_split_is_a_step_of_the_model() {
             "settle",
             "split_or_fail",
         ],
-        inferred: &["classify", "publish_nothing"],
-        // No torrent is carved out of a job or changes here, and only broken workers owe an
+        inferred: &["classify"],
+        // No torrent is refused or changes here, and only broken workers owe an
         // insert. Nor is there a reason to give a job back.
-        not_taken: &["change", "insert_owed", "leave", "publish", "reject"],
+        not_taken: &[
+            "carve",
+            "change",
+            "fail_to_persist",
+            "insert_owed",
+            "leave",
+            "publish",
+            "publish_nothing",
+            "refused_write",
+            "reject",
+        ],
         unobserved: UNOBSERVED,
     });
 }

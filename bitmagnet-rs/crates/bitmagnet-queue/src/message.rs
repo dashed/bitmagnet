@@ -12,9 +12,10 @@
 //!   `UpdatedBefore time.Time`) is NOT honored by Go's encoder — the zero value
 //!   is ALWAYS emitted. These fields carry no `skip_serializing_if`.
 //! - `InfoHashes` slice order is **preserved, not sorted** (fingerprint is
-//!   order-sensitive).
+//!   order-sensitive). Repeats are dropped, which Go does not do ([`JobTorrents`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
@@ -143,6 +144,49 @@ fn flags_omit(v: &Option<BTreeMap<String, Value>>) -> bool {
 // process_torrent (`internal/processor/message.go`)
 // ---------------------------------------------------------------------------
 
+/// The torrents of a job, each once, in the order in which they were first named.
+///
+/// The queue tells jobs apart by their payload. If one named a torrent twice, it
+/// would not be the same as the job that names it once, and both would run. A job
+/// that Go queued can have repeats, and they are dropped when it is read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "Vec<ProtocolId>", into = "Vec<ProtocolId>")]
+pub struct JobTorrents(Vec<ProtocolId>);
+
+impl FromIterator<ProtocolId> for JobTorrents {
+    fn from_iter<I: IntoIterator<Item = ProtocolId>>(torrents: I) -> Self {
+        let mut seen = BTreeSet::new();
+        let first = torrents.into_iter().filter(|torrent| seen.insert(*torrent));
+        Self(first.collect())
+    }
+}
+
+impl From<Vec<ProtocolId>> for JobTorrents {
+    fn from(torrents: Vec<ProtocolId>) -> Self {
+        torrents.into_iter().collect()
+    }
+}
+
+impl From<ProtocolId> for JobTorrents {
+    fn from(torrent: ProtocolId) -> Self {
+        Self(vec![torrent])
+    }
+}
+
+impl From<JobTorrents> for Vec<ProtocolId> {
+    fn from(torrents: JobTorrents) -> Self {
+        torrents.0
+    }
+}
+
+impl Deref for JobTorrents {
+    type Target = [ProtocolId];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// `process_torrent` payload — `internal/processor/MessageParams` (`:22-27`).
 /// PascalCase; declaration order `ClassifyMode, ClassifierWorkflow,
 /// ClassifierFlags, InfoHashes`. Only `InfoHashes` lacks `omitempty`.
@@ -159,7 +203,7 @@ pub struct ProcessTorrentParams {
     #[serde(rename = "ClassifierFlags", skip_serializing_if = "flags_omit")]
     pub classifier_flags: Option<BTreeMap<String, Value>>,
     #[serde(rename = "InfoHashes")]
-    pub info_hashes: Vec<ProtocolId>,
+    pub info_hashes: JobTorrents,
 }
 
 impl Default for ProcessTorrentParams {
@@ -168,7 +212,7 @@ impl Default for ProcessTorrentParams {
             classify_mode: CLASSIFY_MODE_DEFAULT,
             classifier_workflow: String::new(),
             classifier_flags: None,
-            info_hashes: Vec::new(),
+            info_hashes: JobTorrents::default(),
         }
     }
 }
@@ -334,7 +378,25 @@ pub fn blob_migration_job(
 mod tests {
     use chrono::{TimeZone, Timelike, Utc};
 
-    use super::{GoTime, ProcessTorrentBatchParams, ProcessTorrentParams, CLASSIFY_MODE_DEFAULT};
+    use super::{
+        process_torrent_job, GoTime, ProcessTorrentBatchParams, ProcessTorrentParams,
+        CLASSIFY_MODE_DEFAULT,
+    };
+    use crate::QueueJobOptions;
+
+    /// Go can queue a job that names a torrent twice. What is queued for its torrents
+    /// must be the same job as for a list without repeats, or both would run.
+    #[test]
+    fn a_job_names_each_torrent_once() {
+        let payload = |torrents: &[char]| {
+            let ids = torrents.iter().map(|digit| digit.to_string().repeat(40));
+            serde_json::json!({ "InfoHashes": ids.collect::<Vec<_>>() }).to_string()
+        };
+        let read = payload(&['b', 'a', 'b', 'c', 'a']);
+        let params: ProcessTorrentParams = serde_json::from_str(&read).unwrap();
+        let job = process_torrent_job(&params, QueueJobOptions::default()).unwrap();
+        assert_eq!(job.payload, payload(&['b', 'a', 'c']));
+    }
 
     #[test]
     fn go_time_formats_rfc3339_nano_with_arbitrary_zero_trimming() {
