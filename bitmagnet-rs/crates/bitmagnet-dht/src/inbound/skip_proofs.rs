@@ -1,10 +1,10 @@
 //! Proofs about the values that nobody asked for: skipping one ends inside the input and behind the place
 //! where it began, or is an error.
 //!
-//! These are for every input of up to `LONGEST` bytes, every place in it and every depth. For a value
-//! that holds others it is taken on trust that the same holds one level deeper, down to the level where
-//! no container can start. Strings and numbers have stand-ins, and the first three proofs show that the
-//! real functions do nothing that a stand-in can't do. How many values there are is left out.
+//! These are for every input of up to `LONGEST` bytes, every place in it and every depth. Each function has
+//! a proof of its own, in which those that it calls have stand-ins. A stand-in may do anything that the
+//! proof of the real function allows. So what holds for values without others in them holds one level
+//! further up, and so on for all levels. How many values there are is left out.
 
 use super::*;
 
@@ -78,6 +78,21 @@ where
     any_part(cursor).map(|(_, value)| value)
 }
 
+/// Stands for the skipping of a whole value.
+fn any_value<'a>(cursor: &mut Cursor<'a>, _: usize) -> Result<(), InboundError>
+where
+    'a: 'a,
+{
+    any_part(cursor).map(drop)
+}
+
+fn any_raw_container<'a>(cursor: &mut Cursor<'a>, _: u8, _: usize) -> Result<(), InboundError>
+where
+    'a: 'a,
+{
+    any_part(cursor).map(drop)
+}
+
 /// What `any_part` may do is all that `read` does.
 fn reads_a_part(read: fn(&mut Cursor<'static>) -> Option<&'static [u8]>) {
     let bytes: &'static [u8; LONGEST] = Box::leak(Box::new(kani::any()));
@@ -117,33 +132,86 @@ fn a_number_is_a_part_of_the_input() {
     reads_a_part(|cursor| Some(cursor.parse_integer_raw().ok()?.1));
 }
 
-#[kani::proof_for_contract(Cursor::skip_generic)]
+/// Skips a value, or a part of one, at any place and depth: that ends inside the input, and further on if
+/// it is no error. The answer is what a proof covers: the first byte, how deep it is, and how long it is
+/// if it goes up to the longest end.
+fn ends_inside(
+    skip: fn(&mut Cursor<'_>, usize) -> Result<(), InboundError>,
+) -> (Option<u8>, usize, Option<usize>) {
+    let bytes: [u8; LONGEST] = kani::any();
+    let mut cursor = any_short_cursor(&bytes);
+    let (start, depth) = (cursor.offset, kani::any());
+
+    let skipped = skip(&mut cursor, depth);
+
+    let end = cursor.offset;
+    assert!(start <= end && end <= cursor.input.len());
+    assert!(skipped.is_err() || start < end);
+    let length = (skipped.is_ok() && end == LONGEST).then_some(end - start);
+    (bytes.get(start).copied(), depth, length)
+}
+
+#[kani::proof]
+#[kani::unwind(14)]
+#[kani::stub(Cursor::parse_bytes, any_string)]
+#[kani::stub(Cursor::parse_integer_raw, any_number)]
+#[kani::stub(Cursor::skip_generic_list, any_value)]
+#[kani::stub(Cursor::skip_generic_dictionary, any_value)]
+fn a_skipped_value_ends_inside_the_input() {
+    let (first, _, length) = ends_inside(|cursor, depth| cursor.skip_generic(depth));
+    kani::cover!(length.is_some() && first == Some(b'd'), "a dictionary");
+    kani::cover!(length.is_some() && first == Some(b'i'), "a number");
+    kani::cover!(length.is_some() && first == Some(b'7'), "a string");
+}
+
+#[kani::proof]
+#[kani::unwind(14)]
+#[kani::stub(Cursor::begin_value, begin_uncounted)]
+#[kani::stub(Cursor::skip_generic, any_value)]
+fn a_skipped_list_ends_inside_the_input() {
+    let (_, depth, length) = ends_inside(|cursor, depth| cursor.skip_generic_list(depth));
+    kani::cover!(length == Some(LONGEST), "all of the input");
+    kani::cover!(length > Some(2) && depth == 8, "values on the ninth level");
+}
+
+#[kani::proof]
 #[kani::unwind(14)]
 #[kani::stub(Cursor::begin_value, begin_uncounted)]
 #[kani::stub(Cursor::parse_bytes, any_string)]
-#[kani::stub(Cursor::parse_integer_raw, any_number)]
-fn a_skipped_value_ends_inside_the_input() {
-    let bytes: [u8; LONGEST] = kani::any();
-    let mut cursor = any_short_cursor(&bytes);
-    let start = cursor.offset;
-    let skipped = cursor.skip_generic(kani::any()).is_ok();
-    let (first, ends) = (bytes.get(start), cursor.offset == LONGEST);
-    kani::cover!(skipped && ends && first == Some(&b'd'), "a dictionary");
-    kani::cover!(skipped && ends && first == Some(&b'l'), "a list");
-    kani::cover!(!skipped && first == Some(&b'x'), "no value");
+#[kani::stub(Cursor::skip_generic, any_value)]
+fn a_skipped_dictionary_ends_inside_the_input() {
+    let (_, depth, length) = ends_inside(|cursor, depth| cursor.skip_generic_dictionary(depth));
+    kani::cover!(length == Some(LONGEST), "all of the input");
+    kani::cover!(length > Some(2) && depth == 8, "values on the ninth level");
 }
 
-#[kani::proof_for_contract(Cursor::skip_raw)]
+#[kani::proof]
 #[kani::unwind(14)]
 #[kani::stub(Cursor::begin_value, begin_uncounted)]
 #[kani::stub(Cursor::parse_raw_bytes, any_raw_string)]
+#[kani::stub(Cursor::skip_raw_container, any_raw_container)]
 fn a_skipped_raw_value_ends_inside_the_input() {
-    let bytes: [u8; LONGEST] = kani::any();
-    let mut cursor = any_short_cursor(&bytes);
-    let start = cursor.offset;
-    let skipped = cursor.skip_raw(kani::any()).is_ok();
-    let (first, ends) = (bytes.get(start), cursor.offset == LONGEST);
-    kani::cover!(skipped && ends && first == Some(&b'd'), "a dictionary");
-    kani::cover!(skipped && ends && first == Some(&b'i'), "a number");
-    kani::cover!(!skipped && first == Some(&b'x'), "no value");
+    let (first, _, length) = ends_inside(|cursor, depth| cursor.skip_raw(depth));
+    kani::cover!(length.is_some() && first == Some(b'd'), "a dictionary");
+    kani::cover!(length == Some(LONGEST) && first == Some(b'i'), "a number");
+    kani::cover!(length.is_some() && first == Some(b'7'), "a string");
+}
+
+#[kani::proof]
+#[kani::unwind(14)]
+#[kani::stub(Cursor::begin_value, begin_uncounted)]
+#[kani::stub(Cursor::skip_raw, any_value)]
+fn a_skipped_raw_container_ends_inside_the_input() {
+    let (first, depth, length) = ends_inside(|cursor, depth| {
+        let token = kani::any_where(|&token: &u8| matches!(token, b'l' | b'd'));
+        cursor.skip_raw_container(token, depth)
+    });
+    kani::cover!(
+        length == Some(LONGEST) && first == Some(b'd'),
+        "a dictionary"
+    );
+    kani::cover!(
+        length > Some(2) && first == Some(b'l') && depth == 8,
+        "a list with values on the ninth level"
+    );
 }
