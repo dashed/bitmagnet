@@ -488,7 +488,7 @@ Each job settles once, whoever fails, disconnects or dies, with Go beside it, th
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `(?s)queue_jobs\b.*SKIP LOCKED|SKIP LOCKED.*queue_jobs\b` only in `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/process_torrent_pg.rs`; `UPDATE (public\.)?queue_jobs` only in `bitmagnet-queue/src/claim.rs`
+- **Choke points:** `(?s)queue_jobs\b.*SKIP LOCKED|SKIP LOCKED.*queue_jobs\b` only in `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/process_torrent_pg.rs`, `bitmagnet-queue/src/purge.rs`; `UPDATE (public\.)?queue_jobs` only in `bitmagnet-queue/src/claim.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/both_workers.spock`, `docs/dev/rust-rewrite/spec/queue_ownership.spock`, `docs/dev/rust-rewrite/spec/queue_standby.spock`, `docs/dev/rust-rewrite/spec/expired_jobs.spock`
@@ -508,7 +508,7 @@ After a change of a torrent whose transaction calls `ensure_process_torrent_jobs
 
 - **Owner:** `migrations/00043_ensure_process_torrent_jobs_due_now.sql`, `bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs`
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
-- **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`; `ensure_jobs_due_now\(` only in `bitmagnet-queue/src/producer_pg.rs`
+- **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`; `ensure_jobs_due_now\(` only in `bitmagnet-queue/src/producer_pg.rs`, `bitmagnet-service/src/changes/reprocess.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3. The `process_torrent` worker calls it when it splits a job, and so do the batch job, Go's importer, and the crawlers of Go and Rust when they save torrents. That every program does is `every-change-asks`. With `due_now`, the job is due at the commit too. No program asks for that yet. The JSON API's reprocess is to be the first ([#36](https://github.com/dashed/bitmagnet/issues/36)).
 - **Specification:** `docs/dev/rust-rewrite/spec/ensure_job.spock`, `docs/dev/rust-rewrite/spec/job_due_now.spock`, `bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean`
@@ -642,8 +642,8 @@ The cleanup deletes a finished job once its time is up and never another one, an
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/cleanup.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `DELETE FROM (public\.)?queue_jobs` only in `bitmagnet-graphql/src/schema/queue_mutations.rs`; `TRUNCATE (TABLE )?(public\.)?queue_jobs` only in `bitmagnet-graphql/src/schema/queue_mutations.rs`; `FROM public\.queue_delete_overdue_jobs` only in `bitmagnet-queue/src/cleanup.rs`
-- **Ways around it:** A user can delete jobs over GraphQL. That is no cleanup: it takes the queues and statuses that the user names, also jobs that still wait, and without a choice it empties the table. So does a reprocessing with `purge`.
+- **Choke points:** `DELETE FROM (public\.)?queue_jobs` only in `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-queue/src/purge.rs`; `TRUNCATE (TABLE )?(public\.)?queue_jobs` only in `bitmagnet-graphql/src/schema/queue_mutations.rs`; `FROM public\.queue_delete_overdue_jobs` only in `bitmagnet-queue/src/cleanup.rs`
+- **Ways around it:** A user can delete jobs over GraphQL. That is no cleanup: it takes the queues and statuses that the user names, also jobs that still wait, and without a choice it empties the table. So does a reprocessing with `purge`. Over the JSON API a user can delete them too, but no job that a worker holds, and all of them only by asking for that.
 - **Now:** L1, L2, L3. The batch worker does it if `--cleanup` is on, which it is not by default. The database chooses the jobs.
 - **Specification:** `docs/dev/rust-rewrite/spec/queue_cleanup.spock`, `docs/dev/rust-rewrite/spec/cleanup_owner.spock`
 - **Evidence:** `model queue_cleanup::*`, `model cleanup_owner::*`, `driver queue_cleanup::*`
@@ -796,19 +796,20 @@ A result is saved only for the version of the torrent that it was made from, and
 
 What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_delete_mutations.rs`, `bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_reprocess_mutations.rs`, `bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
-- **Programs:** `bitmagnet-graphql`
-- **Ways around it:** Go's server, for as long as it runs: nothing drives its changes beside a worker.
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/changes.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** The mutations of GraphQL, for as long as they are there: a purge waits for the worker, a reprocess classifies beside it, and a deletion that is sent again hits a torrent that was imported since. Go's server too, and nothing drives its changes beside a worker.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/user_changes.spock`
 - **Evidence:** `model user_changes::*`, `driver user_changes::*`
-- **Refused:** L2: 16 in the same campaigns; L3: 2 in the same campaigns
+- **Runs too, and counts for no level:** `test changes_pg::*`
+- **Refused:** L2: 16 in the same campaigns; L3: 3 in the same campaigns
 - **Bounds:** One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven.
-- **Missing:** One path for all changes. Today a purge waits for the worker, and a deletion that is sent again hits a torrent that was imported since.
+- **Missing:** The mutations of GraphQL are still there, and go around it.
 - **Architecture:** Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers.
-- **Way to L4:** The same driver, with the new functions and without the exceptions of today's.
+- **Way to L4:** The same driver sends the requests of the JSON API, and the model has none of the exceptions of GraphQL.
 - **Done when:** `driven` replaces `driven_as_before` in the tests, and a change that answers before its commit does not compile.
-- **Depends on:** blocked-stays-blocked, [#36](https://github.com/dashed/bitmagnet/issues/36)
+- **Depends on:** [#44](https://github.com/dashed/bitmagnet/issues/44)
 
 ### blocked-stays-blocked
 

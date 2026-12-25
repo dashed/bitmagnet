@@ -675,7 +675,12 @@ needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 [guarantee.elsewhere]
 "driver queue_standby::*" = "Here Go's own server stands by, to which the handoff gives the queue back. It runs no Rust"
 [guarantee.only_in]
-'(?s)queue_jobs\b.*SKIP LOCKED|SKIP LOCKED.*queue_jobs\b' = ["bitmagnet-queue/src/claim.rs", "bitmagnet-queue/src/process_torrent_pg.rs"]
+# A purge takes no job to run it. It deletes those that nobody has.
+'(?s)queue_jobs\b.*SKIP LOCKED|SKIP LOCKED.*queue_jobs\b' = [
+  "bitmagnet-queue/src/claim.rs",
+  "bitmagnet-queue/src/process_torrent_pg.rs",
+  "bitmagnet-queue/src/purge.rs",
+]
 'UPDATE (public\.)?queue_jobs' = ["bitmagnet-queue/src/claim.rs"]
 
 [[guarantee]]
@@ -698,7 +703,7 @@ target = 3
 [guarantee.only_in]
 'ensure_process_torrent_jobs\(' = ["bitmagnet-queue/src/producer_pg.rs"]
 # It gives a job new tries, which is right only if a person has asked. So no crawler and no worker may be here.
-'ensure_jobs_due_now\(' = ["bitmagnet-queue/src/producer_pg.rs"]
+'ensure_jobs_due_now\(' = ["bitmagnet-queue/src/producer_pg.rs", "bitmagnet-service/src/changes/reprocess.rs"]
 
 [[guarantee]]
 id = "every-change-asks"
@@ -854,7 +859,7 @@ levels = [1, 2, 3]
 state = "The batch worker does it if `--cleanup` is on, which it is not by default. The database chooses the jobs."
 evidence = ["model queue_cleanup::*", "model cleanup_owner::*", "driver queue_cleanup::*", "generated cleanup_parity"]
 bounds = "Two jobs, and in the model four switches, a kill and an error. The drivers take 120 runs of 40 steps, the comparison 600 generated tables."
-bypasses = "A user can delete jobs over GraphQL. That is no cleanup: it takes the queues and statuses that the user names, also jobs that still wait, and without a choice it empties the table. So does a reprocessing with `purge`."
+bypasses = "A user can delete jobs over GraphQL. That is no cleanup: it takes the queues and statuses that the user names, also jobs that still wait, and without a choice it empties the table. So does a reprocessing with `purge`. Over the JSON API a user can delete them too, but no job that a worker holds, and all of them only by asking for that."
 missing = "Which jobs go is SQL, so no proof covers it. The generated tables and the drivers do. Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off."
 change = "None."
 technique = "Spock drives both real cleaners through the switch. Ephyra compares them."
@@ -863,7 +868,7 @@ priority = "P1"
 target = 3
 needs = ["[#33](https://github.com/dashed/bitmagnet/issues/33)"]
 [guarantee.only_in]
-'DELETE FROM (public\.)?queue_jobs' = ["bitmagnet-graphql/src/schema/queue_mutations.rs"]
+'DELETE FROM (public\.)?queue_jobs' = ["bitmagnet-graphql/src/schema/queue_mutations.rs", "bitmagnet-queue/src/purge.rs"]
 'TRUNCATE (TABLE )?(public\.)?queue_jobs' = ["bitmagnet-graphql/src/schema/queue_mutations.rs"]
 'FROM public\.queue_delete_overdue_jobs' = ["bitmagnet-queue/src/cleanup.rs"]
 
@@ -1046,25 +1051,20 @@ needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issue
 id = "user-changes"
 part = "Classification and deletion"
 promise = "What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back"
-owner = [
-  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/queue_mutations.rs",
-  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_delete_mutations.rs",
-  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_reprocess_mutations.rs",
-  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
-]
+owner = ["bitmagnet-rs/crates/bitmagnet-service/src/changes.rs"]
 spec = ["docs/dev/rust-rewrite/spec/user_changes.spock"]
-programs = ["bitmagnet-graphql"]
+programs = ["bitmagnet-api", "bitmagnet-graphql"]
 levels = [1, 2, 3]
-evidence = ["model user_changes::*", "driver user_changes::*"]
+evidence = ["model user_changes::*", "driver user_changes::*", "test changes_pg::*"]
 bounds = "One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven."
-bypasses = "Go's server, for as long as it runs: nothing drives its changes beside a worker."
-missing = "One path for all changes. Today a purge waits for the worker, and a deletion that is sent again hits a torrent that was imported since."
+bypasses = "The mutations of GraphQL, for as long as they are there: a purge waits for the worker, a reprocess classifies beside it, and a deletion that is sent again hits a torrent that was imported since. Go's server too, and nothing drives its changes beside a worker."
+missing = "The mutations of GraphQL are still there, and go around it."
 change = "Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers."
-technique = "The same driver, with the new functions and without the exceptions of today's."
+technique = "The same driver sends the requests of the JSON API, and the model has none of the exceptions of GraphQL."
 accept = "`driven` replaces `driven_as_before` in the tests, and a change that answers before its commit does not compile."
 priority = "P1"
 target = 4
-needs = ["blocked-stays-blocked", "[#36](https://github.com/dashed/bitmagnet/issues/36)"]
+needs = ["[#44](https://github.com/dashed/bitmagnet/issues/44)"]
 
 [[guarantee]]
 id = "blocked-stays-blocked"

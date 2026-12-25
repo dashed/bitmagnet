@@ -645,6 +645,8 @@ model user_changes::changes                                      ok
 model user_changes::every_change_gets_done                       ok
 model user_changes::driven                                       ok
 model user_changes::driven_as_before                             ok
+model user_changes::endpoints                                    ok
+model user_changes::an_import_meets_a_job                        ok
 model user_changes::purge_skips                                  ok
 model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
@@ -1362,6 +1364,26 @@ driver health::the_real_health_check_without_an_end     works  ok in 60 runs
 driver user_changes::as_before            works  ok in 30 runs
 driver user_changes::a_purge_waits        works  refused_enabled at State::commit
 driver user_changes::a_server_classifies  works  diverges at State::commit in contents
+driver user_changes::real_endpoints       works  ok in 30 runs
+driver user_changes::the_endpoints_beside_an_import  works  ok in 5 runs
+driver user_changes::bug_real_endpoints_only_read  works  diverges at State::send in requests
+
+# What a search that is over leaves behind in PostgreSQL.
+test limit_pg::after_the_answer_no_search_still_runs  ok
+
+# What one change of the web app does alone.
+test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok
+test changes_pg::a_deletion_looks_after_it_has_waited  ok
+test changes_pg::tags_change_on_all_torrents_or_on_none                 ok
+test changes_pg::two_that_set_the_tags_leave_those_of_one               ok
+test changes_pg::a_tag_is_taken_away_beside_a_deletion                 ok
+test changes_pg::tags_are_added_beside_a_request_that_sets_them        ok
+test changes_pg::a_reprocess_leaves_a_job_that_is_due_for_each_torrent  ok
+test changes_pg::a_job_says_where_to_look                               ok
+test changes_pg::a_repeated_request_queues_one_batch                    ok
+test changes_pg::a_purge_deletes_what_matches_and_nobody_has            ok
+test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok
+test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated queue_jobs_parity  passed 300 tests
@@ -1378,6 +1400,8 @@ test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
 
 # The program of the JSON API, from its start to its end.
+test program_pg::a_server_changes_something_only_with_a_role_for_it  ok
+test program_pg::a_server_does_not_start_if_it_could_change_another_database  ok
 test program_pg::a_server_for_another_schema_does_not_start  ok
 test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  ok
 
