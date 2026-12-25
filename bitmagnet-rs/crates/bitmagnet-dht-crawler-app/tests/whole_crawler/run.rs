@@ -13,7 +13,7 @@ use super::crawlers::{Crawler, Program};
 use super::database::{Database, Everything, Saved};
 use super::enclosed::Enclosed;
 use super::network::{Asks, Event, Network, Seen};
-use super::{in_the_namespace, runtime};
+use super::{in_the_namespace, questions, runtime};
 
 /// The longest wait of a crawler for a full batch is 60 seconds. After that, nothing more comes.
 const QUIET: Duration = Duration::from_secs(70);
@@ -429,6 +429,11 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
         }
         for what in &outcome.seen.strange {
             wrong.push(format!("{program:?} has sent {what}"));
+        }
+        if questions::IS_CHECKED {
+            for what in questions::too_early(world, &outcome.seen) {
+                wrong.push(format!("{program:?} {what}"));
+            }
         }
         for number in 0..world.torrents.len() {
             if let Some(what) = misdeed(world, outcome, number) {

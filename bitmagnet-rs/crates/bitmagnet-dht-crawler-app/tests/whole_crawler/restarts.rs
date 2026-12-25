@@ -29,11 +29,12 @@ use super::{alone, in_the_namespace, runtime, what_it_said, Answer};
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
 const A_SAVE_TAKES: Duration = Duration::from_secs(2);
 /// A crawler waits for at most a minute until it saves what it was given. If the database refuses the
-/// connection, Go gives up within seconds. Ours keeps trying for longer than this.
+/// connection, Go gives that up within seconds.
 const SHORT: Duration = Duration::from_secs(75);
-/// Ours has given up as well: after a minute, 30 seconds for a look at the database, and three times 30
-/// seconds for the save.
+/// Ours tries for 30 seconds each time. After this it has failed more than once.
 const LONG: Duration = Duration::from_secs(190);
+/// How often ours has to fail in the long outage. A crawler that gives up does so by then, as Go does.
+const FAILS: u64 = 3;
 /// Something may be on its way for so long.
 const JUST_NOW: Duration = Duration::from_secs(1);
 /// A crawler waits for three batches, one after the other: 20, 60 and 60 seconds. The longest wait is
@@ -51,8 +52,8 @@ enum End {
     /// The server commits, and nobody is left who could hear that.
     KilledAfterCommit,
     /// `after` this time the database goes away, until it has something `overdue`: a torrent that the
-    /// crawler was given so long ago. It has to save something once the database is back, and is killed
-    /// then.
+    /// crawler was given so long ago. In the [`LONG`] one, ours has failed [`FAILS`] times by then. Once the
+    /// database is back, the crawler has to save something, and is killed then.
     LosesDatabase {
         after: Duration,
         overdue: Duration,
@@ -224,25 +225,47 @@ fn live(
                     }
                 }
                 Some(End::LosesDatabase { after, overdue }) if began.elapsed() >= after => {
+                    let has_failed = || {
+                        program == Program::Go
+                            || overdue == SHORT
+                            || crawler.tries_without_database() >= FAILS
+                    };
                     match &owes {
-                        None if lacks(overdue) => {
-                            // Only ours keeps what it could not save, and not for ever.
-                            let keeps = program == Program::Rust && overdue == SHORT;
-                            let given = given(&network, world, born, JUST_NOW);
+                        None if lacks(overdue) && has_failed() => {
+                            // Ours keeps all of them. Go has given up those that it has had for so long.
+                            let ago = match program {
+                                Program::Go => overdue,
+                                Program::Rust => JUST_NOW,
+                            };
+                            let given = given(&network, world, born, ago);
                             door.open();
                             println!(
                                 "{program:?} has its database back after {} seconds.",
                                 began.elapsed().as_secs()
                             );
-                            owes = Some((if keeps { given } else { Vec::new() }, all.len()));
+                            owes = Some((given, all.len()));
                         }
                         None => door.shut(),
-                        Some((owes, had)) => {
-                            if all.len() > *had && !owes.iter().any(is_missing) {
-                                drop(crawler);
-                                break;
+                        Some((given, had)) if all.len() > *had => {
+                            let lost = given.iter().filter(|torrent| is_missing(torrent)).count();
+                            if program == Program::Rust {
+                                // It may take several saves until it has saved all of them.
+                                if lost > 0 && began.elapsed() < PATIENCE {
+                                    continue;
+                                }
+                                assert_eq!(lost, 0, "an outage has cost {program:?} torrents");
+                            } else {
+                                // Or this life doesn't show that Go saves again after a loss.
+                                assert_ne!(lost, 0, "the outage has cost {program:?} nothing");
                             }
+                            println!(
+                                "{program:?} had {} torrents, and the outage has cost it {lost}.",
+                                given.len()
+                            );
+                            drop(crawler);
+                            break;
                         }
+                        Some(_) => {}
                     }
                 }
                 None if missing(world, &all).is_empty() => {

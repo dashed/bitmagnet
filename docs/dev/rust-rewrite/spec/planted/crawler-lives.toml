@@ -17,39 +17,44 @@ name = "a batch counts as saved before its commit"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
-    transaction.commit().await.map_err(|error| NotSaved {
-        maybe_saved: true,
-        error: PgSaveError::Commit(error),
-    })
-}""", new = """
-    tokio::spawn(transaction.commit());
-    Ok(())
-}""" },
+        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+        Ok(transaction.commit().await?)""", new = """
+        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+        tokio::spawn(transaction.commit());
+        Ok(())""" },
 ]
 caught_by = [
   { program = "whole_crawler", test = "restarts::what_a_crawler_says_it_saved_outlives_it", message = "Rust says that it saved" },
 ]
 
-# The long outage costs our crawler a batch. After that it takes no other one, so nothing new is saved once the
-# database is back. After the short one nothing has failed, and this bug does nothing.
+# The long outage ends only once three tries have failed. After that nothing new is saved. The short one is over
+# before, and this bug does nothing there.
 [[bugs]]
-name = "after a batch that is lost, no other one is saved"
-file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+name = "after three tries without a database no other one follows"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = """
-                held.found(scrape);
-            }
-        }
-        Some(())""", new = """
-                held.found(scrape);
-            }
-        } else {
-            std::future::pending::<()>().await;
-        }
-        Some(())""" },
+  { old = "tries += 1;", new = """tries += 1;
+            if is_busy && tries == 3 {
+                std::future::pending::<()>().await;
+            }""" },
 ]
 caught_by = [
   { program = "whole_crawler", test = "restarts::what_a_crawler_says_it_saved_outlives_it", message = "Rust has not come to Some(LosesDatabase" },
+]
+
+# What comes later is saved once the database is back. The torrents of the first batch are not, and the crawler
+# asks for no hash twice.
+[[bugs]]
+name = "a batch is given up after three tries without a database"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "tries += 1;", new = """tries += 1;
+            if is_busy && tries == 3 {
+                return End::Rejected;
+            }""" },
+]
+caught_by = [
+  { program = "whole_crawler", test = "restarts::what_a_crawler_says_it_saved_outlives_it", message = "an outage has cost Rust torrents" },
 ]
 
 # The crowded world has 60 torrents with silent peers for 40 places. Torrent 60 is the first of those that appear
