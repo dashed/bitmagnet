@@ -43,6 +43,7 @@ type server struct {
 	// Replies to queries go back to where those came from.
 	pass            func(netip.AddrPort) (netip.AddrPort, error)
 	responseDropped *prometheus.CounterVec
+	unreadable      prometheus.Counter
 	logger          *zap.SugaredLogger
 }
 
@@ -111,8 +112,13 @@ func (s *server) read(ctx context.Context) {
 			continue
 		}
 
-		msg, err := unmarshalMsg(buffer[:n])
-		if err != nil {
+		var msg dht.Msg
+
+		if err := untrusted.Unmarshal(buffer[:n], &msg); err != nil {
+			if s.unreadable != nil {
+				s.unreadable.Inc()
+			}
+
 			s.logger.Debugw("could not unmarshal packet data", "error", err)
 			continue
 		}
@@ -129,18 +135,6 @@ func (s *server) read(ctx context.Context) {
 			go s.handleResponse(recvMsg)
 		}
 	}
-}
-
-func unmarshalMsg(packet []byte) (msg dht.Msg, err error) {
-	defer untrusted.Recover(&err)
-
-	if err = untrusted.Check(packet); err != nil {
-		return msg, err
-	}
-
-	err = bencode.Unmarshal(packet, &msg)
-
-	return msg, err
 }
 
 func (s *server) handleQuery(ctx context.Context, msg dht.RecvMsg) {
