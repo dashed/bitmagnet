@@ -2099,9 +2099,8 @@ those, so a crawler that doesn't get its places back saves none of them.
 - Anything about the real network: who is there, what they send, and how many of them answer.
 - Load, and how fast a crawler is. The worlds are small.
 - A crawler that is stopped or killed on the way, and a database that goes away.
-- Why our crawler was minutes late in one run. Two nodes ask for a pause of 60 seconds, and it asked them
-  for hashes again only after 335. This is an open question and no allowed difference. The campaign does not
-  fail for it, but prints which crawler was late, and what it asked in that time.
+- How long a crawler takes. In a network of a few nodes, both can take minutes until they ask a node for
+  hashes again. The campaign waits for that, and prints who was late and what it asked in that time.
 
 ## Reading the standby counter
 
