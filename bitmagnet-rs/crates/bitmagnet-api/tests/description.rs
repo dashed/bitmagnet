@@ -1,8 +1,37 @@
-//! The OpenAPI description: that the file in the repository is the current one, and that no request
-//! is without bounds.
+//! The OpenAPI description: that the file in the repository is the current one, that the program prints
+//! it, and that no request is without bounds.
+
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Output, Stdio};
 
 use bitmagnet_api::Api;
 use serde_json::Value;
+
+fn describe(output: Stdio) -> Output {
+    let mut api = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
+    let api = api.arg("describe").stdout(output).stderr(Stdio::piped());
+    api.spawn().unwrap().wait_with_output().unwrap()
+}
+
+#[test]
+fn the_program_prints_the_file() {
+    let printed = describe(Stdio::piped());
+    assert!(printed.status.success(), "{printed:?}");
+    assert_eq!(
+        String::from_utf8(printed.stdout).unwrap(),
+        include_str!("../openapi.json")
+    );
+}
+
+/// Such as `describe | head`, or a full disk. The file is then not whole.
+#[test]
+fn a_description_that_nobody_gets_is_a_failure() {
+    let (output, gone) = UnixStream::pair().unwrap();
+    drop(gone);
+    let failed = describe(OwnedFd::from(output).into());
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+}
 
 #[test]
 fn the_file_is_up_to_date() {

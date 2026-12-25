@@ -56,9 +56,7 @@ fn main() -> Result<Ended> {
     let Args { command, serve } = Args::parse();
     let api = Api::new();
     if let Some(Command::Describe) = command {
-        println!("{:#}", api.description());
-        // This is no run of the server, so there is no end that the frame could make.
-        std::process::exit(0);
+        return Ok(Ended::after_printing(&format!("{:#}", api.description())));
     }
 
     bitmagnet_common::init_tracing();

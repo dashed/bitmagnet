@@ -26,6 +26,7 @@ mod stop;
 mod task;
 
 use std::future::Future;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::process::{ExitCode, Termination};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -324,7 +325,8 @@ impl Start {
 
 /// The end of a program. `main` returns it, and the process gets its exit code from it.
 ///
-/// Only [`run`] makes one:
+/// [`run`] makes one, and [`Ended::after_printing`] for a command that doesn't run the program. Nobody
+/// else can:
 ///
 /// ```compile_fail
 /// fn main() -> bitmagnet_program::Ended {
@@ -335,6 +337,20 @@ impl Start {
 #[must_use = "`main` has to return it, or the process says that all went well"]
 pub struct Ended {
     is_clean: bool,
+}
+
+impl Ended {
+    /// For a command that only prints something about the program. All went well if somebody got it.
+    pub fn after_printing(text: &str) -> Self {
+        let mut output = std::io::stdout().lock();
+        let printed = writeln!(output, "{text}").and_then(|()| output.flush());
+        if let Err(error) = &printed {
+            eprintln!("could not print it: {error}");
+        }
+        Self {
+            is_clean: printed.is_ok(),
+        }
+    }
 }
 
 impl Termination for Ended {
