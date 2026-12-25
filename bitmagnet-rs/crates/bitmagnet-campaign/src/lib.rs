@@ -17,7 +17,7 @@ pub mod everystate;
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Display};
 
-use ephyra::{check, label, Config, FailureKind, Gen, Report, TestResult};
+use ephyra::{check, label, Config, Gen, Report, TestResult};
 
 /// What the code was seen to do in one run: the labels that the run gets, and how often.
 #[derive(Debug, Default)]
@@ -173,9 +173,9 @@ where
 pub fn reason_of(report: &Report) -> Option<&str> {
     let failure = report.failure.as_ref()?;
     let message = failure.message.as_deref()?;
-    (failure.kind == FailureKind::Error)
-        .then(|| message.lines().next())
-        .flatten()
+    // Ephyra gives its kinds no name outside.
+    let is_refused = format!("{:?}", failure.kind) == "Error";
+    message.lines().next().filter(|_| is_refused)
 }
 
 /// Prints the report, and panics unless all runs passed and enough of them got each label.

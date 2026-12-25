@@ -6,7 +6,13 @@
 # once. A driver also says how it spends its time, before the end. `works`: it keeps a processor busy.
 # `waits`: it uses less than half of one, because it waits until time has passed. Two of those run
 # beside the others. One that must fail can say where: `diverges at STEP in FIELD`,
-# `refused_enabled at STEP`.
+# `refused_enabled at STEP`. `State::init` is the state before the first step.
+#
+# Below a line, further in, is what else its run has to say, and nothing but that:
+#
+#     never STEP, STEP: WHY       the actions that a driver doesn't reach. `X of Y actions` counts them
+#     reached LABEL; LABEL        what the code did at least once in a generated campaign
+#     because REASON              why a generated campaign fails that has to
 
 [test-pg]
 
