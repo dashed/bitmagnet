@@ -1,0 +1,35 @@
+# A limit that Go's crawler has too: 200 peers of one reply, chosen at random.
+
+[programs.dht]
+cargo = "-p bitmagnet-dht --lib"
+
+[[bugs]]
+name = "a reply gives 201 peers"
+file = "crates/bitmagnet-dht/src/dht_client.rs"
+edits = [
+  { old = "const MOST_PEERS: usize = 200;", new = "const MOST_PEERS: usize = 201;" },
+]
+caught_by = [
+  { program = "dht", test = "dht_client::tests::a_response_gives_200_peers_at_most", message = "201 peers left: 201 right: 200" },
+]
+
+[[bugs]]
+name = "the first 200 peers are taken"
+file = "crates/bitmagnet-dht/src/dht_client.rs"
+edits = [
+  { old = "fn some_peers(mut peers: Vec<CompactAddr>)", new = "fn some_peers(peers: Vec<CompactAddr>)" },
+  { old = "    fastrand::shuffle(&mut peers);\n", new = "" },
+]
+caught_by = [
+  { program = "dht", test = "dht_client::tests::no_order_of_a_response_decides_which_peers_are_taken", message = "0 of 4000 are from the second half" },
+]
+
+[[bugs]]
+name = "200 peers are taken, and only then put in a random order"
+file = "crates/bitmagnet-dht/src/dht_client.rs"
+edits = [
+  { old = "    fastrand::shuffle(&mut peers);\n", new = "    peers.truncate(MOST_PEERS);\n    fastrand::shuffle(&mut peers);\n" },
+]
+caught_by = [
+  { program = "dht", test = "dht_client::tests::no_order_of_a_response_decides_which_peers_are_taken", message = "0 of 4000 are from the second half" },
+]

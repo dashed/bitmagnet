@@ -622,8 +622,8 @@ fn assert_source_contract(source: &Source) {
     assert!(source.discovery_cancellation_retains_prefix);
     assert!(source.discovery_cancellation_scans_suffix);
     assert!(source.discovery_in_accessor_evaluated_for_suffix);
-    // Go takes at most 200 peers of a reply, in a random order. This port takes all of them, in the order
-    // of the reply.
+    // Go takes at most 200 peers of a reply, in a random order. In this port the client does that, before
+    // the worker sees the reply.
     assert!(!source.peer_order_and_duplicates_preserved);
     assert!(source.put_hash_precedes_metadata);
     assert!(source.metadata_cancellation_preserves_put_hash);
