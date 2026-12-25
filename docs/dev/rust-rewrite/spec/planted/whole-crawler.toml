@@ -35,7 +35,7 @@ caught_by = [
 name = "a batch is saved without its jobs"
 file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
 edits = [
-  { old = "&plan.queue_jobs,", new = "&[]," },
+  { old = "let jobs = &plan.queue_jobs;", new = "let jobs: &[bitmagnet_queue::QueueJob] = &[];" },
 ]
 caught_by = [
   { program = "whole_crawler", test = "both_crawlers_save_the_same_torrents", message = "Rust has torrent 0 like this" },
