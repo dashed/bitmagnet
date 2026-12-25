@@ -929,6 +929,10 @@ generated title_distance       passed 20000 tests
 generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
 
+# Limits of the crawler.
+generated peers_of_a_reply     passed 1000 tests
+generated turns_to_ask         passed 1000 tests
+
 [lean]
 
 tool lean        4.36.0

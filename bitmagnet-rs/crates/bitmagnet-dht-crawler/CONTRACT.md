@@ -1258,13 +1258,28 @@ and future metainfo request; after `PutHash` it can abandon only the blocked
 metainfo request. The guards account those owned deltas exactly. Rust stores no
 Go error cause in KTable and does not reproduce the swallowed Go lane error.
 
-Go has four limits that this port does not have yet. It takes at most 200 peers
-of a get-peers reply and at most 20 new hashes of a sample, both in a random
-order. It asks the peers of one hash for at most five minutes. It refuses a query
-that would wait for more than 20 seconds for its turn, and then keeps the node in
-its table. And if PostgreSQL refuses a value of a batch of torrents, Go divides
-the batch until only the torrent with that value is left out. This port counts
-such a batch as `Rejected`. The strict consumers replay rows in which none of
+Three limits are the same as Go's, and each belongs to what it limits, so that no
+caller can forget it:
+
+- `DhtClient` takes at most 200 peers of a get-peers reply, in a random order. No
+  other code sees the rest.
+- `DhtOutboundRateLimiter` refuses a turn that would take more than 20 seconds, at
+  once and without a place in the line. A query that was not sent is an answer of
+  its own, `DhtAsked::NotSent`, and only `NoAnswer` drops a node. So the node stays
+  in the table. The counters call it `queries_not_sent`. The hash leaves the
+  crawler, as after a failed query.
+- `request_first_meta_info` gives all peers of one hash five minutes together, with
+  the waits for their turns. After that no other peer is asked, and the hash
+  leaves as `out_of_time`. A peer whose turn would come later than that fails at
+  once.
+
+Go counts how many peers it has asked for each hash, in the histogram
+`bitmagnet_dht_crawler_peers_asked`. This port has the sums only.
+
+Go has two limits that this port does not have yet. It takes at most 20 new hashes
+of a sample, in a random order. And if PostgreSQL refuses a value of a batch of
+torrents, Go divides the batch until only the torrent with that value is left out.
+This port counts such a batch as `Rejected`. The strict consumers replay rows in which none of
 these limits is reached.
 
 ## Lifecycle, cancellation, and accounting

@@ -28,6 +28,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L4 | P1 |
+| DHT crawler | [One reply gives no more than 200 peers, chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together](#crawler-limits) | L3 | L4 | P1 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3 | L3 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true](#program-end) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
@@ -224,6 +225,24 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Way to L4:** Types, as in crawler-stages.
 - **Done when:** A stage can't be started without the stop and its clock.
 - **Depends on:** crawler-stages
+
+### crawler-limits
+
+One reply gives no more than 200 peers, chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_client.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/request_meta_info.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `Ok\(GetPeersResult \{` only in `bitmagnet-dht/src/dht_client.rs`
+- **Ways around it:** none known
+- **Now:** L3. The limits are Go's. Each belongs to what it limits: the client cuts the reply, a limiter can't be built without its longest wait, and the time of a hash starts where its first peer is asked. A refused turn is an answer of its own, and the workers of the crawler don't accept one that lacks it.
+- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
+- **Evidence:** `generated peers_of_a_reply`, `generated turns_to_ask`, `driver crawler_stages::real_crawler*`
+- **Controls:** `planted/crawler-limits.toml`: each limit one too high, the first 200 peers, a refused turn that drops the node, a time for each peer.
+- **Bounds:** 1,000 replies of up to 8,000 peers and 1,000 rows of up to 60 queries to one address within 20 seconds, each compared with Go. The five minutes run on Go's real clock, so they are only in the drivers and in tests of their own.
+- **Missing:** For level 2, a model of the line for an address. For level 4, a query that can't be sent without a turn: inside of `bitmagnet-dht` the client can still be called directly. Go also takes at most 20 new hashes of a sample, and this port takes all.
+- **Architecture:** The limit for a sample.
+- **Way to L4:** None beyond this.
+- **Done when:** No worker of the crawler can ask a node without `DhtRuntimeClient::admit`.
 
 ### maintenance-end
 

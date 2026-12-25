@@ -429,14 +429,14 @@ mod tests {
         let from_the_second_half = taken.iter().filter(|peer| **peer >= late).count();
         assert!(
             (1_500..2_500).contains(&from_the_second_half),
-            "{from_the_second_half}"
+            "{from_the_second_half} of 4000 are from the second half"
         );
 
         // The first of 100 comes first in 2 of 200 responses, more or less.
         let first = SocketAddr::new(numbered(0).ip, 1);
         let comes_first = |_: &i32| some_peers(peers[..100].to_vec())[0] == first;
         let times = (0..200).filter(comes_first).count();
-        assert!(times < 20, "{times}");
+        assert!(times < 20, "it comes first in {times} of 200");
     }
 
     struct NonCloneIssuer(u16);
