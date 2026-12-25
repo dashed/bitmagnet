@@ -5,7 +5,7 @@
 //! ordered request slice and an already-resolved v2 snapshot into inert write,
 //! classifier, and scrape values for later owned stages.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::time::Duration;
@@ -21,7 +21,7 @@ use bitmagnet_queue::{
 };
 use bitmagnet_save_plan::{is_a_name_of, Batch, Found, Verdict};
 
-use crate::batch_write::Saved;
+use crate::batch_write::{Saved, SavedTogether};
 use crate::chunks::chunks;
 use crate::DhtPersistTorrentRequest;
 
@@ -305,23 +305,92 @@ pub struct DhtTorrentTransactionPlan {
     pub queue_jobs: Vec<QueueJob>,
 }
 
+impl SavedTogether for DhtTorrentTransactionPlan {
+    /// The rows are the same, and a job that waits already is not added once more.
+    const MAY_BE_SAVED_TWICE: bool = true;
+
+    fn torrents(&self) -> Vec<Id20> {
+        self.torrents.iter().map(|row| row.info_hash).collect()
+    }
+
+    /// Each half has jobs of its own. If one can't be made, the writer refuses the half.
+    fn halves(mut self) -> (Self, Self) {
+        let second = self.torrents.split_off(self.torrents.len() / 2);
+        let first: HashSet<_> = self.torrents.iter().map(|row| row.info_hash).collect();
+        let (files, other_files) = split(self.files, |row| first.contains(&row.info_hash));
+        let (summaries, other_summaries) = split(self.file_summaries, |row| {
+            Id20::from_slice(row.summary.info_hash.as_slice())
+                .is_ok_and(|info_hash| first.contains(&info_hash))
+        });
+        let (sources, other_sources) = split(self.sources, |row| first.contains(&row.info_hash));
+        let (pieces, other_pieces) = split(self.pieces, |row| first.contains(&row.info_hash));
+        (
+            Self {
+                queue_jobs: jobs_for(&self.torrents),
+                torrents: self.torrents,
+                files,
+                file_summaries: summaries,
+                sources,
+                pieces,
+            },
+            Self {
+                queue_jobs: jobs_for(&second),
+                torrents: second,
+                files: other_files,
+                file_summaries: other_summaries,
+                sources: other_sources,
+                pieces: other_pieces,
+            },
+        )
+    }
+}
+
+fn split<T>(rows: Vec<T>, is_first: impl FnMut(&T) -> bool) -> (Vec<T>, Vec<T>) {
+    rows.into_iter().partition(is_first)
+}
+
+fn jobs_for(torrents: &[DhtTorrentWrite]) -> Vec<QueueJob> {
+    let hashes: Vec<_> = torrents.iter().map(|row| row.info_hash).collect();
+    let jobs = classifier_groups(&hashes).into_iter();
+    jobs.filter_map(|group| build_classifier_job(&group).ok())
+        .collect()
+}
+
+/// A torrent to scrape once its batch is saved.
+#[derive(Debug)]
+struct Scrape {
+    request: DhtInfoHashTriageRequest,
+    /// Whether the batch has a row for it.
+    is_planned: bool,
+}
+
 /// All inert outputs of one pure planning call.
 #[derive(Debug, Default)]
 pub(crate) struct DhtTorrentPersistPlan {
     pub transaction: DhtTorrentTransactionPlan,
     pub classifier_groups: Vec<Vec<Id20>>,
     /// Deterministic first-primary input order. Go sends the same set through
-    /// map iteration, whose order is unspecified. The way to them is [`Self::into_scrapes`].
-    scrape_candidates: Vec<DhtInfoHashTriageRequest>,
+    /// map iteration, whose order is unspecified. The way to them is [`Scrapes::of`].
+    pub scrapes: Scrapes,
     pub projection_failures: Vec<DhtTorrentProjectionFailure>,
     pub diagnostics: Vec<DhtTorrentPlanDiagnostic>,
     pub counts: DhtTorrentPlanCounts,
 }
 
-impl DhtTorrentPersistPlan {
-    /// The torrents to scrape, once the batch is saved. The scrape finds nothing to update before.
-    pub(crate) fn into_scrapes(self, _: Saved) -> Vec<DhtInfoHashTriageRequest> {
-        self.scrape_candidates
+/// The torrents of a batch that wait for their scrape.
+#[derive(Debug, Default)]
+pub(crate) struct Scrapes(Vec<Scrape>);
+
+impl Scrapes {
+    /// Takes out those that are saved. The scrape finds nothing to update before.
+    ///
+    /// Those that the batch has no row for go with the first part of it that is saved. As in Go: they may
+    /// be in the database all the same.
+    pub(crate) fn of(&mut self, saved: &Saved) -> Vec<DhtInfoHashTriageRequest> {
+        self.0
+            .extract_if(.., |it| !it.is_planned || saved.has(&it.request.info_hash))
+            .map(|it| it.request)
+            .collect()
     }
 }
 
@@ -355,9 +424,12 @@ fn plan_with(
             Verdict::Save => true,
         };
 
-        plan.scrape_candidates.push(DhtInfoHashTriageRequest {
-            info_hash: primary,
-            source_node_addr: request.source_node_addr,
+        plan.scrapes.0.push(Scrape {
+            request: DhtInfoHashTriageRequest {
+                info_hash: primary,
+                source_node_addr: request.source_node_addr,
+            },
+            is_planned: false,
         });
 
         let input_index = u64::try_from(input_index).expect("usize fits in u64");
@@ -384,6 +456,9 @@ fn plan_with(
                     plan.transaction.pieces.push(pieces);
                 }
                 plan.transaction.torrents.push(projection.torrent);
+                if let Some(scrape) = plan.scrapes.0.last_mut() {
+                    scrape.is_planned = true;
+                }
                 hashes_to_classify.push(primary);
                 plan.counts.projected += 1;
             }
@@ -413,7 +488,7 @@ fn plan_with(
     }
     debug_assert!(plan.counts.conserves());
     debug_assert_eq!(
-        u64::try_from(plan.scrape_candidates.len()).expect("usize fits in u64"),
+        u64::try_from(plan.scrapes.0.len()).expect("usize fits in u64"),
         plan.counts
             .projected
             .checked_add(plan.counts.projection_failed)
@@ -804,7 +879,7 @@ mod tests {
         assert!(plan.diagnostics.is_empty());
         assert_eq!(plan.transaction.torrents.len(), expected.len());
         assert_eq!(plan.transaction.sources.len(), expected.len());
-        assert_eq!(plan.scrape_candidates.len(), expected.len());
+        assert_eq!(plan.scrapes.0.len(), expected.len());
         assert_eq!(plan.classifier_groups.len(), 1);
         assert_eq!(plan.transaction.queue_jobs.len(), 1);
 
@@ -873,9 +948,9 @@ mod tests {
             let source = &plan.transaction.sources[index];
             assert_eq!(source.info_hash, expected_hash);
             assert_eq!(source.source, DHT_TORRENT_SOURCE);
-            assert_eq!(plan.scrape_candidates[index].info_hash, expected_hash);
+            assert_eq!(plan.scrapes.0[index].request.info_hash, expected_hash);
             assert_eq!(
-                plan.scrape_candidates[index].source_node_addr,
+                plan.scrapes.0[index].request.source_node_addr,
                 source_node_addr
             );
 
@@ -1125,7 +1200,7 @@ mod tests {
         assert!(plan.transaction.pieces.is_empty());
         assert!(plan.transaction.queue_jobs.is_empty());
         assert!(plan.classifier_groups.is_empty());
-        assert!(plan.scrape_candidates.is_empty());
+        assert!(plan.scrapes.0.is_empty());
         assert!(plan.projection_failures.is_empty());
         assert!(plan.diagnostics.is_empty());
     }
@@ -1219,8 +1294,8 @@ mod tests {
             }
         );
         assert!(plan.counts.conserves());
-        assert_eq!(plan.scrape_candidates.len(), 1);
-        assert_eq!(plan.scrape_candidates[0].source_node_addr, source);
+        assert_eq!(plan.scrapes.0.len(), 1);
+        assert_eq!(plan.scrapes.0[0].request.source_node_addr, source);
         assert_eq!(plan.projection_failures.len(), 1);
         assert_eq!(
             plan.projection_failures[0].error,
@@ -1382,7 +1457,7 @@ mod tests {
             let plan = DhtTorrentPlanner::default().plan(&[request], &BTreeMap::new());
             assert_eq!(plan.counts.projection_failed, 1);
             assert_eq!(plan.projection_failures[0].error, expected);
-            assert_eq!(plan.scrape_candidates.len(), 1);
+            assert_eq!(plan.scrapes.0.len(), 1);
             assert!(plan.transaction.torrents.is_empty());
         }
     }
@@ -1424,9 +1499,46 @@ mod tests {
         );
         assert_eq!(plan.transaction.torrents.len(), 1);
         assert_eq!(plan.transaction.torrents[0].info_hash, valid.info_hash);
-        assert_eq!(plan.scrape_candidates.len(), 2);
-        assert_eq!(plan.scrape_candidates[0].source_node_addr, source);
-        assert_eq!(plan.scrape_candidates[1].source_node_addr, source);
+        assert_eq!(plan.scrapes.0.len(), 2);
+        assert_eq!(plan.scrapes.0[0].request.source_node_addr, source);
+        assert_eq!(plan.scrapes.0[1].request.source_node_addr, source);
+    }
+
+    /// So a half has all rows of its torrents, no others, and jobs that read just them.
+    #[test]
+    fn the_halves_of_a_batch_are_what_the_planner_makes_of_them() {
+        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 6881));
+        // One job is for 100 torrents. Those with a single file have no row for it.
+        let requests: Vec<_> = (0..205)
+            .map(|n| {
+                let name = format!("half {n}");
+                let raw = match n % 3 {
+                    2 => raw_single(name.as_bytes()),
+                    _ => raw_multi(name.as_bytes()),
+                };
+                request_from_raw(raw, source)
+            })
+            .collect();
+        let planner = DhtTorrentPlanner::new(DhtTorrentPlanConfig {
+            save_pieces: true,
+            ..DhtTorrentPlanConfig::default()
+        });
+        let plan = |requests: &[_]| planner.plan(requests, &BTreeMap::new()).transaction;
+        for count in [2, 3, 205] {
+            let (first, second) = plan(&requests[..count]).halves();
+            let requests = requests[..count].split_at(count / 2);
+            for (name, half, requests) in
+                [("first", first, requests.0), ("second", second, requests.1)]
+            {
+                let expected = plan(requests);
+                assert_eq!(expected.torrents.len(), requests.len());
+                assert!(!expected.files.is_empty() && !expected.queue_jobs.is_empty());
+                assert!(
+                    format!("{half:?}") == format!("{expected:?}"),
+                    "the {name} half of {count}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1483,7 +1595,7 @@ mod tests {
                 assert_eq!(torrent.files_count.map(u64::from), Some(count), "{case}");
                 assert_eq!(saved.sources.len(), 1, "{case}");
                 assert_eq!(saved.queue_jobs.len(), 1, "{case}");
-                assert_eq!(plan.scrape_candidates.len(), 1, "{case}");
+                assert_eq!(plan.scrapes.0.len(), 1, "{case}");
 
                 let is_over = count > limit;
                 let status = match is_over {
@@ -1539,7 +1651,7 @@ mod tests {
             plan.projection_failures[0].error,
             DhtTorrentProjectionError::InvalidPieceLength(-1)
         );
-        assert_eq!(plan.scrape_candidates.len(), 1);
+        assert_eq!(plan.scrapes.0.len(), 1);
         assert!(plan.transaction.torrents.is_empty());
     }
 }

@@ -439,7 +439,7 @@ fn pg_error(error: impl std::fmt::Display) -> crate::Error {
 
 fn read_error(error: BoundedError) -> crate::Error {
     match error {
-        BoundedError::TimedOut => crate::Error::TimedOut,
+        BoundedError::TimedOut | BoundedError::TooLong => crate::Error::TimedOut,
         BoundedError::Database(error) => pg_error(error),
     }
 }

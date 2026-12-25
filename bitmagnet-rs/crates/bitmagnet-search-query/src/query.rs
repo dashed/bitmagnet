@@ -68,7 +68,7 @@ pub enum SearchQueryError {
 impl From<BoundedError> for SearchQueryError {
     fn from(error: BoundedError) -> Self {
         match error {
-            BoundedError::TimedOut => Self::TimedOut,
+            BoundedError::TimedOut | BoundedError::TooLong => Self::TimedOut,
             BoundedError::Database(error) => Self::Db(error),
         }
     }
