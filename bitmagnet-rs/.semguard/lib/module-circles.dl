@@ -1,0 +1,12 @@
+% Modules side by side that need each other, directly or through others. Semguard reads these files by name, so this one
+% can use doors.dl.
+%
+% The call of a method doesn't count, because only the method's name is known.
+module_needs(From, To, File, min(Line)) :-
+    ref(Use, Named, Kind, File, Line), Kind != method, !only_for_tests(Use), !only_for_tests(Named),
+    within(Use, From), symbol(From, module, _), parent(From, Parent),
+    within(Named, To), symbol(To, module, _), parent(To, Parent), From != To.
+module_reaches(From, To) :- module_needs(From, To, _, _).
+module_reaches(From, To) :- module_reaches(From, Next), module_needs(Next, To, _, _).
+
+in_a_circle(From, To, File, Line) :- module_needs(From, To, File, Line), module_reaches(To, From).
