@@ -28,7 +28,7 @@ const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(400).unwrap();
 pub(crate) type RequestMetaInfoCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
 
 /// What a peer answers, once it may be asked.
-pub type DhtMetaInfoAnswer<'a> =
+pub(crate) type DhtMetaInfoAnswer<'a> =
     Pin<Box<dyn Future<Output = Result<ParsedInfo, RequestMetaInfoCollaboratorError>> + Send + 'a>>;
 
 /// Peer-wire metainfo requester used by the owned worker.
