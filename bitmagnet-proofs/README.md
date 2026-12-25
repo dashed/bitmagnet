@@ -301,3 +301,7 @@ divides the rest.
   than its places let through, more places change nothing in any stage. No theorem here says so, and no stage has such
   a limit today: the crawler's are for each address that it asks.
 - **That the crawler reaches it.** The run that does so has steady work of equal length, and nothing goes wrong.
+
+**In the crawler**, `stage_places.rs` divides `DHT_CRAWLER_PLACES`. Each place costs 1 there, and `held` is 1 : 2 : 4,
+which is how Go divides its places. Nobody has measured it, so for the crawler promise 3 only says that the split stays
+within the budget and gives each stage a place. Numbers for single stages are possible only without a budget.

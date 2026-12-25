@@ -1213,7 +1213,7 @@ mod tests {
                 vector.sample_infohashes_capacity
             );
             assert_eq!(
-                vector.sample_infohashes_capacity,
+                i64::try_from(projection.maintenance.sample_infohashes_places.get()).unwrap(),
                 vector.sample_infohashes_concurrency
             );
             assert_eq!(

@@ -26,6 +26,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT messages | [The node table, the hash table and the map by address agree with each other after every change](#dht-table) | none | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
+| DHT crawler | [If a budget is set, the places of three stages stay within it, and each stage has at least one](#stage-places) | L1, L5 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and let no more batches work than its limit](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3 | L3 | P2 |
@@ -186,6 +187,24 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Way to L5:** The books are proven, see `stage-books`. For the loop, a kernel that decides what comes next, without tokio.
 - **Done when:** Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted.
 - **Depends on:** stage-books, [#38](https://github.com/dashed/bitmagnet/issues/38)
+
+### stage-places
+
+If a budget is set, the places of three stages stay within it, and each stage has at least one.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-stage-places/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage_places.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\bplaces\([a-z]+, &STAGES\)` only in `bitmagnet-dht-crawler/src/stage_places.rs`; `\bStagePlaces \{` only in `bitmagnet-dht-crawler/src/stage_places.rs`
+- **Ways around it:** none known
+- **Now:** L1, L5. Level 5 is for the crate `bitmagnet-stage-places`, which divides the budget: theorems about the translated code, for every budget and any number of stages. They rest on Charon and Aeneas for the translation, which nothing proves. What the crawler calls it with, and that the three stages get the answer, is at level 1: the tests in `stage_places.rs` and `app_config.rs`. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start.
+- **Specification:** `bitmagnet-proofs/StagePlaces/Spec.lean`
+- **Evidence:** `proof bitmagnet_stage_places.*`, `proof StagePlaces.*`
+- **Controls:** Bugs planted in the crate, each translated and refused by a proof, see [#192](https://github.com/dashed/bitmagnet/pull/192). For the code around it: the list `stage-places` of `planted_bugs.py`.
+- **Bounds:** The theorems have none. The tests compare with Go's numbers for 20,000 scaling factors.
+- **Missing:** Nothing for level 5. Whether the split is a good one is not known: how long a torrent holds places in each stage has not been measured.
+- **Architecture:** Done: the split is a crate of its own without dependencies.
+- **Way to L5:** Aeneas on that crate.
+- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof.
 
 ### stage-books
 

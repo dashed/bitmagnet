@@ -39,6 +39,8 @@ pub struct DhtCrawlerMaintenanceConfig {
     pub ping_capacity: NonZeroUsize,
     pub find_node_capacity: NonZeroUsize,
     pub sample_infohashes_capacity: NonZeroUsize,
+    /// How many nodes are asked for hashes at once.
+    pub sample_infohashes_places: NonZeroUsize,
     pub bootstrap_ping: DhtBootstrapPingProducerConfig,
 }
 
@@ -49,6 +51,7 @@ impl Default for DhtCrawlerMaintenanceConfig {
             ping_capacity: scheduler.ping_capacity,
             find_node_capacity: scheduler.find_node_capacity,
             sample_infohashes_capacity: scheduler.sample_infohashes_capacity,
+            sample_infohashes_places: DhtSampleInfoHashesWorkerConfig::default().max_inflight,
             bootstrap_ping: DhtBootstrapPingProducerConfig::default(),
         }
     }
@@ -71,6 +74,7 @@ impl DhtCrawlerMaintenanceConfig {
             ping_capacity: self.ping_capacity,
             find_node_capacity: self.find_node_capacity,
             sample_infohashes_capacity: self.sample_infohashes_capacity,
+            sample_infohashes_places: self.sample_infohashes_places,
         }
     }
 }
@@ -80,6 +84,7 @@ struct DhtCrawlerMaintenanceLaneConfig {
     ping_capacity: NonZeroUsize,
     find_node_capacity: NonZeroUsize,
     sample_infohashes_capacity: NonZeroUsize,
+    sample_infohashes_places: NonZeroUsize,
 }
 
 impl DhtCrawlerMaintenanceLaneConfig {
@@ -592,7 +597,7 @@ impl DhtCrawlerMaintenanceSupervisor {
             max_inflight: lane_config.find_node_capacity,
         };
         let sample_infohashes_config = DhtSampleInfoHashesWorkerConfig {
-            max_inflight: lane_config.sample_infohashes_capacity,
+            max_inflight: lane_config.sample_infohashes_places,
         };
         let (scheduler, routes, scheduler_stats) =
             DhtDiscoveredNodeScheduler::with_config(discovery, table.clone(), scheduler_config)
@@ -1747,6 +1752,7 @@ mod tests {
             ping_capacity: NonZeroUsize::new(2).unwrap(),
             find_node_capacity: NonZeroUsize::new(20).unwrap(),
             sample_infohashes_capacity: NonZeroUsize::new(30).unwrap(),
+            sample_infohashes_places: NonZeroUsize::new(40).unwrap(),
             ..DhtCrawlerMaintenanceConfig::default()
         };
         let (_sender, discovery) = dht_discovery_channel(NonZeroUsize::MIN);
@@ -1778,7 +1784,7 @@ mod tests {
                 .sample_infohashes_worker
                 .config_for_test()
                 .max_inflight,
-            custom.sample_infohashes_capacity
+            custom.sample_infohashes_places
         );
 
         drop((custom_supervisor, triage, client));

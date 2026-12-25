@@ -269,6 +269,29 @@ needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
 [[guarantee]]
+id = "stage-places"
+part = "DHT crawler"
+promise = "If a budget is set, the places of three stages stay within it, and each stage has at least one"
+owner = ["bitmagnet-rs/crates/bitmagnet-stage-places/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage_places.rs"]
+spec = ["bitmagnet-proofs/StagePlaces/Spec.lean"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 5]
+evidence = ["proof bitmagnet_stage_places.*", "proof StagePlaces.*"]
+controls = "Bugs planted in the crate, each translated and refused by a proof, see [#192](https://github.com/dashed/bitmagnet/pull/192). For the code around it: the list `stage-places` of `planted_bugs.py`."
+state = "Level 5 is for the crate `bitmagnet-stage-places`, which divides the budget: theorems about the translated code, for every budget and any number of stages. They rest on Charon and Aeneas for the translation, which nothing proves. What the crawler calls it with, and that the three stages get the answer, is at level 1: the tests in `stage_places.rs` and `app_config.rs`. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start."
+bounds = "The theorems have none. The tests compare with Go's numbers for 20,000 scaling factors."
+missing = "Nothing for level 5. Whether the split is a good one is not known: how long a torrent holds places in each stage has not been measured."
+change = "Done: the split is a crate of its own without dependencies."
+technique = "Aeneas on that crate."
+accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof."
+priority = "P2"
+target = 5
+needs = []
+[guarantee.only_in]
+'\bplaces\([a-z]+, &STAGES\)' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
+'\bStagePlaces \{' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
+
+[[guarantee]]
 id = "stage-books"
 part = "DHT crawler"
 promise = "The books of a stage count each hash and each result once, and let no more batches work than its limit"
