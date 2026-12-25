@@ -88,7 +88,7 @@ pub(super) async fn left(info_hash: &str) -> Left {
 }
 
 /// [`seed_tmdb_fixture`]'s torrents, and two to delete.
-async fn seed_with_doomed(pool: &PgPool) {
+pub(super) async fn seed_with_doomed(pool: &PgPool) {
     allow(pool).await; // A failed test may have left its refusal.
     seed_tmdb_fixture(pool).await;
     seed_torrent(pool, HASH_A, BANNED_NAME, 1_000).await;

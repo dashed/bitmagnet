@@ -53,6 +53,17 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "the torrent that failed and the one that had changed take each other's place"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = "(std::slice::from_ref(info_hash), Seen::Failed)", new = "(std::slice::from_ref(info_hash), Seen::Changed)" },
+  { old = "(&written.changed, Seen::Changed),", new = "(&written.changed, Seen::Failed)," },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::each_torrent_of_a_job_ends_in_one_place", message = 'String("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5")]}), (true, "pending", 7,' },
+]
+
+[[bugs]]
 name = "a torrent is written although someone else is writing it"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
