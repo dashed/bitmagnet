@@ -1599,7 +1599,8 @@ its old name. For that there are the planted bugs: `kani_controls.py` changes th
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
-`campaigns_test.py` checks that the jobs plant each one once.
+`campaigns_test.py` checks that the jobs plant each one once. Each bug gets a copy of the workspace for itself, so a
+machine can try four at a time.
 
 ### The filter of the blocked torrents
 
