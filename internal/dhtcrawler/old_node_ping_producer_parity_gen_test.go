@@ -619,7 +619,7 @@ func (k *nodeKeyspace) getLastRespondedBefore(t time.Time) []Node {
 	var peers []Node
 
 	for _, it := range k.items {
-		if it.lastRespondedAt.Before(t) {
+		if it.Time().Before(t) {
 			peers = append(peers, it)
 		}
 	}

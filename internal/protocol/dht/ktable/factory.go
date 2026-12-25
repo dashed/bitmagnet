@@ -45,14 +45,7 @@ func New(p Params) Result {
 			p.NodeID,
 			nodesK,
 			func(id ID, addr netip.AddrPort) *node {
-				return &node{
-					nodeBase: nodeBase{
-						id:   id,
-						addr: addr,
-					},
-					discoveredAt: time.Now(),
-					reverseMap:   rm,
-				}
+				return newNode(id, addr, rm)
 			},
 		),
 	}
