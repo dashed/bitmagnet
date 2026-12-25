@@ -20,6 +20,8 @@ pub(crate) struct Crawler {
     pub(crate) running: Running,
     program: Program,
     metrics: SocketAddr,
+    /// Only ours has this one.
+    status: SocketAddr,
 }
 
 impl Crawler {
@@ -41,6 +43,15 @@ impl Crawler {
         // Go names it only once there is one.
         Some(count.map_or(0, |count| count.parse().expect(count)))
     }
+
+    /// How often it has tried to save torrents, and there was no database, by its own count.
+    pub(crate) fn tries_without_database(&self) -> u64 {
+        assert_eq!(self.program, Program::Rust, "Go doesn't count that");
+        // It answers 503 as long as the database is away.
+        let (_, status) = get(self.status, "/status").expect("the crawler's status");
+        let status: serde_json::Value = serde_json::from_str(&status).expect(&status);
+        (status["writes"]["torrent_writer_busy"].as_u64()).expect("the tries that failed")
+    }
 }
 
 impl Program {
@@ -56,15 +67,16 @@ impl Program {
         port: u16,
         scaling_factor: u8,
     ) -> Crawler {
-        let metrics = a_free_address();
+        let [metrics, status] = [a_free_address(), a_free_address()];
         let start = match self {
             Self::Go => start_go,
             Self::Rust => start_rust,
         };
         Crawler {
-            running: start(database, first_node, port, scaling_factor, metrics),
+            running: start(database, first_node, port, scaling_factor, metrics, status),
             program: self,
             metrics,
+            status,
         }
     }
 }
@@ -75,6 +87,7 @@ fn start_rust(
     port: u16,
     scaling_factor: u8,
     metrics: SocketAddr,
+    status: SocketAddr,
 ) -> Running {
     Running::start(env!("CARGO_BIN_EXE_bitmagnet-dht-crawler"), |command| {
         command
@@ -82,7 +95,7 @@ fn start_rust(
             .env("DHT_CRAWLER_SCALING_FACTOR", scaling_factor.to_string())
             .env("BITMAGNET_METRICS_ADDR", metrics.to_string())
             .args(["--expected-goose-version", &NEWEST_MIGRATION.to_string()])
-            .args(["--http-server-local-address", &a_free_address().to_string()])
+            .args(["--http-server-local-address", &status.to_string()])
             .args(["--dht-server-port", &port.to_string()])
             .args(["--dht-crawler-bootstrap-nodes", &first_node.to_string()]);
     })
@@ -94,6 +107,7 @@ fn start_go(
     port: u16,
     scaling_factor: u8,
     metrics: SocketAddr,
+    _: SocketAddr,
 ) -> Running {
     let program = std::env::var(GO).unwrap_or_else(|_| panic!("{GO} must name Go's program"));
     // It reads settings from the directory in which it starts, and from the user's.

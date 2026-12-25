@@ -21,8 +21,6 @@ use tokio::time::{sleep, Instant};
 
 use super::peer;
 
-/// How many hashes a node names at once.
-const SAMPLES: usize = 20;
 const NODES: usize = 8;
 /// A crawler waits for four seconds.
 const LATE: Duration = Duration::from_secs(6);
@@ -59,6 +57,8 @@ pub(crate) enum Asks {
 pub(crate) enum Event {
     /// The crawler has asked this node, about this hash if it named one.
     Asked(Asks, usize, Option<HashOf>),
+    /// A node has named this hash.
+    Named(HashOf),
     /// It has answered the question of this node.
     Answers(usize),
     /// It has connected to this peer of this torrent.
@@ -426,11 +426,17 @@ impl Played {
             let there: Vec<_> = (is.names.iter())
                 .filter(|name| self.world.torrents[name.torrent].appears_at <= now)
                 .collect();
-            let names = (0..SAMPLES.min(there.len())).flat_map(|n| {
-                self.directory
-                    .hash(*there[(nth * SAMPLES + n) % there.len()])
+            let World {
+                names_at_once,
+                new_at_once,
+                ..
+            } = self.world;
+            let names = (0..names_at_once.min(there.len())).flat_map(|n| {
+                let name = *there[(nth * new_at_once + n) % there.len()];
+                self.note(Event::Named(name));
+                self.directory.hash(name)
             });
-            let rumour = (there.len() < SAMPLES).then(|| a_rumour(node, nth));
+            let rumour = (there.len() < names_at_once).then(|| a_rumour(node, nth));
             let names = names.chain(rumour.into_iter().flatten());
             answer.push(("samples", Value::Bytes(names.collect())));
             let count = i64::try_from(there.len()).expect("a count");

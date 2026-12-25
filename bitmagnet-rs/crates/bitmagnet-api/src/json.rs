@@ -7,7 +7,10 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::de::value::{MapDeserializer, SeqDeserializer, StringDeserializer};
-use serde::de::{Error as _, IntoDeserializer, MapAccess, SeqAccess, Unexpected, Visitor};
+use serde::de::{
+    DeserializeSeed, EnumAccess, Error as _, IntoDeserializer, MapAccess, SeqAccess, Unexpected,
+    VariantAccess, Visitor,
+};
 use serde::{forward_to_deserialize_any, Deserialize, Deserializer};
 use serde_json::{Error, Number};
 
@@ -158,7 +161,7 @@ impl<'de> Deserializer<'de> for Json {
         }
     }
 
-    /// An enum is one of several names here. None has a value of its own.
+    /// An enum is one of several names here. A name with a value is an object with that one field.
     fn deserialize_enum<V: Visitor<'de>>(
         self,
         _: &'static str,
@@ -167,7 +170,11 @@ impl<'de> Deserializer<'de> for Json {
     ) -> Result<V::Value, Error> {
         match self {
             Self::Text(name) => visitor.visit_enum(StringDeserializer::new(name)),
-            other => Err(other.is_not("a name")),
+            Self::Object(mut fields) if fields.len() == 1 => {
+                let (name, value) = fields.remove(0);
+                visitor.visit_enum(Named { name, value })
+            }
+            other => Err(other.is_not("one name")),
         }
     }
 
@@ -182,5 +189,48 @@ impl<'de> Deserializer<'de> for Json {
     forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit
         unit_struct seq tuple tuple_struct map identifier ignored_any
+    }
+}
+
+/// A name with a value.
+struct Named {
+    name: String,
+    value: Json,
+}
+
+impl<'de> EnumAccess<'de> for Named {
+    type Error = Error;
+    type Variant = Value;
+
+    fn variant_seed<S: DeserializeSeed<'de>>(self, name: S) -> Result<(S::Value, Value), Error> {
+        let name = name.deserialize(StringDeserializer::new(self.name))?;
+        Ok((name, Value(self.value)))
+    }
+}
+
+/// The value behind a name.
+struct Value(Json);
+
+impl<'de> VariantAccess<'de> for Value {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<(), Error> {
+        Err(Error::custom("this name has no value"))
+    }
+
+    fn newtype_variant_seed<S: DeserializeSeed<'de>>(self, value: S) -> Result<S::Value, Error> {
+        value.deserialize(self.0)
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _: usize, visitor: V) -> Result<V::Value, Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        self.0.deserialize_struct("", fields, visitor)
     }
 }

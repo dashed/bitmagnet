@@ -136,6 +136,10 @@ pub struct World {
     /// The peers share so many addresses, and give what they are asked for. `None`: each has one of its
     /// own.
     pub hosts: Option<NonZeroUsize>,
+    /// How many hashes a node names at once.
+    pub names_at_once: usize,
+    /// How many of them it has not named the last time, if it knows enough. All of them the first time.
+    pub new_at_once: usize,
 }
 
 impl Default for World {
@@ -148,6 +152,8 @@ impl Default for World {
             node_takes: Duration::ZERO,
             peer_takes: Duration::ZERO,
             hosts: None,
+            names_at_once: 20,
+            new_at_once: 20,
         }
     }
 }
