@@ -1,0 +1,5 @@
+% Only the requester parses the metadata of a peer.
+%
+% It has compared the hash first, and it has the limits for foreign metadata.
+door("bitmagnet_metainfo::parse_info_bytes", "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

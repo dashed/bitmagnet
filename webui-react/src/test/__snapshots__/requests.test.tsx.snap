@@ -1,0 +1,561 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`what Go is asked > by a new classification of all torrents of some kinds 1`] = `
+{
+  "QueueEnqueueReprocessTorrentsBatch": [
+    {
+      "input": {
+        "apisDisabled": true,
+        "classifierRematch": false,
+        "contentTypes": [
+          "movie",
+          null,
+        ],
+        "localSearchDisabled": false,
+        "purge": true,
+      },
+    },
+  ],
+}
+`;
+
+exports[`what Go is asked > by a purge of the queue 1`] = `
+{
+  "QueuePurgeJobs": [
+    {
+      "input": {
+        "queues": [
+          "process_torrent",
+        ],
+        "statuses": [
+          "failed",
+        ],
+      },
+    },
+  ],
+}
+`;
+
+exports[`what Go is asked > by a search for files 1`] = `
+{
+  "FileSearch": [
+    {
+      "input": {
+        "limit": 20,
+        "minSize": 5242880,
+        "offset": 20,
+        "query": "sample",
+        "sort": [
+          {
+            "descending": true,
+            "field": "path",
+          },
+        ],
+        "totalCount": true,
+      },
+    },
+  ],
+}
+`;
+
+exports[`what Go is asked > by a search for the newest torrents, and one again without the cache 1`] = `
+{
+  "TorrentContentSearch": [
+    {
+      "cached": true,
+      "facets": {
+        "contentType": {
+          "aggregate": true,
+        },
+      },
+      "hasNextPage": true,
+      "limit": 20,
+      "orderBy": [
+        {
+          "descending": true,
+          "field": "published_at",
+        },
+      ],
+      "page": 1,
+      "totalCount": true,
+    },
+    {
+      "cached": false,
+      "facets": {
+        "contentType": {
+          "aggregate": true,
+        },
+      },
+      "hasNextPage": true,
+      "limit": 20,
+      "orderBy": [
+        {
+          "descending": true,
+          "field": "published_at",
+        },
+      ],
+      "page": 1,
+      "totalCount": true,
+    },
+  ],
+  "Version": [
+    {},
+  ],
+}
+`;
+
+exports[`what Go is asked > by a search for unknown content 1`] = `
+{
+  "TorrentContentSearch": [
+    {
+      "cached": true,
+      "facets": {
+        "contentType": {
+          "aggregate": true,
+          "filter": [
+            null,
+          ],
+        },
+      },
+      "hasNextPage": true,
+      "limit": 20,
+      "orderBy": [
+        {
+          "descending": true,
+          "field": "published_at",
+        },
+      ],
+      "page": 1,
+      "totalCount": true,
+    },
+  ],
+}
+`;
+
+exports[`what Go is asked > by a search whose panel of tags is open 1`] = `
+{
+  "TorrentContentSearch": [
+    {
+      "cached": true,
+      "facets": {
+        "contentType": {
+          "aggregate": true,
+        },
+      },
+      "hasNextPage": true,
+      "limit": 20,
+      "orderBy": [
+        {
+          "descending": true,
+          "field": "relevance",
+        },
+      ],
+      "page": 1,
+      "queryString": "open-panel",
+      "totalCount": true,
+    },
+    {
+      "cached": true,
+      "facets": {
+        "contentType": {
+          "aggregate": true,
+        },
+        "torrentTag": {
+          "aggregate": true,
+        },
+      },
+      "hasNextPage": true,
+      "limit": 20,
+      "orderBy": [
+        {
+          "descending": true,
+          "field": "relevance",
+        },
+      ],
+      "page": 1,
+      "queryString": "open-panel",
+      "totalCount": true,
+    },
+  ],
+}
+`;
+
+exports[`what Go is asked > by a search with every filter 1`] = `
+{
+  "TorrentContentSearch": [
+    {
+      "cached": true,
+      "facets": {
+        "contentType": {
+          "aggregate": true,
+          "filter": [
+            "movie",
+          ],
+        },
+        "genre": {
+          "aggregate": true,
+          "filter": [
+            "tmdb:28",
+          ],
+        },
+        "language": {
+          "aggregate": true,
+          "filter": [
+            "en",
+            "fr",
+          ],
+        },
+        "publishedAt": "7d",
+        "sizeRange": {
+          "max": 2147483648,
+          "min": 734003200,
+        },
+        "torrentFileType": {
+          "aggregate": true,
+          "filter": [
+            "video",
+          ],
+        },
+        "torrentSource": {
+          "aggregate": true,
+          "filter": [
+            "dht",
+            "rarbg",
+          ],
+        },
+        "torrentTag": {
+          "aggregate": true,
+          "filter": [
+            "a-tag",
+          ],
+        },
+        "videoResolution": {
+          "aggregate": true,
+          "filter": [
+            "V1080p",
+            null,
+          ],
+        },
+        "videoSource": {
+          "aggregate": true,
+          "filter": [
+            "BluRay",
+            null,
+          ],
+        },
+      },
+      "hasNextPage": true,
+      "limit": 50,
+      "orderBy": [
+        {
+          "descending": false,
+          "field": "size",
+        },
+      ],
+      "page": 3,
+      "queryString": "matrix",
+      "totalCount": true,
+    },
+  ],
+}
+`;
+
+exports[`what Go is asked > by each change of a torrent 1`] = `
+{
+  "TorrentDelete": [
+    {
+      "infoHashes": [
+        "0123456789abcdef0123456789abcdef01234567",
+      ],
+    },
+  ],
+  "TorrentDeleteTags": [
+    {
+      "infoHashes": [
+        "0123456789abcdef0123456789abcdef01234567",
+      ],
+      "tagNames": [
+        "one-tag",
+        "two",
+        "three",
+      ],
+    },
+  ],
+  "TorrentPutTags": [
+    {
+      "infoHashes": [
+        "0123456789abcdef0123456789abcdef01234567",
+      ],
+      "tagNames": [
+        "one-tag",
+      ],
+    },
+  ],
+  "TorrentReprocess": [
+    {
+      "input": {
+        "apisDisabled": false,
+        "classifierRematch": false,
+        "infoHashes": [
+          "0123456789abcdef0123456789abcdef01234567",
+        ],
+        "localSearchDisabled": false,
+      },
+    },
+  ],
+  "TorrentSetTags": [
+    {
+      "infoHashes": [
+        "0123456789abcdef0123456789abcdef01234567",
+      ],
+      "tagNames": [
+        "one-tag",
+        "two",
+      ],
+    },
+  ],
+  "TorrentSuggestTags": [
+    {
+      "input": {
+        "exclusions": [],
+        "prefix": "one-tag",
+      },
+    },
+    {
+      "input": {
+        "exclusions": [
+          "one-tag",
+        ],
+        "prefix": "one-tag",
+      },
+    },
+    {
+      "input": {
+        "exclusions": [
+          "one-tag",
+        ],
+        "prefix": "two",
+      },
+    },
+    {
+      "input": {
+        "exclusions": [
+          "one-tag",
+          "two",
+        ],
+        "prefix": "two",
+      },
+    },
+    {
+      "input": {
+        "exclusions": [
+          "one-tag",
+          "two",
+        ],
+        "prefix": "three",
+      },
+    },
+    {
+      "input": {
+        "exclusions": [
+          "one-tag",
+          "two",
+          "three",
+        ],
+        "prefix": "three",
+      },
+    },
+  ],
+}
+`;
+
+exports[`what Go is asked > by one torrent 1`] = `
+{
+  "TorrentDetail": [
+    {
+      "infoHashes": [
+        "0123456789abcdef0123456789abcdef01234567",
+      ],
+      "limit": 1,
+    },
+  ],
+  "TorrentFiles": [
+    {
+      "hasNextPage": false,
+      "infoHashes": [
+        "0123456789abcdef0123456789abcdef01234567",
+      ],
+      "limit": 1000,
+      "orderBy": [
+        {
+          "field": "index",
+        },
+      ],
+      "totalCount": true,
+    },
+  ],
+}
+`;
+
+exports[`what Go is asked > by the dashboard 1`] = `
+{
+  "HealthCheck": [
+    {},
+  ],
+  "QueueJobs": [
+    {
+      "input": {
+        "facets": {
+          "queue": {
+            "aggregate": true,
+          },
+          "status": {
+            "aggregate": true,
+          },
+        },
+        "hasNextPage": false,
+        "limit": 1,
+        "orderBy": [
+          {
+            "descending": true,
+            "field": "created_at",
+          },
+        ],
+        "page": 1,
+        "totalCount": true,
+      },
+    },
+  ],
+  "QueueMetrics": [
+    {
+      "input": {
+        "bucketDuration": "hour",
+        "startTime": "2026-07-10T11:30:00.000Z",
+      },
+    },
+  ],
+  "TorrentContentSearch": [
+    {
+      "cached": true,
+      "hasNextPage": false,
+      "limit": 1,
+      "page": 1,
+      "totalCount": true,
+    },
+  ],
+  "TorrentMetrics": [
+    {
+      "input": {
+        "bucketDuration": "minute",
+        "startTime": "2026-07-10T11:30:00.000Z",
+      },
+    },
+  ],
+}
+`;
+
+exports[`what Go is asked > by the page of the health checks 1`] = `
+{
+  "HealthCheck": [
+    {},
+  ],
+}
+`;
+
+exports[`what Go is asked > by the paths 1`] = `
+{
+  "CollapsePaths": [
+    {
+      "input": {
+        "limit": 20,
+        "offset": 20,
+        "queryString": "movies/",
+      },
+    },
+  ],
+  "PathTypeahead": [
+    {
+      "input": {
+        "limit": 8,
+        "prefix": "movies/",
+      },
+    },
+    {
+      "input": {
+        "limit": 8,
+        "prefix": "movies/act",
+      },
+    },
+  ],
+}
+`;
+
+exports[`what Go is asked > by the queue, also with a filter 1`] = `
+{
+  "QueueJobs": [
+    {
+      "input": {
+        "facets": {
+          "queue": {
+            "aggregate": true,
+          },
+          "status": {
+            "aggregate": true,
+          },
+        },
+        "hasNextPage": true,
+        "limit": 20,
+        "orderBy": [
+          {
+            "descending": true,
+            "field": "ran_at",
+          },
+          {
+            "descending": true,
+            "field": "created_at",
+          },
+        ],
+        "page": 1,
+        "totalCount": true,
+      },
+    },
+    {
+      "input": {
+        "facets": {
+          "queue": {
+            "aggregate": true,
+          },
+          "status": {
+            "aggregate": true,
+            "filter": [
+              "pending",
+            ],
+          },
+        },
+        "hasNextPage": true,
+        "limit": 20,
+        "orderBy": [
+          {
+            "descending": true,
+            "field": "ran_at",
+          },
+          {
+            "descending": true,
+            "field": "created_at",
+          },
+        ],
+        "page": 1,
+        "totalCount": true,
+      },
+    },
+  ],
+  "QueueMetrics": [
+    {
+      "input": {
+        "bucketDuration": "hour",
+        "startTime": "2026-07-10T11:30:00.000Z",
+      },
+    },
+  ],
+}
+`;

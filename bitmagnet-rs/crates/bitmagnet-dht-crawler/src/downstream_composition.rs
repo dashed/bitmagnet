@@ -11,7 +11,6 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use bitmagnet_blocking::BlockingManager;
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::{
     dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
@@ -35,9 +34,9 @@ use crate::{
     DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver, DhtRequestMetaInfoWorker,
     DhtRequestMetaInfoWorkerConfig, DhtRequestMetaInfoWorkerStatsHandle, DhtScrapeWorker,
     DhtScrapeWorkerConfig, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
-    DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgDhtSourceBatchWriter, PgDhtTorrentBatchWriter,
-    PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
-    DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
+    DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgBlockedTorrents, PgDhtSourceBatchWriter,
+    PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
+    SystemDhtInfoHashTriageClock, DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
 };
 
 /// One downstream route budget and its matching owned worker concurrency.
@@ -272,15 +271,11 @@ pub struct DhtCrawlerDownstreamStatsHandle {
 
 /// Taskless concrete downstream construction result.
 ///
-/// The returned blocking manager is the application finalization capability
-/// shared with triage and request-metainfo. Finalization is not automatic and
-/// should occur only after those workers can no longer enqueue blocked hashes.
 /// No route input is retained outside [`DhtCrawlerDownstreamWorkers`].
-#[must_use = "the workers and blocking finalization capability require application ownership"]
+#[must_use = "the workers require application ownership"]
 pub struct DhtCrawlerDownstreamComposition {
     pub workers: DhtCrawlerDownstreamWorkers,
     pub stats: DhtCrawlerDownstreamStatsHandle,
-    pub blocking_manager: Arc<BlockingManager>,
 }
 
 impl DhtCrawlerDownstreamComposition {
@@ -290,7 +285,7 @@ impl DhtCrawlerDownstreamComposition {
     /// triage route. `discovery` is consumed and cloned exactly once for the
     /// get-peers and scrape workers. The runtime client and table are cloned
     /// only into those workers. The application-owned pool is cloned into the
-    /// shared blocking manager and four concrete PostgreSQL adapters.
+    /// concrete PostgreSQL adapters.
     ///
     /// `metainfo_peer_id` remains stable for the concrete requester's lifetime
     /// and is intentionally distinct from the external DHT runtime node ID.
@@ -377,9 +372,9 @@ impl DhtCrawlerDownstreamComposition {
 
         let scrape_discovery = discovery.clone();
 
-        let blocking_manager = Arc::new(BlockingManager::new(pool.clone()));
-        let block_filter: Arc<dyn DhtInfoHashBlockFilter> = blocking_manager.clone();
-        let blocker: Arc<dyn DhtInfoHashBlocker> = blocking_manager.clone();
+        let blocked = Arc::new(PgBlockedTorrents::new(pool.clone()));
+        let block_filter: Arc<dyn DhtInfoHashBlockFilter> = blocked.clone();
+        let blocker: Arc<dyn DhtInfoHashBlocker> = blocked;
 
         let triage_lookup: Arc<dyn DhtTorrentTriageLookup> =
             Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
@@ -464,7 +459,6 @@ impl DhtCrawlerDownstreamComposition {
                 persist_torrent: persist_torrent_stats,
                 persist_source: persist_source_stats,
             },
-            blocking_manager,
         }
     }
 }
@@ -478,7 +472,6 @@ mod tests {
     use std::task::Poll;
     use std::time::Duration;
 
-    use bitmagnet_blocking::{BlockingFinalizeOutcome, BlockingFinalizer};
     use bitmagnet_dht::{
         dht_discovery_channel, dht_info_hash_triage_channel, DhtDiscoveryOffer,
         DhtInfoHashTriageRequest, DhtRuntime, DhtRuntimeConfig, DhtRuntimeExit, RoutingNode,
@@ -1008,7 +1001,6 @@ mod tests {
         );
 
         assert_eq!(pool.size(), 0, "construction must not acquire PostgreSQL");
-        assert_eq!(Arc::strong_count(&composition.blocking_manager), 3);
         assert_eq!(
             discovery_stats.snapshot(),
             bitmagnet_dht::DhtDiscoveryStats::default()
@@ -1025,7 +1017,6 @@ mod tests {
                     persist_source,
                 },
             stats,
-            blocking_manager,
         } = composition;
 
         // This is the only producer outside the workers. Its destruction must
@@ -1071,17 +1062,10 @@ mod tests {
             stats.persist_source.snapshot(),
             DhtPersistSourceWorkerStats::default()
         );
-        assert_eq!(Arc::strong_count(&blocking_manager), 1);
-        assert_eq!(
-            BlockingFinalizer::finalize(blocking_manager.as_ref())
-                .await
-                .unwrap(),
-            BlockingFinalizeOutcome::NothingPending
-        );
-        assert_eq!(pool.size(), 0, "empty finalization must remain offline");
+        assert_eq!(pool.size(), 0, "an idle end writes nothing");
         assert!(!pool.is_closed());
 
-        drop((stats, blocking_manager, client, table));
+        drop((stats, client, table));
         assert!(matches!(
             runtime.shutdown().await.unwrap(),
             DhtRuntimeExit::Shutdown

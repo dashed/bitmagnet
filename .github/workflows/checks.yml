@@ -24,6 +24,7 @@ jobs:
         with:
           fetch-depth: 2
       - run: .github/changed.py controls
+      - run: .github/verified.py controls
       - id: changes
         run: |
           run="$(.github/changed.py jobs checks.yml)"

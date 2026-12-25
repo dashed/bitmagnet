@@ -33,7 +33,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"
 ));
-const FIXTURE_SHA256: &str = "f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82";
+const FIXTURE_SHA256: &str = "49e3e441dfe974c32a99a94ca3ff5551c36a39a8b73ca397e0443b46d4729819";
 
 const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
@@ -244,7 +244,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "343646a84b39aa4f3049d724076e605af5d56e21977bfd16798edca9b0937f86",
+        "eec1ddb6407260dd442379912974c8a456ecb0443b9df4bcf018fa32b41c2d68",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
@@ -302,12 +302,12 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"),
-        "e034b1eb6ddcc03dca492a04ae8106f69bd72440bf1c34b524735192f756963f",
+        "1e59d6e9118d3b0895c0cda0dbcf9ecf0c0a392aa975528c5443a3cc249ba89e",
     ),
     (
         "testdata/parity/dht/dht_crawler_info_hash_triage.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"),
-        "1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1",
+        "cc17c0525288c47dfeb7637292cfc1def6e047263fa4b14b0de6f8cc2bb26e60",
     ),
     (
         "testdata/parity/dht/dht_info_hash_block_filter.jsonl",
@@ -859,17 +859,13 @@ impl DhtMetaInfoBanningChecker for TestChecker {
 }
 
 struct TestBlocker {
-    block: Arc<dyn Fn(Vec<Id20>, bool) -> BlockFuture + Send + Sync>,
+    block: Arc<dyn Fn(Id20) -> BlockFuture + Send + Sync>,
 }
 
 #[async_trait]
 impl DhtInfoHashBlocker for TestBlocker {
-    async fn block(
-        &self,
-        hashes: &[Id20],
-        flush: bool,
-    ) -> Result<(), RequestMetaInfoCollaboratorError> {
-        (self.block)(hashes.to_vec(), flush).await
+    async fn block(&self, hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+        (self.block)(hash).await
     }
 }
 
@@ -920,7 +916,7 @@ where
 
 fn blocker<F>(block: F) -> Arc<dyn DhtInfoHashBlocker>
 where
-    F: Fn(Vec<Id20>, bool) -> BlockFuture + Send + Sync + 'static,
+    F: Fn(Id20) -> BlockFuture + Send + Sync + 'static,
 {
     Arc::new(TestBlocker {
         block: Arc::new(block),
@@ -936,7 +932,7 @@ fn panic_checker() -> Arc<dyn DhtMetaInfoBanningChecker> {
 }
 
 fn panic_blocker() -> Arc<dyn DhtInfoHashBlocker> {
-    blocker(|_, _| panic!("blocker must not be called"))
+    blocker(|_| panic!("blocker must not be called"))
 }
 
 fn id(value: &str) -> Id20 {
@@ -1502,9 +1498,9 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
     let observed_blocks = Arc::clone(&block_calls);
     let block_events = Arc::clone(&events);
     let block_error = row.input.block_error.clone();
-    let blocker = blocker(move |hashes, flush| {
+    let blocker = blocker(move |hash| {
         block_events.lock().unwrap().push("block:1".to_owned());
-        observed_blocks.lock().unwrap().push((hashes, flush));
+        observed_blocks.lock().unwrap().push(hash);
         Box::pin(ready(Err(fixture_error(0, block_error.clone()))))
     });
 
@@ -1534,12 +1530,10 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
     assert_eq!(*lock(&events), row.expected.events[1..]);
     let actual_blocks = lock(&block_calls)
         .iter()
-        .map(|(hashes, flush)| BlockCall {
-            hashes: hashes
-                .iter()
-                .map(|hash| encode_hex(hash.as_bytes()))
-                .collect(),
-            flush: *flush,
+        .map(|hash| BlockCall {
+            hashes: vec![encode_hex(hash.as_bytes())],
+            // Go keeps the hash for a later flush. Ours is durable at once.
+            flush: false,
         })
         .collect::<Vec<_>>();
     assert_eq!(actual_blocks, row.expected.block_calls);
@@ -1547,7 +1541,6 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
         actual_blocks[0].hashes,
         [encode_hex(request.info_hash.as_bytes())]
     );
-    assert!(!actual_blocks[0].flush);
     let snapshot = stats.snapshot();
     assert_eq!(
         snapshot,

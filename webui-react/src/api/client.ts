@@ -1,0 +1,122 @@
+import type { IncompleteBackend, Operation, OperationName } from "./backend";
+import { ApiError } from "./failure";
+import type { Change, Changes, Question, Questions } from "./types";
+
+type Send = (url: string, init: RequestInit) => Promise<Response>;
+
+/** The one way from the app to a server. */
+export type Client = {
+  /** Ends with an answer or an `ApiError`, or with the reason of `signal` once that is aborted. */
+  ask: <Q extends Question>(
+    question: Q,
+    request: Questions[Q][0],
+    signal?: AbortSignal,
+  ) => Promise<Questions[Q][1]>;
+  /** Has no signal, since nobody could say whether a change took place that was given up. */
+  change: <C extends Change>(change: C, request: Changes[C]) => Promise<void>;
+  /** Whether the server has turned out not to be the one that this page was made for. */
+  isOutdated: () => boolean;
+  /** Calls `listener` when `isOutdated` changes. Returns how to stop that. */
+  subscribe: (listener: () => void) => () => void;
+};
+
+function parse(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+export function createClient(
+  backend: IncompleteBackend,
+  origin: string,
+  send: Send = (url, init) => fetch(url, init),
+): Client {
+  const listeners = new Set<() => void>();
+  let outdated = false;
+
+  async function call(name: OperationName, request: never, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
+
+    const operation = backend.operations[name] as Operation<never, unknown> | undefined;
+
+    if (!operation) {
+      throw new ApiError({
+        message: `The server can't do this yet: ${name}.`,
+        reason: "refused",
+        temporary: false,
+      });
+    }
+
+    const { body, method, path } = operation.ask(request);
+    const stop = new AbortController();
+    const cancel = () => stop.abort();
+    let isLate = false;
+    const clock = setTimeout(() => {
+      isLate = true;
+      stop.abort();
+    }, backend.timeLimitMs);
+    signal?.addEventListener("abort", cancel);
+
+    let status: number;
+    let answer: unknown;
+
+    try {
+      const response = await send(origin + path, {
+        body: body === undefined ? undefined : JSON.stringify(body),
+        headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+        method,
+        signal: stop.signal,
+      });
+      status = response.status;
+      answer = parse(await response.text());
+      // An answer can cross with the end. The end wins.
+      stop.signal.throwIfAborted();
+    } catch {
+      signal?.throwIfAborted();
+      throw new ApiError(
+        isLate
+          ? { message: "The server took too long.", reason: "timed_out", temporary: false }
+          : { message: "The server can't be reached.", reason: "unreachable", temporary: true },
+      );
+    } finally {
+      clearTimeout(clock);
+      signal?.removeEventListener("abort", cancel);
+    }
+
+    const failure = backend.failure(status, answer);
+
+    if (failure) {
+      if (failure.reason === "other_server" && !outdated) {
+        outdated = true;
+        listeners.forEach((listener) => listener());
+      }
+
+      throw new ApiError(failure);
+    }
+
+    try {
+      return operation.read(answer);
+    } catch {
+      throw new ApiError({
+        message: "The server gave an answer that this page doesn't understand.",
+        reason: "refused",
+        temporary: false,
+      });
+    }
+  }
+
+  return {
+    ask: (question, request, signal) => call(question, request as never, signal) as never,
+    change: async (change, request) => {
+      await call(change, request as never);
+    },
+    isOutdated: () => outdated,
+    subscribe: (listener) => {
+      listeners.add(listener);
+
+      return () => listeners.delete(listener);
+    },
+  };
+}
