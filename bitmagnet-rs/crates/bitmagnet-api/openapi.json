@@ -16,6 +16,43 @@
           }
         ]
       },
+      "ChangeTagsAnswer": {
+        "properties": {
+          "changed": {
+            "description": "How many torrents have other tags than before. It is 0 if the same request was made before.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "changed"
+        ],
+        "type": "object"
+      },
+      "ChangeTagsRequest": {
+        "additionalProperties": false,
+        "description": "Which torrents, and what happens to the tags of each.",
+        "properties": {
+          "change": {
+            "$ref": "#/components/schemas/TagChange"
+          },
+          "infoHashes": {
+            "items": {
+              "$ref": "#/components/schemas/InfoHash"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "infoHashes",
+          "change"
+        ],
+        "type": "object"
+      },
       "Classified": {
         "description": "What the classifier took the torrent for. It can have taken it for two things, one after the\nother, and then this is the one that was saved last. A search finds both.",
         "properties": {
@@ -190,6 +227,26 @@
         ],
         "type": "object"
       },
+      "ContentSearch": {
+        "description": "Where to look for the film or the series that a torrent could be, by its title.",
+        "oneOf": [
+          {
+            "const": "none",
+            "description": "Nowhere.",
+            "type": "string"
+          },
+          {
+            "const": "local",
+            "description": "Among those that this database has.",
+            "type": "string"
+          },
+          {
+            "const": "apis",
+            "description": "There first, and then at services such as TMDB, which takes longer.",
+            "type": "string"
+          }
+        ]
+      },
       "ContentType": {
         "enum": [
           "movie",
@@ -204,6 +261,39 @@
         ],
         "type": "string"
       },
+      "DeleteTorrentsAnswer": {
+        "properties": {
+          "deleted": {
+            "description": "How many this request deleted. The others were gone already.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deleted"
+        ],
+        "type": "object"
+      },
+      "DeleteTorrentsRequest": {
+        "additionalProperties": false,
+        "description": "If one of the torrents is not the one that the user saw, nothing is deleted, and the error\n`torrents_replaced` names it. One that is gone already is no error.",
+        "properties": {
+          "torrents": {
+            "items": {
+              "$ref": "#/components/schemas/SeenTorrent"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "torrents"
+        ],
+        "type": "object"
+      },
       "Error": {
         "description": "What went wrong.",
         "properties": {
@@ -215,6 +305,16 @@
             "description": "The part of the request that is wrong, for example `filters.size.min`.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "infoHashes": {
+            "description": "The torrents that the code is about.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -275,6 +375,11 @@
             "type": "string"
           },
           {
+            "const": "foreign_page",
+            "description": "A page of another site sent the request, by its `Origin`.",
+            "type": "string"
+          },
+          {
             "const": "busy",
             "description": "Too many requests at once.",
             "type": "string"
@@ -287,6 +392,26 @@
           {
             "const": "timed_out",
             "description": "The answer took too long.",
+            "type": "string"
+          },
+          {
+            "const": "read_only",
+            "description": "This server never changes anything, so no request to change something works. `/api/health` says\nso before.",
+            "type": "string"
+          },
+          {
+            "const": "torrents_not_found",
+            "description": "Some of the torrents are not there, and `infoHashes` names them. Nothing has changed.",
+            "type": "string"
+          },
+          {
+            "const": "torrents_replaced",
+            "description": "Some of the torrents are not those that the user saw, and `infoHashes` names them: they were\ndeleted and imported again. Nothing has changed.",
+            "type": "string"
+          },
+          {
+            "const": "outcome_unknown",
+            "description": "Nobody knows whether the change was made. Send the same request again: that is safe for each\nof them, and its answer is certain.",
             "type": "string"
           },
           {
@@ -897,6 +1022,72 @@
           }
         ]
       },
+      "PurgeQueueAnswer": {
+        "properties": {
+          "deleted": {
+            "description": "How many this request deleted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "done": {
+            "description": "`false` if there were more than one request may delete. Send it again until this is `true`.\nJobs can be left all the same: those that a worker has, and those that came meanwhile.",
+            "type": "boolean"
+          },
+          "left": {
+            "description": "How many jobs match and are still there.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deleted",
+          "left",
+          "done"
+        ],
+        "type": "object"
+      },
+      "PurgeQueueRequest": {
+        "additionalProperties": false,
+        "description": "A job that a worker runs at the moment stays. Both fields are needed: a request that leaves one out\nby mistake would delete more than was meant.",
+        "properties": {
+          "queues": {
+            "description": "`null` is all queues.",
+            "items": {
+              "maxLength": 100,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ],
+            "uniqueItems": true
+          },
+          "statuses": {
+            "description": "`null` is all of them.",
+            "items": {
+              "$ref": "#/components/schemas/JobStatus"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ],
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "queues",
+          "statuses"
+        ],
+        "type": "object"
+      },
       "QueueCount": {
         "properties": {
           "count": {
@@ -1049,6 +1240,117 @@
         },
         "type": "object"
       },
+      "ReprocessManyAnswer": {
+        "properties": {
+          "queued": {
+            "description": "`false` if an earlier request with the same `requestId` has done it.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "queued"
+        ],
+        "type": "object"
+      },
+      "ReprocessManyRequest": {
+        "additionalProperties": false,
+        "description": "Torrents that are classified after this request are left out.",
+        "properties": {
+          "rematch": {
+            "default": false,
+            "description": "Look for the content as if none were known. Without this, a torrent keeps the content that it\nhas.",
+            "type": "boolean"
+          },
+          "requestId": {
+            "description": "A new one for each time that the user asks, and the same one if a request is sent again.",
+            "examples": [
+              "f81d4fae-7dec-41d0-a765-00a0c91e6bf6"
+            ],
+            "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "type": "string"
+          },
+          "search": {
+            "$ref": "#/components/schemas/ContentSearch"
+          },
+          "torrents": {
+            "$ref": "#/components/schemas/Which"
+          }
+        },
+        "required": [
+          "requestId",
+          "torrents",
+          "search"
+        ],
+        "type": "object"
+      },
+      "ReprocessTorrentsAnswer": {
+        "properties": {
+          "queued": {
+            "description": "How many torrents have a job that is due now. A worker still has to run it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "queued"
+        ],
+        "type": "object"
+      },
+      "ReprocessTorrentsRequest": {
+        "additionalProperties": false,
+        "description": "If one of the torrents is gone, nothing is queued, and the error `torrents_not_found` names it.\n\nA request can be sent again if its answer was lost. A job that waits already counts, so there are\nnot two. If it has run meanwhile, the torrent is classified once more, with the same result.",
+        "properties": {
+          "infoHashes": {
+            "items": {
+              "$ref": "#/components/schemas/InfoHash"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "rematch": {
+            "default": false,
+            "description": "Look for the content as if none were known. Without this, a torrent keeps the content that it\nhas.",
+            "type": "boolean"
+          },
+          "search": {
+            "$ref": "#/components/schemas/ContentSearch"
+          }
+        },
+        "required": [
+          "infoHashes",
+          "search"
+        ],
+        "type": "object"
+      },
+      "SeenTorrent": {
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "description": "The `createdAt` of the torrent as the user saw it. Somebody can have deleted it and imported it\nagain since, and then it is another one.",
+            "examples": [
+              "2024-01-31T12:00:00.123456Z"
+            ],
+            "format": "date-time",
+            "maxLength": 32,
+            "minLength": 20,
+            "type": "string"
+          },
+          "infoHash": {
+            "$ref": "#/components/schemas/InfoHash"
+          }
+        },
+        "required": [
+          "infoHash",
+          "createdAt"
+        ],
+        "type": "object"
+      },
       "SizeRange": {
         "additionalProperties": false,
         "description": "Bytes. At least one end is needed, and both belong to the range.",
@@ -1088,6 +1390,74 @@
           "count"
         ],
         "type": "object"
+      },
+      "Tag": {
+        "description": "Letters from `a` to `z`, digits, and a `-` between them.",
+        "maxLength": 30,
+        "minLength": 1,
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+        "type": "string"
+      },
+      "TagChange": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Each torrent gets these as well. If one of the torrents is gone, nothing changes, and the\nerror `torrents_not_found` names it.",
+            "properties": {
+              "add": {
+                "items": {
+                  "$ref": "#/components/schemas/Tag"
+                },
+                "maxItems": 100,
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "add"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "No torrent has these afterwards. It is no error if one did not have them, or if it is gone.",
+            "properties": {
+              "remove": {
+                "items": {
+                  "$ref": "#/components/schemas/Tag"
+                },
+                "maxItems": 100,
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "remove"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Each torrent has these afterwards, and no others. If one of the torrents is gone, nothing\nchanges, and the error `torrents_not_found` names it.",
+            "properties": {
+              "set": {
+                "items": {
+                  "$ref": "#/components/schemas/Tag"
+                },
+                "maxItems": 100,
+                "minItems": 0,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "set"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "TagSuggestion": {
         "properties": {
@@ -1927,6 +2297,47 @@
         ],
         "type": "string"
       },
+      "Which": {
+        "oneOf": [
+          {
+            "enum": [
+              "all"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "orphans",
+            "description": "Those that were never classified.",
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "`null` is \"unknown\".",
+            "properties": {
+              "contentTypes": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ContentType"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "maxItems": 100,
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "contentTypes"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Worker": {
         "properties": {
           "key": {
@@ -2015,6 +2426,117 @@
         "summary": "One page of the jobs that match, with their number."
       }
     },
+    "/api/queue/purge": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PurgeQueueRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurgeQueueAnswer"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            },
+            "description": "Why there is none."
+          }
+        },
+        "summary": "Deletes jobs, a limited number at a time."
+      }
+    },
+    "/api/queue/reprocess": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReprocessManyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReprocessManyAnswer"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            },
+            "description": "Why there is none."
+          }
+        },
+        "summary": "Has all torrents of some kind classified again."
+      }
+    },
+    "/api/torrents/delete": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteTorrentsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteTorrentsAnswer"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            },
+            "description": "Why there is none."
+          }
+        },
+        "summary": "Deletes torrents, and keeps the crawler from bringing them back."
+      }
+    },
     "/api/torrents/detail": {
       "post": {
         "requestBody": {
@@ -2089,6 +2611,43 @@
         "summary": "One page of the files of a torrent."
       }
     },
+    "/api/torrents/reprocess": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReprocessTorrentsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReprocessTorrentsAnswer"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            },
+            "description": "Why there is none."
+          }
+        },
+        "summary": "Has torrents classified again, before all other jobs."
+      }
+    },
     "/api/torrents/search": {
       "post": {
         "requestBody": {
@@ -2124,6 +2683,43 @@
           }
         },
         "summary": "One page of the torrents that match, with their number."
+      }
+    },
+    "/api/torrents/tags": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeTagsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeTagsAnswer"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            },
+            "description": "Why there is none."
+          }
+        },
+        "summary": "Adds tags to torrents, takes some away, or replaces them."
       }
     },
     "/api/torrents/tags/suggest": {

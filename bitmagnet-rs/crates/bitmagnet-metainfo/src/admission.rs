@@ -34,7 +34,7 @@ impl Admitted {
 impl Deref for Admitted {
     type Target = ParsedInfo;
 
-    fn deref(&self) -> &ParsedInfo {
+    fn deref(&self) -> &Self::Target {
         &self.info
     }
 }

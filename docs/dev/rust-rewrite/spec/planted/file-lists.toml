@@ -22,7 +22,7 @@ caught_by = [
 name = "the first files of a longer list are saved"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
 edits = [
-  { old = "let listed = if has_list { &normalized[..] } else { &[] };", new = "let listed = &normalized[..normalized.len().min(config.save_files_threshold as usize)];" },
+  { old = "let listed = if has_list { count } else { 0 };", new = "let listed = count.min(config.save_files_threshold as usize);" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent::tests::a_list_of_files_is_saved_whole_or_not_at_all", message = """2 files, limit 1, v2 false left: ["dir/000000.mkv"] right: []""" },
@@ -43,11 +43,11 @@ name = "a torrent without its list has no number of files"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
 edits = [
   { old = """
-            files_count = Some(normalized.len() as u32);
-            let has_list = keeps_file_list(normalized.len() as u64, config.save_files_threshold);
+            files_count = Some(u32::try_from(count).expect("the rules allow fewer files"));
+            let has_list = keeps_file_list(count as u64, config.save_files_threshold);
 """, new = """
-            let has_list = keeps_file_list(normalized.len() as u64, config.save_files_threshold);
-            files_count = has_list.then_some(normalized.len() as u32);
+            let has_list = keeps_file_list(count as u64, config.save_files_threshold);
+            files_count = has_list.then_some(count as u32);
 """ },
 ]
 caught_by = [
