@@ -20,7 +20,7 @@ use crate::{register_writer_metrics, writer_http_router};
 ///
 /// If it is called twice in a process, as its metrics exist once.
 pub async fn crawl(projection: DhtCrawlerAppProjection, start: &mut Start) -> anyhow::Result<Work> {
-    let database = bitmagnet_db::DbConfig::from_compatible_env()
+    let database = bitmagnet_db::DbConfig::from_env()
         .context("could not load compatible PostgreSQL configuration")?;
     let pool = bitmagnet_db::connect(&database)
         .await

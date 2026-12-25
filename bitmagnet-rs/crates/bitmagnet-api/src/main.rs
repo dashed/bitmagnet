@@ -80,7 +80,7 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
     let expected = serve.expected_goose_version.context(
         "set BITMAGNET_API_EXPECTED_GOOSE_VERSION to the version of the schema that the database has",
     )?;
-    let database = DbConfig::from_compatible_env()?;
+    let database = DbConfig::from_env()?;
     let pool = bitmagnet_db::connect(&database)
         .await
         .context("could not connect to PostgreSQL")?;

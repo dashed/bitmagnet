@@ -246,7 +246,7 @@ async fn main() -> anyhow::Result<()> {
         .parse::<SocketAddr>()
         .with_context(|| format!("invalid listen address {:?}", args.listen_addr))?;
 
-    let pool = bitmagnet_db::connect(&bitmagnet_db::DbConfig::from_compatible_env()?).await?;
+    let pool = bitmagnet_db::connect(&bitmagnet_db::DbConfig::from_env()?).await?;
     let goose_head = bitmagnet_graphql::admit_pg(&pool, args.expected_goose_version).await?;
     info!(
         goose_version = goose_head.version,

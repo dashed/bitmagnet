@@ -20,7 +20,6 @@ bitmagnet-common Layered::merge_yaml_file
 bitmagnet-common env_key
 bitmagnet-common register_gauge
 bitmagnet-common register_int_gauge
-bitmagnet-db DbConfig::from_compatible_lookup
 bitmagnet-db GOOSE_VERSION_HISTORY_SQL
 bitmagnet-dht DHT_DISCOVERY_QUEUE_CAPACITY
 bitmagnet-dht DHT_RUNTIME_HEALTH_INITIAL_GRACE

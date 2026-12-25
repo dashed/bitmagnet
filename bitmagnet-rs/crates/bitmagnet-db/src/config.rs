@@ -71,72 +71,27 @@ impl Default for DbConfig {
 }
 
 impl DbConfig {
-    /// Builds the config from `BITMAGNET_POSTGRES_*` environment variables,
-    /// falling back to [`Default`] for any that are unset. Returns
-    /// [`DbError::Config`] if `PORT` or `MAX_CONNECTIONS` are set but unparsable.
+    /// Reads the settings from the environment, under the names of the Rust programs or of the Go
+    /// application. The first counts if both are there, also if it is empty:
+    ///
+    /// | Rust | Go |
+    /// | --- | --- |
+    /// | `BITMAGNET_POSTGRES_DSN`, `_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_NAME` | the same without `BITMAGNET_` |
+    /// | `BITMAGNET_POSTGRES_MAX_CONNECTIONS` | `POSTGRES_POOL_MAX_CONNS` |
+    /// | `BITMAGNET_POSTGRES_SSLMODE` | `POSTGRES_SSL_MODE` |
+    ///
+    /// Without a number of connections, or with 0, there are as many as processors, but at least four,
+    /// as in Go.
+    ///
+    /// # Errors
+    ///
+    /// Names a setting that can't be read, or that Go knows and SQLx can't do, such as a file with a
+    /// certificate. It never shows a value, because that can be a password in the wrong variable.
     pub fn from_env() -> Result<Self, DbError> {
-        let defaults = Self::default();
-
-        let port = parse_env("BITMAGNET_POSTGRES_PORT", defaults.port)?;
-        let max_connections = parse_env(
-            "BITMAGNET_POSTGRES_MAX_CONNECTIONS",
-            defaults.max_connections,
-        )?;
-
-        Ok(Self {
-            dsn: env::var("BITMAGNET_POSTGRES_DSN").unwrap_or(defaults.dsn),
-            host: env::var("BITMAGNET_POSTGRES_HOST").unwrap_or(defaults.host),
-            port,
-            user: env::var("BITMAGNET_POSTGRES_USER").unwrap_or(defaults.user),
-            password: env::var("BITMAGNET_POSTGRES_PASSWORD").unwrap_or(defaults.password),
-            dbname: env::var("BITMAGNET_POSTGRES_NAME").unwrap_or(defaults.dbname),
-            sslmode: env::var("BITMAGNET_POSTGRES_SSLMODE").unwrap_or(defaults.sslmode),
-            max_connections,
-        })
+        Self::from_lookup(env_value, available_parallelism())
     }
 
-    /// Builds a production-compatible config from the process environment.
-    ///
-    /// The Rust-native `BITMAGNET_POSTGRES_*` names take precedence over the
-    /// Go application's deployed `POSTGRES_*` names. In particular, the
-    /// existing Rust spellings are retained for the two names that are not a
-    /// direct prefix substitution:
-    ///
-    /// * `BITMAGNET_POSTGRES_MAX_CONNECTIONS` over `POSTGRES_POOL_MAX_CONNS`
-    /// * `BITMAGNET_POSTGRES_SSLMODE` over `POSTGRES_SSL_MODE`
-    ///
-    /// Missing and explicit-zero pool caps follow pgx's effective default of
-    /// `max(4, runtime.NumCPU())`, approximated with Rust's available
-    /// parallelism. If the operating system cannot report parallelism, the
-    /// pgx floor of four is used. Non-Unicode values fail closed and errors
-    /// identify only the affected key.
-    ///
-    /// [`Self::from_env`] intentionally remains the Rust-only loader for
-    /// existing binaries and tests.
-    pub fn from_compatible_env() -> Result<Self, DbError> {
-        Self::from_compatible_fallible_lookup(compatibility_env_value, available_parallelism())
-    }
-
-    /// Builds a production-compatible config using an injected environment
-    /// lookup.
-    ///
-    /// This is the injected-lookup form of [`Self::from_compatible_env`]. An
-    /// empty value is still a supplied value and therefore wins precedence.
-    /// Go settings that SQLx cannot faithfully implement are rejected when
-    /// non-empty instead of being silently ignored. When no positive pool cap
-    /// is supplied, the effective default remains intentionally dependent on
-    /// the host's available parallelism.
-    pub fn from_compatible_lookup<F>(mut lookup: F) -> Result<Self, DbError>
-    where
-        F: FnMut(&str) -> Option<String>,
-    {
-        Self::from_compatible_fallible_lookup(|key| Ok(lookup(key)), available_parallelism())
-    }
-
-    fn from_compatible_fallible_lookup<F>(
-        mut lookup: F,
-        available_parallelism: Option<usize>,
-    ) -> Result<Self, DbError>
+    fn from_lookup<F>(mut lookup: F, available_parallelism: Option<usize>) -> Result<Self, DbError>
     where
         F: FnMut(&str) -> Result<Option<String>, DbError>,
     {
@@ -154,7 +109,7 @@ impl DbConfig {
         for key in UNSUPPORTED_KEYS {
             if lookup(key)?.is_some_and(|value| !value.is_empty()) {
                 return Err(DbError::Config(format!(
-                    "unsupported non-empty compatibility setting: {key}"
+                    "{key} is set, and the Rust programs can't do that"
                 )));
             }
         }
@@ -219,8 +174,10 @@ impl DbConfig {
             options = options.password(&self.password);
         }
         if !self.sslmode.is_empty() {
-            let mode = PgSslMode::from_str(&self.sslmode)
-                .map_err(|_| DbError::Config(format!("invalid sslmode: {}", self.sslmode)))?;
+            let mode = PgSslMode::from_str(&self.sslmode).map_err(|_| {
+                let modes = "disable, allow, prefer, require, verify-ca, verify-full";
+                DbError::Config(format!("bad SSL mode, allowed: {modes}"))
+            })?;
             options = options.ssl_mode(mode);
         }
         Ok(options)
@@ -272,12 +229,12 @@ fn validate_dsn_query_parameters(dsn: &str) -> Result<(), DbError> {
     Ok(())
 }
 
-fn compatibility_env_value(key: &str) -> Result<Option<String>, DbError> {
+fn env_value(key: &str) -> Result<Option<String>, DbError> {
     match env::var(key) {
         Ok(value) => Ok(Some(value)),
         Err(env::VarError::NotPresent) => Ok(None),
         Err(env::VarError::NotUnicode(_)) => Err(DbError::Config(format!(
-            "non-Unicode compatibility setting: {key}"
+            "{key} has a value that isn't UTF-8"
         ))),
     }
 }
@@ -331,22 +288,9 @@ where
         .map(|(key, value)| {
             value
                 .parse()
-                .map_err(|_| DbError::Config(format!("invalid compatibility setting: {key}")))
+                .map_err(|_| DbError::Config(format!("bad value for {key}")))
         })
         .transpose()
-}
-
-/// Parses an environment variable into `T`, returning `default` when unset.
-fn parse_env<T>(key: &str, default: T) -> Result<T, DbError>
-where
-    T: FromStr,
-{
-    match env::var(key) {
-        Ok(value) => value
-            .parse()
-            .map_err(|_| DbError::Config(format!("invalid {key}: {value:?}"))),
-        Err(_) => Ok(default),
-    }
 }
 
 #[cfg(test)]
@@ -357,6 +301,10 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn config(mut lookup: impl FnMut(&str) -> Option<String>) -> Result<DbConfig, DbError> {
+        DbConfig::from_lookup(|key| Ok(lookup(key)), available_parallelism())
+    }
 
     #[derive(Clone, Default)]
     struct LogCapture(Arc<Mutex<Vec<u8>>>);
@@ -489,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn compatible_lookup_maps_go_postgres_environment() {
+    fn the_environment_maps_go_postgres_environment() {
         let values = HashMap::from([
             ("POSTGRES_DSN", "postgres://go-dsn"),
             ("POSTGRES_HOST", "go-host"),
@@ -501,10 +449,7 @@ mod tests {
             ("POSTGRES_SSL_MODE", "require"),
         ]);
 
-        let cfg = DbConfig::from_compatible_lookup(|key| {
-            values.get(key).map(|value| (*value).to_owned())
-        })
-        .unwrap();
+        let cfg = config(|key| values.get(key).map(|value| (*value).to_owned())).unwrap();
 
         assert_eq!(cfg.dsn, "postgres://go-dsn");
         assert_eq!(cfg.host, "go-host");
@@ -517,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn compatible_lookup_prefers_existing_rust_names_even_when_empty() {
+    fn the_environment_prefers_existing_rust_names_even_when_empty() {
         let values = HashMap::from([
             ("BITMAGNET_POSTGRES_DSN", ""),
             ("POSTGRES_DSN", "postgres://legacy-dsn"),
@@ -537,10 +482,7 @@ mod tests {
             ("POSTGRES_SSL_MODE", "require"),
         ]);
 
-        let cfg = DbConfig::from_compatible_lookup(|key| {
-            values.get(key).map(|value| (*value).to_owned())
-        })
-        .unwrap();
+        let cfg = config(|key| values.get(key).map(|value| (*value).to_owned())).unwrap();
 
         assert!(cfg.dsn.is_empty());
         assert_eq!(cfg.host, "rust-host");
@@ -553,21 +495,19 @@ mod tests {
     }
 
     #[test]
-    fn compatible_lookup_uses_pgxs_effective_pool_default_for_absent_and_zero_caps() {
+    fn the_environment_uses_pgxs_effective_pool_default_for_absent_and_zero_caps() {
         let parallelism = available_parallelism();
         let expected = effective_go_max_connections(None, parallelism);
         assert!(expected >= 4);
 
-        let absent = DbConfig::from_compatible_lookup(|_| None).unwrap();
+        let absent = config(|_| None).unwrap();
         assert_eq!(absent.max_connections, expected);
 
-        let go_zero = DbConfig::from_compatible_lookup(|key| {
-            (key == "POSTGRES_POOL_MAX_CONNS").then(|| "0".to_owned())
-        })
-        .unwrap();
+        let go_zero =
+            config(|key| (key == "POSTGRES_POOL_MAX_CONNS").then(|| "0".to_owned())).unwrap();
         assert_eq!(go_zero.max_connections, expected);
 
-        let prefixed_zero = DbConfig::from_compatible_lookup(|key| match key {
+        let prefixed_zero = config(|key| match key {
             "BITMAGNET_POSTGRES_MAX_CONNECTIONS" => Some("0".to_owned()),
             "POSTGRES_POOL_MAX_CONNS" => Some("27".to_owned()),
             _ => None,
@@ -587,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn compatible_lookup_rejects_unsupported_nonempty_settings_in_both_namespaces() {
+    fn the_environment_rejects_unsupported_nonempty_settings_in_both_namespaces() {
         for key in [
             "BITMAGNET_POSTGRES_CONNECTION_TIMEOUT",
             "BITMAGNET_POSTGRES_SSL_CERT_PATH",
@@ -599,17 +539,15 @@ mod tests {
             "POSTGRES_SSL_ROOT_CERT_PATH",
         ] {
             let secret_value = format!("secret-value-for-{key}");
-            let error = DbConfig::from_compatible_lookup(|candidate| {
-                (candidate == key).then(|| secret_value.clone())
-            })
-            .unwrap_err();
+            let error =
+                config(|candidate| (candidate == key).then(|| secret_value.clone())).unwrap_err();
             let rendered = error.to_string();
 
             assert!(rendered.contains(key));
             assert!(!rendered.contains(&secret_value));
         }
 
-        let cfg = DbConfig::from_compatible_lookup(|key| match key {
+        let cfg = config(|key| match key {
             "BITMAGNET_POSTGRES_CONNECTION_TIMEOUT"
             | "BITMAGNET_POSTGRES_SSL_CERT_PATH"
             | "BITMAGNET_POSTGRES_SSL_KEY_PATH"
@@ -626,7 +564,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn compatible_env_rejects_non_unicode_without_value_leakage() {
+    fn the_environment_rejects_non_unicode_without_value_leakage() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
@@ -638,7 +576,7 @@ mod tests {
             OsString::from_vec(b"super-secret-invalid-\xff".to_vec()),
         );
 
-        let result = DbConfig::from_compatible_env();
+        let result = DbConfig::from_env();
         match original {
             Some(value) => env::set_var(key, value),
             None => env::remove_var(key),
@@ -646,17 +584,16 @@ mod tests {
 
         let rendered = result.unwrap_err().to_string();
         assert!(rendered.contains(key));
-        assert!(rendered.contains("non-Unicode"));
+        assert!(rendered.contains("isn't UTF-8"));
         assert!(!rendered.contains("super-secret"));
     }
 
     #[test]
-    fn compatible_lookup_reports_the_preferred_numeric_name_without_the_value() {
+    fn the_environment_reports_the_preferred_numeric_name_without_the_value() {
         let secret_value = "not-a-number-that-must-not-be-echoed";
-        let error = DbConfig::from_compatible_lookup(|key| {
-            (key == "POSTGRES_POOL_MAX_CONNS").then(|| secret_value.to_owned())
-        })
-        .unwrap_err();
+        let error =
+            config(|key| (key == "POSTGRES_POOL_MAX_CONNS").then(|| secret_value.to_owned()))
+                .unwrap_err();
         let rendered = error.to_string();
 
         assert!(rendered.contains("POSTGRES_POOL_MAX_CONNS"));
@@ -669,7 +606,11 @@ mod tests {
             sslmode: "definitely-not-a-mode".to_owned(),
             ..DbConfig::default()
         };
-        assert!(matches!(cfg.connect_options(), Err(DbError::Config(_))));
+        assert_eq!(
+            cfg.connect_options().unwrap_err().to_string(),
+            "configuration error: bad SSL mode, allowed: \
+             disable, allow, prefer, require, verify-ca, verify-full"
+        );
     }
 
     #[test]

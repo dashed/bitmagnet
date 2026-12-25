@@ -94,7 +94,7 @@ pub enum DhtCrawlerWriterProcessTimeoutError {
 /// Pure process configuration for the writer-capable DHT crawler.
 ///
 /// Database connection material is intentionally absent. It must be loaded
-/// through `bitmagnet_db::DbConfig::from_compatible_env` only after this pure
+/// through `bitmagnet_db::DbConfig::from_env` only after this pure
 /// configuration has parsed and projected successfully.
 #[derive(Clone, Debug, Parser)]
 #[command(

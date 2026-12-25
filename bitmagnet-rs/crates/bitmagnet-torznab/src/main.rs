@@ -96,7 +96,7 @@ fn main() -> Ended {
 
 /// Connects to a PostgreSQL that has the right schema, and answers requests for feeds from it.
 async fn answer(args: &Args, start: &mut Start) -> Result<Router> {
-    let pool = bitmagnet_db::connect(&DbConfig::from_compatible_env()?)
+    let pool = bitmagnet_db::connect(&DbConfig::from_env()?)
         .await
         .context("could not connect to PostgreSQL")?;
     let closes = pool.clone();
