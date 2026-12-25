@@ -836,6 +836,28 @@ target = 5
 "harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait" = "Each wait is the one of the formula, or the longest of all from 310 retries on"
 "harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit" = "For any reading of the clock, what is drawn for a wait is below its limit"
 
+[[guarantee]]
+id = "job-settlement"
+part = "Queue"
+promise = "A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/settlement.rs"]
+programs = ["bitmagnet-processor"]
+levels = [5]
+state = "Proven for every row, every answer and every draw. `claim.rs` writes what comes out, and makes no settlement of its own."
+evidence = ["harness bitmagnet_queue::settlement::proofs::*"]
+planted = ["kani_controls.py"]
+bounds = "None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "Nothing for level 5. Go decides the same in code of its own, which only the drivers check."
+change = "Done: one function without I/O decides, and `claim.rs` writes what it says."
+technique = "Kani, for every value."
+accept = "The harnesses run in CI, and each planted bug is refused."
+priority = "P0"
+target = 5
+[guarantee.states]
+"harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted" = "A job runs exactly if its deadline hasn't passed and its counts can be written back. One that doesn't run fails for good, and its count stays"
+"harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job" = "Each answer of the handler leads to its one settlement with the count of this run, and only a job with tries left waits for another"
+"harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less" = "Each new try leaves one run less, so no job is retried for ever"
+
 # ---- Classification and deletion ----
 
 [[guarantee]]
@@ -1161,6 +1183,41 @@ accept = "A server that always sends an empty feed is refused, and so is the old
 priority = "P1"
 target = 3
 needs = ["[#37](https://github.com/dashed/bitmagnet/issues/37)", "[#90](https://github.com/dashed/bitmagnet/pull/90)"]
+
+# ---- Importer ----
+
+[[guarantee]]
+id = "import-lines"
+part = "Importer"
+promise = "The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held"
+owner = ["bitmagnet-rs/crates/bitmagnet-import-lines/src/lib.rs"]
+programs = ["bitmagnet-importer"]
+state = "Taking one byte at a time makes the pieces irrelevant. CI checks theorems about the crate's translation, for texts and lines of any length: each line comes out once, in order and with its newline, no more is held than the limit, and where a piece ends makes no difference. They rest on Charon and Aeneas, which nothing proves. A test compares the lines of every text of up to seven bytes with the standard library's."
+bounds = "The theorems have none. The loop that reads the pieces is around the crate, and only tested."
+missing = "A run of the planted bugs. For level 5, that CI has the proofs refuse them too."
+change = "None: it is a crate of its own without dependencies."
+technique = "Aeneas on that crate."
+accept = "Official Lean accepts the proofs in CI, and planted bugs in the crate each break one."
+priority = "P1"
+target = 5
+needs = ["[#40](https://github.com/dashed/bitmagnet/issues/40)"]
+
+[[guarantee]]
+id = "import-record"
+part = "Importer"
+promise = "A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field"
+owner = ["bitmagnet-rs/crates/bitmagnet-importer/src/record.rs", "bitmagnet-rs/crates/bitmagnet-importer/src/json.rs"]
+programs = ["bitmagnet-importer"]
+state = "20,000 generated lines are compared with Go in CI. The test has the list of what Rust refuses and Go takes, such as a hint that the worker can't read. What Rust takes and Go doesn't is a whole number where a text belongs."
+missing = "Planted bugs that the comparison has to find."
+change = "None: `Record::read` is the only way to an item."
+technique = "Ephyra, against the running Go code."
+accept = "A reader that refuses everything is refused, and so is one that takes every hint."
+priority = "P1"
+target = 3
+needs = ["[#40](https://github.com/dashed/bitmagnet/issues/40)"]
+[guarantee.only_in]
+'\bitem: Item \{' = ["bitmagnet-importer/src/record.rs"]
 
 # ---- Web app ----
 

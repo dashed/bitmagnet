@@ -53,6 +53,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
 | Queue | [A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was](#cleanup-sweep) | L5 | L5 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
+| Queue | [A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2 | L4 | P0 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A result is saved only for the version of the torrent that it was made from, and one row is left](#fresh-classification) | L1, L2, L3 | L3 | P1 |
@@ -68,6 +69,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
+| Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | none | L5 | P1 |
+| Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
 
 ## DHT messages
@@ -642,6 +645,23 @@ The wait before a retry stays within its limits for every number of retries.
 - **Way to L5:** Kani, for every value.
 - **Done when:** The harness runs in CI, and an overflow planted in the code is refused.
 
+### job-settlement
+
+A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/settlement.rs`
+- **Programs:** `bitmagnet-processor`
+- **Ways around it:** none known
+- **Now:** L5. Proven for every row, every answer and every draw. `claim.rs` writes what comes out, and makes no settlement of its own.
+- **Evidence:** `harness bitmagnet_queue::settlement::proofs::*`
+- **Proven:** A job runs exactly if its deadline hasn't passed and its counts can be written back. One that doesn't run fails for good, and its count stays (`harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted`); Each answer of the handler leads to its one settlement with the count of this run, and only a job with tries left waits for another (`harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job`); Each new try leaves one run less, so no job is retried for ever (`harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less`)
+- **Refused:** 11 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5. Go decides the same in code of its own, which only the drivers check.
+- **Architecture:** Done: one function without I/O decides, and `claim.rs` writes what it says.
+- **Way to L5:** Kani, for every value.
+- **Done when:** The harnesses run in CI, and each planted bug is refused.
+
 ## Classification and deletion
 
 ### commit-outcome
@@ -924,6 +944,42 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 - **Way to L3:** Spock drives the real server over HTTP. Generated requests are compared with Go.
 - **Done when:** A server that always sends an empty feed is refused, and so is the old order.
 - **Depends on:** [#37](https://github.com/dashed/bitmagnet/issues/37), [#90](https://github.com/dashed/bitmagnet/pull/90)
+
+## Importer
+
+### import-lines
+
+The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-import-lines/src/lib.rs`
+- **Programs:** `bitmagnet-importer`
+- **Ways around it:** none known
+- **Now:** none. Taking one byte at a time makes the pieces irrelevant. CI checks theorems about the crate's translation, for texts and lines of any length: each line comes out once, in order and with its newline, no more is held than the limit, and where a piece ends makes no difference. They rest on Charon and Aeneas, which nothing proves. A test compares the lines of every text of up to seven bytes with the standard library's.
+- **Evidence:** none that gives a level
+- **Refused:** nothing yet
+- **Bounds:** The theorems have none. The loop that reads the pieces is around the crate, and only tested.
+- **Missing:** A run of the planted bugs. For level 5, that CI has the proofs refuse them too.
+- **Architecture:** None: it is a crate of its own without dependencies.
+- **Way to L5:** Aeneas on that crate.
+- **Done when:** Official Lean accepts the proofs in CI, and planted bugs in the crate each break one.
+- **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
+
+### import-record
+
+A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-importer/src/record.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/json.rs`
+- **Programs:** `bitmagnet-importer`
+- **Choke points:** `\bitem: Item \{` only in `bitmagnet-importer/src/record.rs`
+- **Ways around it:** none known
+- **Now:** none. 20,000 generated lines are compared with Go in CI. The test has the list of what Rust refuses and Go takes, such as a hint that the worker can't read. What Rust takes and Go doesn't is a whole number where a text belongs.
+- **Evidence:** none that gives a level
+- **Refused:** nothing yet
+- **Missing:** Planted bugs that the comparison has to find.
+- **Architecture:** None: `Record::read` is the only way to an item.
+- **Way to L3:** Ephyra, against the running Go code.
+- **Done when:** A reader that refuses everything is refused, and so is one that takes every hint.
+- **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
 
 ## Web app
 

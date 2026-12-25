@@ -1142,6 +1142,8 @@ test importer.test::TestARolledBackSourceIsCreatedAgain                         
 test importer.test::TestADeadlockIsNoLostGroup                                        ok
 test importer.test::TestAGroupThatMeetsAnActiveJob                                    ok
 test importer.test::TestGeneratedImports                                              ok
+test importer.test::TestLiveImportAnswers                                             ok
+test importer.test::TestLiveImport                                                    skipped
 test importer.test::TestSpockDrive                                                    skipped
 
 test httpserver.test::TestImport                                                      ok
@@ -1275,6 +1277,7 @@ generated file_extension       passed 20000 tests
 generated title_distance       passed 20000 tests
 generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
+generated import_line          passed 20000 tests
 
 [lean]
 
@@ -1369,6 +1372,12 @@ proof bitmagnet_batch_plan.next_chunk_starts_after_the_last_torrent  Classical.c
 proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
+
+proof Bitmagnet.Import.every_text_has_one_cut                    Quot.sound, propext
+proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.the_lines_are_those_of_the_text     Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter  Classical.choice, Quot.sound, propext
 
 proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard        Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing                 Classical.choice, Quot.sound, propext
@@ -1575,6 +1584,10 @@ harness bitmagnet_queue::cleanup::sweep::proofs::a_sweep_got_through_if_and_only
 harness bitmagnet_queue::cleanup::sweep::proofs::an_answer_is_taken_as_it_is_unless_it_contradicts_itself                        2 covers
 harness bitmagnet_queue::cleanup::sweep::proofs::the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other       2 covers
 harness bitmagnet_queue::cleanup::sweep::proofs::the_next_batch_follows_at_once_only_if_this_one_was_full_and_deleted_something  2 covers
+
+harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted  5 covers
+harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less             3 covers
+harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job   4 covers
 
 # In webui-react-client.yml.
 [drive-webui]
