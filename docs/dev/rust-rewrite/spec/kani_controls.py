@@ -361,7 +361,7 @@ CONTROLS = {
     ],
     TIMES: [
         ("a short stop has no time for the work", "a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part",
-         "overflow when subtracting durations", ("(stop / 4).min(RESERVE)", "(stop / 4).max(RESERVE)")),
+         "the work has three quarters", ("(stop / 4).min(RESERVE)", "(stop / 4).max(RESERVE)")),
         ("a short stop leaves too little for its end",
          "a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part", "and no more",
          ("(stop / 4).min(RESERVE)", "(stop / 5).min(RESERVE)")),

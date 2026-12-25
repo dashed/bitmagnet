@@ -25,10 +25,7 @@ fn a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part() {
 
     let limit = limit.min(DAY);
     let rest = times.count + times.last;
-    assert!(
-        times.stop() == limit,
-        "the parts add up to the limit"
-    );
+    assert!(times.stop() == limit, "the parts add up to the limit");
     assert!(rest * 4 <= limit, "the work has three quarters");
     assert!(rest <= FIVE_SECONDS, "or all but five seconds");
     assert!(
