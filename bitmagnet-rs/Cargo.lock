@@ -879,11 +879,12 @@ version = "0.1.0"
 name = "bitmagnet-blocking"
 version = "0.1.0"
 dependencies = [
- "async-trait",
+ "anyhow",
  "bitmagnet-bloom",
  "bitmagnet-model",
- "chrono",
  "ephyra",
+ "futures",
+ "reqwest",
  "serde_json",
  "sqlx",
  "thiserror 2.0.18",
@@ -894,6 +895,7 @@ dependencies = [
 name = "bitmagnet-bloom"
 version = "0.1.0"
 dependencies = [
+ "ephyra",
  "fastrand",
  "serde",
  "serde_json",
@@ -1019,6 +1021,7 @@ dependencies = [
  "bitmagnet-model",
  "bitmagnet-queue",
  "bitmagnet-stage-ledger",
+ "bitmagnet-stage-places",
  "clap",
  "ephyra",
  "futures",
@@ -1232,7 +1235,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bitmagnet-blocking",
- "bitmagnet-bloom",
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-common",
@@ -1454,6 +1456,10 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
 ]
+
+[[package]]
+name = "bitmagnet-stage-places"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-tape"

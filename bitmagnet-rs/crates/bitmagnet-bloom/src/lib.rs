@@ -18,6 +18,10 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 
+mod partial;
+
+pub use partial::{PartLayout, PartialStableBloomFilter};
+
 const FNV1_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1_PRIME: u64 = 0x0000_0100_0000_01b3;
 const RAW_FIXED_BYTES: usize = 3 * size_of::<u64>()
@@ -264,11 +268,7 @@ impl StableBloomFilter {
     /// Test probabilistic membership without mutating the filter.
     #[must_use]
     pub fn test(&self, data: &[u8]) -> bool {
-        let (low, high) = hash_kernel(data);
-        (0..self.geometry.hash_functions()).all(|ordinal| {
-            let index = bloom_index(low, high, ordinal, self.geometry.cell_count());
-            get_cell(&self.cells, self.geometry.bits_per_cell(), index) != 0
-        })
+        test_cells(&*self.cells, self.geometry, data)
     }
 
     /// Evict one adjacent run, then set every membership cell to its maximum.
@@ -277,17 +277,8 @@ impl StableBloomFilter {
         data: &[u8],
         source: &mut S,
     ) -> &mut Self {
-        self.decrement(source);
-        let (low, high) = hash_kernel(data);
-        for ordinal in 0..self.geometry.hash_functions() {
-            let index = bloom_index(low, high, ordinal, self.geometry.cell_count());
-            set_cell(
-                &mut self.cells,
-                self.geometry.bits_per_cell(),
-                index,
-                self.geometry.max_cell_value(),
-            );
-        }
+        let addition = Addition::new(data, self.geometry, source);
+        apply(&mut *self.cells, self.geometry, &addition);
         self
     }
 
@@ -298,43 +289,37 @@ impl StableBloomFilter {
         data: &[u8],
         source: &mut S,
     ) -> bool {
-        let (low, high) = hash_kernel(data);
-        let bits_per_cell = self.geometry.bits_per_cell();
-        let cell_count = self.geometry.cell_count();
-        let mut member = true;
-        for (ordinal, slot) in self.index_buffer.iter_mut().enumerate() {
-            *slot = bloom_index(low, high, ordinal, cell_count);
-            if get_cell(&self.cells, bits_per_cell, *slot) == 0 {
-                member = false;
-            }
-        }
-
-        self.decrement(source);
-        let max = self.geometry.max_cell_value();
-        for &index in self.index_buffer.iter() {
-            set_cell(&mut self.cells, bits_per_cell, index, max);
-        }
+        let addition = Addition::new(data, self.geometry, source);
+        self.index_buffer.copy_from_slice(&addition.set);
+        let member = self.test(data);
+        apply(&mut *self.cells, self.geometry, &addition);
         member
     }
 
     /// Encode the exact raw stream produced by BoomFilters `WriteTo`.
     pub fn write_to<W: Write>(&self, mut writer: W) -> Result<usize, StableBloomCodecError> {
-        write_u64(&mut writer, self.geometry.cell_count())?;
-        write_u64(&mut writer, self.geometry.decrement_cells())?;
-        write_u64(&mut writer, self.geometry.hash_functions())?;
-        writer.write_all(&[self.geometry.max_cell_value()])?;
-        write_u64(&mut writer, self.index_buffer.len())?;
-        for &index in self.index_buffer.iter() {
-            write_u64(&mut writer, index)?;
-        }
-        writer.write_all(&[
-            self.geometry.bits_per_cell(),
-            self.geometry.max_cell_value(),
-        ])?;
-        write_u64(&mut writer, self.geometry.cell_count())?;
-        write_u64(&mut writer, self.cells.len())?;
+        Self::write_header(self.geometry, &self.index_buffer, &mut writer)?;
         writer.write_all(&self.cells)?;
         Ok(self.geometry.encoded_bytes())
+    }
+
+    /// All that comes before the packed cells.
+    fn write_header(
+        geometry: StableBloomGeometry,
+        index_buffer: &[usize],
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        write_u64(writer, geometry.cell_count())?;
+        write_u64(writer, geometry.decrement_cells())?;
+        write_u64(writer, geometry.hash_functions())?;
+        writer.write_all(&[geometry.max_cell_value()])?;
+        write_u64(writer, index_buffer.len())?;
+        for &index in index_buffer {
+            write_u64(writer, index)?;
+        }
+        writer.write_all(&[geometry.bits_per_cell(), geometry.max_cell_value()])?;
+        write_u64(writer, geometry.cell_count())?;
+        write_u64(writer, geometry.packed_bytes())
     }
 
     /// Decode one exact raw BoomFilters stream for `expected` geometry.
@@ -360,49 +345,10 @@ impl StableBloomFilter {
             std::cmp::Ordering::Equal => {}
         }
 
-        let mut cursor = SliceCursor::new(bytes);
-        expect_u64(&mut cursor, "cell_count", expected.cell_count())?;
-        expect_u64(&mut cursor, "decrement_cells", expected.decrement_cells())?;
-        expect_u64(&mut cursor, "hash_functions", expected.hash_functions())?;
-        expect_u8(&mut cursor, "max_cell_value", expected.max_cell_value())?;
-        expect_u64(
-            &mut cursor,
-            "index_buffer_length",
-            expected.hash_functions(),
-        )?;
-
-        let mut index_buffer = Vec::with_capacity(expected.hash_functions());
-        for ordinal in 0..expected.hash_functions() {
-            let raw = cursor.read_u64();
-            let index =
-                usize::try_from(raw).map_err(|_| StableBloomCodecError::CachedIndexOutOfRange {
-                    ordinal,
-                    index: raw,
-                    cell_count: expected.cell_count(),
-                })?;
-            if index >= expected.cell_count() {
-                return Err(StableBloomCodecError::CachedIndexOutOfRange {
-                    ordinal,
-                    index: raw,
-                    cell_count: expected.cell_count(),
-                });
-            }
-            index_buffer.push(index);
-        }
-
-        expect_u8(&mut cursor, "bucket_bits", expected.bits_per_cell())?;
-        expect_u8(&mut cursor, "bucket_max", expected.max_cell_value())?;
-        expect_u64(&mut cursor, "bucket_count", expected.cell_count())?;
-        expect_u64(&mut cursor, "bucket_data_length", expected.packed_bytes())?;
-        let cells = cursor
-            .take(expected.packed_bytes())
-            .to_vec()
-            .into_boxed_slice();
-        debug_assert_eq!(cursor.remaining(), 0);
-
+        let index_buffer = check_header(bytes, expected)?;
         Ok(Self {
             geometry: expected,
-            cells,
+            cells: bytes[header_bytes(expected)..].into(),
             index_buffer: index_buffer.into_boxed_slice(),
         })
     }
@@ -420,22 +366,6 @@ impl StableBloomFilter {
         let limit = u64::try_from(limit).map_err(|_| StableBloomCodecError::ReadLimitOverflow)?;
         reader.take(limit).read_to_end(&mut bytes)?;
         Self::from_bytes(&bytes, expected)
-    }
-
-    fn decrement<S: DecrementStartSource + ?Sized>(&mut self, source: &mut S) {
-        let start = source.next_start(self.geometry.cell_count);
-        assert!(
-            start < self.geometry.cell_count(),
-            "decrement source returned out-of-range cell {start} for {} cells",
-            self.geometry.cell_count()
-        );
-        decrement_adjacent(
-            &mut self.cells,
-            self.geometry.bits_per_cell(),
-            start,
-            self.geometry.decrement_cells(),
-            self.geometry.cell_count(),
-        );
     }
 }
 
@@ -480,10 +410,139 @@ pub fn fnv1_64(bytes: &[u8]) -> u64 {
 /// Go-compatible FNV-1 double-hash indexes for explicit geometry.
 #[must_use]
 pub fn hash_indices(data: &[u8], geometry: StableBloomGeometry) -> Vec<usize> {
+    indices(data, geometry).collect()
+}
+
+fn indices(data: &[u8], geometry: StableBloomGeometry) -> impl Iterator<Item = usize> {
     let (low, high) = hash_kernel(data);
     (0..geometry.hash_functions())
-        .map(|ordinal| bloom_index(low, high, ordinal, geometry.cell_count()))
-        .collect()
+        .map(move |ordinal| bloom_index(low, high, ordinal, geometry.cell_count()))
+}
+
+/// The length of what [`StableBloomFilter::write_to`] puts before the packed cells.
+const fn header_bytes(geometry: StableBloomGeometry) -> usize {
+    geometry.encoded_bytes() - geometry.packed_bytes()
+}
+
+/// Checks that `bytes` begin with the header of a filter of this geometry, and
+/// returns its cached indexes.
+fn check_header(
+    bytes: &[u8],
+    expected: StableBloomGeometry,
+) -> Result<Vec<usize>, StableBloomCodecError> {
+    let mut cursor = SliceCursor::new(bytes);
+    expect_u64(&mut cursor, "cell_count", expected.cell_count())?;
+    expect_u64(&mut cursor, "decrement_cells", expected.decrement_cells())?;
+    expect_u64(&mut cursor, "hash_functions", expected.hash_functions())?;
+    expect_u8(&mut cursor, "max_cell_value", expected.max_cell_value())?;
+    expect_u64(
+        &mut cursor,
+        "index_buffer_length",
+        expected.hash_functions(),
+    )?;
+
+    let mut index_buffer = Vec::with_capacity(expected.hash_functions());
+    for ordinal in 0..expected.hash_functions() {
+        let raw = cursor.read_u64();
+        let index =
+            usize::try_from(raw).map_err(|_| StableBloomCodecError::CachedIndexOutOfRange {
+                ordinal,
+                index: raw,
+                cell_count: expected.cell_count(),
+            })?;
+        if index >= expected.cell_count() {
+            return Err(StableBloomCodecError::CachedIndexOutOfRange {
+                ordinal,
+                index: raw,
+                cell_count: expected.cell_count(),
+            });
+        }
+        index_buffer.push(index);
+    }
+
+    expect_u8(&mut cursor, "bucket_bits", expected.bits_per_cell())?;
+    expect_u8(&mut cursor, "bucket_max", expected.max_cell_value())?;
+    expect_u64(&mut cursor, "bucket_count", expected.cell_count())?;
+    expect_u64(&mut cursor, "bucket_data_length", expected.packed_bytes())?;
+    Ok(index_buffer)
+}
+
+/// What the addition of some data does to a filter: it decrements a run of cells
+/// that is chosen at random, and then sets the cells of the data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Addition {
+    decrement_start: usize,
+    set: Vec<usize>,
+}
+
+impl Addition {
+    /// # Panics
+    ///
+    /// Panics if `source` returns a value outside `0..cell_count`.
+    #[must_use]
+    pub fn new<S: DecrementStartSource + ?Sized>(
+        data: &[u8],
+        geometry: StableBloomGeometry,
+        source: &mut S,
+    ) -> Self {
+        let decrement_start = source.next_start(geometry.cell_count);
+        assert!(
+            decrement_start < geometry.cell_count(),
+            "decrement source returned out-of-range cell {decrement_start} for {} cells",
+            geometry.cell_count()
+        );
+        Self {
+            decrement_start,
+            set: hash_indices(data, geometry),
+        }
+    }
+
+    /// The run of cells that it decrements. It goes on at the first cell after the
+    /// last one.
+    fn decrements(&self, geometry: StableBloomGeometry) -> impl Iterator<Item = usize> {
+        let start = self.decrement_start;
+        (0..geometry.decrement_cells())
+            .map(move |offset| cell_of_run(start, offset, geometry.cell_count()))
+    }
+
+    /// Every cell that it reads or writes.
+    fn cells(&self, geometry: StableBloomGeometry) -> impl Iterator<Item = usize> + '_ {
+        self.decrements(geometry).chain(self.set.iter().copied())
+    }
+}
+
+/// The bytes of the packed cells, wherever they are.
+trait Bytes {
+    fn byte(&self, index: usize) -> u8;
+    fn set_byte(&mut self, index: usize, value: u8);
+}
+
+impl Bytes for [u8] {
+    fn byte(&self, index: usize) -> u8 {
+        self[index]
+    }
+
+    fn set_byte(&mut self, index: usize, value: u8) {
+        self[index] = value;
+    }
+}
+
+fn test_cells(cells: &(impl Bytes + ?Sized), geometry: StableBloomGeometry, data: &[u8]) -> bool {
+    indices(data, geometry).all(|index| get_cell(cells, geometry.bits_per_cell(), index) != 0)
+}
+
+fn apply(cells: &mut (impl Bytes + ?Sized), geometry: StableBloomGeometry, addition: &Addition) {
+    let bits_per_cell = geometry.bits_per_cell();
+    decrement_adjacent(
+        cells,
+        bits_per_cell,
+        addition.decrement_start,
+        geometry.decrement_cells(),
+        geometry.cell_count(),
+    );
+    for &index in &addition.set {
+        set_cell(cells, bits_per_cell, index, geometry.max_cell_value());
+    }
 }
 
 fn hash_kernel(data: &[u8]) -> (u64, u64) {
@@ -495,11 +554,11 @@ fn bloom_index(low: u64, high: u64, ordinal: usize, cell_count: usize) -> usize 
     (low.wrapping_add(high.wrapping_mul(ordinal as u64)) % cell_count as u64) as usize
 }
 
-fn get_cell(cells: &[u8], bits_per_cell: u8, index: usize) -> u8 {
+fn get_cell(cells: &(impl Bytes + ?Sized), bits_per_cell: u8, index: usize) -> u8 {
     get_bits(cells, index * usize::from(bits_per_cell), bits_per_cell)
 }
 
-fn set_cell(cells: &mut [u8], bits_per_cell: u8, index: usize, value: u8) {
+fn set_cell(cells: &mut (impl Bytes + ?Sized), bits_per_cell: u8, index: usize, value: u8) {
     set_bits(
         cells,
         index * usize::from(bits_per_cell),
@@ -508,7 +567,7 @@ fn set_cell(cells: &mut [u8], bits_per_cell: u8, index: usize, value: u8) {
     );
 }
 
-fn get_bits(data: &[u8], mut offset: usize, mut length: u8) -> u8 {
+fn get_bits(data: &(impl Bytes + ?Sized), mut offset: usize, mut length: u8) -> u8 {
     let mut value = 0_u8;
     let mut output_shift = 0_u8;
     while length != 0 {
@@ -520,7 +579,7 @@ fn get_bits(data: &[u8], mut offset: usize, mut length: u8) -> u8 {
         } else {
             (1_u8 << take) - 1
         };
-        value |= ((data[byte_index] >> byte_offset) & mask) << output_shift;
+        value |= ((data.byte(byte_index) >> byte_offset) & mask) << output_shift;
         offset += usize::from(take);
         output_shift += take;
         length -= take;
@@ -528,7 +587,7 @@ fn get_bits(data: &[u8], mut offset: usize, mut length: u8) -> u8 {
     value
 }
 
-fn set_bits(data: &mut [u8], mut offset: usize, mut length: u8, mut value: u8) {
+fn set_bits(data: &mut (impl Bytes + ?Sized), mut offset: usize, mut length: u8, mut value: u8) {
     while length != 0 {
         let byte_index = offset / 8;
         let byte_offset = (offset % 8) as u8;
@@ -539,15 +598,17 @@ fn set_bits(data: &mut [u8], mut offset: usize, mut length: u8, mut value: u8) {
             (1_u8 << take) - 1
         };
         let mask = low_mask << byte_offset;
-        data[byte_index] = (data[byte_index] & !mask) | ((value & low_mask) << byte_offset);
+        let byte = (data.byte(byte_index) & !mask) | ((value & low_mask) << byte_offset);
+        data.set_byte(byte_index, byte);
         offset += usize::from(take);
         value = if take == 8 { 0 } else { value >> take };
         length -= take;
     }
 }
 
+/// Takes one from each of the `count` cells from `start` on, unless it is zero.
 fn decrement_adjacent(
-    cells: &mut [u8],
+    cells: &mut (impl Bytes + ?Sized),
     bits_per_cell: u8,
     start: usize,
     count: usize,
@@ -564,17 +625,21 @@ fn decrement_adjacent(
     )]
     #[cfg_attr(kani, kani::loop_modifies(proofs::all_that_changes()))]
     for offset in 0..count {
-        let ahead = start + offset;
-        // The cell after the last one is the first.
-        let index = if ahead < cell_count {
-            ahead
-        } else {
-            ahead - cell_count
-        };
+        let index = cell_of_run(start, offset, cell_count);
         let value = get_cell(cells, bits_per_cell, index);
         if value != 0 {
             set_cell(cells, bits_per_cell, index, value - 1);
         }
+    }
+}
+
+const fn cell_of_run(start: usize, offset: usize, cell_count: usize) -> usize {
+    let ahead = start + offset;
+    // The cell after the last one is the first.
+    if ahead < cell_count {
+        ahead
+    } else {
+        ahead - cell_count
     }
 }
 
@@ -642,10 +707,6 @@ impl<'a> SliceCursor<'a> {
         let bytes = &self.bytes[self.position..end];
         self.position = end;
         bytes
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.position
     }
 }
 
@@ -778,34 +839,38 @@ mod tests {
     fn arbitrary_bucket_widths_pack_across_byte_boundaries() {
         let mut bytes = [0_u8; 3];
         for (index, value) in [1, 6, 3, 7, 4].into_iter().enumerate() {
-            set_cell(&mut bytes, 3, index, value);
+            set_cell(&mut bytes[..], 3, index, value);
         }
         assert_eq!(
             (0..5)
-                .map(|index| get_cell(&bytes, 3, index))
+                .map(|index| get_cell(&bytes[..], 3, index))
                 .collect::<Vec<_>>(),
             [1, 6, 3, 7, 4]
         );
-        assert_eq!(get_bits(&bytes, 15, 3), 0);
+        assert_eq!(get_bits(&bytes[..], 15, 3), 0);
 
         let mut full_byte = [0_u8; 1];
-        set_cell(&mut full_byte, 8, 0, u8::MAX);
-        assert_eq!(get_cell(&full_byte, 8, 0), u8::MAX);
+        set_cell(&mut full_byte[..], 8, 0, u8::MAX);
+        assert_eq!(get_cell(&full_byte[..], 8, 0), u8::MAX);
     }
 
     #[test]
     fn deterministic_decrement_wraps_and_clamps() {
         let mut bytes = [0_u8; 2];
         for index in [0, 1, 6, 7] {
-            set_cell(&mut bytes, 2, index, 1);
+            set_cell(&mut bytes[..], 2, index, 1);
         }
-        set_cell(&mut bytes, 2, 2, 2);
+        set_cell(&mut bytes[..], 2, 2, 2);
 
-        decrement_adjacent(&mut bytes, 2, 6, 4, 8);
+        let decrement = Addition {
+            decrement_start: 6,
+            set: Vec::new(),
+        };
+        apply(&mut bytes[..], geometry(8, 2, 1, 4), &decrement);
 
         assert_eq!(
             (0..8)
-                .map(|index| get_cell(&bytes, 2, index))
+                .map(|index| get_cell(&bytes[..], 2, index))
                 .collect::<Vec<_>>(),
             [0, 0, 2, 0, 0, 0, 0, 0]
         );
@@ -818,16 +883,36 @@ mod tests {
         let indices = hash_indices(data, geometry);
         let mut filter = StableBloomFilter::new(geometry);
         for &index in &indices {
-            set_cell(&mut filter.cells, 2, index, 1);
+            set_cell(&mut *filter.cells, 2, index, 1);
         }
         let mut starts = ScriptedStarts::new([indices[0], 0]);
 
         assert!(filter.test_and_add(data, &mut starts));
         assert!(indices
             .iter()
-            .all(|&index| get_cell(&filter.cells, 2, index) == 3));
+            .all(|&index| get_cell(&*filter.cells, 2, index) == 3));
         filter.add(data, &mut starts);
         assert!(filter.test(data));
+    }
+
+    /// A filter with a fixed size has to forget. Three later additions are enough, if
+    /// each lowers the same one of the cells of a hash. Go's does it too: see
+    /// `internal/bloom/stable_test.go`.
+    #[test]
+    fn known_limit_a_hash_that_was_added_is_forgotten() {
+        let geometry = geometry(100_000_000, 2, 5, 49);
+        let hash = [0xa1; 20];
+        let one_of_its_cells = hash_indices(&hash, geometry)[0];
+        let mut filter = StableBloomFilter::new(geometry);
+        filter.add(&hash, &mut ScriptedStarts::new([0]));
+
+        let first = one_of_its_cells.checked_sub(48).unwrap();
+        for (other, start) in [(1, first), (2, one_of_its_cells)] {
+            filter.add(&[other; 20], &mut ScriptedStarts::new([start]));
+            assert!(filter.test(&hash));
+        }
+        filter.add(&[3; 20], &mut ScriptedStarts::new([one_of_its_cells - 7]));
+        assert!(!filter.test(&hash));
     }
 
     #[test]

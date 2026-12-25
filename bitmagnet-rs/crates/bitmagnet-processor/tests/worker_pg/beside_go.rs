@@ -144,7 +144,6 @@ async fn drive() {
             tokio::runtime::Handle::current(),
         )
         .expect("compile embedded classifier"),
-        Arc::new(PersistentBlockingManager::new(pool.clone())),
         ProcessTorrentWorkerConfig {
             organic_max_priority: Some(setting(MAX_PRIORITY)),
             sole: setting(SOLE),
