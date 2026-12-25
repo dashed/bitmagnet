@@ -107,6 +107,27 @@ func intptr(value int) *int           { return &value }
 func stringptr(value string) *string  { return &value }
 func bytesptr(value string) *dhtBytes { result := dhtBytes(value); return &result }
 
+// dhtLists is a response with lists of different entries: each has its number in its ID, address and port.
+func dhtLists(transactionID string, nodes, samples int) dht.Msg {
+	response := dht.Return{ID: dhtID(0x1a), Bep51Return: dht.Bep51Return{
+		Interval: i64ptr(300), Num: i64ptr(int64(samples)), Samples: &dht.CompactInfohashes{},
+	}}
+	for number := range nodes {
+		id, last, port := dhtID(0x80), byte(number), 0x1000+number
+		id[19] = last
+		response.Nodes = append(response.Nodes, dht.NodeInfo{ID: id, Addr: dht.NodeAddr{IP: net.IP{192, 0, 2, last}, Port: port}})
+		ipv6 := net.ParseIP("2001:db8::")
+		ipv6[15] = last
+		response.Nodes6 = append(response.Nodes6, dht.NodeInfo{ID: id, Addr: dht.NodeAddr{IP: ipv6, Port: port}})
+	}
+	for number := range samples {
+		id := dhtID(0x90)
+		id[0] = byte(number)
+		*response.Samples = append(*response.Samples, id)
+	}
+	return dht.Msg{T: transactionID, Y: dht.YResponse, R: &response}
+}
+
 func dhtKRPCScenarios() []struct {
 	id  string
 	msg dht.Msg
@@ -175,6 +196,10 @@ func dhtKRPCScenarios() []struct {
 			T: "meta", Y: dht.YResponse, R: &dht.Return{ID: dhtID(0x19)},
 			IP: dht.NodeAddr{IP: net.ParseIP("203.0.113.9").To4(), Port: 6881}, ReadOnly: true, ClientID: "\x00BM\xff",
 		}},
+		{"response_lists_of_9", dhtLists("l9", 9, 9)},
+		{"response_lists_of_20", dhtLists("l20", 20, 20)},
+		// What a responder sends at most: 40 nodes, or 20 IDs with 20 nodes.
+		{"response_lists_of_40", dhtLists("l40", 40, 0)},
 	}
 }
 

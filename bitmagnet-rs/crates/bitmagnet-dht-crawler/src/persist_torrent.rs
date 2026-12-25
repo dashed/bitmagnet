@@ -19,9 +19,11 @@ use bitmagnet_model::{
 use bitmagnet_queue::{
     process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
 };
+use bitmagnet_save_plan::{is_a_name_of, Batch, Found, Verdict};
 use bitmagnet_triage::keeps_file_list;
 
 use crate::batch_write::Saved;
+use crate::chunks::chunks;
 use crate::DhtPersistTorrentRequest;
 
 /// The largest number of files with which a torrent keeps its list, as in Go.
@@ -78,7 +80,7 @@ impl DhtTorrentPlanner {
     pub(crate) fn v2_lookup_keys(&self, requests: &[DhtPersistTorrentRequest]) -> Vec<[u8; 32]> {
         requests
             .iter()
-            .filter(|request| request_carries_primary_identity(request))
+            .filter(|request| is_its_metadata(request))
             .filter_map(|request| request.meta_info.info_hash_v2())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -333,27 +335,23 @@ fn plan_with(
 ) -> DhtTorrentPersistPlan {
     let mut plan = DhtTorrentPersistPlan::default();
     plan.counts.input = u64::try_from(requests.len()).expect("usize fits in u64");
-    let mut batch_v2 = BTreeMap::<[u8; 32], Id20>::new();
-    let mut primary_seen = BTreeSet::<Id20>::new();
+    let mut batch = Batch::empty();
     let mut hashes_to_classify = Vec::with_capacity(DHT_TORRENT_CLASSIFIER_BATCH_LIMIT);
 
     for (input_index, request) in requests.iter().enumerate() {
         let primary = request.info_hash;
-        let identity_valid = request_carries_primary_identity(request);
-        if identity_valid {
-            if let Some(v2) = request.meta_info.info_hash_v2() {
-                if is_v2_cross_primary_duplicate(primary, v2, existing_v2, &batch_v2) {
-                    plan.counts.v2_dropped += 1;
-                    continue;
-                }
-                batch_v2.insert(v2, primary);
+        let is_its_metadata = match batch.find(&found(request, existing_v2)) {
+            Verdict::HasAnotherName => {
+                plan.counts.v2_dropped += 1;
+                continue;
             }
-        }
-
-        if !primary_seen.insert(primary) {
-            plan.counts.primary_dropped += 1;
-            continue;
-        }
+            Verdict::Again => {
+                plan.counts.primary_dropped += 1;
+                continue;
+            }
+            Verdict::WrongMetadata => false,
+            Verdict::Save => true,
+        };
 
         plan.scrape_candidates.push(DhtInfoHashTriageRequest {
             info_hash: primary,
@@ -361,7 +359,7 @@ fn plan_with(
         });
 
         let input_index = u64::try_from(input_index).expect("usize fits in u64");
-        if !identity_valid {
+        if !is_its_metadata {
             plan.projection_failures.push(DhtTorrentProjectionFailure {
                 input_index,
                 info_hash: primary,
@@ -422,34 +420,30 @@ fn plan_with(
     plan
 }
 
-fn request_carries_primary_identity(request: &DhtPersistTorrentRequest) -> bool {
-    let primary = request.info_hash;
-    request
-        .meta_info
-        .info_hash_v1()
-        .is_some_and(|hash| hash == *primary.as_bytes())
-        || request
-            .meta_info
-            .info_hash_v2()
-            .is_some_and(|hash| &hash[..20] == primary.as_bytes())
+/// What the decision about a request needs to know of it.
+fn found(request: &DhtPersistTorrentRequest, existing_v2: &DhtResolvedExistingV2) -> Found {
+    let v2 = request.meta_info.info_hash_v2();
+    let stored = v2.and_then(|v2| existing_v2.get(&v2));
+    Found {
+        name: *request.info_hash.as_bytes(),
+        v1: request.meta_info.info_hash_v1(),
+        v2,
+        stored: stored.map(|stored| *stored.as_bytes()),
+    }
 }
 
-fn is_v2_cross_primary_duplicate(
-    primary: Id20,
-    v2: [u8; 32],
-    existing_v2: &DhtResolvedExistingV2,
-    batch_v2: &BTreeMap<[u8; 32], Id20>,
-) -> bool {
-    existing_v2
-        .get(&v2)
-        .is_some_and(|stored| *stored != primary)
-        || batch_v2.get(&v2).is_some_and(|stored| *stored != primary)
+fn is_its_metadata(request: &DhtPersistTorrentRequest) -> bool {
+    let parsed = &request.meta_info;
+    is_a_name_of(
+        request.info_hash.as_bytes(),
+        &parsed.info_hash_v1(),
+        &parsed.info_hash_v2(),
+    )
 }
 
 fn classifier_groups(hashes: &[Id20]) -> Vec<Vec<Id20>> {
-    hashes
-        .chunks(DHT_TORRENT_CLASSIFIER_BATCH_LIMIT)
-        .map(<[Id20]>::to_vec)
+    chunks(hashes, DHT_TORRENT_CLASSIFIER_BATCH_LIMIT)
+        .map(|(_, group)| group.to_vec())
         .collect()
 }
 
@@ -473,10 +467,6 @@ fn project_request(
         Id20::from_slice(&hash).expect("ParsedInfo v1 identity is statically twenty bytes")
     });
     let v2 = parsed.info_hash_v2();
-    if v1 != Some(primary) && v2.map(|hash| &hash[..20] == primary.as_bytes()) != Some(true) {
-        return Err(DhtTorrentProjectionError::IdentityMismatch);
-    }
-
     let info = parsed.info();
     let name = std::str::from_utf8(info.best_name())
         .map_err(|_| DhtTorrentProjectionError::InvalidNameUtf8)?
@@ -1187,21 +1177,22 @@ mod tests {
                     )
                 })
                 .collect();
-            let mut batch = BTreeMap::new();
+            let mut batch = Batch::empty();
             let mut kept = Vec::new();
             let mut dropped = 0_u64;
             for item in case["items"].as_array().unwrap() {
                 let primary = id(text(item, "primaryInfoHash"));
                 let v2 = text(item, "infoHashV2");
-                if v2.is_empty() {
-                    kept.push(primary);
-                    continue;
-                }
-                let v2 = full_hash(v2);
-                if is_v2_cross_primary_duplicate(primary, v2, &existing, &batch) {
+                let v2 = (!v2.is_empty()).then(|| full_hash(v2));
+                let verdict = batch.find(&Found {
+                    name: *primary.as_bytes(),
+                    v1: Some(*primary.as_bytes()),
+                    v2,
+                    stored: v2.and_then(|v2| existing.get(&v2)).map(|it| *it.as_bytes()),
+                });
+                if verdict == Verdict::HasAnotherName {
                     dropped += 1;
                 } else {
-                    batch.insert(v2, primary);
                     kept.push(primary);
                 }
             }
