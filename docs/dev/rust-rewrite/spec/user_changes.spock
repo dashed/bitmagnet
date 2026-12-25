@@ -423,7 +423,8 @@ impl State {
         }
     }
 
-    // Something else goes wrong, for example the search for films.
+    // Something else goes wrong: the search for films, or the one connection that it reads with. It
+    // still has the one with its claim, and says there that the job failed.
     action fail(self) -> State {
         require let Working { found, read, changed } = self.worker;
         require found && self.kills < KILLS;
@@ -454,7 +455,7 @@ impl State {
         }
     }
 
-    // It is killed, or loses the database.
+    // It is killed, or loses all its connections.
     action lose_the_worker(self) -> State {
         require self.worker != Idle && self.kills < KILLS;
         Self {

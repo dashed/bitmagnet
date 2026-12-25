@@ -1100,8 +1100,10 @@ nobody deleted.
 `drive-changes.sh` has the changes of `bitmagnet-graphql`, as they are, take the steps that `spock test`
 picks, beside the real sole worker on PostgreSQL. Each request and the worker reach PostgreSQL through a
 gate, which holds a request before its first statement, and the worker after it has read the torrent and
-before it ends its job. A request that fails does so in a trigger, or loses its connection. The search
-for films is a stand-in, and so is the importer. The crawler isn't there.
+before it ends its job. A request that fails does so in a trigger, or loses its connection. A job fails
+because the search for films does, or because the connection breaks that the worker reads with. If all
+of them break, the worker can't say so, and the job is there for the next one. The search for films is a
+stand-in, and so is the importer. The crawler isn't there.
 
 | Test | The model | Must |
 | --- | --- | --- |

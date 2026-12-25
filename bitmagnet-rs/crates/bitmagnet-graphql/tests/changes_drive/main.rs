@@ -7,7 +7,8 @@
 //! Each request and the worker have a [`Gate`] of their own in front of PostgreSQL. It holds a
 //! request before its first statement, and the worker before it reads the hints (it has read the
 //! torrents by then) and before it settles. A request that fails does so in a trigger, or loses
-//! its connection. A job fails because the search for films does.
+//! its connection. A job fails because the search for films does, or because the worker loses the one
+//! connection that it reads with. If it loses all of them, it can't say that the job failed.
 //!
 //! What the state says is read from the database, from the gates and from the answers. The driver
 //! remembers what the worker has read, whether its write wrote anything, and which torrent a user
@@ -127,6 +128,10 @@ struct Happened {
     met_a_delayed_job: bool,
     /// The worker put a torrent back that had changed.
     put_back: bool,
+    /// A job failed because one connection of the worker broke.
+    lost_a_connection: bool,
+    /// A job failed because the search for films did.
+    found_no_film: bool,
 }
 
 impl Happened {
@@ -146,7 +151,9 @@ impl Happened {
                 && self.a_purge_waited
                 && self.an_import_was_deleted
                 && self.met_a_delayed_job
-                && self.put_back,
+                && self.put_back
+                && self.lost_a_connection
+                && self.found_no_film,
             "something did not come up: {self:?}"
         );
         Ok(())
@@ -518,6 +525,8 @@ struct World {
     imports: u32,
     repeats: u32,
     kills: u32,
+    /// How many steps this run had.
+    steps: u32,
     happened: Happened,
 }
 
@@ -620,6 +629,7 @@ impl World {
             imports: 0,
             repeats: 0,
             kills: 0,
+            steps: 0,
             happened: Happened::default(),
         })
     }
@@ -741,9 +751,10 @@ impl World {
             return Ok(false);
         };
         let took = client.go_on(&pool).await?;
-        if !took {
-            eprintln!("{change:?} waits for a worker");
-        }
+        ensure!(
+            took || change == Change::Purge,
+            "only a purge may have to wait for a worker, and here it is {change:?}"
+        );
         let answer = match client.phase {
             Phase::Over(_, answer) => Some(answer),
             _ => None,
@@ -878,19 +889,30 @@ impl World {
         Ok(true)
     }
 
-    /// The search for films fails, and so does the job.
+    /// The job fails, for one of two reasons. The search for films is down. Or the connection breaks
+    /// that the worker reads the torrent with, and the one with its claim is still there.
     async fn fail(&mut self) -> Result<bool> {
         let found = self.job.as_ref().is_some_and(|job| job.found);
         if !found || self.kills == KILLS || self.gate.held() != Some(READS_THE_HINTS) {
             return Ok(false);
         }
-        self.films.down.store(true, Ordering::SeqCst);
-        self.gate.pass();
+        let loses_a_connection = self.steps % 2 == 0;
+        if loses_a_connection {
+            self.gate.drop_held();
+        } else {
+            self.films.down.store(true, Ordering::SeqCst);
+            self.gate.pass();
+        }
         self.run_to_a_stop().await?;
         self.films.down.store(false, Ordering::SeqCst);
-        ensure!(self.gate.held().is_none(), "the worker did without a film");
+        ensure!(
+            self.gate.held().is_none(),
+            "the worker went on without a film, or without what it could not read"
+        );
         self.has_failed().await?;
         self.kills += 1;
+        self.happened.lost_a_connection |= loses_a_connection;
+        self.happened.found_no_film |= !loses_a_connection;
         Ok(true)
     }
 
@@ -1001,7 +1023,7 @@ impl Drive for World {
             .await?;
         self.run += 1;
         self.blocked = false;
-        (self.imports, self.repeats, self.kills) = (0, 0, 0);
+        (self.imports, self.repeats, self.kills, self.steps) = (0, 0, 0, 0);
         self.add_the_torrent().await?;
         let store = QueueStore::new(self.pool.clone());
         store.insert_job_idempotent(&self.job()?).await?;
@@ -1009,6 +1031,7 @@ impl Drive for World {
     }
 
     async fn step(&mut self, action: &str, args: &Value) -> Result<&'static str> {
+        self.steps += 1;
         let (hash, saw) = (self.info_hash()?, self.imports);
         let took = match action {
             "send" => {

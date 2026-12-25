@@ -4,16 +4,18 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-/// How often the gate let a statement go that it held, and how often it cut all connections.
+/// How often the gate let a statement go that it held, how often it closed the connection of one, and
+/// how often it cut all connections.
 #[derive(Debug, Clone, Copy, Default)]
 struct Orders {
     passes: u64,
+    drops: u64,
     cuts: u64,
 }
 
@@ -59,6 +61,12 @@ impl Gate {
     pub(crate) fn pass(&self) {
         *self.held.lock().expect("held") = None;
         self.orders.send_modify(|orders| orders.passes += 1);
+    }
+
+    /// Closes the connection with the statement that is held. The others stay.
+    pub(crate) fn drop_held(&self) {
+        *self.held.lock().expect("held") = None;
+        self.orders.send_modify(|orders| orders.drops += 1);
     }
 
     /// Closes all connections. A new one can come at once. What the program sends over an old one
@@ -126,9 +134,12 @@ impl Gate {
             return Ok(());
         };
         let mut orders = self.orders.subscribe();
-        let passes = orders.borrow().passes;
+        let before = *orders.borrow();
         *self.held.lock().expect("held") = Some(text);
-        orders.wait_for(|orders| orders.passes > passes).await?;
+        let now = *orders
+            .wait_for(|now| now.passes > before.passes || now.drops > before.drops)
+            .await?;
+        ensure!(now.drops == before.drops, "this connection is to be closed");
         Ok(())
     }
 }
