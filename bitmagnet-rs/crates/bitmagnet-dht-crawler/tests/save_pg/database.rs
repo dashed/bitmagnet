@@ -177,7 +177,9 @@ impl Database {
                WHERE stage = TG_TABLE_NAME AND current_setting('application_name') LIKE program; \
                IF NOT FOUND THEN \
                  SELECT '53100' INTO error FROM public.test_stuck \
-                 WHERE current_setting('application_name') LIKE program; \
+                 WHERE current_setting('application_name') LIKE program \
+                 AND NOT EXISTS (SELECT FROM public.test_faults AS fault \
+                   WHERE current_setting('application_name') LIKE fault.program); \
                END IF; \
                IF error IS NOT NULL THEN \
                  RAISE EXCEPTION 'test: this statement fails' USING ERRCODE = error; \
@@ -231,7 +233,8 @@ impl Database {
             .expect("set a fault");
     }
 
-    /// Whether PostgreSQL can save nothing for the program, as when its disk is full.
+    /// Whether PostgreSQL can save nothing for the program, as when its disk is full. If there is a fault
+    /// too, that one comes first.
     pub(super) async fn set_stuck(&self, program: &str, is_stuck: bool) {
         let sql = if is_stuck {
             "INSERT INTO test_stuck VALUES ($1)"

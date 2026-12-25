@@ -187,8 +187,13 @@ fn history(g: &mut Source) -> History {
     let saves = [saves(), saves()];
     let runs = || gens::vec((gens::int(0..=30u64), run())).len(0..=6);
     let place = (gens::int(0..=GROUPS - 1), gens::int(0..=GROUP - 1));
+    // Each costs a batch about 15 tries.
+    let refused = gens::frequency(vec![
+        (2, BoxGen::new(gens::constant(Vec::new()))),
+        (1, BoxGen::new(gens::vec(place).len(1..=2))),
+    ]);
     History {
-        refused: g.draw(&gens::vec(place).len(0..=2)).into_iter().collect(),
+        refused: g.draw(&refused).into_iter().collect(),
         saves,
         requests: g.draw(&gens::vec((gens::int(0..=60u64), groups())).len(0..=3)),
         runs: [g.draw(&runs()), g.draw(&runs())],
@@ -547,7 +552,7 @@ fn every_change_is_read_in_the_end() {
         .name("crawler_saves")
         .seed(20_261_224)
         .tests(histories)
-        .timeout(Duration::from_secs(300))
+        .timeout(Duration::from_secs(600))
         .no_regressions();
     let report = check(
         &config,

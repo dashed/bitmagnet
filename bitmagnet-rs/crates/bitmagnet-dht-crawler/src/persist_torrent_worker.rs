@@ -977,13 +977,13 @@ mod tests {
     async fn one_batch_makes_no_difference_to_the_next() {
         let requests: Vec<_> = (1..=5).map(v1_request).collect();
         let hashes: Vec<_> = requests.iter().map(|request| request.info_hash).collect();
-        let writes = || [Fails("no"), Gives(()), Unheard, Gives(())];
+        let writes = || [Fails("no"), Gives(()), Unheard, Unheard, Unheard, Gives(())];
 
         let database = Database::new([], writes());
         let end = run(&database, requests.clone(), 1, Some(10)).await;
         assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
-        let each_alone: Vec<_> = hashes.iter().map(|hash| vec![*hash]).collect();
-        assert_eq!(database.written(), each_alone);
+        let tries = [0, 1, 2, 2, 2, 3, 4].map(|n| vec![hashes[n]]);
+        assert_eq!(database.written(), tries);
         assert!(database.looked_up().is_empty(), "they have no v2 hash");
         assert_eq!(end.scrapes, [hashes[1], hashes[3], hashes[4]]);
         let expected = DhtPersistTorrentWorkerStats {
