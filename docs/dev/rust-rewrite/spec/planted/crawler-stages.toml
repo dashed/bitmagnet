@@ -369,7 +369,7 @@ file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
 edits = [
   { old = "            self.maintenance_stop.send_replace(true);\n", new = """
             self.maintenance_stop.send_replace(true);
-            self.stages_stop.send_replace(true);
+            self.deadline.end();
 """ },
 ]
 caught_by = [
@@ -384,6 +384,26 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "pipeline_supervisor::tests::a_stop_from_inside_ends_when_the_time_is_up", message = "the stop ends: Elapsed(())" },
+]
+
+[[bugs]]
+name = "the stages wait for an end of their own, which never comes"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "(self.deadline.time_left(), self.started.clone())", new = "(Box::leak(Box::new(Deadline::new())).time_left(), self.started.clone())" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::a_stop_from_inside_ends_when_the_time_is_up", message = "the stop ends: Elapsed(())" },
+]
+
+[[bugs]]
+name = "a stage that begins after the end does not hear of it"
+file = "crates/bitmagnet-dht-crawler/src/time_left.rs"
+edits = [
+  { old = "is_over.wait_for(|is_over| *is_over).await", new = "is_over.changed().await" },
+]
+caught_by = [
+  { program = "crawler", test = "time_left::tests::the_time_of_every_stage_ends_at_once_and_only_once", message = "left: None right: Some(())" },
 ]
 
 [[bugs]]

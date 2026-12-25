@@ -379,22 +379,23 @@ needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#38](https:
 id = "crawler-stop"
 part = "DHT crawler"
 promise = "A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off"
-owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/time_left.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock", "docs/dev/rust-rewrite/spec/stage_ledger.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 2, 3]
-state = "The clock starts in one place for all three triggers. It is the clock of the program, which also hears the second signal. A stage on the module ends in one place, and the books refuse a hash or a batch after that, whatever its loop does."
+levels = [1, 2, 3, 4]
+state = "The clock starts in one place for all three triggers. It is the clock of the program, which also hears the second signal. All six stages have one deadline together. A stage ends in one place, and the books refuse a hash or a batch after that, whatever its loop does."
 evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*", "inductive stage_ledger::*", "driver stage_ledger::*"]
-bypasses = "A stage takes any future for its stop, also one that never ends."
-bounds = "One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches."
-missing = "For level 4, a value for the stop that only the supervisor's clock makes. For level 5, the proof about what a stage does next."
-change = "All stages use the module, so none can miss the stop. What is left is that value, and that the ledger decides what the loop of a stage does next, `Ledger::next`."
+by_construction = "The crawler runs only with the stop of its program, and only that stop makes the clock. A stage runs only with a `TimeLeft`, which a program gets from nothing but a `Deadline`, and the supervisor has the only one. If the deadline is dropped, the time of all stages is up as well. So a stage without an end, or with one of its own, does not compile, or Semguard refuses it. Tests may end a stage with any future, and a test makes sure that no program turns that on."
+bounds = "That the stage hears its end, and that a task ends when it is dropped, is up to Tokio, and only driven. One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches."
+missing = "For level 5, the proof about what a stage does next."
+change = "None in how a stop begins and ends. The ledger decides what the loop of a stage does next, `Ledger::next`, and the proof is about that."
 technique = "Types, as in crawler-stages. Aeneas and Lean for `Ledger::next`. Kani for how the time of a stop is shared out, see [#205](https://github.com/dashed/bitmagnet/pull/205). That a task ends when it is dropped, and that the clock is heard, is up to Tokio and stays at level 3."
 accept = "A stage can't be started without the stop and its clock. A theorem for every history: once a stage is closed nothing starts, and its loop ends when nobody can send any more and each batch at work has ended or was dropped. A proof for every limit that the parts of a stop add up to it."
 priority = "P1"
 needs = ["crawler-stages", "crawler-order"]
 target = 5
 [guarantee.only_in]
+'\bDeadline::new\(' = ["bitmagnet-dht-crawler/src/pipeline_supervisor.rs"]
 # A sender that keeps its place in a queue holds up a stage that ends. No input of a stage gives one out: these
 # are the routes of the maintenance, and the way back to it.
 'OwnedPermit|mpsc::Permit' = ["bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/dht_discovery.rs"]

@@ -1,0 +1,6 @@
+% Only the supervisor of the crawler decides when the time of its stages is up.
+%
+% A stage doesn't run without the end that a `Deadline` gives out. If another place made one, a stage could wait for an
+% end that never comes, and the crawler would never stop.
+door("bitmagnet_dht_crawler::time_left::Deadline", "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

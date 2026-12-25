@@ -1356,10 +1356,16 @@ So after a stop the pipeline waits only for the database. This is not what Go
 does: it cancels everything at once. `crawler_stages.spock` has the rules, and
 drives the real stages.
 
-**A stop has a limit.** `run` gets the clock as an argument, and starts it itself
-when the stop begins, whether it was told to stop, or the network, the maintenance
-or a stage has ended. So a crawler without a network does not stay there for good
+**A stop has a limit.** `run` gets the program's `Stop`, and asks for it itself
+if the network, the maintenance or a stage has ended. So the same clock runs whatever
+ends the crawler, and a crawler without a network does not stay there for good
 if the database is silent too.
+
+**No stage runs without that limit.** It takes a `TimeLeft`, only a `Deadline` makes
+one, and the supervisor has the only deadline (`time_left.rs`). If the deadline is
+dropped, the time is up as well. Tests may end a stage with any future, behind the
+feature `test-support`, and a test looks into every `Cargo.toml` that no program
+turns it on.
 
 **When the time is up**, the supervisor tells every stage to drop what it has, and
 to count it. A batch that the database is writing counts as abandoned: it may be
