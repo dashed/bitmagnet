@@ -494,6 +494,12 @@ impl State {
         let place = if ForgetsWhatItDid in FLAWS { Works } else { self.place[b] };
         let handed_on = place == HandsOn;
         let keeps = handed_on && KeepsItsPlace in FLAWS;
+        let free = self.free + if keeps { 0 } else { 1 };
+        // Of all that changes here, only this is about the loop.
+        let then = Self {
+            ..self,
+            free: free,
+        }.decides();
         let is_worked = !is_unsure
         && how in {LeftForFirst, LeftForLast, LeftForNoSuchReason, WentOn};
         Self {
@@ -503,7 +509,8 @@ impl State {
             waits: self.waits.update(b, 0),
             acts: self.acts.update(b, false),
             place: self.place.update(b, Works),
-            free: self.free + if keeps { 0 } else { 1 },
+            free: free,
+            says: then.says,
             working: self.working - if place == Works { 1 } else { 0 },
             held_back: self.held_back - if place == HeldBack { 1 } else { 0 },
             handing_on: self.handing_on - if handed_on { 1 } else { 0 },
@@ -527,7 +534,7 @@ impl State {
             dropped:
                 self.dropped + if !is_unsure && how == Dropped && !is_lost { items } else { 0 },
             failed: self.failed + if how == Panicked { items } else { 0 },
-        }.decides()
+        }
     }
 
     // Nothing goes to work any more. The batch that fills up is dropped.
