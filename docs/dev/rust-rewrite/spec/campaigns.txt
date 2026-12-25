@@ -1077,6 +1077,8 @@ test bounded_pg::a_commit_that_fails_gives_out_the_error                        
 test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown                    ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+test bounded_pg::too_much_work_is_told_from_a_lock_and_from_silence                   ok
+test bounded_pg::nothing_is_saved_only_if_something_could_be                          ok
 
 # reader_pg is bitmagnet-db's, and has nothing to do with the module `reader` above.
 test reader_pg::after_the_limit_the_query_is_gone                                     ok

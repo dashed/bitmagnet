@@ -246,8 +246,9 @@ impl<T> BoundedTransaction<T> {
 
 /// Has PostgreSQL save something that nobody needs, so `Ok` says that it can save at the moment.
 ///
-/// It writes a message into the log that PostgreSQL saves its changes with, and waits until that is on
-/// the disk. A transaction that only takes a number would not wait. This needs no table and no right.
+/// It writes a message into the log that PostgreSQL saves its changes with, and waits as long as any
+/// commit does: until that is on the disk, unless `synchronous_commit` is off. A transaction that only
+/// takes a number would not wait. This needs no table and no right.
 ///
 /// # Errors
 ///
