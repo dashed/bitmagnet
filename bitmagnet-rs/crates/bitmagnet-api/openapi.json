@@ -534,6 +534,90 @@
           }
         ]
       },
+      "Health": {
+        "description": "This server and those that it asks about themselves.",
+        "properties": {
+          "checks": {
+            "description": "By key. `status_peer` is there if another server did not say how it is.",
+            "items": {
+              "$ref": "#/components/schemas/HealthCheck"
+            },
+            "type": "array"
+          },
+          "readOnly": {
+            "description": "Whether this server refuses every change, with the error `read_only`.",
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "`down` if one check is, otherwise `unknown` if one is, otherwise `up`."
+          },
+          "workers": {
+            "description": "By key.",
+            "items": {
+              "$ref": "#/components/schemas/Worker"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "status",
+          "checks",
+          "workers",
+          "readOnly"
+        ],
+        "type": "object"
+      },
+      "HealthCheck": {
+        "properties": {
+          "checkedAt": {
+            "description": "`null` if it was never checked.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "For example `postgres`.",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus"
+          }
+        },
+        "required": [
+          "key",
+          "status"
+        ],
+        "type": "object"
+      },
+      "HealthStatus": {
+        "oneOf": [
+          {
+            "enum": [
+              "up",
+              "down"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "Nobody has checked it yet, or not for a long time.",
+            "type": "string"
+          },
+          {
+            "const": "inactive",
+            "description": "It is switched off, so that is no fault.",
+            "type": "string"
+          }
+        ]
+      },
       "InfoHash": {
         "examples": [
           "0123456789abcdef0123456789abcdef01234567"
@@ -542,6 +626,126 @@
         "minLength": 40,
         "pattern": "^[0-9a-fA-F]{40}$",
         "type": "string"
+      },
+      "JobCounts": {
+        "description": "How many jobs there are of each kind. Each list leaves its own filter out, so it says what one\nwould get with another value. A value of the filter is there even if it has no job.",
+        "properties": {
+          "queue": {
+            "description": "By name.",
+            "items": {
+              "$ref": "#/components/schemas/QueueCount"
+            },
+            "type": "array"
+          },
+          "status": {
+            "description": "In the order `pending`, `retry`, `failed`, `processed`.",
+            "items": {
+              "$ref": "#/components/schemas/StatusCount"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "queue",
+          "status"
+        ],
+        "type": "object"
+      },
+      "JobFilters": {
+        "additionalProperties": false,
+        "description": "Several values of one filter mean \"one of them\".",
+        "properties": {
+          "queue": {
+            "items": {
+              "maxLength": 100,
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "status": {
+            "items": {
+              "$ref": "#/components/schemas/JobStatus"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "JobOrder": {
+        "additionalProperties": false,
+        "description": "What comes first. Jobs that are level are in the order in which they were made, turned round as\nwell if this is.",
+        "properties": {
+          "by": {
+            "$ref": "#/components/schemas/JobOrderBy"
+          },
+          "descending": {
+            "description": "The latest or the largest number first.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "by"
+        ],
+        "type": "object"
+      },
+      "JobOrderBy": {
+        "oneOf": [
+          {
+            "enum": [
+              "createdAt"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "ranAt",
+            "description": "A job that has not run yet counts as the latest.",
+            "type": "string"
+          },
+          {
+            "const": "priority",
+            "description": "A small number is more urgent.",
+            "type": "string"
+          }
+        ]
+      },
+      "JobStatus": {
+        "oneOf": [
+          {
+            "const": "pending",
+            "description": "It has not run yet.",
+            "type": "string"
+          },
+          {
+            "const": "retry",
+            "description": "It failed, and will run again.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "It failed as often as it may.",
+            "type": "string"
+          },
+          {
+            "const": "processed",
+            "description": "It is done.",
+            "type": "string"
+          }
+        ]
       },
       "Language": {
         "enum": [
@@ -693,6 +897,158 @@
           }
         ]
       },
+      "QueueCount": {
+        "properties": {
+          "count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "count"
+        ],
+        "type": "object"
+      },
+      "QueueJob": {
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "error": {
+            "description": "Why it failed the last time. A URL in it has no query.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "maxRetries": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payload": {
+            "description": "What the job is about, as JSON in a text.",
+            "type": "string"
+          },
+          "priority": {
+            "description": "A small number is more urgent.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "ranAt": {
+            "description": "`null` if it has not run yet.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retries": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runAfter": {
+            "description": "Not before this time.",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          }
+        },
+        "required": [
+          "id",
+          "queue",
+          "status",
+          "payload",
+          "priority",
+          "retries",
+          "maxRetries",
+          "runAfter",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "QueueJobsAnswer": {
+        "description": "One page, and what is known about the others.",
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/JobCounts"
+          },
+          "hasNextPage": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/QueueJob"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "How many jobs match on all pages together.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "hasNextPage",
+          "counts"
+        ],
+        "type": "object"
+      },
+      "QueueJobsRequest": {
+        "additionalProperties": false,
+        "description": "Which jobs to list. Without anything it is the newest.",
+        "properties": {
+          "filters": {
+            "$ref": "#/components/schemas/JobFilters",
+            "description": "A job has to match both."
+          },
+          "limit": {
+            "description": "How many jobs a page has: 20 if this is left out.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "order": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobOrder"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest first if this is left out."
+          },
+          "page": {
+            "description": "The first page is 1.",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SizeRange": {
         "additionalProperties": false,
         "description": "Bytes. At least one end is needed, and both belong to the range.",
@@ -714,6 +1070,23 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "StatusCount": {
+        "properties": {
+          "count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "value": {
+            "$ref": "#/components/schemas/JobStatus"
+          }
+        },
+        "required": [
+          "value",
+          "count"
+        ],
         "type": "object"
       },
       "TagSuggestion": {
@@ -1553,6 +1926,22 @@
           "BluRay"
         ],
         "type": "string"
+      },
+      "Worker": {
+        "properties": {
+          "key": {
+            "description": "For example `dht_crawler`.",
+            "type": "string"
+          },
+          "started": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "started"
+        ],
+        "type": "object"
       }
     }
   },
@@ -1562,6 +1951,70 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/health": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            },
+            "description": "Why there is none."
+          }
+        },
+        "summary": "What works, and which workers run."
+      }
+    },
+    "/api/queue/jobs": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueJobsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueJobsAnswer"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            },
+            "description": "Why there is none."
+          }
+        },
+        "summary": "One page of the jobs that match, with their number."
+      }
+    },
     "/api/torrents/detail": {
       "post": {
         "requestBody": {
