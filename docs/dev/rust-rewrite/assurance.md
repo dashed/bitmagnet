@@ -31,7 +31,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
-| DHT crawler | [The books of a stage count each hash and each result once, and let no more batches work than its limit](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
+| DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
@@ -196,7 +196,7 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 27 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 34 in the same campaigns; L3: 7 in the same campaigns
 - **Bounds:** The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories.
 - **Missing:** For level 4, a type for the reason, which a stage has to give back with each hash. For level 5, anything about the code of the loop: only that of the books is proven.
 - **Architecture:** The work of a stage ends with a result or a reason, and the module counts both.
@@ -226,16 +226,16 @@ If a budget is set, the places of three stages stay within it, each stage has at
 
 ### stage-books
 
-The books of a stage count each hash and each result once, and let no more batches work than its limit.
+The books of a stage count each hash and each result once, and what each of its places does.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `\bLedger::new\(` only in `bitmagnet-dht-crawler/src/stage/books.rs`; `\bEntry \{` only in `bitmagnet-stage-ledger/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3, L4. CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes or results have that fate. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug.
+- **Now:** L1, L2, L3, L4. CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes, results or places have that fate. So no more batches work than the limit. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug.
 - **Specification:** `docs/dev/rust-rewrite/spec/stage_ledger.spock`, `bitmagnet-proofs/StageLedger/Spec.lean`
 - **Evidence:** `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`, `proof bitmagnet_stage_ledger.*`
-- **Refused:** L2: 10 in the same campaigns; L3: 3 in the same campaigns
+- **Refused:** L2: 17 in the same campaigns; L3: 1 in the same campaigns
 - **About the controls:** For the proofs, bugs planted in the Rust code by hand. CI plants none of them, so they give no level 5.
 - **Bounds:** Fewer than 2^64 calls. `Ledger::new` is not translated: it is one line that gives its `NonZeroU64` to `with_limit`. The translation by Charon and Aeneas is trusted.
 - **Missing:** For level 5, a list of planted bugs that CI translates and has the proofs refuse, and which theorem states which part of the promise. Inside `stage/books.rs`, whoever changes it has to keep the two together.
@@ -256,7 +256,7 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 22 in the same campaigns; L3: 7 in the same campaigns
 - **Bounds:** One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches.
 - **Missing:** For level 4, a value for the stop that only the supervisor's clock makes. For level 5, the proof about what a stage does next.
 - **Architecture:** All stages use the module, so none can miss the stop. What is left is that value, and that the ledger decides what the loop of a stage does next, `Ledger::next`.
@@ -288,14 +288,14 @@ A stop from outside is a good end for the crawler's maintenance, in whatever ord
 A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`
-- **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-processor`, `bitmagnet-torznab`
+- **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-filesearch`, `bitmagnet-processor`, `bitmagnet-search`, `bitmagnet-torznab`
 - **Choke points:** `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
-- **Ways around it:** All other programs, also the `process_torrent` worker of `bitmagnet-processor`. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock.
+- **Ways around it:** All other programs, also the `process_torrent` worker of `bitmagnet-processor`. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task.
 - **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_frame.spock`
 - **Evidence:** `model program_frame::*`, `driver program_frame::*`
 - **Refused:** L2: 24 in the same campaigns; L3: 2 in the same campaigns
-- **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so has the comparison of a request's limit with the stop.
+- **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop.
 - **Missing:** For level 5, a proof about the code that decides what the frame does next. How it shares out the time is proven, see `stop-times`.
 - **Architecture:** What the frame does after a signal, an end or a limit becomes a function without Tokio. The other programs move in one after the other.
 - **Way to L5:** A proof about that function. Types for the ways around it. Real signals, sockets and Tokio's clock stay at level 3, with the driver.
@@ -955,7 +955,7 @@ A page never shows an old answer as if it were the one to its question, and neve
 | **A write for the version that was read**<br>`bitmagnet-blocking/src/versions.rs` | An old result over a new one, a deletion of what came back | The classifier's deletions and the save of classifications use it. | A deletion says who decided it, so that the classifier's cannot go without a version. |
 | **Proof that a file is on disk**<br>`bitmagnet-common/src/on_disk.rs` | A watermark or a manifest that names what a power cut can take back | The Parquet tool uses it for all files, and the search index for its watermark. The writer of the search index has an `OnDisk` of its own, for what Tantivy has written. | None. |
 | **The wait after a failure**<br>`bitmagnet-common/src/backoff.rs` | A loop without a pause, an overflow after many failures | One function for every wait that doubles: the followers of the search index and of Parquet, the check of the TMDB key, a request to TMDB, which adds Go's random part, and a receive that fails in the DHT. A job waits by Go's other formula, in a file of its own. Three pauses never grow and don't use it: a listener that fails (1 s), a batch that the crawler can't save (1 s, at most three tries), and a poll that fails (the worker's interval). Clippy refuses each sleep and each timer in a library or a program, unless the line above it says why it is there (`bitmagnet-rs/clippy.toml`). It doesn't check that the reason is true, tests may wait as they like, and `publish.rs` of `bitmagnet-parquet` may make every call that its crate forbids. | Nothing: what it says is proven for every interval and every number of failures, see [follower-wait](#follower-wait). |
-| **The frame of a program**<br>`bitmagnet-program/src/frame.rs` | A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit | The DHT crawler, the DHT observer, the JSON API, Torznab and the batch worker run in it. All others wait for a signal by themselves, without a limit for their stop. Found in:<br>`bitmagnet-common/src/serve.rs`<br>`bitmagnet-filesearch/src/main.rs`<br>`bitmagnet-graphql/src/main.rs`<br>`bitmagnet-parquet/src/bin/bitmagnet-parquet.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs`<br>`bitmagnet-search/src/bin/bitmagnet-pathsearch.rs`<br>`bitmagnet-search/src/main.rs` | The programs of the queue. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame. |
+| **The frame of a program**<br>`bitmagnet-program/src/frame.rs` | A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit | The DHT crawler, the DHT observer, the JSON API, Torznab, the batch worker and the three search services run in it. GraphQL, the export to Parquet and the `process_torrent` worker wait for a signal by themselves, without a limit for their stop. Found in:<br>`bitmagnet-common/src/serve.rs`<br>`bitmagnet-graphql/src/main.rs`<br>`bitmagnet-parquet/src/bin/bitmagnet-parquet.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs` | The `process_torrent` worker. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame. |
 | **The HTTP server of a program**<br>`bitmagnet-program/src/http.rs` | A client that keeps a connection by sending nothing, or keeps a program from ending. A server that spins if the process has no file descriptor left | The frame makes it, so its four programs have it. GraphQL calls `axum::serve`, which sets no limit for a request's head. Found in:<br>`bitmagnet-graphql/src/main.rs` | None. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44). |
 | **A decision without I/O**<br>`bitmagnet-batch-plan/src/lib.rs` | A rule that only a test with a database can check | The batch planner, the routing tree, the decoder, the filter and the books of the crawler's stages are like this already. The books are a crate without the standard library, so they can't do I/O. | The same for what the worker does with each torrent, and for the follower's next window. Only such code can be proven. |
 

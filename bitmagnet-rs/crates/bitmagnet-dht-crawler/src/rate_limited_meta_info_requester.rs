@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use bitmagnet_dht::{DhtOutboundRateLimiter, Id20};
 
 use crate::budget::DhtHeldInfo;
+use crate::request_meta_info::DhtMetaInfoAnswer;
 use crate::{DhtMetaInfoRequester, RequestMetaInfoCollaboratorError};
 
 pub(crate) const METAINFO_RATE_LIMIT_INTERVAL: Duration = Duration::from_millis(500);
@@ -43,13 +44,21 @@ where
         true
     }
 
+    async fn its_turn<'a>(
+        &'a self,
+        info_hash: Id20,
+        peer: std::net::SocketAddr,
+    ) -> DhtMetaInfoAnswer<'a> {
+        self.limiter.wait(peer).await;
+        self.requester.its_turn(info_hash, peer).await
+    }
+
     async fn request(
         &self,
         info_hash: Id20,
         peer: std::net::SocketAddr,
     ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
-        self.limiter.wait(peer).await;
-        self.requester.request(info_hash, peer).await
+        self.its_turn(info_hash, peer).await.await
     }
 }
 

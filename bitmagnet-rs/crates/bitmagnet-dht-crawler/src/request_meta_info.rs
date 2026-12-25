@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,7 +16,9 @@ use bitmagnet_stage_ledger::HandedOn;
 use crate::budget::DhtHeldInfo;
 use crate::peer_wire_meta_info_requester::{DhtPeerWireMetaInfoRequesterError, NoMemory};
 use crate::search::Search;
-use crate::stage::{self, as_usize, handed_on, Books, Counter, Ended, Held, Singles, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+};
 use crate::{
     DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtRequestMetaInfoReceiver,
@@ -26,9 +29,20 @@ const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(400).unwrap();
 /// Error returned by an injected metainfo-request collaborator.
 pub(crate) type RequestMetaInfoCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
 
+/// What a peer answers, once it may be asked.
+pub(crate) type DhtMetaInfoAnswer<'a> = Pin<
+    Box<dyn Future<Output = Result<DhtHeldInfo, RequestMetaInfoCollaboratorError>> + Send + 'a>,
+>;
+
 /// Peer-wire metainfo requester used by the owned worker.
 #[async_trait]
 pub trait DhtMetaInfoRequester: Send + Sync {
+    /// Waits until this peer may be asked, and gives the request that goes out then. Whoever
+    /// has a limit waits for it here, so that the worker can tell this from the answer.
+    async fn its_turn<'a>(&'a self, info_hash: Id20, peer: SocketAddr) -> DhtMetaInfoAnswer<'a> {
+        self.request(info_hash, peer)
+    }
+
     /// Request and verify the info dictionary supplied by one peer.
     async fn request(
         &self,
@@ -239,6 +253,11 @@ pub struct DhtRequestMetaInfoWorkerStats {
 }
 
 impl DhtRequestMetaInfoWorkerStatsHandle {
+    #[must_use]
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.
@@ -427,25 +446,29 @@ impl Stage for MetaInfoStage {
             self.peers.empty.one();
             return Some(());
         }
-        let mut attempts = Attempts {
-            left: request.peers.len(),
-            is_running: false,
-            had_no_memory: false,
-            counts: &self.peers,
-        };
-        let question = request_first_meta_info(
-            self.requester.as_ref(),
-            request.info_hash,
-            &request.peers,
-            &mut attempts,
-        );
-        let Some(answer) = self.search.ask(question).await else {
-            attempts.stopped();
-            return None;
+        let (answer, had_no_memory) = {
+            let mut attempts = Attempts {
+                left: request.peers.len(),
+                is_running: false,
+                had_no_memory: false,
+                counts: &self.peers,
+                held,
+            };
+            let question = request_first_meta_info(
+                self.requester.as_ref(),
+                request.info_hash,
+                &request.peers,
+                &mut attempts,
+            );
+            let Some(answer) = self.search.ask(question).await else {
+                attempts.stopped();
+                return None;
+            };
+            (answer, attempts.had_no_memory)
         };
         let Ok(meta_info) = answer else {
             self.peers.all_failed.one();
-            if let (true, Some(tried)) = (attempts.had_no_memory, &self.tried) {
+            if let (true, Some(tried)) = (had_no_memory, &self.tried) {
                 tried.take_again(request.info_hash);
             }
             return Some(());
@@ -473,8 +496,15 @@ impl Stage for MetaInfoStage {
     }
 }
 
+/// The wait until a peer may be asked. It gives the request.
+pub(super) type Turn<'a, 'r> = Pin<Box<dyn Future<Output = DhtMetaInfoAnswer<'r>> + Send + 'a>>;
+
 pub(super) trait RequestMetaInfoAttemptObserver: Send {
     fn request_started(&mut self);
+
+    fn waits_its_turn<'a, 'r: 'a>(&'a mut self, turn: Turn<'r, 'r>) -> Turn<'a, 'r> {
+        turn
+    }
 
     fn request_failed(&mut self, error: &RequestMetaInfoCollaboratorError);
 
@@ -488,12 +518,17 @@ struct Attempts<'a> {
     is_running: bool,
     had_no_memory: bool,
     counts: &'a PeerCounts,
+    held: &'a mut Held<DhtPersistTorrentRequest>,
 }
 
 impl RequestMetaInfoAttemptObserver for Attempts<'_> {
     fn request_started(&mut self) {
         self.is_running = true;
         self.counts.attempts.one();
+    }
+
+    fn waits_its_turn<'a, 'r: 'a>(&'a mut self, turn: Turn<'r, 'r>) -> Turn<'a, 'r> {
+        Box::pin(self.held.wait_its_turn(turn))
     }
 
     fn request_failed(&mut self, error: &RequestMetaInfoCollaboratorError) {
@@ -545,7 +580,8 @@ pub(super) async fn request_first_meta_info(
     let mut failures = Vec::with_capacity(peers.len());
     for peer in peers.iter().copied() {
         observer.request_started();
-        match requester.request(info_hash, peer).await {
+        let request = (observer.waits_its_turn(requester.its_turn(info_hash, peer))).await;
+        match request.await {
             Ok(meta_info) => {
                 observer.request_succeeded();
                 return Ok(meta_info);
@@ -563,7 +599,6 @@ pub(super) async fn request_first_meta_info(
 mod tests {
     use std::future::{pending, ready};
     use std::net::{IpAddr, Ipv4Addr};
-    use std::pin::Pin;
     use std::sync::atomic::{
         AtomicBool, AtomicUsize as TestAtomicUsize, Ordering, Ordering as TestOrdering,
     };
@@ -1331,6 +1366,12 @@ mod tests {
             calls.load(TestOrdering::Relaxed) == 4 && stats.snapshot().request_attempts_started == 5
         })
         .await;
+        let places = stats.places();
+        assert_eq!(
+            (places.free, places.held_back),
+            (4, 1),
+            "it waits for its turn"
+        );
         shutdown_tx.send(()).unwrap();
 
         assert_eq!(
@@ -1350,6 +1391,7 @@ mod tests {
         assert_eq!(snapshot.all_peers_failed, 4);
         assert_eq!(snapshot.request_attempts_failed, 4);
         assert_shutdown_conservation(snapshot);
+        assert_eq!(stats.places().free, 5);
 
         let replacement_peer = SocketAddr::new(same_ip.into(), 20_000);
         let replacement =

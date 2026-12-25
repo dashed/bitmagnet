@@ -1565,15 +1565,17 @@ database, sends both the same 5000 requests over HTTP, and compares status, cont
   come twice, broken escapes, and bytes that are no UTF-8. Ephyra shrinks a request that fails.
 - The smallest requests on which the two once differed are always sent (`DIFFERED` in `main.rs`).
 
-Go is right here by definition, with two exceptions (`Answer::allows`):
+Go is right here by definition, with these exceptions (`Answer::allows` and `Servers::ask`):
 
 - If both fail because of the database, the words after `failed to search:` may differ. They come from
   each language's driver.
 - For an `imdbid` that is no UTF-8, Rust answers that there is nothing. Go hands the bytes to
   PostgreSQL, which refuses them, and answers with status 500. No torrent has such an id.
-
-A request to Go with a broken escape in its path never reaches the feed: Go's HTTP server answers with
-status 400, and Rust with 404. No such path is generated.
+- For a torrent with a video codec that has no name in Go, Go answers with status 500, and Rust passes
+  the codec on. One of the torrents has such a codec.
+- A request with a broken escape in its path never reaches Go's feed: Go's HTTP server answers with
+  status 400. To Rust it is a profile that does not exist, so 404.
+- Go sends a client from `/torznab` to `/torznab/`. Rust answers at once, as Go does after that.
 
 The characters are compared once more without Go. A strict XML parser reads back every character that
 Rust has, and 5000 generated feeds with a text in each place that can have one (`bitmagnet-torznab`,
@@ -1687,7 +1689,10 @@ batches and the limit are left open. `spock prove` shows by induction that no st
 these hold for any number of hashes, results and batches and for every limit:
 
 - Every hash that was taken fills a batch, is at work, or is in one counter. The same goes for results.
-- No more batches are at work than the limit allows.
+- Each place is free, works, waits for a limit of the crawler, or is through with its work and hands on. So
+  no more batches are at work than the limit allows, and a stage that is held up doesn't look like one
+  that works.
+- Each work that began goes on, waits for a limit or has ended.
 - Once the stage is closed, no hash is taken and no batch goes to work.
 - No counter goes down.
 - What a dropped side effect was about, such as a write, is never counted as done or as undone.
@@ -1948,6 +1953,11 @@ The model leaves that out. The crate's tests have it.
 
 A program without an HTTP server of its own, such as the batch worker, has `()` for its address, and can't
 bring a router. For the model that is a server which nobody asks.
+
+A search service answers gRPC clients instead. For the model that is work, so a client that is cut is a
+loss. Beside it a follower keeps the index up to date. When such a part ends, that is a reason to stop.
+For the model it is the same as work that asks for a stop, and the driver does both: at an even time the
+work asks, and at an odd time the part ends.
 
 Chance finds some ends seldom or never. So the driver has a path of its own to each of these five:
 

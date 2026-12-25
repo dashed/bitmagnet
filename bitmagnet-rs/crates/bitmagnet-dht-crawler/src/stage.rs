@@ -7,7 +7,10 @@
 //!
 //! - **The limit.** An item has its place from the moment it is taken until its
 //!   last result is handed on. So a next queue that is full holds up this stage,
-//!   and the results that wait for room there are no more than the limit.
+//!   and the results that wait for room there are no more than the limit. Whether a
+//!   place works, waits for a limit of the crawler or only hands on is in the books
+//!   ([`DhtCrawlerStagePlaces`]), so a stage that is held up does not look like one
+//!   that has too much to do.
 //! - **A batch** goes to work when it is full, when its first item has waited long
 //!   enough, or when nobody can send any more. It also does if its items hold much
 //!   memory ([`Batches::early`]). While all places are taken, the stage takes
@@ -51,6 +54,7 @@ use crate::{
 };
 
 mod books;
+pub use books::DhtCrawlerStagePlaces;
 pub(crate) use books::{Books, Held};
 
 /// What a stage does with what it takes. [`run`] does the rest.
@@ -432,6 +436,7 @@ mod tests {
 
     use tokio::sync::{mpsc, oneshot};
     use tokio::task::{yield_now, JoinHandle};
+    use tokio::time::sleep;
 
     use super::*;
 
@@ -453,9 +458,18 @@ mod tests {
         FindsAndNeverEnds(usize),
         /// It is done with so many items. Its side effect, about the others, never ends.
         ActsForEver(usize),
+        /// It has one result after so many seconds.
+        FindsAfter(u64),
+        /// It waits so many seconds for its turn, and then works for so many.
+        Waits(u64, u64),
+        /// It waits so many seconds for its turn, but no longer, and then works for ever.
+        StopsWaiting(u64),
         Panics,
     }
-    use Item::{ActsForEver, Finds, FindsAndGivesUp, FindsAndNeverEnds, Panics};
+    use Item::{
+        ActsForEver, Finds, FindsAfter, FindsAndGivesUp, FindsAndNeverEnds, Panics, StopsWaiting,
+        Waits,
+    };
 
     /// Hands a unit to the next stage for each result.
     struct Scripted(mpsc::Sender<()>);
@@ -468,6 +482,24 @@ mod tests {
             if let ActsForEver(done) = item {
                 held.done(done);
                 held.act(pending::<()>()).await;
+            }
+            if let FindsAfter(seconds) = item {
+                sleep(Duration::from_secs(seconds)).await;
+                held.found(());
+                return Some(());
+            }
+            if let Waits(turn, work) = item {
+                let its_turn = sleep(Duration::from_secs(turn));
+                held.wait_its_turn(its_turn).await;
+                sleep(Duration::from_secs(work)).await;
+                return Some(());
+            }
+            if let StopsWaiting(seconds) = item {
+                tokio::select! {
+                    () = held.wait_its_turn(pending()) => {}
+                    () = sleep(Duration::from_secs(seconds)) => {}
+                }
+                pending::<()>().await;
             }
             let (Finds(results) | FindsAndGivesUp(results) | FindsAndNeverEnds(results)) = item
             else {
@@ -516,6 +548,8 @@ mod tests {
         input: Option<mpsc::Sender<Item>>,
         output: mpsc::Receiver<()>,
         books: Books,
+        at_once: usize,
+        started: Instant,
         time_is_up: Option<oneshot::Sender<()>>,
         run: JoinHandle<Ended>,
     }
@@ -569,6 +603,8 @@ mod tests {
                 input: Some(input),
                 output,
                 books,
+                at_once,
+                started: Instant::now(),
                 time_is_up: Some(time_is_up),
                 run,
             };
@@ -582,10 +618,28 @@ mod tests {
             }
         }
 
+        /// The places that are free, work, are held back, and hand on. Each does one of these.
+        fn places(&self) -> [u64; 4] {
+            let places = self.books.places();
+            let places = [
+                places.free,
+                places.working,
+                places.held_back,
+                places.handing_on,
+            ];
+            assert_eq!(
+                places.iter().sum::<u64>(),
+                self.at_once as u64,
+                "{places:?}"
+            );
+            places
+        }
+
         /// By the counters: the items that were taken, worked on, given up, dropped,
         /// whose task panicked, and that never left the queue. Every test looks at
         /// `unsure` by itself.
         fn items(&self) -> [u64; 6] {
+            self.places();
             let counts = self.books.counts();
             [
                 counts.taken,
@@ -614,12 +668,80 @@ mod tests {
         let mut stage = Running::start(1, &[Finds(2), Finds(0), Finds(0)]).await;
         assert_eq!(stage.items(), [1, 0, 0, 0, 0, 0]);
         assert_eq!(stage.results(), [2, 1, 0, 0], "the second waits for room");
+        assert_eq!(stage.places(), [0, 0, 0, 1], "that is no work");
         assert_eq!(stage.output.recv().await, Some(()));
         stage.settle().await;
         assert_eq!(stage.items(), [3, 3, 0, 0, 0, 0]);
+        assert_eq!(stage.places(), [1, 0, 0, 0]);
         assert!(!stage.run.is_finished(), "somebody can still send");
         stage.input = None;
         assert_eq!(stage.run.await.unwrap(), Ended::Done);
+    }
+
+    /// The next queue has room for one result, and nobody takes it before the end.
+    #[tokio::test(start_paused = true)]
+    async fn the_books_say_how_long_its_places_work_and_how_long_they_hand_on() {
+        let items = [FindsAfter(3), FindsAfter(5), FindsAfter(7)];
+        let mut stage = Running::start(2, &items).await;
+        // The first result goes into the queue at 3 s, and the third item to work. The second
+        // result waits from 5 s on, and the third from 10 s on.
+        for (seconds, places, ended, work, hand_on) in [
+            (2, [0, 2, 0, 0], 0, 4, 0),
+            (4, [0, 2, 0, 0], 1, 8, 0),
+            (6, [0, 1, 0, 1], 2, 11, 1),
+            (12, [0, 0, 0, 2], 3, 15, 9),
+        ] {
+            sleep_until(stage.started + Duration::from_secs(seconds)).await;
+            stage.settle().await;
+            assert_eq!(stage.places(), places, "at {seconds} s");
+            let books = stage.books.places();
+            assert_eq!(books.works_ended, ended, "at {seconds} s");
+            assert_eq!(books.work_time, Duration::from_secs(work), "at {seconds} s");
+            assert_eq!(
+                books.hand_on_time,
+                Duration::from_secs(hand_on),
+                "at {seconds} s"
+            );
+        }
+        stage.input = None;
+        for _ in 0..3 {
+            assert_eq!(stage.output.recv().await, Some(()));
+        }
+        assert_eq!((&mut stage.run).await.unwrap(), Ended::Done);
+        sleep(Duration::from_secs(100)).await;
+        assert_eq!(stage.places(), [2, 0, 0, 0]);
+        let books = stage.books.places();
+        assert_eq!(books.work_time, Duration::from_secs(3 + 5 + 7));
+        assert_eq!(
+            books.hand_on_time,
+            Duration::from_secs(9),
+            "free places count for nothing"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn to_wait_for_a_limit_is_no_work() {
+        let mut stage = Running::start(2, &[Waits(4, 3), StopsWaiting(2)]).await;
+        for (seconds, places, ended, work, held_back) in [
+            (1, [0, 0, 2, 0], 0, 0, 2),
+            (3, [0, 1, 1, 0], 0, 1, 5),
+            (6, [0, 2, 0, 0], 0, 6, 6),
+            (8, [1, 1, 0, 0], 1, 9, 6),
+        ] {
+            sleep_until(stage.started + Duration::from_secs(seconds)).await;
+            stage.settle().await;
+            assert_eq!(stage.places(), places, "at {seconds} s");
+            let books = stage.books.places();
+            assert_eq!(books.works_ended, ended, "at {seconds} s");
+            assert_eq!(
+                [books.work_time, books.held_back_time],
+                [work, held_back].map(Duration::from_secs),
+                "at {seconds} s"
+            );
+        }
+        stage.time_is_up.take().unwrap().send(()).unwrap();
+        assert_eq!((&mut stage.run).await.unwrap(), Ended::TimeIsUp);
+        assert_eq!(stage.places(), [2, 0, 0, 0]);
     }
 
     #[tokio::test]
@@ -674,9 +796,11 @@ mod tests {
         let mut stage = Running::start(2, &items).await;
         assert_eq!(stage.items(), [3, 0, 1, 0, 0, 0]);
         assert_eq!(stage.results(), [5, 1, 0, 0]);
+        assert_eq!(stage.places(), [0, 1, 0, 1]);
         stage.time_is_up.take().unwrap().send(()).unwrap();
         assert_eq!((&mut stage.run).await.unwrap(), Ended::TimeIsUp);
         assert_eq!(stage.items(), [3, 0, 1, 2, 0, 2]);
+        assert_eq!(stage.places(), [2, 0, 0, 0]);
         assert_eq!(stage.results(), [5, 1, 0, 4]);
         let input = stage.input.take().unwrap();
         assert!(input.send(Finds(0)).await.is_err(), "nobody waits for it");
@@ -689,6 +813,7 @@ mod tests {
         let panic = (&mut stage.run).await.unwrap_err().into_panic();
         assert_eq!(panic.downcast_ref(), Some(&"on purpose"));
         assert_eq!(stage.items(), [2, 0, 0, 1, 1, 1]);
+        assert_eq!(stage.places(), [2, 0, 0, 0]);
         assert_eq!(stage.results(), [1, 0, 0, 1]);
         assert!(stage.input.unwrap().is_closed());
     }
@@ -700,6 +825,7 @@ mod tests {
         assert!((&mut stage.run).await.unwrap_err().is_cancelled());
         stage.settle().await;
         assert_eq!(stage.items(), [1, 0, 0, 1, 0, 1]);
+        assert_eq!(stage.places(), [1, 0, 0, 0]);
         assert_eq!(stage.results(), [1, 0, 0, 1]);
     }
 

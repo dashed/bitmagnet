@@ -287,7 +287,10 @@ impl Server {
         let migration: i64 = sqlx::query_scalar("SELECT max(version_id) FROM goose_db_version")
             .fetch_one(pool)
             .await?;
-        let child = Command::new(env!("CARGO_BIN_EXE_bitmagnet-torznab"))
+        let built = env!("CARGO_BIN_EXE_bitmagnet-torznab").into();
+        // Another program instead of the one from this source, such as the one of an image.
+        let program = std::env::var_os("BITMAGNET_TORZNAB_PROGRAM").unwrap_or(built);
+        let child = Command::new(program)
             .env_clear()
             .env("BITMAGNET_POSTGRES_DSN", place.reader_url())
             // One connection, so that a request that keeps it stops the next one.
