@@ -13,10 +13,11 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use bitmagnet_dht::queue::QueueLength;
 use bitmagnet_stage_ledger::{Counts, Ending, Entry, Ledger};
 use tokio::time::Instant;
 
-use super::{as_usize, Reason, Stage, REASONS};
+use super::{as_u64, as_usize, Reason, Stage, REASONS};
 
 /// The places of a stage, each for one batch at work, and what they do.
 ///
@@ -27,7 +28,8 @@ use super::{as_usize, Reason, Stage, REASONS};
 /// for a second at most, the brake can be there.
 ///
 /// If none is free, the stage is not yet the brake: it can be just large enough for what
-/// arrives. It is only if more and more waits in the queue in front of it, which is not here.
+/// arrives. The brake is here if the queue in front of it stays full too (`in_queue`), and not
+/// all places hand on.
 ///
 /// If many are held back, more places don't help much.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,6 +54,12 @@ pub struct DhtCrawlerStagePlaces {
     pub held_back_time: Duration,
     /// How long they have handed on, all together.
     pub hand_on_time: Duration,
+    /// How many items wait in the queue in front of the stage. If they are as many as
+    /// `queue_limit`, whoever sends one more waits. It is 0 before the stage runs, and again
+    /// once nobody can send any more.
+    pub in_queue: u64,
+    /// How many items the queue has room for. It is 0 before the stage runs.
+    pub queue_limit: u64,
 }
 
 /// The books of a stage. Its loop and its tasks write them, and anybody may read them.
@@ -145,6 +153,7 @@ struct Timed {
     work_time: Duration,
     held_back_time: Duration,
     hand_on_time: Duration,
+    queue: Option<QueueLength>,
 }
 
 impl Timed {
@@ -156,6 +165,7 @@ impl Timed {
             work_time: Duration::ZERO,
             held_back_time: Duration::ZERO,
             hand_on_time: Duration::ZERO,
+            queue: None,
         }
     }
 
@@ -180,6 +190,8 @@ impl Timed {
 
     fn places(&self) -> DhtCrawlerStagePlaces {
         let counts = self.ledger.counts();
+        let queue = self.queue.as_ref();
+        let in_queue = queue.and_then(QueueLength::waiting).unwrap_or(0);
         DhtCrawlerStagePlaces {
             free: counts.free,
             working: counts.working,
@@ -189,6 +201,8 @@ impl Timed {
             work_time: self.work_time,
             held_back_time: self.held_back_time,
             hand_on_time: self.hand_on_time,
+            in_queue: as_u64(in_queue),
+            queue_limit: as_u64(queue.map_or(0, QueueLength::limit)),
         }
     }
 }
@@ -211,6 +225,11 @@ impl<R> Books<R> {
             is_new,
             "these books have begun, and may have batches at work"
         );
+    }
+
+    /// The stage takes its items from this queue.
+    pub(super) fn takes_from(&self, queue: QueueLength) {
+        self.open().queue = Some(queue);
     }
 
     #[cfg(test)]

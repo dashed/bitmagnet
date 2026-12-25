@@ -264,10 +264,10 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
 /// that one work or are held back. [`DhtCrawlerStagePlaces`] says more.
 fn register_places_metrics(source: &WriterSnapshotSource) {
     type Value = fn(DhtCrawlerStagePlaces) -> f64;
-    let metrics: [(&str, &str, Value); 8] = [
+    let metrics: [(&str, &str, Value); 10] = [
         (
             "bitmagnet_dht_crawler_free_places",
-            "Places of a crawler stage that could take more work. If there are none, the stage can still be just large enough for what arrives.",
+            "Places of a crawler stage that could take more work. If there are none, and the queue in front of it stays full, the brake is here, or after it if its places hand on.",
             |places| places.free as f64,
         ),
         (
@@ -304,6 +304,16 @@ fn register_places_metrics(source: &WriterSnapshotSource) {
             "bitmagnet_dht_crawler_hand_on_seconds",
             "How long the places of a crawler stage have waited for somebody else to have room, all together.",
             |places| places.hand_on_time.as_secs_f64(),
+        ),
+        (
+            "bitmagnet_dht_crawler_in_queue",
+            "What waits in the queue in front of a crawler stage. If the queue is full, the stages before it wait.",
+            |places| places.in_queue as f64,
+        ),
+        (
+            "bitmagnet_dht_crawler_queue_limit",
+            "How much the queue in front of a crawler stage has room for.",
+            |places| places.queue_limit as f64,
         ),
     ];
     for (name, help, value) in metrics {
@@ -454,6 +464,8 @@ mod tests {
                         work_time: Duration::from_millis(41_500),
                         held_back_time: Duration::from_millis(53_750),
                         hand_on_time: Duration::from_millis(43_250),
+                        in_queue: 59,
+                        queue_limit: 61,
                     },
                     ..DhtCrawlerPipelinePlaces::default()
                 },
@@ -595,6 +607,8 @@ mod tests {
             "bitmagnet_dht_crawler_work_seconds{stage=\"request_meta_info\"} 41.5",
             "bitmagnet_dht_crawler_held_back_seconds{stage=\"request_meta_info\"} 53.75",
             "bitmagnet_dht_crawler_hand_on_seconds{stage=\"request_meta_info\"} 43.25",
+            "bitmagnet_dht_crawler_in_queue{stage=\"request_meta_info\"} 59",
+            "bitmagnet_dht_crawler_queue_limit{stage=\"request_meta_info\"} 61",
             "bitmagnet_dht_crawler_working_places{stage=\"triage\"} 0",
             "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 19",
         ] {

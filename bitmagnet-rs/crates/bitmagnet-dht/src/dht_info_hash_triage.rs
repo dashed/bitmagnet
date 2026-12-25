@@ -69,3 +69,31 @@ pub fn dht_scrape_channel_with_capacity(
 ) -> (DhtScrapeInput, DhtScrapeReceiver) {
     queue(capacity)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_queues_take_as_much_as_in_go() {
+        let limits = [
+            DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
+            dht_get_peers_channel().1.length().limit(),
+            dht_scrape_channel().1.length().limit(),
+        ];
+        assert_eq!(limits, [100; 3]);
+        let capacity = NonZeroUsize::new(7).unwrap();
+        let limits = [
+            dht_info_hash_triage_channel(capacity).1.length().limit(),
+            dht_get_peers_channel_with_capacity(capacity)
+                .1
+                .length()
+                .limit(),
+            dht_scrape_channel_with_capacity(capacity)
+                .1
+                .length()
+                .limit(),
+        ];
+        assert_eq!(limits, [7; 3]);
+    }
+}

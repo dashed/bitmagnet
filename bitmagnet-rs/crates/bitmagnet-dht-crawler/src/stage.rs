@@ -212,7 +212,7 @@ pub(crate) struct Counter(AtomicU64);
 
 impl Counter {
     pub(crate) fn add(&self, amount: usize) {
-        let amount = u64::try_from(amount).unwrap_or(u64::MAX);
+        let amount = as_u64(amount);
         let _ = self
             .0
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -234,6 +234,10 @@ impl Counter {
     }
 }
 
+fn as_u64(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
+}
+
 pub(crate) fn as_usize(count: u64) -> usize {
     usize::try_from(count).unwrap_or(usize::MAX)
 }
@@ -249,8 +253,10 @@ pub(crate) async fn run<S, I, T>(
 ) -> Ended
 where
     S: Stage,
+    I: Send + 'static,
     T: Takes<I, Input = S::Input>,
 {
+    books.takes_from(queue.length());
     let stage = Arc::new(stage);
     let mut time_is_up = pin!(time_is_up);
     let mut intake = Intake::new(queue, takes.batches(), books);
@@ -915,5 +921,7 @@ mod tests {
         let items = [FindsAndNeverEnds(0), Finds(0), Finds(0), Finds(0), Finds(0)];
         let stage = Running::start_in_batches(&items).await;
         assert_eq!(stage.items(), [3, 0, 0, 0, 0, 0]);
+        let places = stage.books.places();
+        assert_eq!((places.in_queue, places.queue_limit), (2, 10));
     }
 }

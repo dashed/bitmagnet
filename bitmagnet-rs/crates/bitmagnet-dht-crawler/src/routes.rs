@@ -91,3 +91,18 @@ pub(crate) fn dht_persist_source_channel_with_capacity(
 ) -> (DhtPersistSourceInput, DhtPersistSourceReceiver) {
     queue(capacity)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_queues_take_as_much_as_in_go() {
+        let limits = [
+            dht_request_meta_info_channel().1.length().limit(),
+            dht_persist_torrent_channel().1.length().limit(),
+            dht_persist_source_channel().1.length().limit(),
+        ];
+        assert_eq!(limits, [100, 1_000, 1_000]);
+    }
+}
