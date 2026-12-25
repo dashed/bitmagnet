@@ -17,6 +17,7 @@ mod door;
 mod enclosed;
 mod generated;
 mod network;
+mod outage;
 mod peer;
 mod restarts;
 mod run;

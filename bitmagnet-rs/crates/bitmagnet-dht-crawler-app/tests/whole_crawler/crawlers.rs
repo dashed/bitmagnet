@@ -19,7 +19,7 @@ pub(crate) enum Program {
 pub(crate) struct Crawler {
     pub(crate) running: Running,
     program: Program,
-    metrics: SocketAddr,
+    pub(crate) metrics: SocketAddr,
 }
 
 impl Crawler {
