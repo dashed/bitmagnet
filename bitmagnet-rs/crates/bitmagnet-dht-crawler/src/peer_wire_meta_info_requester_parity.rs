@@ -61,10 +61,7 @@ const EXECUTIONS: [&str; 7] = [
 const RUST_EXECUTION_PARTITION: [(&str, &str); 7] = [
     (IDS[0], "SOURCE_AND_FRESHNESS_ASSERTIONS_ONLY"),
     (IDS[1], "RUST_WIRE_BUILDER_AND_HANDSHAKE_VALIDATION_REPLAY"),
-    (
-        IDS[2],
-        "RUST_STRICT_EXTENSION_HANDSHAKE_REPLAY_WITH_GO_WRITE_HAZARD_REJECTED",
-    ),
+    (IDS[2], "RUST_STRICT_EXTENSION_HANDSHAKE_REPLAY"),
     (IDS[3], "RUST_PIECE_REQUEST_AND_FRAMED_READ_REPLAY"),
     (IDS[4], "RUST_UNIQUE_EXACT_PIECE_ASSEMBLY_REPLAY"),
     (IDS[5], "RUST_PARSE_INFO_BYTES_REQUESTED_IDENTITY_REPLAY"),
@@ -845,11 +842,11 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
         ),
         (
             "requester.exHandshake",
-            "047297379ba59ed1193d4962df84bef07ba5e7330af816ac4da4e744b1ff1626",
+            "c86d9c435d409a34ff46e1c98097b50e6048cd44f2877220f58d2a33b5fe95a0",
         ),
         (
             "requester.readAllPieces",
-            "c820397c223a620360071ed0c730ac703aa78020b6a2421cc34a376db0eabd9a",
+            "f2b5df5aa4d34985a911d0d7f5c2224561993d415c835823883931514ab48e4e",
         ),
         (
             "requester.readExMessage",
