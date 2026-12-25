@@ -23,7 +23,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT messages | [Addresses, nodes and IDs are read from and written to exactly the bytes that BEP 5 and BEP 32 name](#compact-values) | L5 | L5 | P0 |
 | DHT messages | [No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop](#dht-loop) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true](#dht-routing-tree) | L1, L5 | L5 | P0 |
-| DHT messages | [The node table, the hash table and the map by address agree with each other after every change](#dht-table) | none | L5 | P1 |
+| DHT messages | [After every change, the nodes and the hashes are those of their routing trees, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [If a budget is set, the places of three stages stay within it, and each stage has at least one](#stage-places) | L1, L5 | L5 | P2 |
@@ -136,17 +136,19 @@ The routing tree is exactly the set of IDs that were admitted and not dropped, a
 
 ### dht-table
 
-The node table, the hash table and the map by address agree with each other after every change.
+After every change, the nodes and the hashes are those of their routing trees, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/ktable_core.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `KTableCore::new\(` only in `bitmagnet-dht/src/ktable.rs`
+- **Choke points:** `KTableCore::(new|with_max_peers)\(` only in `bitmagnet-dht/src/ktable.rs`
 - **Ways around it:** none known
-- **Now:** none. Fixed cases, and recorded answers of Go.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Missing:** A model of the three together.
-- **Architecture:** None yet. All three are private to one type already.
+- **Now:** L1, L2, L3. Spock drives the real `KTableCore` through all of its changes. Recorded answers of Go beside that.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_table.spock`
+- **Evidence:** `model dht_table::*`, `driver dht_table::*`
+- **Controls:** in the same campaigns
+- **Bounds:** 4 IDs for nodes, 4 for hashes, 3 addresses and 2 ports, but not all in one model. None of the IDs is all zeros. The limit is 1 or 2 peers. In the driver, other IDs fill one bucket of each real tree up to the last place.
+- **Missing:** A proof for every size. The lock around the core, and what others do meanwhile, are only tested.
+- **Architecture:** None. All three are private to one type already.
 - **Way to L5:** Spock drives the real `KTableCore`. The model takes the theorems about the tree as its rules. Then `spock prove` for every size.
 - **Done when:** The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in each of the three maps.
 - **Depends on:** dht-routing-tree

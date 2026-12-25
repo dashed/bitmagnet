@@ -204,19 +204,23 @@ needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)", "[#101](https:/
 [[guarantee]]
 id = "dht-table"
 part = "DHT messages"
-promise = "The node table, the hash table and the map by address agree with each other after every change"
+promise = "After every change, the nodes and the hashes are those of their routing trees, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/ktable_core.rs"]
+spec = ["docs/dev/rust-rewrite/spec/dht_table.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Fixed cases, and recorded answers of Go."
-missing = "A model of the three together."
-change = "None yet. All three are private to one type already."
+levels = [1, 2, 3]
+evidence = ["model dht_table::*", "driver dht_table::*"]
+bounds = "4 IDs for nodes, 4 for hashes, 3 addresses and 2 ports, but not all in one model. None of the IDs is all zeros. The limit is 1 or 2 peers. In the driver, other IDs fill one bucket of each real tree up to the last place."
+state = "Spock drives the real `KTableCore` through all of its changes. Recorded answers of Go beside that."
+missing = "A proof for every size. The lock around the core, and what others do meanwhile, are only tested."
+change = "None. All three are private to one type already."
 technique = "Spock drives the real `KTableCore`. The model takes the theorems about the tree as its rules. Then `spock prove` for every size."
 accept = "The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in each of the three maps."
 priority = "P1"
 target = 5
 needs = ["dht-routing-tree"]
 [guarantee.only_in]
-'KTableCore::new\(' = ["bitmagnet-dht/src/ktable.rs"]
+'KTableCore::(new|with_max_peers)\(' = ["bitmagnet-dht/src/ktable.rs"]
 
 [[guarantee]]
 id = "dht-transactions"

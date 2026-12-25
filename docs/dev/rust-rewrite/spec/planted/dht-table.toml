@@ -1,0 +1,118 @@
+# The table of the DHT: the nodes, the hashes with their peers, and who is known at an address.
+
+[programs.table]
+spec = "dht_table"
+
+[[bugs]]
+name = "a dropped node is still known at its address"
+file = "crates/bitmagnet-dht/src/ktable_core.rs"
+edits = [
+  { old = """
+        self.reverse
+            .remove(&ReverseAddress::from_socket_addr(node.addr));
+        true
+""", new = """
+        let _ = node;
+        true
+""" },
+]
+caught_by = [
+  { program = "table", driver = "real_dht_table", ends = "diverges", at = "drop_node" },
+]
+
+[[bugs]]
+name = "a node that has moved is still known where it was"
+file = "crates/bitmagnet-dht/src/ktable_core.rs"
+edits = [
+  { old = "        if previous.addr != node.addr {\n", new = "        if previous.addr != node.addr && node.id == Id20::ZERO {\n" },
+]
+caught_by = [
+  { program = "table", driver = "real_dht_table", ends = "diverges", at = "put_node" },
+]
+
+[[bugs]]
+name = "a hash keeps one peer too many"
+file = "crates/bitmagnet-dht/src/ktable_core.rs"
+edits = [
+  { old = "entry.peers.len().saturating_sub(self.max_peers)", new = "entry.peers.len().saturating_sub(self.max_peers + 1)" },
+]
+caught_by = [
+  { program = "table", driver = "real_dht_table_more_peers", ends = "diverges", at = "put_hash" },
+]
+
+[[bugs]]
+name = "the peer that was named last goes"
+file = "crates/bitmagnet-dht/src/ktable_core.rs"
+edits = [
+  { old = "entry.peers.drain(..too_many)", new = "entry.peers.drain(entry.peers.len() - too_many..)" },
+]
+caught_by = [
+  { program = "table", driver = "real_dht_table_more_peers", ends = "diverges", at = "put_hash" },
+]
+
+[[bugs]]
+name = "a peer that is named again stays where it was"
+file = "crates/bitmagnet-dht/src/ktable_core.rs"
+edits = [
+  { old = """
+            entry
+                .peers
+                .retain(|known| ReverseAddress::from_socket_addr(known.addr) != key);
+            entry.peers.push(peer);
+""", new = """
+            match (entry.peers.iter_mut())
+                .find(|known| ReverseAddress::from_socket_addr(known.addr) == key)
+            {
+                Some(known) => *known = peer,
+                None => entry.peers.push(peer),
+            }
+""" },
+]
+caught_by = [
+  { program = "table", driver = "real_dht_table_more_peers", ends = "diverges", at = "put_hash" },
+]
+
+[[bugs]]
+name = "a hash is still known where its peer had to go"
+file = "crates/bitmagnet-dht/src/ktable_core.rs"
+edits = [
+  { old = "                info.get_mut().hashes.remove(&id);\n", new = "                let _ = info.get_mut();\n" },
+]
+caught_by = [
+  { program = "table", driver = "real_dht_table_more_peers", ends = "diverges", at = "put_hash" },
+]
+
+[[bugs]]
+name = "an address where nothing is known any more stays"
+file = "crates/bitmagnet-dht/src/ktable_core.rs"
+edits = [
+  { old = "if info.get().hashes.is_empty() && info.get().peer_id == Id20::ZERO {", new = "if info.get().hashes.len() > id.as_bytes().len() {" },
+]
+caught_by = [
+  { program = "table", driver = "real_dht_table_more_peers", ends = "diverges", at = "put_hash" },
+]
+
+[[bugs]]
+name = "an address with a node leaves the map with its last hash"
+file = "crates/bitmagnet-dht/src/ktable_core.rs"
+edits = [
+  { old = "if info.get().hashes.is_empty() && info.get().peer_id == Id20::ZERO {", new = "if info.get().hashes.is_empty() {" },
+]
+caught_by = [
+  { program = "table", driver = "real_dht_table_more_peers", ends = "diverges", at = "put_hash" },
+]
+
+[[bugs]]
+name = "a hash that is refused is kept"
+file = "crates/bitmagnet-dht/src/ktable_core.rs"
+edits = [
+  { old = """
+            RoutingPutResult::Rejected => return result,
+            RoutingPutResult::Accepted => {
+""", new = """
+            RoutingPutResult::Accepted | RoutingPutResult::Rejected => {
+""" },
+]
+caught_by = [
+  { program = "table", driver = "real_dht_table_more_hashes", ends = "diverges", at = "put_hash" },
+]

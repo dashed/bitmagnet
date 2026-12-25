@@ -336,6 +336,10 @@ fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
 }
 
 #[cfg(test)]
+#[path = "ktable_core_drive.rs"]
+mod drive;
+
+#[cfg(test)]
 mod tests {
     use std::net::IpAddr;
 

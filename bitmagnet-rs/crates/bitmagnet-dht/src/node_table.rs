@@ -94,6 +94,12 @@ impl NodeTable {
             .collect()
     }
 
+    /// The tree and the map, for a test that has to see them when they differ.
+    #[cfg(test)]
+    pub(crate) fn parts(&mut self) -> (&mut RoutingTree, &HashMap<Id20, RoutingNode>) {
+        (&mut self.routing, &self.nodes)
+    }
+
     #[cfg(test)]
     fn assert_invariants(&self) {
         assert_eq!(self.nodes.len(), self.routing.count());
