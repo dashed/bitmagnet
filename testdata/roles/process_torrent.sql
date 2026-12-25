@@ -57,10 +57,10 @@ GRANT SELECT, INSERT ON
   public.content_collections_content
 TO {runtime};
 
--- The filter of deleted torrents. Its large object belongs to the role that made it, so the worker
--- can write one that another role made only if it gets UPDATE on that object too.
+-- The filter of deleted torrents. Its large object belongs to the role that made it. If another role
+-- did, the worker needs SELECT and UPDATE on that object, and of the table only SELECT.
 GRANT
-  SELECT,
+  SELECT (key, oid),
   INSERT,
   UPDATE (oid, updated_at)
 ON public.bloom_filters TO {runtime};

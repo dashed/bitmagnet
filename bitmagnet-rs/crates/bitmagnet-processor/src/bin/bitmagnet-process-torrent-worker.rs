@@ -216,6 +216,10 @@ async fn run() -> Result<()> {
         "Goose migration head is {}; the process_torrent worker requires at least {MIN_GOOSE_VERSION}",
         head.version
     );
+    // Without them, each job would fail that deletes a torrent, or whose torrent is gone.
+    bitmagnet_blocking::check_rights(&pool)
+        .await
+        .context("checking the rights on the filter of deleted torrents")?;
 
     let metrics = register_worker_metrics(bitmagnet_common::metrics::registry())
         .context("registering worker metrics")?;

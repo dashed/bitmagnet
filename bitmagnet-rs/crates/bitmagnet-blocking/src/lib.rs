@@ -12,5 +12,5 @@
 mod filter;
 mod versions;
 
-pub use filter::{blocked, check_filter, delete_and_block, BlockError, BlockStep};
+pub use filter::{blocked, check_filter, check_rights, delete_and_block, BlockError, BlockStep};
 pub use versions::{input_versions, InputVersion, UnchangedTorrents};

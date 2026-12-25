@@ -28,10 +28,11 @@ file.
 | `torrent_contents` | `SELECT`, `INSERT`, `DELETE`, and `UPDATE` of all but `id`, `info_hash`, `created_at` and `published_at` | the result |
 | `content` | `SELECT`, `INSERT`, and `UPDATE` of all but `type`, `source`, `id` and `created_at` | the content that it found |
 | `content_attributes`, `content_collections`, `content_collections_content` | `SELECT`, `INSERT` | what belongs to it |
-| `bloom_filters` | `SELECT`, `INSERT`, `UPDATE (oid, updated_at)` | the filter of deleted torrents |
+| `bloom_filters` | `SELECT (key, oid)`; and `INSERT`, `UPDATE (oid, updated_at)` if there is no filter yet | the filter of deleted torrents |
 
 It also needs `USAGE` on the schema `public`. The filter is a large object and belongs to the role
-that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too.
+that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too. It
+asks for them when it starts, and ends with the reason if one is missing.
 The built-in classifier adds no tags. One that does would need `INSERT` on `torrent_tags`.
 
 ## Milestone 1: write-set materialization

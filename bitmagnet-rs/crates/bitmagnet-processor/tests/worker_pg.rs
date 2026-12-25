@@ -56,6 +56,8 @@ mod lost_replies;
 mod roles;
 #[path = "worker_pg/stale.rs"]
 mod stale;
+#[path = "worker_pg/start.rs"]
+mod start;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
 

@@ -1,5 +1,6 @@
-# How the process_torrent worker counts, logs and reports a deletion that failed. That the program's
-# /metrics has the counter is checked by queue_worker_drive.rs, which this list doesn't run.
+# How the process_torrent worker counts, logs and reports a deletion that failed, and whether it asks
+# for its rights on the filter before it takes a job. That the program's /metrics has the counter is
+# checked by queue_worker_drive.rs, which this list doesn't run.
 
 [programs.worker_pg]
 cargo = "-p bitmagnet-processor --test worker_pg"
@@ -109,4 +110,28 @@ edits = [
 ]
 caught_by = [
   { program = "worker_pg", test = "a_job_waits_for_a_locked_filter_without_losing_a_run", message = "the job did not wait for the filter" },
+]
+
+[[bugs]]
+name = "the program starts without asking for its rights"
+file = "crates/bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs"
+edits = [
+  { old = """
+    bitmagnet_blocking::check_rights(&pool)
+        .await
+        .context("checking the rights on the filter of deleted torrents")?;
+""", new = "" },
+]
+caught_by = [
+  { program = "worker_pg", test = "start::the_program_takes_no_job_without_its_rights_on_the_filter", message = "the worker runs with None" },
+]
+
+[[bugs]]
+name = "the program asks only for the right to read"
+file = "crates/bitmagnet-blocking/src/filter.rs"
+edits = [
+  { old = "lo_open(f.oid, 131072)", new = "lo_open(f.oid, 262144)" },
+]
+caught_by = [
+  { program = "worker_pg", test = "start::the_program_takes_no_job_without_its_rights_on_the_filter", message = 'the worker runs with Some("SELECT")' },
 ]
