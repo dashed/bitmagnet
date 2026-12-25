@@ -1,8 +1,12 @@
-# A read ends in time and can't write: `bitmagnet_db::Reader`.
+# `bitmagnet_db`: a read can't write, and a commit without an answer is unknown.
 
 [programs.reader]
 cargo = "-p bitmagnet-db --test reader_pg"
 databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_reader_test" }
+
+[programs.bounded]
+cargo = "-p bitmagnet-db --test bounded_pg"
+databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_bounded_test" }
 
 [[bugs]]
 name = "a read may write"
@@ -41,4 +45,24 @@ edits = [
 ]
 caught_by = [
   { program = "reader", test = "a_commit_that_fails_is_an_error", message = "Ok(())" },
+]
+
+[[bugs]]
+name = "a commit without an answer is taken for rolled back"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "Err(error) => Err(CommitError::Unknown(error)),", new = "Err(error) => Err(CommitError::RolledBack(error))," },
+]
+caught_by = [
+  { program = "bounded", test = "a_commit_without_an_answer_is_unknown", message = "Err(RolledBack(TimedOut))" },
+]
+
+[[bugs]]
+name = "a commit without an answer is taken for done"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "Err(error) => Err(CommitError::Unknown(error)),", new = "Err(_) => Ok(self.returned)," },
+]
+caught_by = [
+  { program = "bounded", test = "a_commit_without_an_answer_is_unknown", message = "Ok([])" },
 ]
