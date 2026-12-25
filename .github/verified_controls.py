@@ -412,7 +412,7 @@ def control_lists():
     skipped = [checks[0], check("with images", 10, "skipped")]
     again = [check("test", 12), checks[1]]
 
-    def missing(why="is not there", name="test"):
+    def missing(why="is not there, so look at why this job has uploaded none, and run it again", name="test"):
         return [("missing", f"rust.yml, {name}: the list of the tests that it has run {why}")]
 
     for what, checks, artifacts, expected in (
@@ -429,7 +429,8 @@ def control_lists():
             ("two lists of one attempt", checks, [*good, good[0]], (
                 {"docker-filesearch": both["docker-filesearch"]}, [], missing())),
             ("an old run", checks, [{**good[0], "expired": True}, good[1]], (
-                {"docker-filesearch": both["docker-filesearch"]}, [], missing("has expired")))):
+                {"docker-filesearch": both["docker-filesearch"]}, [], missing(
+                    "has expired, so all jobs of this run have to run again")))):
         if (found := verified.lists_of(checks, jobs, artifacts)) != expected:
             yield f"{what}: expected {expected}, found {found}"
 

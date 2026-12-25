@@ -340,7 +340,8 @@ def lists_of(checks, jobs, artifacts):
         started = check["execution"][1]
         found = [it for it in artifacts if it["name"] == f"ran-{job}" and it["created_at"] >= started]
         if len(found) != 1 or found[0]["expired"]:
-            why = "has expired" if found and found[0]["expired"] else "is not there"
+            why = ("has expired, so all jobs of this run have to run again" if found and found[0]["expired"] else
+                   "is not there, so look at why this job has uploaded none, and run it again")
             wrong.append(("missing", f"{LISTS}, {name}: the list of the tests that it has run {why}"))
         else:
             lists[job] = found[0]["id"]
