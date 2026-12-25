@@ -70,6 +70,7 @@ pub use app_config::{
     DhtCrawlerAppConfig, DhtCrawlerAppConfigError, DhtCrawlerAppProjection,
     DhtCrawlerObserveOnlyAppConfig,
 };
+pub use batch_write::{DhtBatchWriteError, DhtBatchWriter};
 pub use blocked_torrents::PgBlockedTorrents;
 pub use budget::{DhtBudgetStats, DhtHeldInfo};
 pub use course::DhtCrawlerPipelineLifecycle;
@@ -95,6 +96,7 @@ pub use persist_torrent_worker::{
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
     DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentBatchWriter,
 };
+pub use pg_save::PgSaveLimits;
 pub use pg_source_batch_writer::PgDhtSourceBatchWriter;
 pub use pg_torrent_batch_writer::PgDhtTorrentBatchWriter;
 pub use pg_torrent_triage_lookup::PgDhtTorrentTriageLookup;

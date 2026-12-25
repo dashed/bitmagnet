@@ -14,10 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bitmagnet_db::{GooseHeadMismatch, PgPool, NEWEST_MIGRATION};
 use bitmagnet_dht::{DhtRuntimeExit, Id20};
 use bitmagnet_dht_crawler::{
-    DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtCrawlerPipelineExit,
-    DhtCrawlerPipelineStartError, DhtCrawlerPipelineSupervisor, DhtTorrentBatchWriter,
-    DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite,
-    DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan, DhtTorrentWrite, PgDhtTorrentBatchWriter,
+    DhtBatchWriter, DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtCrawlerPipelineExit,
+    DhtCrawlerPipelineStartError, DhtCrawlerPipelineSupervisor, DhtTorrentFileSummaryWrite,
+    DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentSourceLinkWrite,
+    DhtTorrentTransactionPlan, DhtTorrentWrite, PgDhtTorrentBatchWriter,
 };
 use bitmagnet_model::{FilesStatus, InfoHash, TorrentFileSummary};
 use bitmagnet_program::Stop;
