@@ -27,11 +27,11 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [Addresses, nodes and IDs are read from and written to exactly the bytes that BEP 5 and BEP 32 name](#compact-values) | L5 | L5 | P0 |
 | DHT messages | [No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop](#dht-loop) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, each with its own value, and its counts are true](#dht-routing-tree) | L1 | L5 | P0 |
-| DHT messages | [The node table, the hash table and the map by address agree with each other after every change](#dht-table) | none | L5 | P1 |
+| DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
-| DHT crawler | [The books of a stage count each hash and each result once, and let no more batches work than its limit](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
+| DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
@@ -68,6 +68,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
+| Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | none | L5 | P1 |
+| Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
 
 ## DHT messages
@@ -147,19 +149,21 @@ The routing tree is exactly the set of IDs that were admitted and not dropped, e
 
 ### dht-table
 
-The node table, the hash table and the map by address agree with each other after every change.
+After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/ktable_core.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `KTableCore::new\(` only in `bitmagnet-dht/src/ktable.rs`
+- **Choke points:** `KTableCore::(new|with_max_peers)\(` only in `bitmagnet-dht/src/ktable.rs`
 - **Ways around it:** none known
-- **Now:** none. Fixed cases, and recorded answers of Go. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash.
-- **Evidence:** none that gives a level
-- **Refused:** nothing yet
-- **Missing:** A model of the two tables and the map by address together.
-- **Architecture:** None yet. All three are private to one type already.
+- **Now:** L1, L2, L3. Spock drives the real `KTableCore` through all of its changes. Recorded answers of Go beside that. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash. The planted bugs have not run yet.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_table.spock`
+- **Evidence:** `model dht_table::*`, `driver dht_table::*`
+- **Refused:** L2: 6 in the same campaigns; L3: 5 in the same campaigns; 10 bugs planted in the code by [`planted/dht-table.toml`](spec/planted/dht-table.toml), when somebody starts them
+- **Bounds:** 4 IDs for nodes, 4 for hashes, 3 addresses and 2 ports, but not all in one model. None of the IDs is all zeros. The limit is 1 or 2 peers. In the driver, other IDs fill one bucket of each real tree up to the last place.
+- **Missing:** A proof for every size. The lock around the core, and what others do meanwhile, are only tested.
+- **Architecture:** None. All three are private to one type already.
 - **Way to L5:** Spock drives the real `KTableCore`. The model takes the theorems about the tree as its rules. Then `spock prove` for every size.
-- **Done when:** The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in each of the three maps.
+- **Done when:** The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in both tables and the map by address.
 - **Depends on:** [#219](https://github.com/dashed/bitmagnet/issues/219), dht-routing-tree
 
 ### dht-transactions
@@ -196,7 +200,7 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 27 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 34 in the same campaigns; L3: 7 in the same campaigns
 - **Bounds:** The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories.
 - **Missing:** For level 4, a type for the reason, which a stage has to give back with each hash. For level 5, anything about the code of the loop: only that of the books is proven.
 - **Architecture:** The work of a stage ends with a result or a reason, and the module counts both.
@@ -226,16 +230,16 @@ If a budget is set, the places of three stages stay within it, each stage has at
 
 ### stage-books
 
-The books of a stage count each hash and each result once, and let no more batches work than its limit.
+The books of a stage count each hash and each result once, and what each of its places does.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `\bLedger::new\(` only in `bitmagnet-dht-crawler/src/stage/books.rs`; `\bEntry \{` only in `bitmagnet-stage-ledger/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3, L4. CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes or results have that fate. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug.
+- **Now:** L1, L2, L3, L4. CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes, results or places have that fate. So no more batches work than the limit. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug.
 - **Specification:** `docs/dev/rust-rewrite/spec/stage_ledger.spock`, `bitmagnet-proofs/StageLedger/Spec.lean`
 - **Evidence:** `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`, `proof bitmagnet_stage_ledger.*`
-- **Refused:** L2: 10 in the same campaigns; L3: 3 in the same campaigns
+- **Refused:** L2: 17 in the same campaigns; L3: 1 in the same campaigns
 - **About the controls:** For the proofs, bugs planted in the Rust code by hand. CI plants none of them, so they give no level 5.
 - **Bounds:** Fewer than 2^64 calls. `Ledger::new` is not translated: it is one line that gives its `NonZeroU64` to `with_limit`. The translation by Charon and Aeneas is trusted.
 - **Missing:** For level 5, a list of planted bugs that CI translates and has the proofs refuse, and which theorem states which part of the promise. Inside `stage/books.rs`, whoever changes it has to keep the two together.
@@ -256,7 +260,7 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 22 in the same campaigns; L3: 7 in the same campaigns
 - **Bounds:** One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches.
 - **Missing:** For level 4, a value for the stop that only the supervisor's clock makes. For level 5, the proof about what a stage does next.
 - **Architecture:** All stages use the module, so none can miss the stop. What is left is that value, and that the ledger decides what the loop of a stage does next, `Ledger::next`.
@@ -921,6 +925,42 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 - **Way to L3:** Spock drives the real server over HTTP. Generated requests are compared with Go.
 - **Done when:** A server that always sends an empty feed is refused, and so is the old order.
 - **Depends on:** [#37](https://github.com/dashed/bitmagnet/issues/37), [#90](https://github.com/dashed/bitmagnet/pull/90)
+
+## Importer
+
+### import-lines
+
+The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-import-lines/src/lib.rs`
+- **Programs:** `bitmagnet-importer`
+- **Ways around it:** none known
+- **Now:** none. Taking one byte at a time makes the pieces irrelevant. CI checks theorems about the crate's translation, for texts and lines of any length: each line comes out once, in order and with its newline, no more is held than the limit, and where a piece ends makes no difference. They rest on Charon and Aeneas, which nothing proves. A test compares the lines of every text of up to seven bytes with the standard library's.
+- **Evidence:** none that gives a level
+- **Refused:** nothing yet
+- **Bounds:** The theorems have none. The loop that reads the pieces is around the crate, and only tested.
+- **Missing:** A run of the planted bugs. For level 5, that CI has the proofs refuse them too.
+- **Architecture:** None: it is a crate of its own without dependencies.
+- **Way to L5:** Aeneas on that crate.
+- **Done when:** Official Lean accepts the proofs in CI, and planted bugs in the crate each break one.
+- **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
+
+### import-record
+
+A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-importer/src/record.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/json.rs`
+- **Programs:** `bitmagnet-importer`
+- **Choke points:** `\bitem: Item \{` only in `bitmagnet-importer/src/record.rs`
+- **Ways around it:** none known
+- **Now:** none. 20,000 generated lines are compared with Go in CI. The test has the list of what Rust refuses and Go takes, such as a hint that the worker can't read. What Rust takes and Go doesn't is a whole number where a text belongs.
+- **Evidence:** none that gives a level
+- **Refused:** nothing yet
+- **Missing:** Planted bugs that the comparison has to find.
+- **Architecture:** None: `Record::read` is the only way to an item.
+- **Way to L3:** Ephyra, against the running Go code.
+- **Done when:** A reader that refuses everything is refused, and so is one that takes every hint.
+- **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
 
 ## Web app
 

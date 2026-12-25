@@ -5,13 +5,14 @@ a crate of `bitmagnet-rs` into Lean, and official Lean checks what is proven abo
 [`bitmagnet-lean`](../bitmagnet-lean) it is different: there the definitions are written by hand, and tests
 compare them with the code. `BatchPlan` uses one of those definitions as its specification.
 
-| Crate                         | Promise                                                                                          | Folder                                                                     |
-| ----------------------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------- |
-| `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                    | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
-| `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
-| `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set     | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
-| `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                       | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
-| `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster            | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
+| Crate                         | Promise                                                                                                    | Folder                                                                     |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
+| `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
+| `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
+| `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
+| `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster                      | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
 
 Each folder has the same files:
 
@@ -163,6 +164,27 @@ one (`ascend_spec`), it ends a chunk at a full page (`page_spec`), it wants a pa
 
 CI doesn't run any of this again.
 
+## The lines of an import
+
+`Spec.lean` says what the lines of a text are, for a text of any length: `IsCut` holds if the text is these lines,
+each with a newline after it, and then a rest without one. The code gets the text one byte at a time.
+
+| Promise                                                                                                                                  | Theorems                                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| 1. Each line comes out once and in order: as it is, or as too long. What comes after the last newline is a line too, unless it is empty. | `the_lines_are_those_of_the_text`, `every_text_has_one_cut` |
+| 2. A line comes out with its newline, not later and not before.                                                                          | `a_line_comes_out_with_its_newline`                         |
+| 3. No more bytes are held than the limit of a line, even while a longer one comes in.                                                    | `no_more_is_held_than_the_limit`                            |
+| 4. Where a piece of the text ends makes no difference.                                                                                   | `where_a_piece_ends_does_not_matter`                        |
+
+**Left out of the translation:** the derived `Debug`.
+
+**Bounds and assumptions:**
+
+- None for the text, for its lines or for the limit.
+- `pushAll` and `cutAll`, the loop over the bytes, are written by hand in Lean. In Rust that loop is around the
+  crate, with the read of the next piece in it. A test starts the real command for that.
+- The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.
+
 ## Metadata from a peer
 
 The crawler asks a peer for the metadata of a torrent. Both greet each other, the peer says how large the metadata is,
@@ -276,15 +298,16 @@ function disappear, Lean only complains about a missing name. Plant it in anothe
 `Spec.lean` has each item that a stage took and each result that it found there by itself, with one fate at a
 time: in the batch that fills up, at work in a certain batch, worked, given up, dropped, and so on. The code has
 only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit and any calls, no
-call has panicked or overflowed, each has answered like the specification, and each of the 15 numbers is how many
-items or results have that fate. The other theorems are about books that are those of such a stage (`Shows`):
+call has panicked or overflowed, each has answered like the specification, and each of the 20 numbers is how many
+items, results or places have that fate. The other theorems are about books that are those of such a stage (`Shows`):
 
-| Promise                                                                  | Theorems                                                            |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------- |
-| 1. No item and no result is lost or counted twice.                       | `no_item_is_lost`, `no_result_is_lost`                              |
-| 2. No more batches work than the limit, and one starts if there is room. | `the_limit_holds`, `starts_while_there_is_room`, `has_room_is_true` |
-| 2. A batch can say how many of its items are not done yet.               | `items_is_what_is_left`                                             |
-| 3. After the end nothing starts, and in the end nothing is left.         | `nothing_starts_after_the_end`, `nothing_is_left`                   |
+| Promise                                                          | Theorems                                                                 |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| 1. No item and no result is lost or counted twice.               | `no_item_is_lost`, `no_result_is_lost`                                   |
+| 2. Each place does one thing at a time, so the limit holds.      | `each_place_does_one_thing`, `no_work_is_lost`                           |
+| 2. A batch starts if there is room.                              | `starts_while_there_is_room`, `has_room_is_true`                         |
+| 2. A batch can say how many of its items are not done yet.       | `items_is_what_is_left`                                                  |
+| 3. After the end nothing starts, and in the end nothing is left. | `nothing_starts_after_the_end`, `nothing_is_left`, `every_place_is_free` |
 
 **Left out of the translation:** the derived `Debug`, and `Ledger::new`. It is one line, which gives the number in
 its `NonZeroU64` to `with_limit`: the translator does not know that type. Nothing is proven about that line. The
