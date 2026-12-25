@@ -1,0 +1,5 @@
+% Only the start of a program shares out the time of its stop.
+%
+% The proofs are about `Times::new`. Times that another place puts together can add up to more than the limit.
+door("bitmagnet_program::stop::Times", "crates/bitmagnet-program/src/lib.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

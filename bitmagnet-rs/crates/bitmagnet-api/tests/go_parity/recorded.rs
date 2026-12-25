@@ -1,0 +1,124 @@
+//! What the web app asks, and what both servers answer to that.
+//!
+//! The web app can ask either server. Its own tests feed it with these answers, and expect the same
+//! from both. `requests.json` is written by the app's client, so it is what a server really gets, and
+//! `answers.json` is written here:
+//!
+//! ```sh
+//! BITMAGNET_RECORD=1 ... cargo test -p bitmagnet-api --test go_parity recorded -- --ignored
+//! ```
+//!
+//! Without `BITMAGNET_RECORD` the answers have to be the recorded ones. If they are not, those of today are
+//! in `answers-of-today.json` in Cargo's folder for temporary files, which CI keeps for a failed run.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{ensure, Context as _, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::PgPool;
+
+use crate::database::Database;
+use crate::servers::Servers;
+
+const RECORD: &str = "BITMAGNET_RECORD";
+
+#[derive(Deserialize)]
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) body: Option<Value>,
+}
+
+/// One question, as Go is asked and as Rust is.
+#[derive(Deserialize)]
+struct Asked {
+    graphql: Request,
+    json: Request,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    /// A text if it isn't JSON.
+    pub(crate) body: Value,
+}
+
+/// The answers to one question.
+#[derive(Serialize)]
+struct Answers {
+    graphql: Answer,
+    json: Answer,
+}
+
+#[derive(Serialize)]
+struct Recording {
+    answers: BTreeMap<String, Answers>,
+    /// What a page hears that is still open after one server has taken the place of the other.
+    from_the_other_server: Answers,
+}
+
+fn file(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../webui-react/src/test/recorded")
+        .join(name)
+}
+
+async fn ask(servers: &Servers) -> Result<Recording> {
+    let requests = file("requests.json");
+    let requests = std::fs::read_to_string(&requests)
+        .with_context(|| format!("read {}", requests.display()))?;
+    let requests: BTreeMap<String, Asked> = serde_json::from_str(&requests)?;
+    let mut answers = BTreeMap::new();
+    for (name, asked) in &requests {
+        let both = Answers {
+            graphql: servers.send_to_go(&asked.graphql).await?,
+            json: servers.send_to_rust(&asked.json).await?,
+        };
+        answers.insert(name.clone(), both);
+    }
+    let version = requests.get("version").context("nobody asks the version")?;
+    Ok(Recording {
+        answers,
+        from_the_other_server: Answers {
+            graphql: servers.send_to_rust(&version.graphql).await?,
+            json: servers.send_to_go(&version.json).await?,
+        },
+    })
+}
+
+/// Asks both servers, and compares the answers with the recorded ones, or records them.
+pub(crate) async fn check(servers: &Servers, pool: &PgPool) -> Result<()> {
+    // It has no time that depends on now.
+    Database::fixed().write(pool, "NULL::timestamptz").await?;
+    sqlx::raw_sql("UPDATE torrents SET created_at = '2024-03-01 00:00:00.123456+00'")
+        .execute(pool)
+        .await?;
+    let now = serde_json::to_string_pretty(&ask(servers).await?)? + "\n";
+    let path = file("answers.json");
+    if std::env::var_os(RECORD).is_some() {
+        std::fs::write(&path, &now)?;
+        println!("wrote {}", path.display());
+        return Ok(());
+    }
+    let today = Path::new(env!("CARGO_TARGET_TMPDIR")).join("answers-of-today.json");
+    std::fs::write(&today, &now).with_context(|| format!("write {}", today.display()))?;
+    let recorded =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let other = recorded
+        .lines()
+        .zip(now.lines())
+        .zip(1..)
+        .find(|((recorded, now), _)| recorded != now);
+    if let Some(((recorded, now), line)) = other {
+        println!("line {line}\n  recorded: {recorded}\n  now:      {now}");
+    }
+    ensure!(
+        recorded == now,
+        "a server answers something else than in {}. If {} is right, put it there",
+        path.display(),
+        today.display(),
+    );
+    Ok(())
+}
