@@ -42,6 +42,7 @@ members = [
     "crates/bitmagnet-routing-tree",
     "crates/bitmagnet-dht",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
+    "crates/bitmagnet-save-tries",
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
     # Test support: a made-up DHT for whole crawlers; see its lib.rs.

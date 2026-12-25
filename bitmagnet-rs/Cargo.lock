@@ -986,6 +986,7 @@ version = "0.1.0"
 dependencies = [
  "bitmagnet-common",
  "bitmagnet-model",
+ "bitmagnet-save-tries",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
@@ -1351,6 +1352,10 @@ dependencies = [
 
 [[package]]
 name = "bitmagnet-routing-tree"
+version = "0.1.0"
+
+[[package]]
+name = "bitmagnet-save-tries"
 version = "0.1.0"
 
 [[package]]
