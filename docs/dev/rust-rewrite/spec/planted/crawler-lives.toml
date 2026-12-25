@@ -1,0 +1,65 @@
+# Bugs in the real program that show only when a whole crawler is killed, loses its database, or runs out of
+# places. The predictions are from before the first run.
+
+# Two of the tests take several minutes each, and each machine runs them once without a bug.
+bugs_on_a_machine = 2
+
+[programs.whole_crawler]
+cargo = "-p bitmagnet-dht-crawler-app --test whole_crawler"
+enclosed = true
+limit = 1200
+helpers = { BITMAGNET_GO_PROGRAM = "go-server" }
+
+# The metrics count the batch at once, and each commit takes two seconds in this test. It reads the metrics twice
+# a second, and then the rows.
+[[bugs]]
+name = "a batch counts as saved before its commit"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = """
+    transaction.commit().await.map_err(|error| NotSaved {
+        maybe_saved: true,
+        error: PgSaveError::Commit(error),
+    })
+}""", new = """
+    tokio::spawn(transaction.commit());
+    Ok(())
+}""" },
+]
+caught_by = [
+  { program = "whole_crawler", test = "what_a_crawler_says_it_saved_outlives_it", message = "Rust says that it saved" },
+]
+
+# The long outage costs our crawler a batch. After that it takes no other one, so nothing new is saved once the
+# database is back. After the short one nothing has failed, and this bug does nothing.
+[[bugs]]
+name = "after a batch that is lost, no other one is saved"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = """
+                held.found(scrape);
+            }
+        }
+        Some(())""", new = """
+                held.found(scrape);
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+        Some(())""" },
+]
+caught_by = [
+  { program = "whole_crawler", test = "what_a_crawler_says_it_saved_outlives_it", message = "Rust has not come to Some(LosesDatabase" },
+]
+
+# The crowded world has 60 torrents with silent peers for 40 places. Torrent 60 is the first of those that appear
+# after them, and nobody is left to ask for it.
+[[bugs]]
+name = "a silent peer keeps its place"
+file = "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"
+edits = [
+  { old = "timeout(self.config.request_timeout, async {", new = "timeout(Duration::from_secs(86_400), async {" },
+]
+caught_by = [
+  { program = "whole_crawler", test = "both_crawlers_save_the_same_torrents", message = "Rust has not saved torrent 60" },
+]
