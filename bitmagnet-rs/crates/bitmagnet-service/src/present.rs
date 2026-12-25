@@ -1,6 +1,6 @@
 //! How values are shown: labels, their order, and links. The same for every transport.
 
-use bitmagnet_model::{file_extension_from_path, FilesStatus, Torrent, UnixMicros};
+use bitmagnet_model::{file_extension_from_path, FilesStatus, InfoHash, Torrent, UnixMicros};
 use chrono::{DateTime, SecondsFormat, Utc};
 
 use bitmagnet_search_query::{
@@ -44,21 +44,47 @@ pub fn by_label(
 /// The magnet link of a torrent, with its v1 and v2 identities.
 #[must_use]
 pub fn magnet_uri(item: &SearchResultItem) -> String {
+    let Torrent { name, size, .. } = &item.torrent;
+    magnet(
+        item.info_hash,
+        item.info_hash_v1,
+        item.info_hash_v2,
+        name,
+        *size,
+    )
+}
+
+/// As [`magnet_uri`], for a torrent that no search has found.
+pub(crate) fn magnet(
+    info_hash: InfoHash,
+    v1: Option<[u8; 20]>,
+    v2: Option<[u8; 32]>,
+    name: &str,
+    size: u64,
+) -> String {
     let mut topics = Vec::with_capacity(2);
-    if let Some(v1) = item.info_hash_v1 {
+    if let Some(v1) = v1 {
         topics.push(format!("xt=urn:btih:{}", bytes_hex(&v1)));
-    } else if item.info_hash_v2.is_none() {
-        topics.push(format!("xt=urn:btih:{}", item.info_hash));
+    } else if v2.is_none() {
+        topics.push(format!("xt=urn:btih:{info_hash}"));
     }
-    if let Some(v2) = item.info_hash_v2 {
+    if let Some(v2) = v2 {
         topics.push(format!("xt=urn:btmh:1220{}", bytes_hex(&v2)));
     }
     format!(
-        "magnet:?{}&dn={}&xl={}",
+        "magnet:?{}&dn={}&xl={size}",
         topics.join("&"),
-        query_escape(&item.torrent.name),
-        item.torrent.size
+        query_escape(name)
     )
+}
+
+/// The name of a language in English, by its code.
+#[must_use]
+pub fn language_name(code: &str) -> Option<&'static str> {
+    let names = TorrentContentFacet::Language.fixed_values()?;
+    names
+        .iter()
+        .find_map(|(known, name)| (*known == code).then_some(*name))
 }
 
 /// Escapes as Go's `url.QueryEscape` does.
