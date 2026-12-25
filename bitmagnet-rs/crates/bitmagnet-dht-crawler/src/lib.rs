@@ -15,6 +15,7 @@ mod app_config;
 mod batch_write;
 mod blocked_torrents;
 mod budget;
+mod chunks;
 mod downstream_composition;
 mod get_peers;
 mod info_hash_triage;

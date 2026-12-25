@@ -1189,8 +1189,14 @@ generated search_parity   passed 500 tests
 generated torrent_parity  passed 300 tests
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::reads::both_know_the_same_about_a_torrent  ok
+test go_parity::lists::many_large_lists_at_once_do_not_fill_the_memory  ok
+test go_parity::lists::rows_have_the_limit_in_bytes_as_well  ok
 test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
+
+# The program of the JSON API, from its start to its end.
+test program_pg::a_server_for_another_schema_does_not_start  ok
+test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  ok
 
 [crawler-network]
 
@@ -1385,21 +1391,34 @@ harness bitmagnet_dht::compact::proofs::a_node_of_ipv6_in_a_list_of_ipv4_is_an_e
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv4_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv6_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::an_id_is_40_lowercase_hexadecimal_digits_and_read_back  1 covers
+harness bitmagnet_dht::compact::proofs::an_id_is_written_behind_the_others                      3 covers
 harness bitmagnet_dht::compact::proofs::an_ipv4_address_is_written_as_specified_and_read_back   1 covers
+harness bitmagnet_dht::compact::proofs::an_ipv4_node_is_written_behind_the_others               3 covers
 harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_as_specified_and_read_back   1 covers
+harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_behind_the_others            3 covers
 harness bitmagnet_dht::compact::proofs::each_id_of_a_list_is_read_from_its_place                3 covers
 harness bitmagnet_dht::compact::proofs::each_ipv4_node_of_a_list_is_read_from_its_place         3 covers
 harness bitmagnet_dht::compact::proofs::each_ipv6_node_of_a_list_is_read_from_its_place         3 covers
+harness bitmagnet_dht::compact::proofs::forty_ipv4_nodes_are_read_one_by_one                    1 covers
 harness bitmagnet_dht::compact::proofs::only_40_lowercase_hexadecimal_digits_are_an_id          3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_20_bytes_are_ids                        3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_26_or_38_bytes_are_nodes                3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_6_or_18_bytes_are_addresses             4 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_read_as_specified                       2 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_written_as_specified                    2 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified                2 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified             2 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
+harness bitmagnet_dht::compact::proofs::the_next_id_is_read_behind_the_others                   5 covers
+harness bitmagnet_dht::compact::proofs::the_next_ipv4_node_is_read_behind_the_others            5 covers
+harness bitmagnet_dht::compact::proofs::the_next_ipv6_node_is_read_behind_the_others            5 covers
+harness bitmagnet_dht::compact::proofs::twenty_ids_are_read_as_specified                        1 covers
+harness bitmagnet_dht::compact::proofs::twenty_ids_are_written_as_specified                     1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_read_as_specified                       1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_written_as_specified                    1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified                1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified             1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             1 covers
+
+harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::each_place_is_for_one_answer_or_given_back_at_once               3 covers
+harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::neither_a_datagram_nor_a_reply_ends_the_loop                     4 covers
+harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::only_five_failed_receives_in_a_row_mean_that_the_socket_is_gone  2 covers
 
 harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task  4 covers
 harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_names_who_ended_by_itself_and_who_was_first              2 covers
