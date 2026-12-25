@@ -21,7 +21,6 @@ impl JobScope {
     ///
     /// A job that somebody has locked stays, and nobody waits for it: it counts neither as deleted nor
     /// as one more. So a worker keeps the job that it runs, and can say at its end what became of it.
-    #[must_use]
     pub fn delete_some(&self, most: u32) -> Query<'_, Postgres, PgArguments> {
         self.bind(
             "WITH part AS MATERIALIZED ( \
@@ -38,7 +37,6 @@ impl JobScope {
     }
 
     /// The statement that counts them.
-    #[must_use]
     pub fn count(&self) -> Query<'_, Postgres, PgArguments> {
         self.bind(
             "SELECT count(*) FROM queue_jobs \
