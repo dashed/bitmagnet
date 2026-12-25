@@ -967,6 +967,33 @@ mod tests {
         assert_eq!(outcome, DeliveryOutcome::Late);
     }
 
+    /// The same with two threads: whoever sent the answer and whoever asked for it always hear the same.
+    #[test]
+    fn an_answer_and_the_end_at_the_same_time_agree() {
+        let registry = TransactionRegistry::new(ConstantIssuer(tid(*b"A1")));
+        let remote: SocketAddr = "1.2.3.4:6881".parse().unwrap();
+        for _ in 0..2_000 {
+            let query = registry.register(remote, query_name(), query_args());
+            let pending = query.unwrap().mark_sent();
+            let answer = message(pending.transaction_id().as_bytes(), b"r", true);
+            let both = Barrier::new(2);
+            let (said, end) = std::thread::scope(|threads| {
+                let sender = threads.spawn(|| {
+                    both.wait();
+                    registry.deliver(remote, answer)
+                });
+                both.wait();
+                let end = pending.end(Seen::TimeIsUp);
+                (sender.join().unwrap(), end)
+            });
+            match (said, end) {
+                (DeliveryOutcome::Delivered, TransactionWaitOutcome::Response { .. })
+                | (DeliveryOutcome::Late, TransactionWaitOutcome::Timeout) => {}
+                other => panic!("they heard different things: {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn delivery_order_first_wins_and_body_outcomes_are_typed() {
         let registry = TransactionRegistry::new(scripted([*b"A1", *b"B2", *b"C3"]));
