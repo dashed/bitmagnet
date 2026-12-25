@@ -62,6 +62,7 @@ func TestRunPersistTorrentsRefused(t *testing.T) {
 					size, size, time.Hour,
 				),
 				scrape:             scrape,
+				blockingManager:    &blockedHashes{},
 				saveFilesThreshold: 1000,
 				dao: dao.Use(db.Session(&gorm.Session{Logger: logger.New(logger.Params{
 					Config:    logger.Config{LogLevel: gormlogger.Warn},

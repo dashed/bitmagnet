@@ -16,5 +16,10 @@ sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+# src/versions/beside_lean.rs: generated histories, for the code and its Lean definition.
+ephyra = "=0.0.1"
+serde_json.workspace = true
+
 [lints]
 workspace = true

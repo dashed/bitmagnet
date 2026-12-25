@@ -1,0 +1,7 @@
+% The proven routing tree is used through its wrapper, and the wrapper only by the tables.
+%
+% The theorems in bitmagnet-proofs are about this tree.
+door("bitmagnet_routing_tree::RoutingTree", "crates/bitmagnet-dht/src/routing_tree.rs").
+door("bitmagnet_dht::routing_tree::RoutingTree", "crates/bitmagnet-dht/src/ktable_core.rs").
+door("bitmagnet_dht::routing_tree::RoutingTree", "crates/bitmagnet-dht/src/node_table.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
