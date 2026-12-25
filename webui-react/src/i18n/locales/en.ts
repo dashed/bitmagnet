@@ -68,6 +68,7 @@ const en = {
   },
   app: {
     title: "bitmagnet",
+    trial: "API trial",
     version: "v0.0.0",
   },
   changes: {

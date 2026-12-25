@@ -227,6 +227,7 @@ model crawler_stages::busy                                       ok in only 1 st
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 
 model webui_question::question                                ok
+model webui_question::both_ways                               ok
 model webui_question::every_question_ends                     ok
 model webui_question::bug_never_cancels                       invariant State::waits_for_one_request
 model webui_question::bug_shows_whatever_comes                invariant State::nothing_old_looks_new
@@ -234,6 +235,8 @@ model webui_question::before_a_change_keeps_the_old_request   invariant State::n
 model webui_question::before_only_a_yes_asks_again            invariant State::nothing_old_looks_new
 model webui_question::before_silence_was_a_no                 invariant State::says_what_is_so
 model webui_question::bug_waits_forever                       property State::every_question_ends
+model webui_question::bug_falls_back_to_graphql               invariant State::asks_as_it_was_told
+model webui_question::bug_sends_a_lost_change_the_other_way   invariant State::sends_a_change_once
 model webui_question::driven                                  ok in only 1 states
 
 model stage_ledger::small                                         ok
@@ -1450,6 +1453,8 @@ driver webui_question::bug_never_cancels_a_request                  works  diver
 driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
 driver webui_question::before_only_a_yes_asks_again_for_real        works  diverges
 driver webui_question::before_silence_was_a_no_for_real             works  diverges
+driver webui_question::bug_falls_back_to_graphql_for_real           works  diverges
+driver webui_question::bug_sends_a_lost_change_the_other_way_for_real  works  diverges
 driver webui_question::bug_has_no_time_limit                        works  refused_enabled
 driver webui_question::bug_the_last_answer_wins                     works  diverges
 driver webui_question::bug_refuses_everything                       works  refused_enabled before its first step
