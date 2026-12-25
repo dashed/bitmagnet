@@ -1,0 +1,25 @@
+% What the rules about guarded places share.
+%
+% Each has facts door(Place, File): that file may use the place, and besides it only the file that defines it.
+% "nobody" stands for no other file. check.py plants a bypass for each place, so a rule can't be blind.
+
+% Tests, benchmarks and examples may do more, and so may the proofs for Kani.
+only_for_tests(S) :- rust:test_only(S).
+only_for_tests(S) :- rust:crate(C, _, test), within(S, C).
+only_for_tests(S) :- rust:crate(C, _, bench), within(S, C).
+only_for_tests(S) :- rust:crate(C, _, example), within(S, C).
+only_for_tests(S) :- rust:attribute(P, "kani::proof"), parent(P, M), rust:attribute(M, "cfg"), within(S, M).
+
+% A method belongs to an `impl`, and that to its type.
+part_of(S, T) :- within(S, T).
+part_of(S, T) :- rust:inherent_impl(I, T), within(S, I).
+part_of(S, T) :- rust:trait_impl(I, T, _), within(S, I).
+
+% Whoever names a type can make one through an alias too, so the type is the place, if only its owner needs it.
+% A method that is called on a value is known by its name only, so it doesn't count here.
+only_passes_on(From, To) :- rust:reexport(From, To, _).
+names(From, To, File, Line) :-
+    ref(From, Named, Kind, File, Line), Kind != method, part_of(Named, To),
+    !only_passes_on(From, Named), !only_for_tests(From).
+
+at_home(To, File) :- defined_at(To, File, _).
