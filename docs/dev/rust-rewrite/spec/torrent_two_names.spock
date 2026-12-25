@@ -280,6 +280,27 @@ impl State {
         }
     }
 
+    // What it takes until the crawler has to save a torrent again although it seems to be blocked. All the other steps
+    // lead away from that, so a run of any_step rarely gets there.
+    action step_with_a_wrong_answer_about_a_row(self) -> State {
+        any {
+            any torrent: Torrent,
+            name: Name {
+                self.hears_of(torrent, name)
+            },
+            any first: Name {
+                self.saves(first)
+            },
+            any hash in self.rows {
+                self.misses_files(hash)
+            },
+            any row in if self.blocked == {} { self.rows } else { {} },
+            name: Name {
+                self.filter_is_wrong_about(Hash { torrent: row.torrent, name })
+            },
+        }
+    }
+
     // ---- Rules
 
     fn a_torrent_is_here_once(self) -> Bool {
@@ -375,6 +396,11 @@ model wrong_filter {
     ];
 }
 
+model wrong_about_a_row {
+    ..wrong_filter;
+    next = State::step_with_a_wrong_answer_about_a_row;
+}
+
 // So that the rules are about something.
 model torrents_are_saved {
     ..two_names;
@@ -408,6 +434,12 @@ model bug_blocks_only_in_memory {
 
 model bug_blocks_although_there_is_a_row {
     ..wrong_filter;
+    const BLOCKS_ALTHOUGH_THERE_IS_A_ROW = true;
+    expect = invariant(State::a_row_only_goes_if_somebody_deletes_it);
+}
+
+model bug_blocks_the_row_that_the_answer_is_about {
+    ..wrong_about_a_row;
     const BLOCKS_ALTHOUGH_THERE_IS_A_ROW = true;
     expect = invariant(State::a_row_only_goes_if_somebody_deletes_it);
 }
@@ -459,6 +491,17 @@ test real_crawler_with_a_wrong_filter {
     steps = 15;
 }
 
+test real_crawler_with_a_wrong_answer_about_a_row {
+    ..real_crawler;
+    model = wrong_about_a_row;
+    seeds = 60;
+    steps = 15;
+    // Nothing is blocked in memory then.
+    coverage = partial;
+    // The driver can be wrong about more hashes than this model.
+    disabled_every = 0;
+}
+
 // The triage as it was before:
 test bug_real_crawler_knows_one_name {
     ..real_crawler;
@@ -474,7 +517,7 @@ test bug_real_crawler_asks_about_one_name {
 }
 
 test bug_real_crawler_blocks_although_there_is_a_row {
-    ..real_crawler_with_a_wrong_filter;
+    ..real_crawler_with_a_wrong_answer_about_a_row;
     args = ["blocks-although-there-is-a-row"];
     expect = diverges;
 }

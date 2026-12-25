@@ -575,6 +575,10 @@ each step on PostgreSQL. The driver plays the nodes, the peers and whoever delet
 tests must fail: the triage as it was, the save as it was, a save that blocks a torrent which we have,
 and a crawler that refuses everything.
 
+Random steps rarely lead to a save of a torrent that we have already and that seems to be blocked: we estimate
+1 of 400 runs. So `wrong_about_a_row` only has the steps that lead there, and about half of its
+runs do.
+
 ```sh
 POSTGRES_DSN=postgres://.. spock test docs/dev/rust-rewrite/spec/torrent_two_names.spock
 ```
