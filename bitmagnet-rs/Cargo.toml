@@ -101,6 +101,7 @@ anyhow = "1"
 # Serialization + file-blob format (MessagePack -> ZSTD, mirrors the Go
 # `internal/blobmigration` serializer).
 serde = { version = "1", features = ["derive"] }
+rmp = "0.8"
 rmp-serde = "1"
 zstd = "0.13"
 # JSON — currently test-only (the tokenizer parity fixtures); pinned centrally

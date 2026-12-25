@@ -16,7 +16,7 @@
 //! format. (The outer ZSTD bytes are NOT compared: libzstd and klauspost
 //! produce different — but mutually decodable — frames at the same level.)
 
-use bitmagnet_model::{deserialize_files, serialize_files, BlobFile};
+use bitmagnet_model::{deserialize_files, length_of_list, serialize_files, BlobFile};
 
 fn f(index: u32, path: &str, extension: &str, size: u64) -> BlobFile {
     BlobFile {
@@ -62,6 +62,18 @@ fn rust_deserializes_real_go_blobs() {
     assert_eq!(deserialize_files(EDGE_BLOB).unwrap(), edge());
     assert_eq!(deserialize_files(SINGLE_BLOB).unwrap(), single());
     assert_eq!(deserialize_files(EMPTY_BLOB).unwrap(), empty());
+}
+
+#[test]
+fn the_length_of_real_go_blobs_is_known() {
+    for (blob, files) in [
+        (BASIC_BLOB, basic()),
+        (EDGE_BLOB, edge()),
+        (SINGLE_BLOB, single()),
+        (EMPTY_BLOB, empty()),
+    ] {
+        assert_eq!(length_of_list(blob).unwrap() as usize, files.len());
+    }
 }
 
 #[test]

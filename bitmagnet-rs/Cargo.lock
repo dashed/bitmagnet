@@ -1278,6 +1278,7 @@ version = "0.1.0"
 dependencies = [
  "bitmagnet-common",
  "bitmagnet-fts",
+ "rmp",
  "rmp-serde",
  "serde",
  "serde_json",

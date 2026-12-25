@@ -1247,6 +1247,7 @@ generated cleanup_parity          passed 600 tests, seed 20261224
     reached undated, and stays; waits, and stays, as old as one that goes
 generated feed_parity             passed 5000 tests, seed 20261224
     reached a failed search; a later page; an error of the protocol; capabilities
+    reached another number of files than the list has
     reached no such profile; no torrent; one torrent; several torrents
 generated feed_text               passed 5000 tests, seed 20261224
     reached a character that XML can't hold is replaced; markup is escaped
@@ -1342,6 +1343,9 @@ test observer_pg::a_restart_waits_for_an_open_transaction                       
 test job_parity::controls::each_outcome_is_a_run_of_the_model                         ok
 test job_parity::controls::a_deletion_does_not_depend_on_its_neighbours               ok
 test job_parity::controls::broken_workers_are_rejected_for_what_they_do               ok
+
+test files_pg::all_searches_know_how_many_files_there_are                             ok
+test feed_parity::files::tests::only_a_saved_number_may_differ_from_go                ok
 
 test bitmagnet_torznab::xml::writer::tests::a_parser_reads_back_every_character       ok
 test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it          ok

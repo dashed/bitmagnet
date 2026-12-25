@@ -59,6 +59,7 @@
 mod aggregations;
 mod criteria;
 mod facets;
+mod files;
 mod natural;
 mod options;
 mod order;
@@ -73,6 +74,7 @@ pub use criteria::{
     VideoCodec, VideoModifier, VideoResolution, VideoSource,
 };
 pub use facets::{fetch_aggregations, fetch_aggregations_grouped_for_candidates};
+pub use files::{number_of_files, numbers_of_files};
 pub use natural::natural_cmp;
 pub use options::{FacetRequest, SearchBuildConfig, SearchOptions, TorrentContentFacet};
 pub use order::{OrderDirection, TorrentContentOrder, TorrentContentOrderField};
