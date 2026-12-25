@@ -120,8 +120,6 @@ struct Happened {
     repeated: BTreeSet<Change>,
     not_found: bool,
     failed: bool,
-    /// A purge had to wait for a worker.
-    a_purge_waited: bool,
     /// A deletion was repeated after someone had imported the torrent.
     an_import_was_deleted: bool,
     /// A reprocess met a job that waits for its next try.
@@ -137,7 +135,7 @@ struct Happened {
 impl Happened {
     fn each(&self) -> Result<()> {
         eprintln!("{self:?}");
-        // Today's purge can't be committed while a job runs.
+        // Today's purge can't be committed while a job runs: that is the test `a_purge_waits`.
         let between = Change::ALL
             .into_iter()
             .filter(|change| *change != Change::Purge);
@@ -148,7 +146,6 @@ impl Happened {
                     .all(|change| self.repeated.contains(change))
                 && self.not_found
                 && self.failed
-                && self.a_purge_waited
                 && self.an_import_was_deleted
                 && self.met_a_delayed_job
                 && self.put_back
@@ -761,7 +758,6 @@ impl World {
         };
         let imports = self.imports;
         let happened = &mut self.happened;
-        happened.a_purge_waited |= !took && change == Change::Purge;
         happened.not_found |= answer == Some(Answer::NotFound);
         if answer == Some(Answer::Done) {
             if between {

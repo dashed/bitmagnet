@@ -1116,9 +1116,9 @@ stand-in, and so is the importer. The crawler isn't there.
 
 `spock test` doesn't mind if a driver ends with an error. So `as_before` writes a file, only if each of
 these came up: every change but the purge between the worker's read and its write, every change a
-second time, a purge that has to wait, a torrent that is gone, a database that fails, a deletion that
-hits an import, a reprocess with a job that waits for its next try, a torrent that the worker puts
-back, and a job that fails for each of the two reasons. CI looks for that file.
+second time, a torrent that is gone, a database that fails, a deletion that hits an import, a reprocess
+with a job that waits for its next try, a torrent that the worker puts back, and a job that fails for
+each of the two reasons. CI looks for that file. That a purge has to wait is what `a_purge_waits` shows.
 
 ```sh
 export BITMAGNET_PROCESSOR_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable'
