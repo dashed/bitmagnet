@@ -880,12 +880,13 @@ version = "0.1.0"
 name = "bitmagnet-blocking"
 version = "0.1.0"
 dependencies = [
- "async-trait",
+ "anyhow",
  "bitmagnet-bloom",
  "bitmagnet-campaign",
  "bitmagnet-model",
- "chrono",
  "ephyra",
+ "futures",
+ "reqwest",
  "serde_json",
  "sqlx",
  "thiserror 2.0.18",
@@ -896,6 +897,7 @@ dependencies = [
 name = "bitmagnet-bloom"
 version = "0.1.0"
 dependencies = [
+ "ephyra",
  "fastrand",
  "serde",
  "serde_json",
@@ -1246,7 +1248,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bitmagnet-blocking",
- "bitmagnet-bloom",
  "bitmagnet-campaign",
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",

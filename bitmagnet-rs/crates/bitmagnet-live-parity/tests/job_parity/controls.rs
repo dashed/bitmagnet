@@ -8,13 +8,13 @@ use std::collections::BTreeSet;
 
 use bitmagnet_campaign::Refusal;
 use bitmagnet_commit_trace::process_torrent::UNOBSERVED;
-use bitmagnet_commit_trace::reader::{Campaign, Expected as Covers, Reason};
+use bitmagnet_commit_trace::reader::{Campaign, Expected as Covers, Reason, Verdict};
 use bitmagnet_queue::{
     insert_job_idempotent_with_executor, process_torrent_job, ProcessTorrentParams, QueueJobOptions,
 };
 
 use crate::scenario::{Details, Hint, Job, Kind, Scenario, Title, Torrent};
-use crate::settlement::{Around, Fate, Objection, Polled, Settled, DELETES};
+use crate::settlement::{Around, Fate, Objection, Polled, Settled};
 use crate::{has_torrent, judge, store, unlisted, Judged, Sides};
 
 fn torrent(name: &str) -> Torrent {
@@ -204,7 +204,7 @@ fn each_outcome_is_a_run_of_the_model() {
         let run = run.replace(' ', "-").to_lowercase();
         let judged = judge(&sides, &run, &scenario, around, &|| sides.poll(&scenario));
         assert_eq!(judged.expected.fate, fate, "{name}");
-        assert_eq!(judged.expected.excluded, None, "{name}");
+        assert!(!judged.expected.excluded, "{name}");
         assert!(judged.wrong.is_empty(), "{name}: {:#?}", judged.wrong);
         campaign.add(name, &judged.rust.verdict.expect("not excluded"));
     }
@@ -236,8 +236,7 @@ fn each_outcome_is_a_run_of_the_model() {
 }
 
 /// The worker deletes a torrent whatever else its job names, unless the whole job
-/// is Go's. Where it does, Spock has no words for the run. Everything else about
-/// the job is checked, and a worker that skips the deletion is not left out.
+/// is Go's.
 #[test]
 #[ignore = "needs BITMAGNET_JOB_ORACLE and POSTGRES_DSN"]
 fn a_deletion_does_not_depend_on_its_neighbours() {
@@ -284,7 +283,7 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
         ),
     ];
     let own_hashes = |salt: i64, mut scenario: Scenario| {
-        // The workers remember what they blocked, and may delete it once more.
+        // What one case blocks must not be known to the next.
         scenario.salt += salt + 1;
         scenario
     };
@@ -305,8 +304,10 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
         assert_eq!(expected.fate, fate, "{name}");
         assert!(wrong.is_empty(), "{name}: {wrong:#?}");
         let deletes = fate != Fate::LeftToGo;
-        assert_eq!(settled.left_out, deletes.then_some(DELETES), "{name}");
-        assert_eq!(settled.verdict.is_none(), deletes, "{name}");
+        assert!(
+            matches!(settled.verdict, Some(Verdict::Conforms(_))),
+            "{name}"
+        );
         let left = sides.runtime.block_on(store::read(&sides.rust_db, ""));
         let at = scenario.torrents.iter().position(|t| t.banned);
         let doomed = scenario.info_hash(at.expect("one to delete"));
@@ -327,7 +328,6 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
         Around::default(),
         &poll,
     );
-    assert_eq!(settled.left_out, None);
     assert_eq!(
         refusal(&settled.objections),
         Some((POLL, &Reason::NotEnabled)),
