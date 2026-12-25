@@ -1,0 +1,8 @@
+% Only the batch handler plans, and only the planner has the proven plan.
+%
+% The theorems in bitmagnet-proofs are about this plan. No torrent is left out, and none stands in it twice.
+door("bitmagnet_queue::batch::BatchPlanner", "crates/bitmagnet-queue/src/batch_handler.rs").
+door("bitmagnet_batch_plan::Chunk", "crates/bitmagnet-queue/src/batch.rs").
+door("bitmagnet_batch_plan::Plan", "crates/bitmagnet-queue/src/batch.rs").
+door("bitmagnet_batch_plan::Request", "crates/bitmagnet-queue/src/batch.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
