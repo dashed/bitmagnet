@@ -14,7 +14,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: proofs-${{ github.ref }}
+  # Each commit of the main line keeps its own run. In one group, GitHub cancels a run that waits as soon as
+  # the next one does.
+  group: proofs-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -23,6 +25,9 @@ jobs:
     name: which proofs have to run
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: read
     outputs:
       lean: ${{ steps.changes.outputs.lean }}
       kani: ${{ steps.changes.outputs.kani }}
@@ -30,13 +35,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          # The whole history, and of older files only what is asked for.
+          fetch-depth: 0
+          filter: blob:none
       - id: changes
         env:
-          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = push ]; then
-            git fetch --quiet --depth=1 origin "$BEFORE" || echo "$BEFORE is gone, so everything runs."
+            BEFORE="$(.github/verified.py since "$GITHUB_SHA")" || echo "Nothing is verified yet, so everything runs."
+            export BEFORE
           fi
           said="$(.github/changed.py proofs)"
           echo "$said" | tee -a "$GITHUB_OUTPUT"

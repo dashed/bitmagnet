@@ -19,6 +19,8 @@ What an image is made of stands in its Dockerfile: the packages behind `cargo bu
 `COPY` takes from outside of `bitmagnet-rs`. Of the files that all images share, only the part
 counts that this one uses: of `Cargo.toml` and `Cargo.lock` its dependencies, and of the workflow
 the job that builds it. That the lock file fits to all manifests is checked by the clippy job.
+
+Whatever is left out also goes into a notice, and verified.py takes no other reason for a skipped job.
 """
 
 import json
@@ -29,6 +31,9 @@ import sys
 import tomllib
 from fnmatch import fnmatchcase
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+from verified import RECORD, names, starts, triggers
 
 ROOT = Path(__file__).resolve().parents[1]
 RUST = ROOT / "bitmagnet-rs"
@@ -144,6 +149,13 @@ def to_build(images, files, before, after):
     return build
 
 
+def record(workflow, jobs, **more):
+    """Says on GitHub which jobs are left out, by the names that they have there."""
+    called = names((ROOT / workflow).read_text())
+    said = json.dumps({"jobs": [called[job] for job in jobs], **more}).replace("%", "%25")
+    print(f"::notice title={RECORD}::{said}", file=sys.stderr)
+
+
 def git(*args):
     return subprocess.run(["git", "-C", str(ROOT), *args], check=True, capture_output=True,
                           text=True).stdout
@@ -162,8 +174,12 @@ def images_to_build(images):
     if not (changed := changes()):
         return images
     base, files = changed
-    return to_build(images, files, lambda file: git("show", f"{base}:{file}"),
-                    lambda file: (ROOT / file).read_text())
+    build = to_build(images, files, lambda file: git("show", f"{base}:{file}"),
+                     lambda file: (ROOT / file).read_text())
+    if left := [image for image in images if image not in build]:
+        text = (ROOT / WORKFLOW).read_text()
+        record(WORKFLOW, [Image(image, crates()).job(text).partition(":")[0] for image in left], since=base)
+    return build
 
 
 # What the jobs for Go do not read. A `*` stands for slashes, too.
@@ -216,7 +232,13 @@ def to_run(workflow, files):
 def jobs_to_run(workflow):
     if not (changed := changes()):
         return list(JOBS[workflow])
-    return to_run(workflow, changed[1])
+    base, files = changed
+    run = to_run(workflow, files)
+    if left := [job for job in JOBS[workflow] if job not in run]:
+        # The languages of CodeQL share one job.
+        jobs = left if workflow != "codeql.yml" else [] if run else ["analyze"]
+        record(f".github/workflows/{workflow}", jobs, since=base, without=left)
+    return run
 
 
 SPEC = "docs/dev/rust-rewrite/spec"
@@ -274,9 +296,10 @@ def kani_has_to_run(run, files, sections, proven, workspace):
 
 
 def before_this():
-    """The commit to compare with for the proofs, also on the main line. None if it isn't here.
+    """The commit to compare with for the proofs. None if there is none.
 
-    proofs.yml fetches it. This doesn't, as that would cut off the history of a whole clone."""
+    On the main line this is the last one that is verified, and proofs.yml says which. The one just before may have
+    lost its run to a newer one, and then nobody has looked at its changes."""
     if os.environ.get("GITHUB_EVENT_NAME") != "push":
         return (changes() or [None])[0]
     try:
@@ -313,10 +336,15 @@ def proofs_to_run():
     without = [run for run in runs if not kani_has_to_run(run, files, sections, proven, workspace)]
     print(f"{len(files)} files have changed, and {len(without)} of {len(runs)} runs of Kani are left out",
           file=sys.stderr)
+    left = []
     if not lean_has_to_run(files, sections):
+        left.append("proofs")
         yield "lean=unchanged"
     if runs and without == runs:
+        left.append("kani")
         yield "kani=unchanged"
+    if left or without:
+        record(PROOFS, left, since=base, without=without)
     yield "without=" + json.dumps([{"run": run} for run in without])
 
 
@@ -496,27 +524,14 @@ STARTS_RUST = [
 ]
 
 
-def starts(paths, files):
-    """Whether GitHub starts a workflow with these `paths`: the last one that fits a file decides."""
-    def fits(file):
-        last = False
-        for path in paths:
-            pattern = re.escape(path.removeprefix("!")).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*")
-            if re.fullmatch(pattern.replace(r"\*", "[^/]*"), file):
-                last = not path.startswith("!")
-        return last
-
-    return any(fits(file) for file in files)
-
-
 def control_starts():
     """What is wrong with the `paths` of rust.yml."""
-    lists = [re.findall(r'- "(.+)"\n', part) for part in re.findall(
-        r'(?m)^    paths:\n((?:      - ".+"\n)+)', (ROOT / WORKFLOW).read_text())]
-    if len(lists) != 2 or lists[0] != lists[1]:
+    text = (ROOT / WORKFLOW).read_text()
+    events = triggers(text)
+    if events["push"]["paths"] != events["pull_request"]["paths"]:
         yield "rust.yml has not the same paths for a push and for a pull request"
     for files, expected in STARTS_RUST:
-        if any(starts(paths, files) != expected for paths in lists):
+        if any(starts(text, event, files) != expected for event in events):
             yield f"{files}: rust.yml " + ("does not start" if expected else "starts")
 
 

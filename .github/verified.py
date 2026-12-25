@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""Is a commit verified? Yes only if every check that it needs has run on it and passed.
+
+  verified.py head COMMIT           may this head of a pull request be merged?
+  verified.py line COMMIT           has this commit of the main line had its complete run?
+  verified.py status COMMIT         writes the answer to GitHub, as the status `verified` of the commit
+  verified.py since COMMIT          the last verified commit of the main line before this one
+  verified.py replaced COMMIT...    the unfinished runs of the main line that nobody needs. The tip needs
+                                    its runs, and so do these commits
+  verified.py controls              whether this script itself gives the right answers
+
+Exit 0 is yes, 1 is no, and 3 is a commit that isn't on the main line, for `line`.
+
+A workflow that should have started and didn't is a no, and so is a check that is cancelled or still
+runs. A skipped one needs a reason: changed.py has left it out and says so in a notice, or it stands in
+ELSEWHERE.
+
+A head that only takes in the main line needs no run of its own if git makes the same merge without
+help. Then the commit before it counts, unless something has failed on the merge itself.
+
+On the main line a workflow with `paths` doesn't start for each commit. What counts is its run on the
+last commit that it starts for. That needs git with the history, and GitHub through `gh`.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ.get("REPOSITORY") or Path(__file__).resolve().parents[1])
+GITHUB = "repos/dashed/bitmagnet"
+MAIN = "alberto/my-fork"
+WORKFLOWS = ".github/workflows/"
+NAME = "verified"
+# The title of the notice in which changed.py says what it has left out.
+RECORD = "left out"
+# The jobs that ask changed.py, and so can have such a notice.
+DECIDERS = {"which checks have to run", "which images have changed", "which languages to analyze",
+            "which proofs have to run"}
+# Jobs that don't belong to these events. They publish something.
+ELSEWHERE = {
+    "publish digest-authoritative GraphQL API image": {"pull_request"},
+    "publish digest-authoritative schema migrator image": {"pull_request"},
+    "Publish Docker multi-arch manifest": {"pull_request"},
+    "Build distribution binaries": {"pull_request", "push"},  # only for a tag
+}
+# How far back to look for the last run of a workflow with `paths`.
+FAR = 1000
+
+
+def git(*args, **options):
+    return subprocess.run(["git", "-C", str(ROOT), *args], check=True, capture_output=True, text=True,
+                          **options).stdout.strip()
+
+
+def git_says(*args):
+    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, check=False).returncode == 0
+
+
+def github(path, *args):
+    """All that GitHub answers, page by page."""
+    said = subprocess.run(["gh", "api", *args, f"{GITHUB}/{path}"], check=True, capture_output=True, text=True).stdout
+    decoder, pages = json.JSONDecoder(), []
+    while said := said.strip():
+        page, end = decoder.raw_decode(said)
+        pages.append(page)
+        said = said[end:]
+    return pages
+
+
+# What a workflow says about itself. There is no reader for YAML here, so whatever is written in another
+# way than ours is an error.
+
+def triggers(text):
+    """The events of a workflow, each with its filters."""
+    block = re.search(r"(?m)^on:\n((?:[ #].*\n|\n)+)", text)
+    if not block:
+        raise SystemExit("a workflow has no readable `on:`")
+    events, event, key = {}, None, None
+    for line in block[1].splitlines():
+        line = re.sub(r"\s+#.*$|^\s*#.*$", "", line)
+        if not line.strip():
+            continue
+        if found := re.fullmatch(r"  (\w+):", line):
+            event = events[found[1]] = {}
+        elif found := re.fullmatch(r"    ([\w-]+):\s*(.*)", line):
+            key = event[found[1]] = re.findall(r"[^\s,\[\]\"']+", found[2])
+        elif found := re.fullmatch(r"      - [\"']?(.*?)[\"']?", line):
+            key.append(found[1])
+    return events
+
+
+def names(text):
+    """The jobs of a workflow, and the names that GitHub shows for them if they are skipped."""
+    found = {}
+    for part in re.split(r"(?m)^(?=  [\w-]+:\s*$)", text.partition("\njobs:\n")[2]):
+        if job := re.match(r"  ([\w-]+):", part):
+            name = re.search(r"(?m)^    name: (.+)$", part)
+            found[job[1]] = name[1].strip() if name else job[1]
+    return found
+
+
+def fits(patterns, name):
+    """GitHub's rule: the last pattern that fits decides."""
+    last = False
+    for pattern in patterns:
+        wanted = re.escape(pattern.removeprefix("!")).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*")
+        if re.fullmatch(wanted.replace(r"\*", "[^/]*"), name):
+            last = not pattern.startswith("!")
+    return last
+
+
+def filters(text, event):
+    """What this workflow asks of a push to the main line, or of a pull request for it. None if it never starts."""
+    asked = triggers(text).get(event)
+    if asked is None:
+        return None
+    if unknown := asked.keys() - {"branches", "paths", "tags"}:
+        raise SystemExit(f"a workflow has the filters {unknown}, which I don't know")
+    if "tags" in asked and "branches" not in asked or not fits(asked.get("branches", ["**"]), MAIN):
+        return None
+    return asked
+
+
+def starts(text, event, files):
+    """Whether GitHub starts this workflow for a change of these files."""
+    asked = filters(text, event)
+    return asked is not None and ("paths" not in asked or any(fits(asked["paths"], file) for file in files))
+
+
+def workflows(commit):
+    listed = git("ls-tree", "--name-only", commit, WORKFLOWS).splitlines()
+    return {path: git("show", f"{commit}:{path}") + "\n" for path in listed if path.endswith((".yml", ".yaml"))}
+
+
+def changed(before, after):
+    return git("diff", "--name-only", "--no-renames", "-z", before, after).split("\0")[:-1]
+
+
+# The judgement. It only sees what GitHub has said, so the controls can say something else.
+
+def judge(commit, event, expected, runs, checks, record, verified=lambda commit: False):
+    """What is missing for a yes, as pairs of a kind and a text.
+
+    `expected` are the workflows that have to be there. `record` gives what the job with an id has left
+    out, and `verified` whether a commit is."""
+    newest = {}
+    for run in runs:
+        if run["head_sha"] == commit and run["event"] in ("push", "pull_request"):
+            key = run["path"], run["event"]
+            newest[key] = max(run, newest.get(key, run), key=lambda run: run["id"])
+    for path in sorted(expected):
+        if (path, event) not in newest:
+            yield "missing", f"{path.removeprefix(WORKFLOWS)} has not run"
+    for (path, its_event), run in sorted(newest.items()):
+        inside = [check for check in checks if check["check_suite"]["id"] == run["check_suite_id"]]
+        yield from judge_run(path.removeprefix(WORKFLOWS), its_event, run, inside, record, verified)
+    # What isn't from a workflow, such as the findings of CodeQL. A run that somebody starts by hand, or
+    # that a clock starts, says nothing about the commit.
+    suites = {run["check_suite_id"] for run in runs}
+    for check in checks:
+        if check["check_suite"]["id"] not in suites:
+            yield from judge_end(check["name"], check, ("success", "neutral", "skipped"))
+
+
+def judge_end(name, it, good=("success",)):
+    if it["status"] != "completed":
+        yield "waiting", f"{name} is {it['status']}"
+    elif it["conclusion"] not in good:
+        failed = it["conclusion"] not in ("cancelled", "skipped", "stale")
+        yield "failed" if failed else "missing", f"{name}: {it['conclusion']}"
+
+
+def judge_run(name, event, run, checks, record, verified):
+    ended = list(judge_end(name, run))
+    wrong = list(ended)
+    if run["status"] != "completed":
+        open_ones = sum(check["status"] != "completed" for check in checks)
+        wrong = [("waiting", f"{name} is {run['status']}, with {open_ones} unfinished jobs")]
+        return wrong + [(kind, text) for check in checks if check["status"] == "completed"
+                        for kind, text in judge_end(f"{name}, {check['name']}", check) if kind == "failed"]
+    if not checks:
+        wrong.append(("missing", f"{name} has no jobs"))
+    left_out = set()
+    for check in checks:
+        if check["name"] in DECIDERS and check["conclusion"] == "success":
+            for said in record(check["id"]):
+                since = said.get("since")
+                if event == "push" and not (since and verified(since)):
+                    wrong.append(("missing", f"{name} leaves out what has not changed since {str(since)[:9]}, "
+                                             "and that is not verified"))
+                left_out |= set(said["jobs"])
+    for check in checks:
+        if check["conclusion"] == "skipped":
+            if check["name"] not in left_out and event not in ELSEWHERE.get(check["name"], ()):
+                wrong.append(("missing", f"{name}, {check['name']}: skipped, and nobody says why"))
+        else:
+            wrong += judge_end(f"{name}, {check['name']}", check)
+    # A job says more than its workflow, if it is as bad.
+    return wrong[1:] if wrong[0:1] == ended and any(kind == ended[0][0] for kind, _ in wrong[1:]) else wrong
+
+
+class GitHub:
+    """What it says about commits, each asked only once."""
+
+    def __init__(self):
+        self.known = {}
+
+    def about(self, commit):
+        if commit not in self.known:
+            runs = [run for page in github(f"actions/runs?head_sha={commit}&per_page=100", "--paginate")
+                    for run in page["workflow_runs"]]
+            checks = [check for page in github(f"commits/{commit}/check-runs?per_page=100", "--paginate")
+                      for check in page["check_runs"]]
+            self.known[commit] = runs, checks
+        return self.known[commit]
+
+    def record(self, check):
+        return [json.loads(note["message"]) for page in github(f"check-runs/{check}/annotations?per_page=100")
+                for note in page if note["title"] == RECORD]
+
+    def with_status(self, commits):
+        """Those of at most 100 commits that have the status `verified`, in one question."""
+        if not commits:
+            return []
+        owner, name = GITHUB.split("/")[1:]
+        asked = " ".join(f'c{number}: object(oid: "{commit}") {{ ... on Commit {{ status {{ context(name: "{NAME}") '
+                         "{ state } } } }" for number, commit in enumerate(commits))
+        query = f'{{ repository(owner: "{owner}", name: "{name}") {{ {asked} }} }}'
+        said = json.loads(subprocess.run(["gh", "api", "graphql", "-f", f"query={query}"], check=True,
+                                         capture_output=True, text=True).stdout)["data"]["repository"]
+        return [commit for number, commit in enumerate(commits)
+                if (((said[f"c{number}"] or {}).get("status") or {}).get("context") or {}).get("state") == "SUCCESS"]
+
+    def has_status(self, commit):
+        return bool(self.with_status([commit]))
+
+    def judge(self, commit, event, expected, only=False):
+        """All about this commit, or `only` about the expected workflows."""
+        runs, checks = self.about(commit)
+        if only:
+            suites = {run["check_suite_id"] for run in runs if run["path"] in expected}
+            runs = [run for run in runs if run["path"] in expected]
+            checks = [check for check in checks if check["check_suite"]["id"] in suites]
+        return list(judge(commit, event, expected, runs, checks, self.record, self.has_status))
+
+
+# A pull request
+
+def line():
+    """The commits of the main line, the newest first."""
+    return git("rev-list", "--first-parent", f"--max-count={FAR}", f"origin/{MAIN}").split()
+
+
+def started_from(commit):
+    """The commit of the main line that a branch has last taken in, also if the branch is merged since."""
+    commits = line()
+    if not git_says("merge-base", "--is-ancestor", commit, commits[0]):
+        return git("merge-base", commits[0], commit)
+    has_it, has_not = 0, len(commits)
+    while has_not - has_it > 1:
+        middle = (has_it + has_not) // 2
+        if git_says("merge-base", "--is-ancestor", commit, commits[middle]):
+            has_it = middle
+        else:
+            has_not = middle
+    if has_not == len(commits):
+        raise SystemExit(f"{commit[:9]} is too old")
+    return git("merge-base", commits[has_not], commit)
+
+
+def expected_of(commit):
+    """The workflows that a pull request with this head starts."""
+    files = changed(started_from(commit), commit)
+    return {path for path, text in workflows(commit).items() if starts(text, "pull_request", files)}
+
+
+def before_clean_merge(commit):
+    """The branch before this commit, if this only takes in the main line, and git does the same alone."""
+    parents = git("rev-list", "--parents", "-n1", commit).split()[1:]
+    if len(parents) != 2 or parents[1] not in line():
+        return None
+    merged = subprocess.run(["git", "-C", str(ROOT), "merge-tree", "--write-tree", *parents],
+                            capture_output=True, text=True, check=False)
+    same = merged.returncode == 0 and merged.stdout.split()[0] == git("rev-parse", f"{commit}^{{tree}}")
+    return parents[0] if same else None
+
+
+def judge_head(commit, judgement):
+    """The commit that counts, how many clean merges came after it, and what is missing for a yes."""
+    merges = 0
+    while True:
+        wrong = judgement(commit)
+        before = before_clean_merge(commit) if wrong else None
+        if not before or any(kind == "failed" for kind, _ in wrong):
+            return commit, merges, wrong
+        commit, merges = before, merges + 1
+
+
+# The main line
+
+def needed_by(commit, commits):
+    """The runs that say whether this commit of the main line is good: for each workflow the last commit that starts
+    it. And the workflows without one."""
+    listed = {path for path, text in workflows(commit).items() if filters(text, "push") is not None}
+    needed, here = {}, commits.index(commit)
+    for at, before in zip(commits[here:], commits[here + 1:]):
+        if not (rest := listed - needed.keys()):
+            break
+        files = changed(before, at)
+        for path in rest:
+            text = subprocess.run(["git", "-C", str(ROOT), "show", f"{at}:{path}"], capture_output=True, text=True,
+                                  check=False).stdout
+            if text and starts(text, "push", files):
+                needed[path] = at
+    return needed, listed - needed.keys()
+
+
+def judge_line(commit, commits, judgement):
+    """`judgement` takes a commit, its workflows, and whether only these count."""
+    needed, never = needed_by(commit, commits)
+    wrong = [("missing", f"{path.removeprefix(WORKFLOWS)} has never run") for path in sorted(never)]
+    for at in sorted({commit, *needed.values()}, key=commits.index):
+        paths = {path for path, its in needed.items() if its == at}
+        for kind, text in judgement(at, paths, at != commit):
+            wrong.append((kind, text if at == commit else f"{text}, at {at[:9]}"))
+    return wrong
+
+
+def replaced(keep, commits, unfinished, verified):
+    """The unfinished runs that no commit needs: not the tip, nor one of `keep`, unless a later one is `verified`."""
+    last = min((commits.index(commit) for commit in verified), default=len(commits))
+    wanted = {commits[0], *keep} & set(commits[:last])
+    needed = {(path, at) for commit in wanted for path, at in needed_by(commit, commits)[0].items()}
+    return [run for run in unfinished
+            if run["head_sha"] in commits and (run["path"], run["head_sha"]) not in needed]
+
+
+# The commands
+
+def tell(yes, no, wrong):
+    print(yes if not wrong else "\n".join([no, *(f"  {text}" for _, text in wrong)]))
+    return 1 if wrong else 0
+
+
+def head(commit):
+    if commit in line():
+        raise SystemExit(f"{commit[:9]} is on the main line already")
+    said = GitHub()
+    counts, merges, wrong = judge_head(
+        commit, lambda commit: said.judge(commit, "pull_request", expected_of(commit)))
+    after = f", and {merges} clean merges of the main line after it" if merges else ""
+    return tell(f"verified: {counts[:9]}{after}", f"not verified: {counts[:9]}{after}", wrong)
+
+
+def on_the_line(commit):
+    commits = line()
+    if commit not in commits:
+        print(f"{commit[:9]} is not on the main line, so no complete run of GitHub's covers it. What counts there is "
+              "the list of tests that its lane has run.")
+        return 3
+    said = GitHub()
+    wrong = judge_line(commit, commits, lambda at, paths, only: said.judge(at, "push", paths, only))
+    return tell(f"verified: {commit[:9]} of the main line", f"not verified: {commit[:9]} of the main line", wrong)
+
+
+def still_runs(commit):
+    """The workflows that haven't ended. One question, for the many times in which there are some."""
+    runs = [run for page in github(f"actions/runs?head_sha={commit}&per_page=100", "--paginate")
+            for run in page["workflow_runs"] if run["event"] in ("push", "pull_request")]
+    return sorted({run["name"] for run in runs if run["status"] != "completed"})
+
+
+def write_status(commit):
+    if running := still_runs(commit):
+        return say(commit, "pending", f"waits for {', '.join(running)}"[:140])
+    said, commits = GitHub(), line()
+    if commit in commits:
+        wrong = judge_line(commit, commits, lambda at, paths, only: said.judge(at, "push", paths, only))
+    else:
+        wrong = said.judge(commit, "pull_request", expected_of(commit))
+    # A workflow can be missing only because its turn hasn't come.
+    order = [text for wanted in ("failed", "waiting", "missing") for kind, text in wrong if kind == wanted]
+    kinds = {kind for kind, _ in wrong}
+    state = "success" if not wrong else "pending" if "waiting" in kinds and "failed" not in kinds else "failure"
+    more = f" (and {len(order) - 1} more)" if len(order) > 1 else ""
+    return say(commit, state, f"{order[0][:139 - len(more)]}{more}" if order else "all that it needs has passed")
+
+
+def say(commit, state, text):
+    github(f"statuses/{commit}", "-f", f"state={state}", "-f", f"context={NAME}", "-f", f"description={text}")
+    print(f"{commit[:9]} {state}: {text}")
+    return 0
+
+
+def since(commit):
+    commits = line()
+    found = GitHub().with_status(commits[commits.index(commit) + 1:][:100])
+    print(*found[:1])
+    return 0 if found else 1
+
+
+def print_replaced(keep):
+    commits = line()
+    said = GitHub()
+    runs = [run for page in github(f"actions/runs?branch={MAIN}&event=push&per_page=100")
+            for run in page["workflow_runs"] if run["status"] != "completed"]
+    for run in replaced(keep, commits, runs, said.with_status(commits[:100])):
+        print(run["id"], run["status"], run["head_sha"][:9], run["name"], sep="\t")
+    return 0
+
+
+if __name__ == "__main__":
+    match sys.argv[1:]:
+        case ["controls"]:
+            sys.dont_write_bytecode = True
+            from verified_controls import controls
+            sys.exit(controls())
+        case [("head" | "line" | "status" | "since" | "replaced") as command, *named] if named or command == "replaced":
+            commits = [git("rev-parse", "--verify", f"{name}^{{commit}}") for name in named]
+            if command == "replaced":
+                sys.exit(print_replaced(commits))
+            does = {"head": head, "line": on_the_line, "status": write_status, "since": since}[command]
+            sys.exit(max(does(commit) for commit in commits))
+        case _:
+            sys.exit(__doc__)

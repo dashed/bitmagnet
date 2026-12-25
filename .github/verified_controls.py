@@ -1,0 +1,358 @@
+"""Does verified.py say no where it has to, and for the right reason? `verified.py controls` runs this."""
+
+import re
+import tempfile
+from pathlib import Path
+
+import verified
+from verified import WORKFLOWS, git, judge, judge_head, judge_line, names, needed_by, replaced, triggers
+
+COMMIT, OTHER = "a" * 40, "b" * 40
+CHECKS, RUST = WORKFLOWS + "checks.yml", WORKFLOWS + "rust.yml"
+PUBLISH = "publish digest-authoritative GraphQL API image"
+
+
+class World:
+    """What GitHub says about a commit with two workflows. Everything is as it should be."""
+
+    def __init__(self, event="pull_request"):
+        self.event, self.commit, self.since = event, COMMIT, OTHER
+        self.runs, self.checks, self.records, self.verified = [], [], {}, set()
+        self.run(1, CHECKS, {"which checks have to run": "success", "lint": "success", "test": "skipped"})
+        self.run(2, RUST, {"clippy": "success", "test": "success",
+                           PUBLISH: "skipped" if event == "pull_request" else "success"})
+        self.records[self.check("which checks have to run")["id"]] = [{"jobs": ["test"], "since": OTHER}]
+        self.verified.add(OTHER)
+
+    def run(self, number, path, jobs, **more):
+        self.runs.append({"id": number, "check_suite_id": number, "path": path, "event": self.event,
+                          "head_sha": COMMIT, "status": "completed", "conclusion": "success", **more})
+        for name, conclusion in jobs.items():
+            self.checks.append({"id": 100 * number + len(self.checks), "name": name, "status": "completed",
+                                "conclusion": conclusion, "check_suite": {"id": number}})
+
+    def check(self, name, suite=None):
+        return next(check for check in self.checks
+                    if check["name"] == name and suite in (None, check["check_suite"]["id"]))
+
+    def wrong(self):
+        return [f"{kind}: {text}" for kind, text in judge(
+            self.commit, self.event, {CHECKS, RUST}, self.runs, self.checks,
+            lambda check: self.records.get(check, []), self.verified.__contains__)]
+
+
+def no_workflow(world):
+    world.runs.pop()
+    world.checks = [check for check in world.checks if check["check_suite"]["id"] == 1]
+
+
+def cancelled(world):
+    world.runs[1]["conclusion"] = world.check("clippy")["conclusion"] = "cancelled"
+
+
+def cancelled_before_a_job(world):
+    world.runs[1]["conclusion"] = "cancelled"
+    world.checks = [check for check in world.checks if check["check_suite"]["id"] == 1]
+
+
+def failed_before_a_job(world):
+    cancelled_before_a_job(world)
+    world.runs[1]["conclusion"] = "startup_failure"
+
+
+def failed(world):
+    world.runs[1]["conclusion"] = world.check("clippy")["conclusion"] = "failure"
+
+
+def still_runs(world):
+    world.runs[1].update(status="in_progress", conclusion=None)
+    world.check("clippy").update(status="queued", conclusion=None)
+
+
+def no_reason(world):
+    world.records.clear()
+
+
+def another_reason(world):
+    world.records[world.check("which checks have to run")["id"]][0]["jobs"] = ["generated"]
+
+
+def reason_of_a_failure(world):
+    world.runs[0]["conclusion"] = world.check("which checks have to run")["conclusion"] = "failure"
+
+
+def reason_of_another_job(world):
+    """Only a job that asks changed.py can give a reason."""
+    world.records = {world.check("lint")["id"]: [{"jobs": ["test"], "since": OTHER}]}
+
+
+def reason_of_another_workflow(world):
+    world.check("test", 2)["conclusion"] = "skipped"
+
+
+def another_commit(world):
+    for run in world.runs:
+        run["head_sha"] = OTHER
+
+
+def cancelled_later(world):
+    world.run(3, RUST, {"clippy": "cancelled"}, conclusion="cancelled")
+
+
+def green_later(world):
+    cancelled(world)
+    world.run(3, RUST, {"clippy": "success"})
+
+
+def by_hand(world):
+    world.run(3, WORKFLOWS + "planted-bugs.yml", {"planted": "failure"}, conclusion="failure",
+              event="workflow_dispatch")
+
+
+def by_hand_only(world):
+    world.runs[1]["event"] = "workflow_dispatch"
+
+
+def findings(world):
+    world.checks.append({"id": 9, "name": "CodeQL", "status": "completed", "conclusion": "failure",
+                         "check_suite": {"id": 9}})
+
+
+def nothing_to_find(world):
+    findings(world)
+    world.checks[-1]["conclusion"] = "neutral"
+
+
+def still_looks(world):
+    findings(world)
+    world.checks[-1].update(status="in_progress", conclusion=None)
+
+
+def publish_skipped(world):
+    world.check(PUBLISH)["conclusion"] = "skipped"
+
+
+def base_not_verified(world):
+    world.verified.clear()
+
+
+NOBODY = "missing: checks.yml, test: skipped, and nobody says why"
+# What is changed, for a pull request or a push, and all that has to be said about it.
+FAULTS = [
+    (None, "pull_request", []),
+    (None, "push", []),
+    (no_workflow, "pull_request", ["missing: rust.yml has not run"]),
+    (cancelled, "pull_request", ["missing: rust.yml, clippy: cancelled"]),
+    (cancelled_before_a_job, "push", ["missing: rust.yml has no jobs"]),
+    (failed_before_a_job, "push", ["failed: rust.yml: startup_failure", "missing: rust.yml has no jobs"]),
+    (failed, "pull_request", ["failed: rust.yml, clippy: failure"]),
+    (still_runs, "pull_request", ["waiting: rust.yml is in_progress, with 1 unfinished jobs"]),
+    (no_reason, "pull_request", [NOBODY]),
+    (another_reason, "pull_request", [NOBODY]),
+    (reason_of_a_failure, "pull_request", ["failed: checks.yml, which checks have to run: failure", NOBODY]),
+    (reason_of_another_job, "pull_request", [NOBODY]),
+    (reason_of_another_workflow, "pull_request", ["missing: rust.yml, test: skipped, and nobody says why"]),
+    (another_commit, "pull_request", ["missing: checks.yml has not run", "missing: rust.yml has not run"]),
+    (cancelled_later, "pull_request", ["missing: rust.yml, clippy: cancelled"]),
+    (green_later, "pull_request", []),
+    (by_hand, "push", []),
+    (by_hand_only, "push", ["missing: rust.yml has not run"]),
+    (findings, "pull_request", ["failed: CodeQL: failure"]),
+    (nothing_to_find, "pull_request", []),
+    (still_looks, "pull_request", ["waiting: CodeQL is in_progress"]),
+    (publish_skipped, "push", [f"missing: rust.yml, {PUBLISH}: skipped, and nobody says why"]),
+    # A pull request is compared with the main line as it is, and the complete run after the merge judges that.
+    (base_not_verified, "pull_request", []),
+    (base_not_verified, "push", ["missing: checks.yml leaves out what has not changed since bbbbbbbbb, and that is "
+                                 "not verified"]),
+]
+
+
+def control_judge():
+    for fault, event, expected in FAULTS:
+        world = World(event)
+        if fault:
+            fault(world)
+        if sorted(found := world.wrong()) != sorted(expected):
+            yield f"{fault and fault.__name__}, {event}: expected {expected}, found {found}"
+
+
+class Repository:
+    """A small repository of its own, with the main line and a branch."""
+
+    def __init__(self, folder):
+        self.folder = Path(folder)
+        git("init", "-q", "-b", "line")
+        for key, value in (("user.name", "x"), ("user.email", "x@example.org"), ("commit.gpgsign", "false")):
+            git("config", key, value)
+
+    def write(self, **files):
+        for name, text in files.items():
+            path = self.folder / name.replace("__", "/").replace("_yml", ".yml")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def commit(self, message="x", **files):
+        self.write(**files)
+        git("add", "-A")
+        git("commit", "-q", "--allow-empty", "-m", message)
+        return git("rev-parse", "HEAD")
+
+    def push(self):
+        git("update-ref", f"refs/remotes/origin/{verified.MAIN}", "line")
+
+
+LINES = "".join(f"{number}\n" for number in range(9))
+
+
+def control_merges(folder):
+    """Which commit counts for a head that takes in the main line."""
+    repository = Repository(folder)
+    repository.commit(file=LINES)
+    git("switch", "-q", "-c", "branch")
+    green = repository.commit(file=LINES.replace("1", "branch"))
+    git("switch", "-q", "line")
+    repository.commit(file=LINES.replace("7", "line"))
+    repository.push()
+
+    def merge(other="line", **files):
+        """Merges into the branch, and leaves these files as what a hand has made of it."""
+        git("switch", "-q", "-C", "try", "branch")
+        verified.subprocess.run(["git", "-C", folder, "merge", "-q", "--no-ff", "--no-commit", other],
+                                capture_output=True, check=False)
+        return repository.commit(**files)
+
+    def judged(commit, **said):
+        """Only `green` has passed. `said` is about the commit itself."""
+        kind = said.get("kind", "missing")
+        counts, merges, wrong = judge_head(commit, lambda at: [] if at == green else [(kind, at)])
+        return counts, merges, not wrong
+
+    clean = merge()
+    for what, commit, expected in (
+            ("the green one itself", green, (green, 0, True)),
+            ("a clean merge", clean, (green, 1, True)),
+            ("a merge with one more change", bad := merge(other="line", more="by hand"), (bad, 0, False))):
+        if (found := judged(commit)) != expected:
+            yield f"{what}: expected {expected}, found {found}"
+    if judged(clean, kind="failed") != (clean, 0, False):
+        yield "a clean merge on which something failed counts as good"
+    if judged(clean, kind="waiting") != (green, 1, True):
+        yield "a clean merge that still runs hides the green one"
+
+    git("switch", "-q", "-c", "stranger", green)
+    git("commit", "-q", "--allow-empty", "-m", "x")
+    if judged(bad := merge(other="stranger")) != (bad, 0, False):
+        yield "a merge of another branch counts as one of the main line"
+    git("switch", "-q", "line")
+    repository.commit(file=LINES.replace("1", "conflict"))
+    repository.push()
+    if judged(bad := merge(file=LINES)) != (bad, 0, False):
+        yield "a conflict that was solved by hand counts as a clean merge"
+    # Git leaves the file there, so the result looks the same whether somebody has decided that or not.
+    git("switch", "-q", "line")
+    git("rm", "-q", "file")
+    repository.commit()
+    repository.push()
+    if judged(bad := merge()) != (bad, 0, False):
+        yield "a file that one side changes and the other deletes counts as a clean merge"
+    # A branch keeps its place on the main line when it is merged.
+    git("switch", "-q", "line")
+    before = verified.started_from(green)
+    git("merge", "-q", "--no-ff", "-s", "ours", "-m", "x", "branch")
+    repository.push()
+    if verified.started_from(green) != before:
+        yield "a merged branch starts somewhere else than before it was merged"
+
+
+def workflow(paths=""):
+    return f"on:\n  push:\n    branches: [{verified.MAIN}]\n{paths}  pull_request:\njobs:\n  test:\n"
+
+
+def control_line(folder):
+    """Which runs a commit of the main line needs, and which ones nobody does."""
+    repository = Repository(folder)
+    always, rust = WORKFLOWS + "always.yml", WORKFLOWS + "rust.yml"
+    files = {"_github__workflows__always_yml": workflow(),
+             "_github__workflows__rust_yml": workflow('    paths:\n      - "rust/**"\n      - "!rust/notes/**"\n')}
+    files = {name.replace("_github", ".github", 1): text for name, text in files.items()}
+    repository.commit()
+    first = repository.commit(**files)
+    code, notes, tip = (repository.commit(rust__code=" "), repository.commit(rust__notes__a="1"),
+                        repository.commit(rust__notes__a="2"))
+    repository.push()
+    commits = verified.line()
+    if (found := needed_by(tip, commits)) != ({always: tip, rust: code}, set()):
+        yield f"the tip needs {found}"
+    if (found := needed_by(first, commits)) != ({always: first}, {rust}):
+        yield f"a commit before all code needs {found}"
+    if not any("rust.yml has never run" in text for _, text in judge_line(first, commits, lambda *_: [])):
+        yield "a workflow that has never run is not missed"
+
+    def bad_code(at, paths, _):
+        return [("missing", "bad")] if at == code and rust in paths else []
+
+    if judge_line(tip, commits, bad_code) != [("missing", f"bad, at {code[:9]}")]:
+        yield "a bad run on the last commit with code does not count for a later one without"
+    if judge_line(tip, commits, lambda *_: []):
+        yield "a good commit is not verified"
+
+    unfinished = [{"head_sha": at, "path": path} for at in (code, notes, tip) for path in (always, rust)
+                  if (at, path) not in ((notes, rust), (tip, rust))]
+
+    def left(keep, good=()):
+        return [(run["head_sha"], run["path"]) for run in replaced(keep, commits, unfinished, good)]
+
+    for what, found, expected in (
+            ("the tip keeps the run on the code", left([]), [(code, always), (notes, always)]),
+            ("a commit to keep", left([code]), [(notes, always)]),
+            ("a commit to keep, and a later one is verified", left([code], [notes]), [(code, always), (notes, always)]),
+            ("the tip is verified", left([code], [tip]),
+             [(code, always), (code, rust), (notes, always), (tip, always)])):
+        if found != expected:
+            yield f"{what}: expected {expected}, found {found}"
+
+
+def control_workflows():
+    """What is written down here about the workflows still has to be so."""
+    asks, elsewhere, listed = set(), set(), set()
+    for path in sorted((verified.ROOT / WORKFLOWS).glob("*.yml")):
+        text = path.read_text()
+        called = names(text)
+        for part in re.split(r"(?m)^(?=  [\w-]+:\s*$)", text.partition("\njobs:\n")[2]):
+            if not (job := re.match(r"  ([\w-]+):", part)):
+                continue
+            if re.search(r"changed\.py (jobs|images|proofs)\b", part):
+                asks.add(called[job[1]])
+            condition = re.search(r"(?m)^    if:(.*(?:\n      .*)*)", part)
+            if condition and re.search(r"github\.(event_name|ref)\b", condition[1]):
+                elsewhere.add(called[job[1]])
+        if re.search(r"(?m)^  (push|pull_request):", text) and any(
+                verified.filters(text, event) is not None for event in ("push", "pull_request")):
+            listed.add(re.search(r'(?m)^name: "?(.+?)"?$', text)[1])
+    if asks != verified.DECIDERS:
+        yield f"DECIDERS is not what asks changed.py: {asks ^ verified.DECIDERS}"
+    if elsewhere != verified.ELSEWHERE.keys():
+        yield f"ELSEWHERE is not what depends on the event: {elsewhere ^ verified.ELSEWHERE.keys()}"
+    waits = (verified.ROOT / WORKFLOWS / "verified.yml").read_text().partition("types:")[0]
+    own = re.findall(r"(?m)^      - (.+)$", waits)
+    if set(own) != listed:
+        yield f"verified.yml does not wait for the same workflows: {set(own) ^ listed}"
+    for path in ("rust.yml", "proofs.yml", "ghcr.yml", "schema-migrator.yml", "semguard.yml", "checks.yml"):
+        text = (verified.ROOT / WORKFLOWS / path).read_text()
+        group = re.search(r"(?m)^concurrency:\n(?:  #.*\n)*  group: (.+)$", text)
+        if "github.sha" not in group[1]:
+            yield f"{path}: a waiting run of the main line is cancelled as soon as the next one waits"
+
+
+def controls():
+    wrong = [*control_judge(), *control_workflows()]
+    here = verified.ROOT
+    for control in (control_merges, control_line):
+        with tempfile.TemporaryDirectory() as folder:
+            verified.ROOT = Path(folder)
+            wrong += control(folder)
+    verified.ROOT = here
+    print(*wrong, sep="\n", end="\n" if wrong else "")
+    print(f"{len(FAULTS)} answers of GitHub, and two small repositories: {len(wrong)} wrong")
+    return 1 if wrong else 0
