@@ -136,6 +136,8 @@ model metadata_admission::bug_blocks_nothing                              invari
 model metadata_admission::bug_blocks_nothing_for_ever                     property State::what_we_do_not_want_is_blocked_at_last
 model metadata_admission::bug_asks_the_next_peer_after_a_refusal          invariant State::nobody_is_asked_for_the_same_again
 model metadata_admission::bug_gives_up_after_one_peer                     invariant State::a_failed_peer_is_not_the_end
+model metadata_admission::bug_asks_one_too_many                           invariant State::no_peer_is_asked_twice
+model metadata_admission::bug_forgets_that_it_lacked_room                 invariant State::each_end_has_its_name
 model metadata_admission::bug_counts_a_refusal_as_a_failed_peer           invariant State::each_end_has_its_name
 
 model crawler_save::crawler_save                                         ok
@@ -1485,10 +1487,16 @@ proof bitmagnet_metadata_exchange.never_more_than_the_metadata                 C
 proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says                Classical.choice, Quot.sound, propext
 
 proof bitmagnet_metadata_rules.a_blocked_hash_breaks_one_of_the_three_rules   Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.a_lookup_blocks_only_for_the_metadata          Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.a_lookup_has_one_way                           Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.asks_another_iff                               Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.blocked_iff                                    Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.every_lookup_goes_as_it_should                 Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.every_metadata_ends_as_it_should               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.no_peer_is_asked_twice                         Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.saved_iff                                      Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.what_one_peer_has_is_saved                     Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.without_metadata_all_have_been_asked           Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
