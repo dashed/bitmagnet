@@ -12,6 +12,12 @@
 //! **What this doesn't know.** [`Stage::held`] is measured, and an average. It grows if
 //! the crawler asks more often for what it has already. Nothing here says that a real
 //! network behaves as it did when somebody measured it.
+//!
+//! Nor does it know a rate limit. A stage that may start `L` pieces of work a second, and
+//! needs `r` of them for a saved torrent, saves at most `L / r` a second. If that is less
+//! than its places let through, more places change nothing in any stage. No stage has such
+//! a limit today. The crawler's limits are for each address that it asks, and more places
+//! still reach other addresses.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -25,8 +31,11 @@ pub struct Stage {
     /// For how long one saved torrent holds places of this stage, all its pieces of work
     /// together. The unit is the same for all stages, and otherwise doesn't matter.
     ///
-    /// That a piece waits for room in the next stage doesn't count, although it holds its
-    /// place meanwhile. Or a stage would get more places because a later one is the brake.
+    /// Only time that would be the same with more places counts, such as a round trip, or
+    /// the wait for a node that never answers. That a piece waits for room in the next stage
+    /// or for its turn at a busy address doesn't, although it holds its place meanwhile. Such
+    /// a wait grows with the places, so with it a stage would get about as many as it had
+    /// when somebody measured. For the places that it takes, see [`places`].
     pub held: u32,
 }
 
@@ -35,6 +44,11 @@ pub struct Stage {
 ///
 /// `None` if the budget isn't enough for one place in each stage, or if a number of a
 /// stage is 0.
+///
+/// **Places that are held back.** While a piece waits for its turn at a busy address, its
+/// place is taken all the same. So take the cost of these places off the budget first, and
+/// add them to the answer. Their number is an average too, and depends on the answer: with
+/// other places it is another one.
 #[must_use]
 pub fn places<const N: usize>(budget: u64, stages: &[Stage; N]) -> Option<[u64; N]> {
     let budget = budget as u128;
