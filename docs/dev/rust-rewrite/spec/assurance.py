@@ -2,8 +2,8 @@
 """Checks assurance.toml, which says how well each guarantee of the Rust port is established.
 
   assurance.py check     Fails if a guarantee claims a level without the evidence for it, if there is
-                         a way around an owner that the file does not name, or if ../assurance.md is
-                         out of date.
+                         a way around an owner that the file does not name, if a crate's clippy.toml
+                         lacks a line of the one for all, or if ../assurance.md is out of date.
   assurance.py write     Writes ../assurance.md.
   assurance.py controls  Plants one wrong thing of each kind, and fails if one of them gets through.
 
@@ -293,7 +293,16 @@ def without_evidence(guarantee, counted):
             yield f"{listed} doesn't count: it has no bug in its `owner` that a line of its `evidence` notices"
 
 
-def problems(guarantees, abstractions, lines, sources, spare):
+def forbidden():
+    """The calls that clippy refuses: for all crates, and for each that has a file of its own for that."""
+    return {path.parent.name: {call["path"] for call in tomllib.loads(path.read_text())["disallowed-methods"]}
+            for path in [CRATES.parent / "clippy.toml", *CRATES.glob("*/*clippy.toml")]}
+
+
+def problems(guarantees, abstractions, lines, sources, spare, calls):
+    for crate, own in sorted(calls.items()):
+        for call in sorted(calls[CRATES.parent.name] - own):
+            yield f"{crate}: its clippy.toml takes the place of the one for all crates, and lacks {call}"
     for file in sorted(unused(tuple(sources.items())) ^ set(spare)):
         yield f"{file}: " + ("is on the list of unused modules, but it is used or gone"
                              if file in spare else "no program uses this. Wire it up, delete it, or "
@@ -585,6 +594,7 @@ def faults(lines, sources):
             "fn after() {\n    KrpcMessage::decode_inbound(bytes);\n}\n")})
     yield "receive.rs has no", lambda at: at["sources"].update({"bitmagnet-dht/src/receive.rs":
         sources["bitmagnet-dht/src/receive.rs"].replace("decode_inbound", "decode")})
+    yield "and lacks tokio::time::sleep", lambda at: at["calls"]["bitmagnet-parquet"].remove("tokio::time::sleep")
     # Each way to write that a transaction begins. The search once saw only the first.
     for number, code in enumerate(("pool.begin().await", "self.pool().begin().await", "connection.begin().await",
                                    "pool\n        .begin_with(BEGIN_SQL)\n        .await",
@@ -597,9 +607,10 @@ def faults(lines, sources):
 def controls(file, lines, sources):
     """Yields what a planted fault should have been called and was not."""
     def found(at):
-        return list(problems(at["guarantee"], at["abstraction"], at["lines"], at["sources"], at["unused"]))
+        return list(problems(at["guarantee"], at["abstraction"], at["lines"], at["sources"], at["unused"],
+                             at["calls"]))
 
-    before = found({**file, "sources": sources, "lines": lines})
+    before = found({**file, "sources": sources, "lines": lines, "calls": forbidden()})
     yield from (f"Without a planted fault: {one}" for one in before)
     for campaign, ended in SAY_NOTHING.items():
         if evidence.judged(campaign, ended) is not None:
@@ -608,7 +619,7 @@ def controls(file, lines, sources):
         if evidence.starts_web(script):
             yield f"PLANTED AND NOT FOUND: `{script}` counts as the web app"
     for reason, plant in faults(lines, sources):
-        planted = {**deepcopy(file), "sources": dict(sources), "lines": dict(lines)}
+        planted = {**deepcopy(file), "sources": dict(sources), "lines": dict(lines), "calls": forbidden()}
         plant(planted)
         now = found(planted)
         if not any(reason in one for one in now):
@@ -627,7 +638,7 @@ def main():
         count = len(SAY_NOTHING) + len(NOT_THE_WEB_APP) + len(list(faults(lines, sources)))
         print(*(missed or [f"Each of the {count} planted faults was found, for its own reason."]), sep="\n")
         return 1 if missed else 0
-    wrong = list(problems(guarantees, abstractions, lines, sources, spare))
+    wrong = list(problems(guarantees, abstractions, lines, sources, spare, forbidden()))
     if not wrong:
         text = "\n".join(page(guarantees, abstractions, spare, lines))
         if command == "write":
