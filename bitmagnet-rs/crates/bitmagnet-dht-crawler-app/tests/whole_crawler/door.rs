@@ -1,15 +1,23 @@
-//! The way to a server, which can be shut. To a crawler that is a database that has gone.
+//! The way to a server, which can be shut or fall silent. To a crawler that is a database that has gone,
+//! or one that no longer answers.
 
 use std::net::{Ipv4Addr, SocketAddr};
 
-use tokio::io::copy_bidirectional;
+use tokio::io::{copy, copy_bidirectional, sink};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    Open,
+    Shut,
+    Silent,
+}
+
 pub(crate) struct Door {
     pub(crate) address: SocketAddr,
-    is_open: watch::Sender<bool>,
+    way: watch::Sender<Way>,
 }
 
 impl Door {
@@ -17,43 +25,58 @@ impl Door {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
         let listener = listener.expect("listen for the crawler");
         let address = listener.local_addr().expect("the door's address");
-        let (is_open, watched) = watch::channel(true);
+        let (way, watched) = watch::channel(Way::Open);
         tokio::spawn(keep(listener, address, server, watched));
-        Self { address, is_open }
+        Self { address, way }
     }
 
     /// Ends all connections, and refuses new ones.
     pub(crate) fn shut(&self) {
-        self.is_open.send_replace(false);
+        self.way.send_replace(Way::Shut);
+    }
+
+    /// Nothing comes through any more, and no connection ends. New ones are taken, and get no answer.
+    /// All of them stay like this after the door has opened again.
+    pub(crate) fn fall_silent(&self) {
+        self.way.send_replace(Way::Silent);
     }
 
     pub(crate) fn open(&self) {
-        self.is_open.send_replace(true);
+        self.way.send_replace(Way::Open);
     }
+}
+
+/// Lets everything through until the way falls silent. Then it only waits for the client to give up.
+async fn pass(mut client: TcpStream, server: SocketAddr, mut way: watch::Receiver<Way>) {
+    let Ok(mut server) = TcpStream::connect(server).await else {
+        return;
+    };
+    tokio::select! {
+        biased;
+        _ = way.wait_for(|way| *way == Way::Silent) => {}
+        _ = copy_bidirectional(&mut client, &mut server) => return,
+    }
+    let _ = copy(&mut client, &mut sink()).await;
 }
 
 async fn keep(
     mut listener: TcpListener,
     address: SocketAddr,
     server: SocketAddr,
-    mut is_open: watch::Receiver<bool>,
+    mut way: watch::Receiver<Way>,
 ) {
     let mut passing = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (mut client, _) = accepted.expect("a connection");
-                passing.spawn(async move {
-                    if let Ok(mut server) = TcpStream::connect(server).await {
-                        let _ = copy_bidirectional(&mut client, &mut server).await;
-                    }
-                });
+                let (client, _) = accepted.expect("a connection");
+                passing.spawn(pass(client, server, way.clone()));
             }
-            changed = is_open.changed() => {
+            changed = way.changed() => {
                 if changed.is_err() {
                     return;
                 }
-                if *is_open.borrow_and_update() {
+                if *way.borrow_and_update() != Way::Shut {
                     continue;
                 }
                 drop(listener);
@@ -62,7 +85,7 @@ async fn keep(
                 place.set_reuseaddr(true).expect("take the port again");
                 place.bind(address).expect("the port that was ours");
                 passing.shutdown().await;
-                if is_open.wait_for(|is_open| *is_open).await.is_err() {
+                if way.wait_for(|way| *way != Way::Shut).await.is_err() {
                     return;
                 }
                 listener = place.listen(1_024).expect("listen again");
@@ -95,19 +118,45 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_door_that_was_shut_opens_again() {
+    /// Says everything that it hears.
+    async fn echo() -> SocketAddr {
         let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = server.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = server.accept().await {
                 tokio::spawn(async move {
                     let (mut reads, mut writes) = stream.split();
-                    let _ = tokio::io::copy(&mut reads, &mut writes).await;
+                    let _ = copy(&mut reads, &mut writes).await;
                 });
             }
         });
-        let door = Door::before(address).await;
+        address
+    }
+
+    async fn is_silent(stream: &mut TcpStream) -> bool {
+        stream.write_all(b"c").await.expect("it is still open");
+        let answer = tokio::time::timeout(Duration::from_millis(200), stream.read_u8());
+        answer.await.is_err()
+    }
+
+    #[tokio::test]
+    async fn a_door_that_fell_silent_keeps_its_connections() {
+        let door = Door::before(echo().await).await;
+        let mut old = TcpStream::connect(door.address).await.unwrap();
+        assert!(!is_silent(&mut old).await);
+        door.fall_silent();
+        // Until the connection has heard of it.
+        while !is_silent(&mut old).await {}
+        let mut young = TcpStream::connect(door.address).await.unwrap();
+        assert!(is_silent(&mut young).await);
+        door.open();
+        while !is_open(&door).await {}
+        assert!(is_silent(&mut old).await && is_silent(&mut young).await);
+    }
+
+    #[tokio::test]
+    async fn a_door_that_was_shut_opens_again() {
+        let door = Door::before(echo().await).await;
         assert!(is_open(&door).await);
         for _ in 0..2 {
             let mut old = TcpStream::connect(door.address).await.unwrap();

@@ -2013,6 +2013,8 @@ is counted before its commit is noticed. All lives of a crawler have the same da
 - It is killed during a save, before the server gets the commit, and after it.
 - The database refuses connections for about a minute. Ours must lose nothing, and Go may.
 - It does so until ours has given up a batch too. Both must save what they find later.
+- The database no longer answers, and no connection ends. After more than seven minutes it answers on new
+  connections, and never on the old ones. Both must save what they find later.
 
 A last life goes on until every torrent of the world is saved.
 
@@ -2026,8 +2028,7 @@ and no step fits.
 
 - Anything about the real network: who is there, what they send, and how many of them answer.
 - Load, and how fast a crawler is. The worlds are small.
-- A database that falls silent. One that goes away refuses connections here, so a crawler hears of it
-  at once.
+- Go's `/metrics` while the database is silent. They ask it for the jobs, so nobody reads them then.
 
 ## Reading the standby counter
 
