@@ -4,6 +4,7 @@
 //! crawlers lose theirs here, each at another moment. If one saves nothing more, it has to say where all of
 //! its goroutines stand. Then it is started again, with the same database.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -18,7 +19,7 @@ use super::crawlers::{Crawler, Program};
 use super::database::Database;
 use super::door::Door;
 use super::enclosed::Enclosed;
-use super::network::Network;
+use super::network::{Asks, Event, Network};
 use super::run::{is_a_save, SCALING_FACTOR};
 use super::support::get;
 use super::{in_the_namespace, runtime, what_it_said};
@@ -83,6 +84,20 @@ fn wait(crawler: &mut Crawler, time: Duration) {
         let next = (Instant::now() + BETWEEN_LOOKS).min(until);
         (crawler.running).runs_until("it is time to look", || Instant::now() >= next);
     }
+}
+
+/// The longest time between two questions for hashes to the same node, and until when that was. All nodes
+/// here answer in time, want a pause of 60 seconds, and always have a new hash.
+fn longest_pause(network: &Network) -> Option<(Duration, Duration)> {
+    let mut last = BTreeMap::new();
+    let seen = network.seen();
+    let samples = seen.events.iter().filter_map(|(at, event)| match event {
+        Event::Asked(Asks::Sample, node, _) => Some((*at, *node)),
+        _ => None,
+    });
+    samples
+        .filter_map(|(at, node)| Some((at - last.insert(node, at)?, at)))
+        .max()
 }
 
 /// What became of it, and whether it saved again by itself.
@@ -154,9 +169,17 @@ fn live(enclosed: &Enclosed, runtime: &Runtime, number: u16, world: &World) -> (
         door,
     };
     let after = FIRST + APART * u32::from(number);
-    let outcome = lose_the_database(&life, after, number.is_multiple_of(2));
+    let mut outcome = lose_the_database(&life, after, number.is_multiple_of(2));
     assert_eq!(life.network.seen().strange, [""; 0]);
     runtime.block_on(life.database.drop());
+    if let Some((pause, at)) = longest_pause(&life.network) {
+        let _ = write!(
+            outcome.0,
+            ". Longest pause of a node: {} s, until second {}",
+            pause.as_secs(),
+            at.as_secs()
+        );
+    }
     println!("{}", outcome.0);
     outcome
 }
