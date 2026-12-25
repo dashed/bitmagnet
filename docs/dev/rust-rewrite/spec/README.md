@@ -1491,6 +1491,14 @@ The model leaves that out. The crate's tests have it.
 A program without an HTTP server of its own, such as the batch worker, has `()` for its address, and can't
 bring a router. For the model that is a server which nobody asks.
 
+A search service answers gRPC clients instead. For the model that is work, so a client that is cut is a
+loss. Beside it a follower keeps the index up to date. The model has such a part too: when it ends, the
+work asks for a stop. In the driver such a part ends the first time, and the second time the work asks
+itself.
+
+One end has a history of its own in the driver, as chance hardly ever finds it: a client that only asks how
+the work is gets cut, and all else is good. That is a good end.
+
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
 
