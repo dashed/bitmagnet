@@ -91,8 +91,7 @@ struct WriterPersistenceSnapshots {
 /// Load the existing classifier image plus writer-only volatile snapshots.
 ///
 /// Missing requested torrents retain [`crate::load_torrents`] semantics: they
-/// are omitted. Request duplicates count toward the fail-closed input ceiling,
-/// then are deduplicated and sorted before any query. It does not persist.
+/// are omitted. The request is sorted before any query. It does not persist.
 pub async fn load_writer_torrents(
     pool: &PgPool,
     params: &ProcessTorrentParams,
@@ -112,17 +111,14 @@ async fn load_writer_torrents_in(
 ) -> Result<Vec<WriterLoadedTorrent>, WriterLoadError> {
     validate_request_cardinality(params.info_hashes.len())?;
 
-    let info_hashes = params
-        .info_hashes
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let mut deduplicated_params = params.clone();
-    deduplicated_params.info_hashes.clone_from(&info_hashes);
+    let mut info_hashes = params.info_hashes.to_vec();
+    info_hashes.sort_unstable();
+    let sorted = ProcessTorrentParams {
+        info_hashes: info_hashes.iter().copied().collect(),
+        ..params.clone()
+    };
 
-    let mut loaded = load_torrents_in(&mut *connection, &deduplicated_params).await?;
+    let mut loaded = load_torrents_in(&mut *connection, &sorted).await?;
     let hydrated_reusable =
         hydrate_reusable_content_associations(&mut *connection, &mut loaded).await?;
     let snapshots = load_writer_snapshots_in(&mut *connection, &info_hashes).await?;
@@ -866,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn request_limit_counts_duplicates_before_deduplication() {
+    fn a_request_has_a_limit() {
         validate_request_cardinality(MAX_REQUESTED_TORRENTS).expect("exact limit is accepted");
         let error = validate_request_cardinality(MAX_REQUESTED_TORRENTS + 1)
             .expect_err("one over the request limit is refused");

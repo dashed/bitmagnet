@@ -123,7 +123,8 @@ fn payload(info_hashes: &[&str]) -> String {
 /// The torrents that the jobs other than `id` name, with each job's status.
 async fn others_named(pool: &PgPool, id: &str) -> Vec<(String, Vec<String>)> {
     sqlx::query(
-        "SELECT status::text AS status, payload::text AS payload FROM queue_jobs WHERE id <> $1",
+        "SELECT status::text AS status, payload::text AS payload FROM queue_jobs WHERE id <> $1 \
+         ORDER BY status::text",
     )
     .bind(id)
     .fetch_all(pool)
@@ -174,6 +175,7 @@ async fn a_deletion_does_not_depend_on_the_other_torrents_of_its_job() {
         (&[HASH_MISSING], FailsOnTmdb),
         (&[HASH_UNKNOWN, HASH_MISSING], FailsOnTmdb),
     ];
+    let fails = |hash: &&&str| [HASH_UNKNOWN, HASH_MISSING].contains(*hash);
     let pool = connect().await;
     let mut wrong = Vec::new();
     for (job, unknown) in cases {
@@ -195,6 +197,13 @@ async fn a_deletion_does_not_depend_on_the_other_torrents_of_its_job() {
             let id = enqueue_raw_at(&pool, &payload(&job), 10).await;
             let worker = sole_worker(&pool, &half_broken_tmdb());
             worker.run_once().await.expect("run the job");
+            let works = job.iter().any(|hash| !fails(&hash));
+            if works && *unknown == Refused {
+                // It is split before anything is done, and the two new jobs do the work.
+                for _ in 0..2 {
+                    worker.run_once().await.expect("run a new job");
+                }
+            }
 
             let seeded = [HASH_A, HASH_DOOMED, HASH_LOCAL, HASH_FOUND, HASH_UNKNOWN];
             let expected = seeded.map(|hash| match hash {
@@ -205,7 +214,6 @@ async fn a_deletion_does_not_depend_on_the_other_torrents_of_its_job() {
             let actual = left_of(&seeded).await;
             // With work done, the torrents that failed wait in a job of their
             // own. With none, the job itself says what failed.
-            let fails = |hash: &&&str| [HASH_UNKNOWN, HASH_MISSING].contains(*hash);
             let mut failing: Vec<String> = job
                 .iter()
                 .filter(fails)
@@ -213,9 +221,15 @@ async fn a_deletion_does_not_depend_on_the_other_torrents_of_its_job() {
                 .collect();
             // Missing torrents lead Go's retry job.
             failing.sort_by_key(|hash| hash != HASH_MISSING);
-            let works = job.iter().any(|hash| !fails(&hash));
             let (status, others) = match (works, failing.is_empty()) {
                 (true, true) => ("processed", vec![]),
+                (true, false) if *unknown == Refused => {
+                    let others = job.iter().filter(|hash| !fails(hash));
+                    let others = others.map(|hash| (*hash).to_owned()).collect();
+                    let new = [("failed", failing), ("processed", others)];
+                    let new = new.map(|(status, hashes)| (status.to_owned(), hashes));
+                    ("processed", new.to_vec())
+                }
                 (true, false) => ("processed", vec![("pending".to_owned(), failing)]),
                 (false, _) if *unknown == Refused => ("failed", vec![]),
                 (false, _) => ("retry", vec![]),

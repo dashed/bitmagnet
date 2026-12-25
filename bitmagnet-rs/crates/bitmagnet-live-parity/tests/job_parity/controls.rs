@@ -103,6 +103,10 @@ fn each_outcome_is_a_run_of_the_model() {
         scenario
     };
     let one = || torrent("It.2021.mkv");
+    let mut named_twice = scenario(vec![refused("Matrix.mkv"), one()], true);
+    named_twice.job.repeats = true;
+    let mut refused_beside_a_clash = clashing(true);
+    refused_beside_a_clash.torrents[2] = refused("Matrix.mkv");
     let cases = [
         (
             "processed",
@@ -150,8 +154,25 @@ fn each_outcome_is_a_run_of_the_model() {
         ),
         // The refused one fails for good too, in a job of its own.
         (
-            "carved out",
+            "split in two",
             scenario(vec![one(), refused("Matrix.mkv")], true),
+            calm,
+            Fate::Split,
+        ),
+        // The new job names it once, so it is the one that waits (EPHYRA_REPLAY 20261223:352).
+        (
+            "split in two with a torrent named twice",
+            named_twice,
+            Around {
+                child_waits: true,
+                ..calm
+            },
+            Fate::Split,
+        ),
+        ("split twice", refused_beside_a_clash, calm, Fate::Split),
+        (
+            "failed in part",
+            with_missing(scenario(vec![one()], true)),
             calm,
             Fate::Processed,
         ),
@@ -189,19 +210,27 @@ fn each_outcome_is_a_run_of_the_model() {
     }
     campaign.finish(&Covers {
         seen: &[
+            "carve",
             "crash",
             "enqueue",
             "leave",
             "persist",
             "polled",
-            "publish",
             "settle",
             "split_or_fail",
         ],
         // A commit that fails a job, or puts it off, is a line without a name.
-        inferred: &["classify", "publish_nothing", "reject"],
-        // Only a broken worker owes an insert, and nothing changes meanwhile.
-        not_taken: &["change", "insert_owed"],
+        inferred: &["classify", "reject"],
+        // Only a broken worker owes an insert or publishes one early. Nothing changes
+        // meanwhile, and PostgreSQL takes every write.
+        not_taken: &[
+            "change",
+            "fail_to_persist",
+            "insert_owed",
+            "publish",
+            "publish_nothing",
+            "refused_write",
+        ],
         unobserved: UNOBSERVED,
     });
 }
@@ -245,7 +274,7 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
             beside_missing(false),
             Fate::Processed,
         ),
-        ("beside a refused one", beside(odd(), true), Fate::Processed),
+        ("beside a refused one", beside(odd(), true), Fate::Split),
         ("in a split", beside_two_that_clash(true), Fate::Split),
         ("beside one for Go", beside(odd(), false), Fate::LeftToGo),
         (
@@ -364,7 +393,8 @@ fn by_hand(sides: &Sides, scenario: &Scenario, how: ByHand) -> Polled {
         for hash in hashes {
             let params: ProcessTorrentParams =
                 serde_json::from_str(&request.republished(&[hash])).expect("a payload");
-            let child = process_torrent_job(&params, QueueJobOptions::default()).expect("a job");
+            let options = QueueJobOptions::default().with_priority(scenario.job.priority);
+            let child = process_torrent_job(&params, options).expect("a job");
             insert_job_idempotent_with_executor(&mut *tx, &child)
                 .await
                 .expect("queue a child");
