@@ -11,7 +11,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
-use bitmagnet_model::deserialize_files;
+use bitmagnet_model::{deserialize_files, serialize_files, BlobFile};
 use ephyra::prelude::*;
 use ephyra::{gens, TestResult};
 use serde_json::{json, Value};
@@ -43,8 +43,17 @@ struct Info {
     is_private: Option<bool>,
     /// As in version 2 (BEP 52), without the keys of version 1.
     is_v2: bool,
-    /// The torrent is there already, with another name and without its files.
-    is_known: bool,
+    before: Before,
+}
+
+/// What the database has of a torrent before the crawler saves it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Before {
+    Nothing,
+    /// Another name, and nothing about files.
+    ItsName,
+    /// Another name and a list of files, from before there was a count.
+    ItsList,
 }
 
 fn string(text: &[u8]) -> Vec<u8> {
@@ -181,20 +190,27 @@ fn info() -> BoxGen<Info> {
         ),
     ]);
     let one_in_four = || gens::int(0..=3).map(|n| n == 0);
+    let before = gens::frequency(vec![
+        (3, BoxGen::new(gens::pick_from(vec![Before::Nothing]))),
+        (
+            2,
+            BoxGen::new(gens::pick_from(vec![Before::ItsName, Before::ItsList])),
+        ),
+    ]);
     (
         (name(), gens::option(name())),
         content,
         gens::option(gens::bool()),
-        (one_in_four(), one_in_four()),
+        (one_in_four(), before),
     )
         .map(
-            |((name, other_name), content, is_private, (is_v2, is_known))| Info {
+            |((name, other_name), content, is_private, (is_v2, before))| Info {
                 name,
                 other_name,
                 content,
                 is_private,
                 is_v2,
-                is_known,
+                before,
             },
         )
         .boxed()
@@ -322,15 +338,27 @@ async fn compare(rust: &Database, go: &mut (Go, Database), batch: &[Info]) -> Re
         .map(|(raw, info)| request_as(info.hash(raw), raw))
         .collect();
     let hashes = hashes(&requests);
+    let list = serialize_files(&[BlobFile {
+        index: 0,
+        extension: "old".into(),
+        path: "a file.old".into(),
+        size: 5,
+    }])
+    .expect("a packed list");
     for database in [rust, &go.1] {
         database.empty().await;
         for (hash, (_, info)) in hashes.iter().zip(&torrents) {
-            if info.is_known {
+            if info.before != Before::Nothing {
+                let has_list = info.before == Before::ItsList;
                 sqlx::query(
-                    "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at, files_status) \
-                     VALUES (decode($1, 'hex'), 'an older name', 5, false, now(), now(), 'no_info')",
+                    "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at, files_status, files_data, file_extensions) \
+                     VALUES (decode($1, 'hex'), 'an older name', 5, false, now(), now(), \
+                             (CASE WHEN $2 THEN 'multi' ELSE 'no_info' END)::\"FilesStatus\", $3, \
+                             CASE WHEN $2 THEN '[\"old\"]'::jsonb ELSE '[]' END)",
                 )
                 .bind(hash)
+                .bind(has_list)
+                .bind(has_list.then(|| list.clone()))
                 .execute(&database.pool)
                 .await
                 .expect("a torrent that is there");
@@ -404,7 +432,7 @@ async fn a_large_batch_has_the_rows_of_go() {
             content: Content::Single(n),
             is_private: None,
             is_v2: false,
-            is_known: false,
+            before: Before::Nothing,
         })
         .collect();
     both.compare(&batch).await.expect("the rows of Go");
@@ -431,12 +459,15 @@ fn a_batch_has_the_rows_of_go() {
     let report = check(&config, gens::vec(info()).len(1..=8), |batch: Vec<Info>| {
         let has = |wanted: fn(&Info) -> bool| batch.iter().any(wanted);
         classify(has(|info| info.is_v2), "version 2");
-        classify(has(|info| info.is_known), "a torrent that is there");
+        let is_over = |info: &Info| matches!(&info.content, Content::Files(files) if files.len() as u64 > FILES);
         classify(
-            has(
-                |info| matches!(&info.content, Content::Files(files) if files.len() as u64 > FILES),
-            ),
-            "too many files",
+            has(|info| info.before != Before::Nothing),
+            "a torrent that is there",
+        );
+        classify(batch.iter().any(is_over), "too many files");
+        classify(
+            (batch.iter()).any(|info| is_over(info) && info.before == Before::ItsList),
+            "too many files for a list that is there",
         );
         match runtime.block_on(both.compare(&batch)) {
             Ok(()) => TestResult::Pass,
@@ -445,7 +476,12 @@ fn a_batch_has_the_rows_of_go() {
     });
     println!("{report}");
     report.assert_passed();
-    for common in ["version 2", "a torrent that is there", "too many files"] {
+    for common in [
+        "version 2",
+        "a torrent that is there",
+        "too many files",
+        "too many files for a list that is there",
+    ] {
         assert!(report.labels.contains_key(common), "no batch had {common}");
     }
     runtime.block_on(both.end());

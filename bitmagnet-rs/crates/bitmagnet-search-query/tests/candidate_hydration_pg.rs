@@ -14,6 +14,7 @@ use bitmagnet_search_query::{
     SearchOptions,
 };
 use sqlx::PgPool;
+use tokio::time::{Duration, Instant};
 
 #[test]
 #[ignore = "requires disposable PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
@@ -70,13 +71,13 @@ fn candidate_hydration_matches_established_path() {
                 max_files_data_bytes: Some(0),
             },
         ] {
-            let established = search(Reader::without_limit(&pool), &options, &config, hydrate)
+            let reader = Reader::until(&pool, Instant::now() + Duration::from_secs(60));
+            let established = search(reader, &options, &config, hydrate)
                 .await
                 .expect("execute established hydration path");
-            let candidate =
-                search_candidates(Reader::without_limit(&pool), &options, &config, hydrate)
-                    .await
-                    .expect("execute optimized candidate hydration path");
+            let candidate = search_candidates(reader, &options, &config, hydrate)
+                .await
+                .expect("execute optimized candidate hydration path");
             results.push((established, candidate));
         }
 
