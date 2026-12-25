@@ -2,6 +2,7 @@ package webui
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 
@@ -43,6 +44,11 @@ func (*builder) Key() string {
 }
 
 func (b *builder) Apply(e *gin.Engine) error {
+	operations, operationsErr := webuireact.ParseOperations(b.config.JSONOperations)
+	if operationsErr != nil {
+		return fmt.Errorf("webui.json_operations: %w", operationsErr)
+	}
+
 	defaultFrontend := resolveFrontend("", "", b.config, webuireact.Enabled)
 
 	if defaultFrontend.warnReactDisabled {
@@ -90,7 +96,12 @@ func (b *builder) Apply(e *gin.Engine) error {
 	})
 
 	if webuireact.Enabled {
-		appHandler := gin.WrapH(webuireact.Handler(webuireact.FS))
+		handler, handlerErr := webuireact.Handler(webuireact.FS, operations)
+		if handlerErr != nil {
+			return fmt.Errorf("webui.json_operations: %w", handlerErr)
+		}
+
+		appHandler := gin.WrapH(handler)
 		e.GET("/app", appHandler)
 		e.HEAD("/app", appHandler)
 		e.GET("/app/*filepath", appHandler)

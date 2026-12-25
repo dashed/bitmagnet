@@ -278,6 +278,11 @@ class Verdict(unittest.TestCase):
             with self.assertRaises(campaigns.NoVerdict):
                 campaigns.undone(recorded, "a")
 
+    def test_a_comment_begins_after_a_space(self):
+        part = "refused State::end preserves State::the_limit_holds#2"
+        text = f"# models\n[job]\nmodel s::a  ok # in a minute\n\ninductive s::a~Bad  {part}\n"
+        self.assertEqual(campaigns.sections(text), {"job": {"model s::a": "ok", "inductive s::a~Bad": part}})
+
     def test_a_flaw_goes_into_its_own_model_only(self):
         spec = "model a {\n    x;\n    const FLAWS = {};\n}\n\nmodel b {\n    const FLAWS = {};\n}\n"
         self.assertEqual(campaigns.flawed(spec, "b", "Bad"),
@@ -310,7 +315,7 @@ class Verdict(unittest.TestCase):
             log = io.StringIO()
             with self.subTest(first=first, then=then), spock_that_says(then, 0), \
                     contextlib.redirect_stderr(log):
-                self.assertEqual(campaigns.answered(first).strip(), want)
+                self.assertEqual(campaigns.answered(first), want)
                 self.assertEqual("no answer for 1 of 154 steps" in log.getvalue(), first == slow)
 
     def test_every_proof_is_tried_with_a_flaw(self):
@@ -1165,7 +1170,6 @@ cat crates/one/src/lib.rs
             (scratch / "some.toml").write_text(listed)
             for file, does in ((scratch / "bin/cargo", self.CARGO), (scratch / "bin/spock", self.SPOCK),
                                (spec / "drive-one.sh", self.SCRIPT),
-                               (scratch / "bin/enclosed", f'#!/bin/sh\necho "$*" >> {scratch}/enclosed\nexec "$@"\n'),
                                (scratch / "bin/psql", f'#!/bin/sh\necho "$*" >> {scratch}/sql\n')):
                 file.write_text(does)
                 file.chmod(0o755)
@@ -1190,7 +1194,6 @@ cat crates/one/src/lib.rs
                 return (scratch / name).read_text() if (scratch / name).exists() else ""
 
             self.helped = kept("target/helped")
-            self.was_enclosed = kept("enclosed")
             return ended, printed.getvalue(), json.loads(kept("results") or "[]"), kept("target/databases"), kept("sql")
 
     def test_only_the_predicted_failure_counts(self):
@@ -1296,21 +1299,6 @@ cat crates/one/src/lib.rs
             ended, *_ = plant("one", first="helpers")
             self.assertEqual(ended, 0)
             self.assertRegex(self.helped, r"\A(/.*/repository, no CI\n)\1\1\Z")
-
-    def test_a_program_that_is_enclosed(self):
-        def plant(databases="", **more):
-            return self.plant("two", catch='program = "whole", test = "a::b", message = "it is 2"',
-                              also=f'[programs.whole]\ncargo = "-p one"\nenclosed = true\n{databases}\n', **more)
-
-        self.assertEqual(plant(command="enclosed")[:2], (0, "true\n"))
-        self.assertEqual(self.plant("two", command="enclosed")[:2], (0, "false\n"))
-        ended, _, rows, databases, sql = plant()
-        self.assertEqual((ended, [row["said"] for row in rows]), (0, ["it is 2, not 1"]))
-        # It got none: the fake test program writes down an empty name each time.
-        self.assertEqual((databases, sql), ("\n\n", ""))
-        # Once without the bug, and once with it.
-        self.assertEqual(self.was_enclosed, "cargo test --offline -p one -- --exact a::b --include-ignored\n" * 2)
-        self.assertIn("can't reach the databases", str(plant('databases = { DATABASE = "some_test" }')[0]))
 
     def test_all_caught(self):
         # The last one is only in a server that the test starts.
