@@ -41,6 +41,8 @@ func TestCheck(t *testing.T) {
 		"l3:ae":                              untrusted.ErrStringSize,
 		"134217727:":                         untrusted.ErrStringSize,
 		"x":                                  untrusted.ErrUnknownType,
+		"e":                                  untrusted.ErrUnknownType,
+		"e6:lengthi1ee":                      untrusted.ErrUnknownType,
 		nested(untrusted.MaxDepth + 1):       untrusted.ErrTooDeep,
 		"i" + strings.Repeat("1", 100) + "e": untrusted.ErrIntTooLong,
 	} {

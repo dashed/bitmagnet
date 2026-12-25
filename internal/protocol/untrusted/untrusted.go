@@ -45,7 +45,9 @@ func Check(data []byte) error {
 				return ErrTooDeep
 			}
 		case first == 'e':
-			depth--
+			if depth--; depth < 0 {
+				return ErrUnknownType
+			}
 		case first == 'i':
 			end := bytes.IndexByte(data, 'e')
 			if end < 0 {
