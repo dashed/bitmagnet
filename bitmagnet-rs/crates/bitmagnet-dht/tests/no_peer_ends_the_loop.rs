@@ -11,8 +11,8 @@ use bitmagnet_dht::{
     ByteString, DatagramReceiver, DhtAsked, DhtConcurrentSupervisor, DhtDispatcher,
     DhtInboundAdmissionPolicy, DhtInboundRateLimitDenial, DhtInboundStats, DhtInboundStatsSnapshot,
     DhtResponder, DhtRuntime, DhtRuntimeConfig, DhtRuntimeExit, Id20, KTable, KrpcMessage,
-    MessageArgs, ReceivedDatagram, TokioIpv4UdpError, TokioIpv4UdpTransport, TransactionRegistry,
-    MAX_INBOUND_DATAGRAM_BYTES,
+    MessageArgs, Reach, ReceivedDatagram, TokioIpv4UdpError, TokioIpv4UdpTransport,
+    TransactionRegistry, MAX_INBOUND_DATAGRAM_BYTES,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -205,6 +205,7 @@ async fn a_refusal_that_the_kernel_does_not_send_costs_the_next_one_nothing() {
 async fn runtime() -> DhtRuntime {
     DhtRuntime::start(DhtRuntimeConfig {
         bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        reach: Reach::Anybody,
         ..DhtRuntimeConfig::default()
     })
     .await

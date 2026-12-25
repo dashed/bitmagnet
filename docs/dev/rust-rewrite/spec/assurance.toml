@@ -277,6 +277,28 @@ needs = ["[#220](https://github.com/dashed/bitmagnet/issues/220)", "[#38](https:
 [guarantee.only_in]
 'TransactionRegistry::(new|default)\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
 
+[[guarantee]]
+id = "dht-addresses"
+part = "DHT messages"
+promise = "Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/outbound.rs"]
+spec = ["docs/dev/rust-rewrite/spec/dht_addresses.spock"]
+programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
+levels = [1, 2, 3]
+evidence = ["model dht_addresses::*", "driver dht_addresses::*"]
+planted = ["planted/dht-addresses.toml"]
+bounds = "2 nodes and 5 kinds of addresses. In the driver, 12 queries and connections of our own and 4 queries of others in a run, one after another."
+state = "There are two ways out, both in one file: the sender for a query comes with the address that has passed, and connections are opened there. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The planted bugs have not run yet."
+missing = "A proof about the list of ranges, for every address. The rule doesn't see the sockets of the standard library. Go counts the refused addresses, and Rust doesn't yet."
+change = "Done: `QueryWayOut` and `Reach::connect`."
+technique = "Kani for `Reach::pass`: every address and port gets the answer of a definition that is written another way."
+accept = "The harness runs in CI, and a range that ends one address too early is refused."
+priority = "P1"
+target = 5
+[guarantee.only_in]
+'QueryWayOut::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
+'Reach::Public\.connect\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"]
+
 # ---- Crawler ----
 
 [[guarantee]]
@@ -944,7 +966,6 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
   "bitmagnet-content-search/src/pg.rs",
   "bitmagnet-dht-crawler/src/pg_save.rs",
   "bitmagnet-graphql/src/schema/metrics.rs",
-  "bitmagnet-graphql/src/schema/queue_jobs.rs",
   "bitmagnet-graphql/src/schema/queue_mutations.rs",
   "bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
   "bitmagnet-processor/src/load.rs",

@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use super::enums::{ContentType, QueueJobStatus};
 use super::inputs::{QueueEnqueueReprocessTorrentsBatchInput, QueuePurgeJobsInput};
-use super::queue_jobs::{MAX_QUEUE_JOBS_FILTER_VALUES, MAX_QUEUE_NAME_CHARS};
+use super::queue_jobs::{MAX_QUEUES, MAX_QUEUE_CHARS};
 
 /// Normalized request for `queue.purgeJobs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,22 +279,22 @@ pub(super) async fn resolve_enqueue(
 fn normalize_purge(input: QueuePurgeJobsInput) -> Result<PurgeJobsRequest> {
     let queues = input.queues.unwrap_or_default();
     let statuses = input.statuses.unwrap_or_default();
-    if queues.len() > MAX_QUEUE_JOBS_FILTER_VALUES {
+    if queues.len() > MAX_QUEUES {
         return Err(Error::new(format!(
-            "queue.purgeJobs queues has more than {MAX_QUEUE_JOBS_FILTER_VALUES} entries"
+            "queue.purgeJobs queues has more than {MAX_QUEUES} entries"
         )));
     }
-    if statuses.len() > MAX_QUEUE_JOBS_FILTER_VALUES {
+    if statuses.len() > MAX_QUEUES {
         return Err(Error::new(format!(
-            "queue.purgeJobs statuses has more than {MAX_QUEUE_JOBS_FILTER_VALUES} entries"
+            "queue.purgeJobs statuses has more than {MAX_QUEUES} entries"
         )));
     }
     if queues
         .iter()
-        .any(|queue| queue.chars().count() > MAX_QUEUE_NAME_CHARS)
+        .any(|queue| queue.chars().count() > MAX_QUEUE_CHARS)
     {
         return Err(Error::new(format!(
-            "queue.purgeJobs queue exceeds {MAX_QUEUE_NAME_CHARS} characters"
+            "queue.purgeJobs queue exceeds {MAX_QUEUE_CHARS} characters"
         )));
     }
     Ok(PurgeJobsRequest {
