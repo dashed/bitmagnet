@@ -220,7 +220,7 @@ impl Writes {
         let is_one = items <= 1;
         let mut maybe_saved = false;
         let mut failed = 0;
-        let first_pause = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX);
+        let first = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX);
         let mut tries = 0;
         loop {
             let Err(error) = held.act(writer.write_batch(part)).await else {
@@ -259,8 +259,8 @@ impl Writes {
                 counts.not_saving_since.get_or_insert_with(Instant::now);
             }
             tries += 1;
-            let longest = first_pause.saturating_mul(LONGEST_PAUSE);
-            let pause = Duration::from_millis(doubled(first_pause, tries, longest));
+            let longest = first.saturating_mul(LONGEST_PAUSE);
+            let pause = Duration::from_millis(doubled(first, tries, longest));
             if !pause.is_zero() {
                 Self::wait(held, maybe_saved, tokio::time::sleep(pause)).await;
             }
