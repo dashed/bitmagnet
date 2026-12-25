@@ -1564,8 +1564,10 @@ class PlantedRuns(unittest.TestCase):
             now = self.NOW + timedelta(days=day)
             tonight = planted_runs.tonight(names, found, now)
             started.append(len(tonight))
+            # Those of yesterday have ended. Tonight's have only been started when the workflow looks.
+            found = {name: [(at, "success") for at, _ in each] for name, each in found.items()}
             for name in tonight:
-                found.setdefault(name, []).insert(0, (now, "success"))
+                found.setdefault(name, []).insert(0, (now, None))
             with mock.patch.object(planted_runs, "is_new", lambda name, now: day < 14):
                 self.assertEqual(planted_runs.standing(names, found, now)[1], [])
         self.assertLessEqual(max(started), 2)
