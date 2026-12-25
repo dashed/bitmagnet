@@ -9,6 +9,7 @@ use crate::criteria::{
     ContentCollectionRef, Criteria, TorrentContentAttribute, Video3D, VideoCodec, VideoModifier,
     VideoResolution, VideoSource,
 };
+use crate::natural::natural_cmp;
 use crate::options::{FacetRequest, SearchBuildConfig, SearchOptions, TorrentContentFacet};
 use crate::query::{
     criteria_sql, Bind, BuildState, CriteriaCtx, RequiredJoins, Result, SearchQueryError,
@@ -19,7 +20,6 @@ use bitmagnet_fts::Tsquery;
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use sqlx::Row;
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -1253,48 +1253,6 @@ fn bind_literal(bind: &Bind) -> String {
 
 fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
-}
-
-pub(crate) fn natural_cmp(left: &str, right: &str) -> Ordering {
-    let mut left = left;
-    let mut right = right;
-
-    while !left.is_empty() && !right.is_empty() {
-        let (left_run, left_rest, left_is_digit) = next_run(left);
-        let (right_run, right_rest, right_is_digit) = next_run(right);
-        let ordering = if left_is_digit && right_is_digit {
-            numeric_run_cmp(left_run, right_run)
-        } else {
-            left_run.cmp(right_run)
-        };
-        if ordering != Ordering::Equal {
-            return ordering;
-        }
-        left = left_rest;
-        right = right_rest;
-    }
-
-    left.len().cmp(&right.len())
-}
-
-fn next_run(value: &str) -> (&str, &str, bool) {
-    let mut chars = value.char_indices();
-    let (_, first) = chars.next().expect("next_run requires a non-empty string");
-    let is_digit = first.is_ascii_digit();
-    for (index, character) in chars {
-        if character.is_ascii_digit() != is_digit {
-            return (&value[..index], &value[index..], is_digit);
-        }
-    }
-    (value, "", is_digit)
-}
-
-fn numeric_run_cmp(left: &str, right: &str) -> Ordering {
-    let left = left.trim_start_matches('0');
-    let right = right.trim_start_matches('0');
-    let left = if left.is_empty() { "0" } else { left };
-    let right = if right.is_empty() { "0" } else { right };
-    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
 }
 
 #[cfg(test)]
