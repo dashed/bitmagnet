@@ -90,12 +90,13 @@ caught_by = [
 
 [[bugs]]
 name = "a deletion that fails is not tried again"
-file = "crates/bitmagnet-processor/src/persist.rs"
+file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
-  { old = "Self::Blocking(_) => false,", new = "Self::Blocking(_) => true," },
+  { old = "Err(PersistWriterPlanError::Persist(PersistError::Blocking(error))) => {", new = "Err(PersistWriterPlanError::Persist(PersistError::Blocking(error))) if !sole => {" },
+  { old = "if sole && error.is_about_the_data() => {", new = "if sole => {" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "deletes::a_failed_deletion_is_tried_again_and_then_reported", message = 'left: ("failed", 0, "job failed to process: unsupported process_torrent job: blocking whole-torrent deletes failed: failed to delete blocked torrents: refused for a test")' },
+  { program = "worker_pg", test = "deletes::a_failed_deletion_is_tried_again_and_then_reported", message = 'left: ("failed", 0, "job failed to process: unsupported process_torrent job: blocking whole-torrent deletes failed")' },
 ]
 
 [[bugs]]
