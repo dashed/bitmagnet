@@ -15,7 +15,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_composition.jsonl"
 ));
-const FIXTURE_SHA256: &str = "d13e8bb763c4987a5a65a5254110cf272840ada7aeb4438f207d1999e196e415";
+const FIXTURE_SHA256: &str = "88647365c53fbe29b8b3f20486368213548c86d6994f22ea2cc3232e62a4ed2a";
 const FIXTURE_BYTE_LENGTH: usize = 14_725;
 const FIXTURE_ID: &str = "production_construction_and_lifecycle_source_contract";
 
@@ -383,12 +383,12 @@ const PREREQUISITES: [(&str, &[u8], &str); 9] = [
     (
         "testdata/parity/dht/dht_crawler_persist_torrents.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"),
-        "f2fa948ef593ba4c5c58f9abccbfb61ea58e1252a417b8f07a061ebee23cf324",
+        "930f7044e698d60d2790361da9cefff620ae3e51c8a0f052d4a286fc5197c485",
     ),
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa",
+        "71e65dd32efc76fb570a8295c13d6d1f944a94803ab24a00c24dd3685346c71b",
     ),
     (
         "testdata/parity/dht/dht_crawler_scrape.jsonl",
