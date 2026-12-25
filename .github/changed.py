@@ -358,7 +358,7 @@ def proofs_to_run():
     yield "without=" + json.dumps([{"run": run} for run in without])
 
 
-ALL = ["search", "filesearch", "graphql", "process-torrent-batch", "process-torrent-worker",
+ALL = ["search", "filesearch", "api", "graphql", "process-torrent-batch", "process-torrent-worker",
        "dht-observe", "torznab"]
 WORKERS = ["process-torrent-batch", "process-torrent-worker"]
 RELEASED = '[profile.release]\nlto = "thin"\n'
@@ -371,6 +371,8 @@ CONTROLS = [
     ("bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs", None, ["graphql", *WORKERS]),
     ("bitmagnet-rs/crates/bitmagnet-dht-observe/src/main.rs", None, ["dht-observe"]),
     ("bitmagnet-rs/crates/bitmagnet-torznab/src/service.rs", None, ["torznab"]),
+    # The GraphQL API searches with it, too.
+    ("bitmagnet-rs/crates/bitmagnet-service/src/lib.rs", None, ["api", "graphql"]),
     ("bitmagnet-rs/crates/bitmagnet-live-parity/Cargo.toml", None, []),
     ("bitmagnet-rs/proto/any.proto", None, ALL),
     ("bitmagnet-rs/rust-toolchain.toml", None, ALL),
@@ -546,9 +548,23 @@ def control_starts():
             yield f"{files}: rust.yml " + ("does not start" if expected else "starts")
 
 
+def control_new_image():
+    """An image is built in the pull request that adds its job, and it has to have one."""
+    text = (ROOT / WORKFLOW).read_text()
+    without = text.replace("  " + Image("api", crates()).job(text), "")
+    found = to_build(ALL, [WORKFLOW], lambda _: without, lambda _: text)
+    if found != ["api"]:
+        yield f"the job of the image api is new: expected only this image, found {found}"
+    try:
+        found = to_build(["api"], [WORKFLOW], lambda _: text, lambda _: without)
+        yield f"no job builds the image api: expected a refusal, found {found}"
+    except SystemExit:
+        pass
+
+
 def controls():
     wrong = 0
-    for why in (*control_paths(), *control_proofs(), *control_starts()):
+    for why in (*control_paths(), *control_proofs(), *control_starts(), *control_new_image()):
         wrong += 1
         print(why)
     for file, change, expected in CONTROLS:
@@ -565,7 +581,7 @@ def controls():
         if found != expected:
             wrong += 1
             print(f"{file} {change or ''}: expected {expected}, found {found}")
-    print(f"{len(CONTROLS) + len(PATHS) + len(PROOF_PATHS) + len(STARTS_RUST)} controls, {wrong} wrong")
+    print(f"{len(CONTROLS) + len(PATHS) + len(PROOF_PATHS) + len(STARTS_RUST) + 2} controls, {wrong} wrong")
     return wrong
 
 

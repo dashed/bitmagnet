@@ -1155,6 +1155,10 @@ test go_parity::reads::both_know_the_same_about_a_torrent  ok
 test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
 
+# The program of the JSON API, from its start to its end.
+test program_pg::a_server_for_another_schema_does_not_start  ok
+test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  ok
+
 [crawler-network]
 
 # Go's crawler and ours, as whole programs, on the same made-up DHT.

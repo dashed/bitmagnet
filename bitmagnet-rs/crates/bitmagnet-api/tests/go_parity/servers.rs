@@ -104,6 +104,10 @@ impl Servers {
             .env("GORM_CACHE_CACHE_ENABLED", "false");
         let mut rust = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
         rust.env("BITMAGNET_POSTGRES_DSN", for_rust)
+            .env(
+                "BITMAGNET_API_EXPECTED_GOOSE_VERSION",
+                bitmagnet_db::NEWEST_MIGRATION.to_string(),
+            )
             // Go's is empty, as nobody gives this build a tag.
             .env("BITMAGNET_VERSION", "v0-rust");
         let mut servers = Self {
