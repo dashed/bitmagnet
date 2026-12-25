@@ -215,7 +215,7 @@ fn work_that_blocks_its_thread_does_not_keep_the_program() {
     });
     let took = began.elapsed();
     drop(release);
-    assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");
+    assert!(!report.work_is_gone, "{report:?}");
     assert_eq!(report.not_closed, ["what the work uses"]);
     assert!(!closed.load(Ordering::Relaxed));
     assert!(!report.is_clean());
@@ -432,7 +432,7 @@ fn a_part_that_blocks_its_thread_is_not_gone() {
         Ok(work.beside("the part", Some(part)))
     });
     drop(release);
-    assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");
+    assert!(!report.work_is_gone, "{report:?}");
     assert_eq!(report.not_closed, ["what it uses"]);
 }
 
@@ -461,7 +461,7 @@ fn a_client_that_is_cut_does_not_hide_a_part_that_is_still_there() {
     });
     drop(release);
     assert_eq!(report.http, HttpEnd::Cut);
-    assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");
+    assert!(!report.work_is_gone, "{report:?}");
     assert_eq!(report.not_closed, ["what it uses"]);
 }
 

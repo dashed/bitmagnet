@@ -16,8 +16,6 @@ pub(crate) enum WorkEnd {
     Panicked,
     /// Its time was up, and it was dropped.
     Dropped,
-    /// It was dropped, and did not even take notice of that. Or a part beside it did not.
-    StillThere,
 }
 
 /// Now the work runs, until it ends or has to be dropped.
@@ -50,12 +48,14 @@ pub(crate) struct Leaving<C> {
 impl<C: DoubleEndedIterator> Leaving<C> {
     /// `is_gone` says whether the work and every part beside it are.
     pub(crate) fn over(self, is_gone: bool, http: HttpEnd, clients_are_the_work: bool) -> Next<C> {
-        let work = match self.work {
-            _ if !is_gone => WorkEnd::StillThere,
-            _ if clients_are_the_work && http == HttpEnd::Cut => WorkEnd::Dropped,
-            work => work,
+        let so_far = SoFar {
+            work: self.work,
+            is_gone,
+            http,
+            clients_are_the_work,
+            closed_well: true,
         };
-        Closing::begins(self.closers, work, http)
+        Closing::begins(self.closers, so_far)
     }
 }
 
@@ -72,7 +72,14 @@ pub(crate) enum Next<C: Iterator> {
 impl<C: DoubleEndedIterator> Next<C> {
     /// After a start that did not come to its end.
     pub(crate) fn without_work(closers: C) -> Self {
-        Closing::begins(closers, WorkEnd::NeverBegan, HttpEnd::Closed)
+        let so_far = SoFar {
+            work: WorkEnd::NeverBegan,
+            is_gone: true,
+            http: HttpEnd::Closed,
+            clients_are_the_work: false,
+            closed_well: true,
+        };
+        Closing::begins(closers, so_far)
     }
 }
 
@@ -93,28 +100,24 @@ pub(crate) struct Closing<C> {
     so_far: SoFar,
 }
 
-/// How everything has ended until now.
+/// How everything has ended until now. Each has a place of its own, so nothing that comes later can
+/// hide it.
 #[derive(Clone, Copy)]
 struct SoFar {
     work: WorkEnd,
+    /// The work and every part beside it.
+    is_gone: bool,
     http: HttpEnd,
+    clients_are_the_work: bool,
     /// All that was to be closed.
     closed_well: bool,
 }
 
 impl<C: DoubleEndedIterator> Closing<C> {
-    fn begins(closers: C, work: WorkEnd, http: HttpEnd) -> Next<C> {
-        let begins = Self {
-            left: closers,
-            so_far: SoFar {
-                work,
-                http,
-                closed_well: true,
-            },
-        };
+    fn begins(left: C, so_far: SoFar) -> Next<C> {
         // Work that is still there, or a handler, may use what they close.
-        let nobody_uses_it = work != WorkEnd::StillThere && http != HttpEnd::StillThere;
-        begins.next(nobody_uses_it)
+        let nobody_uses_it = so_far.is_gone && so_far.http != HttpEnd::StillThere;
+        Self { left, so_far }.next(nobody_uses_it)
     }
 
     pub(crate) fn over(mut self, closed: Closed) -> Next<C> {
@@ -160,25 +163,33 @@ impl Over {
         self.so_far.work
     }
 
+    /// Whether nothing of the work was left when the time was over.
+    pub(crate) fn work_is_gone(&self) -> bool {
+        self.so_far.is_gone
+    }
+
     pub(crate) fn http(&self) -> HttpEnd {
         self.so_far.http
     }
 
     /// Whether a signal stopped the program, and nothing was lost or left behind.
     ///
-    /// `was_well` is what the program says about its work. A client that asks how the work is and
-    /// does not end its request does not count: it is not in the program's hands.
+    /// `was_well` is what the program says about its work. A client that was cut is lost work if the
+    /// clients are the work. If it only asks how the work is, it does not count: it is not in the
+    /// program's hands.
     pub(crate) fn is_clean(&self, by_a_signal: bool, was_well: bool) -> bool {
-        let SoFar {
-            work,
-            http,
-            closed_well,
-        } = self.so_far;
+        let so_far = self.so_far;
+        let served_well = match so_far.http {
+            HttpEnd::Closed => true,
+            HttpEnd::Cut => !so_far.clients_are_the_work,
+            HttpEnd::Broken | HttpEnd::StillThere => false,
+        };
         by_a_signal
             && was_well
-            && matches!(work, WorkEnd::NeverBegan | WorkEnd::Ended)
-            && matches!(http, HttpEnd::Closed | HttpEnd::Cut)
-            && closed_well
+            && matches!(so_far.work, WorkEnd::NeverBegan | WorkEnd::Ended)
+            && so_far.is_gone
+            && served_well
+            && so_far.closed_well
             && self.metrics_ended
     }
 }

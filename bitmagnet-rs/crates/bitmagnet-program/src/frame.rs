@@ -48,6 +48,8 @@ pub(crate) type MetricsServer =
 pub(crate) struct Report {
     pub(crate) reason: Reason,
     pub(crate) work: WorkEnd,
+    /// Whether nothing of it was left, also none of the parts beside it.
+    pub(crate) work_is_gone: bool,
     /// What the program says about its work, if there was any.
     pub(crate) judged: anyhow::Result<()>,
     pub(crate) http: HttpEnd,
@@ -151,6 +153,7 @@ where
     Report {
         reason,
         work: over.work(),
+        work_is_gone: over.work_is_gone(),
         http: over.http(),
         is_clean: over.is_clean(matches!(reason, Reason::Signal(_)), judged.is_ok()),
         judged,
