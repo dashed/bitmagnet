@@ -524,7 +524,7 @@ A torrent that the classifier deletes goes away, and no other, nor one that chan
 - **Specification:** `docs/dev/rust-rewrite/spec/delete_jobs.spock`
 - **Evidence:** `model delete_jobs::*`, `driver delete_jobs::*`, `generated deletes`, `test worker_pg::deletes::*`
 - **Controls:** in the same campaigns
-- **Bounds:** Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones.
+- **Bounds:** Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones. A deletion waits for whoever is updating a source of the torrent. The two could deadlock, and then PostgreSQL ends one of them: read, not reproduced.
 - **Missing:** Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version).
 - **Architecture:** One statement, whose parameter says who decided.
 - **Way to L4:** Lean for the rule of versions, for any number of writers. Types for the parameter.
