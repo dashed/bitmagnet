@@ -1,8 +1,8 @@
 //! Plays a world on real sockets, and writes down what arrives.
 //!
 //! Each node and peer has an address of its own, because a crawler limits how often it asks one
-//! address, and takes two nodes at one address for the same. No socket is bound to all addresses, and
-//! nothing is sent to somebody who has not asked first.
+//! address. No socket is bound to all addresses, and nothing is sent to somebody who has not asked
+//! first.
 
 use std::collections::BTreeSet;
 use std::io;
