@@ -1,8 +1,10 @@
 package metainforequester
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -156,4 +158,28 @@ func TestRequestRefuses(t *testing.T) {
 			require.NotContains(t, err.Error(), "wrong hash")
 		})
 	}
+}
+
+// failingWriter is the sending half of a connection that is closed for writing.
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+// A peer that never gets our extension handshake is given up at once. Nobody waits for its answer.
+func TestExtensionHandshakeThatCannotBeSent(t *testing.T) {
+	t.Parallel()
+
+	errClosed := errors.New("closed for writing")
+	answer := bytes.NewReader(extensionMessage(0, handshake(100)))
+	unread := answer.Len()
+
+	_, _, err := exHandshake(struct {
+		io.Reader
+		io.Writer
+	}{answer, failingWriter{errClosed}})
+
+	require.ErrorIs(t, err, errClosed)
+	assert.Equal(t, unread, answer.Len(), "the answer was read")
 }
