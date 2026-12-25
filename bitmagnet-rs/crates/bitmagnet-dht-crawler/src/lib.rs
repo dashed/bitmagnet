@@ -22,6 +22,7 @@ mod info_hash_triage;
 mod node_query;
 mod observe_info_hash;
 mod observe_only_supervisor;
+mod pauses;
 mod peer_wire_meta_info_requester;
 mod persist_source;
 mod persist_source_route;

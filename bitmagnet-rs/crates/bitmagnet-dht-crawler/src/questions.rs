@@ -12,17 +12,15 @@ use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bitmagnet_common::backoff::doubled;
 use bitmagnet_db::BoundedError;
 use tokio::time::Instant;
 
+use crate::pauses::Pauses;
 use crate::pg_save::is_refused;
 
 /// How long the database has for an answer. The hashes of a batch are spread over all of an index, so
 /// the first answers after a start can take a while. After that the connection counts as broken.
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(60);
-/// So many times the first pause is the longest.
-const LONGEST_PAUSE: u64 = 30;
 
 type Source = Box<dyn Error + Send + Sync>;
 
@@ -116,31 +114,6 @@ impl Questions {
     }
 }
 
-/// The pauses after failures in a row, each twice as long as the one before it, up to a limit.
-pub(crate) struct Pauses {
-    first: u64,
-    failures: u32,
-}
-
-impl Pauses {
-    pub(crate) fn new(first: Duration) -> Self {
-        Self {
-            first: u64::try_from(first.as_millis()).unwrap_or(u64::MAX),
-            failures: 0,
-        }
-    }
-
-    pub(crate) async fn wait(&mut self) {
-        self.failures = self.failures.saturating_add(1);
-        let longest = self.first.saturating_mul(LONGEST_PAUSE);
-        let pause = Duration::from_millis(doubled(self.first, self.failures, longest));
-        if !pause.is_zero() {
-            #[expect(clippy::disallowed_methods, reason = "the shared wait after a failure")]
-            tokio::time::sleep(pause).await;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use bitmagnet_db::PgPool;
@@ -209,16 +182,6 @@ mod tests {
         ] {
             let error = DhtLookupError::from(error);
             assert!(matches!(error, DhtLookupError::NoAnswer { .. }), "{error}");
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_pauses_double_up_to_thirty_times_the_first() {
-        let mut pauses = Pauses::new(Duration::from_secs(1));
-        for seconds in [1, 2, 4, 8, 16, 30, 30] {
-            let before = Instant::now();
-            pauses.wait().await;
-            assert_eq!(before.elapsed(), Duration::from_secs(seconds));
         }
     }
 }

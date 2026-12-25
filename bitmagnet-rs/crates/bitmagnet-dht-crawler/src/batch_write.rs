@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use bitmagnet_dht::Id20;
 use tokio::time::Instant;
 
-use crate::questions::Pauses;
+use crate::pauses::Pauses;
 use crate::stage::Held;
 
 /// How often the same items are tried before they are to blame.

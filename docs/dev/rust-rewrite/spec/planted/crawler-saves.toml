@@ -193,7 +193,7 @@ caught_by = [
 
 [[bugs]]
 name = "the pause between two tries stays short"
-file = "crates/bitmagnet-dht-crawler/src/questions.rs"
+file = "crates/bitmagnet-dht-crawler/src/pauses.rs"
 edits = [
   { old = "doubled(self.first, self.failures, longest)", new = "doubled(self.first, 1, longest)" },
 ]
