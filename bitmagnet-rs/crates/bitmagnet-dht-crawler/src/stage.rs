@@ -35,7 +35,6 @@
 //!   the stage. So a hash that ends without one does not compile.
 
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,7 +57,7 @@ use crate::{
 
 mod books;
 pub use books::DhtCrawlerStagePlaces;
-pub(crate) use books::{Books, Found, Held, Rest};
+pub(crate) use books::{Books, Held, Rest};
 
 /// Why an item can leave the crawler in a stage. [`reasons`] makes the enum for it.
 pub(crate) trait Reason: Copy + Send + 'static {
@@ -391,6 +390,7 @@ impl<Q: Queue, R> Drop for Intake<'_, Q, R> {
 #[cfg(test)]
 mod tests {
     use std::future::{pending, poll_fn};
+    use std::num::NonZeroUsize;
     use std::task::Poll;
 
     use tokio::sync::{mpsc, oneshot};
@@ -410,7 +410,7 @@ mod tests {
 
     /// What becomes of an item.
     #[derive(Clone, Copy, Debug)]
-    enum Item {
+    pub(super) enum Item {
         /// It has so many results.
         Finds(usize),
         FindsAndGivesUp(usize),
@@ -439,7 +439,7 @@ mod tests {
     }
 
     /// Hands a unit to the next stage for each result.
-    struct Scripted(mpsc::Sender<()>);
+    pub(super) struct Scripted(mpsc::Sender<()>);
 
     impl Stage for Scripted {
         type Input = Item;

@@ -856,6 +856,7 @@ dependencies = [
  "bitmagnet-fts",
  "bitmagnet-model",
  "bitmagnet-program",
+ "bitmagnet-queue",
  "bitmagnet-service",
  "clap",
  "ephyra",
@@ -1234,6 +1235,10 @@ name = "bitmagnet-metadata-exchange"
 version = "0.1.0"
 
 [[package]]
+name = "bitmagnet-metadata-rules"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-metainfo"
 version = "0.1.0"
 dependencies = [
@@ -1481,10 +1486,13 @@ dependencies = [
  "bitmagnet-model",
  "bitmagnet-processor",
  "bitmagnet-proto",
+ "bitmagnet-queue",
  "bitmagnet-search-query",
  "bitmagnet-search-serve",
  "chrono",
  "clap",
+ "futures",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
