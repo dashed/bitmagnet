@@ -542,6 +542,7 @@ model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_prunes                                         ok
 model index_follow::driven_path_prunes                                    ok
+model index_follow::driven_last_read                                    ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
 model path_pages::pages                     ok in only 24 states
@@ -912,6 +913,7 @@ driver index_follow::main_follower_longer                         works  ok in 4
 driver index_follow::path_follower                                works  ok in 40 runs
 driver index_follow::main_follower_prunes                             works  ok in 40 runs
 driver index_follow::path_follower_prunes                             works  ok in 40 runs
+driver index_follow::main_follower_prunes_what_it_read_last           works  ok in 40 runs
 driver index_follow::main_follower_power_cuts                     works  ok in 40 runs
 driver index_follow::path_follower_power_cuts                     works  ok in 40 runs
 driver index_follow::before_a_large_window_is_refused             works  refused_enabled
