@@ -498,7 +498,7 @@ async fn ask(api: Router, request: Request) -> Answer {
     };
     let sent = axum::http::Request::post(path)
         .header("Content-Type", "application/json")
-        .body(body.to_string().into())
+        .body(axum::body::Body::from(body.to_string()))
         .expect("a request");
     let answer = api.oneshot(sent).await.expect("it always answers");
     let is_done = answer.status().is_success();
