@@ -120,6 +120,22 @@ model dht_loop::driven                               ok in only 1 states
 model dht_loop::driven_one_failure_less              ok in only 1 states
 model dht_loop::driven_exactly_the_limit             ok in only 1 states
 
+model dht_transactions::transactions                                   ok
+model dht_transactions::known_limit_a_late_answer_ends_the_next_query  invariant State::an_answer_ends_only_its_own_query
+model dht_transactions::bug_takes_answers_of_other_nodes               invariant State::only_the_node_that_was_asked_answers
+model dht_transactions::bug_takes_the_second_answer                    invariant State::the_first_answer_counts
+model dht_transactions::bug_takes_a_late_answer                        invariant State::the_first_answer_counts
+model dht_transactions::bug_takes_a_question                           invariant State::a_question_is_no_answer
+model dht_transactions::bug_overlooks_errors                           invariant State::no_answer_in_time_is_overlooked
+model dht_transactions::bug_overlooks_every_answer                     invariant State::no_answer_in_time_is_overlooked
+model dht_transactions::bug_waits_for_ever                             invariant State::nobody_waits_longer
+model dht_transactions::bug_keeps_the_id                               invariant State::the_table_has_the_open_queries
+model dht_transactions::bug_keeps_the_id_of_who_gave_up                invariant State::the_table_has_the_open_queries
+model dht_transactions::bug_takes_an_id_that_is_in_use                 invariant State::the_table_has_the_open_queries
+model dht_transactions::bug_throws_another_out                         invariant State::the_table_has_the_open_queries
+model dht_transactions::driven                                         ok in only 1 states
+model dht_transactions::known_limit_the_same_node_is_asked_again       invariant State::an_answer_ends_only_its_own_query
+
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
 model maintenance_stop::bug_is_clean_after_every_signal          invariant State::a_good_end_is_true
@@ -500,6 +516,14 @@ driver dht_loop::dht_loop_exactly_the_limit                ok in 2 runs
 driver dht_loop::bug_dht_loop_stops_at_a_failed_reply      diverges
 driver dht_loop::bug_dht_loop_never_tries_again            diverges
 driver dht_loop::bug_dht_loop_refuses_everything           refused_enabled before its first step
+
+driver dht_transactions::dht_transactions                                   ok in 150 runs
+driver dht_transactions::dht_transactions_to_every_corner                   ok in 50 runs
+driver dht_transactions::dht_transactions_in_a_full_table                   ok in 10 runs
+driver dht_transactions::known_limit_a_late_answer_on_the_real_registry     invariant(State::an_answer_ends_only_its_own_query)
+driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  diverges
+driver dht_transactions::bug_dht_transactions_never_times_out               diverges
+driver dht_transactions::bug_dht_transactions_refuses_everything            refused_enabled before its first step
 
 driver maintenance_stop::maintenance_stop                                          ok in 300 runs
 driver maintenance_stop::maintenance_stop_to_every_corner                          ok in 50 runs
