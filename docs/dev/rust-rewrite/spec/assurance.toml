@@ -6,8 +6,8 @@
 #                    chart, a driver or a recorded run of a file in `spec`, a theorem in one, or a proof about
 #                    a file in `owner`
 #   runs             for a `generated` or a `test` line: the public item of the owner that it runs
-#   asks             for a `generated` or a `test` line that asks the real server over HTTP: the request, such as
-#                    `GET /api/version`. The test has to start the program and to ask for this path, and a list in
+#   asks             for a `generated` or a `test` line that asks the real server over HTTP: the requests, such as
+#                    `GET /api/version`. The test has to start the program and to ask for each path, and a list in
 #                    `planted` needs a bug in the owner that this line notices
 #   elsewhere        a line about something else, and why it is evidence here all the same. For level 3 only
 #   states           for level 5: each proof that states a part of the promise, by its full name, and which part.
@@ -1228,8 +1228,8 @@ accept = "The bugs in `planted/jobs.toml` are noticed."
 priority = "P2"
 target = 3
 [guarantee.asks]
-"generated queue_jobs_parity" = "POST /api/queue/jobs"
-"test go_parity::jobs::both_list_the_same_jobs" = "POST /api/queue/jobs"
+"generated queue_jobs_parity" = ["POST /api/queue/jobs"]
+"test go_parity::jobs::both_list_the_same_jobs" = ["POST /api/queue/jobs"]
 
 [[guarantee]]
 id = "server-health"

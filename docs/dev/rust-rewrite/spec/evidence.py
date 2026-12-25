@@ -230,21 +230,26 @@ def routes(crate):
     return {f"{method.upper()} {path}" for path, methods in paths.items() for method in methods}
 
 
-def not_asked(campaign, route, guarantee):
-    """Why the test doesn't ask this of the real server, or why nothing shows that the owner answers there.
-    Many files are behind a route, so that takes a bug in the owner that this very test has noticed."""
+def not_asked(campaign, asked, guarantee):
+    """Why the test doesn't ask the real server for each of these routes, or why nothing shows that the owner
+    answers there. Many files are behind a route, so that takes a bug in the owner that this very test has
+    noticed."""
     program, crate, files = behind(campaign)
     if not files:
         return "no Rust test has this name, or more than one"
-    if route not in routes(crate):
-        return f"{crate} has no `{route}`"
+    if not asked:
+        return "`asks` names no request"
+    for route in asked:
+        if route not in routes(crate):
+            return f"{crate} has no `{route}`"
     # Cargo gives a test this only for a program of its own crate.
     if f'"CARGO_BIN_EXE_{crate}"' not in code(files):
         return f"`{program}` does not start the program {crate}"
-    path = route.partition(" ")[2]
     # Another test of the program can ask for it, so the program as a whole says nothing.
-    if not re.search(rf'["}}]{re.escape(path)}"', code(having(campaign, files))):
-        return f"the file with this test does not ask for `{path}`"
+    text = code(having(campaign, files))
+    for path in (route.partition(" ")[2] for route in asked):
+        if not re.search(rf'["}}]{re.escape(path)}"', text):
+            return f"the file with this test does not ask for `{path}`"
     if not any(noticed(listed, guarantee["owner"], [campaign]) for listed in guarantee.get("planted", [])):
         return "no list in `planted` has a bug in its `owner` that this very line notices"
     return None
@@ -283,10 +288,10 @@ def source(campaign, guarantee):
         if fnmatchcase(campaign, pattern):
             why = not_run(campaign, item, owner)
             return (None, why) if why else (behind(campaign)[0], None)
-    for pattern, route in guarantee.get("asks", {}).items():
+    for pattern, asked in guarantee.get("asks", {}).items():
         if fnmatchcase(campaign, pattern):
-            why = not_asked(campaign, route, guarantee)
-            return (None, why) if why else (route, None)
+            why = not_asked(campaign, asked, guarantee)
+            return (None, why) if why else (", ".join(asked), None)
     return None, "neither `runs` nor `asks` says what of its `owner` this runs"
 
 

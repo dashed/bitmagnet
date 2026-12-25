@@ -429,7 +429,8 @@ def page(guarantees, abstractions, spare, lines):
             ("Specification", ", ".join(f"`{path}`" for path in guarantee.get("spec", []))),
             ("Evidence", named(line for line in guarantee.get("evidence", [])
                                if line not in others and line not in elsewhere) or "none that gives a level"),
-            ("Asks the real server for", named(dict.fromkeys(guarantee.get("asks", {}).values()))),
+            ("Asks the real server for", named(dict.fromkeys(
+                route for asked in guarantee.get("asks", {}).values() for route in asked))),
             ("Evidence from elsewhere", "; ".join(f"`{line}`: {why}" for line, why in elsewhere.items())),
             ("Runs too, and counts for no level", named(others)),
             ("Proven", "; ".join(f"{says} (`{line}`)" for line, says in guarantee.get("states", {}).items())),
@@ -493,7 +494,8 @@ def faults(lines, sources):
         """The entry with these claims, and with none of those that it has today: they must not hide a fault."""
         def plant(at):
             one = next(one for one in at["guarantee"] if one["id"] == name)
-            for claim in ("levels", "evidence", "controls", "planted", "states", "unproven", "elsewhere", "runs"):
+            for claim in ("levels", "evidence", "controls", "planted", "states", "unproven", "elsewhere", "runs",
+                          "asks"):
                 one.pop(claim, None)
             one.update(claims)
         return plant
@@ -552,25 +554,28 @@ def faults(lines, sources):
     # A comparison over HTTP that says nothing about its owner.
     listed, real = "generated queue_jobs_parity", "POST /api/queue/jobs"
 
-    def over_http(route=real, line=listed, **claims):
+    def over_http(*asked, line=listed, **claims):
         def plant(at):
             at["lines"].setdefault(line, True)
-            on("queue-job-list", **{"levels": [3], "evidence": [line], "asks": {line: route}, **claims})(at)
+            on("queue-job-list", **{"levels": [3], "evidence": [line], "asks": {line: list(asked)},
+                                    "planted": ["planted/jobs.toml"], **claims})(at)
         return plant
     # No route table has the path, or it has it for another method.
     for route in "POST /api/queue/nothing", "GET /api/queue/jobs":
-        yield f"bitmagnet-api has no `{route}`", over_http(route)
+        yield f"bitmagnet-api has no `{route}`", over_http(real, route)
+    yield "`asks` names no request", over_http()
     # Another test of the same program asks for this one.
-    yield "the file with this test does not ask for `/api/torrents/files`", over_http("POST /api/torrents/files")
+    yield "the file with this test does not ask for `/api/torrents/files`", over_http(
+        real, "POST /api/torrents/files")
     # It has the routes of the crate, but the answers are made up.
     yield "`requests` does not start the program bitmagnet-api", over_http(
-        line="test requests::an_empty_request_is_for_the_newest_torrents")
+        real, line="test requests::an_empty_request_is_for_the_newest_torrents")
     # No bug, one in another file, and those that only another test has noticed.
     unnoticed = "that this very line notices"
-    yield unnoticed, over_http(planted=[])
-    yield unnoticed, over_http(planted=["planted/health.toml"])
-    yield unnoticed, over_http(line="test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other")
-    yield "it is in `asks`, but not in `evidence`", over_http(evidence=[])
+    yield unnoticed, over_http(real, planted=[])
+    yield unnoticed, over_http(real, planted=["planted/health.toml"])
+    yield unnoticed, over_http(real, line="test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other")
+    yield "it is in `asks`, but not in `evidence`", over_http(real, evidence=[])
 
     # Reasons that are none.
     borrowed = "driver lost_replies::real_worker"

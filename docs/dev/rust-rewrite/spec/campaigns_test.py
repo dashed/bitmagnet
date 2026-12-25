@@ -1446,7 +1446,7 @@ class Evidence(unittest.TestCase):
                 "bitmagnet-rs__crates__one__tests__go__jobs_rs": f'config("jobs_parity");\n{jobs}'})
             for line in "generated jobs_parity", "test go::jobs::both":
                 with self.subTest(line=line, main=main, jobs=jobs), mock.patch.object(evidence, "noticed", return_value=1):
-                    said = evidence.not_asked(line, "POST /api/jobs", {"owner": [], "planted": ["planted/jobs.toml"]})
+                    said = evidence.not_asked(line, ["POST /api/jobs"], {"owner": [], "planted": ["planted/jobs.toml"]})
                     self.assertTrue(said is None if why is None else said and why in said, said)
 
     def test_each_driver_says_something_about_the_crates_that_it_starts_itself(self):
