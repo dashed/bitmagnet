@@ -751,6 +751,15 @@ mod tests {
         assert_eq!(seal(&layout, 100, 180).unwrap().shown, 180);
     }
 
+    /// A power cut took back the link, so the mark is that of a later delta.
+    #[test]
+    fn a_seal_replaces_an_older_delta_with_a_later_mark() {
+        let layout = older_tree("v130", "v140", "160");
+        let names = seal(&layout, 100, 150).unwrap();
+        assert_eq!((names.cut, names.shown), (150, 150));
+        assert!(!names.delta.unwrap().ends_with("v140"));
+    }
+
     #[test]
     fn the_first_seal_needs_a_base() {
         let layout = tree();
@@ -921,6 +930,22 @@ mod tests {
         // It has a part of what is in the last segment, and all before.
         let rebuilt = rebuild(&layout, 165).unwrap();
         assert_eq!((rebuilt.cut, windows(&rebuilt)), (170, vec![(160, 170, 0)]));
+    }
+
+    /// Then there are as many segments as the merge has read, but not the same ones.
+    #[test]
+    fn a_merge_does_not_drop_what_was_sealed_during_a_fold() {
+        let layout = tree();
+        rebuild(&layout, 100).unwrap();
+        for to in [110, 120, 130] {
+            seal(&layout, to - 10, to).unwrap();
+        }
+        let found = layout.begin().unwrap();
+        fold(&layout, &found.segments()[..2]).unwrap();
+        let sealed = seal(&layout, 130, 140).unwrap();
+        assert_eq!(sealed.segments().len(), found.segments().len());
+        assert!(message(merge(&layout, &found)).contains("another command"));
+        assert_eq!(layout.names().unwrap(), sealed);
     }
 
     #[test]
