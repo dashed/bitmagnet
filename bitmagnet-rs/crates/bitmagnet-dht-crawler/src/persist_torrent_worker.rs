@@ -627,6 +627,8 @@ mod tests {
         batch_limit: usize,
         room_for_scrapes: Option<usize>,
     ) -> End {
+        // It panics unless the clock is paused, and then the hour below would be a real one.
+        tokio::time::advance(Duration::ZERO).await;
         let (input, receiver) = dht_persist_torrent_channel();
         for request in requests {
             input.send(request).await.unwrap();
@@ -654,7 +656,7 @@ mod tests {
         let worker = tokio::spawn(worker.run(async {
             let _ = is_up.await;
         }));
-        // The clock is paused, so this only waits until nothing else has anything to do.
+        // This only waits until nothing else has anything to do.
         tokio::time::sleep(HOUR).await;
         let _ = time.send(());
         let exit = worker.await.unwrap();
@@ -717,7 +719,7 @@ mod tests {
         (requests, row)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_blocked_torrent_is_not_saved_and_not_scraped() {
         let (one, other) = (v1_request(1), v2_request(2));
         for batch_limit in [1, 2] {
@@ -1001,6 +1003,44 @@ mod tests {
             let waits = end.stats.not_saving_for.expect("a batch waits");
             assert!((HOUR - Duration::from_secs(1)..=HOUR).contains(&waits));
         }
+    }
+
+    /// Nothing can drop a task that never waits. Its stage would go on for as long as the database is busy.
+    #[tokio::test]
+    async fn also_without_a_pause_between_the_tries_the_stage_ends_when_its_time_is_up() {
+        let tries = 1_000;
+        let busy = std::iter::repeat_with(|| Busy).take(tries);
+        let database = Database::new([], busy);
+        let (input, receiver) = dht_persist_torrent_channel();
+        input.send(v1_request(1)).await.unwrap();
+        drop(input);
+        let (scrape, _scrapes) = dht_scrape_channel_with_capacity(NonZeroUsize::MIN);
+        let (worker, stats) = DhtPersistTorrentWorker::with_config(
+            receiver,
+            scrape,
+            blocked(&[]),
+            database.clone(),
+            database.clone(),
+            DhtPersistTorrentWorkerConfig {
+                pause: Duration::ZERO,
+                ..DhtPersistTorrentWorkerConfig::default()
+            },
+        );
+        let exit = worker.run(async {
+            while stats.snapshot().writer_busy == 0 {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert_eq!(
+            exit.await,
+            DhtPersistTorrentWorkerExit::Shutdown {
+                queued_dropped: 0,
+                preplan_dropped: 1,
+                write_abandoned: 0,
+                scrape_abandoned: 0,
+            }
+        );
+        assert!(database.written().len() < tries);
     }
 
     /// The stage that scrapes has room for one, and takes none.
