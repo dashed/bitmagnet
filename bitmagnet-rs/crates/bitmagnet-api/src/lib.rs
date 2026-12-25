@@ -25,8 +25,8 @@ pub struct Server {
     pub torrents: Arc<dyn TorrentSearch>,
     /// Shown to people, for example `1.2.3`.
     pub version: String,
-    /// The longest that any request may take, with the time in which its body arrives. What an endpoint works with should have a shorter
-    /// limit of its own, as this one only says that the time is over.
+    /// The longest that any request may take, with the time in which its body arrives. What an endpoint
+    /// works with should have a shorter limit of its own, as this one only says that the time is over.
     pub time_limit: Duration,
 }
 
