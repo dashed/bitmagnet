@@ -14,7 +14,11 @@
 mod app_config;
 mod batch_write;
 mod blocked_torrents;
+mod budget;
 mod chunks;
+#[cfg(test)]
+mod counted_memory;
+mod course;
 mod downstream_composition;
 mod get_peers;
 mod info_hash_triage;
@@ -33,9 +37,11 @@ mod pg_torrent_batch_writer;
 mod pg_torrent_triage_lookup;
 mod pg_torrent_v2_lookup;
 mod pipeline_supervisor;
+mod questions;
 mod rate_limited_meta_info_requester;
 mod request_meta_info;
 mod request_meta_info_route;
+mod save_filter;
 mod scrape;
 mod search;
 mod stage;
@@ -68,6 +74,8 @@ pub use app_config::{
 };
 pub use batch_write::DhtBatchWriter;
 pub use blocked_torrents::PgBlockedTorrents;
+pub use budget::{DhtBudgetStats, DhtHeldInfo};
+pub use course::DhtCrawlerPipelineLifecycle;
 pub use info_hash_triage::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,
     DhtInfoHashTriageWorkerExit, DhtTorrentTriageLookup,
@@ -100,12 +108,15 @@ pub use pg_torrent_triage_lookup::PgDhtTorrentTriageLookup;
 pub use pg_torrent_v2_lookup::PgDhtTorrentV2Lookup;
 pub use pipeline_supervisor::{
     DhtCrawlerPipelineDownstreamObservabilitySnapshot, DhtCrawlerPipelineExit,
-    DhtCrawlerPipelineHandles, DhtCrawlerPipelineLifecycle,
-    DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelineObservabilityHandle,
-    DhtCrawlerPipelineObservabilitySnapshot, DhtCrawlerPipelineObservedLifecycle,
+    DhtCrawlerPipelineHandles, DhtCrawlerPipelineMaintenanceObservabilitySnapshot,
+    DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
+    DhtCrawlerPipelineObservedLifecycle, DhtCrawlerPipelinePlaces,
     DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtCrawlerPipelineStartError,
     DhtCrawlerPipelineSupervisor,
 };
+pub use questions::DhtLookupError;
+pub use save_filter::DhtSaveFilter;
+pub use stage::DhtCrawlerStagePlaces;
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;
 pub(crate) use downstream_composition::{
@@ -117,7 +128,7 @@ pub(crate) use get_peers::{
 };
 pub(crate) use info_hash_triage::{
     DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtTorrentTriageRow,
-    SystemDhtInfoHashTriageClock, TriageCollaboratorError,
+    SystemDhtInfoHashTriageClock,
 };
 pub(crate) use observe_info_hash::{
     DhtInfoHashObservationStats, DhtInfoHashObservationStatsHandle, DhtInfoHashObservationWorker,
@@ -130,9 +141,7 @@ pub(crate) use peer_wire_meta_info_requester::{
 pub(crate) use persist_source::{DhtPersistSourceWorkerStatsHandle, DhtSourceWrite};
 pub(crate) use persist_source_route::{DhtPersistSourceInput, DhtPersistSourceReceiver};
 pub(crate) use persist_torrent_route::DhtPersistTorrentReceiver;
-pub(crate) use persist_torrent_worker::{
-    DhtExistingV2Row, DhtTorrentV2Lookup, PersistTorrentCollaboratorError,
-};
+pub(crate) use persist_torrent_worker::{DhtExistingV2Row, DhtTorrentV2Lookup};
 pub(crate) use pipeline_supervisor::DhtCrawlerPipelineLifecycleHandle;
 pub(crate) use request_meta_info::{
     DefaultDhtMetaInfoBanningChecker, DhtInfoHashBlocker, DhtMetaInfoBanningChecker,

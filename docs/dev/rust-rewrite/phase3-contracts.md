@@ -169,7 +169,8 @@ LIMIT 1                                                                     -- .
   terminal-status / wrong-queue rows.
 
 **Retry/backoff** (`server.go:227-256` + `internal/queue/helpers.go:17-25`):
-deadline check (`:227`); `retries++` only if the claimed job was not `pending`
+deadline check (`:227`), and a job past it goes straight to `status=failed` since
+#249, uncounted and whatever retries it has left; `retries++` only if the claimed job was not `pending`
 (`:233-235`); on handler error with `retries < max_retries` →
 `status=retry, run_after = CalculateBackoff(retries)` (`:245-247`), else
 `status=failed` (`:249`); on success → `status=processed` (`:254`). One txn per

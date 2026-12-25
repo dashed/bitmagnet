@@ -7,7 +7,7 @@ use bitmagnet_db::{BoundedError, BoundedTransaction, CanSave, CommitError, Means
 use bitmagnet_queue::{ensure_jobs_statement, QueueJob, QueuePgError};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder};
-use tokio::time::Instant;
+use tokio::time::{timeout_at, Instant};
 
 use crate::chunks::chunks;
 
@@ -136,14 +136,18 @@ impl PgSaver {
     async fn begin(&self) -> Result<(BoundedTransaction, Instant), PgSaveError> {
         let PgSaveLimits { work, lock, answer } = self.limits;
         // One `answer` is for the connection, and one for the last statement.
-        let until = Instant::now() + answer + work + answer;
+        let begun_until = Instant::now() + answer;
+        let until = begun_until + work + answer;
         let begun = async {
             BoundedTransaction::begin(&self.pool, until)
                 .await?
                 .with_limits(work, lock)
                 .await
         };
-        let transaction = begun.await.map_err(PgSaveError::Begin)?;
+        let begun = timeout_at(begun_until, begun).await;
+        let transaction = begun
+            .unwrap_or(Err(BoundedError::TimedOut))
+            .map_err(PgSaveError::Begin)?;
         Ok((transaction, (Instant::now() + work).min(until - answer)))
     }
 

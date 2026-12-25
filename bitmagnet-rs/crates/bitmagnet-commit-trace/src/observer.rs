@@ -331,6 +331,11 @@ impl Observer {
         self.options.clone().application_name(author)
     }
 
+    /// For what no row of a table shows. Nothing may be written with it.
+    pub(crate) fn connection(&mut self) -> &mut PgConnection {
+        &mut self.connection
+    }
+
     /// The rows before the first commit.
     #[must_use]
     pub fn start_image(&self) -> &Image {
@@ -403,6 +408,10 @@ impl Observer {
             if tokio::time::Instant::now() >= deadline {
                 return Ok(true);
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a test looks again, up to a time limit"
+            )]
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }

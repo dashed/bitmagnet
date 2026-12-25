@@ -1,0 +1,552 @@
+//! Takes the steps that `spock test` picks from
+//! `docs/dev/rust-rewrite/spec/torrent_two_names.spock`, with the real triage, the real
+//! save and the real list of blocked hashes. `drive-two-names-rust.sh` starts it.
+//!
+//! After each step it reads from PostgreSQL which torrents are saved, and asks the filter
+//! which hashes are blocked. The driver itself is the nodes that name hashes, the peers
+//! that have every torrent, and somebody who deletes torrents.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::io::{BufRead as _, Write as _};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context as _, Result};
+use async_trait::async_trait;
+use bitmagnet_blocking::delete_and_block;
+use bitmagnet_db::{PgPool, Reader};
+use bitmagnet_dht::{
+    dht_get_peers_channel, dht_info_hash_triage_channel, dht_scrape_channel,
+    DhtInfoHashTriageRequest, Id20,
+};
+use bitmagnet_dht_crawler::{
+    dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtInfoHashTriageWorker,
+    DhtPersistTorrentRequest, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
+    DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStatsHandle, DhtSaveFilter,
+    DhtTorrentTriageLookup, PgBlockedTorrents, PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup,
+    PgDhtTorrentV2Lookup,
+};
+use bitmagnet_metainfo::parse_info_bytes;
+use bitmagnet_model::InfoHash;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::Row as _;
+
+use super::database::Database;
+
+const DRIVE: &str = "SPOCK_DRIVE_TWO_NAMES";
+const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
+const TIMEOUT: Duration = Duration::from_secs(60);
+const SOURCE: (Ipv4Addr, u16) = (Ipv4Addr::new(192, 0, 2, 1), 6_881);
+const TORRENTS: [&str; 2] = ["a", "b"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum Name {
+    One,
+    Other,
+}
+
+/// The model's struct of that name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Hash {
+    torrent: String,
+    name: Name,
+}
+
+/// How the driven system is broken on purpose.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mistake {
+    None,
+    RefusesEverything,
+    TriageKnowsOneName,
+    SaveAsksAboutOneName,
+    BlocksAlthoughThereIsARow,
+}
+
+/// The real filter, but it can be made wrong about a hash.
+struct Filter {
+    pool: PgPool,
+    wrong_about: Arc<Mutex<Vec<Id20>>>,
+    /// Only in the save, and the hashes that it has asked for.
+    mistake: Mistake,
+    asked_for: Vec<(Id20, [Id20; 2])>,
+}
+
+#[async_trait]
+impl DhtInfoHashBlockFilter for Filter {
+    async fn filter(
+        &self,
+        info_hashes: &[Id20],
+    ) -> Result<Vec<Id20>, Box<dyn Error + Send + Sync>> {
+        let blocked = PgBlockedTorrents::new(self.pool.clone());
+        let mut allowed = blocked.filter(info_hashes).await?;
+        allowed.retain(|hash| !self.wrong_about.lock().unwrap().contains(hash));
+        match self.mistake {
+            Mistake::SaveAsksAboutOneName => return Ok(info_hashes.to_vec()),
+            Mistake::BlocksAlthoughThereIsARow => {
+                for (asked_for, all) in &self.asked_for {
+                    if !all.iter().all(|hash| allowed.contains(hash)) {
+                        delete_and_block(&self.pool, &[model_hash(*asked_for)]).await?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(allowed)
+    }
+}
+
+fn model_hash(hash: Id20) -> InfoHash {
+    InfoHash::from_slice(hash.as_bytes()).expect("20 bytes")
+}
+
+struct Drive {
+    mistake: Mistake,
+    database: Database,
+    /// Where a save ends that finds no database.
+    gone: PgPool,
+    /// Each run has torrents of its own, so what others have left behind doesn't matter.
+    run: u64,
+    waiting: Vec<Hash>,
+    wrong_about: Arc<Mutex<Vec<Id20>>>,
+}
+
+/// For each hash the triage reads an entry of an index, and never the whole table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn the_triage_finds_the_other_hash_with_the_indexes() {
+    let database = Database::copy("other_hash").await;
+    // As it is in a large database, few of them have a hash of version 2.
+    let (saved, with_v2) = (30_000, 500);
+    sqlx::query(
+        "INSERT INTO torrents (info_hash, info_hash_v1, info_hash_v2, name, size, private, \
+           files_status, created_at, updated_at) \
+         SELECT hash, hash, CASE WHEN i % $2 = 0 THEN sha256(('v2' || i)::bytea) END, \
+           'torrent ' || i, i, false, 'single', now(), now() \
+         FROM generate_series(1, $1) AS i, \
+           LATERAL (SELECT substring(sha256(i::text::bytea) FROM 1 FOR 20) AS hash)",
+    )
+    .bind(saved)
+    .bind(with_v2)
+    .execute(&database.pool)
+    .await
+    .expect("save them");
+    // One connection, since each counts for itself what it has read until it says so.
+    let options = PgPoolOptions::new().max_connections(1);
+    let pool = options
+        .connect_with(database.options.clone())
+        .await
+        .expect("connect");
+    sqlx::raw_sql("ANALYZE torrents")
+        .execute(&pool)
+        .await
+        .expect("look at the table");
+    let reads = || async {
+        sqlx::raw_sql("SELECT pg_stat_force_next_flush()")
+            .execute(&pool)
+            .await
+            .expect("say what was read");
+        let sql = "SELECT seq_scan, (SELECT array_agg(idx_scan ORDER BY indexrelname) \
+                     FROM pg_stat_user_indexes \
+                     WHERE indexrelname IN ('torrents_info_hash_v1_idx', 'torrents_info_hash_v2_idx')) \
+                   FROM pg_stat_user_tables WHERE relname = 'torrents'";
+        let row = sqlx::query_as::<_, (i64, Vec<i64>)>(sql);
+        row.fetch_one(&pool).await.expect("what was read")
+    };
+    let v1 = |i: i32| Id20::from_slice(&Sha256::digest(i.to_string())[..20]).expect("20 bytes");
+    let v2 = |i: i32| Id20::from_slice(&Sha256::digest(format!("v2{i}"))[..20]).expect("20 bytes");
+    // Nobody has the last ones.
+    let mut hashes: Vec<_> = (saved + 1..=saved + 998).map(v1).collect();
+    hashes.extend([v1(7), v2(with_v2)]);
+
+    let (tables, indexes) = reads().await;
+    let lookup = PgDhtTorrentTriageLookup::new(pool.clone());
+    let found = lookup.saved_under_other_hash(&hashes).await;
+    let (tables_then, indexes_then) = reads().await;
+    assert_eq!(found.expect("an answer"), [v1(7), v2(with_v2)].into());
+    assert_eq!(tables_then, tables, "it has read the whole table");
+    let by_index: Vec<_> = indexes_then
+        .iter()
+        .zip(indexes)
+        .map(|(after, before)| after - before)
+        .collect();
+    // What the first index has isn't looked for in the second.
+    assert_eq!(by_index, [1_000, 999]);
+
+    pool.close().await;
+    database.drop().await;
+}
+
+/// Works in a copy of the database, so that others can use the original.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "started by docs/dev/rust-rewrite/spec/drive-two-names-rust.sh"]
+async fn drive() {
+    let Ok(mistake) = std::env::var(DRIVE) else {
+        println!("{DRIVE} is not set, run by spock test");
+        return;
+    };
+    let mistake = match mistake.as_str() {
+        "right" => Mistake::None,
+        "refuses-everything" => Mistake::RefusesEverything,
+        "the-triage-knows-one-name" => Mistake::TriageKnowsOneName,
+        "the-save-asks-about-one-name" => Mistake::SaveAsksAboutOneName,
+        "blocks-although-there-is-a-row" => Mistake::BlocksAlthoughThereIsARow,
+        _ => panic!("unknown mistake {mistake}"),
+    };
+    let replies = std::env::var_os(REPLIES).expect("the way back to spock");
+    let mut replies = std::fs::OpenOptions::new()
+        .write(true)
+        .open(replies)
+        .expect("open the way back to spock");
+    let mut drive = Drive::start(mistake).await;
+    for line in std::io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.expect("a request")).expect("JSON");
+        let taken = match request["op"].as_str() {
+            Some("quit") => break,
+            Some("reset") => {
+                drive.reset();
+                Ok(true)
+            }
+            Some("step") if mistake == Mistake::RefusesEverything => Ok(false),
+            Some("step") => drive.step(&request).await,
+            _ => panic!("unknown request {request}"),
+        };
+        let reply = match taken {
+            Ok(took) => (drive.state().await).map(
+                |state| json!({ "outcome": if took { "took" } else { "refused" }, "state": state }),
+            ),
+            Err(error) => Err(error),
+        };
+        let reply = reply.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
+        writeln!(replies, "{reply}").expect("answer spock");
+    }
+    drive.database.drop().await;
+}
+
+impl Drive {
+    async fn start(mistake: Mistake) -> Self {
+        let database = Database::copy("two_names").await;
+        let gone = PgPool::connect_lazy_with(database.options.clone());
+        gone.close().await;
+        Self {
+            mistake,
+            gone,
+            run: 0,
+            database,
+            waiting: Vec::new(),
+            wrong_about: Arc::default(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.run += 1;
+        self.wrong_about.lock().unwrap().clear();
+        self.waiting.clear();
+    }
+
+    async fn step(&mut self, request: &Value) -> Result<bool> {
+        let args = &request["args"];
+        let hash = |arg: usize| -> Result<Hash> {
+            serde_json::from_value(args[arg].clone()).context("a hash")
+        };
+        let name = |arg: usize| -> Result<Name> {
+            serde_json::from_value(args[arg].clone()).context("a name")
+        };
+        let torrent = || args[0].as_str().map(str::to_owned).context("a torrent");
+        let action = request["action"].as_str().unwrap_or_default();
+        match action.rsplit("::").next().unwrap_or_default() {
+            "hears_of" => {
+                let (torrent, name) = (torrent()?, name(1)?);
+                self.hears_of(Hash { torrent, name }).await
+            }
+            "saves" => self.saves(name(0)?).await,
+            "fails_to_save" => {
+                if self.waiting.is_empty() {
+                    return Ok(false);
+                }
+                let batch = self.take_batch(Name::One);
+                self.loses(batch).await?;
+                Ok(true)
+            }
+            "misses_files" => {
+                let sql = "UPDATE torrents SET files_status = 'no_info' \
+                           WHERE info_hash = $1 AND files_status <> 'no_info'";
+                self.changes(sql, &hash(0)?).await
+            }
+            "is_deleted" => {
+                let blocks = args[1].as_bool().context("whether it blocks")?;
+                self.is_deleted(&torrent()?, blocks).await
+            }
+            "filter_is_wrong_about" => {
+                let hash = hash(0)?;
+                if self.blocked().await?.contains(&hash) {
+                    return Ok(false);
+                }
+                let mut wrong_about = self.wrong_about.lock().unwrap();
+                let hash = self.id(&hash);
+                if wrong_about.contains(&hash) {
+                    return Ok(false);
+                }
+                wrong_about.push(hash);
+                Ok(true)
+            }
+            // The process ends without a farewell. A stage keeps nothing else in memory.
+            "starts_again" => {
+                self.waiting.clear();
+                Ok(true)
+            }
+            _ => bail!("unknown action {action}"),
+        }
+    }
+
+    async fn changes(&self, sql: &'static str, hash: &Hash) -> Result<bool> {
+        let hash = self.id(hash);
+        let query = sqlx::query(sql).bind(hash.as_bytes().as_slice());
+        Ok(query.execute(&self.database.pool).await?.rows_affected() > 0)
+    }
+
+    /// What the save of this batch asks.
+    fn filter(&self, pool: &PgPool, batch: &[DhtPersistTorrentRequest]) -> Arc<Filter> {
+        let all = |torrent: &DhtPersistTorrentRequest| {
+            let info = &torrent.meta_info;
+            let v2 = info.info_hash_v2().expect("a hybrid");
+            let v2 = Id20::from_slice(&v2[..20]).expect("20 bytes");
+            (
+                torrent.info_hash,
+                [info.info_hash_v1().expect("a hybrid").into(), v2],
+            )
+        };
+        Arc::new(Filter {
+            pool: pool.clone(),
+            wrong_about: self.wrong_about.clone(),
+            mistake: self.mistake,
+            asked_for: batch.iter().map(all).collect(),
+        })
+    }
+
+    /// The triage gets a batch of one hash, and ends.
+    async fn hears_of(&mut self, hash: Hash) -> Result<bool> {
+        if self.waiting.contains(&hash) {
+            return Ok(false);
+        }
+        let pool = &self.database.pool;
+        // Then the triage can't find the other hash, and goes on as it did before.
+        if self.mistake == Mistake::TriageKnowsOneName {
+            let sql = "ALTER TABLE torrents RENAME info_hash_v1 TO hidden";
+            sqlx::query(sql).execute(pool).await?;
+        }
+        let (input, requests) = dht_info_hash_triage_channel(1.try_into()?);
+        let (get_peers, mut asked_for) = dht_get_peers_channel();
+        let (scrape, _scrapes) = dht_scrape_channel();
+        let filter = Arc::new(Filter {
+            pool: pool.clone(),
+            wrong_about: self.wrong_about.clone(),
+            mistake: Mistake::None,
+            asked_for: Vec::new(),
+        });
+        let lookup = Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
+        let (worker, _stats) =
+            DhtInfoHashTriageWorker::new(requests, get_peers, scrape, filter, lookup);
+        let request = DhtInfoHashTriageRequest {
+            info_hash: self.id(&hash),
+            source_node_addr: SOURCE.into(),
+        };
+        input.send(request).await?;
+        drop(input);
+        tokio::time::timeout(TIMEOUT, worker.run(std::future::pending())).await?;
+        if self.mistake == Mistake::TriageKnowsOneName {
+            let sql = "ALTER TABLE torrents RENAME hidden TO info_hash_v1";
+            sqlx::query(sql).execute(pool).await?;
+        }
+        if asked_for.try_recv().is_ok() {
+            self.waiting.push(hash);
+        }
+        Ok(true)
+    }
+
+    async fn saves(&mut self, first: Name) -> Result<bool> {
+        if self.waiting.is_empty() {
+            return Ok(false);
+        }
+        let batch = self.take_batch(first);
+        self.save(batch).await?;
+        Ok(true)
+    }
+
+    /// All that waits. If a torrent is there under both names, this one comes first.
+    fn take_batch(&mut self, first: Name) -> Vec<DhtPersistTorrentRequest> {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.sort_by_key(|hash| hash.name != first);
+        let batch = waiting.iter().map(|hash| self.torrent(hash));
+        batch.collect()
+    }
+
+    /// The save gets one batch, and ends.
+    async fn save(&self, batch: Vec<DhtPersistTorrentRequest>) -> Result<()> {
+        let (worker, _) = self.worker(&self.database.pool, batch).await?;
+        let exit = tokio::time::timeout(TIMEOUT, worker.run(std::future::pending())).await?;
+        ensure!(exit == DhtPersistTorrentWorkerExit::InputClosed, "{exit:?}");
+        Ok(())
+    }
+
+    /// The database is gone, so the batch waits for it. Then the process ends, and the batch with it. A
+    /// batch that the database doesn't refuse is lost in no other way.
+    async fn loses(&self, batch: Vec<DhtPersistTorrentRequest>) -> Result<()> {
+        let (worker, stats) = self.worker(&self.gone, batch).await?;
+        let it_waits = async {
+            while stats.snapshot().not_saving_for.is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let exit = tokio::time::timeout(TIMEOUT, worker.run(it_waits)).await?;
+        ensure!(
+            exit != DhtPersistTorrentWorkerExit::InputClosed,
+            "nothing was lost"
+        );
+        Ok(())
+    }
+
+    /// The stage that saves, with one batch in its queue, and nobody who sends another one.
+    async fn worker(
+        &self,
+        pool: &PgPool,
+        batch: Vec<DhtPersistTorrentRequest>,
+    ) -> Result<(DhtPersistTorrentWorker, DhtPersistTorrentWorkerStatsHandle)> {
+        let filter = DhtSaveFilter::new(
+            self.filter(pool, &batch),
+            Arc::new(PgBlockedTorrents::new(pool.clone())),
+            Arc::new(PgDhtTorrentTriageLookup::new(pool.clone())),
+        );
+        let (input, requests) = dht_persist_torrent_channel();
+        let (scrape, _scrapes) = dht_scrape_channel();
+        let worker = DhtPersistTorrentWorker::with_config(
+            requests,
+            scrape,
+            filter,
+            Arc::new(PgDhtTorrentV2Lookup::new(pool.clone())),
+            Arc::new(PgDhtTorrentBatchWriter::new(pool.clone())),
+            DhtPersistTorrentWorkerConfig {
+                pause: Duration::ZERO,
+                ..DhtPersistTorrentWorkerConfig::default()
+            },
+        );
+        for torrent in batch {
+            input.send(torrent).await?;
+        }
+        Ok(worker)
+    }
+
+    async fn is_deleted(&mut self, torrent: &str, blocks: bool) -> Result<bool> {
+        let rows = self.rows().await?;
+        let rows: Vec<_> = rows.keys().filter(|row| row.torrent == torrent).collect();
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        if !blocks {
+            for row in rows {
+                self.changes("DELETE FROM torrents WHERE info_hash = $1", row)
+                    .await?;
+            }
+            return Ok(true);
+        }
+        let hashes: Vec<_> = rows.iter().map(|row| model_hash(self.id(row))).collect();
+        delete_and_block(&self.database.pool, &hashes).await?;
+        Ok(true)
+    }
+
+    async fn state(&self) -> Result<Value> {
+        let rows = self.rows().await?;
+        let incomplete = rows.iter().filter(|(_, status)| *status == "no_info");
+        let incomplete: Vec<_> = incomplete.map(|(row, _)| row).collect();
+        let mut blocked = self.blocked().await?;
+        for hash in all() {
+            let is_wrong = self.wrong_about.lock().unwrap().contains(&self.id(&hash));
+            if is_wrong && !blocked.contains(&hash) {
+                blocked.push(hash);
+            }
+        }
+        Ok(json!({
+            "rows": rows.keys().collect::<Vec<_>>(),
+            "incomplete": incomplete,
+            "waiting": self.waiting,
+            "blocked": blocked,
+            "blocked_in_memory": [],
+            "remembered": [],
+        }))
+    }
+
+    /// The torrents that are saved, and the status of their files.
+    async fn rows(&self) -> Result<BTreeMap<Hash, String>> {
+        let mut rows = BTreeMap::new();
+        for hash in all() {
+            let sql = "SELECT files_status::text FROM torrents WHERE info_hash = $1";
+            let id = self.id(&hash);
+            let row = sqlx::query(sql).bind(id.as_bytes().as_slice());
+            if let Some(row) = row.fetch_optional(&self.database.pool).await? {
+                rows.insert(hash, row.try_get(0)?);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The hashes that are blocked for every process.
+    async fn blocked(&self) -> Result<Vec<Hash>> {
+        let hashes: Vec<_> = all().map(|hash| model_hash(self.id(&hash))).collect();
+        let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+        let reader = Reader::until(&self.database.pool, soon);
+        let blocked = bitmagnet_blocking::blocked(reader, &hashes).await?;
+        Ok(all()
+            .filter(|hash| blocked.contains(&model_hash(self.id(hash))))
+            .collect())
+    }
+
+    fn id(&self, hash: &Hash) -> Id20 {
+        let raw = self.info(&hash.torrent);
+        match hash.name {
+            Name::One => {
+                let v1: [u8; 20] = Sha1::digest(raw).into();
+                v1.into()
+            }
+            Name::Other => Id20::from_slice(&Sha256::digest(raw)[..20]).expect("20 bytes"),
+        }
+    }
+
+    fn torrent(&self, hash: &Hash) -> DhtPersistTorrentRequest {
+        let (info_hash, raw) = (self.id(hash), self.info(&hash.torrent));
+        let info = parse_info_bytes(*info_hash.as_bytes(), raw.as_bytes());
+        DhtPersistTorrentRequest {
+            info_hash,
+            source_node_addr: SocketAddr::from(SOURCE),
+            meta_info: Arc::new(info.expect("a hybrid").into()),
+        }
+    }
+
+    /// A torrent of versions 1 and 2, with one file.
+    fn info(&self, torrent: &str) -> String {
+        let name = format!("{torrent} of run {}", self.run);
+        let (name, root, piece) = (
+            format!("{}:{name}", name.len()),
+            "r".repeat(32),
+            "p".repeat(20),
+        );
+        format!(
+            "d9:file treed{name}d0:d6:lengthi1e11:pieces root32:{root}eee6:lengthi1e\
+             12:meta versioni2e4:name{name}12:piece lengthi16384e6:pieces20:{piece}e"
+        )
+    }
+}
+
+/// All hashes of the model.
+fn all() -> impl Iterator<Item = Hash> {
+    TORRENTS.into_iter().flat_map(|torrent| {
+        [Name::One, Name::Other].map(|name| Hash {
+            torrent: torrent.to_owned(),
+            name,
+        })
+    })
+}

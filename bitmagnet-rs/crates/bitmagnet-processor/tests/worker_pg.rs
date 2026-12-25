@@ -17,6 +17,7 @@ use bitmagnet_blocking::{blocked, delete_and_block};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
 use bitmagnet_content_search::PgContentSearch;
+use bitmagnet_db::Reader;
 use bitmagnet_model::{Content, ContentType, InfoHash};
 use bitmagnet_processor::{
     check_organic_payload, check_payload_key_set, load_writer_plan, persist_writer_plan,
@@ -883,7 +884,7 @@ async fn deadline_and_timeout_failures_use_go_text() {
     let worker = worker(&pool, fast_config());
     worker.run_once().await.unwrap();
     let row = job_row(&pool, &expired).await;
-    assert_eq!(row.status, "retry");
+    assert_eq!(row.status, "failed", "a deadline doesn't move");
     assert_eq!(row.retries, 0);
     assert_eq!(
         row.error.as_deref(),
@@ -1600,7 +1601,7 @@ async fn progress_metrics_time_each_claimed_job_and_stamp_every_poll() {
     );
     assert_eq!(job_duration(&metrics, "count", "failed"), 1.0);
 
-    // A job past its deadline settles as a retry without running.
+    // A job past its deadline fails without running, though it has retries left.
     let expired = enqueue(&store, &supported_params(&[HASH_B, HASH_A])).await;
     sqlx::query(
         "UPDATE queue_jobs SET deadline = clock_timestamp() - interval '1 second' WHERE id = $1",
@@ -1612,19 +1613,19 @@ async fn progress_metrics_time_each_claimed_job_and_stamp_every_poll() {
     let (outcome, before, after, metrics) = poll().await;
     assert!(matches!(
         outcome,
-        AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { ref job, .. }) if job.id == expired
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { ref job, .. }) if job.id == expired
     ));
     assert!(
         (before..=after).contains(&metrics[LAST_SETTLED]),
         "{metrics:?}"
     );
-    assert_eq!(job_duration(&metrics, "count", "retry"), 2.0);
+    assert_eq!(job_duration(&metrics, "count", "failed"), 2.0);
 
     // Each outcome's histogram counts exactly its counter's jobs.
     for (outcome, reason, count) in [
         ("processed", "", 1),
-        ("retry", "", 2),
-        ("failed", "", 1),
+        ("retry", "", 1),
+        ("failed", "", 2),
         ("abstained", "hint", 1),
     ] {
         assert_eq!(jobs.with_label_values(&[outcome, reason]).get(), count);
@@ -1805,17 +1806,18 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
 const BLOOM_FILTER_LOCK_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\
     pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))";
 
+/// A reader for one question.
+fn soon(pool: &PgPool) -> Reader<'_> {
+    Reader::until(pool, tokio::time::Instant::now() + Duration::from_secs(60))
+}
+
 /// Which of these torrents are blocked, for a connection that has seen nothing before.
 async fn blocked_now(info_hashes: &[&str]) -> Vec<String> {
     let pool = connect().await;
     let hashes: Vec<InfoHash> = (info_hashes.iter())
         .map(|hash| hash.parse().expect("info hash"))
         .collect();
-    let mut connection = pool.acquire().await.expect("a connection");
-    let blocked = blocked(&mut connection, &hashes)
-        .await
-        .expect("ask the filter");
-    drop(connection);
+    let blocked = blocked(soon(&pool), &hashes).await.expect("ask the filter");
     pool.close().await;
     blocked.iter().map(ToString::to_string).collect()
 }

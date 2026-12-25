@@ -10,7 +10,10 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_db::{save_nothing, BoundedError, BoundedTransaction, CommitError};
+use bitmagnet_db::place::{Films, Torrents};
+use bitmagnet_db::{
+    save_nothing, BoundedError, BoundedTransaction, Commit, CommitError, OpenTransaction, Write,
+};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 use support::Proxy;
@@ -33,7 +36,9 @@ impl Table {
     async fn new(name: &'static str) -> Self {
         let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("set BITMAGNET_POSTGRES_DSN");
         let options: PgConnectOptions = dsn.parse().expect("a DSN");
-        let (proxy, proxied) = Proxy::start(options.clone().application_name(name)).await;
+        // Whoever needs the disk has to ask for it, whatever the server of the tests is told.
+        let without_disk = options.clone().options([("synchronous_commit", "off")]);
+        let (proxy, proxied) = Proxy::start(without_disk.application_name(name)).await;
         let connect = |options| {
             PgPoolOptions::new()
                 .max_connections(1)
@@ -59,6 +64,14 @@ impl Table {
 
     fn sql(&self, sql: &str) -> sqlx::AssertSqlSafe<String> {
         sqlx::AssertSqlSafe(sql.replace("NAME", self.name))
+    }
+
+    async fn insert(&self, part: &mut OpenTransaction<'_>, number: i32) -> sqlx::Result<()> {
+        sqlx::query(self.sql("INSERT INTO NAME VALUES ($1)"))
+            .bind(number)
+            .execute(&mut **part)
+            .await
+            .map(drop)
     }
 
     async fn numbers(&self) -> Vec<i32> {
@@ -109,6 +122,37 @@ async fn a_commit_gives_out_what_it_has_written() {
     table.drop().await;
 }
 
+/// Another crate's statements are part of the transaction, and an error of theirs ends it.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn work_is_there_as_a_whole_or_not_at_all() {
+    let table = Table::new("bounded_work").await;
+    for fails in [true, false] {
+        let insert = table.sql("INSERT INTO NAME VALUES (1)");
+        let worked = table
+            .begin(SOON)
+            .await
+            .work::<&str, BoundedError>(move |mut transaction| {
+                Box::pin(async move {
+                    sqlx::query(insert).execute(&mut *transaction).await?;
+                    if fails {
+                        return Err(BoundedError::TimedOut);
+                    }
+                    Ok("done")
+                })
+            })
+            .await;
+        assert!(table.numbers().await.is_empty(), "there is no commit yet");
+        match worked {
+            Ok(transaction) => assert_eq!(transaction.commit().await.expect("commit"), "done"),
+            // The pool has room for the next one, or this test would end here.
+            Err(error) => assert!(fails, "{error}"),
+        }
+    }
+    assert_eq!(table.numbers().await, [1]);
+    table.drop().await;
+}
+
 /// The constraint is deferred, so the rows are there before it fails.
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
@@ -134,6 +178,43 @@ async fn a_commit_that_fails_gives_out_the_error() {
 
     // The pool has room for the next one.
     table.begin(SOON).await.commit().await.expect("commit");
+    table.drop().await;
+}
+
+/// `statement_completion_unknown`. PostgreSQL itself never says so, but something between us and it can.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_commit_that_is_answered_with_unknown_is_unknown() {
+    let table = Table::new("bounded_unknown_commit").await;
+    sqlx::raw_sql(table.sql(
+        "CREATE OR REPLACE FUNCTION NAME_says() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'who knows' USING ERRCODE = '40003'; END $$; \
+         CREATE CONSTRAINT TRIGGER says AFTER INSERT ON NAME DEFERRABLE INITIALLY DEFERRED \
+           FOR EACH ROW EXECUTE FUNCTION NAME_says()",
+    ))
+    .execute(&table.pool)
+    .await
+    .expect("answer a commit");
+
+    let committed = table
+        .begin(SOON)
+        .await
+        .execute(sqlx::query(table.sql("INSERT INTO NAME VALUES (1)")))
+        .await
+        .expect("the insert itself works")
+        .commit()
+        .await;
+    assert!(
+        matches!(
+            committed,
+            Err(CommitError::Unknown(BoundedError::Database(_)))
+        ),
+        "{committed:?}"
+    );
+    sqlx::raw_sql(table.sql("DROP FUNCTION NAME_says() CASCADE"))
+        .execute(&table.admin)
+        .await
+        .expect("drop the function");
     table.drop().await;
 }
 
@@ -225,6 +306,35 @@ async fn a_commit_without_an_answer_is_unknown() {
     table.drop().await;
 }
 
+/// As if the way to the client were gone, and nobody had told PostgreSQL.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_client_that_falls_silent_does_not_keep_its_locks() {
+    let table = Table::new("bounded_silent_client").await;
+    let lock = "BEGIN; SET LOCAL lock_timeout = 'LIMIT'; LOCK TABLE NAME; COMMIT";
+    let lock = async |limit: &str| {
+        let sql = table.sql(&lock.replace("LIMIT", limit));
+        let locked = sqlx::raw_sql(sql).execute(&table.admin).await;
+        if locked.is_err() {
+            let rollback = sqlx::raw_sql("ROLLBACK").execute(&table.admin).await;
+            rollback.expect("roll back");
+        }
+        locked.is_ok()
+    };
+    let insert = || sqlx::query(table.sql("INSERT INTO NAME VALUES (1)"));
+    let silent = (table.begin(Duration::from_secs(3)).await)
+        .fetch_all(insert())
+        .await
+        .expect("insert");
+    assert!(!lock("10ms").await, "it has the table until its time is up");
+    assert!(lock("10s").await, "PostgreSQL has not ended it");
+
+    // Also without a word, it hears later that nothing is saved for certain.
+    assert!(silent.commit().await.is_err());
+    assert!(table.numbers().await.is_empty());
+    table.drop().await;
+}
+
 /// Each of these asks the caller for something else, so it must hear which one it was.
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
@@ -289,7 +399,11 @@ async fn nothing_is_saved_only_if_something_could_be() {
             .await
             .expect("PostgreSQL works");
         let on_disk = lsn("SELECT (pg_current_wal_flush_lsn() - '0/0'::pg_lsn)::bigint").await;
-        assert!(on_disk.expect("a position") >= written.expect("a position"));
+        let (on_disk, written) = (on_disk.expect("a position"), written.expect("a position"));
+        assert!(
+            on_disk >= written,
+            "{number}: {on_disk} is on the disk, and {written} was written"
+        );
     }
 
     // PostgreSQL doesn't answer, and later it does.
@@ -300,5 +414,141 @@ async fn nothing_is_saved_only_if_something_could_be() {
     save_nothing(&table.pool, Instant::now() + SOON)
         .await
         .expect("PostgreSQL works again");
+    table.drop().await;
+}
+
+/// Its steps are one transaction, and each gets what the one before it returned. The commit has three
+/// answers, and only one of them has the value of the last step.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_write_says_what_became_of_it() {
+    let table = Table::new("bounded_write").await;
+    // The second step fails at 3.
+    let write = async |first: i32, second: i32| {
+        let insert = async |mut transaction: OpenTransaction<'_>, number: i32| {
+            sqlx::query(table.sql("INSERT INTO NAME VALUES ($1)"))
+                .bind(number)
+                .execute(&mut *transaction)
+                .await?;
+            Ok::<_, BoundedError>(number)
+        };
+        Write::begin(&table.pool, Instant::now() + Duration::from_secs(2))
+            .await?
+            .step(Torrents, async |transaction, ()| {
+                insert(transaction, first).await
+            })
+            .await?
+            .step(Films, async |transaction, first| {
+                let second = insert(transaction, second).await?;
+                if second == 3 {
+                    return Err(BoundedError::TimedOut);
+                }
+                Ok((first, second))
+            })
+            .await
+    };
+
+    let written = write(1, 2).await.expect("two steps");
+    assert!(table.numbers().await.is_empty(), "there is no commit yet");
+    let committed = written.commit().await;
+    assert!(matches!(committed, Commit::Done((1, 2))), "{committed:?}");
+
+    let failed = write(4, 3).await;
+    assert!(matches!(failed, Err(BoundedError::TimedOut)), "{failed:?}");
+    assert_eq!(table.numbers().await, [1, 2]);
+
+    // The number is there already, which PostgreSQL only says at the commit.
+    let refused = write(5, 1).await.expect("two steps").commit().await;
+    let Commit::RolledBack(BoundedError::Database(sqlx::Error::Database(error))) = refused else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(error.code().as_deref(), Some("23505"));
+    assert_eq!(table.numbers().await, [1, 2]);
+
+    // PostgreSQL commits, and its answer does not arrive.
+    let written = write(6, 7).await.expect("two steps");
+    table.proxy.hold_after(0);
+    let lost = written.commit().await;
+    table.proxy.open();
+    assert!(
+        matches!(lost, Commit::Unknown(BoundedError::TimedOut)),
+        "{lost:?}"
+    );
+    assert_eq!(table.numbers().await, [1, 2, 6, 7]);
+    table.drop().await;
+}
+
+/// What was done since then is taken back, and nothing else. The transaction goes on.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_part_of_a_step_can_be_taken_back() {
+    let table = Table::new("bounded_part").await;
+    let committed = Write::begin(&table.pool, Instant::now() + SOON)
+        .await
+        .expect("begin")
+        .step(Torrents, async |mut transaction, ()| {
+            for (number, stays) in [(1, true), (2, false), (3, true)] {
+                let mut part = transaction.begin().await?;
+                sqlx::query(table.sql("INSERT INTO NAME VALUES ($1)"))
+                    .bind(number)
+                    .execute(&mut **part)
+                    .await?;
+                if stays {
+                    part.commit().await?;
+                } else {
+                    part.rollback().await?;
+                }
+                assert!(table.numbers().await.is_empty(), "there is no commit yet");
+            }
+            Ok::<_, BoundedError>(())
+        })
+        .await
+        .expect("the step")
+        .commit()
+        .await;
+    assert!(matches!(committed, Commit::Done(())), "{committed:?}");
+    assert_eq!(table.numbers().await, [1, 3]);
+    table.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_part_can_have_parts_of_its_own() {
+    let table = Table::new("bounded_part_of_part").await;
+    let committed = Write::begin(&table.pool, Instant::now() + SOON)
+        .await
+        .expect("begin")
+        .step(Torrents, async |mut transaction, ()| {
+            for (number, outer_stays, inner_stays) in [
+                (10, true, true),
+                (20, true, false),
+                (30, false, true),
+                (40, false, false),
+            ] {
+                let mut outer = transaction.begin().await?;
+                table.insert(&mut outer, number).await?;
+                let mut inner = outer.begin().await?;
+                table.insert(&mut inner, number + 1).await?;
+                if inner_stays {
+                    inner.commit().await?;
+                } else {
+                    inner.rollback().await?;
+                }
+                table.insert(&mut outer, number + 2).await?;
+                if outer_stays {
+                    outer.commit().await?;
+                } else {
+                    outer.rollback().await?;
+                }
+                assert!(table.numbers().await.is_empty(), "there is no commit yet");
+            }
+            Ok::<_, BoundedError>(())
+        })
+        .await
+        .expect("the step")
+        .commit()
+        .await;
+    assert!(matches!(committed, Commit::Done(())), "{committed:?}");
+    assert_eq!(table.numbers().await, [10, 11, 12, 20, 22]);
     table.drop().await;
 }

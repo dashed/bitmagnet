@@ -1,13 +1,13 @@
-//! What becomes of a batch that somebody has the database save: the decision alone.
+//! What becomes of a batch that the crawler has the database save: the decision alone.
 //!
 //! This has no batch, no database and no clock, and as it does without the standard library, it can't
-//! have them. Whoever has those (`save_in_parts.rs` in `bitmagnet-db`) makes one try at a time, says
+//! have them. Whoever has those (`batch_write.rs` in `bitmagnet-dht-crawler`) makes one try at a time, says
 //! how it went, and does what the answer says.
 //!
 //! - **The database is busy:** the same part again, for as long as that takes.
 //! - **The part is to blame**, and maybe only one item in it: it is halved, down to one item. So no item is
 //!   lost because of another one.
-//! - **Nobody knows:** the same part again. After [`TRIES`] such answers the part is to blame.
+//! - **Nobody knows:** the same part again. After three such answers the part is to blame.
 //!
 //! Before an item is given up that the database has not refused, the database has to save something else.
 //! If it can't, that was the reason, and the item stays. A part that may be saved already is not halved,
@@ -37,10 +37,10 @@
 //! let _ = trying.answered(Answer::Saved);
 //! ```
 //!
-//! **How long it takes.** A batch of `n` items gets at most `TRIES * (2 * n - 1)` answers other than
-//! [`Answer::Busy`], and [`TRIES`] if it is empty. There is no limit for busy answers: a database that is
-//! busy for ever holds the batch for ever, on purpose. Only a stop ends that, as giving up would lose
-//! every batch until somebody looks.
+//! **How long it takes.** As long as the database can save something, a batch of `n` items gets at most
+//! `3 * (2 * n - 1)` answers other than [`Answer::Busy`], and 3 if it is empty. There is no limit for busy
+//! answers, nor for the others while the database can save nothing: that holds the batch for as long as it
+//! takes, on purpose. Only a stop ends it, as giving up would lose every batch until somebody looks.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -52,7 +52,7 @@ mod tests;
 use maybe_saved::MaybeSaved;
 
 /// How often the same part is tried before it is to blame.
-pub const TRIES: u32 = 3;
+const TRIES: u32 = 3;
 
 /// Each halving leaves one more part open, and no `u64` can be halved more than 63 times.
 const OPEN: usize = 65;
@@ -164,7 +164,7 @@ impl Trying {
     }
 
     /// Whether the current part may be saved already.
-    pub const fn maybe_saved(&self) -> bool {
+    const fn maybe_saved(&self) -> bool {
         self.current.maybe_saved.get()
     }
 
@@ -204,10 +204,10 @@ impl Trying {
         match answer {
             Answer::Saved => Step::Go(self.ended(End::Saved)),
             Answer::Busy => Step::Go(self.waits()),
-            Answer::Rejected => Step::Go(self.is_to_blame()),
+            Answer::Rejected => Step::Go(self.blamed()),
             Answer::TooMuch => {
                 if self.current.items > 1 {
-                    Step::Go(self.is_to_blame())
+                    Step::Go(self.blamed())
                 } else {
                     self.asks(true)
                 }
@@ -231,7 +231,7 @@ impl Trying {
     }
 
     /// Nothing of the current part is saved, and that is its own fault.
-    fn is_to_blame(mut self) -> Next {
+    fn blamed(mut self) -> Next {
         let items = self.current.items;
         if items <= 1 {
             return self.ended(End::Rejected);
@@ -260,11 +260,6 @@ impl Trying {
 }
 
 impl Asking {
-    /// Whether the current part may be saved already.
-    pub const fn maybe_saved(&self) -> bool {
-        self.trying.maybe_saved()
-    }
-
     /// Whether the database could save something that has nothing to do with the batch.
     pub fn answered(self, can_save: bool) -> Next {
         let Self {
@@ -287,7 +282,7 @@ impl Asking {
         if trying.maybe_saved() {
             trying.ended(End::Unknown)
         } else {
-            trying.is_to_blame()
+            trying.blamed()
         }
     }
 }

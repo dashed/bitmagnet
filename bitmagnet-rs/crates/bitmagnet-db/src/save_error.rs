@@ -86,12 +86,17 @@ fn of_code(code: &str) -> Means {
         "53200" | "53400" | "57014" => SaveError::TooMuch,
         // Somebody keeps a lock.
         "55P03" => SaveError::Busy,
+        // A constraint that is checked at the end.
+        "40002" => SaveError::Rejected,
+        // It is not known what became of the statement.
+        "40003" => SaveError::Failed,
         _ => match code.get(..2) {
             // A value or a constraint, and the limits for a row and an index.
             Some("22" | "23" | "54") => SaveError::Rejected,
             // The server is read-only, has no room, shuts down or starts, or the program lacks a right, a
-            // table or a column. Everything that is to be saved meets that.
-            Some("25" | "28" | "3D" | "42" | "53" | "57") => SaveError::Busy,
+            // table or a column. Everything that is to be saved meets that. Or it was a deadlock or a
+            // conflict with somebody who was there at the same time (`40`).
+            Some("25" | "28" | "3D" | "40" | "42" | "53" | "57") => SaveError::Busy,
             _ => SaveError::Failed,
         },
     }
@@ -108,17 +113,21 @@ mod tests {
     #[test]
     fn a_code_says_whether_the_batch_is_to_blame() {
         for (answer, codes) in [
-            (Answer::Rejected, &["22001", "22021", "23505", "54000"][..]),
+            (
+                Answer::Rejected,
+                &["22001", "22021", "23505", "40002", "54000"][..],
+            ),
             (Answer::TooMuch, &["53200", "53400", "57014"]),
             (
                 Answer::Busy,
                 &[
-                    "55P03", "53100", "53300", "57P01", "57P03", "25006", "42501", "42P01",
+                    "55P03", "40P01", "40001", "53100", "53300", "57P01", "57P03", "25006",
+                    "42501", "42P01",
                 ],
             ),
             (
                 Answer::Failed,
-                &["40P01", "40001", "08006", "58030", "XX000", "P0001", ""],
+                &["40003", "08006", "58030", "XX000", "P0001", ""],
             ),
         ] {
             for code in codes {

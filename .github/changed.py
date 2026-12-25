@@ -59,6 +59,7 @@ def crates():
 class Image:
     def __init__(self, name, workspace):
         self.name = name
+        self.workflow = (ROOT / WORKFLOW).read_text()
         text = (RUST / f"docker/Dockerfile.{name}").read_text()
         commands = re.sub(r"\\\n", " ", re.sub(r"(?m)^\s*#.*\n", "", text))
         todo = [package for line in re.findall(r"cargo build[^\n]*", commands)
@@ -111,12 +112,12 @@ class Image:
         return used
 
     def job(self, text):
-        """The part of the workflow that builds it."""
+        """The part of the workflow that builds it. None if there is none, as before an image is new."""
         found = [job for job in re.split(r"(?m)^  (?=[a-z-]+:$)", text)
                  if f"docker/Dockerfile.{self.name}\n" in job]
-        if len(found) != 1:
+        if len(found) > 1:
             raise SystemExit(f"{len(found)} jobs build the image {self.name}")
-        return found[0]
+        return found[0] if found else None
 
     def is_changed_by(self, file, before, after):
         """`before` and `after` read a file as it was, and as it is now."""
@@ -124,14 +125,18 @@ class Image:
             return True
         part = {WORKFLOW: self.job, MANIFEST: self.manifest, LOCK: self.locked}.get(file)
         if part:
-            return part(before(file)) != part(after(file))
+            now = part(after(file))
+            if now is None:
+                raise SystemExit(f"no job builds the image {self.name}")
+            return part(before(file)) != now
         parts = file.split("/")
         if parts[0] != "bitmagnet-rs" or file.endswith(".md"):
             return False
         if parts[1] in (".semguard", "semguard.toml"):
             return False
         if parts[1] == "docker":
-            return parts[2] in (f"Dockerfile.{self.name}", f"Dockerfile.{self.name}.dockerignore")
+            return (parts[2] in (f"Dockerfile.{self.name}", f"Dockerfile.{self.name}.dockerignore")
+                    or f"docker/{parts[2]} " in self.job(self.workflow))
         if parts[1] == "crates":
             return parts[2] in self.crates.values()
         return True
@@ -253,18 +258,52 @@ PROOFS = ".github/workflows/proofs.yml"
 # This script is not one of these: its controls say whether it decides well, and no proof does.
 ABOUT_LEAN = ["bitmagnet-proofs/*", "bitmagnet-lean/Theorems.lean", "bitmagnet-lean/Bitmagnet/*",
               "bitmagnet-lean/lakefile.toml", MANIFEST, f"{SPEC}/campaigns.py", PROOFS]
+# Their planted bugs also need these.
+ABOUT_LEAN_BUGS = [f"{SPEC}/proof_controls.py", f"{SPEC}/planted_bugs.py", f"{SPEC}/controls.py"]
 ABOUT_KANI = [f"{SPEC}/campaigns.py", PROOFS]
 ABOUT_HARNESSES = [MANIFEST]
 ABOUT_PLANTED_BUGS = [f"{SPEC}/kani_controls.py", f"{SPEC}/controls.py"]
 
 
+def translated():
+    """{the folder in bitmagnet-proofs: the crate} of the crates that Lean has proofs about."""
+    return {line.split()[1]: line.split()[0]
+            for line in (ROOT / "bitmagnet-proofs/crates.txt").read_text().splitlines()
+            if line.strip() and not line.startswith("#")}
+
+
+def refuse_again(files):
+    """The folders whose planted bugs have to be refused again.
+
+    Those are the ones with a change in the crate, in the proofs or in a list with bugs for them. A change in
+    what all proofs are made with is one for all of them."""
+    folders, found = translated(), set()
+    for file in files:
+        name = file.removeprefix("bitmagnet-proofs/").partition("/")[0]
+        if file.endswith(".md"):
+            continue
+        if file.startswith("bitmagnet-lean/Bitmagnet/"):
+            found |= {folder for folder in folders if any(
+                re.search(r"(?m)^(?:public )?import Bitmagnet\.", path.read_text())
+                for path in (ROOT / "bitmagnet-proofs" / folder).rglob("*.lean"))}
+        elif name in folders and file.startswith("bitmagnet-proofs/"):
+            found.add(name)
+        elif file.startswith(f"{SPEC}/planted/") and (ROOT / file).exists():
+            bugs = tomllib.loads((ROOT / file).read_text())["bugs"]
+            found |= {folder for folder, crate in folders.items() for bug in bugs
+                      if bug["file"].startswith(f"crates/{crate}/")
+                      and any("proof" in catch for catch in bug["caught_by"])}
+        elif any(fnmatchcase(file, pattern) for pattern in ABOUT_LEAN + ABOUT_LEAN_BUGS):
+            return sorted(folders)
+        found |= {folder for folder, crate in folders.items() if file.startswith(f"bitmagnet-rs/crates/{crate}/")}
+    return sorted(found)
+
+
 def lean_has_to_run(files, sections):
     """`files` have changed, and so have these `sections` of campaigns.txt."""
-    translated = [f"bitmagnet-rs/crates/{line.split()[0]}/*"
-                  for line in (ROOT / "bitmagnet-proofs/crates.txt").read_text().splitlines()
-                  if line.strip() and not line.startswith("#")]
-    return "proofs" in sections or any(
-        fnmatchcase(file, pattern) for file in files for pattern in ABOUT_LEAN + translated)
+    crates_of_proofs = [f"bitmagnet-rs/crates/{crate}/*" for crate in translated().values()]
+    return "proofs" in sections or bool(refuse_again(files)) or any(
+        fnmatchcase(file, pattern) for file in files for pattern in ABOUT_LEAN + crates_of_proofs)
 
 
 def kani_runs():
@@ -348,6 +387,8 @@ def proofs_to_run():
     if not lean_has_to_run(files, sections):
         left.append("proofs")
         yield "lean=unchanged"
+    # Without a name it plants for all of them.
+    yield "refuse=" + (" ".join(refuse_again(files)) or "nothing")
     if runs and without == runs:
         left.append("kani")
         yield "kani=unchanged"
@@ -355,8 +396,8 @@ def proofs_to_run():
     yield "without=" + json.dumps([{"run": run} for run in without])
 
 
-ALL = ["search", "filesearch", "graphql", "process-torrent-batch", "process-torrent-worker",
-       "dht-observe"]
+ALL = ["search", "filesearch", "api", "graphql", "process-torrent-batch", "process-torrent-worker",
+       "dht-observe", "torznab"]
 WORKERS = ["process-torrent-batch", "process-torrent-worker"]
 RELEASED = '[profile.release]\nlto = "thin"\n'
 # A file, what is replaced in it, and the images that this changes. Written by hand, from what each
@@ -367,11 +408,15 @@ CONTROLS = [
     # The GraphQL API reprocesses torrents with it.
     ("bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs", None, ["graphql", *WORKERS]),
     ("bitmagnet-rs/crates/bitmagnet-dht-observe/src/main.rs", None, ["dht-observe"]),
+    ("bitmagnet-rs/crates/bitmagnet-torznab/src/service.rs", None, ["torznab"]),
+    # The GraphQL API searches with it, too.
+    ("bitmagnet-rs/crates/bitmagnet-service/src/lib.rs", None, ["api", "graphql"]),
     ("bitmagnet-rs/crates/bitmagnet-live-parity/Cargo.toml", None, []),
     ("bitmagnet-rs/proto/any.proto", None, ALL),
     ("bitmagnet-rs/rust-toolchain.toml", None, ALL),
     ("bitmagnet-rs/docker/Dockerfile.search", None, ["search"]),
     ("bitmagnet-rs/docker/Dockerfile.graphql.dockerignore", None, ["graphql"]),
+    ("bitmagnet-rs/docker/process-torrent-worker-memory.py", None, ["process-torrent-worker"]),
     ("bitmagnet-rs/README.md", None, []),
     ("bitmagnet-rs/semguard.toml", None, []),
     ("bitmagnet-rs/.semguard/check.py", None, []),
@@ -436,9 +481,11 @@ PROOF_PATHS = [
     ([f"{SPEC}/campaigns.py"], [], True, ["bitmagnet"]),
     ([MANIFEST], [], True, ["harnesses"]),
     ([f"{SPEC}/kani_controls.py"], [], False, ["kani_controls.py"]),
-    ([f"{SPEC}/controls.py"], [], False, ["kani_controls.py"]),
-    # A file without a harness, and one with.
-    ([f"{CRATES}/bitmagnet-dht/src/receive.rs"], [], False, ["harnesses bitmagnet-dht"]),
+    # This one plants for Kani and for Lean.
+    ([f"{SPEC}/controls.py"], [], True, ["kani_controls.py"]),
+    # A file without a harness, and one with. The crawler is built from the DHT, and its proofs are in the
+    # first run.
+    ([f"{CRATES}/bitmagnet-dht/src/receive.rs"], [], False, ["harnesses bitmagnet-dht", "harnesses bitmagnet-bloom"]),
     ([f"{CRATES}/bitmagnet-dht/src/inbound.rs"], [], False, ["bitmagnet-dht"]),
     # The DHT is built from this one, and not from the next.
     ([f"{CRATES}/bitmagnet-common/src/backoff.rs"], [], False, ["bitmagnet"]),
@@ -447,6 +494,21 @@ PROOF_PATHS = [
     ([f"{CRATES}/bitmagnet-routing-tree/src/lib.rs"], [], True, []),
     (["bitmagnet-proofs/Theorems.lean"], [], True, []),
     (["bitmagnet-lean/README.md"], [], False, []),
+]
+# Changed files, and the proofs that have to refuse their planted bugs again. "all" is each of them.
+REFUSED_AGAIN = [
+    ([f"{CRATES}/bitmagnet-routing-tree/src/lib.rs"], ["RoutingTree"]),
+    ([f"{CRATES}/bitmagnet-batch-plan/Cargo.toml", "bitmagnet-proofs/StageLedger/Proof/Stage.lean"],
+     ["BatchPlan", "StageLedger"]),
+    ([f"{SPEC}/planted/routing-tree.toml"], ["RoutingTree"]),
+    # The bugs of this one are in another crate.
+    ([f"{SPEC}/planted/batch-planner.toml", f"{SPEC}/kani_controls.py", "bitmagnet-proofs/README.md"], []),
+    # The specification of one is there.
+    (["bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean"], ["BatchPlan"]),
+    (["bitmagnet-lean/Conformance/Versions.lean", f"{CRATES}/bitmagnet-queue/src/batch.rs"], []),
+    ([f"{SPEC}/proof_controls.py"], "all"),
+    (["bitmagnet-proofs/tools.sh"], "all"),
+    ([PROOFS], "all"),
 ]
 # What each language of CodeQL is written in, and every such file has to make it run.
 WRITTEN_IN = {
@@ -501,6 +563,9 @@ def control_proofs():
         found = [run for run in runs if kani_has_to_run(run, files, sections, proven, workspace)]
         if found != expected or words and not found:
             yield f"{files} {sections}: expected {expected}, found {found}"
+    for files, expected in REFUSED_AGAIN:
+        if (found := refuse_again(files)) != (sorted(translated()) if expected == "all" else expected):
+            yield f"{files}: expected the planted bugs of {expected}, found {found}"
     # A harness that is gone, and a crate that is.
     gone = f"{CRATES}/bitmagnet-bloom/src/old.rs"
     if not kani_has_to_run("campaigns.py harnesses bitmagnet-dht", [gone], [], {gone}, workspace):
@@ -513,6 +578,7 @@ def control_proofs():
     # `!cancelled()`.
     for asks in ("if: ${{ !cancelled() && needs.changes.outputs.lean != 'unchanged' }}\n",
                  "if: ${{ !cancelled() && needs.changes.outputs.kani != 'unchanged' }}\n",
+                 "if: ${{ needs.changes.outputs.refuse != 'nothing' }}\n",
                  "exclude: ${{ fromJSON(needs.changes.outputs.without || '[]') }}\n"):
         if text.count(asks) != 1:
             yield f"proofs.yml has no line {asks!r}"
@@ -542,9 +608,23 @@ def control_starts():
             yield f"{files}: rust.yml " + ("does not start" if expected else "starts")
 
 
+def control_new_image():
+    """An image is built in the pull request that adds its job, and it has to have one."""
+    text = (ROOT / WORKFLOW).read_text()
+    without = text.replace("  " + Image("api", crates()).job(text), "")
+    found = to_build(ALL, [WORKFLOW], lambda _: without, lambda _: text)
+    if found != ["api"]:
+        yield f"the job of the image api is new: expected only this image, found {found}"
+    try:
+        found = to_build(["api"], [WORKFLOW], lambda _: text, lambda _: without)
+        yield f"no job builds the image api: expected a refusal, found {found}"
+    except SystemExit:
+        pass
+
+
 def controls():
     wrong = 0
-    for why in (*control_paths(), *control_proofs(), *control_starts()):
+    for why in (*control_paths(), *control_proofs(), *control_starts(), *control_new_image()):
         wrong += 1
         print(why)
     for file, change, expected in CONTROLS:
@@ -561,7 +641,7 @@ def controls():
         if found != expected:
             wrong += 1
             print(f"{file} {change or ''}: expected {expected}, found {found}")
-    print(f"{len(CONTROLS) + len(PATHS) + len(PROOF_PATHS) + len(STARTS_RUST)} controls, {wrong} wrong")
+    print(f"{len(CONTROLS) + len(PATHS) + len(PROOF_PATHS) + len(STARTS_RUST) + 2} controls, {wrong} wrong")
     return wrong
 
 

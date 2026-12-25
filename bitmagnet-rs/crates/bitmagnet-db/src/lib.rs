@@ -21,6 +21,7 @@
 //!   PostgreSQL keeps too.
 //! * [`SavesInParts`] — saves a batch so that one bad item costs no other, and a database that
 //!   can't save for a while costs nothing. [`SaveError`] says what an error means for that.
+//! * [`Pauses`] — how long to wait before the same is asked again.
 //!
 //! All queries use the runtime [`sqlx::query()`] API (not the compile-time
 //! `query!` macros), so the crate builds and tests green without a live
@@ -35,22 +36,28 @@ mod config;
 mod deleted;
 mod error;
 mod goose;
+mod pauses;
 mod pool;
 mod reader;
 mod save_error;
 mod save_in_parts;
 mod stream;
+mod write;
 
 pub use agg::{batch_torrent_files_ext_agg, FileExtAgg};
-pub use bounded::{save_nothing, BoundedError, BoundedTransaction, CommitError};
+pub use bounded::{
+    save_nothing, BoundedError, BoundedTransaction, CommitError, OpenTransaction, Savepoint,
+    Working,
+};
 pub use changes::{read_changed_torrent_keys, ChangeSource, ChangedTorrentKey};
 pub use config::DbConfig;
-pub use deleted::{prune_deleted_torrents, read_deleted_torrents};
+pub use deleted::{deletions_after, prune_deleted_torrents, read_deleted_torrents, DeletionsAfter};
 pub use error::{DbError, Result};
 pub use goose::{
-    assert_goose_applied_head, read_goose_applied_head, GooseAppliedHead, GooseHeadMismatch,
-    GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
+    admit_pg, assert_goose_applied_head, read_goose_applied_head, GooseAppliedHead,
+    GooseHeadMismatch, PgAdmissionError, GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
 };
+pub use pauses::Pauses;
 pub use pool::{connect, ping};
 pub use reader::{Reader, Snapshot};
 pub use save_error::{Means, SaveError};
@@ -60,6 +67,8 @@ pub use stream::{
     stream_torrents_for_index_info_hashes, stream_torrents_with_files, TorrentForIndex,
     TorrentForIndexPage, TorrentWithBlob,
 };
+
+pub use write::{place, Commit, Write};
 
 /// Re-exported so callers can name the pool type without depending on `sqlx`
 /// directly.

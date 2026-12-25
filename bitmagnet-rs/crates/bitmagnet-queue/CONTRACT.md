@@ -162,10 +162,27 @@ always a failure, never an abstention.
 Every claim is made and settled in one place, `claim.rs`, whatever claims it: a
 queue by its name, `process_torrent_batch`, whose role only has functions, and
 each `process_torrent` admission. The order of the steps is in the types.
-`Claimed` owns the open transaction, running the handler turns it into `Ran`, and
-settling, splitting or releasing the job takes `Ran` by value, so a job cannot be
-settled twice, before its handler ran, or after it was given back. Dropping either
-value rolls back.
+`Claimed` owns the open transaction in `Held`, which gives it to nobody. Its only way
+out is `Held::end`. That takes it by value, together with a settlement, so a job
+cannot be settled twice, or after it was given back. Dropping it rolls back.
+
+What the settlement is, `settlement.rs` decides alone, without I/O and without a
+clock. From the row that the claim has read, a job either runs or ends at once, and
+only a run of the handler takes an answer. Kani proves for every row, answer and draw:
+
+- a job ends as `failed` without a run, and with its count as it was, if its deadline
+  has passed, or if a count in its row is negative or can't be counted up. Every other
+  job runs
+- a claim of a `retry` counts one up, a claim of a `pending` job doesn't
+- a job that is done is `processed`. One that can never succeed is `failed`. One that
+  failed gets another try as long as the count is below `max_retries`, and waits by
+  `backoff.rs`. One that is given back keeps its row
+- each new try leaves one less, so a job that always fails runs at most once more than
+  it has retries
+
+Nothing in the table keeps a count from being negative or full. Without the second half
+of the first rule, no claim could settle such a job, and it would come first again each
+time.
 
 The transaction starts with `SET LOCAL lock_timeout = '30s'`, as a statement of
 its own, so the claim SQL is unchanged. A claim or settle that waits on a lock
@@ -247,8 +264,8 @@ PostgreSQL ends one of the two with `40P01`, and that transaction has to be trie
 The crawler, in Go and in Rust, and Go's importer do so.
 
 A transaction that has claimed one of the jobs itself must not call it, as the queue can't
-tell its own lock from none. `Ran` therefore gives out the transaction of a claim only after
-the job is settled in it. A claim on another connection counts as a job that runs.
+tell its own lock from none. `Held::end` therefore marks the job of the claim before it calls it,
+and nobody else has that transaction. A claim on another connection counts as a job that runs.
 
 The model is `docs/dev/rust-rewrite/spec/ensure_job.spock`. `tests/ensure_job` checks each
 sentence above on PostgreSQL, and drives the code through the steps of the model with this
@@ -327,11 +344,11 @@ with PostgreSQL's clock. At the exact moment a job stays. One without a `ran_at`
 hand, counts from the later of `run_after` and `created_at`. A job that somebody has locked is left
 for a later sweep. Go has the same rule in a statement of its own.
 
-**Who still needs one.** No worker. They claim `pending` and `retry` jobs only, and only those keep a
-second job with the same fingerprint out. So a worker that did not hear whether its job was settled
-loses nothing here: the job is either waiting, and stays, or finished. Finished jobs are read by the
-queue's pages and metrics, and by `bitmagnet-writeset-replay`, which can go back as far as they are
-kept.
+**Who still needs one.** No worker. They claim `pending` and `retry` jobs only, and only those keep
+a second job with the same fingerprint out. So a worker that did not hear whether its job was
+settled loses nothing here ([#52](https://github.com/dashed/bitmagnet/issues/52)): the job is either
+waiting, and stays, or finished. Finished jobs are read by the queue's pages and metrics, and by
+`bitmagnet-writeset-replay`, which can go back as far as they are kept.
 
 **Who may.** Rust's rule is in `public.queue_delete_overdue_jobs()`, which takes no arguments and
 deletes at most 1,000 jobs. So the worker's role needs `EXECUTE` on it, and no `DELETE`. The tests run

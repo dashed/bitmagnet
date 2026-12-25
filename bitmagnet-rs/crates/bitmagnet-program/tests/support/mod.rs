@@ -1,10 +1,15 @@
 //! A program as a service manager and a monitor see it. The tests of the programs include this file.
 
+#[path = "../../../bitmagnet-common/tests/support/address.rs"]
+mod address;
+
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+pub(crate) use address::a_free_address;
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -88,11 +93,6 @@ impl Drop for Running {
             eprintln!("The program said:\n{}", self.said());
         }
     }
-}
-
-pub(crate) fn a_free_address() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
 }
 
 /// The status and the body, or nothing while nobody listens.

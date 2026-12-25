@@ -851,15 +851,19 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "bitmagnet-blocking",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-fts",
  "bitmagnet-model",
  "bitmagnet-program",
+ "bitmagnet-queue",
  "bitmagnet-service",
+ "chrono",
  "clap",
  "ephyra",
  "futures",
+ "prometheus",
  "reqwest",
  "schemars",
  "serde",
@@ -881,7 +885,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bitmagnet-bloom",
+ "bitmagnet-db",
  "bitmagnet-model",
+ "chrono",
  "ephyra",
  "futures",
  "reqwest",
@@ -933,6 +939,8 @@ dependencies = [
 name = "bitmagnet-commit-trace"
 version = "0.1.0"
 dependencies = [
+ "bitmagnet-blocking",
+ "bitmagnet-model",
  "serde_json",
  "spock_engine",
  "spock_ir",
@@ -972,12 +980,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-crawler-network"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "bitmagnet-db"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bitmagnet-common",
+ "bitmagnet-lock-order",
  "bitmagnet-model",
  "bitmagnet-save-tries",
+ "reqwest",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
@@ -994,6 +1015,8 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-common",
  "bitmagnet-routing-tree",
+ "ephyra",
+ "fastrand",
  "getrandom 0.3.4",
  "hex",
  "md-5",
@@ -1018,6 +1041,7 @@ dependencies = [
  "bitmagnet-commit-trace",
  "bitmagnet-db",
  "bitmagnet-dht",
+ "bitmagnet-metadata-exchange",
  "bitmagnet-metainfo",
  "bitmagnet-model",
  "bitmagnet-queue",
@@ -1045,13 +1069,16 @@ dependencies = [
  "anyhow",
  "axum",
  "bitmagnet-common",
+ "bitmagnet-crawler-network",
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-dht-crawler",
+ "bitmagnet-model",
  "bitmagnet-program",
  "clap",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror 2.0.18",
  "tokio",
  "tower",
@@ -1098,6 +1125,7 @@ dependencies = [
  "bitmagnet-common",
  "bitmagnet-model",
  "bitmagnet-parquet",
+ "bitmagnet-program",
  "bitmagnet-proto",
  "clap",
  "duckdb",
@@ -1111,6 +1139,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1131,6 +1160,7 @@ dependencies = [
  "async-graphql-parser",
  "async-trait",
  "axum",
+ "bitmagnet-api",
  "bitmagnet-blocking",
  "bitmagnet-classifier",
  "bitmagnet-common",
@@ -1153,7 +1183,29 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "tower",
  "tracing",
+]
+
+[[package]]
+name = "bitmagnet-import-lines"
+version = "0.1.0"
+
+[[package]]
+name = "bitmagnet-importer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bitmagnet-import-lines",
+ "bitmagnet-model",
+ "bitmagnet-processor",
+ "bitmagnet-release",
+ "chrono",
+ "clap",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -1166,7 +1218,11 @@ dependencies = [
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-content-search",
+ "bitmagnet-db",
+ "bitmagnet-dht",
  "bitmagnet-fts",
+ "bitmagnet-import-lines",
+ "bitmagnet-importer",
  "bitmagnet-model",
  "bitmagnet-processor",
  "bitmagnet-queue",
@@ -1175,8 +1231,10 @@ dependencies = [
  "bitmagnet-textmatch",
  "bitmagnet-tmdb",
  "bitmagnet-torznab",
+ "chrono",
  "ephyra",
  "futures",
+ "hex",
  "prometheus",
  "serde",
  "serde_json",
@@ -1185,10 +1243,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-lock-order"
+version = "0.1.0"
+
+[[package]]
+name = "bitmagnet-metadata-exchange"
+version = "0.1.0"
+
+[[package]]
+name = "bitmagnet-metadata-rules"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-metainfo"
 version = "0.1.0"
 dependencies = [
  "bendy",
+ "ephyra",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.18",
@@ -1281,7 +1352,10 @@ dependencies = [
  "prometheus",
  "serde_json",
  "tokio",
+ "tonic",
+ "tonic-health",
  "tower",
+ "tower-service",
  "tracing",
 ]
 
@@ -1359,6 +1433,7 @@ dependencies = [
  "bitmagnet-db",
  "bitmagnet-fts",
  "bitmagnet-model",
+ "bitmagnet-program",
  "bitmagnet-proto",
  "clap",
  "ephyra",
@@ -1426,21 +1501,27 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bitmagnet-blocking",
  "bitmagnet-classifier",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-model",
  "bitmagnet-processor",
  "bitmagnet-proto",
+ "bitmagnet-queue",
  "bitmagnet-search-query",
  "bitmagnet-search-serve",
  "chrono",
  "clap",
+ "futures",
+ "reqwest",
+ "serde",
  "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "tracing",
 ]
 
 [[package]]

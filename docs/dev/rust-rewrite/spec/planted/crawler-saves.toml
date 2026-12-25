@@ -193,7 +193,7 @@ caught_by = [
 name = "one failure is enough to blame the batch"
 file = "crates/bitmagnet-save-tries/src/lib.rs"
 edits = [
-  { old = "pub const TRIES: u32 = 3;", new = "pub const TRIES: u32 = 1;" },
+  { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 1;" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: so does one that can save nothing else either" },
@@ -203,17 +203,27 @@ caught_by = [
 name = "it takes four failures to blame the batch"
 file = "crates/bitmagnet-save-tries/src/lib.rs"
 edits = [
-  { old = "pub const TRIES: u32 = 3;", new = "pub const TRIES: u32 = 4;" },
+  { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 4;" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: three failures without another reason are the fault of the batch" },
 ]
 
 [[bugs]]
-name = "the pause between two tries stays short"
-file = "crates/bitmagnet-db/src/save_in_parts.rs"
+name = "without a pause nobody else gets a turn between two tries"
+file = "crates/bitmagnet-db/src/pauses.rs"
 edits = [
-  { old = "doubled(first, pauses, ", new = "doubled(first, 1.min(pauses), " },
+  { old = "            tokio::task::yield_now().await;\n", new = "" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::also_without_a_pause_between_the_tries_the_stage_ends_when_its_time_is_up", message = "left: InputClosed right: Shutdown { queued_dropped: 0, preplan_dropped: 1," },
+]
+
+[[bugs]]
+name = "the pause between two tries stays short"
+file = "crates/bitmagnet-db/src/pauses.rs"
+edits = [
+  { old = "doubled(self.first, self.failures, longest)", new = "doubled(self.first, 1, longest)" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so", message = "left: InputClosed right: Shutdown { queued_dropped: 0, preplan_dropped: 3," },
@@ -298,20 +308,93 @@ caught_by = [
 name = "the program is ready although nothing is saved for minutes"
 file = "crates/bitmagnet-dht-crawler-app/src/http.rs"
 edits = [
-  { old = "database_reachable && is_saving;", new = "database_reachable; let _ = is_saving;" },
+  { old = "database_reachable && goes_on;", new = "database_reachable; let _ = goes_on;" },
 ]
 caught_by = [
-  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 300 0 left: 200 right: 503" },
+  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 300 0 0 left: 200 right: 503" },
 ]
 
 [[bugs]]
-name = "only torrents that wait make the program not ready"
+name = "the program is ready although no source is saved for minutes"
 file = "crates/bitmagnet-dht-crawler-app/src/http.rs"
 edits = [
-  { old = "[torrents.not_saving_for, sources.not_saving_for]", new = "[torrents.not_saving_for, None]" },
+  { old = "            sources.not_saving_for,\n        ]\n", new = "        ]\n" },
 ]
 caught_by = [
-  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 0 300 left: 200 right: 503" },
+  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 0 0 300 left: 200 right: 503" },
+]
+
+[[bugs]]
+name = "the program is ready although the triage has no answer for minutes"
+file = "crates/bitmagnet-dht-crawler-app/src/http.rs"
+edits = [
+  { old = "            triage.no_answer_for,\n            torrents.not_saving_for,\n", new = "            torrents.not_saving_for,\n" },
+]
+caught_by = [
+  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 300 0 0 left: 200 right: 503" },
+]
+
+# What a stage asks the database before it goes on.
+
+[[bugs]]
+name = "a batch is dropped because no answer comes"
+file = "crates/bitmagnet-dht-crawler/src/questions.rs"
+edits = [
+  { old = "Err(DhtLookupError::Unusable { source }) => Err(source),", new = "Err(DhtLookupError::Unusable { source } | DhtLookupError::NoAnswer { source }) => Err(source)," },
+]
+caught_by = [
+  { program = "crate", test = "info_hash_triage::tests::without_an_answer_the_same_is_asked_again_and_nothing_is_dropped", message = "left: [[" },
+  { program = "crate", test = "persist_torrent_worker::tests::without_an_answer_the_same_is_asked_again_and_nothing_is_saved_meanwhile", message = "left: [" },
+]
+
+[[bugs]]
+name = "nobody sees that a question has no answer"
+file = "crates/bitmagnet-dht-crawler/src/questions.rs"
+edits = [
+  { old = "                        counts.no_answer_since.get_or_insert_with(Instant::now);\n", new = "" },
+]
+caught_by = [
+  { program = "crate", test = "info_hash_triage::tests::as_long_as_no_answer_comes_the_batch_waits_and_the_counters_say_so", message = "a batch waits" },
+]
+
+[[bugs]]
+name = "the filter has a year for its answer"
+file = "crates/bitmagnet-dht-crawler/src/blocked_torrents.rs"
+edits = [
+  { old = "Instant::now() + self.answer_within", new = "Instant::now() + self.answer_within.max(Duration::from_secs(31_536_000))" },
+]
+caught_by = [
+  { program = "crate", test = "questions::tests::every_question_gives_up_on_a_database_that_never_answers", message = "each gives up" },
+]
+
+[[bugs]]
+name = "the lookup of the triage has a year for its answer"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
+edits = [
+  { old = "Instant::now() + self.answer_within", new = "Instant::now() + self.answer_within.max(Duration::from_secs(31_536_000))" },
+]
+caught_by = [
+  { program = "crate", test = "questions::tests::every_question_gives_up_on_a_database_that_never_answers", message = "each gives up" },
+]
+
+[[bugs]]
+name = "the lookup of the second hash has a year for its answer"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_v2_lookup.rs"
+edits = [
+  { old = "Instant::now() + self.answer_within", new = "Instant::now() + self.answer_within.max(Duration::from_secs(31_536_000))" },
+]
+caught_by = [
+  { program = "crate", test = "questions::tests::every_question_gives_up_on_a_database_that_never_answers", message = "each gives up" },
+]
+
+[[bugs]]
+name = "a client that falls silent keeps its locks"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "         SET LOCAL idle_in_transaction_session_timeout = {limit}\"\n", new = "         SET LOCAL idle_in_transaction_session_timeout = {limit}0000\"\n" },
+]
+caught_by = [
+  { program = "bounded_pg", test = "a_client_that_falls_silent_does_not_keep_its_locks", message = "PostgreSQL has not ended it" },
 ]
 
 # What the writer says about its transaction.
@@ -391,6 +474,27 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "deadlocks are the fault of the batch"
+file = "crates/bitmagnet-db/src/save_error.rs"
+edits = [
+  { old = 'Some("25" | "28" | "3D" | "40" | "42" | "53" | "57") => SaveError::Busy,', new = 'Some("25" | "28" | "3D" | "42" | "53" | "57") => SaveError::Busy,' },
+]
+caught_by = [
+  { program = "db", test = "save_error::tests::a_code_says_whether_the_batch_is_to_blame", message = "failed: 40P01 left: Failed right: Busy" },
+  { program = "save_pg", test = "cases::deadlocks_cost_no_torrent", message = "left: Ended right: Rests" },
+]
+
+[[bugs]]
+name = "a COMMIT that nobody knows about has changed nothing"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = ' && error.code() != "40003"', new = "" },
+]
+caught_by = [
+  { program = "bounded_pg", test = "a_commit_that_is_answered_with_unknown_is_unknown", message = "Err(RolledBack(Database(" },
+]
+
+[[bugs]]
 name = "a missing right is the fault of the batch"
 file = "crates/bitmagnet-db/src/save_error.rs"
 edits = [
@@ -449,7 +553,17 @@ edits = [
   { old = "SELECT pg_logical_emit_message(true, 'bitmagnet', '')", new = "SELECT pg_current_xact_id()" },
 ]
 caught_by = [
-  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = 'assertion failed: on_disk.expect("a position") >= written.expect("a position")' },
+  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = "is on the disk, and" },
+]
+
+[[bugs]]
+name = "the question waits for the disk only if the server is told to"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "SET LOCAL synchronous_commit = on; ", new = "" },
+]
+caught_by = [
+  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = "is on the disk, and" },
 ]
 
 # The jobs that read the torrents of a batch.

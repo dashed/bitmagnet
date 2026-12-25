@@ -259,8 +259,8 @@ async fn a_scrape_that_waits_for_a_deletion_is_not_in_its_way() {
         [first, third],
         "the scrape has written a source, and waits"
     );
-    let left_out = deletion.commit().await.expect("the deletion");
-    assert!(left_out.is_empty(), "{left_out:?}");
+    // It leaves out none of its torrents, as the last lines say.
+    let _ = deletion.commit().await.expect("the deletion");
 
     let stats = scrape.await.expect("the scrape");
     assert_eq!(
@@ -360,7 +360,7 @@ async fn scrapes_and_deletions_at_once_have_no_deadlock() {
             while Instant::now() < until {
                 let batch = some(&all, 6, &mut state);
                 let deletion = begin_to_delete(&pool, &batch).await;
-                deletion.commit().await.expect("the deletion");
+                let _ = deletion.commit().await.expect("the deletion");
                 // A crawler finds them again.
                 let mut batch: Vec<_> = batch.iter().map(|id| id.as_bytes().to_vec()).collect();
                 batch.sort();

@@ -9,7 +9,7 @@ use bitmagnet_queue::JobVerdict;
 
 use super::commit_proxy::Fate;
 use super::crawler::{hashes, request, save_directly, torrent, Counted, Crawler, Stop, FILES};
-use super::database::Database;
+use super::database::{Database, STAGES};
 use super::worker;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -184,7 +184,7 @@ async fn a_lock_and_silence_end_a_try_and_not_the_batch() {
     let limits = PgSaveLimits {
         work: Duration::from_secs(1),
         lock: TIMEOUT,
-        answer: Duration::from_secs(1),
+        answer: Duration::from_secs(2),
     };
     let set = |writer: PgDhtTorrentBatchWriter| writer.with_limits(limits);
     let mut crawler = Crawler::start_with(&database, "two", 3, set).await;
@@ -291,6 +291,40 @@ async fn a_torrent_that_takes_too_long_costs_no_other() {
     assert_eq!(saved(&database, &batch[2..3]).await, 0);
     // Each part that is saved has a job of its own: the first two torrents, and the last two.
     assert_eq!(database.jobs().await.len(), 2);
+
+    crawler.kill(&database).await;
+    database.drop().await;
+}
+
+/// A deadlock says that somebody else was there at the same time, and nothing about the torrent.
+/// However often it happens, the torrent is not given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn deadlocks_cost_no_torrent() {
+    const DEADLOCKS: usize = 4;
+    let database = Database::copy("deadlocks").await;
+    database.install_faults().await;
+    let batch = torrents("deadlocks", 1);
+    let mut crawler = Crawler::start(&database, "one", 1).await;
+    database.set_fault(&crawler.name, STAGES[0], "40P01").await;
+    assert_eq!(crawler.save(&database, &batch).await, Stop::Rests);
+    for _ in 1..DEADLOCKS {
+        assert_eq!(crawler.again(&database).await, Stop::Rests);
+    }
+
+    database.clear_fault(&crawler.name).await;
+    assert_eq!(crawler.again(&database).await, Stop::Commits);
+    assert_eq!(
+        crawler.end(&database, Fate::Acknowledged).await,
+        Stop::Ended
+    );
+    let expected = Counted {
+        saved: 1,
+        busy: DEADLOCKS,
+        ..Counted::default()
+    };
+    assert_eq!(crawler.counted(), expected);
+    assert_eq!(saved(&database, &batch).await, 1);
 
     crawler.kill(&database).await;
     database.drop().await;

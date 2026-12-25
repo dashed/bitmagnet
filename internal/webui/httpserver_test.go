@@ -5,7 +5,11 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/bitmagnet-io/bitmagnet/internal/config"
+	"github.com/bitmagnet-io/bitmagnet/internal/config/configresolver"
+	webuireact "github.com/bitmagnet-io/bitmagnet/webui-react"
 	"github.com/gin-gonic/gin"
+	"github.com/go-playground/validator/v10"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -110,6 +114,46 @@ func TestResolveFrontendPrecedenceAndFallbacks(t *testing.T) {
 			assert.Equal(t, tc.wantCookieValue, selection.cookieValue)
 			assert.Equal(t, tc.wantWarnReactDisabled, selection.warnReactDisabled)
 		})
+	}
+}
+
+func TestApplyRefusesAMalformedList(t *testing.T) {
+	t.Parallel()
+
+	for list, isFine := range map[string]bool{
+		"":                       true,
+		"version,searchTorrents": true,
+		"version,":               false,
+		`version"`:               false,
+	} {
+		option := builder{config: Config{JSONOperations: list}, logger: zap.NewNop().Sugar()}
+		err := option.Apply(gin.New())
+
+		// A binary with the app also needs a built page, and webui-react tests that.
+		if isFine && !webuireact.Enabled {
+			require.NoError(t, err, list)
+		} else if !isFine {
+			require.ErrorContains(t, err, "webui.json_operations", list)
+		}
+	}
+}
+
+func TestJSONOperationsFromTheEnvironment(t *testing.T) {
+	t.Parallel()
+
+	for _, list := range []string{"", "version,searchTorrents"} {
+		result, err := config.New(config.Params{
+			Specs: []config.Spec{{Key: "webui", DefaultValue: NewDefaultConfig()}},
+			Resolvers: []configresolver.Resolver{
+				configresolver.NewEnv(map[string]string{"WEBUI_JSON_OPERATIONS": list}),
+			},
+			Validate: validator.New(),
+		})
+		require.NoError(t, err)
+
+		node := result.Resolved.NodeMap["webui"].ChildMap["json_operations"]
+		assert.Equal(t, list, node.Value)
+		assert.Equal(t, "env", node.ResolverKey)
 	}
 }
 

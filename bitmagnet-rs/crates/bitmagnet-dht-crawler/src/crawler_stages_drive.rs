@@ -14,7 +14,7 @@
 //! knows it from what was sent and taken, and a hash that is lost there is
 //! missed where it should have come out.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::poll_fn;
 use std::io::{BufRead as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -39,18 +39,20 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::batch_write::DhtBatchWriter;
+use crate::budget::{Budget, DhtHeldInfo, HELD_LIMIT};
 use crate::get_peers::DhtGetPeersWorkerCore;
 use crate::persist_source_route::dht_persist_source_channel_with_capacity;
 use crate::persist_torrent_route::dht_persist_torrent_channel_with_capacity;
-use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
+use crate::request_meta_info::{DhtRequestMetaInfoWorkerConfig, TIME_FOR_ONE_HASH};
 use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
     dht_request_meta_info_channel_with_capacity, DhtGetPeersWorkerStatsHandle,
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig, DhtInfoHashTriageWorker,
-    DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
+    DhtLookupError, DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtRequestMetaInfoWorker, DhtScrapeWorkerStatsHandle, DhtSourceWrite, DhtTorrentTriageLookup,
-    DhtTorrentTriageRow, DhtTorrentV2Lookup, DhtTorrentWrite, SystemDhtInfoHashTriageClock,
+    DhtRequestMetaInfoWorker, DhtSaveFilter, DhtScrapeWorkerStatsHandle, DhtSourceWrite,
+    DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup, DhtTorrentWrite,
+    SystemDhtInfoHashTriageClock,
 };
 
 #[path = "crawler_stages_histories.rs"]
@@ -59,7 +61,9 @@ mod histories;
 type AnyError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// How long a batch waits for more. The way back gives up after one second.
-const BATCH_INTERVAL: Duration = Duration::from_secs(10);
+///
+/// So short that a driven run never adds up to [`TIME_FOR_ONE_HASH`] by itself.
+const BATCH_INTERVAL: Duration = Duration::from_secs(2);
 const STAGES: [&str; 6] = [
     "Triage",
     "GetPeers",
@@ -126,6 +130,16 @@ impl Setup {
         }
         assert!(setup.items > 0 && setup.peers > 0, "{setup:?}");
         setup
+    }
+
+    /// How many hashes a stage that asks nodes works on at once, and one that asks peers.
+    fn limits(&self) -> [NonZeroUsize; 2] {
+        let inflight = if self.has_bug("one-too-many") {
+            self.inflight.saturating_add(1)
+        } else {
+            self.inflight
+        };
+        [inflight, self.meta_info_inflight.unwrap_or(inflight)]
     }
 
     fn has_bug(&self, name: &str) -> bool {
@@ -250,7 +264,7 @@ struct Database {
     blocked: BTreeSet<usize>,
     /// How many of these triage asked the filter about.
     turned_away: Arc<AtomicUsize>,
-    lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, AnyError>>,
+    lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, DhtLookupError>>,
     torrent_writes: Writer,
     source_writes: Writer,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
@@ -314,7 +328,7 @@ impl Writer {
 
 #[async_trait::async_trait]
 impl DhtInfoHashBlockFilter for Database {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, AnyError> {
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
         let is_blocked = |hash: &Id20| self.blocked.contains(&self.items[hash]);
         let (blocked, others): (Vec<_>, Vec<_>) = info_hashes.iter().copied().partition(is_blocked);
         self.turned_away.fetch_add(blocked.len(), Ordering::Relaxed);
@@ -324,9 +338,16 @@ impl DhtInfoHashBlockFilter for Database {
 
 #[async_trait::async_trait]
 impl DhtTorrentTriageLookup for Database {
-    async fn lookup(&self, info_hashes: &[Id20]) -> Result<Vec<DhtTorrentTriageRow>, AnyError> {
+    async fn lookup(
+        &self,
+        info_hashes: &[Id20],
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         let items = info_hashes.iter().map(|hash| self.items[hash]).collect();
         self.lookups.ask(items).await
+    }
+
+    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
+        Ok(HashSet::new())
     }
 }
 
@@ -342,7 +363,7 @@ impl DhtTorrentV2Lookup for Database {
     async fn lookup_existing_v2(
         &self,
         _: &[[u8; 32]],
-    ) -> Result<Vec<crate::DhtExistingV2Row>, AnyError> {
+    ) -> Result<Vec<crate::DhtExistingV2Row>, DhtLookupError> {
         unreachable!("no torrent here has a v2 hash")
     }
 }
@@ -384,9 +405,10 @@ struct Peers {
 
 #[async_trait::async_trait]
 impl DhtMetaInfoRequester for Peers {
-    async fn request(&self, info_hash: Id20, peer: SocketAddr) -> Result<ParsedInfo, AnyError> {
+    async fn request(&self, info_hash: Id20, peer: SocketAddr) -> Result<DhtHeldInfo, AnyError> {
         let index = usize::from(peer.port()) - 1;
-        self.requests.ask((self.items[&info_hash], index)).await
+        let answer = self.requests.ask((self.items[&info_hash], index)).await;
+        answer.map(DhtHeldInfo::from)
     }
 }
 
@@ -479,11 +501,7 @@ impl Crawler {
         let get_peers_desk = Desk::default();
         let scrape_desk = Desk::default();
 
-        let inflight = if setup.has_bug("one-too-many") {
-            setup.inflight.saturating_add(1)
-        } else {
-            setup.inflight
-        };
+        let [inflight, meta_info_inflight] = setup.limits();
         let save_queue = setup.save_queue.unwrap_or(setup.queue);
         let (root, triage_receiver) = dht_info_hash_triage_channel(setup.queue);
         let (get_peers_input, get_peers_receiver) =
@@ -534,13 +552,14 @@ impl Crawler {
             asked,
             shared.clone(),
             DhtRequestMetaInfoWorkerConfig {
-                max_inflight: setup.meta_info_inflight.unwrap_or(inflight),
+                max_inflight: meta_info_inflight,
             },
         );
         let request_meta_info = request_meta_info.searching(search.clone());
         let (persist_torrent, torrent_stats) = DhtPersistTorrentWorker::with_config(
             torrent_receiver,
             scrape_input,
+            DhtSaveFilter::new(shared.clone(), shared.clone(), shared.clone()),
             shared.clone(),
             shared.clone(),
             DhtPersistTorrentWorkerConfig {
@@ -724,6 +743,7 @@ impl Crawler {
                 scrape: scrape_stats,
                 persist_torrent: torrent_stats,
                 persist_source: source_stats,
+                budget: Budget::new(HELD_LIMIT),
             },
             over,
             lifecycle,
@@ -832,6 +852,14 @@ impl Crawler {
                 self.runtime.block_on(tokio::time::advance(BATCH_INTERVAL));
                 true
             }
+            "five_minutes_pass" => {
+                if self.peers.requests.asked().is_empty() {
+                    return false;
+                }
+                let minutes = tokio::time::advance(TIME_FOR_ONE_HASH);
+                self.runtime.block_on(minutes);
+                true
+            }
             "took_a_node" => {
                 let took = self
                     .maintenance
@@ -920,7 +948,8 @@ impl Crawler {
                 if well {
                     Ok(items.iter().filter_map(row).collect())
                 } else {
-                    Err(failed("no database"))
+                    // Without an answer it would ask again, which is no step of the model.
+                    Err(DhtLookupError::unusable(failed("no rows")))
                 }
             },
         )
@@ -986,6 +1015,19 @@ impl Crawler {
         )
     }
 
+    /// What the places of each stage do. Each of them does one thing, at every moment.
+    fn places(&self) -> [DhtCrawlerStagePlaces; 6] {
+        let [asks_nodes, asks_peers] = self.setup.limits().map(NonZeroUsize::get);
+        let limits = [1, asks_nodes, asks_peers, 1, asks_nodes, 1];
+        let places = self.stats.places().by_stage();
+        for ((stage, places), limit) in places.iter().zip(limits) {
+            // The questions here have no limit.
+            assert_eq!(places.held_back, 0, "{stage}");
+            assert_eq!(places.all(), limit as u64, "{stage}: {places:?}");
+        }
+        places.map(|(_, places)| places)
+    }
+
     /// The model's fields that can be seen from outside the stages.
     fn state(&self) -> Value {
         let triage = self.stats.triage.snapshot();
@@ -1008,6 +1050,7 @@ impl Crawler {
         let requests = self.peers.requests.asked();
         let way_back = self.way_back.snapshot();
         let is_stopped = self.is_stopped();
+        let places = self.places();
         json!({
             "asks": by_stage([
                 sorted(self.database.lookups.asked().concat()),
@@ -1083,13 +1126,13 @@ impl Crawler {
                 ["IsKnown", triage.known],
                 ["IsBlocked", triage.blocked],
                 ["NotLookedUp", triage.lookup_failure_dropped],
-                ["NoNode", get_peers.queries_failed],
+                ["NoNode", get_peers.queries_failed + get_peers.queries_not_sent],
                 ["NoPeers", get_peers.responses_without_peers],
-                ["NoInfo", meta_info.all_peers_failed],
+                ["NoInfo", meta_info.all_peers_failed + meta_info.out_of_time],
                 ["IsBanned", meta_info.banned],
                 ["TorrentRefused", torrent.writer_rejected_projected],
                 ["TorrentUnheard", torrent.writer_outcome_unknown_projected],
-                ["NotScraped", scrape.queries_failed],
+                ["NotScraped", scrape.queries_failed + scrape.queries_not_sent],
                 ["SourceSaved", source.sources_persisted],
                 ["SourceRefused", source.writer_rejected_sources],
                 ["SourceUnheard", source.writer_outcome_unknown_sources],
@@ -1100,6 +1143,8 @@ impl Crawler {
                 ["Known", triage.known],
                 ["Blocked", triage.blocked],
             ],
+            "working": by_stage(places.map(|places| json!(places.working))),
+            "handing_on": by_stage(places.map(|places| json!(places.handing_on))),
             "saved": torrent.projected_persisted,
             "torrents": *self.database.torrents.lock().unwrap(),
             "sources": *self.database.sources.lock().unwrap(),
@@ -1134,6 +1179,8 @@ impl Crawler {
             persist_torrent: self.stats.persist_torrent.snapshot(),
             scrape: self.stats.scrape.snapshot(),
             persist_source: self.stats.persist_source.snapshot(),
+            budget: self.stats.budget.stats(),
+            places: self.stats.places(),
         }
     }
 }

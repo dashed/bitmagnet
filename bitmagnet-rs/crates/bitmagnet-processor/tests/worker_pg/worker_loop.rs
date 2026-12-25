@@ -218,23 +218,28 @@ impl Recorder {
 
     /// The jobs whose torrent has been deleted, and so blocked.
     async fn deleted(&self) -> Value {
-        // Both in one snapshot: a job that was abandoned may still commit.
-        let mut transaction = (self.pool)
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
-            .await
-            .expect("begin");
-        let there: Vec<String> =
-            sqlx::query_scalar("SELECT encode(info_hash, 'hex') FROM torrents")
-                .fetch_all(&mut *transaction)
-                .await
-                .expect("read the torrents");
         let banned = |job: usize| self.banned[job].as_ref();
         let jobs = || (0..self.banned.len()).filter(|job| banned(*job).is_some());
         let hash = |job: usize| -> InfoHash { banned(job).unwrap().parse().expect("a hash") };
         let hashes: Vec<InfoHash> = jobs().map(hash).collect();
-        let blocked = blocked(&mut transaction, &hashes)
-            .await
-            .expect("ask the filter");
+        let ask = async || {
+            blocked(soon(&self.pool), &hashes)
+                .await
+                .expect("ask the filter")
+        };
+        // A job that was abandoned may still commit. It deletes and blocks at once, so between two
+        // equal answers nothing was deleted.
+        let mut blocked = ask().await;
+        let there: Vec<String> = loop {
+            let there = sqlx::query_scalar("SELECT encode(info_hash, 'hex') FROM torrents")
+                .fetch_all(&self.pool)
+                .await
+                .expect("read the torrents");
+            let before = std::mem::replace(&mut blocked, ask().await);
+            if before == blocked {
+                break there;
+            }
+        };
         let deleted: Vec<usize> = jobs()
             .filter(|job| !there.contains(banned(*job).unwrap()))
             .collect();
