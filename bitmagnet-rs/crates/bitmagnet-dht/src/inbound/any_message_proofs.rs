@@ -265,7 +265,8 @@ fn a_run_of_bytes_ends_in_the_message() {
     kani::cover!(end == start && end < input.len(), "not one byte");
 }
 
-/// For every message: an entry goes on, or the container ends with its `e`.
+/// For every message: an entry goes on, or the container ends with its `e`. Less of the message is left each time,
+/// and a length can't fall for ever. So the loop over the entries ends.
 #[kani::proof]
 fn an_entry_goes_on_or_the_container_ends() {
     let mut cursor = any_cursor();
@@ -285,6 +286,10 @@ fn an_entry_goes_on_or_the_container_ends() {
     );
     assert!(read.is_err() || start < end, "it goes on");
     assert!(
+        read.is_err() || cursor.input.len() - end < cursor.input.len() - start,
+        "less of the message is left"
+    );
+    assert!(
         has_read == next.is_some_and(|byte| byte != b'e'),
         "an entry is read unless there is none"
     );
@@ -293,10 +298,8 @@ fn an_entry_goes_on_or_the_container_ends() {
     kani::cover!(read.is_err() && next.is_none(), "nothing is left");
 }
 
-/// Up to 6 bytes, so up to 5 entries. With 12 bytes there was no verdict after eight minutes.
-///
-/// For every length it follows by hand from the proof before this one. The place never goes back and never leaves
-/// the message, and each entry takes at least one byte. So the loop ends, after no more entries than bytes are left.
+/// The loop as a whole, for up to 6 bytes, so up to 5 entries. With 12 bytes there was no verdict after eight
+/// minutes. That it ends for every length is what the proof before this one says about each step.
 #[kani::proof]
 #[kani::unwind(8)]
 fn the_entries_of_a_container_end_in_the_message() {

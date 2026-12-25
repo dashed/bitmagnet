@@ -2523,8 +2523,8 @@ other. Which indexes an address has comes from SHA-1, and is compared with Go fo
 - An ID is a string of 20 bytes.
 - No string and no number makes the decoder panic, and it reads nothing beyond the message for one, however long the
   message is and whatever is in it. The same goes for a yes or no, an ID, and any of these in lists with only that.
-- One loop reads the entries of every container. Each entry takes at least one byte, and the place never goes back and
-  never leaves the message: that is proven for every message. By hand is that the loop therefore ends. As a whole it is
+- One loop reads the entries of every container. After each entry less of the message is left, and the place never leaves
+  the message: that is proven for every message. So the loop ends, since a length can't fall for ever. As a whole it is
   proven for up to 6 bytes.
 - A value that nobody asked for is skipped without leaving the input: that ends inside it and behind the place where it
   began, or is an error. This holds for up to 12 bytes, at every place in them and at every depth. Each function has a
