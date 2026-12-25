@@ -30,16 +30,19 @@ inductive stage_ledger::any_size  proved 154 obligations
 inductive stage_ledger::any_size~DropsUncounted  refused State::end preserves State::no_hash_is_lost
 chart worker_loop/WorkerLoop  ok
 chart worker_loop/known_limit_full_list_blocks_the_queue  liveness GoodJobsSettle
-driver queue_standby::go_queue_server  works  ok in 300 runs
+driver queue_standby::go_queue_server  works  ok in 300 runs, 6 of 7 actions
+    never State::stop: the server of this test is never stopped
 driver queue_standby::bug_short_lag  waits  diverges
 trace sole_settlement/split::traces  matches all 6 lines
 trace sole_settlement/split::traces_split_a_single_torrent  invariant State::no_torrent_lost at line 4
 trace sole_settlement/split~persisted::traces  diverges at line 6
-generated worker_loop  passed 60 tests
+generated worker_loop  passed 60 tests, seed 20261223
+    reached a flush, and a stop; a job settles
+    reached the list is full
 test worker_pg::worker_loop::an_altered_run_is_refused  ok
 
 [another job]
-generated classification  passed 20000 tests
+generated classification  passed 20000 tests, seed 20261223
 """
 
 SPOCK_CHECK = """\
@@ -54,8 +57,8 @@ SPOCK_PROVE_FLAWED = """\
 {"spec":"/tmp/x/stage_ledger.spock","model":"any_size","outcome":{"kind":"failed"},"obligations":154,"proved":153,"failed":1,"unknown":0,"seconds":54.0,"failures":[{"label":"State::end preserves State::no_hash_is_lost"}]}
 """
 SPOCK_TEST = """[
-{"spec":"spec/queue_standby.spock","name":"go_queue_server","entry":"spec/drive-go-queue.sh","passed":true,"expected":"ok","actual":"ok","seeds_run":300,"failed_seed":null,"seconds":20.1,"actions_covered":7,"actions_total":7},
-{"spec":"spec/queue_standby.spock","name":"bug_short_lag","entry":"spec/drive-go-queue.sh","passed":true,"expected":"diverges","actual":"diverges","seeds_run":1,"failed_seed":0,"original_steps":35,"shrunk_steps":21,"seconds":2.2,"actions_covered":7,"actions_total":7}
+{"spec":"spec/queue_standby.spock","name":"go_queue_server","entry":"spec/drive-go-queue.sh","passed":true,"expected":"ok","actual":"ok","seeds_run":300,"failed_seed":null,"seconds":20.1,"actions_covered":6,"actions_total":7,"missing_actions":["State::stop"]},
+{"spec":"spec/queue_standby.spock","name":"bug_short_lag","entry":"spec/drive-go-queue.sh","passed":true,"expected":"diverges","actual":"diverges","seeds_run":1,"failed_seed":0,"original_steps":35,"shrunk_steps":21,"seconds":2.2,"actions_covered":7,"actions_total":7,"missing_actions":[]}
 ]"""
 EVERYSTATE = '{"status":"ok","generated":113018,"distinct":28758,"queue":0,"depth":33}'
 # It does not name the property that failed.
@@ -63,7 +66,7 @@ EVERYSTATE_LIVENESS = '{"status":"liveness","generated":733,"distinct":248,"queu
 TRACE = '{"outcome":{"kind":"matches"},"matched":6}'
 TRACE_BROKEN = '{"outcome":{"kind":"invariant","name":"State::no_torrent_lost","line":4},"matched":3}'
 TRACE_ALTERED = '{"outcome":{"kind":"diverges","line":6},"matched":5}'
-EPHYRA = '{"name":"worker_loop","status":"Passed","seed":20261223,"tests":60,"labels":{"a job settles":58}}\n'
+EPHYRA = '{"name":"worker_loop","status":"Passed","seed":20261223,"tests":60,"labels":{"a flush, and a stop":3,"a job settles":58,"the list is full":9},"failure":null}\n'
 WORKER_PG = """
 running 2 tests
 test a_sole_worker_splits_a_job_the_loader_refuses_whole ... ok
@@ -137,15 +140,27 @@ def verdict(reports, wanted=LIST):
 # line that the job must print.
 CASES = [
     ("a driver is gone", "test", SPOCK_TEST, SPOCK_TEST.replace("go_queue_server", "other"), 2,
-     "DID NOT RUN driver queue_standby::go_queue_server, which must end with `ok in 300 runs`"),
+     "DID NOT RUN driver queue_standby::go_queue_server, which must end with `ok in 300 runs, 6 of 7 actions`"),
     ("a driver is new", "test", "go_queue_server", "batch_worker", 2,
      "campaigns.txt, under [job], with `waits` instead if it uses less than half a processor:\n"
-     "driver queue_standby::batch_worker  works  ok in 300 runs"),
+     "driver queue_standby::batch_worker  works  ok in 300 runs, 6 of 7 actions\n    never State::stop: WHY"),
     ("a driver took fewer seeds", "test", '"seeds_run":300', '"seeds_run":1', 1,
-     "WRONG END   driver queue_standby::go_queue_server: `ok in 1 runs`, not `ok in 300 runs`"),
+     "WRONG END   driver queue_standby::go_queue_server: `ok in 1 runs, 6 of 7 actions`, not "
+     "`ok in 300 runs, 6 of 7 actions`"),
     ("a broken driver failed before a step", "test", '"failed_seed":0,"original_steps":35,"shrunk_steps":21,"seconds":2.2,"actions_covered":7',
-     '"failed_seed":0,"seconds":2.2,"actions_covered":0', 1,
-     "WRONG END   driver queue_standby::bug_short_lag: `diverges before its first step`, not `diverges`"),
+     '"failed_seed":0,"seconds":2.2,"actions_covered":0', 2,
+     "NO VERDICT  driver queue_standby::bug_short_lag: error: `diverges` with 0 of 7 actions. The line has to "
+     "say where, such as `diverges at State::init in FIELD`"),
+    ("a driver takes no step", "test", '"actions_covered":6,"actions_total":7,"missing_actions":["State::stop"]',
+     '"actions_covered":0,"actions_total":7,"missing_actions":["State::stop"]', 2,
+     "NO VERDICT  driver queue_standby::go_queue_server: error: `ok` with 0 of 7 actions"),
+    ("a driver takes a step less", "test", '"actions_covered":6,"actions_total":7,"missing_actions":["State::stop"]',
+     '"actions_covered":5,"actions_total":7,"missing_actions":["State::stop","State::claim"]', 1,
+     "`ok in 300 runs, 5 of 7 actions`, not `ok in 300 runs, 6 of 7 actions`; the run has `never State::claim`, "
+     "and its line has not"),
+    ("a driver misses another step", "test", '"missing_actions":["State::stop"]', '"missing_actions":["State::claim"]', 1,
+     "WRONG END   driver queue_standby::go_queue_server: its line has `never State::stop`, and the run has not; "
+     "the run has `never State::claim`, and its line has not"),
     ("a driver died", "test", '"passed":true,"expected":"diverges","actual":"diverges"',
      '"passed":false,"detail":"driver exited before responding","expected":"diverges","actual":"error"', 2,
      "NO VERDICT  driver queue_standby::bug_short_lag: error, but its `expect` is diverges: "
@@ -191,11 +206,23 @@ CASES = [
     ("an altered recording is accepted", "trace altered", TRACE_ALTERED, TRACE, 1,
      "`matches all 6 lines`, not `diverges at line 6`"),
     ("Ephyra generated nothing", "ephyra", '"tests":60', '"tests":0', 1,
-     "generated worker_loop: `passed 0 tests`, not `passed 60 tests`"),
+     "generated worker_loop: `passed 0 tests, seed 20261223`, not `passed 60 tests, seed 20261223`"),
+    ("Ephyra had another seed", "ephyra", '"seed":20261223', '"seed":7', 1,
+     "generated worker_loop: `passed 60 tests, seed 7`, not `passed 60 tests, seed 20261223`"),
+    ("Ephyra did not get to a label", "ephyra", '"a flush, and a stop":3,', "", 1,
+     "WRONG END   generated worker_loop: its line has `reached a flush, and a stop`, and the run has not"),
+    ("Ephyra got to nothing", "ephyra", '"labels":{"a flush, and a stop":3,"a job settles":58,"the list is full":9}',
+     '"labels":{}', 1, "its line has `reached the list is full`, and the run has not"),
+    ("Ephyra got to something new", "ephyra", '"the list is full":9', '"the list is full":9,"a retry":1', 1,
+     "WRONG END   generated worker_loop: the run has `reached a retry`, and its line has not"),
+    ("a label does not fit into the list", "ephyra", '"the list is full":9', '"the list; is full":9', 2,
+     "NO VERDICT  generated worker_loop: error: the list can't have the labels ['the list; is full']"),
     ("Ephyra ran out of time", "ephyra", '"status":"Passed","seed":20261223,"tests":60', '"status":"TimedOut","seed":20261223,"tests":53', 2,
      "NO VERDICT  generated worker_loop: error TimedOut after 53 tests"),
-    ("Ephyra found a failure", "ephyra", '"status":"Passed","seed":20261223,"tests":60', '"status":"Failed","seed":20261223,"tests":7', 1,
-     "WRONG END   generated worker_loop: `failed 7 tests`, not `passed 60 tests`"),
+    ("Ephyra found a failure", "ephyra", '"status":"Passed","seed":20261223,"tests":60', '"status":"Failed","failures":[{"signature":"it hangs",'
+     '"failure":{"iteration":7}}],"seed":20261223,"tests":60', 1,
+     "WRONG END   generated worker_loop: `failed 7 tests, seed 20261223`, not `passed 60 tests, seed 20261223`; "
+     "its line has `reached a flush, and a stop`, and the run has not; "),
     ("Ephyra ran twice", "ephyra", EPHYRA, EPHYRA * 2, 2, "RAN TWICE   generated worker_loop"),
     ("Ephyra never ran", "ephyra", EPHYRA, None, 2, "DID NOT RUN generated worker_loop"),
     ("the filter matched nothing", "worker_pg", WORKER_PG, "running 0 tests\n", 2,
@@ -362,8 +389,8 @@ esac
             (Path(scratch) / "drive-b.sh").touch()
             with mock.patch.multiple(campaigns, SPEC=Path(scratch), SPOCK=spock):
                 results, broken = campaigns.collect(campaigns.drivers())
-        self.assertEqual([result[:2] for result in results],
-                         [("tool spock", "0.18.0"), ("driver s::a", "ok in 300 runs")])
+        self.assertEqual([result[:2] for result in results], [
+            ("tool spock", "0.18.0"), ("driver s::a", "ok in 300 runs, 6 of 7 actions\nnever State::stop")])
         self.assertIn("no `test` block starts drive-b.sh; ", broken[0])
         self.assertIn("s.spock --test b --json` gave no report (exit 150)", broken[0])
 
@@ -377,7 +404,7 @@ esac
             ("error: no behavior of m matches line 7 of t#seed=0\nthe spec's State::up(1) isn't enabled",
              ("State::up", None)),
             ("error: no behavior of m matches line 1 of t#seed=0\n"
-             "the spec's State::init gives n = 0, and the line says n = 3", (None, None)),
+             "the spec's State::init gives n = 0, and the line says n = 3", ("State::init", "n")),
             ("driver refused `State::down`([]) which is enabled in every candidate model state", ("State::down", None)),
             ('error: invariant State::few is violated at line 6 of t#seed=0\n --> t#seed=0:6:1\n  |\n'
              '6 | {"action":"State::down","state":{"m":3,"n":1}}', ("State::down", None)),
@@ -403,7 +430,7 @@ test other {
 }
 """
         ends = {"waits": "refused_enabled at State::commit", "other": "diverges at State::commit in contents",
-                "good": "ok in 300 runs"}
+                "good": "ok in 300 runs, 6 of 7 actions\nnever State::stop"}
         details = {"waits": 'driver refused `State::commit`(["b"]) which is enabled in every candidate model state',
                    "other": "no behavior of m matches line 3\n  the spec's State::commit(a) gives contents = {}, "
                             "running = {}, and the line says contents = {Unknown}, running = {1}"}
@@ -426,7 +453,9 @@ test other {
             with tempfile.TemporaryDirectory() as scratch:
                 file, lines = Path(scratch) / "s.spock", Path(scratch) / "campaigns.txt"
                 file.write_text(spec)
-                lines.write_text("[job]\n" + "".join(f"driver s::{name}  works  {end}\n" for name, end in ends.items()))
+                lines.write_text("[job]\n" + "".join(
+                    campaigns.as_listed(f"driver s::{name}", end, "works").replace("WHY", "it can't") + "\n"
+                    for name, end in ends.items()))
                 with mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=lines, run=run,
                                          version=lambda _: ()):
                     results, broken = campaigns.collect(campaigns.drivers())
@@ -446,16 +475,81 @@ test other {
         self.assertEqual((results["waits"], results["other"]),
                          ("refused_enabled at State::write", "diverges at State::commit in tagged"))
         fits, _ = drive(ends, {})
-        self.assertEqual((fits["waits"], fits["other"]), ("ok in 300 runs",) * 2)
+        self.assertEqual((fits["waits"], fits["other"]), (ends["good"],) * 2)
         _, broken = drive(ends, details | {"other": "it was the weather"})
         self.assertIn("spock does not say where: it was the weather", broken[0])
         _, broken = drive(ends | {"waits": "diverges at State::commit"}, details)
         self.assertIn("the test waits does not say `expect = diverges;`", broken[0])
 
+    def test_a_driver_that_can_not_work_refuses_nothing(self):
+        """With what spock 0.18.0 says of a driver without its database, of a script that ends at once, of
+        one that ends at the first step, of a program that is not there, and of one that supports no step.
+        Whether the line says where or not."""
+        for actual, detail in (
+            ("error", "driver reset error: connection refused"),
+            ("error", "driver exited before responding"),
+            ("error", "driver step error on `State::take`: connection refused"),
+            ("error", "failed to spawn driver `drive-a.sh`: No such file or directory (os error 2)"),
+            ("coverage", "coverage gate failed (missing actions: [State::take, State::give]); use "
+                         "`coverage = partial;` to opt out"),
+        ):
+            for expected in "refused_enabled", "diverges":
+                report = json.loads(SPOCK_TEST)[1] | {
+                    "actual": actual, "expected": expected, "passed": False, "detail": detail, "seeds_run": 1,
+                    "actions_covered": 0, "missing_actions": ["State::take", "State::give"], "failed_seed": 0}
+                for placed in None, "driver s::bug":
+                    with self.subTest(detail, expected=expected, placed=placed):
+                        [(_, ended, _)] = campaigns.from_spock_test(json.dumps([report]), placed, 300)
+                        self.assertTrue(ended.startswith("error"), ended)
+
+    def test_a_driver_that_takes_no_step_needs_a_place(self):
+        """In its first state, or at the first step that it refuses."""
+        start = ("error: no behavior of two matches line 1 of t#seed=0\n"
+                 "the spec's State::init gives free = 2, and the line says free = 3")
+        refuses = "driver refused `State::take`([]) which is enabled in every candidate model state"
+        for actual, detail, ends in (("diverges", start, "diverges at State::init in free"),
+                                     ("refused_enabled", refuses, "refused_enabled at State::take")):
+            report = json.loads(SPOCK_TEST)[1] | {
+                "actual": actual, "expected": actual, "passed": True, "detail": detail, "seeds_run": 1,
+                "actions_covered": 0, "missing_actions": ["State::take"], "failed_seed": 0}
+            [(_, ended, _)] = campaigns.from_spock_test(json.dumps([report]))
+            self.assertTrue(ended.startswith(f"error: `{actual}` with 0 of 7 actions. The line has to say"), ended)
+            [(_, ended, _)] = campaigns.from_spock_test(
+                json.dumps([report | {"expected": "ok", "passed": False}]), "driver s::bug", 300)
+            self.assertEqual(ended, ends)
+
+    def test_what_a_line_says_below(self):
+        text = """[job]
+driver s::a  works  ok in 3 runs, 2 of 4 actions   # said by the model
+    never S::x, S::y: nobody asks for it: ever
+generated g  passed 3 tests, seed 5
+    # The common ones.
+    reached b, and c; a #1
+
+    reached d
+model m  ok
+"""
+        expected = [("job", "driver s::a", "ok in 3 runs, 2 of 4 actions\nnever S::x\nnever S::y", "works"),
+                    ("job", "generated g", "passed 3 tests, seed 5\nreached a\nreached b, and c\nreached d", None),
+                    ("job", "model m", "ok", None)]
+        self.assertEqual(list(campaigns.entries(text)), expected)
+        # What it prints for the list is read as the same.
+        printed = "[job]\n" + "\n".join(campaigns.as_listed(*entry[1:]) for entry in expected)
+        self.assertEqual(list(campaigns.entries(printed)), expected)
+        for wrong, why in (("driver s::a  works  ok\n    never S::x", "why does the driver never get there"),
+                           ("driver s::a  works  ok\n    never S::x: ", "why does the driver never get there"),
+                           ("generated g  passed 3 tests\n    a label", "begins with never, reached or because"),
+                           ("    reached a label", "without a campaign above it")):
+            with self.subTest(wrong), self.assertRaisesRegex(campaigns.NoVerdict, why):
+                list(campaigns.entries(f"[job]\n{wrong}\n"))
+        with self.assertRaisesRegex(campaigns.NoVerdict, "without a campaign above it"):
+            list(campaigns.entries("[a]\nmodel m  ok\n[b]\n    reached a label\n"))
+
     def test_drivers_that_are_refused_only_late_are_shown(self):
         """And nothing fails for it."""
         runs = {"first": (1, 3), "early": (15, 150), "late": (41, 150), "bug_last": (150, 150), "fits": (150, 150)}
-        lines = "".join(f"driver s::{name}  works  {'ok in 150 runs' if name == 'fits' else 'diverges'}\n" for name in runs)
+        fits = "ok in 150 runs, 6 of 7 actions\n    never State::stop: nobody stops it"
+        lines = "".join(f"driver s::{name}  works  {fits if name == 'fits' else 'diverges'}\n" for name in runs)
 
         def run(_, command, *rest, **__):
             if "--list" in rest:
@@ -671,8 +765,10 @@ esac
         with tempfile.TemporaryDirectory() as scratch:
             listed = Path(scratch) / "campaigns.txt"
             git("init", "-q")
-            moved = "generated worker_loop  passed 60 tests\n"
+            moved = "generated classification  passed 20000 tests, seed 20261223\n"
+            self.assertIn(moved, LIST)
             now = LIST.replace("model sole", "# ").replace("in 300 runs", "in 1 runs")
+            now = now.replace("a job settles", "a job ends")
             now = now.replace(moved, "") + moved
             for text in LIST, now:
                 listed.write_text(text)
@@ -683,7 +779,8 @@ esac
                 campaigns.no_longer_expected()
         self.assertEqual(printed.getvalue().splitlines(), [
             "::warning::job no longer expects: model sole_settlement::traces  ok in only 0 states",
-            "::warning::job no longer expects: driver queue_standby::go_queue_server  ok in 300 runs",
+            "::warning::job no longer expects: driver queue_standby::go_queue_server  ok in 300 runs, 6 of 7 actions",
+            "::warning::job no longer expects: generated worker_loop  reached a job settles",
         ])
 
 
@@ -1235,7 +1332,7 @@ cat crates/one/src/lib.rs
             "leaves": f"diverges at up in run 3 of 30: {gives}",
             "leaves elsewhere": "the driver ends in another way: diverges at down: the spec's State::down(2) differs "
                                 "from the line: n: the line says 1, the spec gives 2",
-            "starts elsewhere": "the driver ends in another way: diverges at no action: "
+            "starts elsewhere": "the driver ends in another way: diverges at init: "
                                 "the spec's State::init gives n = 0, and the line says n = 3",
             "refuses": f"the driver ends in another way: refused_enabled at up: {refuses}",
             "breaks a rule": f"the driver ends in another way: invariant(State::few) at up: {breaks}",
