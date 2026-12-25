@@ -121,18 +121,33 @@ fn is_collision(error: &sqlx::Error) -> bool {
 /// How others are kept from torrents until the transaction ends.
 #[derive(Debug, Clone, Copy)]
 enum Lock {
-    /// Nobody can delete them.
+    /// Nobody can delete them. This is for a change that writes nothing of theirs.
     Stays,
-    /// Nor can anybody who wants this lock too have it.
+    /// Nor can anybody who wants this lock too have it. Whoever writes the tags of a torrent has it, the
+    /// worker as well. So two of them never wait for each other's tags, in whatever order they write.
     Alone,
 }
 
-/// Locks these torrents, or says which are not there.
+/// What a change does if some of its torrents are gone.
+#[derive(Debug, Clone, Copy)]
+enum IfGone {
+    /// It changes nothing, and says which.
+    Refuse,
+    /// It goes on with the others.
+    LeaveOut,
+}
+
+/// Locks torrents, and says which of them it has.
+///
+/// This comes before a change writes anything that hangs on a torrent. A deletion has the torrent first
+/// and takes the rest afterwards. Whoever takes a part of the rest first can wait for the deletion while
+/// it waits for them.
 async fn lock(
     transaction: BoundedTransaction,
     torrents: &[InfoHash],
     lock: Lock,
-) -> Result<BoundedTransaction, ChangeError> {
+    if_gone: IfGone,
+) -> Result<(BoundedTransaction, Vec<InfoHash>), ChangeError> {
     // In one order for all, so that two requests do not wait for each other.
     let query = match lock {
         Lock::Stays => {
@@ -147,20 +162,22 @@ async fn lock(
     let locked = transaction
         .fetch_all(sqlx::query(query).bind(bytes(torrents)))
         .await?;
-    locked
+    let mut there = Vec::new();
+    let transaction = locked
         .check(|rows| {
-            let there: BTreeSet<Vec<u8>> = rows.iter().map(|row| row.get(0)).collect();
-            let gone = torrents
+            let locked: BTreeSet<Vec<u8>> = rows.iter().map(|row| row.get(0)).collect();
+            let (found, gone): (Vec<_>, Vec<_>) = torrents
                 .iter()
-                .filter(|one| !there.contains(one.as_slice()));
-            let gone: Vec<_> = gone.copied().collect();
-            if gone.is_empty() {
-                Ok(())
-            } else {
-                Err(ChangeError::NotFound(gone))
+                .copied()
+                .partition(|one| locked.contains(one.as_slice()));
+            there = found;
+            match if_gone {
+                IfGone::Refuse if !gone.is_empty() => Err(ChangeError::NotFound(gone)),
+                IfGone::Refuse | IfGone::LeaveOut => Ok(()),
             }
         })
-        .await
+        .await?;
+    Ok((transaction, there))
 }
 
 fn bytes(torrents: &[InfoHash]) -> Vec<&[u8]> {

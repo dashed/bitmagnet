@@ -162,8 +162,11 @@ only then has an answer. So:
   three of them. A deletion has `createdAt`. A reprocess finds the job that waits already. If the job has run in the meantime, the torrent
   is classified once more, with the same result. And for the job that goes through many torrents the
   client makes an ID, `requestId`, which becomes the ID of the job.
-- A change that PostgreSQL ends because it and another transaction wait for each other starts again,
-  within the same time limit.
+- A change locks its torrents, in the order of their hashes, before it writes anything of theirs. Whoever
+  writes tags has the torrent alone. So no two changes wait for each other's rows, and none waits like that
+  for a deletion by the worker.
+- If PostgreSQL ends a change all the same, because it and another transaction wait for each other, it starts
+  again, within the same time limit.
 
 A server changes something only if `BITMAGNET_API_CHANGES_POSTGRES_DSN` names a role for it. That role
 needs the rights in `testdata/roles/api_changes.sql`, and the tests run with these and no others.

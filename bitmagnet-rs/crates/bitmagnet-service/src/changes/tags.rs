@@ -6,7 +6,7 @@ use bitmagnet_db::BoundedTransaction;
 use bitmagnet_model::InfoHash;
 use sqlx::Row as _;
 
-use super::{bytes, lock, Change, ChangeError, Lock};
+use super::{bytes, lock, Change, ChangeError, IfGone, Lock};
 
 /// A name that a torrent can have as a tag: letters from `a` to `z`, digits, and a `-` between them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -58,20 +58,14 @@ impl Change for ChangeTags {
         &self,
         transaction: BoundedTransaction,
     ) -> Result<BoundedTransaction<usize>, ChangeError> {
-        // Two that set the tags of a torrent at once would leave those of both.
-        let (kept, tags, statement) = match &self.change {
-            TagChange::Add(tags) => (Some(Lock::Stays), tags, ADD),
-            TagChange::Remove(tags) => (None, tags, REMOVE),
-            TagChange::Set(tags) => (Some(Lock::Alone), tags, SET),
+        let (if_gone, tags, statement) = match &self.change {
+            TagChange::Add(tags) => (IfGone::Refuse, tags, ADD),
+            TagChange::Remove(tags) => (IfGone::LeaveOut, tags, REMOVE),
+            TagChange::Set(tags) => (IfGone::Refuse, tags, SET),
         };
-        let transaction = match kept {
-            Some(kept) => lock(transaction, &self.torrents, kept).await?,
-            None => transaction,
-        };
+        let (transaction, there) = lock(transaction, &self.torrents, Lock::Alone, if_gone).await?;
         let names: Vec<&str> = tags.iter().map(|Tag(name)| name.as_str()).collect();
-        let changed = sqlx::query(statement)
-            .bind(bytes(&self.torrents))
-            .bind(names);
+        let changed = sqlx::query(statement).bind(bytes(&there)).bind(names);
         let changed = transaction.fetch_all(changed).await?;
         changed
             .check(|rows| {

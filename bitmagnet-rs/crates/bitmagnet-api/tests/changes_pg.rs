@@ -83,6 +83,20 @@ impl World {
         rows.unwrap_or_else(|error| panic!("{sql}: {error}"))
     }
 
+    /// Returns once this many statements wait for a lock.
+    async fn waits(&self, wanted: i64) {
+        let waits = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                     AND wait_event_type = 'Lock'";
+        loop {
+            let count = sqlx::query_scalar(waits).fetch_one(&self.admin).await;
+            let count: i64 = count.expect("pg_stat_activity");
+            if count >= wanted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     async fn tags(&self) -> Vec<String> {
         let tags = "SELECT right(encode(info_hash, 'hex'), 1) || ' ' || name \
                     FROM torrent_tags ORDER BY 1";
@@ -100,8 +114,19 @@ fn hashes(numbers: &[u32]) -> Vec<String> {
 
 /// Runs `test` in a database with the torrents 1 to 3, no tag and no job.
 async fn with_a_database(name: &str, test: impl AsyncFnOnce(&World)) -> Result<()> {
+    with_a_database_set_up(name, "SELECT 1", test).await
+}
+
+/// As [`with_a_database`]. `set_up` runs before the server connects.
+async fn with_a_database_set_up(
+    name: &str,
+    set_up: &'static str,
+    test: impl AsyncFnOnce(&World),
+) -> Result<()> {
     let mut database = Database::copy(TEMPLATE_URL, name).await?;
     let role = database.roles("api_changes.sql").await?;
+    let admin = PgPool::connect(&database.url).await?;
+    sqlx::raw_sql(set_up).execute(&admin).await?;
     let world = World {
         api: Api::new().serve(Server {
             torrents: Arc::new(NoSearch),
@@ -110,7 +135,7 @@ async fn with_a_database(name: &str, test: impl AsyncFnOnce(&World)) -> Result<(
             version: String::new(),
             time_limit: 2 * TIME_LIMIT,
         }),
-        admin: PgPool::connect(&database.url).await?,
+        admin,
     };
     world
         .sql(
@@ -448,18 +473,7 @@ async fn a_change_that_loses_a_deadlock_starts_again() -> Result<()> {
         .await
         .expect("a job");
         let waits = async {
-            let waits = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-                         AND wait_event_type = 'Lock'";
-            loop {
-                let count: i64 = sqlx::query_scalar(waits)
-                    .fetch_one(&world.admin)
-                    .await
-                    .expect("pg_stat_activity");
-                if count > 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            world.waits(1).await;
             sqlx::raw_sql("DELETE FROM torrents WHERE name = 'torrent 2'")
                 .execute(&mut *other)
                 .await
@@ -472,6 +486,90 @@ async fn a_change_that_loses_a_deadlock_starts_again() -> Result<()> {
         assert_eq!(answer.0, StatusCode::NOT_FOUND, "{}", answer.1);
         assert_eq!(answer.1["error"]["infoHashes"], json!([hash(2)]));
         assert_eq!(world.rows(JOBS).await.len(), 1);
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_tag_is_taken_away_beside_a_deletion() -> Result<()> {
+    with_a_database("api_untag_and_delete", async |world| {
+        // A deletion has the torrents, and takes their tags one after the other. The tags lie the other
+        // way round on disk. So a statement that starts with them has that of torrent 2 when it meets the
+        // deletion at torrent 1. PostgreSQL ends whoever looks first, and here that is the deletion.
+        world
+            .sql(
+                "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
+                 SELECT info_hash, 'old', now(), now() FROM torrents ORDER BY info_hash DESC",
+            )
+            .await;
+        let mut deletion = world.admin.begin().await.expect("begin");
+        sqlx::raw_sql(
+            "SET LOCAL deadlock_timeout = '10ms'; \
+             SELECT FROM torrents WHERE name IN ('torrent 1', 'torrent 2') \
+               ORDER BY info_hash FOR UPDATE; \
+             DELETE FROM torrents WHERE name = 'torrent 1'",
+        )
+        .execute(&mut *deletion)
+        .await
+        .expect("a deletion");
+        let deletes = async {
+            world.waits(1).await;
+            let second = sqlx::raw_sql("DELETE FROM torrents WHERE name = 'torrent 2'")
+                .execute(&mut *deletion)
+                .await;
+            assert!(second.is_ok(), "the deletion was ended: {second:?}");
+            deletion.commit().await.expect("commit");
+        };
+        let request = json!({ "infoHashes": hashes(&[1, 2, 3]), "change": { "remove": ["old"] } });
+        let (answer, ()) = tokio::join!(world.done("/api/torrents/tags", &request), deletes);
+        // Those of the two went with their torrents.
+        assert_eq!(answer, json!({ "changed": 1 }));
+        assert!(world.tags().await.is_empty());
+    })
+    .await
+}
+
+/// PostgreSQL ends no circle while a request has time, so one shows as a request that takes too long.
+const CIRCLES_STAY: &str = "DO $$ BEGIN \
+        EXECUTE format('ALTER DATABASE %I SET deadlock_timeout = ''1min''', current_database()); \
+    END $$";
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn tags_are_added_beside_a_request_that_sets_them() -> Result<()> {
+    with_a_database_set_up("api_add_and_set", CIRCLES_STAY, async |world| {
+        world
+            .sql(
+                "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
+                 SELECT info_hash, 'm', now(), now() FROM torrents WHERE name = 'torrent 2'",
+            )
+            .await;
+        // The first request adds `b` to torrent 1, and has to wait before it adds `m`.
+        let mut holds = world.admin.begin().await.expect("begin");
+        sqlx::raw_sql(
+            "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
+             SELECT info_hash, 'm', now(), now() FROM torrents WHERE name = 'torrent 1'",
+        )
+        .execute(&mut *holds)
+        .await
+        .expect("a tag");
+        let change = |change: Value| json!({ "infoHashes": hashes(&[1, 2]), "change": change });
+        let add = change(json!({ "add": ["b", "m"] }));
+        // The second one takes `m` from torrent 2, which the first will want, and wants `b` on torrent 1.
+        let set = change(json!({ "set": ["b"] }));
+        let sets = async {
+            world.waits(1).await;
+            let let_go = async {
+                world.waits(2).await;
+                holds.rollback().await.expect("let go");
+            };
+            tokio::join!(world.done("/api/torrents/tags", &set), let_go).0
+        };
+        let (added, set) = tokio::join!(world.done("/api/torrents/tags", &add), sets);
+        assert_eq!(added, json!({ "changed": 2 }));
+        assert_eq!(set, json!({ "changed": 2 }));
+        assert_eq!(world.tags().await, ["1 b", "2 b"]);
     })
     .await
 }

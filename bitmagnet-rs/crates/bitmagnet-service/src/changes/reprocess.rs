@@ -14,7 +14,7 @@ use bitmagnet_queue::{
 use chrono::Utc;
 use serde_json::Value;
 
-use super::{lock, Change, ChangeError, Lock};
+use super::{lock, Change, ChangeError, IfGone, Lock};
 
 /// How a torrent is classified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,8 +79,10 @@ impl Change for ReprocessTorrents {
         &self,
         transaction: BoundedTransaction,
     ) -> Result<BoundedTransaction<usize>, ChangeError> {
-        let transaction = lock(transaction, &self.torrents, Lock::Stays).await?;
-        let jobs: Vec<_> = (self.torrents.iter())
+        let (transaction, torrents) =
+            lock(transaction, &self.torrents, Lock::Stays, IfGone::Refuse).await?;
+        // In the order of the request, as their jobs are due like that.
+        let jobs: Vec<_> = (torrents.iter())
             .map(|torrent| {
                 let params = ProcessTorrentParams {
                     classify_mode: self.how.mode(),
