@@ -46,10 +46,9 @@ members = [
     "crates/bitmagnet-lock-order",
     # Which finds of a batch the crawler saves. Without I/O, so that it can be proven.
     "crates/bitmagnet-save-plan",
-    # What the crawler does after each try to save a batch. Without I/O, so that it can be proven.
+    # What follows from a try to save a batch. Without I/O, so that it can be proven.
     "crates/bitmagnet-save-tries",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
-    "crates/bitmagnet-save-tries",
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
     # What a peer sends for a torrent. Without I/O too, for the same reason.
