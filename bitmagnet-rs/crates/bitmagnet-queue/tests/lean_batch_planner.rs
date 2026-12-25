@@ -88,6 +88,36 @@ fn error(error: &BatchPlanError) -> Value {
     }
 }
 
+/// The first field in which the planner differs from Lean. The names go by the alphabet.
+fn difference(at: &str, lean: &Value, rust: &Value) -> Option<String> {
+    if lean == rust {
+        return None;
+    }
+    match (lean, rust) {
+        (Value::Object(expected), Value::Object(got)) => {
+            let names: BTreeSet<_> = expected.keys().chain(got.keys()).collect();
+            names.into_iter().find_map(|name| {
+                let dot = if at.is_empty() { "" } else { "." };
+                difference(&format!("{at}{dot}{name}"), &lean[name], &rust[name])
+            })
+        }
+        (Value::Array(expected), Value::Array(got)) if expected.len() == got.len() => {
+            let mut pairs = expected.iter().zip(got).enumerate();
+            pairs
+                .find_map(|(index, (lean, rust))| difference(&format!("{at}[{index}]"), lean, rust))
+        }
+        (Value::Array(expected), Value::Array(got)) => {
+            let than = if got.len() < expected.len() {
+                "fewer"
+            } else {
+                "more"
+            };
+            Some(format!("{at}: {than} than in Lean"))
+        }
+        _ => Some(format!("{at}: {rust}, and in Lean {lean}")),
+    }
+}
+
 // Calls of the planner.
 
 #[derive(Debug, Clone, PartialEq)]
@@ -440,7 +470,10 @@ fn each_call_does_what_the_lean_definition_does() {
             kinds.into_iter().for_each(label);
             TestResult::check(
                 before == rust,
-                format!("{input:?}\n  lean: {before:#}\n  rust: {rust:#}"),
+                format!(
+                    "differs at {}\n{input:?}\n  lean: {before:#}\n  rust: {rust:#}",
+                    difference("", &before, &rust).unwrap_or_default()
+                ),
             )
         },
     );
@@ -615,7 +648,10 @@ fn a_batch_ends_as_the_lean_definition_does() {
             );
             TestResult::check(
                 expected == rust && expected["plans"].is_array(),
-                format!("{batch:?}\n  lean: {expected:#}\n  rust: {rust:#}"),
+                format!(
+                    "differs at {}\n{batch:?}\n  lean: {expected:#}\n  rust: {rust:#}",
+                    difference("", &expected, &rust).unwrap_or_default()
+                ),
             )
         },
     );
