@@ -175,11 +175,23 @@ each with a newline after it, and then a rest without one. The code gets the tex
 | 3. No more bytes are held than the limit of a line, even while a longer one comes in.                                                    | `no_more_is_held_than_the_limit`                            |
 | 4. Where a piece of the text ends makes no difference.                                                                                   | `where_a_piece_ends_does_not_matter`                        |
 
+`Spec/Fates.lean` has what can become of a line: nothing to save, waits, saved, refused or unknown. The code keeps
+only counts, the numbers of the lines that wait, and the first unknown one. A history reads lines, and ends the first
+ones of those that wait.
+
+| Promise                                                                                              | Theorems                            |
+| ---------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| 5. The counts of saved, refused and unknown lines are those of the lines, and so is the next number. | `the_counts_are_those_of_the_lines` |
+| 6. Whoever goes on from the line that the books name leaves none out: each one before it has ended.  | `going_on_leaves_no_line_out`       |
+| 7. That line is as late as it can be: it waits, is unknown, or has not been read.                    | `going_on_begins_as_late_as_it_can` |
+
 **Left out of the translation:** the derived `Debug`.
 
 **Bounds and assumptions:**
 
 - None for the text, for its lines or for the limit.
+- A history has at most `usize::MAX - 2` steps. No more lines end than wait, which the importer has to see to: it ends
+  only what it has read as waiting, in the order in which it read it.
 - `pushAll` and `cutAll`, the loop over the bytes, are written by hand in Lean. In Rust that loop is around the
   crate, with the read of the next piece in it. A test starts the real command for that.
 - The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.

@@ -874,7 +874,7 @@ Each line of an import ends as saved, as refused with its reason, or as unknown 
 - **Evidence:** none that gives a level
 - **Controls:** none yet
 - **Bounds:** Two importers, two torrents and groups of two lines in the model. A file of 1,250 lines is a test.
-- **Missing:** A run in CI. The proof of the books. An answer of the database to what became of a commit, so that fewer lines stay unknown.
+- **Missing:** A run in CI, also of the proof about the books. An answer of the database to what became of a commit, so that fewer lines stay unknown.
 - **Architecture:** None: `import` is the only way to save an item.
 - **Way to L3:** Spock drives the real importer on PostgreSQL. Aeneas on the books.
 - **Done when:** An importer that refuses everything is refused, and so is one that takes a missing reply for success.
