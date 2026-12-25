@@ -87,12 +87,8 @@ impl Session {
                             .await
                             .map_err(failed)?;
                     }
-                    Step::Calls {
-                        saves,
-                        deletes,
-                        flush,
-                    } => {
-                        self.call(saves, deletes, *flush);
+                    Step::Calls { saves, deletes } => {
+                        self.call(saves, deletes);
                         self.settle().await?;
                     }
                     Step::Snapshot => self.snapshot().await?,
@@ -105,18 +101,10 @@ impl Session {
                     Step::RollsBack(by) => self.ends(*by, "ROLLBACK").await.map_err(failed)?,
                 }
             }
-            // Whoever has ended may have been in the way.
-            if self.at == "waits" {
-                self.settle().await?;
-            }
             let rows: BTreeSet<_> = (self.rows().await.map_err(failed)?.into_iter())
                 .map(|(key, version)| (key.json().to_string(), version))
                 .collect();
-            // A statement that waits has sent none of its rows yet.
-            let got = match self.at {
-                "waits" => expected["got"].clone(),
-                _ => json!(self.gate.got.load(Ordering::SeqCst)),
-            };
+            let got = json!(self.gate.got.load(Ordering::SeqCst));
             let agree = did == possible && self.at == expected["at"] && got == expected["got"];
             if !agree || rows != expected_rows(&expected["rows"]) {
                 return Err(format!(
@@ -181,10 +169,9 @@ impl Beside {
     }
 }
 
-const KINDS: [&str; 17] = [
+const KINDS: [&str; 14] = [
     "a torrent is saved",
     "a torrent is deleted",
-    "a torrent is deleted by a flush",
     "a torrent has changed",
     "a torrent is gone",
     "another round, without the one that has changed",
@@ -192,8 +179,6 @@ const KINDS: [&str; 17] = [
     "none is held",
     "somebody acts between two statements",
     "somebody commits between the snapshot of a statement and its locks",
-    "a flush waits",
-    "a flush goes on after it has waited",
     "somebody has to wait while a torrent is held",
     "a hint gets into a save",
     "an association gets into a save",
@@ -217,17 +202,21 @@ fn kinds_of(went: &Went) -> BTreeSet<&'static str> {
     let calls = |step: &Step| matches!(step, Step::Calls { .. });
     let begun = went.steps.iter().position(|(step, ..)| calls(step));
     let begun = begun.expect("each history has a call");
-    let flush = matches!(went.steps[begun].0, Step::Calls { flush: true, .. });
+    let Step::Calls {
+        saves: to_save,
+        deletes: to_delete,
+    } = &went.steps[begun].0
+    else {
+        unreachable!("that is the call");
+    };
     let held = !saves.is_empty() || !deletes.is_empty();
     when(!saves.is_empty(), "a torrent is saved");
-    when(!deletes.is_empty() && !flush, "a torrent is deleted");
-    when(
-        !deletes.is_empty() && flush,
-        "a torrent is deleted by a flush",
-    );
+    when(!deletes.is_empty(), "a torrent is deleted");
     when(!changed.is_empty(), "a torrent has changed");
     when(!gone.is_empty(), "a torrent is gone");
-    let again = flush && held && !changed.is_empty();
+    let again = [(saves, to_save), (deletes, to_delete)]
+        .iter()
+        .any(|(held, asked)| !held.is_empty() && changed.iter().any(|one| asked.contains(one)));
     when(again, "another round, without the one that has changed");
     when(
         held && changed.is_empty() && gone.is_empty(),
@@ -246,11 +235,6 @@ fn kinds_of(went: &Went) -> BTreeSet<&'static str> {
         when(
             commits && before == "snapshot",
             "somebody commits between the snapshot of a statement and its locks",
-        );
-        when(at == "waits", "a flush waits");
-        when(
-            before == "waits" && at != "waits",
-            "a flush goes on after it has waited",
         );
         when(
             did == "waits" && holds,
@@ -331,8 +315,9 @@ fn the_runs_that_a_weaker_rule_misses() {
                 torrent: UNTOUCHED,
                 part: Part::Torrent,
             });
-            let flush = |step: &Step| matches!(step, Step::Calls { flush: true, .. });
-            let held = match steps.iter().any(flush) {
+            let is_delete =
+                |step: &Step| matches!(step, Step::Calls { saves, .. } if saves.is_empty());
+            let held = match steps.iter().any(is_delete) {
                 true => &mut expected.deletes,
                 false => &mut expected.saves,
             };

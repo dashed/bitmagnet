@@ -1,4 +1,3 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import type { TFunction } from "i18next";
 import {
@@ -15,24 +14,12 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
+import { type FacetCount, type TorrentItem, type TorrentPage, useQuestion } from "../api";
 import { ListSkeleton } from "../components/ListSkeleton";
 import { QueryError } from "../components/QueryError";
 import { type TorrentActionItem } from "../components/TorrentMutationActions";
 import { useToast } from "../components/toast";
 import { isSearchModesEnabled } from "../flags";
-import { execute } from "../graphql/client";
-import {
-  type ContentTypeAgg,
-  type GenreAgg,
-  type LanguageAgg,
-  TorrentContentSearchDocument,
-  type TorrentContentSearchQuery,
-  type TorrentFileTypeAgg,
-  type TorrentSourceAgg,
-  type TorrentTagAgg,
-  type VideoResolutionAgg,
-  type VideoSourceAgg,
-} from "../graphql/generated/graphql";
 import {
   addSavedSearch,
   deleteSavedSearch,
@@ -62,8 +49,7 @@ import {
   formatPublishedRangeValue,
   getDefaultDescending,
   getPublishedRangeInputValues,
-  getTorrentSearchFacets,
-  getTorrentSearchOrderBy,
+  getTorrentSearch,
   isPublishedPreset,
   isTorrentSearchFacetRelevant,
   parseTorrentSearchParams,
@@ -108,10 +94,7 @@ const EMPTY_FACET_FILTERS: Record<TorrentSearchFacetKey, string> = {
 const PUBLISHED_CUSTOM_RANGE_VALUE = "__custom_range";
 const TRAILING_ZERO_FILE_SIZE_PATTERN = /\.0 (?=[KMGTPE]B$)/;
 
-type SearchResult = TorrentContentSearchQuery["torrentContent"]["search"];
-type SearchItem = SearchResult["items"][number];
-const EMPTY_SEARCH_ITEMS: SearchItem[] = [];
-type SearchAggregations = SearchResult["aggregations"];
+const EMPTY_SEARCH_ITEMS: TorrentItem[] = [];
 type SizeDraft = {
   max: string;
   maxUnit: SizeUnit;
@@ -145,14 +128,6 @@ type ContentTypeOption = {
   label: string;
   value: ContentTypeSelection;
 };
-type DynamicFacetAgg =
-  | GenreAgg
-  | LanguageAgg
-  | TorrentFileTypeAgg
-  | TorrentSourceAgg
-  | TorrentTagAgg
-  | VideoResolutionAgg
-  | VideoSourceAgg;
 type DynamicFacetOption = {
   count: number;
   isEstimate: boolean;
@@ -183,11 +158,11 @@ function getPeerCount(value: number | null | undefined) {
   return value ?? 0;
 }
 
-function getResultTitle(item: SearchItem) {
+function getResultTitle(item: TorrentItem) {
   return item.title.trim() || item.torrent.name;
 }
 
-function getPeerLabel(item: SearchItem, locale: string) {
+function getPeerLabel(item: TorrentItem, locale: string) {
   return `${getPeerCount(item.seeders).toLocaleString(locale)} / ${getPeerCount(
     item.leechers,
   ).toLocaleString(locale)}`;
@@ -227,7 +202,7 @@ function isPublishedRangeDraftInvalid(draft: PublishedRangeDraft) {
 }
 
 function getDhtSeenTooltip(
-  item: SearchItem,
+  item: TorrentItem,
   labels: { count: string; first: string; last: string },
 ) {
   if (!item.dhtLastSeenAt) {
@@ -253,7 +228,7 @@ function getContentTypeLabel(value: ContentTypeSelection | null, t: (key: string
 // filesCount null; it nonetheless has exactly one file. Surface that as 1 so the
 // result row shows a file count instead of hiding it (mirrors the detail page,
 // which renders a single synthesised file row for single-file torrents).
-function getDisplayFilesCount(torrent: SearchItem["torrent"]): number | null {
+function getDisplayFilesCount(torrent: TorrentItem["torrent"]): number | null {
   if (torrent.filesCount != null) {
     return torrent.filesCount;
   }
@@ -281,10 +256,6 @@ function renderResultExtensions(extensions: string[], t: TFunction) {
   );
 }
 
-function getContentTypeAggKey(agg: ContentTypeAgg): ContentTypeSelection {
-  return agg.value ?? "null";
-}
-
 function getSelectedFacetKeys(selections: TorrentSearchFacetSelections) {
   return TORRENT_SEARCH_FACET_KEYS.filter((key) => (selections[key]?.length ?? 0) > 0);
 }
@@ -304,36 +275,6 @@ function areFacetKeySetsEqual(
   }
 
   return true;
-}
-
-function getDynamicFacetAggregations(
-  aggregations: SearchAggregations | undefined,
-  key: TorrentSearchFacetKey,
-): DynamicFacetAgg[] {
-  if (!aggregations) {
-    return [];
-  }
-
-  switch (key) {
-    case "file_type":
-      return aggregations.torrentFileType ?? [];
-    case "genre":
-      return aggregations.genre ?? [];
-    case "language":
-      return aggregations.language ?? [];
-    case "torrent_source":
-      return aggregations.torrentSource ?? [];
-    case "torrent_tag":
-      return aggregations.torrentTag ?? [];
-    case "video_resolution":
-      return aggregations.videoResolution ?? [];
-    case "video_source":
-      return aggregations.videoSource ?? [];
-  }
-}
-
-function getFacetValue(agg: DynamicFacetAgg) {
-  return agg.value === null || agg.value === undefined ? "null" : String(agg.value);
 }
 
 function getFacetValueLabel(key: TorrentSearchFacetKey, value: string, t: (key: string) => string) {
@@ -434,12 +375,8 @@ function getActiveFilters(
   return filters;
 }
 
-function getFacetAggLabel(
-  key: TorrentSearchFacetKey,
-  agg: DynamicFacetAgg,
-  t: (key: string) => string,
-) {
-  if (getFacetValue(agg) === "null" && (key === "video_resolution" || key === "video_source")) {
+function getFacetAggLabel(key: TorrentSearchFacetKey, agg: FacetCount, t: (key: string) => string) {
+  if (agg.value === null && (key === "video_resolution" || key === "video_source")) {
     return t("facets.unknown");
   }
 
@@ -455,15 +392,15 @@ function getFacetAggLabel(
 }
 
 function getDynamicFacetOptions(
-  aggregations: SearchAggregations | undefined,
+  facets: TorrentPage["facets"] | undefined,
   key: TorrentSearchFacetKey,
   selectedValues: readonly string[],
   t: (key: string) => string,
 ) {
   const options = new Map<string, DynamicFacetOption>();
 
-  for (const agg of getDynamicFacetAggregations(aggregations, key)) {
-    const value = getFacetValue(agg);
+  for (const agg of facets?.[key] ?? []) {
+    const value = agg.value ?? "null";
     options.set(value, {
       count: agg.count,
       isEstimate: agg.isEstimate,
@@ -508,17 +445,21 @@ function updateFacetSelection(
 }
 
 function getContentTypeOptions(
-  aggregations: ContentTypeAgg[],
+  aggregations: FacetCount[],
   selected: ContentTypeSelection | undefined,
   t: (key: string) => string,
 ): ContentTypeOption[] {
   const options = aggregations
-    .map((agg) => ({
-      count: agg.count,
-      isEstimate: agg.isEstimate,
-      label: getContentTypeLabel(agg.value ?? "null", t),
-      value: getContentTypeAggKey(agg),
-    }))
+    .map((agg) => {
+      const value = (agg.value ?? "null") as ContentTypeSelection;
+
+      return {
+        count: agg.count,
+        isEstimate: agg.isEstimate,
+        label: getContentTypeLabel(value, t),
+        value,
+      };
+    })
     .sort((left, right) => left.label.localeCompare(right.label));
 
   if (selected && !options.some((option) => option.value === selected)) {
@@ -725,11 +666,7 @@ function SavedSearchControls({ params, suggestedName }: SavedSearchControlsProps
                 >
                   {t("savedSearches.cancel")}
                 </button>
-                <button
-                  className={styles["submitSmall"]}
-                  disabled={!saveName.trim()}
-                  type="submit"
-                >
+                <button className={styles["submitSmall"]} disabled={!saveName.trim()} type="submit">
                   {t("savedSearches.confirm")}
                 </button>
               </div>
@@ -760,9 +697,9 @@ export function SearchPage() {
   const [expandedFacets, setExpandedFacets] = useState<Set<TorrentSearchFacetKey>>(
     () => new Set(selectedFacetKeys),
   );
-  const [facetFilters, setFacetFilters] = useState<Record<TorrentSearchFacetKey, string>>(
-    () => ({ ...EMPTY_FACET_FILTERS }),
-  );
+  const [facetFilters, setFacetFilters] = useState<Record<TorrentSearchFacetKey, string>>(() => ({
+    ...EMPTY_FACET_FILTERS,
+  }));
   const activeFacetKeys = useMemo(
     () =>
       TORRENT_SEARCH_FACET_KEYS.filter(
@@ -1207,7 +1144,6 @@ export function SearchPage() {
     }
   }
 
-  const fetchMsRef = useRef<number | null>(null);
   const appLoadMs = useMemo(() => {
     const [nav] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
 
@@ -1218,41 +1154,23 @@ export function SearchPage() {
     return Math.round(nav.loadEventEnd - nav.startTime);
   }, []);
   const {
-    data: searchData,
+    answer: result,
     error: searchError,
     isError: isSearchError,
     isFetching: isSearchFetching,
     isPending: isSearchPending,
     isSuccess: isSearchSuccess,
     refetch: refetchSearch,
-  } = useQuery({
-    enabled: effectiveMode === "torrents",
-    placeholderData: keepPreviousData,
-    queryFn: async ({ signal }) => {
-      const startedAt = performance.now();
-      const response = await execute(
-        TorrentContentSearchDocument,
-        {
-          cached: refresh.uncachedSearchKey === searchKey ? false : true,
-          facets: getTorrentSearchFacets(search, activeFacetKeys),
-          hasNextPage: true,
-          limit: search.limit,
-          orderBy: getTorrentSearchOrderBy(search),
-          page: search.page,
-          queryString: search.query || undefined,
-          totalCount: true,
-        },
-        signal,
-      );
+    tookMs,
+  } = useQuestion(
+    "searchTorrents",
+    getTorrentSearch(search, {
+      activeFacetKeys,
+      noCache: refresh.uncachedSearchKey === searchKey,
+    }),
+    { again: refresh.nonce, enabled: effectiveMode === "torrents", keepPrevious: true },
+  );
 
-      fetchMsRef.current = Math.round(performance.now() - startedAt);
-
-      return response;
-    },
-    queryKey: ["torrentContentSearch", searchKey, refresh.nonce],
-  });
-
-  const result = searchData?.torrentContent.search;
   const pageItems = result?.items ?? EMPTY_SEARCH_ITEMS;
   const pageInfoHashes = useMemo(() => pageItems.map((item) => item.infoHash), [pageItems]);
   const pageSelection = useMemo(
@@ -1273,13 +1191,13 @@ export function SearchPage() {
 
     return items;
   }, [pageItems, selectedInfoHashes]);
-  const resultCount = result?.totalCount ?? 0;
+  const resultCount = result?.total.count ?? 0;
   const isBrowse = search.query.length === 0;
   const hasResults = Boolean(result && result.items.length > 0);
   const isBusy = isSearchPending || isSearchFetching;
-  const contentTypeAggregations = result?.aggregations.contentType ?? [];
+  const contentTypeAggregations = result?.facets.content_type ?? [];
   // The headline count mirrors the Angular UI: sum the (exact) contentType facet
-  // buckets rather than result.totalCount, which is the budgeted_count fallback —
+  // buckets rather than result.total, which is the budgeted_count fallback —
   // a PostgreSQL planner row estimate (Plan Rows) that is wildly off for narrow
   // full-text queries (e.g. "About 669 results" for a query with 4 matches). The
   // facet aggregation is exact whenever no bucket reports isEstimate.
@@ -1290,7 +1208,7 @@ export function SearchPage() {
   const totalContentTypeIsEstimate =
     contentTypeAggregations.length > 0
       ? contentTypeAggregations.some((agg) => agg.isEstimate)
-      : Boolean(result?.totalCountIsEstimate);
+      : Boolean(result?.total.isEstimate);
   const totalCountLabel = totalContentTypeIsEstimate
     ? t("search.resultsCountEstimate", { count: totalContentTypeCount })
     : t("search.resultsCount", { count: totalContentTypeCount });
@@ -1630,12 +1548,7 @@ export function SearchPage() {
                 {relevantFacetKeys.map((key) => {
                   const selectedValues = sanitizedFacetSelections[key] ?? [];
                   const selectedValueSet = new Set(selectedValues);
-                  const options = getDynamicFacetOptions(
-                    result?.aggregations,
-                    key,
-                    selectedValues,
-                    t,
-                  );
+                  const options = getDynamicFacetOptions(result?.facets, key, selectedValues, t);
                   const facetFilter = facetFilters[key].trim().toLocaleLowerCase();
                   const filteredOptions = facetFilter
                     ? options.filter((option) =>
@@ -1772,9 +1685,9 @@ export function SearchPage() {
                     {isBrowse ? t("search.browseEyebrow") : search.query}
                   </p>
                   <h2 className={styles["resultsTitle"]}>{totalCountLabel}</h2>
-                  {fetchMsRef.current !== null && result ? (
+                  {tookMs !== undefined ? (
                     <p className={styles["latency"]}>
-                      {t("search.fetchedIn", { ms: fetchMsRef.current.toLocaleString(locale) })}
+                      {t("search.fetchedIn", { ms: tookMs.toLocaleString(locale) })}
                       {appLoadMs !== null
                         ? " \u00b7 " +
                           t("search.appLoadedIn", { ms: appLoadMs.toLocaleString(locale) })
@@ -1829,7 +1742,7 @@ export function SearchPage() {
 
               {hasResults && result ? (
                 <ul className={styles["resultsList"]}>
-                  {result.items.map((item: SearchItem) => {
+                  {result.items.map((item) => {
                     const title = getResultTitle(item);
                     const titleSegments = highlightMatches(title, search.query);
                     const torrentName = item.torrent.name.trim();
@@ -1864,12 +1777,12 @@ export function SearchPage() {
                         <div className={styles["resultMain"]}>
                           <span
                             aria-label={t("search.contentTypeBadge", {
-                              type: getContentTypeLabel(item.contentType ?? null, t),
+                              type: getContentTypeLabel(item.contentType, t),
                             })}
                             className={styles["contentTypeBadge"]}
                             data-content-type={item.contentType ?? "unknown"}
                           >
-                            {getContentTypeLabel(item.contentType ?? null, t)}
+                            {getContentTypeLabel(item.contentType, t)}
                           </span>
                           <h2>
                             <Link
@@ -1899,9 +1812,13 @@ export function SearchPage() {
                           <div>
                             <dt>{t("search.published")}</dt>
                             <dd>
-                              <time dateTime={item.publishedAt} title={item.publishedAt}>
-                                {formatRelativeTime(item.publishedAt, undefined, locale)}
-                              </time>
+                              {item.publishedAt ? (
+                                <time dateTime={item.publishedAt} title={item.publishedAt}>
+                                  {formatRelativeTime(item.publishedAt, undefined, locale)}
+                                </time>
+                              ) : (
+                                t("detail.unknown")
+                              )}
                             </dd>
                           </div>
                           {item.dhtLastSeenAt ? (
@@ -1965,15 +1882,9 @@ export function SearchPage() {
               ) : (
                 <div className={styles["emptyState"]}>
                   <h1>
-                    {showHelpfulEmptyState
-                      ? t("search.noResultsTitle")
-                      : t("search.emptyTitle")}
+                    {showHelpfulEmptyState ? t("search.noResultsTitle") : t("search.emptyTitle")}
                   </h1>
-                  <p>
-                    {showHelpfulEmptyState
-                      ? t("search.noResultsBody")
-                      : t("search.emptyBody")}
-                  </p>
+                  <p>{showHelpfulEmptyState ? t("search.noResultsBody") : t("search.emptyBody")}</p>
                   {showHelpfulEmptyState && hasActiveFilters ? (
                     <p className={styles["emptyFilterSummary"]}>
                       <strong>{t("search.filtersApplied")}:</strong>{" "}
@@ -1995,9 +1906,7 @@ export function SearchPage() {
                       {simplifiedQuery !== search.query ? (
                         <button
                           className={styles["secondaryButton"]}
-                          onClick={() =>
-                            navigateSearch(updateQuery(search, simplifiedQuery))
-                          }
+                          onClick={() => navigateSearch(updateQuery(search, simplifiedQuery))}
                           type="button"
                         >
                           {t("search.searchInsteadFor", { query: simplifiedQuery })}
