@@ -8,6 +8,7 @@ GRANT SELECT ON
   content_collections,
   content_collections_content,
   metadata_sources,
+  queue_jobs,
   torrent_contents,
   torrent_file_summary,
   torrent_sources,
