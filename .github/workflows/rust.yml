@@ -192,21 +192,21 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       # Without `--no-fail-fast` the first test program that fails hides what the later ones find.
       - run: cargo test --workspace --no-fail-fast
-      # That leaves out the tests that need a database, or minutes. every-test-ran compares this list
+      # That leaves out the tests that need a database, or minutes. verified.py compares this list
       # with what the other jobs ran, so that a new one cannot be forgotten.
       - name: List the ignored tests
         run: |
           mkdir "$RUNNER_TEMP/ignored"
           ../docs/dev/rust-rewrite/spec/campaigns.py ignored > "$RUNNER_TEMP/ignored/ignored.txt"
           cat "$RUNNER_TEMP/ignored/ignored.txt"
-      - name: Keep the record for every-test-ran
+      - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-test
           path: ${{ runner.temp }}/ignored
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 14
 
   test-long:
     name: long tests (release)
@@ -238,14 +238,14 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py verdict
-      - name: Keep the record for every-test-ran
+      - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-test-long
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 14
 
   test-search-pg:
     name: live-PG search queries (against Go's fixtures, with index backfills)
@@ -317,6 +317,9 @@ jobs:
       - name: Search for a text without a word
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-search-query --test without_words_pg -- --ignored
+      - name: Search for the same words again and again
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: cargo test -p bitmagnet-search-query --test plans_pg -- --ignored
       - name: Fill the indexes from that database
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
@@ -325,14 +328,14 @@ jobs:
       - name: Refine search results from PostgreSQL
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-search-serve --test pg_adapter_pg -- --ignored --test-threads=1
-      - name: Keep the record for every-test-ran
+      - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-test-search-pg
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 14
 
   live-go-parity:
     name: live Go parity (generated inputs)
@@ -375,14 +378,14 @@ jobs:
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
-      - name: Keep the record for every-test-ran
+      - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-live-go-parity
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 14
 
   # A pull request builds only the images that it can change. The main line builds all of them.
   # Building one compiles all of its dependencies again, and DuckDB alone takes half an hour.
@@ -465,14 +468,14 @@ jobs:
           BITMAGNET_FILESEARCH_IMAGE: bitmagnet-filesearch:ci
         run: |
           cargo test -p bitmagnet-parquet --test merge_memory -- --ignored --nocapture
-      - name: Keep the record for every-test-ran
+      - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-docker-filesearch
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 14
 
   docker-api:
     name: docker build and smoke (JSON API)
@@ -650,7 +653,11 @@ jobs:
       - drive-pg
       - stores-pg
       - search-service-pg
-      - every-test-ran
+      - test-long
+      - test-search-pg
+      - docker-filesearch
+      - lean
+      - crawler-network
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -1259,21 +1266,21 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
-          go test -tags integration -count=1 ./internal/queue ./internal/queue/server \
+          go test -tags integration -count=1 ./internal/database/postgres ./internal/queue ./internal/queue/server \
             ./internal/processor/batch/queue ./internal/dhtcrawler ./internal/metrics/...
           docs/dev/rust-rewrite/spec/campaigns.py drivers
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py verdict
-      - name: Keep the record for every-test-ran
+      - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-drive-pg
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 14
 
   stores-pg:
     name: live-PG stores (the search index followers and the Parquet store)
@@ -1368,14 +1375,14 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py verdict
-      - name: Keep the record for every-test-ran
+      - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-stores-pg
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 14
 
   search-service-pg:
     name: live-PG search service (Spock drives it, and Ephyra compares it with Go)
@@ -1424,6 +1431,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
+        id: record
         working-directory: ${{ github.workspace }}
         run: |
           npm install --global spock-cli@0.18.0
@@ -1438,7 +1446,9 @@ jobs:
           rm -f "$SPOCK_DRIVE_HAPPENED"
           docs/dev/rust-rewrite/spec/campaigns.py drivers
           cat "$SPOCK_DRIVE_HAPPENED"
+      # Also after a driver has failed, so that one run shows all that is wrong.
       - name: Send generated searches to the JSON API and to Go's server
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         env:
           CGO_ENABLED: "0"
@@ -1460,14 +1470,14 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py verdict
-      - name: Keep the record for every-test-ran
+      - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-search-service-pg
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 14
 
   test-pg:
     name: live-PG integration (db + queue + processor + DHT + GraphQL reads/mutations + Torznab)
@@ -1955,14 +1965,14 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py verdict
-      - name: Keep the record for every-test-ran
+      - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-test-pg
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 14
 
   # Proofs about the Rust code's rules, and the definitions that they are about beside that code. It
   # takes only what official Lean, built from nothing, says.
@@ -2021,17 +2031,15 @@ jobs:
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
-      - name: Keep the record for every-test-ran
+      - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-lean
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 14
 
-  # `cargo test` leaves out what needs a database, or minutes, and passes. Each of those tests has to
-  # have passed in one of the jobs here.
   crawler-network:
     name: whole crawlers on a made-up DHT
     runs-on: ubuntu-latest
@@ -2083,38 +2091,11 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py verdict
-      - name: Keep the record for every-test-ran
+      - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-crawler-network
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
-
-  every-test-ran:
-    name: every ignored test ran in a job
-    needs:
-      - test
-      - test-long
-      - test-search-pg
-      - search-service-pg
-      - crawler-network
-      - live-go-parity
-      - lean
-      - drive-pg
-      - stores-pg
-      - test-pg
-      - docker-filesearch
-    # A pull request that can't change the image skips that job, and the test in it.
-    if: ${{ !cancelled() && !failure() }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: ran-*
-          path: ${{ runner.temp }}/ran
-      - run: >-
-          ../docs/dev/rust-rewrite/spec/campaigns.py everywhere "$RUNNER_TEMP/ran"
-          ${{ needs.docker-filesearch.result == 'skipped' && 'merge_memory' || '' }}
+          retention-days: 14
