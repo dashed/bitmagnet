@@ -36,6 +36,7 @@ use async_trait::async_trait;
 use bitmagnet_blocking::{blocked, delete_and_block};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
+use bitmagnet_db::Reader;
 use bitmagnet_graphql::schema::{
     DeleteTagsRequest, PgQueueMutationsRuntime, PgTorrentDeleteMutationsRuntime,
     PgTorrentReprocessMutationsRuntime, PgTorrentTagMutationsRuntime, PurgeJobsRequest,
@@ -737,8 +738,9 @@ impl World {
 
     async fn look_at_the_filter(&mut self) -> Result<()> {
         let hash = self.info_hash()?;
-        let mut connection = self.pool.acquire().await?;
-        self.blocked = blocked(&mut connection, &[hash]).await?.contains(&hash);
+        let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+        let reader = Reader::until(&self.pool, soon);
+        self.blocked = blocked(reader, &[hash]).await?.contains(&hash);
         Ok(())
     }
 

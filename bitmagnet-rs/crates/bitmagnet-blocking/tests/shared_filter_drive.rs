@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use bitmagnet_blocking::{blocked, delete_and_block};
 use bitmagnet_bloom::{RandomDecrementStartSource, StableBloomFilter, StableBloomGeometry};
+use bitmagnet_db::Reader;
 use bitmagnet_model::InfoHash;
 use drive::{Database, Drive};
 use serde_json::{json, Value};
@@ -94,6 +95,8 @@ async fn main() -> Result<()> {
 struct SharedFilter {
     /// Holds every process in its `COMMIT`, and reads the state.
     admin: PgConnection,
+    /// Asks the filter.
+    asks: PgPool,
     /// Someone else who writes torrents.
     writer: PgConnection,
     written: Option<u8>,
@@ -121,6 +124,9 @@ impl SharedFilter {
         }
         Ok(Self {
             admin,
+            asks: PgPoolOptions::new()
+                .max_connections(1)
+                .connect_lazy_with(options.clone()),
             writer: options.connect().await?,
             written: None,
             refused: None,
@@ -300,7 +306,8 @@ impl Drive for SharedFilter {
     async fn state(&mut self) -> Result<Value> {
         let at = self.settled().await?;
         let all: Vec<InfoHash> = (0..TORRENTS).map(hash).collect();
-        let filter = blocked(&mut self.admin, &all).await?;
+        let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+        let filter = blocked(Reader::until(&self.asks, soon), &all).await?;
         // A row that is deleted, or written, names the transaction that did it. Such a transaction
         // holds a lock on its own number until it ends.
         let rows: Vec<(Vec<u8>, Option<String>)> = sqlx::query_as(

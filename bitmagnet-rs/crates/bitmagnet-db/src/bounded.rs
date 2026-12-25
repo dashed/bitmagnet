@@ -32,6 +32,18 @@ pub enum BoundedError {
     Database(#[from] sqlx::Error),
 }
 
+/// For whoever tells only PostgreSQL's errors apart.
+impl From<BoundedError> for sqlx::Error {
+    fn from(error: BoundedError) -> Self {
+        match error {
+            BoundedError::TimedOut | BoundedError::TooLong => {
+                Self::Io(std::io::ErrorKind::TimedOut.into())
+            }
+            BoundedError::Database(error) => error,
+        }
+    }
+}
+
 /// Why a commit gives out nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum CommitError {
@@ -49,7 +61,8 @@ pub enum CommitError {
 /// Dropping the future of a query does not end the query: PostgreSQL works on, and the pool waits
 /// for it before it gives the connection to anybody else. So PostgreSQL is told how much time is
 /// left, and a transaction that is dropped closes its connection. PostgreSQL notices that within a
-/// second or so, and rolls back.
+/// second or so, and rolls back. If the way between them is gone and it notices nothing, it waits for
+/// the next statement for as long as the transaction had in the beginning, and then rolls back.
 ///
 /// Every step uses the transaction up. After an error there is nothing left to commit, and no step
 /// but the commit gives out rows:
@@ -307,7 +320,13 @@ fn millis(limit: Duration) -> u128 {
 
 /// Settings that end with the transaction.
 fn settings(left: Duration, server_version: Option<u32>) -> String {
-    let mut sql = format!("SET LOCAL statement_timeout = {}", millis(left));
+    let limit = millis(left);
+    // The second one is for a client that PostgreSQL never hears of again. Without it the transaction
+    // would stay open, with its locks.
+    let mut sql = format!(
+        "SET LOCAL statement_timeout = {limit}; \
+         SET LOCAL idle_in_transaction_session_timeout = {limit}"
+    );
     if server_version.is_some_and(|version| version >= CHECKS_THE_CONNECTION) {
         sql.push_str(&format!(
             "; SET LOCAL client_connection_check_interval = {CONNECTION_CHECK_MILLIS}"

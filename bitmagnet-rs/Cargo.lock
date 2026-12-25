@@ -882,6 +882,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bitmagnet-bloom",
+ "bitmagnet-db",
  "bitmagnet-model",
  "ephyra",
  "futures",
@@ -1184,6 +1185,7 @@ dependencies = [
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-content-search",
+ "bitmagnet-db",
  "bitmagnet-fts",
  "bitmagnet-model",
  "bitmagnet-processor",

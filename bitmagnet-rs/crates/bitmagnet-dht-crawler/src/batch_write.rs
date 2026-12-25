@@ -28,18 +28,16 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_common::backoff::doubled;
 use bitmagnet_dht::Id20;
 use tokio::time::Instant;
 
+use crate::questions::Pauses;
 use crate::stage::Held;
 
 /// How often the same items are tried before they are to blame.
 const TRIES: u32 = 3;
 /// The pause before the second try, unless the stage says otherwise.
 pub(crate) const PAUSE: Duration = Duration::from_secs(1);
-/// So many times the first pause is the longest.
-const LONGEST_PAUSE: u64 = 30;
 
 type Source = Box<dyn Error + Send + Sync>;
 
@@ -220,8 +218,7 @@ impl Writes {
         let is_one = items <= 1;
         let mut maybe_saved = false;
         let mut failed = 0;
-        let first = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX);
-        let mut tries = 0;
+        let mut pauses = Pauses::new(pause);
         loop {
             let Err(error) = held.act(writer.write_batch(part)).await else {
                 return End::Saved;
@@ -258,14 +255,7 @@ impl Writes {
                 counts.busy += 1;
                 counts.not_saving_since.get_or_insert_with(Instant::now);
             }
-            tries += 1;
-            let longest = first.saturating_mul(LONGEST_PAUSE);
-            let pause = Duration::from_millis(doubled(first, tries, longest));
-            if !pause.is_zero() {
-                #[expect(clippy::disallowed_methods, reason = "the shared wait after a failure")]
-                let pause = tokio::time::sleep(pause);
-                Self::wait(held, maybe_saved, pause).await;
-            }
+            Self::wait(held, maybe_saved, pauses.wait()).await;
         }
     }
 

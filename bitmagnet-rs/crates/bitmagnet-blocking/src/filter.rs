@@ -15,8 +15,11 @@ use bitmagnet_bloom::{
     Addition, PartLayout, PartialStableBloomFilter, RandomDecrementStartSource,
     StableBloomCodecError, StableBloomFilter, StableBloomGeometry,
 };
+use bitmagnet_db::Reader;
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
+use sqlx::postgres::{PgArguments, PgRow};
+use sqlx::query::Query;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use thiserror::Error;
 
@@ -156,12 +159,12 @@ fn is_locked(error: &sqlx::Error) -> bool {
         .is_some_and(|code| code == LOCK_NOT_AVAILABLE)
 }
 
-/// Which of these hashes are blocked, now.
+/// Which of these hashes are blocked, now. The reader says how long that may take.
 ///
 /// The filter can take a hash for blocked that is not, though seldom. It also ages:
 /// a hash can be forgotten after very many others.
 pub async fn blocked(
-    connection: &mut PgConnection,
+    reader: Reader<'_>,
     info_hashes: &[InfoHash],
 ) -> Result<BTreeSet<InfoHash>, BlockError> {
     if info_hashes.is_empty() {
@@ -169,7 +172,11 @@ pub async fn blocked(
     }
     let layout = PartLayout::new(geometry(), SMALL_PART_BYTES);
     let parts = layout.parts_to_test(info_hashes.iter().map(InfoHash::as_slice));
-    let Stored::Object(_, parts) = read(connection, SMALL_PART_BYTES, &parts).await? else {
+    let rows = reader.fetch_all(parts_of_filter(SMALL_PART_BYTES, &parts));
+    let rows = rows
+        .await
+        .map_err(|error| BlockError::filter("read")(error.into()))?;
+    let Stored::Object(_, parts) = Stored::from_rows(&rows)? else {
         return Ok(BTreeSet::new());
     };
     let filter =
@@ -249,7 +256,11 @@ async fn write(
     let pages = layout.parts_to_add(&additions);
     // Not in the statement that waits for the lock. That one sees the filter as it
     // was before the wait.
-    let (oid, mut filter) = match read(&mut *connection, PAGE_BYTES, &pages).await? {
+    let rows = parts_of_filter(PAGE_BYTES, &pages)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(BlockError::filter("read"))?;
+    let (oid, mut filter) = match Stored::from_rows(&rows)? {
         Stored::Object(oid, parts) => (
             oid,
             PartialStableBloomFilter::from_parts(layout, parts).map_err(BlockError::Damaged)?,
@@ -288,26 +299,29 @@ enum Stored {
     Object(Oid, BTreeMap<usize, Vec<u8>>),
 }
 
-/// Reads these parts of the filter. All of them are as they were at one time.
-async fn read(
-    connection: &mut PgConnection,
+/// Asks for these parts of the filter. All of them are as they were at one time.
+fn parts_of_filter(
     part_bytes: usize,
     parts: &BTreeSet<usize>,
-) -> Result<Stored, BlockError> {
+) -> Query<'static, Postgres, PgArguments> {
     let numbers: Vec<i64> = parts.iter().map(|&part| number(part)).collect();
-    let rows = sqlx::query(READ_SQL)
+    sqlx::query(READ_SQL)
         .bind(KEY)
         .bind(i32::try_from(part_bytes).expect("a part is short"))
         .bind(numbers)
-        .fetch_all(connection)
-        .await
-        .map_err(BlockError::filter("read"))?;
-    let decode = || -> Result<Stored, sqlx::Error> {
+}
+
+impl Stored {
+    fn from_rows(rows: &[PgRow]) -> Result<Self, BlockError> {
+        Self::decode(rows).map_err(BlockError::filter("read"))
+    }
+
+    fn decode(rows: &[PgRow]) -> Result<Self, sqlx::Error> {
         let mut read = BTreeMap::new();
         let mut object = None;
-        for row in &rows {
+        for row in rows {
             let Some(oid) = row.try_get::<Option<Oid>, _>("oid")? else {
-                return Ok(Stored::NoObject { has_row: true });
+                return Ok(Self::NoObject { has_row: true });
             };
             object = Some(oid);
             let part =
@@ -315,11 +329,10 @@ async fn read(
             read.insert(part, row.try_get("bytes")?);
         }
         Ok(match object {
-            Some(oid) => Stored::Object(oid, read),
-            None => Stored::NoObject { has_row: false },
+            Some(oid) => Self::Object(oid, read),
+            None => Self::NoObject { has_row: false },
         })
-    };
-    decode().map_err(BlockError::filter("read"))
+    }
 }
 
 /// Makes an empty object, and the row that names it.
