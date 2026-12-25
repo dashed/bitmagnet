@@ -305,18 +305,18 @@ peer, or that it is over. `lookupOf` in `Proof/Lookup.lean` is the loop around t
 the theorems, and so is the number of peers for which there is time. So they hold for any number of peers, whatever each
 of them does and however long it takes.
 
-| Promise                                                                                                                | Theorems                                                 |
-| ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| 1. For any facts, nothing panics or overflows, and the hash ends as the specification says.                            | `every_metadata_ends_as_it_should`                       |
-| 2. A torrent is saved if and only if it can be saved and we want it.                                                   | `saved_iff`                                              |
-| 3. A hash is blocked only because we don't want its torrent, whatever the reason is and wherever it comes from.        | `blocked_iff`                                            |
-| 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes.  | `a_blocked_hash_breaks_one_of_the_three_rules`           |
-| 5. Another peer is asked only if we have no metadata with this hash.                                                   | `asks_another_iff`                                       |
-| 6. Every lookup ends, without a panic, and goes the one way that the specification allows.                             | `every_lookup_goes_as_it_should`, `a_lookup_has_one_way` |
-| 7. The peers are asked in their order, none of them twice, and none once the time is up.                               | `no_peer_is_asked_twice`                                 |
-| 8. If nobody had the metadata, all were asked for whom there was time. It is said if there was no room for an answer.  | `without_metadata_all_have_been_asked`                   |
-| 9. A torrent that keeps the rules is saved if a peer has it for which there is time, wherever it is among the others.  | `what_one_peer_has_is_saved`                             |
-| 10. A lookup blocks a hash only if a peer has sent its metadata, and only for that.                                    | `a_lookup_blocks_only_for_the_metadata`                  |
+| Promise                                                                                                               | Theorems                                                 |
+| --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| 1. For any facts, nothing panics or overflows, and the hash ends as the specification says.                           | `every_metadata_ends_as_it_should`                       |
+| 2. A torrent is saved if and only if it can be saved and we want it.                                                  | `saved_iff`                                              |
+| 3. A hash is blocked only because we don't want its torrent, whatever the reason is and wherever it comes from.       | `blocked_iff`                                            |
+| 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes. | `a_blocked_hash_breaks_one_of_the_three_rules`           |
+| 5. Another peer is asked only if we have no metadata with this hash.                                                  | `asks_another_iff`                                       |
+| 6. Every lookup ends, without a panic, and goes the one way that the specification allows.                            | `every_lookup_goes_as_it_should`, `a_lookup_has_one_way` |
+| 7. The peers are asked in their order, none of them twice, and none once the time is up.                              | `no_peer_is_asked_twice`                                 |
+| 8. If nobody had the metadata, all were asked for whom there was time. It is said if there was no room for an answer. | `without_metadata_all_have_been_asked`                   |
+| 9. A torrent that keeps the rules is saved if a peer has it for which there is time, wherever it is among the others. | `what_one_peer_has_is_saved`                             |
+| 10. A lookup blocks a hash only if a peer has sent its metadata, and only for that.                                   | `a_lookup_blocks_only_for_the_metadata`                  |
 
 2 and 9 are there so that code that refuses everything, or gives up early, would not pass. `Spec.lean` also shows that
 the specification itself gives each torrent exactly one end, and that some torrent of each version is saved.
