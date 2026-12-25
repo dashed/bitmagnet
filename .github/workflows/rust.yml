@@ -322,6 +322,9 @@ jobs:
       - name: Search for a text without a word
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-search-query --test without_words_pg -- --ignored
+      - name: Search for the same words again and again
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: cargo test -p bitmagnet-search-query --test plans_pg -- --ignored
       - name: Fill the indexes from that database
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
