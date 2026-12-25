@@ -832,20 +832,21 @@ needs = ["[#57](https://github.com/dashed/bitmagnet/issues/57)"]
 [[guarantee]]
 id = "index-follows"
 part = "Search and storage"
-promise = "A search index has every change up to its watermark, also after a power cut, and catches up with a backlog of any size"
+promise = "A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size"
 owner = ["bitmagnet-rs/crates/bitmagnet-search/src/writer.rs"]
 spec = ["docs/dev/rust-rewrite/spec/index_follow.spock", "docs/dev/rust-rewrite/spec/index_follow/IndexFollow.tla"]
 programs = ["bitmagnet-search"]
-levels = [1, 2, 3]
+levels = [1]
+state = "It does **not** hold today. `merge-base` prunes old deletions and does not look at how far an index is, so one that has not read them keeps those torrents and moves its watermark on (`known_limit_pruned_before_it_is_read`). As long as nothing is pruned too early, the evidence below establishes levels 2 and 3. No other model prunes, and no driver or generated history does."
 evidence = ["model index_follow::*", "chart index_follow/*", "driver index_follow::*", "generated index_follow_*", "test follow_pg::*"]
-bounds = "No commit is later than the lag of 30 seconds (`known_limit_a_late_commit`)."
-missing = "A design without that assumption, and a proof of the windows for every page size."
+bounds = "`merge-base` keeps the deletions of the last day before the cut of its base, unless `--prune-margin-secs` says otherwise. So only an index that is further behind loses any, such as one that was stopped for long or comes from an old copy. No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`)."
+missing = "A follower that notices that such deletions are gone, and refuses to go on. A design without the assumption about late commits, and a proof of the windows for every page size."
 change = "The next window and page are chosen by a function without a database."
 technique = "Aeneas on that function: windows leave no gap, and pages with equal times skip nothing."
-accept = "Theorems about the real function, and the known limit gone or decided."
+accept = "`known_limit_pruned_before_it_is_read` is gone from campaigns.txt, theorems about the real function, and the limit of late commits gone or decided."
 priority = "P2"
 target = 5
-needs = ["[#56](https://github.com/dashed/bitmagnet/issues/56)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
+needs = ["[#213](https://github.com/dashed/bitmagnet/issues/213)", "[#56](https://github.com/dashed/bitmagnet/issues/56)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
 
 [[guarantee]]
 id = "follower-wait"
