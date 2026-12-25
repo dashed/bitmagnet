@@ -460,7 +460,7 @@ SAY_NOTHING = {
     "model a::known_limit_b": "invariant State::rule",
     "model a::b": "ok in only 63 states",
     "driver a::known_limit_b": "diverges at State::step in field",
-    "driver a::b": "refused_enabled before its first step",
+    "driver a::b": "refused_enabled",
     "driver a::c": "diverges at State::init in field",
     "driver a::d": "ok in 0 runs",
     "driver a::e": "ok in 30 runs, 0 of 7 actions",

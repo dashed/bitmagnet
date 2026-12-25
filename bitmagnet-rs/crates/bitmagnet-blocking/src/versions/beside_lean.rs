@@ -36,7 +36,7 @@ use serde_json::{json, Value};
 use session::{hash, run, Answers, Database, Session, TABLES};
 use sqlx::{AssertSqlSafe, PgPool};
 
-use super::{input_versions, UnchangedTorrents};
+use super::{input_versions, BoundedError, Films, UnchangedTorrents, Written};
 
 /// How a history went, as both agree.
 #[derive(Debug)]
@@ -374,15 +374,18 @@ fn a_freeze_is_no_change_and_every_update_is() {
             .expect("connect");
         let answer = async |what: &str| {
             let none = BTreeMap::new();
-            let held = UnchangedTorrents::begin(&pool, &read, &none).await;
-            let held = held.expect(what);
-            let saves = held.to_save().len();
-            held.transaction.rollback().await.expect(what);
-            let held = UnchangedTorrents::begin(&pool, &none, &read).await;
-            let held = held.expect(what);
-            let deletes = held.deletes.len();
-            held.transaction.rollback().await.expect(what);
-            (saves, deletes)
+            let mut unchanged = [0, 0];
+            for (save, delete) in [(&read, &none), (&none, &read)] {
+                let held = UnchangedTorrents::begin(&pool, save, delete).await;
+                let look = held.expect(what).0.step(Films, async |_, held: Written| {
+                    unchanged[0] += held.saved.len();
+                    unchanged[1] += held.deleted.len();
+                    // It is taken back.
+                    Err::<(), _>(BoundedError::TimedOut)
+                });
+                look.await.expect_err(what);
+            }
+            (unchanged[0], unchanged[1])
         };
         assert_eq!(answer("before").await, (1, 1));
         for vacuum in ["VACUUM (FREEZE)", "VACUUM (FULL, FREEZE)"] {

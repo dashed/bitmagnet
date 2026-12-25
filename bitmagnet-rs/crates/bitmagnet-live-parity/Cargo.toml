@@ -40,7 +40,9 @@ prometheus = { workspace = true }
 # tests/feed_parity compares the feed with Go's.
 bitmagnet-torznab = { path = "../bitmagnet-torznab" }
 sqlx = { workspace = true }
-tokio = { workspace = true }
+# tests/crawler_limits.rs lets the crawler wait on a paused clock.
+bitmagnet-dht = { path = "../bitmagnet-dht" }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

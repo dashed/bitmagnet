@@ -63,6 +63,8 @@ enum Move {
     Answer(usize, How),
     TakeANode,
     PassTime,
+    /// More than all peers of a hash have together.
+    PassMinutes,
     /// The number says which of the `TRIGGERS`.
     Stop(usize),
     Cut,
@@ -89,6 +91,7 @@ fn history(g: &mut Source) -> History {
         (16, BoxGen::new(answer)),
         (2, BoxGen::new(gens::constant(Move::TakeANode))),
         (3, BoxGen::new(gens::constant(Move::PassTime))),
+        (1, BoxGen::new(gens::constant(Move::PassMinutes))),
     ]));
     let mut history = History {
         has_room_for_two: g.bool(),
@@ -323,6 +326,10 @@ impl Run {
             }
             Move::PassTime => {
                 self.take("time_passes", &json!([]))?;
+            }
+            Move::PassMinutes => {
+                let took = self.take("five_minutes_pass", &json!([]))?;
+                self.note(took, "peers that take too long");
             }
             Move::Stop(trigger) => {
                 let questions = self.questions();
