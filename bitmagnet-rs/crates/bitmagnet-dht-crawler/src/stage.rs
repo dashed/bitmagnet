@@ -47,7 +47,6 @@ use bitmagnet_dht::{
     DhtGetPeersReceiver, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeReceiver,
 };
 use bitmagnet_stage_ledger::{Ended as HowItEnded, HandedOn, Next};
-use futures::FutureExt as _;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
@@ -282,8 +281,9 @@ where
     T: Takes<Q::Item, Input = S::Input>,
 {
     let stage = Arc::new(stage);
-    // The tasks are still waited for after it, so it is asked again then.
-    let mut time_is_up = pin!(time_is_up.fuse());
+    let mut time_is_up = pin!(time_is_up);
+    // It comes once, and the tasks are still waited for after it.
+    let mut has_time = true;
     let mut intake = Intake::new(queue, takes.within(), books);
     let mut tasks = JoinSet::new();
     let mut first_panic = None;
@@ -302,7 +302,10 @@ where
                 let batch_is_due = sleep_until(intake.due);
                 tokio::select! {
                     biased;
-                    () = &mut time_is_up => books.time_is_up(),
+                    () = &mut time_is_up, if has_time => {
+                        has_time = false;
+                        books.time_is_up();
+                    }
                     Some(ended) = tasks.join_next(), if wait.is_for_a_task() => {
                         let panic = ended.err().filter(JoinError::is_panic);
                         books.task_ended(panic.is_some());
