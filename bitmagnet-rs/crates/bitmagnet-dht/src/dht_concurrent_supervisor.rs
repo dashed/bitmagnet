@@ -1,22 +1,27 @@
+use std::any::Any;
 use std::fmt::Display;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bitmagnet_common::seldom::Seldom;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 
-use crate::failed_receive::wait_after;
 use crate::{
     send_dht_reply, DatagramReceiver, DatagramSender, DhtDispatchOutcome, DhtDispatcher,
     DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtInboundStats, DhtReply, DhtResponderTable,
     DhtSendError, KTable, ReceiveDispatchError, ReceiveDispatchOutcome, ReceiveDispatcher,
     TransactionIdIssuer, TransactionRegistry,
 };
+
+mod step;
+
+use step::{take, Ending, Event, Memory, Next, Taken};
 
 /// A synchronous receive-order admission boundary for inbound DHT queries.
 ///
@@ -108,18 +113,17 @@ impl Replies {
     }
 }
 
-/// What the loop does after a failed receive.
+/// When the loop may ask for the next datagram.
 #[derive(Default)]
-struct FailedReceives {
-    in_a_row: u32,
+struct Receives {
     /// A moment and not a length: the loop asks again whenever something else has happened.
     next_try: Option<Instant>,
     warnings: Seldom,
 }
 
-impl FailedReceives {
+impl Receives {
     /// The next datagram, once it is time to ask for one. Dropping this loses nothing.
-    async fn outlast<R, I>(
+    async fn next<R, I>(
         &self,
         receiver: &mut ReceiveDispatcher<R, I>,
     ) -> Result<ReceiveDispatchOutcome, ReceiveDispatchError<R::Error>>
@@ -133,34 +137,48 @@ impl FailedReceives {
         receiver.receive_one().await
     }
 
-    fn forget(&mut self) {
-        self.in_a_row = 0;
-        self.next_try = None;
-    }
-
-    /// Gives the error back if the socket is gone.
-    fn count<E: Display>(&mut self, error: E) -> Result<(), E> {
-        self.in_a_row = self.in_a_row.saturating_add(1);
-        let Some(wait) = wait_after(self.in_a_row) else {
-            return Err(error);
-        };
+    fn pause<E: Display>(&mut self, wait: Duration, error: &E) {
         self.next_try = Some(Instant::now() + wait);
         if let Some(failures) = self.warnings.count() {
             tracing::warn!(%error, failures, "could not receive a datagram; trying again");
         }
-        Ok(())
+    }
+}
+
+/// A bug in this program. No packet is one.
+enum Fault {
+    Panicked(Box<dyn Any + Send>),
+    /// Nobody but the loop cancels its tasks, and it does so only when it has ended.
+    Cancelled,
+    /// The task that sends the refusals runs for as long as the loop.
+    NoMoreRefusals,
+}
+
+impl Fault {
+    fn of(error: JoinError) -> Self {
+        error
+            .try_into_panic()
+            .map_or(Self::Cancelled, Self::Panicked)
+    }
+
+    /// What `call` gives back, or its panic.
+    fn catch<T>(call: impl FnOnce() -> T) -> Result<T, Self> {
+        catch_unwind(AssertUnwindSafe(call)).map_err(Self::Panicked)
+    }
+
+    /// With the payload of the task that has panicked.
+    fn pass_on(self) -> ! {
+        match self {
+            Self::Panicked(payload) => resume_unwind(payload),
+            Self::Cancelled => panic!("a task of the DHT loop was cancelled by somebody else"),
+            Self::NoMoreRefusals => panic!("the task that refuses queries has ended by itself"),
+        }
     }
 }
 
 struct RejectionWork {
     refusal: DhtReply,
     _outstanding: OwnedSemaphorePermit,
-}
-
-enum QueueRejectionOutcome {
-    Queued,
-    Full,
-    WorkerClosed,
 }
 
 /// A continuous receive supervisor with bounded concurrent query handlers.
@@ -237,15 +255,6 @@ where
     }
 }
 
-/// The rejection worker runs for as long as the supervisor. So its end is always an error here.
-fn pass_on_the_end_of_the_rejection_worker(joined: Result<(), JoinError>) -> ! {
-    match joined {
-        Err(error) if error.is_panic() => resume_unwind(error.into_panic()),
-        Err(_) => panic!("DHT rejection worker was cancelled outside supervisor cleanup"),
-        Ok(()) => panic!("DHT rejection worker exited while its queue sender remained live"),
-    }
-}
-
 impl<R, S, I, T> DhtConcurrentSupervisor<R, S, I, T>
 where
     R: DatagramReceiver,
@@ -271,180 +280,128 @@ where
     where
         F: Future<Output = ()>,
     {
+        let mut rejection_workers = JoinSet::new();
+        let ending = self
+            .run_until_it_ends(shutdown, &mut rejection_workers)
+            .await;
+        self.abort_and_drain_all(&mut rejection_workers).await;
+        match ending {
+            Ending::Stopped => DhtConcurrentSupervisorExit::Shutdown,
+            Ending::SocketGone(error) => DhtConcurrentSupervisorExit::Failed(error),
+            Ending::Fault(fault) => fault.pass_on(),
+        }
+    }
+
+    /// The loop. What ends it is for [`Memory::after`] to say. Its tasks still run then.
+    async fn run_until_it_ends<F>(
+        &mut self,
+        shutdown: F,
+        rejection_workers: &mut JoinSet<()>,
+    ) -> Ending<ReceiveDispatchError<R::Error>, Fault>
+    where
+        F: Future<Output = ()>,
+    {
         tokio::pin!(shutdown);
 
-        let mut rejection_workers = JoinSet::new();
         let capacity = self.max_outstanding_rejections.get();
         let (tx, rx) = mpsc::channel(capacity);
         let rejection_lane = (tx, Arc::new(Semaphore::new(capacity)));
-        let sender = match catch_unwind(AssertUnwindSafe(|| self.sender.clone())) {
+        let sender = match Fault::catch(|| self.sender.clone()) {
             Ok(sender) => sender,
-            Err(payload) => {
-                self.abort_and_drain_all(&mut rejection_workers).await;
-                resume_unwind(payload);
-            }
+            Err(fault) => return Ending::Fault(fault),
         };
         rejection_workers.spawn(rejection_worker(sender, rx, Arc::clone(&self.replies)));
-        let mut failed_receives = FailedReceives::default();
+        let mut memory = Memory::default();
+        let mut receives = Receives::default();
 
         loop {
-            enum Next<R, H, W> {
-                Shutdown,
-                HandlerJoined(H),
-                RejectionJoined(W),
-                Received(R),
-            }
-
-            let next = tokio::select! {
+            let event = tokio::select! {
                 biased;
-                () = &mut shutdown => Next::Shutdown,
-                joined = self.handlers.join_next(), if !self.handlers.is_empty() => {
-                    Next::HandlerJoined(joined.expect("guarded handler join remains present"))
+                () = &mut shutdown => Event::Stop,
+                Some(joined) = self.handlers.join_next() => match joined {
+                    Ok(()) => Event::Answered,
+                    Err(error) => Event::Fault(Fault::of(error)),
+                },
+                Some(joined) = rejection_workers.join_next() => {
+                    Event::Fault(joined.map_or_else(Fault::of, |()| Fault::NoMoreRefusals))
                 }
-                joined = rejection_workers.join_next(), if !rejection_workers.is_empty() => {
-                    Next::RejectionJoined(joined.expect("guarded rejection worker remains present"))
-                }
-                received = failed_receives.outlast(&mut self.receiver) => Next::Received(received),
+                received = receives.next(&mut self.receiver) => match received {
+                    Ok(outcome) => match self.handle(outcome, &rejection_lane) {
+                        Ok(()) => Event::Received,
+                        Err(fault) => Event::Fault(fault),
+                    },
+                    Err(error) => {
+                        self.inbound_stats.record_receive_failed();
+                        Event::ReceiveFailed(error)
+                    }
+                },
             };
-
-            if matches!(next, Next::Received(Ok(_))) {
-                failed_receives.forget();
-            }
-            match next {
-                Next::Shutdown => {
-                    self.abort_and_drain_all(&mut rejection_workers).await;
-                    return DhtConcurrentSupervisorExit::Shutdown;
-                }
-                Next::HandlerJoined(Ok(())) => {}
-                Next::HandlerJoined(Err(error)) if error.is_panic() => {
-                    let payload = error.into_panic();
-                    self.abort_and_drain_all(&mut rejection_workers).await;
-                    resume_unwind(payload);
-                }
-                Next::HandlerJoined(Err(error)) => {
-                    debug_assert!(error.is_cancelled());
-                    self.abort_and_drain_all(&mut rejection_workers).await;
-                    panic!("DHT concurrent handler was cancelled outside supervisor cleanup");
-                }
-                Next::RejectionJoined(joined) => {
-                    self.abort_and_drain_all(&mut rejection_workers).await;
-                    pass_on_the_end_of_the_rejection_worker(joined);
-                }
-                Next::Received(Err(error)) => {
-                    self.inbound_stats.record_receive_failed();
-                    if let Err(error) = failed_receives.count(error) {
-                        self.abort_and_drain_all(&mut rejection_workers).await;
-                        return DhtConcurrentSupervisorExit::Failed(error);
-                    }
-                }
-                Next::Received(Ok(ReceiveDispatchOutcome::Query { source, message })) => {
-                    let permit = match Arc::clone(&self.handler_permits).try_acquire_owned() {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            self.inbound_stats.record_denied_handler_capacity();
-                            let outcome = queue_rejection(
-                                &rejection_lane,
-                                source,
-                                message.transaction_id.clone(),
-                                &self.inbound_stats,
-                            );
-                            if matches!(outcome, QueueRejectionOutcome::WorkerClosed) {
-                                let joined = rejection_workers
-                                    .join_next()
-                                    .await
-                                    .expect("closed rejection queue retains its worker result");
-                                self.abort_and_drain_all(&mut rejection_workers).await;
-                                pass_on_the_end_of_the_rejection_worker(joined);
-                            }
-                            continue;
-                        }
-                    };
-
-                    let admission =
-                        match catch_unwind(AssertUnwindSafe(|| self.policy.admit(source))) {
-                            Ok(admission) => admission,
-                            Err(payload) => {
-                                drop(permit);
-                                self.abort_and_drain_all(&mut rejection_workers).await;
-                                resume_unwind(payload);
-                            }
-                        };
-                    if let Err(denial) = admission {
-                        drop(permit);
-                        match denial {
-                            DhtInboundRateLimitDenial::PerIp => {
-                                self.inbound_stats.record_denied_per_ip();
-                            }
-                            DhtInboundRateLimitDenial::Global => {
-                                self.inbound_stats.record_denied_global();
-                            }
-                        }
-                        let outcome = queue_rejection(
-                            &rejection_lane,
-                            source,
-                            message.transaction_id.clone(),
-                            &self.inbound_stats,
-                        );
-                        if matches!(outcome, QueueRejectionOutcome::WorkerClosed) {
-                            let joined = rejection_workers
-                                .join_next()
-                                .await
-                                .expect("closed rejection queue retains its worker result");
-                            self.abort_and_drain_all(&mut rejection_workers).await;
-                            pass_on_the_end_of_the_rejection_worker(joined);
-                        }
-                        continue;
-                    }
-                    self.inbound_stats.record_admitted();
-
-                    let dispatcher = Arc::clone(&self.dispatcher);
-                    let mut sender = match catch_unwind(AssertUnwindSafe(|| self.sender.clone())) {
-                        Ok(sender) => sender,
-                        Err(payload) => {
-                            drop(permit);
-                            self.abort_and_drain_all(&mut rejection_workers).await;
-                            resume_unwind(payload);
-                        }
-                    };
-                    let replies = Arc::clone(&self.replies);
-                    self.handlers.spawn(async move {
-                        let _permit = permit;
-                        let prepared = dispatcher.dispatch(source, &message);
-                        replies.answer(&mut sender, &prepared).await;
-                    });
-                }
-                Next::Received(Ok(_)) => {}
+            match memory.after(event) {
+                Next::GoOn => {}
+                Next::Pause(wait, error) => receives.pause(wait, &error),
+                Next::End(ending) => return ending,
             }
         }
     }
+
+    /// Answers or refuses a query. For everything else the receiver has done all that there is to do.
+    fn handle(
+        &mut self,
+        outcome: ReceiveDispatchOutcome,
+        rejection_lane: &(mpsc::Sender<RejectionWork>, Arc<Semaphore>),
+    ) -> Result<(), Fault> {
+        let ReceiveDispatchOutcome::Query { source, message } = outcome else {
+            return Ok(());
+        };
+        let place = Arc::clone(&self.handler_permits).try_acquire_owned().ok();
+        let denial = match Fault::catch(|| take(place, || self.policy.admit(source)))? {
+            Taken::Answer(place) => {
+                self.inbound_stats.record_admitted();
+                let mut sender = Fault::catch(|| self.sender.clone())?;
+                let dispatcher = Arc::clone(&self.dispatcher);
+                let replies = Arc::clone(&self.replies);
+                self.handlers.spawn(async move {
+                    let _place = place;
+                    let prepared = dispatcher.dispatch(source, &message);
+                    replies.answer(&mut sender, &prepared).await;
+                });
+                return Ok(());
+            }
+            Taken::Refuse(denial) => denial,
+        };
+        match denial {
+            None => self.inbound_stats.record_denied_handler_capacity(),
+            Some(DhtInboundRateLimitDenial::PerIp) => self.inbound_stats.record_denied_per_ip(),
+            Some(DhtInboundRateLimitDenial::Global) => self.inbound_stats.record_denied_global(),
+        }
+        queue_rejection(
+            rejection_lane,
+            source,
+            message.transaction_id,
+            &self.inbound_stats,
+        );
+        Ok(())
+    }
 }
 
+/// If the task that sends the refusals is gone, nothing is queued. The loop hears of that from the task.
 fn queue_rejection(
     rejection_lane: &(mpsc::Sender<RejectionWork>, Arc<Semaphore>),
     source: SocketAddr,
     transaction_id: crate::ByteString,
     stats: &DhtInboundStats,
-) -> QueueRejectionOutcome {
-    let outstanding = match Arc::clone(&rejection_lane.1).try_acquire_owned() {
-        Ok(outstanding) => outstanding,
-        Err(_) => {
-            stats.record_rejection_queue_full_dropped();
-            return QueueRejectionOutcome::Full;
-        }
+) {
+    let Ok(outstanding) = Arc::clone(&rejection_lane.1).try_acquire_owned() else {
+        stats.record_rejection_queue_full_dropped();
+        return;
     };
     match rejection_lane.0.try_send(RejectionWork {
         refusal: DhtReply::too_many_requests(source, transaction_id),
         _outstanding: outstanding,
     }) {
-        Ok(()) => {
-            stats.record_rejection_queued();
-            QueueRejectionOutcome::Queued
-        }
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            stats.record_rejection_queue_full_dropped();
-            QueueRejectionOutcome::Full
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => QueueRejectionOutcome::WorkerClosed,
+        Ok(()) => stats.record_rejection_queued(),
+        Err(mpsc::error::TrySendError::Full(_)) => stats.record_rejection_queue_full_dropped(),
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
     }
 }
 
