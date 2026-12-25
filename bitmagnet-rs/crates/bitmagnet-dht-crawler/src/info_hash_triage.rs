@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use bitmagnet_dht::queue::{self, QueueInput};
 use bitmagnet_dht::{
     DhtGetPeersInput, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeInput, Id20,
 };
@@ -14,8 +15,8 @@ use bitmagnet_stage_ledger::HandedOn;
 
 use crate::persist_torrent::keeps_file_list;
 use crate::stage::{
-    self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
-    Ended, Held, Rest, Stage,
+    self, as_usize, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed,
+    Held, Rest, Stage,
 };
 use crate::time_left::TimeLeft;
 
@@ -299,8 +300,8 @@ pub struct DhtInfoHashTriageWorker {
 
 /// What it does with a batch.
 struct Triage {
-    get_peers: DhtGetPeersInput,
-    scrape: DhtScrapeInput,
+    get_peers: QueueInput<queue::GetPeers, DhtInfoHashTriageRequest, queue::Triage>,
+    scrape: QueueInput<queue::Scrape, DhtInfoHashTriageRequest, queue::Triage>,
     filter: Arc<dyn DhtInfoHashBlockFilter>,
     lookup: Arc<dyn DhtTorrentTriageLookup>,
     clock: Arc<dyn DhtInfoHashTriageClock>,
@@ -355,8 +356,8 @@ impl DhtInfoHashTriageWorker {
             Self {
                 input,
                 triage: Triage {
-                    get_peers,
-                    scrape,
+                    get_peers: get_peers.sent_by(),
+                    scrape: scrape.sent_by(),
                     filter,
                     lookup,
                     clock,
@@ -412,6 +413,7 @@ impl DhtInfoHashTriageWorker {
 }
 
 impl Stage for Triage {
+    type At = queue::Triage;
     type Input = Batch<DhtInfoHashTriageRequest>;
     type Found = (Route, DhtInfoHashTriageRequest);
     type Reason = Why;
@@ -483,18 +485,18 @@ impl Stage for Triage {
     }
 
     /// The one place where a hash takes its route, and is counted.
-    async fn hand_on(&self, (route, request): Self::Found) -> HandedOn {
+    async fn hand_on(&self, (route, request): Self::Found) -> Handed<Self::At> {
         if let Some(before) = &self.before_hand_on {
             before(route, &request);
         }
-        let how = match route {
-            Route::New => handed_on(self.get_peers.send(request).await),
-            Route::Scraped => handed_on(self.scrape.send(request).await),
+        let handed = match route {
+            Route::New => Handed::to(&self.get_peers, request).await,
+            Route::Scraped => Handed::to(&self.scrape, request).await,
         };
-        if how == HandedOn::Taken {
+        if handed.how() == HandedOn::Taken {
             self.counts.of(route).one();
         }
-        how
+        handed
     }
 }
 

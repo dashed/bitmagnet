@@ -39,9 +39,10 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::batch_write::DhtBatchWriteError;
 use crate::get_peers::DhtGetPeersWorkerCore;
-use crate::persist_source_route::dht_persist_source_channel_with_capacity;
-use crate::persist_torrent_route::dht_persist_torrent_channel_with_capacity;
 use crate::request_meta_info::{DhtRequestMetaInfoWorkerConfig, TIME_FOR_ONE_HASH};
+use crate::routes::{
+    dht_persist_source_channel_with_capacity, dht_persist_torrent_channel_with_capacity,
+};
 use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
     dht_request_meta_info_channel_with_capacity, DhtGetPeersWorkerStatsHandle,

@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bitmagnet_dht::queue::{self, QueueInput};
 use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
-use bitmagnet_stage_ledger::HandedOn;
 
 use crate::batch_write::{Answer, DhtBatchWriteError, Writes};
 use crate::chunks::chunks;
@@ -20,11 +20,11 @@ use crate::persist_torrent::{
     DhtResolvedExistingV2, DhtTorrentPersistPlan, DhtTorrentPlanConfig, DhtTorrentPlanDiagnostic,
     DhtTorrentPlanner, DhtTorrentTransactionPlan,
 };
-use crate::persist_torrent_route::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
+use crate::routes::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::save_filter::DhtSaveFilter;
 use crate::stage::{
-    self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
-    Ended, Held, Rest, Stage,
+    self, as_usize, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed,
+    Held, Rest, Stage,
 };
 use crate::time_left::TimeLeft;
 
@@ -294,7 +294,7 @@ impl DhtPersistTorrentWorker {
         let stats = DhtPersistTorrentWorkerStatsHandle::default();
         stats.items.begin(NonZeroUsize::MIN, config.batch_limit);
         let stage = SaveTorrentStage {
-            scrape,
+            scrape: scrape.sent_by(),
             blocked,
             lookup,
             lookup_chunk_limit: config.lookup_chunk_limit,
@@ -335,7 +335,7 @@ impl DhtPersistTorrentWorker {
 }
 
 struct SaveTorrentStage {
-    scrape: DhtScrapeInput,
+    scrape: QueueInput<queue::Scrape, DhtInfoHashTriageRequest, queue::PersistTorrent>,
     blocked: DhtSaveFilter,
     lookup: Arc<dyn DhtTorrentV2Lookup>,
     lookup_chunk_limit: NonZeroUsize,
@@ -346,6 +346,7 @@ struct SaveTorrentStage {
 }
 
 impl Stage for SaveTorrentStage {
+    type At = queue::PersistTorrent;
     type Input = Batch<DhtPersistTorrentRequest>;
     type Found = DhtInfoHashTriageRequest;
     type Reason = Why;
@@ -371,8 +372,8 @@ impl Stage for SaveTorrentStage {
         rest
     }
 
-    async fn hand_on(&self, found: Self::Found) -> HandedOn {
-        handed_on(self.scrape.send(found).await)
+    async fn hand_on(&self, found: Self::Found) -> Handed<Self::At> {
+        Handed::to(&self.scrape, found).await
     }
 }
 
@@ -449,7 +450,7 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio::task::yield_now;
 
-    use crate::persist_torrent_route::dht_persist_torrent_channel;
+    use crate::routes::dht_persist_torrent_channel;
     use crate::save_filter::tests::blocked;
 
     use super::*;

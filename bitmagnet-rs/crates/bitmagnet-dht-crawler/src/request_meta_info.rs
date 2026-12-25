@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bitmagnet_dht::queue::{self, QueueInput};
 use bitmagnet_dht::Id20;
 use bitmagnet_metainfo::{check_default_banning, Info, ParsedInfo};
-use bitmagnet_stage_ledger::HandedOn;
 use tokio::time::{timeout_at, Instant};
 
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, handed_on, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Rest,
+    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
     Singles, Stage,
 };
 use crate::time_left::TimeLeft;
@@ -407,7 +407,7 @@ impl DhtRequestMetaInfoWorker {
     /// resumes the first child panic if one was observed.
     pub async fn run(mut self, time: impl Into<TimeLeft>) -> DhtRequestMetaInfoWorkerExit {
         let stage = MetaInfoStage {
-            persist_torrent: self.persist_torrent.clone(),
+            persist_torrent: self.persist_torrent.clone().sent_by(),
             requester: Arc::clone(&self.requester),
             checker: Arc::clone(&self.checker),
             blocker: Arc::clone(&self.blocker),
@@ -432,7 +432,8 @@ impl DhtRequestMetaInfoWorker {
 }
 
 struct MetaInfoStage {
-    persist_torrent: DhtPersistTorrentInput,
+    persist_torrent:
+        QueueInput<queue::PersistTorrent, DhtPersistTorrentRequest, queue::RequestMetaInfo>,
     requester: Arc<dyn DhtMetaInfoRequester>,
     checker: Arc<dyn DhtMetaInfoBanningChecker>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
@@ -441,6 +442,7 @@ struct MetaInfoStage {
 }
 
 impl Stage for MetaInfoStage {
+    type At = queue::RequestMetaInfo;
     type Input = DhtMetaInfoRequest;
     type Found = DhtPersistTorrentRequest;
     type Reason = Why;
@@ -493,8 +495,8 @@ impl Stage for MetaInfoStage {
         }))
     }
 
-    async fn hand_on(&self, torrent: Self::Found) -> HandedOn {
-        handed_on(self.persist_torrent.send(torrent).await)
+    async fn hand_on(&self, torrent: Self::Found) -> Handed<Self::At> {
+        Handed::to(&self.persist_torrent, torrent).await
     }
 }
 

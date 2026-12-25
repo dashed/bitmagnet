@@ -1,8 +1,11 @@
-# The loop that the crawler's stages share, the books behind it, the order of a stop, and triage with its
-# routes. No test here needs a database or `spock`.
+# The loop that the crawler's stages share, the books behind it, the queues between the stages, the order of a
+# stop, and triage with its routes. No test here needs a database or `spock`.
 
 [programs.crawler]
 cargo = "-p bitmagnet-dht-crawler --lib"
+
+[programs.dht]
+cargo = "-p bitmagnet-dht --lib"
 
 # The places.
 
@@ -328,9 +331,9 @@ caught_by = [
 name = "get-peers sends a result twice"
 file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
 edits = [
-  { old = "        handed_on(self.meta_info.send(request).await)\n", new = """
-        let _ = self.meta_info.send(request.clone()).await;
-        handed_on(self.meta_info.send(request).await)
+  { old = "        Handed::to(&self.meta_info, request).await\n", new = """
+        let _ = Handed::to(&self.meta_info, request.clone()).await;
+        Handed::to(&self.meta_info, request).await
 """ },
 ]
 caught_by = [
@@ -445,7 +448,7 @@ caught_by = [
 name = "triage sends a hash into the other route"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
-  { old = "            Route::Scraped => handed_on(self.scrape.send(request).await),\n", new = "            Route::Scraped => handed_on(self.get_peers.send(request).await),\n" },
+  { old = "            Route::Scraped => Handed::to(&self.scrape, request).await,\n", new = "            Route::Scraped => Handed::to(&self.get_peers, request).await,\n" },
 ]
 caught_by = [
   { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = 'source_node_addr: 192.0.2.2:7002 }, DhtInfoHashTriageRequest { info_hash: Id20("0000000000000000000000000000000000000003")' },
@@ -455,10 +458,10 @@ caught_by = [
 name = "triage sends a new hash into both routes"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
-  { old = "            Route::New => handed_on(self.get_peers.send(request).await),\n", new = """
+  { old = "            Route::New => Handed::to(&self.get_peers, request).await,\n", new = """
             Route::New => {
-                let _ = self.scrape.send(request).await;
-                handed_on(self.get_peers.send(request).await)
+                let _ = Handed::to(&self.scrape, request).await;
+                Handed::to(&self.get_peers, request).await
             }
 """ },
 ]
@@ -507,15 +510,10 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a hash that get-peers refuses counts as sent"
-file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+name = "what the next stage refuses counts as handed on"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [
-  { old = "            Route::New => handed_on(self.get_peers.send(request).await),\n", new = """
-            Route::New => {
-                let _ = self.get_peers.send(request).await;
-                HandedOn::Taken
-            }
-""" },
+  { old = "            Err(_) => HandedOn::Refused,\n", new = "            Err(_) => HandedOn::Taken,\n" },
 ]
 caught_by = [
   { program = "crawler", test = "info_hash_triage::tests::a_route_that_has_closed_refuses_each_hash_and_triage_goes_on", message = "left: 0 right: 3" },
@@ -532,27 +530,75 @@ struct TriageCounts {
     was_full: std::sync::atomic::AtomicBool,
 """ },
   { old = """
-            Route::New => handed_on(self.get_peers.send(request).await),
-            Route::Scraped => handed_on(self.scrape.send(request).await),
+            Route::New => Handed::to(&self.get_peers, request).await,
+            Route::Scraped => Handed::to(&self.scrape, request).await,
 """, new = """
             Route::New => {
-                let mut send = std::pin::pin!(self.get_peers.send(request));
-                let sent = tokio::select! {
+                let mut send = std::pin::pin!(Handed::to(&self.get_peers, request));
+                tokio::select! {
                     biased;
                     sent = &mut send => sent,
                     () = std::future::ready(()) => {
                         (self.counts.was_full).store(true, std::sync::atomic::Ordering::Relaxed);
                         send.await
                     }
-                };
-                handed_on(sent)
+                }
             }
             Route::Scraped if (self.counts.was_full).swap(false, std::sync::atomic::Ordering::Relaxed) => {
-                HandedOn::Refused
+                let (closed, _) = queue::queue::<queue::Scrape, _>(NonZeroUsize::MIN);
+                Handed::to(&closed.sent_by(), request).await
             }
-            Route::Scraped => handed_on(self.scrape.send(request).await),
+            Route::Scraped => Handed::to(&self.scrape, request).await,
 """ },
 ]
 caught_by = [
   { program = "crawler", test = "info_hash_triage::tests::a_hash_behind_a_full_route_waits_and_then_takes_its_own", message = "there was always room for the second left: [] right: [DhtInfoHashTriageRequest {" },
+]
+
+# The queues and the ways back.
+
+[[bugs]]
+name = "a way back waits longer than it may"
+file = "crates/bitmagnet-dht/src/queue.rs"
+edits = [
+  { old = "let time_is_up = sleep_until(until);", new = "let time_is_up = sleep_until(until + std::time::Duration::from_secs(1));" },
+]
+caught_by = [
+  { program = "dht", test = "queue::tests::a_way_back_waits_until_its_end_and_no_longer", message = "it waits for too long left: 2s right: 1s" },
+]
+
+[[bugs]]
+name = "a node goes back although its time is over"
+file = "crates/bitmagnet-dht/src/queue.rs"
+edits = [
+  { old = """
+            () = time_is_up => return WentBack::TooLate,
+            room = self.sender.reserve() => room,
+""", new = """
+            room = self.sender.reserve() => room,
+            () = time_is_up => return WentBack::TooLate,
+""" },
+]
+caught_by = [
+  { program = "dht", test = "queue::tests::a_way_back_waits_until_its_end_and_no_longer", message = "there is room, but the time is over left: Queued right: TooLate" },
+]
+
+[[bugs]]
+name = "a queue says how many places are left in it, and not what waits"
+file = "crates/bitmagnet-dht/src/queue.rs"
+edits = [
+  { old = "Some(sender.max_capacity() - sender.capacity())", new = "Some(sender.capacity())" },
+]
+caught_by = [
+  { program = "dht", test = "queue::tests::its_length_is_what_waits_in_it", message = "left: (Some(2), 2) right: (Some(0), 2)" },
+]
+
+[[bugs]]
+name = "the books do not learn which queue the stage takes from"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = "    books.takes_from(queue.length());\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::while_it_works_on_a_batch_the_rest_stays_in_the_queue", message = "left: (0, 0) right: (2, 10)" },
 ]

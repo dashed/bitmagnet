@@ -6,20 +6,20 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::{future::ready, net::SocketAddr};
 
+use bitmagnet_dht::queue::{self, QueueInput, WayBack};
 use bitmagnet_dht::{
     DhtDiscoverySender, DhtInfoHashTriageRequest, DhtRuntimeClient, DhtScrapeReceiver,
     GetPeersScrapeResult, Id20, KTable,
 };
 #[cfg(test)]
 use bitmagnet_dht::{KTableCommand, RoutingNode};
-use bitmagnet_stage_ledger::HandedOn;
 
 use crate::node_query::{
     Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, handed_on, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Rest,
+    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
     Singles, Stage,
 };
 use crate::time_left::TimeLeft;
@@ -361,11 +361,11 @@ impl DhtScrapeWorkerCore {
                 question,
                 search: self.search.clone(),
                 table: self.table.clone(),
-                way_back: self.discovery.clone(),
+                way_back: WayBack::new(self.discovery.clone()),
                 counts: Arc::clone(&self.stats.nodes),
                 probes,
             },
-            persist_source: self.persist_source.clone(),
+            persist_source: self.persist_source.clone().sent_by(),
             before_hand_on,
             peer_values_ignored: Arc::clone(&self.stats.peer_values_ignored),
         };
@@ -385,13 +385,14 @@ impl DhtScrapeWorkerCore {
 }
 
 struct ScrapeStage {
-    node: NodeQuery<GetPeersScrapeResult>,
-    persist_source: DhtPersistSourceInput,
+    node: NodeQuery<queue::Scrape, GetPeersScrapeResult>,
+    persist_source: QueueInput<queue::PersistSource, DhtPersistSourceRequest, queue::Scrape>,
     before_hand_on: Option<BeforeHandOn>,
     peer_values_ignored: Arc<Counter>,
 }
 
 impl Stage for ScrapeStage {
+    type At = queue::Scrape;
     type Input = DhtInfoHashTriageRequest;
     type Found = DhtPersistSourceRequest;
     type Reason = Why;
@@ -414,11 +415,11 @@ impl Stage for ScrapeStage {
         Rest::GoOn(found)
     }
 
-    async fn hand_on(&self, request: Self::Found) -> HandedOn {
+    async fn hand_on(&self, request: Self::Found) -> Handed<Self::At> {
         if let Some(before) = &self.before_hand_on {
             before(request.clone()).await;
         }
-        handed_on(self.persist_source.send(request).await)
+        Handed::to(&self.persist_source, request).await
     }
 }
 
