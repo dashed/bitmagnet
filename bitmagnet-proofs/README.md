@@ -256,6 +256,9 @@ other.
 - **Whether a peer that breaks a rule should be given up** is no question for a proof. The specification says that it
   is: after a piece that comes twice, for example.
 
+The planted bugs are those of [`metadata-exchange.toml`](../docs/dev/rust-rewrite/spec/planted/metadata-exchange.toml),
+see [above](#planted-bugs). The promises that the list names are false for the bug, and not only without a proof.
+
 ## Which metadata is saved
 
 A peer has sent the metadata of a torrent, and it has the hash that was asked for. The crate decides from eight facts
@@ -296,6 +299,9 @@ the specification itself gives each torrent exactly one end, and that some torre
   in it. How long a peer may take, and that a lookup breaks off when the crawler stops, belongs there.
 - 9 takes for granted that all who have the hash have the same metadata.
 - **That these are the right rules** is no question for a proof. The three that block a hash are those of the Go app.
+
+The planted bugs are those of [`metadata-rules.toml`](../docs/dev/rust-rewrite/spec/planted/metadata-rules.toml), see
+[above](#planted-bugs). The promises that the list names are false for the bug here too.
 
 ## The routing tree
 

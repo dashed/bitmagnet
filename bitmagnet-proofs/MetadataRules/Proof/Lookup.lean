@@ -58,7 +58,7 @@ def lookupFrom (peers : List Answer) (asked : List Nat) (next : lookup.Next) : R
         let size ← Kept.impl.size kept
         ok (asked ++ [place.val], .settled (.saved size.val))
       | .Err reason =>
-        let next ← lookup.Asked.impl.failed turn reason
+        let next ← lookup.Asked.failed turn reason
         lookupFrom peers (asked ++ [place.val]) next
 partial_fixpoint
 
@@ -94,12 +94,12 @@ theorem ask_eq (place n : Usize) (lackedRoom : Bool) : lookup.ask place n lacked
 
 /-- After an answer without the hash, it is the turn of the next place. -/
 theorem failed_spec (turn : lookup.Asked) (h : turn.peer.val < turn.peers.val) (room : Bool) :
-    lookup.Asked.impl.failed turn (match room with | true => .NoRoom | false => .Peer) ⦃ next =>
+    lookup.Asked.failed turn (match room with | true => .NoRoom | false => .Peer) ⦃ next =>
       ∃ place : Usize, place.val = turn.peer.val + 1 ∧
         lookup.ask place turn.peers (turn.lacked_room || room) = ok next ⦄ := by
   obtain ⟨peer, peers, lacked⟩ := turn
   simp only at h
-  unfold lookup.Asked.impl.failed
+  unfold lookup.Asked.failed
   cases room <;> cases lacked <;> simp only [«then», bind_ok, Bool.false_eq_true, ite_true, ite_false] <;>
     (apply spec_bind (Usize.add_spec (x := peer) (y := 1#usize) (by scalar_tac))
      intro place v
@@ -169,7 +169,7 @@ theorem lookupFrom_spec (peers : List Answer) (n : Usize) (hn : n.val = peers.le
     simp only [lookup.Asked.impl.peer, bind_ok, at_, ← List.range_succ]
     -- Without the hash it goes on.
     have goes (without : ¬ answer.gift.HasTheHash) :
-        (do let next ← lookup.Asked.impl.failed ⟨place, n, room⟩
+        (do let next ← lookup.Asked.failed ⟨place, n, room⟩
               (match answer.isTooMuch with | true => .NoRoom | false => .Peer)
             lookupFrom peers (List.range (place.val + 1)) next) ⦃ r =>
           Looks (peers.map Answer.gift) r.1 r.2 ⦄ := by
@@ -186,7 +186,7 @@ theorem lookupFrom_spec (peers : List Answer) (n : Usize) (hn : n.val = peers.le
       simp only [Answer.judged, bind_ok]
       exact goes (by simp [Answer.gift, Gift.HasTheHash])
     | unreadable why =>
-      simp only [Answer.judged, bind_ok, lookup.Asked.impl.failed, «then»]
+      simp only [Answer.judged, bind_ok, lookup.Asked.failed, «then»]
       rw [lookupFrom]
       simp only [spec_ok]
       exact settles b at_ trivial rfl
@@ -199,17 +199,17 @@ theorem lookupFrom_spec (peers : List Answer) (n : Usize) (hn : n.val = peers.le
       · cases reason with
         | Peer | NoRoom => exact h.elim
         | Unreadable why =>
-          simp only [lookup.Asked.impl.failed, «then», bind_ok]
+          simp only [lookup.Asked.failed, «then», bind_ok]
           rw [lookupFrom]
           simp only [spec_ok]
           exact settles b at_ trivial (show ¬ _ from fun can => h.2 (can.hash.imp And.left And.left))
         | Odd why =>
-          simp only [lookup.Asked.impl.failed, «then», bind_ok]
+          simp only [lookup.Asked.failed, «then», bind_ok]
           rw [lookupFrom]
           simp only [spec_ok]
           exact settles b at_ trivial h.1
         | Unwanted why =>
-          simp only [lookup.Asked.impl.failed, «then», bind_ok]
+          simp only [lookup.Asked.failed, «then», bind_ok]
           rw [lookupFrom]
           simp only [spec_ok]
           exact settles b at_ trivial ⟨h.1, h.2.1⟩

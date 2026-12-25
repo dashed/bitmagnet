@@ -21,28 +21,28 @@ set_option maxRecDepth 2048
 namespace bitmagnet_metadata_rules
 
 /-- [bitmagnet_metadata_rules::SHORTEST_NAME]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 14:0-14:35
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 19:0-19:35
     Visibility: public -/
 @[global_simps, irreducible] def SHORTEST_NAME : Std.Usize := 8#usize
 
 /-- [bitmagnet_metadata_rules::SMALLEST_TORRENT]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 17:0-17:39
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 22:0-22:39
     Visibility: public -/
 @[global_simps, irreducible] def SMALLEST_TORRENT : Std.U64 := 1024#u64
 
 /-- [bitmagnet_metadata_rules::LARGEST_TORRENT]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 20:0-20:55
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 25:0-25:55
     Visibility: public -/
 @[global_simps, irreducible]
 def LARGEST_TORRENT : Std.U64 := 9223372036854775807#u64
 
 /-- [bitmagnet_metadata_rules::MOST_FILES]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 23:0-23:42
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 28:0-28:42
     Visibility: public -/
 @[global_simps, irreducible] def MOST_FILES : Std.Usize := 2147483647#usize
 
 /-- [bitmagnet_metadata_rules::Facts]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 27:0-42:1
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 32:0-47:1
     Visibility: public -/
 structure Facts where
   has_v1 : Bool
@@ -55,13 +55,13 @@ structure Facts where
   files : Std.Usize
 
 /-- [bitmagnet_metadata_rules::{impl core::clone::Clone for bitmagnet_metadata_rules::Facts}::clone]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 26:9-26:14
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 31:9-31:14
     Visibility: public -/
 def Facts.Insts.CoreCloneClone.clone (self : Facts) : Result Facts := do
   ok self
 
 /-- [bitmagnet_metadata_rules::Odd]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 46:0-51:1
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 51:0-56:1
     Visibility: public -/
 structure Odd where
   hash : Bool
@@ -69,13 +69,13 @@ structure Odd where
   files : Bool
 
 /-- [bitmagnet_metadata_rules::{impl core::clone::Clone for bitmagnet_metadata_rules::Odd}::clone]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 45:9-45:14
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 50:9-50:14
     Visibility: public -/
 def Odd.Insts.CoreCloneClone.clone (self : Odd) : Result Odd := do
   ok self
 
 /-- [bitmagnet_metadata_rules::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::Odd> for bitmagnet_metadata_rules::Odd}::eq]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 45:29-45:38
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 50:29-50:38
     Visibility: public -/
 def Odd.Insts.CoreCmpPartialEqOdd.eq
   (self : Odd) (other : Odd) : Result Bool := do
@@ -87,20 +87,20 @@ def Odd.Insts.CoreCmpPartialEqOdd.eq
   else ok false
 
 /-- Trait implementation: [bitmagnet_metadata_rules::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::Odd> for bitmagnet_metadata_rules::Odd}]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 45:29-45:38 -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 50:29-50:38 -/
 @[reducible]
 def Odd.Insts.CoreCmpPartialEqOdd : core.cmp.PartialEq Odd Odd := {
   eq := Odd.Insts.CoreCmpPartialEqOdd.eq
 }
 
 /-- [bitmagnet_metadata_rules::{impl core::cmp::Eq for bitmagnet_metadata_rules::Odd}::assert_fields_are_eq]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 45:40-45:42
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 50:40-50:42
     Visibility: public -/
 def Odd.Insts.CoreCmpEq.assert_fields_are_eq (self : Odd) : Result Unit := do
   ok ()
 
 /-- [bitmagnet_metadata_rules::Unwanted]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 57:0-62:1
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 62:0-67:1
     Visibility: public -/
 structure Unwanted where
   «name» : Bool
@@ -108,14 +108,14 @@ structure Unwanted where
   text : Bool
 
 /-- [bitmagnet_metadata_rules::{impl core::clone::Clone for bitmagnet_metadata_rules::Unwanted}::clone]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 56:9-56:14
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 61:9-61:14
     Visibility: public -/
 def Unwanted.Insts.CoreCloneClone.clone
   (self : Unwanted) : Result Unwanted := do
   ok self
 
 /-- [bitmagnet_metadata_rules::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::Unwanted> for bitmagnet_metadata_rules::Unwanted}::eq]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 56:29-56:38
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 61:29-61:38
     Visibility: public -/
 def Unwanted.Insts.CoreCmpPartialEqUnwanted.eq
   (self : Unwanted) (other : Unwanted) : Result Bool := do
@@ -127,7 +127,7 @@ def Unwanted.Insts.CoreCmpPartialEqUnwanted.eq
   else ok false
 
 /-- Trait implementation: [bitmagnet_metadata_rules::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::Unwanted> for bitmagnet_metadata_rules::Unwanted}]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 56:29-56:38 -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 61:29-61:38 -/
 @[reducible]
 def Unwanted.Insts.CoreCmpPartialEqUnwanted : core.cmp.PartialEq Unwanted
   Unwanted := {
@@ -135,45 +135,45 @@ def Unwanted.Insts.CoreCmpPartialEqUnwanted : core.cmp.PartialEq Unwanted
 }
 
 /-- [bitmagnet_metadata_rules::{impl core::cmp::Eq for bitmagnet_metadata_rules::Unwanted}::assert_fields_are_eq]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 56:40-56:42
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 61:40-61:42
     Visibility: public -/
 def Unwanted.Insts.CoreCmpEq.assert_fields_are_eq
   (self : Unwanted) : Result Unit := do
   ok ()
 
 /-- [bitmagnet_metadata_rules::Kept]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 66:0-68:1
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 71:0-73:1
     Visibility: public -/
 structure Kept where
   size : Std.U64
 
 /-- [bitmagnet_metadata_rules::{impl core::clone::Clone for bitmagnet_metadata_rules::Kept}::clone]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 65:9-65:14
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 70:9-70:14
     Visibility: public -/
 def Kept.Insts.CoreCloneClone.clone (self : Kept) : Result Kept := do
   ok self
 
 /-- [bitmagnet_metadata_rules::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::Kept> for bitmagnet_metadata_rules::Kept}::eq]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 65:29-65:38
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 70:29-70:38
     Visibility: public -/
 def Kept.Insts.CoreCmpPartialEqKept.eq
   (self : Kept) (other : Kept) : Result Bool := do
   ok (self.size = other.size)
 
 /-- [bitmagnet_metadata_rules::{impl core::cmp::Eq for bitmagnet_metadata_rules::Kept}::assert_fields_are_eq]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 65:40-65:42
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 70:40-70:42
     Visibility: public -/
 def Kept.Insts.CoreCmpEq.assert_fields_are_eq (self : Kept) : Result Unit := do
   ok ()
 
 /-- [bitmagnet_metadata_rules::{bitmagnet_metadata_rules::Kept}::size]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 73:4-75:5
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 78:4-80:5
     Visibility: public -/
 def Kept.impl.size (self : Kept) : Result Std.U64 := do
   ok self.size
 
 /-- [bitmagnet_metadata_rules::Unreadable]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 126:0-137:1
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 131:0-142:1
     Visibility: public -/
 @[discriminant isize]
 inductive Unreadable where
@@ -181,21 +181,22 @@ inductive Unreadable where
 | Bencode : Unreadable
 | Trailing : Unreadable
 | Field : Unreadable
-| Paths : Unreadable
+| TooLarge : Unreadable
 | Version : Unreadable
 
 /-- [bitmagnet_metadata_rules::Reason]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 141:0-150:1
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 146:0-157:1
     Visibility: public -/
 @[discriminant isize]
 inductive Reason where
 | Peer : Reason
+| NoRoom : Reason
 | Unreadable : Unreadable → Reason
 | Odd : Odd → Reason
 | Unwanted : Unwanted → Reason
 
 /-- [bitmagnet_metadata_rules::is_unwanted]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 119:0-121:1 -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 124:0-126:1 -/
 def is_unwanted (unwanted : Unwanted) : Result Bool := do
   if unwanted.name
   then ok true
@@ -204,7 +205,7 @@ def is_unwanted (unwanted : Unwanted) : Result Bool := do
        else ok unwanted.text
 
 /-- [bitmagnet_metadata_rules::is_odd]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 115:0-117:1 -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 120:0-122:1 -/
 def is_odd (odd : Odd) : Result Bool := do
   if odd.hash
   then ok true
@@ -213,7 +214,7 @@ def is_odd (odd : Odd) : Result Bool := do
        else ok odd.files
 
 /-- [bitmagnet_metadata_rules::is_its_hash]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 111:0-113:1 -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 116:0-118:1 -/
 def is_its_hash (facts : Facts) : Result Bool := do
   if facts.has_v1
   then
@@ -227,14 +228,14 @@ def is_its_hash (facts : Facts) : Result Bool := do
        else ok false
 
 /-- [bitmagnet_metadata_rules::is_known]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 107:0-109:1 -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 112:0-114:1 -/
 def is_known (facts : Facts) : Result Bool := do
   if facts.has_v1
   then ok true
   else ok facts.has_v2
 
 /-- [bitmagnet_metadata_rules::check]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 84:0-105:1
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 89:0-110:1
     Visibility: public -/
 def check (facts : Facts) : Result (core.result.Result Kept Reason) := do
   let b ← is_known facts
@@ -276,14 +277,14 @@ def check (facts : Facts) : Result (core.result.Result Kept Reason) := do
   else ok (core.result.Result.Err (Reason.Unreadable Unreadable.Version))
 
 /-- [bitmagnet_metadata_rules::{impl core::clone::Clone for bitmagnet_metadata_rules::Unreadable}::clone]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 125:9-125:14
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 130:9-130:14
     Visibility: public -/
 def Unreadable.Insts.CoreCloneClone.clone
   (self : Unreadable) : Result Unreadable := do
   ok self
 
 /-- [bitmagnet_metadata_rules::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::Unreadable> for bitmagnet_metadata_rules::Unreadable}::eq]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 125:29-125:38
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 130:29-130:38
     Visibility: public -/
 def Unreadable.Insts.CoreCmpPartialEqUnreadable.eq
   (self : Unreadable) (other : Unreadable) : Result Bool := do
@@ -292,7 +293,7 @@ def Unreadable.Insts.CoreCmpPartialEqUnreadable.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [bitmagnet_metadata_rules::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::Unreadable> for bitmagnet_metadata_rules::Unreadable}]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 125:29-125:38 -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 130:29-130:38 -/
 @[reducible]
 def Unreadable.Insts.CoreCmpPartialEqUnreadable : core.cmp.PartialEq Unreadable
   Unreadable := {
@@ -300,13 +301,13 @@ def Unreadable.Insts.CoreCmpPartialEqUnreadable : core.cmp.PartialEq Unreadable
 }
 
 /-- [bitmagnet_metadata_rules::{impl core::clone::Clone for bitmagnet_metadata_rules::Reason}::clone]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 140:9-140:14
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 145:9-145:14
     Visibility: public -/
 def Reason.Insts.CoreCloneClone.clone (self : Reason) : Result Reason := do
   ok self
 
 /-- [bitmagnet_metadata_rules::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::Reason> for bitmagnet_metadata_rules::Reason}::eq]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 140:29-140:38
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 145:29-145:38
     Visibility: public -/
 def Reason.Insts.CoreCmpPartialEqReason.eq
   (self : Reason) (other : Reason) : Result Bool := do
@@ -316,9 +317,11 @@ def Reason.Insts.CoreCmpPartialEqReason.eq
   then
     match self with
     | Reason.Peer => ok true
+    | Reason.NoRoom => ok true
     | Reason.Unreadable __self_0 =>
       match other with
       | Reason.Peer => ok true
+      | Reason.NoRoom => ok true
       | Reason.Unreadable __arg1_0 =>
         Unreadable.Insts.CoreCmpPartialEqUnreadable.eq __self_0 __arg1_0
       | Reason.Odd _ => ok true
@@ -326,6 +329,7 @@ def Reason.Insts.CoreCmpPartialEqReason.eq
     | Reason.Odd __self_0 =>
       match other with
       | Reason.Peer => ok true
+      | Reason.NoRoom => ok true
       | Reason.Unreadable _ => ok true
       | Reason.Odd __arg1_0 =>
         Odd.Insts.CoreCmpPartialEqOdd.eq __self_0 __arg1_0
@@ -333,21 +337,29 @@ def Reason.Insts.CoreCmpPartialEqReason.eq
     | Reason.Unwanted __self_0 =>
       match other with
       | Reason.Peer => ok true
+      | Reason.NoRoom => ok true
       | Reason.Unreadable _ => ok true
       | Reason.Odd _ => ok true
       | Reason.Unwanted __arg1_0 =>
         Unwanted.Insts.CoreCmpPartialEqUnwanted.eq __self_0 __arg1_0
   else ok false
 
+/-- Trait implementation: [bitmagnet_metadata_rules::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::Reason> for bitmagnet_metadata_rules::Reason}]
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 145:29-145:38 -/
+@[reducible]
+def Reason.Insts.CoreCmpPartialEqReason : core.cmp.PartialEq Reason Reason := {
+  eq := Reason.Insts.CoreCmpPartialEqReason.eq
+}
+
 /-- [bitmagnet_metadata_rules::{impl core::cmp::Eq for bitmagnet_metadata_rules::Reason}::assert_fields_are_eq]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 140:40-140:42
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 145:40-145:42
     Visibility: public -/
 def Reason.Insts.CoreCmpEq.assert_fields_are_eq
   (self : Reason) : Result Unit := do
   ok ()
 
 /-- [bitmagnet_metadata_rules::Then]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 154:0-161:1
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 161:0-168:1
     Visibility: public -/
 @[discriminant isize]
 inductive Then where
@@ -356,13 +368,13 @@ inductive Then where
 | Block : Then
 
 /-- [bitmagnet_metadata_rules::{impl core::clone::Clone for bitmagnet_metadata_rules::Then}::clone]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 153:9-153:14
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 160:9-160:14
     Visibility: public -/
 def Then.Insts.CoreCloneClone.clone (self : Then) : Result Then := do
   ok self
 
 /-- [bitmagnet_metadata_rules::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::Then> for bitmagnet_metadata_rules::Then}::eq]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 153:29-153:38
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 160:29-160:38
     Visibility: public -/
 def Then.Insts.CoreCmpPartialEqThen.eq
   (self : Then) (other : Then) : Result Bool := do
@@ -371,13 +383,143 @@ def Then.Insts.CoreCmpPartialEqThen.eq
   ok (self1 = other1)
 
 /-- [bitmagnet_metadata_rules::then]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 165:0-171:1
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 172:0-178:1
     Visibility: public -/
 def «then» (reason : Reason) : Result Then := do
   match reason with
   | Reason.Peer => ok Then.AskAnother
+  | Reason.NoRoom => ok Then.AskAnother
   | Reason.Unreadable _ => ok Then.Rest
   | Reason.Odd _ => ok Then.Rest
   | Reason.Unwanted _ => ok Then.Block
+
+/-- [bitmagnet_metadata_rules::lookup::Asked]
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 32:0-36:1
+    Visibility: public -/
+structure lookup.Asked where
+  peer : Std.Usize
+  peers : Std.Usize
+  lacked_room : Bool
+
+/-- [bitmagnet_metadata_rules::lookup::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::lookup::Asked> for bitmagnet_metadata_rules::lookup::Asked}::eq]:
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 31:16-31:25
+    Visibility: public -/
+def lookup.Asked.Insts.CoreCmpPartialEqAsked.eq
+  (self : lookup.Asked) (other : lookup.Asked) : Result Bool := do
+  if self.lacked_room = other.lacked_room
+  then
+    if self.peer = other.peer
+    then ok (self.peers = other.peers)
+    else ok false
+  else ok false
+
+/-- Trait implementation: [bitmagnet_metadata_rules::lookup::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::lookup::Asked> for bitmagnet_metadata_rules::lookup::Asked}]
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 31:16-31:25 -/
+@[reducible]
+def lookup.Asked.Insts.CoreCmpPartialEqAsked : core.cmp.PartialEq lookup.Asked
+  lookup.Asked := {
+  eq := lookup.Asked.Insts.CoreCmpPartialEqAsked.eq
+}
+
+/-- [bitmagnet_metadata_rules::lookup::Next]
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 19:0-28:1
+    Visibility: public -/
+@[discriminant isize]
+inductive lookup.Next where
+| Ask : lookup.Asked → lookup.Next
+| Over : Reason → lookup.Next
+| Block : Reason → lookup.Next
+
+/-- [bitmagnet_metadata_rules::lookup::{impl core::cmp::PartialEq<bitmagnet_metadata_rules::lookup::Next> for bitmagnet_metadata_rules::lookup::Next}::eq]:
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 18:16-18:25
+    Visibility: public -/
+def lookup.Next.Insts.CoreCmpPartialEqNext.eq
+  (self : lookup.Next) (other : lookup.Next) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | lookup.Next.Ask __self_0 =>
+      match other with
+      | lookup.Next.Ask __arg1_0 =>
+        lookup.Asked.Insts.CoreCmpPartialEqAsked.eq __self_0 __arg1_0
+      | lookup.Next.Over _ => fail panic
+      | lookup.Next.Block _ => fail panic
+    | lookup.Next.Over __self_0 =>
+      match other with
+      | lookup.Next.Ask _ => fail panic
+      | lookup.Next.Over __arg1_0 =>
+        Reason.Insts.CoreCmpPartialEqReason.eq __self_0 __arg1_0
+      | lookup.Next.Block _ => fail panic
+    | lookup.Next.Block __self_0 =>
+      match other with
+      | lookup.Next.Ask _ => fail panic
+      | lookup.Next.Over _ => fail panic
+      | lookup.Next.Block __arg1_0 =>
+        Reason.Insts.CoreCmpPartialEqReason.eq __self_0 __arg1_0
+  else ok false
+
+/-- [bitmagnet_metadata_rules::lookup::{impl core::cmp::Eq for bitmagnet_metadata_rules::lookup::Next}::assert_fields_are_eq]:
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 18:27-18:29
+    Visibility: public -/
+def lookup.Next.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : lookup.Next) : Result Unit := do
+  ok ()
+
+/-- [bitmagnet_metadata_rules::lookup::{impl core::cmp::Eq for bitmagnet_metadata_rules::lookup::Asked}::assert_fields_are_eq]:
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 31:27-31:29
+    Visibility: public -/
+def lookup.Asked.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : lookup.Asked) : Result Unit := do
+  ok ()
+
+/-- [bitmagnet_metadata_rules::lookup::ask]:
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 44:0-56:1 -/
+def lookup.ask
+  (peer : Std.Usize) (peers : Std.Usize) (lacked_room : Bool) :
+  Result lookup.Next
+  := do
+  if peer < peers
+  then ok (lookup.Next.Ask { peer, peers, lacked_room })
+  else
+    if lacked_room
+    then ok (lookup.Next.Over Reason.NoRoom)
+    else ok (lookup.Next.Over Reason.Peer)
+
+/-- [bitmagnet_metadata_rules::lookup::begin]:
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 40:0-42:1
+    Visibility: public -/
+def lookup.begin (peers : Std.Usize) : Result lookup.Next := do
+  lookup.ask 0#usize peers false
+
+/-- [bitmagnet_metadata_rules::lookup::{bitmagnet_metadata_rules::lookup::Asked}::peer]:
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 61:4-63:5
+    Visibility: public -/
+def lookup.Asked.impl.peer (self : lookup.Asked) : Result Std.Usize := do
+  ok self.peer
+
+/-- [bitmagnet_metadata_rules::lookup::{bitmagnet_metadata_rules::lookup::Asked}::failed]:
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 67:4-76:5
+    Visibility: public -/
+def lookup.Asked.failed
+  (self : lookup.Asked) (reason : Reason) : Result lookup.Next := do
+  let t ← «then» reason
+  match t with
+  | Then.AskAnother =>
+    let lacked_room ←
+      if self.lacked_room
+      then ok true
+      else
+        match reason with
+        | Reason.Peer => ok false
+        | Reason.NoRoom => ok true
+        | Reason.Unreadable _ => ok false
+        | Reason.Odd _ => ok false
+        | Reason.Unwanted _ => ok false
+    let i ← self.peer + 1#usize
+    lookup.ask i self.peers lacked_room
+  | Then.Rest => ok (lookup.Next.Over reason)
+  | Then.Block => ok (lookup.Next.Block reason)
 
 end bitmagnet_metadata_rules
