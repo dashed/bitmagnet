@@ -1223,7 +1223,7 @@ spock test docs/dev/rust-rewrite/spec/search_route.spock
   the time at which its transaction began, so this includes a deletion that takes longer than that.
 - **A deletion that is pruned before a follower reads it** leaves its documents in that index.
   `bitmagnet-parquet merge-base --dsn` prunes, and does not look at the followers' watermarks. It
-  keeps the deletions of the last day before the cut of its new base, or of `--prune-margin-secs`.
+  keeps the deletions of the last day before the cut of its base, or of `--prune-margin-secs`.
   An index whose watermark is later than that loses nothing. For one that is further behind, no
   error says so: its watermark moves on, and only a new index helps. The drivers and the generated
   histories above don't prune.
