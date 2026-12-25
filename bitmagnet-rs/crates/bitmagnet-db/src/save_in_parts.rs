@@ -51,10 +51,9 @@ pub trait SaveInParts: Send {
 #[derive(Debug)]
 pub enum Ended {
     Saved,
-    /// Not saved: the database refuses it, or each try has failed. If there are several items, no single
-    /// one is to blame.
+    /// Not saved, and one item, unless the batch was empty: the database refuses it, or each try has failed.
     Refused(SaveError),
-    /// Not saved: one item took too long by itself, while the database could save something else.
+    /// Not saved, and one item: it took too long, while the database could save something else.
     TooSlow(SaveError),
     /// Saved or not.
     Unknown(SaveError),
