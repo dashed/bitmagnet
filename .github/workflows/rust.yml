@@ -1424,6 +1424,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
+        id: record
         working-directory: ${{ github.workspace }}
         run: |
           npm install --global spock-cli@0.18.0
@@ -1438,17 +1439,21 @@ jobs:
           rm -f "$SPOCK_DRIVE_HAPPENED".*
           docs/dev/rust-rewrite/spec/campaigns.py drivers
           cat "$SPOCK_DRIVE_HAPPENED".Mutations "$SPOCK_DRIVE_HAPPENED".Endpoints
+      # Also after a step before has failed, so that one run shows all that is wrong.
       - name: Make the web app's changes on PostgreSQL, with the role of a deployment
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-api --test changes_pg -- --ignored
       - name: See what a search leaves behind in PostgreSQL when its time is over
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-service --test limit_pg -- --ignored
       - name: Send generated searches to the JSON API and to Go's server
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         env:
           CGO_ENABLED: "0"

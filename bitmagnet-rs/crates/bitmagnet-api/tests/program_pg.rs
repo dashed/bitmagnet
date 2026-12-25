@@ -51,18 +51,21 @@ fn a_server_changes_something_only_with_a_role_for_it() {
         api.runs_until("it answers", || get(http, "/api/version").is_some());
         let request = r#"{"queues":["there is none"],"statuses":null}"#;
         let answer = ask(http, "POST /api/queue/purge", request).expect("an answer");
+        let (_, health) = get(http, "/api/health").expect("an answer");
         api.terminate();
-        (answer, api.ends_with(0))
+        (answer, health, api.ends_with(0))
     };
 
-    let ((status, answer), said) = purge(&[]);
+    let ((status, answer), health, said) = purge(&[]);
     assert_eq!(status, 403, "{answer}");
     assert!(answer.contains("read_only"), "{answer}");
+    assert!(health.contains(r#""readOnly":true"#), "{health}");
     assert!(said.contains("this server only reads"), "{said}");
 
-    let ((status, answer), said) = purge(&[(CHANGES, &database())]);
+    let ((status, answer), health, said) = purge(&[(CHANGES, &database())]);
     assert_eq!(status, 200, "{answer}");
     assert!(answer.contains(r#""done":true"#), "{answer}");
+    assert!(health.contains(r#""readOnly":false"#), "{health}");
     assert!(!said.contains(&database()), "{said}");
 }
 

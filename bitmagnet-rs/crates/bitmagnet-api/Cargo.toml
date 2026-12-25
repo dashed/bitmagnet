@@ -13,6 +13,7 @@ bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-program = { path = "../bitmagnet-program" }
+bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-service = { path = "../bitmagnet-service" }
 anyhow = { workspace = true }
 # As in bitmagnet-service.

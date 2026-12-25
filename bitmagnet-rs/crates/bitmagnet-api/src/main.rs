@@ -12,6 +12,7 @@ use bitmagnet_common::go::parse_go_duration;
 use bitmagnet_db::{admit_pg, DbConfig};
 use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
 use bitmagnet_service::catalog::Catalog;
+use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::{Changes, PathsearchMetrics, Service, Settings};
 use clap::{Parser, Subcommand};
 
@@ -47,6 +48,19 @@ struct Serve {
         value_parser = parse_go_duration
     )]
     time_limit: Duration,
+
+    /// Other servers to ask how they are, by the address of their GraphQL, with commas between them.
+    #[arg(long, env = "HEALTH_PEER_GRAPHQL_URLS", value_delimiter = ',')]
+    health_peers: Vec<String>,
+
+    /// How long each of them has to answer. All are asked at once.
+    #[arg(
+        long,
+        env = "HEALTH_PEER_TIMEOUT",
+        default_value = "1500ms",
+        value_parser = parse_go_duration
+    )]
+    health_peer_limit: Duration,
 
     /// The version of the schema that the database must have, as the number of its newest migration.
     /// A server needs it to start.
@@ -152,10 +166,19 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
     let changes = start_changes(&serve, expected, start).await?;
     let version =
         std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
+    let health = Health::start(
+        pool.clone(),
+        HealthConfig {
+            peers: serve.health_peers,
+            peer_limit: serve.health_peer_limit,
+            ..HealthConfig::default()
+        },
+    );
     let router = api.serve(Server {
         torrents: Arc::new(searches),
         catalog: Catalog::new(pool, search_limit),
         changes,
+        health,
         version,
         time_limit: serve.time_limit,
     });

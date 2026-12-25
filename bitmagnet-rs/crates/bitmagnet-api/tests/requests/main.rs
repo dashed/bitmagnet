@@ -12,6 +12,7 @@ use axum::Router;
 use bitmagnet_api::{Api, Server};
 use bitmagnet_db::PgPool;
 use bitmagnet_service::catalog::Catalog;
+use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::query::{
     AggregationGroup, AggregationItem, Criteria, FacetLogic, OrderDirection, SearchResult,
     SearchResultItem, TorrentContentFacet, TorrentContentOrderField,
@@ -50,8 +51,9 @@ fn server(answer: Option<Answer>) -> (Router, Arc<Scripted>) {
     let nobody = PgPool::connect_lazy("postgres://127.0.0.1:1/nobody").expect("a valid address");
     let router = Api::new().serve(Server {
         torrents: torrents.clone(),
-        catalog: Catalog::new(nobody, Duration::from_secs(5)),
+        catalog: Catalog::new(nobody.clone(), Duration::from_secs(5)),
         changes: None,
+        health: Health::start(nobody, HealthConfig::default()),
         version: "1.2.3".to_owned(),
         time_limit: Duration::from_secs(30),
     });
@@ -499,6 +501,27 @@ async fn no_endpoint_can_take_longer_than_the_limit() {
         assert_eq!(answer["error"]["code"], "timed_out");
         assert_eq!(since.elapsed().as_secs(), 30);
     }
+}
+
+#[tokio::test]
+async fn health_is_not_up_without_a_database() {
+    let (router, _) = server(None);
+    let request = Request::get("/api/health").body(Body::empty());
+    let response = router.oneshot(request.expect("a request")).await;
+    let response = response.expect("an answer");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await;
+    let health: Value = serde_json::from_slice(&body.expect("a body")).expect("JSON");
+    // Whether the first check is over by now is a matter of luck.
+    let status = health["status"].as_str().expect("a status");
+    assert!(["unknown", "down"].contains(&status), "{health}");
+    assert_eq!(health["checks"][0]["key"], "postgres");
+    assert_eq!(health["checks"][0]["status"], status);
+    assert_eq!(
+        health["workers"],
+        json!([{ "key": "http_server", "started": true }])
+    );
+    assert_eq!(health["readOnly"], true);
 }
 
 /// "No such torrent" and "no files" would be wrong here: nobody has looked.

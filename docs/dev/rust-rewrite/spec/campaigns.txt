@@ -55,6 +55,17 @@ model expired_jobs::driven_with_an_old_go                                 ok
 model expired_jobs::driven_with_an_old_rust                               ok
 model expired_jobs::driven_with_failures_only                             ok in only 25 states
 
+model health::a_task_that_goes_on                       ok
+model health::bug_a_check_has_no_limit                  invariant State::a_fault_is_called_down
+model health::bug_a_failed_check_changes_nothing        invariant State::a_fault_is_called_down
+model health::bug_a_silent_server_is_left_out           step_property State::a_silent_server_is_named
+model health::bug_one_server_after_the_other_as_before  invariant State::an_answer_comes_in_time
+model health::bug_up_before_the_first_check             invariant State::up_was_seen_lately
+model health::bug_up_for_ever_as_before                 invariant State::up_was_seen_lately
+model health::driven                                    ok
+model health::driven_without_an_end                     ok
+model health::health                                    ok
+
 model queue_cleanup::cleanup                                              ok
 model queue_cleanup::cleanup_of_two_asks                                  ok
 model queue_cleanup::every_overdue_job_goes                               ok
@@ -1227,6 +1238,10 @@ driver search_route::bug_never_trusts_again                       works  diverge
 driver search_route::bug_hides_the_fallback                       works  diverges
 driver search_route::bug_hides_lost_facets                        works  diverges
 
+# spock test, with the real health check, PostgreSQL and two other servers.
+driver health::the_real_health_check                    works  ok in 60 runs
+driver health::the_real_health_check_without_an_end     works  ok in 60 runs
+
 # spock test, with the real changes of the web app and the real worker.
 driver user_changes::as_before            works  ok in 30 runs
 driver user_changes::a_purge_waits        works  refused_enabled at State::commit
@@ -1252,9 +1267,13 @@ test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok
 test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
-generated search_parity   passed 500 tests
-generated torrent_parity  passed 300 tests
+generated queue_jobs_parity  passed 300 tests
+generated search_parity      passed 500 tests
+generated torrent_parity     passed 300 tests
 test go_parity::both_find_the_same_torrents  ok
+test go_parity::health::it_passes_on_what_go_says  ok
+test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other  ok
+test go_parity::jobs::both_list_the_same_jobs  ok
 test go_parity::reads::both_know_the_same_about_a_torrent  ok
 test go_parity::lists::many_large_lists_at_once_do_not_fill_the_memory  ok
 test go_parity::lists::rows_have_the_limit_in_bytes_as_well  ok

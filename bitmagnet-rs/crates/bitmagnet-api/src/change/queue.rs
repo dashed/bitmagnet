@@ -49,17 +49,6 @@ pub(crate) struct PurgeQueueAnswer {
     done: bool,
 }
 
-impl From<JobStatus> for service::QueueJobStatus {
-    fn from(status: JobStatus) -> Self {
-        match status {
-            JobStatus::Pending => Self::Pending,
-            JobStatus::Retry => Self::Retry,
-            JobStatus::Failed => Self::Failed,
-            JobStatus::Processed => Self::Processed,
-        }
-    }
-}
-
 impl From<service::Purged> for PurgeQueueAnswer {
     fn from(purged: service::Purged) -> Self {
         let service::Purged {

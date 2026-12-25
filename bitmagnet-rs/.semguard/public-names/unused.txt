@@ -136,7 +136,6 @@ bitmagnet-filesearch DEFAULT_PREVIEW_LIMIT
 bitmagnet-filesearch DEFAULT_SAMPLE_INFO_HASHES
 bitmagnet-filesearch Deadline::starting_now
 bitmagnet-filesearch EngineError
-bitmagnet-filesearch InMemoryEngine
 bitmagnet-filesearch InMemoryEngine::new
 bitmagnet-filesearch LayerSet::new
 bitmagnet-filesearch LayerSet::segment_count
@@ -168,9 +167,6 @@ bitmagnet-filesearch run_case_pair
 bitmagnet-fts MAX_LEXEME_BYTES
 bitmagnet-fts Tsvector::labels
 bitmagnet-fts TsvectorWeight::as_char
-bitmagnet-graphql MAX_QUEUE_JOBS_FILTER_VALUES
-bitmagnet-graphql MAX_QUEUE_JOBS_OFFSET
-bitmagnet-graphql MAX_QUEUE_NAME_CHARS
 bitmagnet-graphql MAX_TAG_MUTATION_INFO_HASHES
 bitmagnet-graphql MAX_TAG_MUTATION_ROWS
 bitmagnet-graphql MAX_TAG_MUTATION_TAG_NAMES
@@ -185,13 +181,9 @@ bitmagnet-graphql MetricsRuntimeData::new
 bitmagnet-graphql MetricsRuntimeData::pg
 bitmagnet-graphql PgMetricsRuntime
 bitmagnet-graphql PgMetricsRuntime::new
-bitmagnet-graphql PgQueueJobsRuntime
-bitmagnet-graphql PgQueueJobsRuntime::new
 bitmagnet-graphql PgQueueMutationsRuntime::fixed
 bitmagnet-graphql PgTorrentSourcesRuntime
 bitmagnet-graphql PgTorrentSourcesRuntime::new
-bitmagnet-graphql QueueJobsRuntimeData::disabled
-bitmagnet-graphql QueueJobsRuntimeData::pg
 bitmagnet-graphql QueueMetricsRecord
 bitmagnet-graphql QueueMetricsRequest
 bitmagnet-graphql QueueMutationsRuntimeData::new

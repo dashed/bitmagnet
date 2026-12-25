@@ -13,11 +13,14 @@ mod file_search_client;
 mod search_drive;
 mod service;
 mod settings;
+#[cfg(test)]
+mod spock;
 mod times;
 mod torrents;
 
 pub mod catalog;
 pub mod files;
+pub mod health;
 pub mod present;
 pub mod query;
 

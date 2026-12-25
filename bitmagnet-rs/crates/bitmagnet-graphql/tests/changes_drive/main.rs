@@ -54,6 +54,7 @@ use bitmagnet_queue::{
     QueueJob, QueueJobOptions, QueueStore,
 };
 use bitmagnet_service::catalog::Catalog;
+use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::present::rfc3339;
 use bitmagnet_service::{TorrentAnswer, TorrentQuery, TorrentSearch};
 use chrono::{DateTime, Utc};
@@ -349,12 +350,16 @@ struct Changes {
 
 impl Changes {
     fn new(ways: Ways, pool: PgPool) -> Result<Self> {
+        // Nobody asks for it here, so it gets no connection to this database.
+        let nobody = PgPool::connect_lazy("postgres://127.0.0.1:1/nobody")?;
+        let health = Health::start(nobody, HealthConfig::default());
         let endpoints = (ways != Ways::Mutations).then(|| {
             let changes = bitmagnet_service::Changes::new(pool.clone(), TIMEOUT / 2);
             Api::new().serve(Server {
                 torrents: Arc::new(NoSearch),
                 catalog: Catalog::new(pool.clone(), TIMEOUT),
                 changes: (ways == Ways::Endpoints).then_some(changes),
+                health,
                 version: String::new(),
                 time_limit: TIMEOUT,
             })

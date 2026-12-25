@@ -23,6 +23,7 @@ use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use bitmagnet_api::{Api, Server};
 use bitmagnet_service::catalog::Catalog;
+use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::{Changes, TorrentAnswer, TorrentQuery, TorrentSearch};
 use drive::Database;
 use futures::FutureExt as _;
@@ -132,6 +133,11 @@ async fn with_a_database_set_up(
             torrents: Arc::new(NoSearch),
             catalog: Catalog::new(PgPool::connect_lazy(&role)?, TIME_LIMIT),
             changes: Some(Changes::new(PgPool::connect(&role).await?, TIME_LIMIT)),
+            // Nobody asks for it here, so it gets no connection to this database.
+            health: Health::start(
+                PgPool::connect_lazy("postgres://127.0.0.1:1/nobody")?,
+                HealthConfig::default(),
+            ),
             version: String::new(),
             time_limit: 2 * TIME_LIMIT,
         }),
