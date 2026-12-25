@@ -488,8 +488,8 @@ Splitting, a retry, a crash or a lost reply never loses a torrent of a job.
 - **Runs too, and counts for no level:** `test worker_pg::committed_effects::*`
 - **Refused:** L2: 15 in the same campaigns; L3: 22 in the same campaigns
 - **Bounds:** Three torrents, two crashes or three faults.
-- **Missing:** The rule for any number of torrents and faults, and a proof about the code that decides.
-- **Architecture:** What to do with each torrent of a job is decided by a function without a database, and one place carries it out.
+- **Missing:** The worker doesn't use the crate `bitmagnet-job-plan` yet, which decides what becomes of each torrent. The rule for any number of torrents is proven for that crate alone, see `bitmagnet-proofs/JobPlan`. Nothing is proven about any number of faults.
+- **Architecture:** The worker asks that crate, and has no other way to call a job done.
 - **Way to L5:** `spock prove` for every size, then Aeneas or Kani on that function.
 - **Done when:** The decision is a pure function with a proof that its parts are exactly the job's torrents.
 - **Depends on:** [#34](https://github.com/dashed/bitmagnet/issues/34), [#52](https://github.com/dashed/bitmagnet/issues/52)

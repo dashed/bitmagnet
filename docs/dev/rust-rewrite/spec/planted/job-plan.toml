@@ -1,0 +1,166 @@
+# What becomes of the torrents of a job. The tests go through every job with up to four names of three torrents, and the
+# proofs in bitmagnet-proofs/JobPlan have to stop at each of these bugs too.
+
+[programs.specification]
+cargo = "-p bitmagnet-job-plan --test specification"
+
+[[bugs]]
+name = "a torrent that had changed counts as saved"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "Seen::Changed => Fate::InChild(changed),", new = "Seen::Changed => Fate::Saved," },
+]
+caught_by = [
+  { program = "specification", test = "what_was_seen_decides_after_a_write", message = ": the children that have" },
+]
+
+[[bugs]]
+name = "a torrent that had changed is said to be in the second job, although there is only one"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "let place = children.len();", new = "let place = 1;" },
+]
+caught_by = [
+  { program = "specification", test = "what_was_seen_decides_after_a_write", message = ": the children that have" },
+]
+
+[[bugs]]
+name = "no job follows for the torrents that were missing"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "let failed = self.pick(seen, Seen::Missing, Vec::new());", new = "let failed = Vec::new();" },
+]
+caught_by = [
+  { program = "specification", test = "what_was_seen_decides_after_a_write", message = ": the children that have" },
+]
+
+[[bugs]]
+name = "a job of which all has failed gets a new one, and never runs out of attempts"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "if self.are_all(&failed) {", new = "if self.are_all(&failed) && self.torrents.len() < 2 {" },
+]
+caught_by = [
+  { program = "specification", test = "what_was_seen_decides_after_a_write", message = "it does not run again" },
+]
+
+[[bugs]]
+name = "an empty job runs again"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "!some.is_empty() && some.len() == self.torrents.len()", new = "some.len() == self.torrents.len()" },
+]
+caught_by = [
+  { program = "specification", test = "what_was_seen_decides_after_a_write", message = "[] with []: it is not done" },
+]
+
+[[bugs]]
+name = "a torrent about which the worker says nothing counts as saved"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "    }\n    Seen::Failed\n}", new = "    }\n    Seen::Saved\n}" },
+]
+caught_by = [
+  { program = "specification", test = "what_was_seen_decides_after_a_write", message = "it does not run again" },
+]
+
+[[bugs]]
+name = "a job of which nobody knows whether it was written is left without an attempt"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "Stop::Transient | Stop::Unknown =>", new = "Stop::Transient =>" },
+  { old = "Stop::NotNow =>", new = "Stop::NotNow | Stop::Unknown =>" },
+]
+caught_by = [
+  { program = "specification", test = "a_job_of_which_nothing_was_written_stays", message = "it does not run again" },
+]
+
+[[bugs]]
+name = "a job that another kind of worker may do fails"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "Consumer::Shared => self.whole(Verdict::Leave, Fate::InParent)", new = "Consumer::Shared => self.whole(Verdict::Failed, Fate::FailedForGood)" },
+]
+caught_by = [
+  { program = "specification", test = "another_kind_of_worker_may_do_what_this_one_refuses", message = "it is not left" },
+]
+
+[[bugs]]
+name = "a job whose torrents are all refused gets a new one, again and again"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "if self.are_all(&apart) {", new = "if self.torrents.is_empty() {" },
+]
+caught_by = [
+  { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = "it has not failed" },
+]
+
+[[bugs]]
+name = "a single torrent is split off from itself, again and again"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "if self.torrents.len() < 2 {", new = "if self.torrents.is_empty() {" },
+]
+caught_by = [
+  { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = "it has not failed" },
+]
+
+[[bugs]]
+name = "no job follows for the refused torrents"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "let children = self.with(Vec::new(), apart, Why::Refused);", new = "let children = Vec::new();" },
+]
+caught_by = [
+  { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = ": the children that have" },
+]
+
+[[bugs]]
+name = "the refused torrents stay with the others"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "let rest = self.pick_refused(refused, false);", new = "let rest = self.torrents.clone();" },
+]
+caught_by = [
+  { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = ": the children that have" },
+]
+
+[[bugs]]
+name = "a torrent that is named twice is there twice"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "if torrent == torrents.len() {", new = "if torrent <= torrents.len() {" },
+]
+caught_by = [
+  { program = "specification", test = "each_torrent_is_there_once_and_in_order", message = "the torrents of" },
+]
+
+[[bugs]]
+name = "the last byte of a hash is not compared"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "while index < 20 {", new = "while index < 19 {" },
+]
+caught_by = [
+  { program = "specification", test = "each_torrent_is_there_once_and_in_order", message = "the torrents of" },
+]
+
+[[bugs]]
+name = "torrents that failed keep the priority of the job"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "Why::Failed => 0,", new = "Why::Failed => self.priority," },
+]
+caught_by = [
+  { program = "specification", test = "a_child_runs_as_its_reason_says", message = "left: (Resolved, 7, 0) right: (Resolved, 0, 0)" },
+]
+
+[[bugs]]
+name = "torrents that had changed are read again at once"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "Why::Changed => 5,", new = "Why::Changed => 0," },
+]
+caught_by = [
+  { program = "specification", test = "a_child_runs_as_its_reason_says", message = "left: (AsNamed, 7, 0) right: (AsNamed, 7, 5)" },
+]
