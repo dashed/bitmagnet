@@ -1339,6 +1339,10 @@ name = "bitmagnet-routing-tree"
 version = "0.1.0"
 
 [[package]]
+name = "bitmagnet-save-tries"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-search"
 version = "0.1.0"
 dependencies = [
