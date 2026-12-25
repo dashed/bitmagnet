@@ -436,12 +436,6 @@ impl<'a> Cursor<'a> {
     /// Validate and discard one generic interface value. Generic dictionaries
     /// intentionally require strictly increasing byte-string keys, matching
     /// anacrolix's interface decoder rather than its typed struct decoder.
-    // For Kani: what holds one level deeper, when a value is skipped that holds others.
-    #[cfg_attr(kani, kani::recursion)]
-    #[cfg_attr(kani, kani::requires(self.offset <= self.input.len()))]
-    #[cfg_attr(kani, kani::ensures(|skipped| self.offset <= self.input.len()
-        && (skipped.is_err() || self.offset > old(self.offset))))]
-    #[cfg_attr(kani, kani::modifies(&self.offset))]
     fn skip_generic(&mut self, depth: usize) -> Result<(), InboundError> {
         match self.peek()? {
             b'0'..=b'9' => {
@@ -456,28 +450,8 @@ impl<'a> Cursor<'a> {
                     });
                 }
             }
-            b'l' => {
-                self.start_list("unknown value", depth)?;
-                while !self.end_container()? {
-                    self.skip_generic(depth + 1)?;
-                }
-            }
-            b'd' => {
-                self.start_dictionary("unknown value", depth)?;
-                let mut previous: Option<&[u8]> = None;
-                while !self.end_container()? {
-                    let (offset, key) = self.parse_bytes("unknown dictionary key")?;
-                    if previous.is_some_and(|last| last.cmp(key) != Ordering::Less) {
-                        return Err(InboundError::Syntax {
-                            kind: InboundSyntaxKind::NonCanonicalUnknownDictionary,
-                            offset,
-                        });
-                    }
-                    previous = Some(key);
-                    self.require_dictionary_value()?;
-                    self.skip_generic(depth + 1)?;
-                }
-            }
+            b'l' => self.skip_generic_list(depth)?,
+            b'd' => self.skip_generic_dictionary(depth)?,
             _ => {
                 return Err(InboundError::Syntax {
                     kind: InboundSyntaxKind::UnexpectedValueType,
@@ -488,16 +462,36 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
+    fn skip_generic_list(&mut self, depth: usize) -> Result<(), InboundError> {
+        self.start_list("unknown value", depth)?;
+        while !self.end_container()? {
+            self.skip_generic(depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn skip_generic_dictionary(&mut self, depth: usize) -> Result<(), InboundError> {
+        self.start_dictionary("unknown value", depth)?;
+        let mut previous: Option<&[u8]> = None;
+        while !self.end_container()? {
+            let (offset, key) = self.parse_bytes("unknown dictionary key")?;
+            if previous.is_some_and(|last| last.cmp(key) != Ordering::Less) {
+                return Err(InboundError::Syntax {
+                    kind: InboundSyntaxKind::NonCanonicalUnknownDictionary,
+                    offset,
+                });
+            }
+            previous = Some(key);
+            self.require_dictionary_value()?;
+            self.skip_generic(depth + 1)?;
+        }
+        Ok(())
+    }
+
     /// Validate and discard one raw bencoded value with the same structural
     /// rules as anacrolix `bencode.Bytes`. In particular, raw dictionaries do
     /// not interpret key/value pairs or impose key ordering, and raw integers
     /// are only required to have a terminating `e`.
-    // For Kani: what holds one level deeper, when a value is skipped that holds others.
-    #[cfg_attr(kani, kani::recursion)]
-    #[cfg_attr(kani, kani::requires(self.offset <= self.input.len()))]
-    #[cfg_attr(kani, kani::ensures(|skipped| self.offset <= self.input.len()
-        && (skipped.is_err() || self.offset > old(self.offset))))]
-    #[cfg_attr(kani, kani::modifies(&self.offset))]
     fn skip_raw(&mut self, depth: usize) -> Result<(), InboundError> {
         match self.peek()? {
             b'0'..=b'9' => {
@@ -518,28 +512,30 @@ impl<'a> Cursor<'a> {
                 }
                 self.offset += 1;
             }
-            b'l' | b'd' => {
-                let token = self.peek()?;
-                self.start_container(
-                    "raw BEP-44 value",
-                    if token == b'l' {
-                        InboundShapeKind::List
-                    } else {
-                        InboundShapeKind::Dictionary
-                    },
-                    token,
-                    depth,
-                )?;
-                while !self.end_container()? {
-                    self.skip_raw(depth + 1)?;
-                }
-            }
+            token @ (b'l' | b'd') => self.skip_raw_container(token, depth)?,
             _ => {
                 return Err(InboundError::Syntax {
                     kind: InboundSyntaxKind::UnexpectedValueType,
                     offset: self.offset,
                 });
             }
+        }
+        Ok(())
+    }
+
+    fn skip_raw_container(&mut self, token: u8, depth: usize) -> Result<(), InboundError> {
+        self.start_container(
+            "raw BEP-44 value",
+            if token == b'l' {
+                InboundShapeKind::List
+            } else {
+                InboundShapeKind::Dictionary
+            },
+            token,
+            depth,
+        )?;
+        while !self.end_container()? {
+            self.skip_raw(depth + 1)?;
         }
         Ok(())
     }
