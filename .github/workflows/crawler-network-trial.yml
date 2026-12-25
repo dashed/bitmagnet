@@ -25,7 +25,7 @@ jobs:
         with:
           go-version: "1.23.6"
       - name: With the repair
-        run: go test -tags integration -count=1 -v ./internal/database/postgres
+        run: go test -tags integration -count=1 -v ./internal/database/postgres ./internal/blocking
       - name: Without it, the test has to fail
         if: ${{ !cancelled() }}
         run: |
@@ -33,3 +33,21 @@ jobs:
           git diff --exit-code && exit 1
           if go test -tags integration -count=1 -v ./internal/database/postgres | tee out; then exit 1; fi
           grep 'there is no connection left' out
+      - name: Without the time limit, the flush has to hang
+        if: ${{ !cancelled() }}
+        run: |
+          git checkout internal
+          sed -i 's/context.WithTimeout(ctx, m.maxFlushTime)/context.WithCancel(ctx)/' internal/blocking/manager.go
+          git diff --exit-code && exit 1
+          if go test -tags integration -count=1 -timeout 60s -run AFlushWithoutAConnection ./internal/blocking > out 2>&1; then exit 1; fi
+          grep -m1 'test timed out' out
+      - name: Vet and lint
+        if: ${{ !cancelled() }}
+        run: |
+          git checkout internal
+          go vet ./... && go vet -tags integration ./internal/database/postgres ./internal/blocking
+      - uses: golangci/golangci-lint-action@v8
+        if: ${{ !cancelled() }}
+        with:
+          version: v2.1.6
+          args: --timeout=10m
