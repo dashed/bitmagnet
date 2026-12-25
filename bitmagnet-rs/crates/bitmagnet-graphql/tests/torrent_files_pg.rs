@@ -13,7 +13,8 @@ use std::process::Output;
 
 use async_graphql::{Request, Variables};
 use bitmagnet_db::{GooseHeadMismatch, PgPool};
-use bitmagnet_graphql::{admit_pg, build_runtime_schema, PgAdmissionError, RuntimeConfig};
+use bitmagnet_graphql::{admit_pg, build_runtime_schema, PgAdmissionError};
+use bitmagnet_service::health::HealthConfig;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
@@ -65,7 +66,7 @@ async fn real_pg_graphql_reads_match_go_without_mutation() {
     let schema = build_runtime_schema(
         "pg-parity".to_owned(),
         pool.clone(),
-        RuntimeConfig::default(),
+        HealthConfig::default(),
     );
     for case in load_cases(&parity_dir().join("corpus.jsonl")) {
         let response = schema

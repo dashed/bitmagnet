@@ -81,11 +81,11 @@ The owned scrape-worker checkpoint is
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa`.
+`59c7fabccae9b38571de878304f4e2a22281bde42a43d5b3223850d55f30764a`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
-`6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2`.
+`7e90724fae4c01b89ca70cd6f0be8f995cef6215cdff5ffb77785862e1c703a7`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
 `456d51e46e46be84619503544d918425134ef50b69fc3f99fbf9dc36e9370cf0`.
@@ -1022,9 +1022,10 @@ request cancels its pending reservation as far as later reservations permit,
 and lazy expiry owns no cleanup task.
 
 The requester accepts only `SocketAddr::V4`; IPv6 is rejected before socket
-construction. It creates `TcpSocket::new_v4`, enables `TCP_NODELAY`, enables
-zero linger with `set_zero_linger`, and only then starts the timed connect. It
-does not resolve DNS. Every wire write uses `write_all`, so partial writes are
+construction. `Reach::Public.connect` in `bitmagnet-dht` opens the connection.
+It refuses an address that isn't public, enables `TCP_NODELAY` and zero linger,
+and only then connects, within the time for that. The requester does not
+resolve DNS. Every wire write uses `write_all`, so partial writes are
 completed and actual I/O failure is typed without reproducing Go's controlled
 short-writer panic.
 
@@ -1057,7 +1058,7 @@ identity against the raw dictionary before returning `ParsedInfo`.
 
 The strict test-only consumer pins the seven-row, 35,519-byte LF JSONL oracle
 at SHA-256
-`6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2`.
+`7e90724fae4c01b89ca70cd6f0be8f995cef6215cdff5ffb77785862e1c703a7`.
 It recursively rejects unknown fields, rejects duplicate structural and map
 keys, requires explicit nullable branch keys, and pins the seven IDs,
 classifications, executions, five source digests, two dependency digests,
@@ -1772,7 +1773,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa`.
+`59c7fabccae9b38571de878304f4e2a22281bde42a43d5b3223850d55f30764a`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the

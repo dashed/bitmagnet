@@ -6,6 +6,7 @@ import (
 
 	"github.com/bitmagnet-io/bitmagnet/internal/concurrency"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/outbound"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
@@ -26,9 +27,11 @@ type Result struct {
 	RequestSuccessTotal prometheus.Collector `group:"prometheus_collectors"`
 	RequestErrorTotal   prometheus.Collector `group:"prometheus_collectors"`
 	RequestConcurrency  prometheus.Collector `group:"prometheus_collectors"`
+	RefusedAddresses    prometheus.Collector `group:"prometheus_collectors"`
 }
 
 func New(p Params) Result {
+	door := outbound.NewDoor(namespace, subsystem)
 	collector := newPrometheusCollector(requester{
 		clientID: protocol.RandomPeerID(),
 		timeout:  p.Config.RequestTimeout,
@@ -36,6 +39,7 @@ func New(p Params) Result {
 			Timeout:   3 * time.Second,
 			KeepAlive: -1,
 		},
+		pass: door.Pass,
 	})
 
 	return Result{
@@ -50,6 +54,7 @@ func New(p Params) Result {
 			},
 			limiter: concurrency.NewKeyedLimiter(rate.Every(time.Second/2), 4, 1000, time.Second*20),
 		},
+		RefusedAddresses:    door.Collector(),
 		RequestDuration:     collector.requestDuration,
 		RequestSuccessTotal: collector.requestSuccessTotal,
 		RequestErrorTotal:   collector.requestErrorTotal,
