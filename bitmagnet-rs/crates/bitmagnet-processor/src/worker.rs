@@ -1114,28 +1114,24 @@ pub fn register_already_blocked_metric(
     Ok(counter)
 }
 
-/// The `sqlstate_class` of a class that is not one of those below.
+/// The `sqlstate_class` values of the blocking-failure counter. The first that a
+/// SQLSTATE begins with is its class. A missing grant (`42501`) is kept apart from the
+/// rest of class `42`, which is schema drift (`42P01`, `42703`, ...). After a lock that
+/// was not free in time (`55P03`) the job is only put back. The others are connection,
+/// transaction rollback, resources, and operator intervention.
+const SQLSTATE_CLASSES: [&str; 7] = ["42501", "55P03", "08", "40", "42", "53", "57"];
+/// The `sqlstate_class` of any other SQLSTATE.
 const OTHER_LABEL: &str = "other";
-/// The `sqlstate_class` of a missing grant (insufficient_privilege), kept
-/// apart from the rest of class `42`, which is schema drift (`42P01`,
-/// `42703`, ...).
-const INSUFFICIENT_PRIVILEGE: &str = "42501";
-/// The SQLSTATE classes the blocking-failure counter names: connection,
-/// transaction rollback, access rule, resources, and operator intervention.
-/// Any other class is `other`.
-const SQLSTATE_CLASSES: [&str; 5] = ["08", "40", "42", "53", "57"];
 /// The `sqlstate_class` of a failure without a SQLSTATE.
 const NO_SQLSTATE_LABEL: &str = "none";
 
 fn sqlstate_class(sqlstate: Option<&str>) -> &'static str {
-    match sqlstate {
-        None => NO_SQLSTATE_LABEL,
-        Some(INSUFFICIENT_PRIVILEGE) => INSUFFICIENT_PRIVILEGE,
-        Some(sqlstate) => SQLSTATE_CLASSES
+    sqlstate.map_or(NO_SQLSTATE_LABEL, |sqlstate| {
+        SQLSTATE_CLASSES
             .into_iter()
             .find(|class| sqlstate.starts_with(class))
-            .unwrap_or(OTHER_LABEL),
-    }
+            .unwrap_or(OTHER_LABEL)
+    })
 }
 
 /// Register the counter of deletions that failed in `registry`, with every label
@@ -1146,14 +1142,13 @@ pub fn register_blocking_failure_metrics(
     let counter = IntCounterVec::new(
         prometheus::Opts::new(
             "bitmagnet_process_torrent_worker_blocking_failures_total",
-            "attempts of process_torrent jobs that could not delete a torrent and block its hash, or not ask whether it is blocked, by failed step (transaction, delete_torrents, bloom_filter) and SQLSTATE class (08, 40, 42501 = missing grant, 42 = rest of class 42, 53, 57, other = for example a lock that stays taken, none)",
+            "attempts of process_torrent jobs that could not delete a torrent and block its hash, or not ask whether it is blocked, by failed step (transaction, delete_torrents, bloom_filter) and SQLSTATE class (08, 40, 42501 = missing grant, 42 = rest of class 42, 53, 55P03 = a lock that stays taken, so the job is only put back, 57, other, none)",
         ),
         &["op", "sqlstate_class"],
     )?;
     for op in BlockStep::ALL {
-        for class in [INSUFFICIENT_PRIVILEGE]
+        for class in SQLSTATE_CLASSES
             .into_iter()
-            .chain(SQLSTATE_CLASSES)
             .chain([OTHER_LABEL, NO_SQLSTATE_LABEL])
         {
             counter.with_label_values(&[op.label(), class]);
@@ -2128,6 +2123,8 @@ mod tests {
             (Some("42501"), "42501"),
             (Some("42P01"), "42"),
             (Some("42703"), "42"),
+            (Some("55P03"), "55P03"),
+            (Some("55006"), "other"),
             (Some("53100"), "53"),
             (Some("57014"), "57"),
             (Some("23505"), "other"),

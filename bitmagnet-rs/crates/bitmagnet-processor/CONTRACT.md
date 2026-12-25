@@ -1981,9 +1981,9 @@ once for each attempt. All its series are there from the start.
 | `bloom_filter` | To lock, read or write the filter, also when a job only asks about a missing torrent |
 
 `sqlstate_class` is `42501` for a missing right, `42` for the rest of that class, `08`, `40`, `53` or `57`,
-`none` without an answer from PostgreSQL, and `other`. A lock that was not free in time is counted too, as
-`other`: nothing was deleted, though the job has not failed. The `op` of a flush that ran out of time,
-which was `other`, is gone with the flush.
+`none` without an answer from PostgreSQL, and `other`. **A lock that was not free in time is counted too, as
+`55P03`:** nothing was deleted, but the job is put back and has not failed. So an alert can leave it out, or
+wait longer for it. The `op` of a flush that ran out of time, which was `other`, is gone with the flush.
 
 **Limits.**
 

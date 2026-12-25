@@ -1917,7 +1917,7 @@ fn failures_counted(registry: &prometheus::Registry) -> BTreeMap<String, u64> {
         })
         .map(|series| series.split_once("} ").expect("a series and its value"))
         .collect();
-    assert_eq!(series.len(), 3 * 8, "{page}");
+    assert_eq!(series.len(), 3 * 9, "{page}");
     (series.into_iter())
         .map(|(labels, count)| (labels.to_owned(), count.parse().expect("a count")))
         .filter(|(_, count)| *count > 0)
@@ -2143,6 +2143,7 @@ async fn a_job_waits_for_a_locked_filter_without_losing_a_run() {
 
     let registry = prometheus::Registry::new();
     let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
+    let failures = bitmagnet_processor::register_blocking_failure_metrics(&registry).unwrap();
     let impatient = impatient_pool().await;
     let cooloff = Duration::from_millis(300);
     let worker = worker(
@@ -2152,7 +2153,8 @@ async fn a_job_waits_for_a_locked_filter_without_losing_a_run() {
             ..fast_config()
         },
     )
-    .with_metrics(metrics.clone());
+    .with_metrics(metrics.clone())
+    .with_blocking_failure_metrics(failures);
     let holder = lock_the_filter(&pool).await;
     let AdmittedConsumeOutcome::Abstained { job, .. } = worker.run_once().await.unwrap() else {
         panic!("the job did not wait for the filter");
@@ -2161,6 +2163,9 @@ async fn a_job_waits_for_a_locked_filter_without_losing_a_run() {
     assert_eq!(job_row(&pool, &deleting).await, before);
     assert!(torrent_exists(&pool, HASH_A).await);
     assert_eq!(metrics.with_label_values(&["abstained", "filter"]).get(), 1);
+    // An alert can tell it from a failure by its class.
+    let busy = BTreeMap::from([("op=\"bloom_filter\",sqlstate_class=\"55P03\"".to_owned(), 1)]);
+    assert_eq!(failures_counted(&registry), busy);
     worker.run_once().await.expect("run the other job");
     assert_eq!(job_status(&pool, &other).await, "processed");
 
@@ -2171,6 +2176,7 @@ async fn a_job_waits_for_a_locked_filter_without_losing_a_run() {
     assert_eq!((after.status.as_str(), after.retries), ("processed", 0));
     assert!(!torrent_exists(&pool, HASH_A).await);
     assert_eq!(blocked_now(&[HASH_A, HASH_B]).await, [HASH_A]);
+    assert_eq!(failures_counted(&registry), busy);
 }
 
 /// Someone who has the filter's lock.
