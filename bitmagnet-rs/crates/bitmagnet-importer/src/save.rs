@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use bitmagnet_db::place::{Hints, Jobs, SourceNames, Sources, Torrents};
-use bitmagnet_db::{BoundedError, Commit, Ended, SaveError, SaveInParts, Write};
+use bitmagnet_db::{BoundedError, Commit, CommitError, Ended, SaveError, SaveInParts, Write};
 use sqlx::PgPool;
 use tokio::time::Instant;
 
@@ -89,8 +89,8 @@ impl<F: FnMut(&[Numbered], &Ended) + Send> SaveInParts for Group<'_, F> {
         self.committing.clear();
         match commit {
             Commit::Done(()) => Ok(()),
-            Commit::RolledBack(error) => Err(error.into()),
-            Commit::Unknown(error) => Err(SaveError::Unknown(error.into())),
+            Commit::RolledBack(error) => Err(CommitError::RolledBack(error).into()),
+            Commit::Unknown(error) => Err(CommitError::Unknown(error).into()),
         }
     }
 
