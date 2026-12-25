@@ -1082,6 +1082,98 @@ A page never shows an old answer as if it were the one to its question, and neve
 | **The HTTP server of a program**<br>`bitmagnet-program/src/http.rs` | A client that keeps a connection by sending nothing, or keeps a program from ending. A server that spins if the process has no file descriptor left | The frame makes it, so its four programs have it. GraphQL calls `axum::serve`, which sets no limit for a request's head. Found in:<br>`bitmagnet-graphql/src/main.rs` | None. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44). |
 | **A decision without I/O**<br>`bitmagnet-batch-plan/src/lib.rs` | A rule that only a test with a database can check | The batch planner, the routing tree, the decoder, the filter and the books of the crawler's stages are like this already. The books are a crate without the standard library, so they can't do I/O. | The same for what the worker does with each torrent, and for the follower's next window. Only such code can be proven. |
 
+## What the crawler decides without a proof or a row
+
+CI looks for each module of `bitmagnet-dht-crawler-app` in which something can go one way or the other. It fails if one has neither a row above that names this program nor a line here. `python3 -B docs/dev/rust-rewrite/spec/assurance.py decisions` lists them all, with their functions. A module with a row can still have a decision that the row is not about. Then it is here as well, if somebody has noticed it: CI can't tell.
+
+Still open:
+
+- `bitmagnet-common/src/accept.rs`: After which errors a server of the program goes on taking connections, and after how long: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-common/src/backoff.rs`: How long the receive loop of the DHT waits after an error. `follower-wait` has proofs about the same function, for other programs: [#222](https://github.com/dashed/bitmagnet/issues/222).
+- `bitmagnet-common/src/metrics.rs`: Whether the metrics have an address of their own, and what a request there gets: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-common/src/serve.rs`: Which addresses the program can have, before it starts anything: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-common/src/signals.rs`: Which signals ask for a stop, and what a second one does: [#233](https://github.com/dashed/bitmagnet/issues/233).
+- `bitmagnet-db/src/config.rs`: Which settings of the database count if there are several: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-db/src/goose.rs`: Whether the database has the migration that the program needs: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-dht/src/announce_token.rs`: Which token a peer gets, and for which address it is good: [#221](https://github.com/dashed/bitmagnet/issues/221).
+- `bitmagnet-dht/src/dht_bootstrap_ping_producer.rs`: Which bootstrap nodes are asked, at which of their addresses, and when again: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_crawler_target.rs`: When the crawler looks for another random ID: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_discovered_node_find_worker.rs`: What an answer to `find_node` changes, and how the worker ends: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_discovered_node_ping_worker.rs`: What an answer to a ping changes, and how the worker ends: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`: To which of the workers a discovered node goes, and what is dropped if there is no room: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_discovery.rs`: What happens with a discovered node if nobody has room for it: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_dispatch.rs`: Which message is a query, and which reply belongs to which question: [#221](https://github.com/dashed/bitmagnet/issues/221).
+- `bitmagnet-dht/src/dht_info_hash_deduper.rs`: Which sampled hashes count as known already. That the cells of the filter are right is `filter-cells`: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_oldest_node_find_producer.rs`: Which old nodes are asked for other nodes, and when: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_oldest_node_ping_producer.rs`: Which old nodes are asked whether they are still there, and when: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_responder.rs`: What each query is answered, and what it changes in the tables: [#221](https://github.com/dashed/bitmagnet/issues/221).
+- `bitmagnet-dht/src/dht_runtime.rs`: How a question to a node ends, and what is still waited for at the end: [#220](https://github.com/dashed/bitmagnet/issues/220).
+- `bitmagnet-dht/src/dht_runtime_health.rs`: When the DHT counts as working: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-dht/src/dht_sample_infohashes_producer.rs`: Which nodes are asked for a sample of hashes, and when: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/krpc.rs`: Which fields a message has on the wire: [#221](https://github.com/dashed/bitmagnet/issues/221).
+- `bitmagnet-dht/src/ktable.rs`: Which command changes which of the tables, and which nodes a question to them gets: [#219](https://github.com/dashed/bitmagnet/issues/219).
+- `bitmagnet-dht/src/node_table.rs`: Which nodes are the closest ones, and under which address a node counts: [#219](https://github.com/dashed/bitmagnet/issues/219).
+- `bitmagnet-dht/src/receive.rs`: Which packets are taken, and which errors of the socket are waited out: [#222](https://github.com/dashed/bitmagnet/issues/222).
+- `bitmagnet-dht/src/scrape.rs`: Which length a filter of a scrape has to have: [#218](https://github.com/dashed/bitmagnet/issues/218).
+- `bitmagnet-dht/src/tokio_ipv4_udp.rs`: Which errors of the socket are about one peer alone: [#222](https://github.com/dashed/bitmagnet/issues/222).
+- `bitmagnet-dht-crawler/src/app_config.rs`: Which settings the crawler takes, and what they come to: [#225](https://github.com/dashed/bitmagnet/issues/225).
+- `bitmagnet-dht-crawler/src/blocked_torrents.rs`: Which hashes are taken out because they are blocked: [#226](https://github.com/dashed/bitmagnet/issues/226).
+- `bitmagnet-dht-crawler/src/downstream_composition.rs`: Which sizes of queues and stages are refused: [#225](https://github.com/dashed/bitmagnet/issues/225).
+- `bitmagnet-dht-crawler/src/get_peers.rs`: What follows for a hash from the answer who has it: [#227](https://github.com/dashed/bitmagnet/issues/227).
+- `bitmagnet-dht-crawler/src/node_query.rs`: Whether a node is asked, what the table learns from it, and which nodes go back: [#227](https://github.com/dashed/bitmagnet/issues/227).
+- `bitmagnet-dht-crawler/src/observe_info_hash.rs`: How the mode that saves nothing takes its hashes, and when it ends: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-dht-crawler/src/observe_only_supervisor.rs`: In which order the mode that saves nothing starts and ends, and whether that end is a good one: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`: Which messages of a peer are taken, and when it is given up: [#228](https://github.com/dashed/bitmagnet/issues/228).
+- `bitmagnet-dht-crawler/src/persist_source.rs`: Which counts of a scrape are saved for which hash: [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-dht-crawler/src/persist_torrent.rs`: Which rows a torrent gets, which of its files are left out, and which job: [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-dht-crawler/src/persist_torrent_worker.rs`: Which torrents of a batch are saved, and which go on to be scraped: [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-dht-crawler/src/pg_save.rs`: What becomes of a batch after each answer of the database: [#231](https://github.com/dashed/bitmagnet/issues/231).
+- `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`: Which sources are written: [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs`: What the database already has of a hash: [#226](https://github.com/dashed/bitmagnet/issues/226).
+- `bitmagnet-dht-crawler/src/pg_torrent_v2_lookup.rs`: Which hashes of version 2 the database already has: [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-dht-crawler/src/rate_limited_meta_info_requester.rs`: Whether it is a peer's turn: [#223](https://github.com/dashed/bitmagnet/issues/223).
+- `bitmagnet-dht-crawler/src/scrape.rs`: What follows for a hash from the answer how many have it: [#227](https://github.com/dashed/bitmagnet/issues/227).
+- `bitmagnet-dht-crawler/src/search.rs`: Whether nodes and peers are still asked after a stop: [#227](https://github.com/dashed/bitmagnet/issues/227).
+- `bitmagnet-dht-crawler/src/stage/books.rs`: Which call of the ledger belongs to what a stage does, and what is counted if a batch is dropped: [#38](https://github.com/dashed/bitmagnet/issues/38).
+- `bitmagnet-dht-crawler-app/src/app_config.rs`: Which deadlines for the stop are refused: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-dht-crawler-app/src/http.rs`: When the crawler says that it is ready: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-dht-crawler-app/src/process.rs`: What starts first, and which end is reported as a good one: [#233](https://github.com/dashed/bitmagnet/issues/233).
+- `bitmagnet-model/src/enums.rs`: Which kind of file a name stands for: [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-program/src/http.rs`: How long the last requests are still served: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-program/src/lib.rs`: In which order a program starts and stops, and with which code it ends: [#233](https://github.com/dashed/bitmagnet/issues/233).
+- `bitmagnet-program/src/task.rs`: Whether a task of the frame ends before the deadline: [#233](https://github.com/dashed/bitmagnet/issues/233).
+- `bitmagnet-save-plan/src/chunks.rs`: Which rows go into one statement, and which torrents into one job: [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-save-plan/src/lib.rs`: Which finds of a batch are saved: [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-save-plan/src/names.rs`: Which names belong to the same torrent: [#230](https://github.com/dashed/bitmagnet/issues/230).
+
+Nothing to prove for the crawler:
+
+- `bitmagnet-batch-plan/src/lib.rs`: Of the queue workers, see `batch-plan`. The crawler adds jobs and runs none.
+- `bitmagnet-common/src/go.rs`: Reads settings of other programs. The crawler has a reader of its own in `app_config.rs`.
+- `bitmagnet-common/src/lib.rs`: Sets up what is printed. Nothing is done because of it.
+- `bitmagnet-common/src/on_disk.rs`: For files on the disk. The crawler writes none.
+- `bitmagnet-common/src/seldom.rs`: How often a warning is printed. Nothing is done because of it.
+- `bitmagnet-db/src/bounded.rs`: Transactions of the workers, see `commit-outcome`. The crawler still begins its own.
+- `bitmagnet-db/src/write.rs`: Transactions of the workers, see `lock-order`. The crawler still begins its own.
+- `bitmagnet-fts/src/lib.rs`: The text search of other programs. The crawler writes no search text.
+- `bitmagnet-fts/src/tokenizer.rs`: The text search of other programs. The crawler writes no search text.
+- `bitmagnet-lock-order/src/lib.rs`: Of the workers' transactions, see `lock-order`. The crawler still begins its own.
+- `bitmagnet-model/src/blob.rs`: What can go one way or the other here is the reading of a list of files. The crawler only writes them.
+- `bitmagnet-model/src/info_hash.rs`: Reads a hash from text. The crawler gets its hashes as bytes.
+- `bitmagnet-model/src/torrent.rs`: Reads a torrent from the database. The crawler only writes them.
+- `bitmagnet-program/src/grpc.rs`: For programs that answer gRPC. The crawler has no such server.
+- `bitmagnet-program/src/measures.rs`: Puts the numbers of the work beside those of the process. Nothing is done because of them.
+- `bitmagnet-queue/src/backoff.rs`: Of the queue workers, see `backoff`. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/claim.rs`: Of the queue workers, see `queue-one-owner`. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/cleanup.rs`: Of the queue workers, see `queue-cleanup`. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/cleanup/sweep.rs`: Of the queue workers, see `cleanup-sweep`. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/job.rs`: How a status is written as text. The crawler's jobs all have the same one.
+- `bitmagnet-queue/src/message.rs`: What can go one way or the other here are the jobs for batches and for lists of files. The crawler adds neither.
+- `bitmagnet-queue/src/pg.rs`: Reads the status of a job. The crawler adds jobs and reads none.
+- `bitmagnet-queue/src/process_torrent_pg.rs`: Of the queue workers. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/settlement.rs`: Of the queue workers, see `job-settlement`. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/worker.rs`: Of the queue workers, see `worker-loop`. The crawler adds jobs and runs none.
+
 ## Modules that no program uses
 
 CI fails if there is another one, or if one of these is wired up or gone.

@@ -73,6 +73,8 @@ with `campaigns.txt`. It fails if
 - another file does what only the owner may do, for example `INSERT INTO queue_jobs`
 - a guarantee names a rule of [Semguard](../../../../bitmagnet-rs/.semguard/README.md) that doesn't exist, or no guarantee names one that does
 - a module is used by no program and isn't on the list of those
+- the crawler can decide something in a module that has no row and is not under `[decisions]` with an issue, or with
+  the reason why there is nothing to prove
 
 **To move a guarantee up, or to close a way around its owner, change its block in `assurance.toml` and
 run `assurance.py write`.** Guard the place with a rule of Semguard if you can: that resolves names, so it
@@ -82,11 +84,13 @@ are explained at the top of that file, and `evidence.py` says what a campaign is
 
 **What it can't see:** whether a theorem or a model says what the promise means, and whether a driver gets to
 the owner's code or only has it built in. For level 5 a row says in words what each proof states, so that a
-reviewer can compare. The rest is up to the reviewer too.
+reviewer can compare. The rest is up to the reviewer too. Nor can it see a new decision in a module that has a row
+already: the row says what its proofs are about, and `assurance.py decisions` prints the functions beside it.
 
 ```sh
 docs/dev/rust-rewrite/spec/assurance.py check
-docs/dev/rust-rewrite/spec/assurance.py controls   # plants one wrong thing of each kind
+docs/dev/rust-rewrite/spec/assurance.py controls    # plants one wrong thing of each kind
+docs/dev/rust-rewrite/spec/assurance.py decisions   # each module and function in which the crawler decides something
 ```
 
 ## What CI has to run
