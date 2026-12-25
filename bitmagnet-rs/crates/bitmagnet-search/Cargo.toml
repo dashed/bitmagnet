@@ -71,3 +71,8 @@ workspace = true
 name = "follow_drive"
 path = "tests/follow_drive.rs"
 harness = false
+
+[[test]]
+name = "pages_drive"
+path = "tests/pages_drive.rs"
+harness = false

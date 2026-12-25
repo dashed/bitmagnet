@@ -34,6 +34,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
+| DHT crawler | [A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other](#torrent-two-names) | L1, L2, L3 | L3 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
@@ -59,6 +60,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
+| Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
 
@@ -338,6 +340,25 @@ A batch of torrents is saved together with jobs that will read it, or not at all
 - **Done when:** `INSERT INTO queue_jobs` is left in one file of the workspace, and the old writer is refused by the driver.
 - **Depends on:** queue-covers-change, [#39](https://github.com/dashed/bitmagnet/issues/39)
 
+### torrent-two-names
+
+A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/save_filter.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\bsaved_under_other_hash\(` only in `bitmagnet-dht-crawler/src/info_hash_triage.rs`, `bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs`; `\.take_out\(` only in `bitmagnet-dht-crawler/src/persist_torrent_worker.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/torrent_two_names.spock`
+- **Evidence:** `model torrent_two_names::*`, `driver torrent_two_names::*rust_crawler*`
+- **Controls:** in the same campaigns
+- **Bounds:** One or two torrents and one crawler, in the model and in the driver.
+- **Missing:** Nothing for level 3. Two crawlers that save at the same time can still save a torrent under both of its hashes: the database has no rule against it, and no run tries it.
+- **Architecture:** None.
+- **Way to L3:** Spock drives the real triage, the real save and the real filter on PostgreSQL, with the model that also holds the Go crawler.
+- **Done when:** The driver refuses the triage and the save as they were, and a save that blocks a torrent which is here.
+- **Depends on:** crawler-save
+
 ### crawler-metadata
 
 Metadata is taken only if it has the hash that was asked for.
@@ -346,14 +367,14 @@ Metadata is taken only if it has the hash that was asked for.
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `\bparse_info_bytes\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`, `bitmagnet-metainfo/src/lib.rs`; `\bVerifiedInfo::new\(|\bParsedInfo \{` only in `bitmagnet-metainfo/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** L4, L5. Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are.
-- **Evidence:** `harness bitmagnet_metainfo::verified::proofs::*`
-- **Controls:** 8 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`
+- **Now:** L4, L5. Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are. That goes for the comparison, and for the one function that calls it with the hash that was asked for.
+- **Evidence:** `harness bitmagnet_metainfo::proofs::*`, `harness bitmagnet_metainfo::verified::proofs::*`
+- **Controls:** 12 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`
 - **Bounds:** Any 20 and any 32 bytes stand for the two digests. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
 - **Missing:** Nothing for level 5. Assumed: `sha1` and `sha2` compute what they say, and nobody finds other metadata with the same digest. Outside of the proof: the sockets, and what the parser makes of the bytes.
 - **Architecture:** Done: the comparison makes a value that nothing else can make, and the parser takes only that.
 - **Way to L5:** Types for the ways around it, and Kani for the comparison.
-- **Done when:** The harness runs in CI. A comparison that is left out, one of a part of the hash, and one that takes nothing are each refused.
+- **Done when:** The harnesses run in CI. A comparison that is left out, one of a part of the hash, one with another hash than the one that was asked for, and one that takes nothing are each refused.
 
 ### identities
 
@@ -782,10 +803,28 @@ The pages of a torrent search neither skip nor repeat a torrent while nothing ch
 - **Now:** none.
 - **Evidence:** none that gives a level
 - **Controls:** none yet
-- **Missing:** The path index gives equal candidates in the order of their place in its files, which an update can change. And a client that reads page by page, in a model and against the real server.
-- **Architecture:** The index orders equal candidates by their info hash.
-- **Way to L3:** Spock updates the real index while a client reads page by page.
-- **Done when:** An order that depends on the place in the index is refused.
+- **Missing:** A client that reads the real server page by page, while the database and the index change. For the index alone there is one, see [path-index-order](#path-index-order).
+- **Architecture:** None.
+- **Way to L3:** Spock updates the database while a client reads the real server page by page.
+- **Done when:** An order without the last key is refused, for PostgreSQL and for the index.
+
+### path-index-order
+
+Equal candidates of the path index keep their order when it writes a torrent again or merges its files.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/pathsearch/best.rs`
+- **Programs:** `bitmagnet-search`
+- **Choke points:** `\bTopDocs\b` only in `bitmagnet-search/src/query.rs`
+- **Ways around it:** The main index still sorts with Tantivy's own collector.
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/path_pages.spock`
+- **Evidence:** `model path_pages::*`, `driver path_pages::*`, `test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index`
+- **Controls:** in the same campaigns
+- **Bounds:** Four torrents with one text. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index).
+- **Missing:** The order for every set of documents, sizes and limits.
+- **Architecture:** Which documents are kept is decided by a function that knows no Tantivy.
+- **Way to L5:** Kani or Aeneas on that function.
+- **Done when:** A limit that is applied before the info hashes are compared is refused by the proof.
 
 ### torznab-pages
 
