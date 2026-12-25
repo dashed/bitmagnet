@@ -24,7 +24,7 @@ file.
 | `torrents` | `SELECT`, `DELETE`, `UPDATE (updated_at)` | reading and deleting; `UPDATE` only for the row lock |
 | `torrent_hints` | `SELECT`, `UPDATE (updated_at)` | the same |
 | `deleted_torrents` | `SELECT (info_hash)`, `INSERT (info_hash, deleted_at)`, `UPDATE (deleted_at)` | the trigger that records a deletion runs with the worker's rights |
-| `torrents_torrent_sources` | `SELECT` | seeders, leechers and the date |
+| `torrents_torrent_sources` | `SELECT`, `UPDATE (updated_at)` | seeders, leechers and the date; `UPDATE` only for the row lock of a deletion |
 | `torrent_contents` | `SELECT`, `INSERT`, `DELETE`, and `UPDATE` of all but `id`, `info_hash`, `created_at` and `published_at` | the result |
 | `content` | `SELECT`, `INSERT`, and `UPDATE` of all but `type`, `source`, `id` and `created_at` | the content that it found |
 | `content_attributes`, `content_collections`, `content_collections_content` | `SELECT`, `INSERT` | what belongs to it |
@@ -1769,9 +1769,16 @@ writer of an association or a hint leaves the torrent's row as it was. So a comp
 one statement would miss a classification that it had just waited for. The torrent is
 locked last because the workers and the importer also come to it last, by a foreign key.
 
+Just before the deletion it locks the torrent's rows in `torrents_torrent_sources`, which go with
+it. A crawler updates those without a lock on the torrent, and Go's updates those of many torrents
+in the order in which they arrived. A deletion that waited for one of them could be a deadlock's
+victim, or make the crawler one. So it doesn't wait: if someone is writing a source of a torrent
+right now, the torrent counts as changed.
+
 To lock a row, PostgreSQL asks for `UPDATE` on at least one column of its table. So the
-worker's role needs that on `torrents` and on `torrent_hints`. `GRANT UPDATE (updated_at)` is
-enough. Without it on `torrent_hints`, every job that deletes fails with `permission denied`.
+worker's role needs that on `torrents`, `torrent_hints` and `torrents_torrent_sources`.
+`GRANT UPDATE (updated_at)` is enough. Without it on one of the last two, every job that deletes
+fails with `permission denied`.
 Without it on `torrents`, every job does (Milestone 16). All its rights are listed under
 [Rights in the database](#rights-in-the-database).
 
@@ -1843,14 +1850,16 @@ only once, before it writes. What changes later has a job that runs later, howev
 **Locks.** To save a torrent, the worker locks its row `FOR NO KEY UPDATE` and its
 associations `FOR UPDATE`. A crawler that adds a source, or an importer that adds the first
 hint, does not wait for that. Such a hint was written after the comparison, and its own job reads
-it. To delete a torrent, the worker takes `FOR UPDATE` on all of them, as in Milestone 15.
+it. To delete a torrent, the worker takes `FOR UPDATE` on all of them and on its sources, as in
+Milestone 15.
 
 A job never waits for these locks (`SKIP LOCKED`). A torrent that someone is writing counts
 as changed. One that has changed is not locked, so nobody waits for the worker because of it.
 
 **Grants.** Every job that saves something needs `UPDATE` on at least one column of
 `torrents`, as PostgreSQL asks for that to lock a row. `GRANT UPDATE (updated_at)` is enough.
-Before, only a job that deletes needed it. `torrent_hints` still needs it only for deletions.
+Before, only a job that deletes needed it. `torrent_hints` and `torrents_torrent_sources` need it
+only for deletions.
 Without it, jobs fail with `permission denied`, so the grant has to come before the worker.
 
 Whoever queues a job with `ensure_process_torrent_jobs` (migration 38) needs `INSERT` on
@@ -2008,7 +2017,7 @@ once for each attempt. All its series are there from the start.
 | `op` | What failed |
 | --- | --- |
 | `transaction` | To begin or commit it. After a commit that failed without an answer the torrents may be gone all the same. The next attempt then finds them blocked |
-| `delete_torrents` | To lock the torrents or to delete them, with the audit trigger. For the locks a role needs `UPDATE` on a column of `torrents`, `torrent_hints` and `torrent_contents` |
+| `delete_torrents` | To lock the torrents or to delete them, with the audit trigger. For the locks a role needs `UPDATE` on a column of `torrents`, `torrent_hints`, `torrent_contents` and `torrents_torrent_sources` |
 | `bloom_filter` | To lock, read or write the filter, also when a job only asks about a missing torrent |
 
 `sqlstate_class` is `42501` for a missing right, `42` for the rest of that class, `08`, `40`, `53` or `57`,

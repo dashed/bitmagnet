@@ -28,7 +28,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/metainfo_requester.jsonl"
 ));
-const FIXTURE_SHA256: &str = "6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2";
+const FIXTURE_SHA256: &str = "7e90724fae4c01b89ca70cd6f0be8f995cef6215cdff5ffb77785862e1c703a7";
 const FIXTURE_BYTE_LENGTH: usize = 35_519;
 
 const IDS: [&str; 7] = [
