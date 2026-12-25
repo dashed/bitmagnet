@@ -1027,9 +1027,12 @@ def control_workflows():
     if verified.COUNTS.keys() != verified.PUBLISHES.keys():
         yield "COUNTS and PUBLISHES are not about the same workflows"
     for name, jobs in verified.COUNTS.items():
-        if jobs != counts.get(name):
-            yield (f"{name} has other jobs than COUNTS in verified.py: {sorted(jobs ^ counts.get(name, set()))}. "
-                   "All that check something belong there")
+        there = counts.get(name, set())
+        for job in sorted(there - jobs):
+            yield (f'{name} has a new job. Add "{job}", to COUNTS["{name}"] in .github/verified.py, if it checks '
+                   "something. A job that only publishes an image belongs into PUBLISHES")
+        for job in sorted(jobs - there):
+            yield f'{name} no longer has the job "{job}". Take it out of COUNTS["{name}"] in .github/verified.py'
     if elsewhere != verified.ELSEWHERE.keys():
         yield f"ELSEWHERE is not what depends on the event: {elsewhere ^ verified.ELSEWHERE.keys()}"
     waits = (verified.ROOT / WORKFLOWS / "verified.yml").read_text().partition("types:")[0]
