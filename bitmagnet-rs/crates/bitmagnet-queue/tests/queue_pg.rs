@@ -201,6 +201,100 @@ async fn every_kind_of_claim_gives_up_on_a_held_lock() {
     }
 }
 
+/// A deadline doesn't move, so a job that is past it fails for good, whichever
+/// way it is claimed and however many retries it has left. Each poll here comes
+/// when a pause after a failure would be over: a job that got another try would
+/// be claimed again each time, and never end.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
+async fn an_expired_job_fails_for_good_whichever_way_it_is_claimed() {
+    const PAYLOAD: &str = r#"{"ClassifierWorkflow":"default","ClassifierFlags":
+        {"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false},
+        "InfoHashes":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}"#;
+    let pool = connect().await;
+    let store = QueueStore::new(pool.clone());
+    let process_torrent = |admission| Claim::ProcessTorrent {
+        admission,
+        excluded_ids: Vec::new(),
+    };
+    let claims = [
+        Claim::Next("another_queue"),
+        Claim::Next(PROCESS_TORRENT_BATCH),
+        process_torrent(ProcessTorrentAdmission::FlagsOff),
+        process_torrent(ProcessTorrentAdmission::FlagsOffOrOn),
+        process_torrent(ProcessTorrentAdmission::Organic { max_priority: 0 }),
+        process_torrent(ProcessTorrentAdmission::Sole),
+    ];
+    let expired = |retries| {
+        format!("failed after {retries} retries: the job did not complete before its deadline")
+    };
+    for claim in claims {
+        for (status, retries, deadline, want) in [
+            ("pending", 0, -1, expired(0)),
+            ("retry", 1, -1, expired(1)),
+            ("retry", 1, 3_600, "processed after 2 retries".to_owned()),
+        ] {
+            reset(&pool).await;
+            seed(
+                &pool,
+                "job",
+                claim.queue(),
+                status,
+                0,
+                -1,
+                retries,
+                3,
+                PAYLOAD,
+            )
+            .await;
+            sqlx::query(
+                "UPDATE queue_jobs SET deadline = clock_timestamp() + make_interval(secs => $1)",
+            )
+            .bind(f64::from(deadline))
+            .execute(&pool)
+            .await
+            .expect("set the deadline");
+            let mut polls = Vec::new();
+            for _ in 0..3 {
+                let polled = consume::consume(&store, claim.clone(), |_| async {
+                    assert!(deadline > 0, "the handler of an expired job ran");
+                    JobVerdict::Complete
+                })
+                .await
+                .expect("poll");
+                polls.push(match polled {
+                    AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => "empty".to_owned(),
+                    AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
+                        format!("processed after {} retries", job.retries)
+                    }
+                    AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error }) => {
+                        format!("failed after {} retries: {error}", job.retries)
+                    }
+                    other => format!("{other:?}"),
+                });
+                make_ready(&pool, "job").await;
+            }
+            assert_eq!(
+                polls,
+                [want.as_str(), "empty", "empty"],
+                "{claim:?}, {status}"
+            );
+            let (stored, stored_retries, error): (String, i32, Option<String>) =
+                sqlx::query_as("SELECT status::text, retries, error FROM queue_jobs")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read the job back");
+            let error = error.map(|error| format!(": {error}")).unwrap_or_default();
+            assert_eq!(
+                format!("{stored} after {stored_retries} retries{error}"),
+                want,
+                "{claim:?}, {status}"
+            );
+        }
+    }
+    pool.close().await;
+}
+
 /// One `process_torrent` job left over from an earlier batch, such as one that
 /// waits for its retry, must not keep the other pages of the next batch out of
 /// the queue. `TestABatchThatMeetsActiveJobs` has the same history in Go, and
@@ -1832,35 +1926,6 @@ async fn queue_runtime_matches_go_contract() {
     .await
     .expect("read the terminal failure");
     assert_eq!(stored, ("failed".to_owned(), 2, true, "third".to_owned()));
-
-    // Pin the Go deadline quirk: expiry is checked before a retry increment and
-    // the handler is not called.
-    seed(
-        &pool,
-        "deadline",
-        PROCESS_TORRENT,
-        "retry",
-        0,
-        -1,
-        1,
-        3,
-        "{}",
-    )
-    .await;
-    sqlx::query("UPDATE queue_jobs SET deadline = clock_timestamp() - interval '1 second' WHERE id = 'deadline'")
-        .execute(&pool)
-        .await
-        .expect("expire deadline");
-    assert!(matches!(
-        consume_one(&store, PROCESS_TORRENT, |_| async {
-                panic!("expired handler must not run");
-                #[allow(unreachable_code)]
-                Ok::<(), String>(())
-            })
-            .await
-            .expect("settle expired job"),
-        ConsumeOutcome::RetryScheduled { ref job, .. } if job.retries == 1
-    ));
 
     // Go recovers handler panics; Rust must also settle them instead of
     // crash-looping forever on the same locked row.
