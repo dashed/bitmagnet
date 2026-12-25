@@ -1134,7 +1134,20 @@ driver user_changes::a_purge_waits        works  refused_enabled at State::commi
 driver user_changes::a_server_classifies  works  diverges at State::commit in contents
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
-generated search_parity  passed 500 tests
+generated search_parity  passed 500 tests, seed 20261224
+    reached a page after the end; a query that finds something; another page
+    reached contentType counts; contentType filters; contentType filters alone; genre counts
+    reached genre filters; genre filters alone; language counts; language filters
+    reached language filters alone; nothing; publishedAt filters; several, by filesCount
+    reached several, by leechers; several, by name; several, by publishedAt
+    reached several, by relevance; several, by seeders; several, by size
+    reached several, by updatedAt; size filters; torrentFileType counts
+    reached torrentFileType filters; torrentFileType filters alone; torrentSource counts
+    reached torrentSource filters; torrentSource filters alone; torrentTag counts
+    reached torrentTag filters; torrentTag filters alone; torrents on the page
+    reached torrents that are level; videoResolution counts; videoResolution filters
+    reached videoResolution filters alone; videoSource counts; videoSource filters
+    reached videoSource filters alone
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
