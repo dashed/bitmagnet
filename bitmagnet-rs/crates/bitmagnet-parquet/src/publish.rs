@@ -224,6 +224,10 @@ impl Layout {
             match lock.try_lock() {
                 Ok(()) => return Ok(lock),
                 Err(TryLockError::WouldBlock) if begin.elapsed() < patience => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "until another command lets go of the lock, up to a time limit"
+                    )]
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(TryLockError::WouldBlock) => {
