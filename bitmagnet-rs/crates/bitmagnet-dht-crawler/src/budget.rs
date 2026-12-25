@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bitmagnet_metadata_exchange::TOO_LARGE;
 use bitmagnet_metainfo::ParsedInfo;
+use tokio::sync::futures::Notified;
 use tokio::sync::Notify;
 use tokio::time::{timeout_at, Instant};
 
@@ -168,37 +169,36 @@ impl Share {
             id: self.id,
         };
         let mut has_waited = false;
-        loop {
-            // From here on this hears of everything that is given back.
-            let freed = budget.freed.notified();
-            if self.take(size)? {
-                return Ok(());
-            }
+        while let Some(freed) = self.take(&budget, size)? {
             if !has_waited {
                 has_waited = true;
                 budget.lock().waits += 1;
             }
-            if timeout_at(until, freed).await.is_err() {
-                return Err(BudgetError::NoRoom);
-            }
+            let heard = timeout_at(until, freed).await;
+            heard.map_err(|_| BudgetError::NoRoom)?;
         }
+        Ok(())
     }
 
-    /// Makes the share this large if there is room. If there is none, it says so by `false` if this share can
-    /// wait for it.
-    fn take(&mut self, size: usize) -> Result<bool, BudgetError> {
-        let took = self
-            .budget
-            .lock()
-            .take(&self.budget.limits, self.id, self.held, size)?;
-        if took {
-            let gives_back = size < self.held;
-            self.held = size;
-            if gives_back {
-                self.budget.freed.notify_waiters();
-            }
+    /// Makes the share this large if there is room. If there is none and this share can wait for it, it returns
+    /// what to wait for.
+    fn take<'a>(
+        &mut self,
+        budget: &'a Inner,
+        size: usize,
+    ) -> Result<Option<Notified<'a>>, BudgetError> {
+        let mut state = budget.lock();
+        if !state.take(&budget.limits, self.id, self.held, size)? {
+            // Nobody can give anything back without the lock, so this hears of all that is given back later.
+            return Ok(Some(budget.freed.notified()));
         }
-        Ok(took)
+        drop(state);
+        let gives_back = size < self.held;
+        self.held = size;
+        if gives_back {
+            budget.freed.notify_waiters();
+        }
+        Ok(None)
     }
 }
 
@@ -269,7 +269,7 @@ impl Drop for StopWaiting<'_> {
 impl Drop for Share {
     fn drop(&mut self) {
         // Nothing is always there.
-        let _ = self.take(0);
+        let _ = self.take(&Arc::clone(&self.budget), 0);
     }
 }
 
