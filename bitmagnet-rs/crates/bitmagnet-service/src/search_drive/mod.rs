@@ -398,6 +398,9 @@ impl Run {
             Phase::Idle | Phase::Answered => {
                 world.relay.holds(request).is_none() && !world.index.is_asked(request)
             }
+            // PostgreSQL's own search asks for the page, the count and the facets at once, each with
+            // a connection of its own. That of the page can still be on its way.
+            Phase::Searching => world.relay.seen(request, Kind::Page) > 0,
             _ => true,
         }
     }

@@ -31,8 +31,10 @@ type dhtInboundExpected struct {
 type dhtInboundScenario struct {
 	id, wire, rustErrorClass string
 	rustAccepted             bool
-	rustProjectionLoss       bool
-	paddingDatagramBytes     int
+	// rustLeavesOut removes what Rust does not read from what Go has read.
+	rustLeavesOut        func(*dht.Msg)
+	rustProjectionLoss   bool
+	paddingDatagramBytes int
 }
 
 func TestGenerateDHTInboundFixtures(t *testing.T) {
@@ -50,7 +52,7 @@ func TestGenerateDHTInboundFixtures(t *testing.T) {
 		{id: "top_r_wrong_type", wire: "d1:r0:1:t2:aa1:y1:re", rustErrorClass: "shape"},
 		{id: "top_e_wrong_type", wire: "d1:ei1e1:t2:aa1:y1:ee", rustErrorClass: "shape"},
 		{id: "top_ip_wrong_type", wire: "d2:ipi1e1:t2:aa1:y1:re", rustErrorClass: "shape"},
-		{id: "top_ip_short_hardening", wire: "d2:ip3:abc1:t2:aa1:y1:re", rustErrorClass: "compact"},
+		{id: "top_ip_short_left_out", wire: "d2:ip3:abc1:t2:aa1:y1:re", rustAccepted: true, rustLeavesOut: func(m *dht.Msg) { m.IP = dht.NodeAddr{} }},
 		{id: "top_ro_wrong_type", wire: "d2:rod1:a0:e1:t2:aa1:y1:qe", rustErrorClass: "shape"},
 		{id: "top_v_wrong_type", wire: "d1:t2:aa1:vi1e1:y1:qe", rustErrorClass: "shape"},
 		{id: "unsorted_top", wire: "d1:y1:q1:t2:aa1:q4:pinge", rustAccepted: true},
@@ -123,16 +125,17 @@ func TestGenerateDHTInboundFixtures(t *testing.T) {
 		{id: "known_integer_i64_max", wire: "d1:ad2:id" + zero20 + "4:porti9223372036854775807ee1:t2:aa1:y1:qe", rustAccepted: true},
 		{id: "known_integer_i64_overflow", wire: "d1:ad2:id" + zero20 + "4:porti9223372036854775808ee1:t2:aa1:y1:qe", rustErrorClass: "shape"},
 		{id: "unknown_giant_integer", wire: "d1:t2:aa1:y1:q1:zi184467440737095516160000ee", rustAccepted: true},
-		{id: "args_v_canonical_excluded", wire: "d1:ad2:id" + zero20 + "1:v3:fooe1:t2:aa1:y1:qe", rustErrorClass: "unsupported"},
+		{id: "args_v_canonical", wire: "d1:ad2:id" + zero20 + "1:v3:fooe1:t2:aa1:y1:qe", rustAccepted: true, rustProjectionLoss: true},
 		{id: "args_v_unsorted_dictionary", wire: "d1:ad2:id" + zero20 + "1:vd1:b0:1:a0:ee1:t2:aa1:y1:qe", rustErrorClass: "syntax"},
 		{id: "args_v_duplicate_dictionary", wire: "d1:ad2:id" + zero20 + "1:vd1:a0:1:a0:ee1:t2:aa1:y1:qe", rustErrorClass: "syntax"},
 		{id: "args_v_noncanonical_integer", wire: "d1:ad2:id" + zero20 + "1:vi00ee1:t2:aa1:y1:qe", rustErrorClass: "syntax"},
 		{id: "args_v_malformed_pair", wire: "d1:ad2:id" + zero20 + "1:vd1:aee1:t2:aa1:y1:qe", rustErrorClass: "syntax"},
-		{id: "return_v_canonical_excluded", wire: "d1:rd2:id" + zero20 + "1:v3:fooe1:t2:aa1:y1:re", rustErrorClass: "unsupported"},
-		{id: "return_v_unsorted_dictionary_excluded", wire: "d1:rd2:id" + zero20 + "1:vd1:b0:1:a0:ee1:t2:aa1:y1:re", rustErrorClass: "unsupported"},
-		{id: "return_v_duplicate_dictionary_excluded", wire: "d1:rd2:id" + zero20 + "1:vd1:a0:1:a0:ee1:t2:aa1:y1:re", rustErrorClass: "unsupported"},
-		{id: "return_v_noncanonical_integer_excluded", wire: "d1:rd2:id" + zero20 + "1:vi00ee1:t2:aa1:y1:re", rustErrorClass: "unsupported"},
-		{id: "return_v_malformed_pair_excluded", wire: "d1:rd2:id" + zero20 + "1:vd1:aee1:t2:aa1:y1:re", rustErrorClass: "unsupported"},
+		{id: "return_v_canonical", wire: "d1:rd2:id" + zero20 + "1:v3:fooe1:t2:aa1:y1:re", rustAccepted: true, rustProjectionLoss: true},
+		{id: "return_v_unsorted_dictionary", wire: "d1:rd2:id" + zero20 + "1:vd1:b0:1:a0:ee1:t2:aa1:y1:re", rustAccepted: true, rustProjectionLoss: true},
+		{id: "return_v_duplicate_dictionary", wire: "d1:rd2:id" + zero20 + "1:vd1:a0:1:a0:ee1:t2:aa1:y1:re", rustAccepted: true, rustProjectionLoss: true},
+		{id: "return_v_noncanonical_integer", wire: "d1:rd2:id" + zero20 + "1:vi00ee1:t2:aa1:y1:re", rustAccepted: true, rustProjectionLoss: true},
+		{id: "return_v_truncated", wire: "d1:rd2:id" + zero20 + "1:v99:fooe1:t2:aa1:y1:re", rustErrorClass: "syntax"},
+		{id: "return_v_malformed_pair", wire: "d1:rd2:id" + zero20 + "1:vd1:aee1:t2:aa1:y1:re", rustAccepted: true, rustProjectionLoss: true},
 		{id: "legacy_error", wire: "d1:e4:oops1:t2:aa1:y1:ee", rustAccepted: true},
 		{id: "error_extra_validated", wire: "d1:eli201e4:oopsd1:a0:ee1:t2:aa1:y1:ee", rustAccepted: true},
 		{id: "error_too_short", wire: "d1:eli201ee1:t2:aa1:y1:ee", rustErrorClass: "shape"},
@@ -141,7 +144,7 @@ func TestGenerateDHTInboundFixtures(t *testing.T) {
 		{id: "truncated", wire: valid[:len(valid)-1], rustErrorClass: "syntax"},
 		{id: "depth_eight", wire: nestedUnknownLists(7), rustAccepted: true},
 		{id: "depth_nine_hardening", wire: nestedUnknownLists(8), rustErrorClass: "limit"},
-		{id: "short_peer_hardening", wire: "d1:rd2:id" + zero20 + "6:valuesl3:abcee1:t2:aa1:y1:re", rustErrorClass: "compact"},
+		{id: "short_peer_left_out", wire: "d1:rd2:id" + zero20 + "6:valuesl3:abc6:abcdefee1:t2:aa1:y1:re", rustAccepted: true, rustLeavesOut: func(m *dht.Msg) { m.R.Values = m.R.Values[1:] }},
 		{id: "short_bloom_hardening", wire: "d1:rd4:BFsd255:" + strings.Repeat("x", 255) + "2:id" + zero20 + "e1:t2:aa1:y1:re", rustErrorClass: "scrape_bloom"},
 		{id: "max_datagram", paddingDatagramBytes: 65_507, rustAccepted: true},
 		{id: "oversize_datagram_hardening", paddingDatagramBytes: 65_508, rustErrorClass: "limit"},
@@ -164,6 +167,9 @@ func TestGenerateDHTInboundFixtures(t *testing.T) {
 			RustErrorClass:     scenario.rustErrorClass,
 		}
 		if err == nil {
+			if scenario.rustLeavesOut != nil {
+				scenario.rustLeavesOut(&decoded)
+			}
 			projection := projectDHTMessage(decoded)
 			expected.GoDecoded = &projection
 			expected.GoCanonicalWireHex = hex.EncodeToString(mustBencode(t, decoded))

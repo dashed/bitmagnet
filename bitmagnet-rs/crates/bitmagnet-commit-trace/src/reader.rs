@@ -247,6 +247,35 @@ impl Checker {
         }
     }
 
+    /// The first line that the model does not allow, and why, or `None` if [`Self::read`]
+    /// finds that the run conforms.
+    ///
+    /// This leaves out Spock's own report, for which `read` compiles the model again. With a
+    /// large model that takes seconds, too many for a campaign that shrinks a refused run.
+    ///
+    /// # Errors
+    ///
+    /// If `read` finds neither.
+    pub fn refusal(&mut self, recording: &Recording) -> Result<Option<(u32, Reason)>, String> {
+        let last = (self.reader.last_state(&recording.lines))
+            .map_err(|(line, message)| format!("malformed trace (line {line}): {message}"))?;
+        let text = recording.lines.join("\n");
+        let trace = spock_types::trace(&self.program, "the trace", &text)
+            .map_err(|errors| format!("malformed trace: {errors:?}"))?;
+        let matched = self.matched(&trace);
+        if matched.is_none_or(|matched| matched.stutters > 0) {
+            return match explain(&self.program, &trace)? {
+                Some((at, reason)) => Ok(Some((trace.events[at].line, reason))),
+                None => Err("two answers to one run".to_owned()),
+            };
+        }
+        match &recording.end {
+            Some(end) if *end == last => Ok(None),
+            Some(_) => Err("the trace ends before the run did".to_owned()),
+            None => Err("a transaction was still open at the end".to_owned()),
+        }
+    }
+
     /// What [`spock_trace`] makes of a trace that the model allows.
     fn matched(&mut self, trace: &Trace) -> Option<Matched> {
         let report = self.session.validate(trace);

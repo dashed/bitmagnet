@@ -116,6 +116,34 @@ fn what_a_command_named_survives_a_power_cut() {
     }));
 }
 
+/// A power cut right after each rename, which the disk may have kept. It catches a program that
+/// syncs the contents of a new file only after its rename: the name then leads to an empty file.
+/// Once the command has ended, that sync is done too, and nothing is wrong any more.
+#[test]
+#[ignore = "requires BITMAGNET_PARQUET_TEST_DATABASE_URL, a migrated database"]
+fn a_rename_that_the_disk_kept_leads_to_whole_files() {
+    block_on(World::with_database(async |database| {
+        for arguments in [COMPACT, DELTA, SEAL, FOLD, MERGE_BASE] {
+            let mut world = World::new(&database).await?;
+            with_two_segments(&mut world).await?;
+            world.put(3, 4).await?;
+            let (program, mut stop) = world.start(arguments, 4)?;
+            let mut renames = 0;
+            while let Some(at) = go_to(&program, stop, |op| matches!(op, Op::Rename(..)))? {
+                // The rename is done, and nothing after it.
+                stop = program.run()?;
+                world
+                    .check()
+                    .await
+                    .with_context(|| format!("{arguments:?}, {at:?}"))?;
+                renames += 1;
+            }
+            ensure!(renames > 1, "{arguments:?} made {renames} renames");
+        }
+        Ok(())
+    }));
+}
+
 /// Every sync and every rename fails once. A run went on after most of the syncs.
 #[test]
 #[ignore = "requires BITMAGNET_PARQUET_TEST_DATABASE_URL, a migrated database"]
@@ -171,6 +199,45 @@ fn a_seal_goes_on_from_a_manifest_that_is_on_disk() {
             world.check().await?;
             stop = program.run()?;
         }
+        world.check().await
+    }));
+}
+
+/// Two commands make the same delta, and the late one has nothing to name any more. It still writes
+/// the watermark for a seal that was killed after it renamed the manifest, which has to be on disk
+/// before. It catches a command that puts on disk what others have named only when it begins.
+#[test]
+#[ignore = "requires BITMAGNET_PARQUET_TEST_DATABASE_URL, a migrated database"]
+fn a_late_delta_goes_on_from_a_seal_that_was_killed() {
+    block_on(World::with_database(async |database| {
+        let mut world = World::new(&database).await?;
+        with_a_base(&mut world).await?;
+        world.put(2, 2).await?;
+        let root = world.root().to_owned();
+        let draft = root.join("delta").join("draft-0");
+        let (late, stop) = world.start(DELTA, 2)?;
+        go_to(
+            &late,
+            stop,
+            |op| matches!(op, Op::Sync(path) if path.starts_with(&draft)),
+        )?
+        .context("no delta")?;
+        run(&world, DELTA, 2)?;
+
+        let (seal, stop) = world.start(SEAL, 2)?;
+        go_to(&seal, stop, renames_to(&root.join(tree::MANIFEST)))?.context("no manifest")?;
+        go_to(&seal, seal.run()?, syncs(&root))?.context("no sync of it")?;
+        seal.kill()?;
+
+        let mut stop = late.run()?;
+        while let Stop::At(_) = stop {
+            world.check().await?;
+            stop = late.run()?;
+        }
+        ensure!(
+            matches!(stop, Stop::Ended(status) if status.success()),
+            "{stop:?}"
+        );
         world.check().await
     }));
 }

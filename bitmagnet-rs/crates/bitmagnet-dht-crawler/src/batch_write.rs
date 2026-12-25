@@ -28,6 +28,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bitmagnet_common::backoff::doubled;
 use bitmagnet_dht::Id20;
 use tokio::time::Instant;
 
@@ -35,10 +36,10 @@ use crate::stage::Held;
 
 /// How often the same items are tried before they are to blame.
 const TRIES: u32 = 3;
-/// The pause before the second try, unless the stage says otherwise. Each one after it is twice as long.
+/// The pause before the second try, unless the stage says otherwise.
 pub(crate) const PAUSE: Duration = Duration::from_secs(1);
 /// So many times the first pause is the longest.
-const LONGEST_PAUSE: u32 = 30;
+const LONGEST_PAUSE: u64 = 30;
 
 type Source = Box<dyn Error + Send + Sync>;
 
@@ -219,7 +220,8 @@ impl Writes {
         let is_one = items <= 1;
         let mut maybe_saved = false;
         let mut failed = 0;
-        let mut next_pause = pause;
+        let first_pause = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX);
+        let mut tries = 0;
         loop {
             let Err(error) = held.act(writer.write_batch(part)).await else {
                 return End::Saved;
@@ -256,10 +258,12 @@ impl Writes {
                 counts.busy += 1;
                 counts.not_saving_since.get_or_insert_with(Instant::now);
             }
-            if !next_pause.is_zero() {
-                Self::wait(held, maybe_saved, tokio::time::sleep(next_pause)).await;
+            tries += 1;
+            let longest = first_pause.saturating_mul(LONGEST_PAUSE);
+            let pause = Duration::from_millis(doubled(first_pause, tries, longest));
+            if !pause.is_zero() {
+                Self::wait(held, maybe_saved, tokio::time::sleep(pause)).await;
             }
-            next_pause = (next_pause * 2).min(pause * LONGEST_PAUSE);
         }
     }
 

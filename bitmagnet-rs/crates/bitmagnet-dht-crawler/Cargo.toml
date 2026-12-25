@@ -9,6 +9,7 @@ description = "Owned DHT crawler policy workers above the protocol/runtime layer
 
 [dependencies]
 bitmagnet-blocking = { path = "../bitmagnet-blocking" }
+bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-dht = { path = "../bitmagnet-dht" }
 bitmagnet-metainfo = { path = "../bitmagnet-metainfo" }
@@ -26,6 +27,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 ephyra = "=0.0.1"
 futures.workspace = true
 serde.workspace = true

@@ -18,6 +18,10 @@ import campaigns
 
 BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
+SCRAPE = "bitmagnet-dht", "src/scrape.rs", "scrape::proofs"
+INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
+MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
+WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
@@ -111,6 +115,155 @@ CONTROLS = {
          "text[place] == digit(half)", ("any(u8::is_ascii_uppercase)", "any(u8::is_ascii_control)")),
         ("the ID of a node is read behind its address", "a_node_with_ipv4_is_written_as_specified_and_read_back",
          "CompactNode::decode(&written) == Ok(node)", ("&value[..20]", "&value[value.len() - 20..]")),
+        ("a part of an entry at the end is left out", "each_ipv4_node_of_a_list_is_read_from_its_place",
+         "entries.is_some() == ", (".is_multiple_of(width)", ".is_multiple_of(2)")),
+        ("each family is read with the width of the other", "up_to_8_ipv4_nodes_are_read_as_specified",
+         "a list of whole nodes is refused",
+         ("if ipv6 { 38 } else { 26 };\n    let entries", "if ipv6 { 26 } else { 38 };\n    let entries")),
+        ("the eighth node of a list is left out", "up_to_8_ipv6_nodes_are_read_as_specified",
+         "nodes.len() == count",
+         ("for entry in entries {", "for entry in entries.take(7) {")),
+        ("a list of IDs is read from its end", "up_to_8_ids_are_read_as_specified",
+         "bytes[number * 20 + place] == ",
+         ("for entry in entries {", "for entry in entries.rev() {")),
+        ("a node of IPv4 is written into a list of IPv6",
+         "a_node_of_ipv4_in_a_list_of_ipv6_is_an_error", "a node of the other family is written",
+         ("node.addr.ip.is_ipv6() != ipv6", "node.addr.ip.is_ipv6() && !ipv6")),
+        ("a list of nodes is written from its end", "up_to_8_ipv4_nodes_are_written_as_specified",
+         "written[number * width + place] == ", ("for node in nodes {", "for node in nodes.iter().rev() {")),
+        ("each node of a list loses its last byte",
+         "up_to_8_ipv6_nodes_are_written_as_specified", "written.len() == count * width",
+         ("node.write_to(&mut output);", "node.write_to(&mut output);\n        output.pop();")),
+        ("the first ID of a list is written again at the end", "up_to_8_ids_are_written_as_specified",
+         "written.len() == count * 20",
+         ("for sample in samples {", "for sample in samples.iter().chain(samples.first()) {")),
+    ],
+    SCRAPE: [
+        ("the bits of a byte are counted from the highest", "an_index_sets_its_own_bit_and_no_other",
+         "bit(&filter, position) == ", ("|= 1 << (index % 8)", "|= 128 >> (index % 8)")),
+        ("an index clears the other bits of its byte", "an_index_sets_its_own_bit_and_no_other",
+         "bit(&filter, position) == ", ("|= 1 << (index % 8)", "= 1 << (index % 8)")),
+        ("no index is the last bit", "an_index_sets_its_own_bit_and_no_other",
+         "bit(&filter, position) == ", ("index % SCRAPE_BLOOM_BITS;", "index % (SCRAPE_BLOOM_BITS - 1);")),
+        ("what follows a scrape filter is left out", "only_strings_of_256_bytes_are_scrape_filters",
+         "value.len() == 256",
+         ("SCRAPE_BLOOM_BYTES] = value\n", "SCRAPE_BLOOM_BYTES] = value[..value.len().min(SCRAPE_BLOOM_BYTES)]\n")),
+        ("the first two bytes of a scrape filter change places",
+         "only_strings_of_256_bytes_are_scrape_filters", "filter.as_bytes()[place] == value[place]",
+         ("let bytes: [u8; SCRAPE", "let mut bytes: [u8; SCRAPE"),
+         ("Ok(Self(bytes))", "bytes.swap(0, 1);\n        Ok(Self(bytes))")),
+    ],
+    INBOUND: [
+        ("a look ahead skips a byte", "a_look_ahead_is_the_next_byte", "seen.ok() == next(&cursor)",
+         ("            .get(self.offset)\n            .copied()\n            .ok_or_else",
+          "            .get(self.offset + 1)\n            .copied()\n            .ok_or_else")),
+        ("a container ends with the input", "a_container_ends_at_its_e_and_nowhere_else", "ended.ok() == ",
+         ("Some(_) => Ok(false),\n            None => Err(self.unexpected_end()),",
+          "Some(_) => Ok(false),\n            None => Ok(true),")),
+        ("the e of a container is read again", "a_container_ends_at_its_e_and_nowhere_else", "cursor.offset == ",
+         ("self.offset += 1;\n                Ok(true)", "Ok(true)")),
+        ("a key can be the last of its dictionary", "a_key_needs_a_value_before_the_dictionary_ends", "has_value == ",
+         ("            Some(_) => Ok(()),\n            None =>", "            Some(_) => Ok(()),\n            None if self.offset > 0 => Ok(()),\n            None =>")),
+        ("a container can be one level too deep", "a_container_starts_with_its_letter_down_to_the_deepest_level",
+         "started.is_ok() == expected", ("if depth > MAX_INBOUND_NESTING_DEPTH {", "if depth > MAX_INBOUND_NESTING_DEPTH + 1 {")),
+        ("a container starts with any letter", "a_container_starts_with_its_letter_down_to_the_deepest_level",
+         "started.is_ok() == expected", ("if self.input.get(self.offset) != Some(&token) {", "if self.input.get(self.offset).is_none() {")),
+        ("a number can have leading zeros", "only_numbers_as_bep_3_writes_them_are_numbers",
+         "valid_generic_integer(text) == is_a_number(text)",
+         ("        && (digits.len() == 1 || digits[0] != b'0')\n", "")),
+        ("-0 is a number", "only_numbers_as_bep_3_writes_them_are_numbers",
+         "valid_generic_integer(text) == is_a_number(text)",
+         ("        && !(raw.starts_with(b\"-\") && digits == b\"0\")\n", "")),
+        ("a number loses its sign", "a_number_of_up_to_5_digits_comes_out_as_it_is_written", "== expected",
+         ("value.parse::<i64>().ok()", "value.parse::<i64>().ok().map(i64::wrapping_abs)")),
+        ("a number is read without its first byte", "a_number_is_what_the_standard_library_reads_between_i_and_e",
+         "read.ok() == ", ("std::str::from_utf8(raw)", "std::str::from_utf8(&raw[1..])")),
+        ("a number can have any bytes in it", "a_number_is_what_the_standard_library_reads_between_i_and_e",
+         "read.ok() == ", ("let (offset, raw) = self.parse_integer_raw()?;\n        if !valid_generic_integer(raw) {",
+          "let (offset, raw) = self.parse_integer_raw()?;\n        if raw.is_empty() {")),
+        ("the e of a number is read again", "the_text_of_a_number_ends_at_the_first_e",
+         "cursor.offset == end + 1",
+         ("let raw = &self.input[start..self.offset];\n        self.offset += 1;", "let raw = &self.input[start..self.offset];")),
+        ("a length that does not fit wraps around", "a_length_is_the_number_that_its_digits_write_or_nothing",
+         "read == ", ("            .checked_mul(10)?\n", "            .wrapping_mul(10)\n")),
+        ("an 8 is read as a 0", "a_length_is_the_number_that_its_digits_write_or_nothing", "read == ",
+         ("usize::from(byte.checked_sub(b'0')?)", "usize::from(byte & 7)")),
+        ("the length of a string can have leading zeros", "a_string_is_what_follows_its_length_or_an_error",
+         "read.is_some() == expected", ("if length_bytes.len() > 1 && length_bytes[0] == b'0' {", "if length_bytes.is_empty() {")),
+        ("the last byte of a string is read again", "a_string_is_what_follows_its_length_or_an_error",
+         "cursor.offset == start + length",
+         ("self.offset = end;\n        Ok((offset, value))", "self.offset = end - 1;\n        Ok((offset, value))")),
+        ("a raw string starts at its colon", "a_raw_string_is_what_follows_its_length_or_an_error",
+         "== ", ("                offset,\n            },\n        )?;\n        self.offset += 1;\n", "                offset,\n            },\n        )?;\n")),
+        ("a string that is cut off is taken as it is", "a_string_with_a_long_length_is_an_error_unless_it_is_there",
+         "read.is_some() == ",
+         ("                offset: length_start,\n            })?;\n        let value = self\n            .input\n            .get(self.offset..end)",
+          "                offset: length_start,\n            })?;\n        let value = self\n            .input\n            .get(self.offset..end.min(self.input.len()))")),
+        ("a raw string is cut out without a look at the rest", "a_raw_string_with_a_long_length_is_an_error_unless_it_is_there",
+         "slice_index_fail",
+         ("                offset,\n            })?;\n        let value = self\n            .input\n            .get(self.offset..end)",
+          "                offset,\n            })?;\n        let value = Some(&self.input[self.offset..end])")),
+        ("what follows 20 bytes is left out of an ID", "a_string_of_20_bytes_is_read_as_an_id", "read.is_ok() == ",
+         ("Id20::from_slice(value).map_err", "Id20::from_slice(&value[..value.len().min(20)]).map_err")),
+        ("every ID is zero", "a_string_of_20_bytes_is_read_as_an_id", "id.as_bytes()[place] == ",
+         ("Id20::from_slice(value).map_err", "Id20::from_slice(value).map(|_| Id20::ZERO).map_err")),
+    ],
+    MESSAGE: [
+        ("an odd entry costs the whole list", "an_odd_entry_costs_no_other_address", "a list of strings is refused",
+         ("values.extend(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1));",
+          "values.push(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1)"
+          ".map_err(|_| self.unexpected_end())?);")),
+        ("an odd entry costs the addresses before it", "an_odd_entry_costs_no_other_address", "next.next() == Some(&address)",
+         ("values.extend(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1));",
+          "match CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1) {"
+          " Ok(value) => values.push(value), Err(_) => values.clear() }")),
+        ("a list of addresses comes out backwards", "three_addresses_of_a_list_come_out_in_order", "next.next() == Some(&address)",
+         ("values.extend(CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1));",
+          "values.insert(0, CompactAddr::decode(self.parse_bytes(\"r.values entry\")?.1)"
+          ".map_err(|_| self.unexpected_end())?);")),
+        ("an ip without a port costs the message", "an_ip_without_a_port_costs_nothing", "read == Ok(expected)",
+         ("message.observed_addr = CompactAddr::decode(self.parse_bytes(\"ip\")?.1).ok();",
+          "message.observed_addr = Some(CompactAddr::decode(self.parse_bytes(\"ip\")?.1)"
+          ".map_err(|_| self.unexpected_end())?);")),
+        ("an ip is left out", "an_ip_without_a_port_costs_nothing", "read == Ok(expected)",
+         ("message.observed_addr = CompactAddr::decode(self.parse_bytes(\"ip\")?.1).ok();",
+          "self.parse_bytes(\"ip\")?;")),
+        ("who asks is left out", "a_ping_comes_out", "read == Ok(expected)",
+         ("b\"id\" => args.id = self.parse_id(\"a.id\", depth + 1)?,",
+          "b\"id\" => { self.parse_id(\"a.id\", depth + 1)?; }")),
+        ("the target is taken for who asks", "a_find_node_comes_out", "read == Ok(expected)",
+         ("args.target = Some(self.parse_id(\"a.target\", depth + 1)?)\n                        .filter(|value| *value != Id20::ZERO);",
+          "args.id = self.parse_id(\"a.target\", depth + 1)?;")),
+        ("a hash is taken for a target", "a_get_peers_comes_out", "read == Ok(expected)",
+         ("args.info_hash = Some(self.parse_id(\"a.info_hash\", depth + 1)?)",
+          "args.target = Some(self.parse_id(\"a.info_hash\", depth + 1)?)")),
+        ("the number of a query is taken for its name", "a_sample_infohashes_comes_out", "read == Ok(expected)",
+         ("b\"t\" => {\n                    message.transaction_id =", "b\"t\" => {\n                    message.query =")),
+        ("the port of an announcement is cut to 8 bits", "an_announce_peer_comes_out", "read == Ok(expected)",
+         ("b\"port\" => args.port = Some(self.parse_scalar_integer(\"a.port\", depth + 1)?.1),",
+          "b\"port\" => args.port = Some(self.parse_scalar_integer(\"a.port\", depth + 1)?.1 & 255),")),
+        ("an implied port is overlooked", "an_announce_peer_with_an_implied_port_comes_out", "read == Ok(expected)",
+         ("args.implied_port = self.parse_bool(\"a.implied_port\", depth + 1)?", "self.parse_bool(\"a.implied_port\", depth + 1)?;")),
+        ("a token is left out", "an_announce_peer_comes_out", "read == Ok(expected)",
+         ("args.token = ByteString::new(self.parse_scalar_bytes(\"a.token\", depth + 1)?.1)",
+          "self.parse_scalar_bytes(\"a.token\", depth + 1)?;")),
+    ],
+    WAIT: [
+        ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",
+         "wait == ", ("failures.saturating_sub(1)", "failures")),
+        ("without a failure the number of doublings is below zero", "the_first_failure_waits_the_first_wait",
+         "attempt to subtract with overflow", ("failures.saturating_sub(1)", "failures - 1")),
+        ("the wait is doubled past the longest", "each_further_failure_doubles_the_wait_up_to_the_longest",
+         "u128::from(wait) == ", ("Some(room) if first <= room =>", "Some(_) if first <= longest =>")),
+        ("the number of doublings starts again after 64", "each_further_failure_doubles_the_wait_up_to_the_longest",
+         "attempt to shift left with overflow",
+         ("match longest.checked_shr(doublings) {", "match Some(longest.wrapping_shr(doublings)) {")),
+        ("a loop with an interval of 0 does not pause",
+         "a_loop_always_pauses_and_after_a_failure_at_most_five_minutes", "wait != 0",
+         ("if interval_secs == 0 { 1 }", "if interval_secs == 0 { 0 }")),
+        ("the first failure keeps a long interval",
+         "a_loop_always_pauses_and_after_a_failure_at_most_five_minutes", "wait <= 300",
+         ("if failures == 0 {", "if failures <= 1 {")),
     ],
     BACKOFF: [
         ("the wait has no limit, as it was", "the_wait_is_the_formula_up_to_the_longest_wait",
@@ -185,8 +338,13 @@ def main():
                 print(f"{crate}: {bug}, refused by {harness}")
         return 0
     first, step = map(int, part.split("/"))
-    wrong = [one for (name, *rest), controls in CONTROLS.items() if crate in ("", name)
-             for one in run(name, *rest, controls[first - 1::step])]
+    # Each job gets as many as the others, from all files of the crate together.
+    mine = [(place, control) for place, controls in CONTROLS.items() if crate in ("", place[0])
+            for control in controls][first - 1::step]
+    if not mine:
+        sys.exit("no bug is planted in this part")
+    wrong = [one for place in CONTROLS if (here := [control for at, control in mine if at == place])
+             for one in run(*place, here)]
     print(*(["", "Not as predicted:", *wrong] if wrong else
             ["Each was refused, for the reason that was predicted."]), sep="\n")
     return 1 if wrong else 0

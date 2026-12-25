@@ -8,7 +8,9 @@
     campaigns.py drivers         spock test, which drives the real workers (needs POSTGRES_DSN)
     campaigns.py theorems        lake build, and the axioms of each theorem in bitmagnet-lean
     campaigns.py proofs          the same for bitmagnet-proofs, whose theorems are about translated Rust
-    campaigns.py harnesses       cargo kani, on each crate of bitmagnet-rs that has a proof harness
+    campaigns.py harnesses [CRATE...|CRATE::MODULE...]
+                                 cargo kani, on these crates of bitmagnet-rs, on these modules of one
+                                 crate, or on each crate that has a proof harness
 
 Each compares the lines of its own kind. In CI, `start DIR` comes first and prints the variables
 that make a job keep in DIR what it ran. `verdict` comes last and compares the job's whole section.
@@ -198,9 +200,10 @@ def from_proofs(text):
                 yield result
 
 
-def from_kani(text):
+def from_kani(text, modules=()):
     """A harness ends with the number of its covers, all reached, and with what it takes on trust: the
-    functions that it replaces, and those of which it uses only the contract."""
+    functions that it replaces, and those of which it uses only the contract. Only the proofs of these
+    modules ran, if any are given."""
     report = json.loads(text)
     if report["run_state"] != "COMPLETE":
         raise NoVerdict(f"Kani did not finish: {report['run_state']}")
@@ -208,7 +211,7 @@ def from_kani(text):
     needed = ("memory_safety", "overflow", "unwinding", "undefined_function", "assertion_reach_checks")
     if off := [name for name in needed if not checks[name]]:
         raise NoVerdict(f"Kani ran without {', '.join(off)}")
-    if checks["prove_safety_only"] or report["harness_selection"]["requested_filters"]:
+    if checks["prove_safety_only"] or report["harness_selection"]["requested_filters"] != [*modules]:
         raise NoVerdict("Kani ran only a part of the proofs or of their checks")
     yield "tool kani", report["tools"]["kani"], ""
     yield "tool cbmc", report["tools"]["cbmc"].split()[0], ""
@@ -503,17 +506,51 @@ def kani(crates, *options):
         subprocess.run(["cargo", "kani", *(option for crate in crates for option in ("--package", crate)),
                         "--output-format", "terse", "--jobs", os.environ.get("KANI_JOBS", "2"),
                         "-Z", "unstable-options", "--harness-timeout", "4m",
-                        "-Z", "export-json", "--export-json", report, *options], cwd=WORKSPACE,
+                        "-Z", "export-json", "--export-json", report, *options,
+                        # CBMC follows each byte of an array up to this size. Without that, a decoder that
+                        # reads a fixed key out of a datagram has to consider every other key as well.
+                        "--cbmc-args", "--max-field-sensitivity-array-size", "192"], cwd=WORKSPACE,
                        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30)))
         if not report.exists():
             raise NoVerdict("`cargo kani` gave no report")
         return report.read_text()
 
 
+def module_of(line):
+    """The module that a line about a harness names, behind its crate, as Cargo writes that."""
+    crate, _, path = line.split()[1].partition("::")
+    return f"{crate.replace('_', '-')}::{path.rpartition('::')[0]}"
+
+
+def with_harnesses():
+    """The modules with a proof harness, and those that have one on the list."""
+    found = set(map(module_of, expected("harness")))
+    for file in WORKSPACE.glob("crates/*/src/**/*.rs"):
+        if "kani::proof" in file.read_text():
+            crate, _, *path = file.relative_to(WORKSPACE / "crates").with_suffix("").parts
+            found.add("::".join([crate, *(name for name in path if name not in ("lib", "main", "mod"))]))
+    return sorted(found)
+
+
+def covers(parts, module):
+    return any(f"{module}::".startswith(f"{part}::") for part in parts)
+
+
 def harnesses():
-    crates = sorted({file.relative_to(WORKSPACE / "crates").parts[0]
-                     for file in WORKSPACE.glob("crates/*/src/**/*.rs") if "kani::proof" in file.read_text()})
-    yield from from_kani(kani(crates))
+    every = with_harnesses()
+    # CI gives each of its machines some of the crates, or some modules of one.
+    named = [parts.split() for file in WORKFLOWS.glob("*.yml") for parts in re.findall(
+        r"campaigns\.py harnesses((?: [a-z0-9_:-]+)*)$", file.read_text(), re.M)]
+    if [] not in named and (left := [module for module in every if not covers(sum(named, []), module)]):
+        raise NoVerdict(f"no job runs the harnesses of {', '.join(left)}")
+    parts = sys.argv[2:] or [module.partition("::")[0] for module in every]
+    crates = sorted({part.partition("::")[0] for part in parts})
+    modules = [part.partition("::")[2] for part in parts if "::" in part]
+    # Kani looks for the name of a module in all crates that it is given.
+    if modules and (len(crates) > 1 or len(modules) < len(parts)):
+        raise NoVerdict("modules can be named only of one crate, and not beside a whole one")
+    options = [option for module in modules for option in ("--harness", f"{module}::")]
+    yield from from_kani(kani(crates, *options), options[1::2])
 
 
 # The list, and the comparison.
@@ -685,7 +722,7 @@ def everywhere(directory, skipped=()):
 
 def of_no_job():
     """The sections of the list that no job compares with what it ran."""
-    comparing = re.compile(rf"campaigns\.py ({'|'.join(['verdict', *KINDS])})$", re.M)
+    comparing = re.compile(rf"campaigns\.py ({'|'.join(['verdict', *KINDS])}( bitmagnet-[a-z-]+)*)$", re.M)
     compared = {job[1] for file in WORKFLOWS.glob("*.yml") for job in re.finditer(
         r"(?ms)^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:$|\Z)", file.read_text())
         if comparing.search(job[2])}
@@ -752,6 +789,9 @@ def main():
         job = this_job() if "driver" in kinds else None
         wanted = expected(*kinds, job=job) | {
             name: ended for name, ended in expected("tool").items() if name in tools}
+        if command == "harnesses" and (parts := sys.argv[2:]):
+            wanted = {name: ended for name, ended in wanted.items()
+                      if name in tools or covers(parts, module_of(name))}
         job = job or next(job for job, lines in sections(LIST.read_text()).items()
                           if any(line.startswith(f"{kinds[0]} ") for line in lines))
         return compare(job, wanted, results, broken)

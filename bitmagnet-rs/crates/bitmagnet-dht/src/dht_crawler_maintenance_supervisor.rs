@@ -292,8 +292,15 @@ pub enum DhtCrawlerMaintenanceChild {
 /// An outer shutdown remains the primary supervisor cause even if a child had
 /// already completed before the shared shutdown signal. The concrete child
 /// result is retained here rather than coerced into fabricated shutdown counts.
+///
+/// A result such as `InputClosed` does not say why a child ended. The children
+/// share queues, so one that has heard the stop closes its end of them, and a
+/// sibling may see that before it hears the stop itself. [`Self::ended_early`]
+/// tells the two apart.
 #[derive(Debug)]
 pub struct DhtCrawlerMaintenanceChildExits {
+    /// Who had ended when the supervisor told the others to stop, and so ended by itself.
+    pub ended_early: Vec<DhtCrawlerMaintenanceChild>,
     pub scheduler: DhtDiscoveredNodeSchedulerExit,
     pub ping: DhtDiscoveredNodePingWorkerExit,
     pub find_node: DhtDiscoveredNodeFindWorkerExit,
@@ -322,6 +329,22 @@ pub enum DhtCrawlerMaintenanceSupervisorExit {
         first: DhtCrawlerMaintenanceChild,
         children: DhtCrawlerMaintenanceChildExits,
     },
+}
+
+impl DhtCrawlerMaintenanceSupervisorExit {
+    /// Whether the stop came from outside and nothing had gone wrong until then: no child had ended by
+    /// itself, and the target rotator did not fail. A child's panic is no exit, as the supervisor
+    /// passes it on.
+    #[must_use]
+    pub fn is_clean_shutdown(&self) -> bool {
+        match self {
+            Self::ShutdownBeforeStart => true,
+            Self::Shutdown { children } => {
+                children.ended_early.is_empty() && children.target.is_ok()
+            }
+            Self::Failed { .. } => false,
+        }
+    }
 }
 
 /// One sender-free, one-shot maintenance lifecycle notification.
@@ -916,15 +939,21 @@ where
     if let Some(notifications) = &mut notifications {
         notifications.publish_stopping();
     }
+    let mut ended_early = Vec::new();
     if let First::Child(child) = first {
         first_child = collector.record(child);
+        ended_early.extend(first_child);
+    }
+    // Before the others are told: whoever has ended by now did so by itself.
+    while let Some(child) = tasks.try_join_next() {
+        ended_early.extend(collector.record(child));
     }
     let _ = stop_tx.send(true);
 
     while let Some(child) = tasks.join_next().await {
         let _ = collector.record(child);
     }
-    let children = collector.finish();
+    let children = collector.finish(ended_early);
     match first_child {
         Some(first) => DhtCrawlerMaintenanceSupervisorExit::Failed { first, children },
         None => DhtCrawlerMaintenanceSupervisorExit::Shutdown { children },
@@ -1034,7 +1063,10 @@ impl ChildCollector {
         }
     }
 
-    fn finish(self) -> DhtCrawlerMaintenanceChildExits {
+    fn finish(
+        self,
+        ended_early: Vec<DhtCrawlerMaintenanceChild>,
+    ) -> DhtCrawlerMaintenanceChildExits {
         if let Some(payload) = self.first_panic {
             resume_unwind(payload);
         }
@@ -1053,6 +1085,7 @@ impl ChildCollector {
             self.duplicate_child
         );
         DhtCrawlerMaintenanceChildExits {
+            ended_early,
             scheduler: self.scheduler.expect("scheduler child exit is present"),
             ping: self.ping.expect("ping child exit is present"),
             find_node: self.find_node.expect("find-node child exit is present"),
@@ -1084,13 +1117,18 @@ async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
 }
 
 #[cfg(test)]
+#[path = "dht_crawler_maintenance_drive.rs"]
+mod drive;
+
+#[cfg(test)]
 mod tests {
     use std::future::{pending, ready};
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::num::NonZeroUsize;
     use std::panic::panic_any;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Wake, Waker};
     use std::time::Duration;
 
     use tokio::sync::oneshot;
@@ -2252,6 +2290,11 @@ mod tests {
             .await
             .expect("the selected terminal trigger is published before cleanup");
         assert_eq!(
+            children.ended_early,
+            [DhtCrawlerMaintenanceChild::Scheduler],
+            "it ended before anybody was told to stop"
+        );
+        assert_eq!(
             children.scheduler,
             DhtDiscoveredNodeSchedulerExit::InputClosed
         );
@@ -2305,6 +2348,59 @@ mod tests {
         );
         assert!(children.target.is_ok());
         assert_eq!(stopped.load(Ordering::SeqCst), 8);
+    }
+
+    /// Holds whoever tells a child to stop, until that child is gone.
+    struct HoldsUntilItIsGone {
+        end: Mutex<Option<oneshot::Sender<()>>>,
+        gone: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Wake for HoldsUntilItIsGone {
+        fn wake(self: Arc<Self>) {
+            let Some(end) = self.end.lock().unwrap().take() else {
+                return;
+            };
+            end.send(()).expect("the child waits");
+            // It fails when the child has dropped the sender. Its end is known a little later.
+            let gone = self.gone.lock().unwrap();
+            let its_end = gone.recv_timeout(Duration::from_secs(5));
+            assert_eq!(
+                its_end,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The word to the children wakes them, and one is gone before that word is through. A supervisor
+    /// that looks only then takes it for a child that ended by itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_that_ends_while_the_others_are_told_has_not_ended_early() {
+        let mut factories = cooperative_factories(Arc::new(AtomicUsize::new(0)));
+        let (listens, asked) = oneshot::channel();
+        factories[1] = child_factory(move |mut stop| async move {
+            let (end, ends) = oneshot::channel();
+            let (is_here, gone) = std::sync::mpsc::channel();
+            let waker = Waker::from(Arc::new(HoldsUntilItIsGone {
+                end: Mutex::new(Some(end)),
+                gone: Mutex::new(gone),
+            }));
+            let mut told = Box::pin(stop.changed());
+            let heard = told.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(heard.is_pending());
+            listens.send(()).unwrap();
+            ends.await.unwrap();
+            drop(is_here);
+            ChildExit::Ping(DhtDiscoveredNodePingWorkerExit::InputClosed)
+        });
+        let exit = run_child_factories(async { asked.await.unwrap() }, factories).await;
+        let DhtCrawlerMaintenanceSupervisorExit::Shutdown { children } = &exit else {
+            panic!("the stop came from outside");
+        };
+        assert_eq!(children.ping, DhtDiscoveredNodePingWorkerExit::InputClosed);
+        assert_eq!(children.ended_early, []);
+        assert!(exit.is_clean_shutdown());
     }
 
     #[tokio::test]
