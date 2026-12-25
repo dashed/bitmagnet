@@ -1182,11 +1182,12 @@ and future metainfo request; after `PutHash` it can abandon only the blocked
 metainfo request. The guards account those owned deltas exactly. Rust stores no
 Go error cause in KTable and does not reproduce the swallowed Go lane error.
 
-Three limits are the same as Go's, and each belongs to what it limits, so that no
+Four limits are the same as Go's, and each belongs to what it limits, so that no
 caller can forget it:
 
 - `DhtClient` takes at most 200 peers of a get-peers reply, in a random order. No
   other code sees the rest.
+- The worker for samples takes at most 20 new hashes of one, in a random order.
 - `DhtOutboundRateLimiter` refuses a turn that would take more than 20 seconds, at
   once and without a place in the line. A query that was not sent is an answer of
   its own, `DhtAsked::NotSent`, and only `NoAnswer` drops a node. So the node stays
@@ -1200,11 +1201,10 @@ caller can forget it:
 Go counts how many peers it has asked for each hash, in the histogram
 `bitmagnet_dht_crawler_peers_asked`. This port has the sums only.
 
-Go has two limits that this port does not have yet. It takes at most 20 new hashes
-of a sample, in a random order. And if PostgreSQL refuses a value of a batch of
-torrents, Go divides the batch until only the torrent with that value is left out.
-This port counts such a batch as `Rejected`. The strict consumers replay rows in which none of
-these limits is reached.
+Go has one limit that this port does not have yet. If PostgreSQL refuses a value of
+a batch of torrents, Go divides the batch until only the torrent with that value is
+left out. This port counts such a batch as `Rejected`. The strict consumers replay
+rows in which none of these limits is reached.
 
 ## Lifecycle, cancellation, and accounting
 
@@ -1342,14 +1342,15 @@ If many places are held back, more places don't help much.
   it and tells the other stages to end. Before, a panic counted nothing. Only the
   request that the task worked on is in no public counter: the exit has the panic.
 
-**Triage** has two routes behind it. It says for each hash which of four ways it goes:
+**Triage** has two routes behind it. It says for each hash which of five ways it goes:
 
-| Route     | What becomes of the hash                                   |
-| --------- | ---------------------------------------------------------- |
-| `new`     | It goes to get-peers, for its torrent.                     |
-| `scraped` | It goes to scrape, for new counts.                         |
-| `known`   | It ends here: the database has all of it.                  |
-| `blocked` | It ends here: nobody may save it, and nobody is asked.     |
+| Route | What becomes of the hash |
+| --- | --- |
+| `new` | It goes to get-peers, for its torrent. |
+| `scraped` | It goes to scrape, for new counts. |
+| `known` | It ends here: the database has all of it. |
+| `known_other_name` | It ends here: the database has the torrent under its other hash. |
+| `blocked` | It ends here: nobody may save it, and nobody is asked. |
 
 A hash that goes on has a reason too: what the database lacks of it. It goes to get-peers if that is the torrent,
 its files, their number, or the files of a torrent that had too many for the limit before. It goes to scrape

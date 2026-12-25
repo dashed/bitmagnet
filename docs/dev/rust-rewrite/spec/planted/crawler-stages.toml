@@ -1,5 +1,5 @@
 # The loop that the crawler's stages share, the books behind it, the queues between the stages, the order of a
-# stop, and triage with its four routes. No test here needs a database or `spock`.
+# stop, and triage with its routes. No test here needs a database or `spock`.
 
 [programs.crawler]
 cargo = "-p bitmagnet-dht-crawler --lib"
@@ -451,15 +451,11 @@ name = "a hash is refused because the one before it had to wait in another route
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
   { old = """
-    other_hash_lookup_failures: Counter,
-}
-
-impl TriageCounts""", new = """
-    other_hash_lookup_failures: Counter,
+struct TriageCounts {
+""", new = """
+struct TriageCounts {
     was_full: std::sync::atomic::AtomicBool,
-}
-
-impl TriageCounts""" },
+""" },
   { old = """
             Route::New => Handed::to(&self.get_peers, request).await,
             Route::Scraped => Handed::to(&self.scrape, request).await,
@@ -492,7 +488,7 @@ caught_by = [
 name = "a way back waits longer than it may"
 file = "crates/bitmagnet-dht/src/queue.rs"
 edits = [
-  { old = "() = sleep_until(until) => return", new = "() = sleep_until(until + std::time::Duration::from_secs(1)) => return" },
+  { old = "let time_is_up = sleep_until(until);", new = "let time_is_up = sleep_until(until + std::time::Duration::from_secs(1));" },
 ]
 caught_by = [
   { program = "dht", test = "queue::tests::a_way_back_waits_until_its_end_and_no_longer", message = "it waits for too long left: 2s right: 1s" },
@@ -503,11 +499,11 @@ name = "a node goes back although its time is over"
 file = "crates/bitmagnet-dht/src/queue.rs"
 edits = [
   { old = """
-            () = sleep_until(until) => return WentBack::TooLate,
+            () = time_is_up => return WentBack::TooLate,
             room = self.sender.reserve() => room,
 """, new = """
             room = self.sender.reserve() => room,
-            () = sleep_until(until) => return WentBack::TooLate,
+            () = time_is_up => return WentBack::TooLate,
 """ },
 ]
 caught_by = [

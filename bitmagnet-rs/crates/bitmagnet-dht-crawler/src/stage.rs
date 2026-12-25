@@ -337,9 +337,11 @@ impl<'a, P, I, R> Intake<'a, P, I, R> {
         if !self.is_open {
             return None;
         }
+        #[expect(clippy::disallowed_methods, reason = "a time limit for the batch")]
+        let due = sleep_until(self.due);
         tokio::select! {
             biased;
-            () = sleep_until(self.due), if !self.batch.is_empty() => {}
+            () = due, if !self.batch.is_empty() => {}
             item = self.queue.recv() => match item {
                 Some(item) => {
                     if self.batch.is_empty() {

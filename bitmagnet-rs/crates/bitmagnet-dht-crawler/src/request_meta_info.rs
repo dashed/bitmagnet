@@ -270,7 +270,7 @@ pub struct DhtRequestMetaInfoWorkerStats {
 
 impl DhtRequestMetaInfoWorkerStatsHandle {
     #[must_use]
-    pub fn places(&self) -> DhtCrawlerStagePlaces {
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
         self.items.places()
     }
 
@@ -625,6 +625,10 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    use bitmagnet_dht::{
+        ByteString, CompactAddr, CryptoTransactionIdIssuer, DatagramSender, DeliveryOutcome,
+        DhtClient, KrpcMessage, MessageReturn, TransactionRegistry,
+    };
     use tokio::sync::{oneshot, Semaphore};
 
     use super::*;
@@ -1666,5 +1670,82 @@ mod tests {
                 ..DhtRequestMetaInfoWorkerStats::default()
             }
         );
+    }
+
+    /// A node that names the same peers in every answer.
+    struct NodeWithPeers {
+        registry: TransactionRegistry<CryptoTransactionIdIssuer>,
+        peers: Vec<CompactAddr>,
+    }
+
+    impl DatagramSender for NodeWithPeers {
+        type Error = std::convert::Infallible;
+
+        fn send<'a>(
+            &'a mut self,
+            node: SocketAddr,
+            query: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
+            let query = KrpcMessage::decode_inbound(query).expect("a query");
+            let answer = KrpcMessage {
+                message_type: ByteString::new(b"r"),
+                query: ByteString::default(),
+                args: None,
+                response: Some(MessageReturn {
+                    id: id(1),
+                    nodes: None,
+                    nodes6: None,
+                    token: None,
+                    values: Some(self.peers.clone()),
+                    interval: None,
+                    num: None,
+                    samples: None,
+                    seeders_bloom: None,
+                    peers_bloom: None,
+                }),
+                ..query
+            };
+            let delivered = self.registry.deliver(node, answer);
+            assert_eq!(delivered, DeliveryOutcome::Delivered);
+            Box::pin(ready(Ok(())))
+        }
+    }
+
+    #[tokio::test]
+    async fn of_300_peers_that_a_node_names_200_are_asked() {
+        let named: Vec<_> = (0..300).map(addr).collect();
+        let peers = named.iter().map(|peer| CompactAddr {
+            ip: peer.ip(),
+            port: peer.port(),
+        });
+        let registry = TransactionRegistry::default();
+        let client = DhtClient::new(id(2), &registry, Duration::from_secs(4));
+        let mut node = NodeWithPeers {
+            registry,
+            peers: peers.collect(),
+        };
+        let answer = client.get_peers(&mut node, addr(1_000), id(7)).await;
+        let answer = answer.expect("the node answers");
+
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let asks = Arc::clone(&asked);
+        let requester = requester(move |_, peer| {
+            asks.lock().unwrap().push(peer);
+            Box::pin(ready(Err(boxed_error("no metadata"))))
+        });
+        let (input, worker, stats, ..) =
+            worker(1, requester, allowing_checker(), successful_blocker());
+        input.send(request(7, answer.values)).await.unwrap();
+        drop(input);
+        let exit = worker.run(pending()).await;
+        assert_eq!(exit, DhtRequestMetaInfoWorkerExit::InputClosed);
+
+        let mut asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 200);
+        assert_eq!(stats.snapshot().request_attempts_failed, 200);
+        assert!(asked.iter().all(|peer| named.contains(peer)));
+        asked.sort_unstable();
+        asked.dedup();
+        assert_eq!(asked.len(), 200, "a peer was asked twice");
     }
 }

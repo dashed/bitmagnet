@@ -168,9 +168,11 @@ impl<From: GivesNodesBack, A: NodeAnswer> NodeQuery<From, A> {
         };
         for (index, node) in nodes.into_iter().enumerate() {
             if let Some(before) = &self.probes.before_way_back {
+                #[expect(clippy::disallowed_methods, reason = "a time limit")]
+                let time_is_up = sleep_until(deadline);
                 tokio::select! {
                     biased;
-                    () = sleep_until(deadline) => {}
+                    () = time_is_up => {}
                     () = async { before(index, node).await } => {}
                 }
             }

@@ -154,11 +154,6 @@ const _: () = {
     }
 };
 
-/// Nobody has said yet who sends. Whoever puts the crawler together has inputs like this, and
-/// so do tests.
-#[derive(Clone, Copy, Debug)]
-pub enum Anyone {}
-
 /// Makes the queue in front of the stage `To`.
 ///
 /// # Panics
@@ -182,7 +177,10 @@ pub fn queue<To: At, T>(limit: NonZeroUsize) -> (QueueInput<To, T>, QueueReceive
 
 /// The sending end of the queue in front of `To`, for a stage that stands at `From`. The
 /// receiver has seen everything once the last clone of it is gone and the queue is empty.
-pub struct QueueInput<To, T, From = Anyone> {
+///
+/// As long as nobody has said who sends, `From` is `()`. Whoever puts the crawler together
+/// has inputs like this, and so do tests.
+pub struct QueueInput<To, T, From = ()> {
     sender: mpsc::Sender<T>,
     ways: PhantomData<fn() -> (To, From)>,
 }
@@ -379,9 +377,11 @@ impl<From: GivesNodesBack> WayBack<From> {
     /// Waits for room until this moment, and no longer. If it has passed already, the node
     /// does not go back, even if there is room.
     pub async fn offer(&self, node: RoutingNode, until: Instant) -> WentBack {
+        #[expect(clippy::disallowed_methods, reason = "a time limit")]
+        let time_is_up = sleep_until(until);
         let room = tokio::select! {
             biased;
-            () = sleep_until(until) => return WentBack::TooLate,
+            () = time_is_up => return WentBack::TooLate,
             room = self.sender.reserve() => room,
         };
         match room.map(|room| room.deliver(node)) {
