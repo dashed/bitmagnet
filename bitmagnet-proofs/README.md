@@ -13,6 +13,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
 | `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and a hash is blocked only for what blocks it in Go      | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
 | `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
+| `bitmagnet-save-plan`         | Which finds of a batch are saved: each torrent once, under its own name, and none is lost                  | [`SavePlan`](SavePlan) ([below](#which-finds-of-a-batch-are-saved))        |
 | `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
 | `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster                      | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
 
@@ -381,6 +382,35 @@ written out in Rust. The last column has the first wrong answer.
 
 Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
 room for one more than its capacity. CI doesn't run these two.
+
+## Which finds of a batch are saved
+
+`Batch::find` in `bitmagnet-save-plan` gets one find after the other and says what becomes of it. It has the names so
+far, and each hash of version 2 with its name. `Spec.lean` looks at all finds before instead. `chunk` says which rows go
+into the next statement.
+
+| Promise                                                                                        | Theorems                                           |
+| ---------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| 1. Each find gets one verdict, which is that of the rule.                                      | `each_find_has_one_verdict`, `it_follows_the_rule` |
+| 2. No torrent is saved twice, neither under one name nor under two.                            | `no_torrent_is_saved_twice`                        |
+| 3. What is saved has the metadata of its name, and the database has it under no other name.    | `what_is_saved_is_right`                           |
+| 4. If all metadata is right, no find is lost: it is saved, or something that stands for it is. | `nothing_is_lost`                                  |
+| 5. Each row is in one chunk, in its place, and no chunk is empty or larger than the limit.     | `each_row_is_in_one_chunk`                         |
+
+**Bounds and assumptions:**
+
+- **The two loops are written by hand**, `verdicts` and `rowsFrom` in `Batch.lean`. In Rust they are where the metadata
+  and the rows are.
+- **What the database has under another name is only as true as the question before.** Someone else can save the
+  same torrent under its other name between that question and the save. The database has no rule against it, see
+  `torrent-two-names` in the matrix.
+- The first 20 bytes of two hashes of version 2 can be the same. Then both have the same name, and the one that came
+  first is saved.
+- "Metadata of its name" compares hashes. That the hash was computed from the metadata is `crawler-metadata`.
+- `Names` alone also keeps the sources of a batch apart, in `persist_source.rs`. That use has no promise here.
+
+The planted bugs are those of [`save-plan.toml`](../docs/dev/rust-rewrite/spec/planted/save-plan.toml), see
+[above](#planted-bugs).
 
 ## The books of a crawler stage
 
