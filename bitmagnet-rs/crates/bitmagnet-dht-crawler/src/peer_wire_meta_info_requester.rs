@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bendy::decoding::{Decoder, Object};
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::{ConnectError, Id20, Reach};
+use bitmagnet_metadata_exchange::{
+    Asked, Assembly, Complete, Greeted, Header, Next, Refused, HELLO_SIZE, TOO_LARGE,
+};
 use bitmagnet_metainfo::{parse_info_bytes, ParseInfoError, ParsedInfo};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 
 use crate::{DhtMetaInfoRequester, RequestMetaInfoCollaboratorError};
@@ -24,19 +26,24 @@ pub(crate) const DHT_PEER_WIRE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3
 /// one poll cannot be preempted and may finish after this wall-clock budget.
 pub(crate) const DHT_PEER_WIRE_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 /// Inclusive maximum BitTorrent frame body length and exclusive metadata-size upper bound.
-pub(crate) const DHT_PEER_WIRE_MAX_METADATA_SIZE: usize = 10 * 1024 * 1024;
-/// BEP 9 metadata piece width.
-pub(crate) const DHT_PEER_WIRE_METADATA_PIECE_SIZE: usize = 16 * 1024;
+pub(crate) const DHT_PEER_WIRE_MAX_METADATA_SIZE: usize = TOO_LARGE;
 /// Locally advertised extension-message ID for incoming `ut_metadata` responses.
 pub(crate) const DHT_PEER_WIRE_LOCAL_UT_METADATA_ID: u8 = 1;
 
+#[cfg(test)]
+mod drive;
+#[cfg(test)]
+mod histories;
+#[cfg(test)]
+mod steps;
+#[cfg(test)]
+pub(super) use steps::*;
+
 const METAINFO_PEER_ID_CLIENT_PREFIX: &[u8; 8] = b"-BM0001-";
-pub(super) const HANDSHAKE_SIZE: usize = 68;
+pub(super) const HANDSHAKE_SIZE: usize = HELLO_SIZE;
 const MAX_BENCODE_NESTING_DEPTH: usize = 64;
 const EXTENDED_MESSAGE_ID: u8 = 20;
 const EXTENSION_HANDSHAKE_ID: u8 = 0;
-const PROTOCOL: &[u8; 20] = b"\x13BitTorrent protocol";
-pub(super) const ADVERTISED_EXTENSION_BITS: [u8; 8] = [0, 0, 0, 0, 0, 0x10, 0, 0x01];
 pub(super) const EXTENSION_HANDSHAKE_REQUEST: &[u8] =
     b"\x00\x00\x00\x1a\x14\x00d1:md11:ut_metadatai1eee";
 
@@ -122,19 +129,7 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     Connect {
         peer: SocketAddrV4,
         #[source]
-        source: io::Error,
-    },
-    #[error("setting TCP_NODELAY for {peer} failed: {source}")]
-    SetNoDelay {
-        peer: SocketAddrV4,
-        #[source]
-        source: io::Error,
-    },
-    #[error("setting zero TCP linger for {peer} failed: {source}")]
-    SetLinger {
-        peer: SocketAddrV4,
-        #[source]
-        source: io::Error,
+        source: ConnectError,
     },
     #[error("{stage} for {peer} failed: {source}")]
     Io {
@@ -255,21 +250,6 @@ impl DhtPeerWireMetaInfoRequester {
     }
 }
 
-async fn connect_ipv4(peer: SocketAddrV4) -> Result<TcpStream, DhtPeerWireMetaInfoRequesterError> {
-    let socket = TcpSocket::new_v4()
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })?;
-    socket
-        .set_nodelay(true)
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::SetNoDelay { peer, source })?;
-    socket
-        .set_zero_linger()
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::SetLinger { peer, source })?;
-    socket
-        .connect(peer.into())
-        .await
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })
-}
-
 #[async_trait]
 impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
     #[cfg(test)]
@@ -287,7 +267,11 @@ impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
                 DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(peer),
             ));
         };
-        self.request_ipv4_with_connector(info_hash, peer, connect_ipv4(peer))
+        let connection = async {
+            let opened = Reach::Public.connect(peer.into()).await;
+            opened.map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })
+        };
+        self.request_ipv4_with_connector(info_hash, peer, connection)
             .await
             .map_err(|error| Box::new(error) as RequestMetaInfoCollaboratorError)
     }
@@ -302,53 +286,64 @@ async fn request_over_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    perform_bit_torrent_handshake(stream, peer, info_hash, peer_id).await?;
-    let extension = perform_extension_handshake(stream, peer).await?;
-    request_all_pieces(
-        stream,
-        peer,
-        extension.metadata_size,
-        extension.remote_ut_metadata_id,
-    )
-    .await?;
-    let raw_info = read_all_pieces(stream, peer, extension.metadata_size).await?;
-    parse_info_bytes(*info_hash.as_bytes(), &raw_info)
+    let asked = Asked::new(*info_hash.as_bytes());
+    let (greeted, _) = say_hello(stream, peer, asked, peer_id).await?;
+    let (assembly, remote_ut_metadata_id) = hear_offer(stream, peer, greeted).await?;
+    ask_for_pieces(stream, peer, assembly.count(), remote_ut_metadata_id).await?;
+    let metadata = read_pieces(stream, peer, assembly).await?.join();
+    parse_info_bytes(metadata.hash(), metadata.bytes())
         .map_err(DhtPeerWireMetaInfoRequesterError::Parse)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ExtensionHandshake {
-    pub(super) metadata_size: usize,
-    pub(super) remote_ut_metadata_id: u8,
+impl From<Refused> for DhtPeerWireMetaInfoRequesterError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::OtherProtocol => Self::InvalidHandshakeProtocol,
+            Refused::NoExtensions => Self::ExtensionProtocolUnsupported,
+            Refused::OtherHash => Self::InfoHashMismatch,
+            Refused::NoSize => Self::MissingExtensionHandshakeField {
+                field: "metadata_size",
+            },
+            Refused::Size(size) => Self::InvalidMetadataSize(size),
+            Refused::NoId => Self::MissingExtensionHandshakeField {
+                field: "m.ut_metadata",
+            },
+            Refused::Id(id) => Self::InvalidRemoteUtMetadataId(id),
+            Refused::Rejected(piece) => Self::MetadataRejected { piece },
+            Refused::OtherSize { said, before } => Self::MetadataTotalSizeMismatch {
+                actual: said,
+                expected: before,
+            },
+            Refused::NoSuchPiece { piece, count } => Self::InvalidPieceIndex {
+                piece,
+                piece_count: count,
+            },
+            Refused::Twice(piece) => Self::DuplicatePiece { piece },
+            Refused::Length {
+                piece,
+                actual,
+                expected,
+            } => Self::InvalidPieceLength {
+                piece,
+                actual,
+                expected,
+            },
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MetadataHeader {
-    message_type: i64,
-    piece: i64,
-    total_size: Option<i64>,
-}
-
-pub(super) fn handshake_request(info_hash: Id20, peer_id: Id20) -> [u8; HANDSHAKE_SIZE] {
-    let mut output = [0_u8; HANDSHAKE_SIZE];
-    output[..20].copy_from_slice(PROTOCOL);
-    output[20..28].copy_from_slice(&ADVERTISED_EXTENSION_BITS);
-    output[28..48].copy_from_slice(info_hash.as_bytes());
-    output[48..].copy_from_slice(peer_id.as_bytes());
-    output
-}
-
-pub(super) async fn perform_bit_torrent_handshake<S>(
+/// Says hello, and takes the hello of the peer, which has its ID.
+async fn say_hello<S>(
     stream: &mut S,
     peer: SocketAddrV4,
-    info_hash: Id20,
+    asked: Asked,
     peer_id: Id20,
-) -> Result<[u8; 20], DhtPeerWireMetaInfoRequesterError>
+) -> Result<(Greeted, [u8; 20]), DhtPeerWireMetaInfoRequesterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     stream
-        .write_all(&handshake_request(info_hash, peer_id))
+        .write_all(&asked.hello(peer_id.as_bytes()))
         .await
         .map_err(|source| DhtPeerWireMetaInfoRequesterError::Io {
             peer,
@@ -363,24 +358,19 @@ where
             source,
         }
     })?;
-    if &response[..20] != PROTOCOL {
-        return Err(DhtPeerWireMetaInfoRequesterError::InvalidHandshakeProtocol);
-    }
-    if response[25] & 0x10 == 0 {
-        return Err(DhtPeerWireMetaInfoRequesterError::ExtensionProtocolUnsupported);
-    }
-    if &response[28..48] != info_hash.as_bytes() {
-        return Err(DhtPeerWireMetaInfoRequesterError::InfoHashMismatch);
-    }
-    Ok(response[48..]
+    let greeted = asked.answered(&response)?;
+    let id = response[48..]
         .try_into()
-        .expect("handshake peer ID slice is always 20 bytes"))
+        .expect("handshake peer ID slice is always 20 bytes");
+    Ok((greeted, id))
 }
 
-pub(super) async fn perform_extension_handshake<S>(
+/// Says that we want metadata, and hears how large it is and how to ask for it.
+async fn hear_offer<S>(
     stream: &mut S,
     peer: SocketAddrV4,
-) -> Result<ExtensionHandshake, DhtPeerWireMetaInfoRequesterError>
+    greeted: Greeted,
+) -> Result<(Assembly, u8), DhtPeerWireMetaInfoRequesterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -404,13 +394,15 @@ where
                 },
             );
         }
-        return decode_extension_handshake(&message[2..]);
+        let (size, id) = decode_offer(&message[2..])?;
+        return Ok(greeted.offered(size, id)?);
     }
 }
 
-pub(super) fn decode_extension_handshake(
+/// The size of the metadata, and the peer's number for messages about it, as far as it names them.
+fn decode_offer(
     payload: &[u8],
-) -> Result<ExtensionHandshake, DhtPeerWireMetaInfoRequesterError> {
+) -> Result<(Option<i64>, Option<i64>), DhtPeerWireMetaInfoRequesterError> {
     let mut decoder = Decoder::new(payload).with_max_depth(MAX_BENCODE_NESTING_DEPTH);
     let (metadata_size, remote_ut_metadata_id) = {
         let object = decoder
@@ -451,44 +443,18 @@ pub(super) fn decode_extension_handshake(
     if decoder.next_object().map_err(bencode_error)?.is_some() {
         return Err(bencode_message("trailing extension handshake object"));
     }
-    let metadata_size = metadata_size.ok_or(
-        DhtPeerWireMetaInfoRequesterError::MissingExtensionHandshakeField {
-            field: "metadata_size",
-        },
-    )?;
-    if !(1..DHT_PEER_WIRE_MAX_METADATA_SIZE as i64).contains(&metadata_size) {
-        return Err(DhtPeerWireMetaInfoRequesterError::InvalidMetadataSize(
-            metadata_size,
-        ));
-    }
-    let remote_ut_metadata_id = remote_ut_metadata_id.ok_or(
-        DhtPeerWireMetaInfoRequesterError::MissingExtensionHandshakeField {
-            field: "m.ut_metadata",
-        },
-    )?;
-    let remote_ut_metadata_id = u8::try_from(remote_ut_metadata_id)
-        .ok()
-        .filter(|id| (1..=254).contains(id))
-        .ok_or(
-            DhtPeerWireMetaInfoRequesterError::InvalidRemoteUtMetadataId(remote_ut_metadata_id),
-        )?;
-    Ok(ExtensionHandshake {
-        metadata_size: usize::try_from(metadata_size)
-            .expect("validated positive metadata size fits usize"),
-        remote_ut_metadata_id,
-    })
+    Ok((metadata_size, remote_ut_metadata_id))
 }
 
-pub(super) async fn request_all_pieces<S>(
+async fn ask_for_pieces<S>(
     stream: &mut S,
     peer: SocketAddrV4,
-    metadata_size: usize,
+    piece_count: usize,
     remote_ut_metadata_id: u8,
 ) -> Result<(), DhtPeerWireMetaInfoRequesterError>
 where
     S: AsyncWrite + Unpin,
 {
-    let piece_count = metadata_size.div_ceil(DHT_PEER_WIRE_METADATA_PIECE_SIZE);
     for piece in 0..piece_count {
         let header = format!("d8:msg_typei0e5:piecei{piece}ee");
         let body_length = 2_usize
@@ -545,18 +511,16 @@ where
     Ok(message)
 }
 
-pub(super) async fn read_all_pieces<S>(
+/// Reads until all pieces are there.
+async fn read_pieces<S>(
     stream: &mut S,
     peer: SocketAddrV4,
-    metadata_size: usize,
-) -> Result<Vec<u8>, DhtPeerWireMetaInfoRequesterError>
+    mut assembly: Assembly,
+) -> Result<Complete, DhtPeerWireMetaInfoRequesterError>
 where
     S: AsyncRead + Unpin,
 {
-    let piece_count = metadata_size.div_ceil(DHT_PEER_WIRE_METADATA_PIECE_SIZE);
-    let mut pieces = vec![None; piece_count];
-    let mut remaining = piece_count;
-    while remaining != 0 {
+    loop {
         let message = read_message(stream, peer).await?;
         if message.len() < 2
             || message[0] != EXTENDED_MESSAGE_ID
@@ -565,58 +529,16 @@ where
             continue;
         }
         let (header, payload) = decode_metadata_message(&message[2..])?;
-        if header.message_type == 2 {
-            return Err(DhtPeerWireMetaInfoRequesterError::MetadataRejected {
-                piece: header.piece,
-            });
-        }
-        if header.message_type != 1 {
-            continue;
-        }
-        if let Some(total_size) = header.total_size {
-            if total_size != metadata_size as i64 {
-                return Err(
-                    DhtPeerWireMetaInfoRequesterError::MetadataTotalSizeMismatch {
-                        actual: total_size,
-                        expected: metadata_size,
-                    },
-                );
-            }
-        }
-        let piece = usize::try_from(header.piece)
-            .ok()
-            .filter(|piece| *piece < piece_count)
-            .ok_or(DhtPeerWireMetaInfoRequesterError::InvalidPieceIndex {
-                piece: header.piece,
-                piece_count,
-            })?;
-        if pieces[piece].is_some() {
-            return Err(DhtPeerWireMetaInfoRequesterError::DuplicatePiece { piece });
-        }
-        let expected = if piece + 1 == piece_count {
-            metadata_size - piece * DHT_PEER_WIRE_METADATA_PIECE_SIZE
-        } else {
-            DHT_PEER_WIRE_METADATA_PIECE_SIZE
+        assembly = match assembly.take(header, payload)? {
+            Next::More(assembly) => assembly,
+            Next::Complete(complete) => return Ok(complete),
         };
-        if payload.len() != expected {
-            return Err(DhtPeerWireMetaInfoRequesterError::InvalidPieceLength {
-                piece,
-                actual: payload.len(),
-                expected,
-            });
-        }
-        pieces[piece] = Some(payload.to_vec());
-        remaining -= 1;
     }
-    Ok(pieces
-        .into_iter()
-        .flat_map(|piece| piece.expect("completion requires every unique piece"))
-        .collect())
 }
 
 fn decode_metadata_message(
     payload: &[u8],
-) -> Result<(MetadataHeader, &[u8]), DhtPeerWireMetaInfoRequesterError> {
+) -> Result<(Header, &[u8]), DhtPeerWireMetaInfoRequesterError> {
     let mut decoder = Decoder::new(payload).with_max_depth(MAX_BENCODE_NESTING_DEPTH);
     let object = decoder
         .next_object()
@@ -638,8 +560,8 @@ fn decode_metadata_message(
     }
     let raw = root.into_raw().map_err(bencode_error)?;
     Ok((
-        MetadataHeader {
-            message_type: message_type.ok_or(
+        Header {
+            kind: message_type.ok_or(
                 DhtPeerWireMetaInfoRequesterError::MissingMetadataMessageField {
                     field: "msg_type",
                 },
@@ -647,7 +569,7 @@ fn decode_metadata_message(
             piece: piece.ok_or(
                 DhtPeerWireMetaInfoRequesterError::MissingMetadataMessageField { field: "piece" },
             )?,
-            total_size,
+            size: total_size,
         },
         &payload[raw.len()..],
     ))
@@ -772,6 +694,30 @@ mod tests {
                 error,
                 DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(_)
             )));
+    }
+
+    /// This machine stands for all addresses that nobody on the public network has.
+    #[tokio::test]
+    async fn no_connection_goes_to_an_address_that_is_not_public() {
+        #[expect(clippy::disallowed_types, reason = "the address stays taken")]
+        let here = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        here.set_nonblocking(true).unwrap();
+        let requester = DhtPeerWireMetaInfoRequester::new(peer_id(0x20));
+
+        let error = requester
+            .request(id(0), here.local_addr().unwrap())
+            .await
+            .expect_err("this machine must be refused");
+        assert!(error
+            .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
+            .is_some_and(|error| matches!(
+                error,
+                DhtPeerWireMetaInfoRequesterError::Connect {
+                    source: ConnectError::Refused(_),
+                    ..
+                }
+            )));
+        assert_eq!(here.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
     }
 
     #[tokio::test]
@@ -1034,14 +980,7 @@ mod tests {
     fn metadata_header_retains_payload_and_is_strict() {
         let encoded = b"d8:msg_typei1e5:piecei0e10:total_sizei1ee\xc3";
         let (header, payload) = decode_metadata_message(encoded).expect("header");
-        assert_eq!(
-            header,
-            MetadataHeader {
-                message_type: 1,
-                piece: 0,
-                total_size: Some(1)
-            }
-        );
+        assert_eq!((header.kind, header.piece, header.size), (1, 0, Some(1)));
         assert_eq!(payload, b"\xc3");
         assert!(matches!(
             decode_metadata_message(b"d8:msg_typei1e8:msg_typei1e5:piecei0ee"),

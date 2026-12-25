@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use bitmagnet_commit_trace::reader::Verdict;
 use bitmagnet_crawler_network::{Shape, World};
 use ephyra::prelude::*;
-use ephyra::{gens, Source, TestResult};
+use ephyra::{gens, Source};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
@@ -23,8 +23,8 @@ use super::database::{Database, Everything, Saved};
 use super::door::Door;
 use super::enclosed::Enclosed;
 use super::network::{Event, Network};
-use super::run::{is_a_save, is_welcome, missing, name, names, SCALING_FACTOR};
-use super::{in_the_namespace, runtime};
+use super::run::{is_a_save, is_welcome, missing, name, names, story, SCALING_FACTOR};
+use super::{alone, in_the_namespace, runtime, what_it_said, Answer};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
 const A_SAVE_TAKES: Duration = Duration::from_secs(2);
@@ -230,6 +230,10 @@ fn live(
                             let keeps = program == Program::Rust && overdue == SHORT;
                             let given = given(&network, world, born, JUST_NOW);
                             door.open();
+                            println!(
+                                "{program:?} has its database back after {} seconds.",
+                                began.elapsed().as_secs()
+                            );
                             owes = Some((if keeps { given } else { Vec::new() }, all.len()));
                         }
                         None => door.shut(),
@@ -248,11 +252,18 @@ fn live(
                 }
                 _ => {}
             }
-            assert!(
-                began.elapsed() < PATIENCE,
-                "{program:?} has not come to {end:?}, and has not saved {:?}",
-                missing(world, &all)
-            );
+            if began.elapsed() >= PATIENCE {
+                let (missing, seen) = (missing(world, &all), network.seen());
+                let stories: String = (missing.iter().take(5))
+                    .map(|(number, what)| format!("\n{what}{}", story(&seen, world, *number)))
+                    .collect();
+                panic!(
+                    "{program:?} has not come to {end:?} in the life that began after {} s. \
+                     It has not saved {} torrents:{stories}",
+                    born.as_secs(),
+                    missing.len()
+                );
+            }
         }
         let all = books.look(None);
         println!(
@@ -282,10 +293,37 @@ fn live(
     runtime.block_on(books.database.drop());
 }
 
+/// What is wrong with what is left of all these lives.
+fn wrong_with(shape: &Shape, lives: &[Vec<End>]) -> Vec<String> {
+    println!("{lives:?} in {shape:?}");
+    let (enclosed, runtime, mut world) = (Enclosed::check(), runtime(), shape.world());
+    // The first life has to find some before it ends.
+    for torrent in world.torrents.iter_mut().step_by(3) {
+        torrent.appears_at = Duration::ZERO;
+    }
+    let wrong = std::thread::scope(|scope| {
+        let (enclosed, runtime, world) = (&enclosed, &runtime, &world);
+        let all = (lives.iter()).flat_map(|ends| Program::BOTH.map(|program| (program, ends)));
+        let lives: Vec<_> = (0..)
+            .zip(all)
+            .map(|(number, (program, ends))| {
+                scope.spawn(move || live(enclosed, runtime, number, program, world, ends))
+            })
+            .collect();
+        // All of them come to their end, also if one fails.
+        (lives.into_iter())
+            .filter_map(|life| life.join().err().map(what_it_said))
+            .collect()
+    });
+    enclosed.nobody_had_a_way_out();
+    wrong
+}
+
 /// It needs a namespace without a way out, with addresses in 45.0.0.0/8. `rust.yml` makes one.
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
 fn what_a_crawler_says_it_saved_outlives_it() {
+    let _alone = alone();
     let config = Config::default()
         .name("crawler_lives")
         .seed(20_261_226)
@@ -296,7 +334,8 @@ fn what_a_crawler_says_it_saved_outlives_it() {
     let lives = |g: &mut Source| {
         let shape = Shape {
             seed: g.draw(&gens::int(0..=u64::MAX)),
-            nodes: 14,
+            // With only a few, both crawlers may take minutes until they ask a node for hashes again.
+            nodes: 70,
             torrents: 60,
             hybrids: 200,
             asking_nodes: 300,
@@ -321,23 +360,9 @@ fn what_a_crawler_says_it_saved_outlives_it() {
         let outages = [SHORT, LONG].map(|overdue| vec![End::LosesDatabase { after, overdue }]);
         (shape, [vec![ends], outages.to_vec()].concat())
     };
+    let answer = Answer::default();
     let report = check(&config, lives, |(shape, lives): (Shape, Vec<Vec<End>>)| {
-        println!("{lives:?} in {shape:?}");
-        let (enclosed, runtime, mut world) = (Enclosed::check(), runtime(), shape.world());
-        // A node that names nothing new is left alone for five minutes, so there is something from the
-        // start.
-        for torrent in world.torrents.iter_mut().step_by(3) {
-            torrent.appears_at = Duration::ZERO;
-        }
-        std::thread::scope(|scope| {
-            let (enclosed, runtime, world) = (&enclosed, &runtime, &world);
-            let all = (lives.iter()).flat_map(|ends| Program::BOTH.map(|program| (program, ends)));
-            for (number, (program, ends)) in (0..).zip(all) {
-                scope.spawn(move || live(enclosed, runtime, number, program, world, ends));
-            }
-        });
-        enclosed.nobody_had_a_way_out();
-        TestResult::Pass
+        answer.of(|| wrong_with(&shape, &lives))
     });
     println!("{report}");
     report.assert_passed();

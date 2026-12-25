@@ -87,6 +87,7 @@ impl RateLimiter {
     pub(crate) async fn wait(&self) {
         let wait = self.reserve(Instant::now());
         if !wait.is_zero() {
+            #[expect(clippy::disallowed_methods, reason = "a rate limit")]
             tokio::time::sleep(wait).await;
         }
     }

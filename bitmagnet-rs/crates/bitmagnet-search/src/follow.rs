@@ -15,6 +15,13 @@
 //! gone, and rebuilds those of one that came back. Only when no page is left does
 //! the watermark move, to the end of the window.
 //!
+//! Old rows of `deleted_torrents` get pruned, by programs that don't know who has read
+//! them. An index that is further behind has missed a deletion and would keep the
+//! torrent for good. So PostgreSQL remembers how far it was pruned (migration 44), and
+//! [`Checkpoint::advance`] looks there before it moves the watermark. If a deletion is
+//! gone, the tick fails and says that a new index is needed. The watermark stays where
+//! it is and ages, like that of any index that is behind.
+//!
 //! An error or a kill leaves the watermark where it was, and the next tick applies
 //! the same window again, to the same effect. Memory is bounded by one page of keys
 //! and one batch of torrents, however large the window is.
@@ -24,9 +31,8 @@
 //! * **Late commits.** A row has the time at which its transaction began, or the time
 //!   on its writer's clock. If it becomes visible more than the lag after that, its
 //!   window may be gone, and it is missed until the torrent changes again.
-//! * **Pruned deletions.** Once a row of `deleted_torrents` has been pruned
-//!   (`bitmagnet-parquet merge-base`), an index that had not read it keeps the
-//!   deleted torrent's documents.
+//! * **Pruned deletions, before migration 44.** The follower goes on, and its log says
+//!   that it can't tell whether it has missed one.
 //! * **Changes to `content` alone**, such as a new title, which also write no row
 //!   for the torrents that show it.
 //!
@@ -37,22 +43,22 @@
 //! [`FollowConfig::max_window_secs`]. To apply changes again, stop the server and
 //! write an older epoch into the watermark file. That costs one read and one commit
 //! per batch, and is enough unless deletions since then have been pruned. If they
-//! have, or if the watermark is lost, build the index again: `bitmagnet-backfill`
-//! into an empty directory also writes the watermark that belongs to it.
+//! have, which the follower then says, or if the watermark is lost, build the index
+//! again: `bitmagnet-backfill` into an empty directory also writes the watermark that
+//! belongs to it.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use bitmagnet_common::backoff::next_round_secs;
 use bitmagnet_db::{
-    connect, read_changed_torrent_keys, stream_torrents_for_index_info_hashes, ChangeSource,
-    DbConfig, PgPool, TorrentForIndex,
+    connect, deletions_after, read_changed_torrent_keys, stream_torrents_for_index_info_hashes,
+    ChangeSource, DbConfig, DeletionsAfter, PgPool, TorrentForIndex,
 };
 use bitmagnet_model::{BlobFile, InfoHash};
-use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::pathsearch::watermark::{current_epoch, read_watermark, write_watermark};
@@ -228,6 +234,8 @@ impl FollowStats {
 struct Checkpoint {
     file: PathBuf,
     epoch: i64,
+    /// What the last look said about the deletions after it, if there was one.
+    deletions: Option<DeletionsAfter>,
 }
 
 impl Checkpoint {
@@ -244,39 +252,48 @@ impl Checkpoint {
         Ok(Self {
             file: file.to_owned(),
             epoch,
+            deletions: None,
         })
     }
 
+    /// Fails if a deletion after the watermark was pruned.
+    async fn look_for_missed_deletions(&mut self, pool: &PgPool) -> anyhow::Result<()> {
+        let deletions = deletions_after(pool, self.epoch)
+            .await
+            .context("looking for pruned deletions")?;
+        if deletions == DeletionsAfter::Unknown && self.deletions != Some(DeletionsAfter::Unknown) {
+            warn!(
+                "PostgreSQL has not migration 44, so this follower can't tell whether deletions \
+                 were pruned that the index has not read"
+            );
+        }
+        self.deletions = Some(deletions.clone());
+        if let DeletionsAfter::Pruned { up_to } = deletions {
+            bail!(
+                "deletions up to {up_to} were pruned, and this index has not read those after \
+                 its watermark ({}). It can have torrents that are gone, and needs to be built \
+                 again, by a backfill into an empty directory",
+                self.epoch
+            );
+        }
+        Ok(())
+    }
+
     /// [`Follower::follow_window`] calls this, once the index has the whole window.
-    fn advance(&mut self, epoch: i64) -> anyhow::Result<()> {
+    ///
+    /// Deletions can be pruned while the window is read. A look before that, however
+    /// late, would leave a gap, so the look belongs to this step.
+    async fn advance(&mut self, pool: &PgPool, epoch: i64) -> anyhow::Result<()> {
+        self.look_for_missed_deletions(pool).await?;
         write_watermark(&self.file, epoch).context("writing the search watermark")?;
         self.epoch = epoch;
         Ok(())
     }
 }
 
-/// Spawn the endless loop that keeps `index` equal to PostgreSQL.
-///
-/// Startup errors (a bad DSN, a watermark file that cannot be read or written) are
-/// returned to the caller. After that, an error ends its tick, is logged, and the
-/// loop tries again with exponential backoff.
-pub async fn spawn_follow_loop<I: FollowedIndex>(
-    config: FollowConfig,
-    index: I,
-) -> anyhow::Result<JoinHandle<()>> {
-    let mut db_config = DbConfig::from_env().context("reading postgres config from env")?;
-    if !config.postgres_dsn.is_empty() {
-        db_config.dsn = config.postgres_dsn.clone();
-    }
-    let pool = connect(&db_config)
-        .await
-        .context("connecting to postgres")?;
-    let follower = Follower::new(pool, index, config)?;
-    Ok(tokio::spawn(follower.run()))
-}
-
 /// Applies PostgreSQL's changes to an index, window by window, and owns the
 /// watermark that says how far it got.
+#[must_use = "it follows nothing until it runs"]
 pub struct Follower<I> {
     pool: PgPool,
     index: I,
@@ -286,6 +303,21 @@ pub struct Follower<I> {
 }
 
 impl<I: FollowedIndex> Follower<I> {
+    /// Connects to the PostgreSQL that `config` names.
+    ///
+    /// # Errors
+    /// Returns an error for a bad DSN, or a watermark file that cannot be read or written.
+    pub async fn connect(config: FollowConfig, index: I) -> anyhow::Result<Self> {
+        let mut db_config = DbConfig::from_env().context("reading postgres config from env")?;
+        if !config.postgres_dsn.is_empty() {
+            db_config.dsn = config.postgres_dsn.clone();
+        }
+        let pool = connect(&db_config)
+            .await
+            .context("connecting to postgres")?;
+        Self::new(pool, index, config)
+    }
+
     /// # Errors
     /// Returns an error if the watermark file cannot be read, or a new one written.
     pub fn new(pool: PgPool, index: I, config: FollowConfig) -> anyhow::Result<Self> {
@@ -302,7 +334,9 @@ impl<I: FollowedIndex> Follower<I> {
         })
     }
 
-    async fn run(mut self) {
+    /// Keeps the index equal to PostgreSQL, and never ends. An error ends its tick and is logged, and
+    /// the next one comes after an exponential backoff.
+    pub async fn run(mut self) {
         info!(
             watermark_epoch = self.checkpoint.epoch,
             watermark_age_secs = self.watermark_age(),
@@ -316,6 +350,10 @@ impl<I: FollowedIndex> Follower<I> {
         );
         loop {
             let pause = self.step(current_epoch()).await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the interval, or the shared wait after a failure"
+            )]
             tokio::time::sleep(pause).await;
         }
     }
@@ -385,6 +423,10 @@ impl<I: FollowedIndex> Follower<I> {
     /// Bring every change of the window into the index, and then, and only then,
     /// move the watermark to its end.
     async fn follow_window(&mut self, window: FollowWindow) -> anyhow::Result<FollowStats> {
+        // Only to save the work: without this, each try reads the window in vain.
+        self.checkpoint
+            .look_for_missed_deletions(&self.pool)
+            .await?;
         let mut stats = FollowStats::default();
         for &source in I::SOURCES {
             let mut after = None;
@@ -415,9 +457,16 @@ impl<I: FollowedIndex> Follower<I> {
                 after = page.into_iter().last();
             }
         }
-        self.checkpoint.advance(window.until)?;
+        self.checkpoint.advance(&self.pool, window.until).await?;
         self.index.set_watermark_epoch(window.until);
         Ok(stats)
+    }
+
+    /// What the last look said about the deletions after the watermark. `None` before the
+    /// first one.
+    #[must_use]
+    pub fn deletions(&self) -> Option<&DeletionsAfter> {
+        self.checkpoint.deletions.as_ref()
     }
 
     fn watermark_age(&self) -> i64 {

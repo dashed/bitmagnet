@@ -672,6 +672,7 @@ impl DhtDiscoveredNodeScheduler {
     {
         tokio::pin!(shutdown);
         let mut pending = Vec::with_capacity(self.config.max_batch_size.get());
+        #[expect(clippy::disallowed_methods, reason = "a steady beat for the batches")]
         let mut interval = tokio::time::interval_at(self.first_tick_at, self.config.batch_interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut open_routes = [true; 3];
@@ -1793,6 +1794,7 @@ mod tests {
 
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             sample_infohashes_interval: 10,
             discovery_capacity: NonZeroUsize::new(crate::DHT_DISCOVERY_QUEUE_CAPACITY).unwrap(),
@@ -1856,6 +1858,7 @@ mod tests {
 
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             sample_infohashes_interval: 10,
             discovery_capacity: NonZeroUsize::new(crate::DHT_DISCOVERY_QUEUE_CAPACITY).unwrap(),
@@ -1952,6 +1955,7 @@ mod tests {
     async fn known_direct_ping_bypasses_scheduler_and_is_counted_only_by_the_worker() {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             sample_infohashes_interval: 10,
             discovery_capacity: NonZeroUsize::new(crate::DHT_DISCOVERY_QUEUE_CAPACITY).unwrap(),

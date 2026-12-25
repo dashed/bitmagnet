@@ -278,6 +278,11 @@ class Verdict(unittest.TestCase):
             with self.assertRaises(campaigns.NoVerdict):
                 campaigns.undone(recorded, "a")
 
+    def test_a_comment_begins_after_a_space(self):
+        part = "refused State::end preserves State::the_limit_holds#2"
+        text = f"# models\n[job]\nmodel s::a  ok # in a minute\n\ninductive s::a~Bad  {part}\n"
+        self.assertEqual(campaigns.sections(text), {"job": {"model s::a": "ok", "inductive s::a~Bad": part}})
+
     def test_a_flaw_goes_into_its_own_model_only(self):
         spec = "model a {\n    x;\n    const FLAWS = {};\n}\n\nmodel b {\n    const FLAWS = {};\n}\n"
         self.assertEqual(campaigns.flawed(spec, "b", "Bad"),
@@ -310,7 +315,7 @@ class Verdict(unittest.TestCase):
             log = io.StringIO()
             with self.subTest(first=first, then=then), spock_that_says(then, 0), \
                     contextlib.redirect_stderr(log):
-                self.assertEqual(campaigns.answered(first).strip(), want)
+                self.assertEqual(campaigns.answered(first), want)
                 self.assertEqual("no answer for 1 of 154 steps" in log.getvalue(), first == slow)
 
     def test_every_proof_is_tried_with_a_flaw(self):

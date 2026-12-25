@@ -27,15 +27,16 @@ use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
 use crate::{
     dht_persist_source_channel, dht_persist_torrent_channel,
     dht_request_meta_info_channel_with_capacity, DefaultDhtMetaInfoBanningChecker,
-    DhtGetPeersWorker, DhtGetPeersWorkerStatsHandle, DhtInfoHashBlockFilter, DhtInfoHashBlocker,
-    DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker,
-    DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester,
-    DhtPeerWireMetaInfoRequesterConfig, DhtPersistSourceInput, DhtPersistSourceReceiver,
-    DhtPersistSourceWorker, DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput,
-    DhtPersistTorrentReceiver, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtPersistTorrentWorkerStatsHandle, DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver,
-    DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerStatsHandle, DhtSaveFilter, DhtScrapeWorker,
-    DhtScrapeWorkerConfig, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
+    DhtCrawlerPipelinePlaces, DhtGetPeersWorker, DhtGetPeersWorkerStatsHandle,
+    DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig,
+    DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker, DhtMetaInfoBanningChecker,
+    DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester, DhtPeerWireMetaInfoRequesterConfig,
+    DhtPersistSourceInput, DhtPersistSourceReceiver, DhtPersistSourceWorker,
+    DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput, DhtPersistTorrentReceiver,
+    DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerStatsHandle,
+    DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver, DhtRequestMetaInfoWorker,
+    DhtRequestMetaInfoWorkerStatsHandle, DhtSaveFilter, DhtScrapeWorker, DhtScrapeWorkerConfig,
+    DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
     DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgBlockedTorrents, PgDhtSourceBatchWriter,
     PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
     SystemDhtInfoHashTriageClock, DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
@@ -277,6 +278,21 @@ pub struct DhtCrawlerDownstreamStatsHandle {
     pub persist_source: DhtPersistSourceWorkerStatsHandle,
 }
 
+impl DhtCrawlerDownstreamStatsHandle {
+    /// What the places of each stage do now. Each stage is looked at by itself.
+    #[must_use]
+    pub(crate) fn places(&self) -> DhtCrawlerPipelinePlaces {
+        DhtCrawlerPipelinePlaces {
+            triage: self.triage.places(),
+            get_peers: self.get_peers.places(),
+            request_meta_info: self.request_meta_info.places(),
+            persist_torrent: self.persist_torrent.places(),
+            scrape: self.scrape.places(),
+            persist_source: self.persist_source.places(),
+        }
+    }
+}
+
 /// Taskless concrete downstream construction result.
 ///
 /// No route input is retained outside [`DhtCrawlerDownstreamWorkers`].
@@ -494,11 +510,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtInfoHashTriageStats,
-        DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
-        DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats, DhtRequestMetaInfoWorkerExit,
-        DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit, DhtScrapeWorkerStats,
-        DHT_PERSIST_SOURCE_ROUTE_CAPACITY, DHT_PERSIST_TORRENT_ROUTE_CAPACITY,
+        DhtCrawlerStagePlaces, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats,
+        DhtInfoHashTriageStats, DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit,
+        DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats,
+        DhtRequestMetaInfoWorkerExit, DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit,
+        DhtScrapeWorkerStats, DHT_PERSIST_SOURCE_ROUTE_CAPACITY,
+        DHT_PERSIST_TORRENT_ROUTE_CAPACITY,
     };
 
     fn peer_id() -> Id20 {
@@ -780,6 +797,7 @@ mod tests {
             .unwrap();
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -888,6 +906,7 @@ mod tests {
             .unwrap();
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -973,6 +992,87 @@ mod tests {
         runtime.shutdown().await.unwrap();
     }
 
+    /// With the real client and its rate limit.
+    #[tokio::test]
+    async fn a_question_that_waits_for_its_turn_is_held_back_and_does_not_work() {
+        let node = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let source_node_addr = node.local_addr().unwrap();
+        let five = NonZeroUsize::new(5).unwrap();
+        for is_scrape in [false, true] {
+            let runtime = DhtRuntime::start(DhtRuntimeConfig {
+                bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                reach: bitmagnet_dht::Reach::Anybody,
+                query_timeout: Duration::from_secs(60),
+                ..DhtRuntimeConfig::default()
+            })
+            .await
+            .unwrap();
+            let (discovery, _way_back) = dht_discovery_channel(five);
+            let requests = (1..=5).map(|value| DhtInfoHashTriageRequest {
+                source_node_addr,
+                ..triage_request(value)
+            });
+            let places: Box<dyn Fn() -> DhtCrawlerStagePlaces>;
+            let run = if is_scrape {
+                let (input, receiver) = dht_scrape_channel_with_capacity(five);
+                let (persist_source, _) = dht_persist_source_channel();
+                let (worker, stats) = DhtScrapeWorker::with_config(
+                    receiver,
+                    runtime.client(),
+                    runtime.table().clone(),
+                    persist_source,
+                    discovery,
+                    DhtScrapeWorkerConfig { max_inflight: five },
+                );
+                places = Box::new(move || stats.places());
+                for request in requests {
+                    input.send(request).await.unwrap();
+                }
+                tokio::spawn(async move {
+                    let _ = worker.run(pending()).await;
+                })
+            } else {
+                let (input, receiver) = dht_get_peers_channel_with_capacity(five);
+                let (meta_info, _) = dht_request_meta_info_channel_with_capacity(five);
+                let (worker, stats) = DhtGetPeersWorker::with_config(
+                    receiver,
+                    runtime.client(),
+                    runtime.table().clone(),
+                    meta_info,
+                    discovery,
+                    DhtGetPeersWorkerConfig { max_inflight: five },
+                );
+                places = Box::new(move || stats.places());
+                for request in requests {
+                    input.send(request).await.unwrap();
+                }
+                tokio::spawn(async move {
+                    let _ = worker.run(pending()).await;
+                })
+            };
+            let mut heard = [0; 1_500];
+            for _ in 0..4 {
+                node.recv_from(&mut heard).await.unwrap();
+            }
+            // All five were in the queue. So the last one has its place by now.
+            let now = places();
+            assert_eq!(
+                (now.working, now.held_back),
+                (4, 1),
+                "is_scrape {is_scrape}"
+            );
+            node.recv_from(&mut heard).await.unwrap();
+            let now = places();
+            assert_eq!(
+                (now.working, now.held_back),
+                (5, 0),
+                "is_scrape {is_scrape}"
+            );
+            assert!(now.held_back_time > Duration::from_millis(500), "{now:?}");
+            run.abort();
+        }
+    }
+
     #[tokio::test]
     async fn construction_is_offline_and_empty_root_eof_cascades_through_all_six_workers() {
         let pool = PgPoolOptions::new()
@@ -984,6 +1084,7 @@ mod tests {
 
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
