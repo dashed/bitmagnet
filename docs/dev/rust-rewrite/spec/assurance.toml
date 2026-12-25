@@ -633,8 +633,10 @@ priority = "P0"
 target = 4
 needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 [guarantee.only_in]
-'\bpool\.begin(_with)?\(|transaction = self\.pool\.begin\(' = [
+'\b(pool(\(\))?|connection)\s*\.begin(_with)?\(' = [
+  "bitmagnet-blocking/src/filter.rs",
   "bitmagnet-blocking/src/versions.rs",
+  "bitmagnet-commit-trace/src/observer.rs",
   "bitmagnet-content-search/src/pg.rs",
   "bitmagnet-dht-crawler/src/pg_save.rs",
   "bitmagnet-graphql/src/schema/metrics.rs",
@@ -645,6 +647,7 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
   "bitmagnet-processor/src/shadow.rs",
   "bitmagnet-processor/src/writer_load.rs",
   "bitmagnet-queue/src/claim.rs",
+  "bitmagnet-queue/src/producer_pg.rs",
 ]
 
 [[guarantee]]
