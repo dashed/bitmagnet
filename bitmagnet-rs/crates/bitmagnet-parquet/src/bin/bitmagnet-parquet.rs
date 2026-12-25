@@ -122,11 +122,15 @@ enum Cmd {
     },
     /// Fold base + all sealed segments into a fresh base generation.
     MergeBase {
-        /// Optional PostgreSQL DSN. When present, prune deletion-audit rows
-        /// made safe by the newly published base cut.
+        /// Optional PostgreSQL DSN. When present, prune the rows of deleted_torrents that the
+        /// base makes unnecessary, also if there was nothing to merge.
+        ///
+        /// The role needs SELECT and DELETE on deleted_torrents, and UPDATE on one of its columns,
+        /// such as UPDATE (deleted_at). If the prune fails, so does the command. The new base stays,
+        /// and the next run prunes again.
         #[arg(long)]
         dsn: Option<String>,
-        /// Safety margin retained behind the new base cut before pruning.
+        /// Safety margin retained behind the cut of the base before pruning.
         #[arg(long, default_value_t = 86_400)]
         prune_margin_secs: u64,
     },
@@ -355,23 +359,20 @@ async fn main() -> Result<()> {
             dsn,
             prune_margin_secs,
         } => {
-            let Some(merged) = seal::run_merge_base(&layout)? else {
-                println!("merge-base: acted=false");
-                return Ok(());
-            };
-            println!(
-                "merge-base: acted=true input_count={} base=v{} cut={} manifest_mver={}",
-                merged.input_count, merged.output.version, merged.output.cut, merged.manifest_mver
-            );
-            if let Some(dsn) = dsn.as_deref() {
-                swallow_prune_result(
-                    prune_deleted_torrents_after_merge_base(
-                        dsn,
-                        merged.output.cut,
-                        prune_margin_secs,
-                    )
-                    .await,
-                );
+            match seal::run_merge_base(&layout)? {
+                None => println!("merge-base: acted=false"),
+                Some(merged) => println!(
+                    "merge-base: acted=true input_count={} base=v{} cut={} manifest_mver={}",
+                    merged.input_count,
+                    merged.output.version,
+                    merged.output.cut,
+                    merged.manifest_mver
+                ),
+            }
+            // Not only after a merge: the last run may have made this base, and failed here.
+            if let (Some(dsn), Some(manifest)) = (dsn.as_deref(), layout.begin()?.manifest) {
+                prune_deleted_torrents_behind_base(dsn, manifest.base.cut, prune_margin_secs)
+                    .await?;
             }
         }
         Cmd::Follow {
@@ -508,11 +509,11 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn prune_deleted_torrents_after_merge_base(
+async fn prune_deleted_torrents_behind_base(
     dsn: &str,
     base_cut: i64,
     prune_margin_secs: u64,
-) -> Result<u64> {
+) -> Result<()> {
     let pool = bitmagnet_db::PgPool::connect(dsn)
         .await
         .context("connecting to postgres for deleted_torrents prune")?;
@@ -520,7 +521,7 @@ async fn prune_deleted_torrents_after_merge_base(
     let cutoff = base_cut.saturating_sub(margin);
     let rows_deleted = bitmagnet_db::prune_deleted_torrents(&pool, cutoff)
         .await
-        .context("pruning deleted_torrents after merge-base")?;
+        .context("the base is published, but deleted_torrents was not pruned")?;
     info!(
         rows_deleted,
         base_cut,
@@ -528,17 +529,7 @@ async fn prune_deleted_torrents_after_merge_base(
         prune_margin_secs,
         "merge-base deleted_torrents prune complete"
     );
-    Ok(rows_deleted)
-}
-
-fn swallow_prune_result(result: Result<u64>) {
-    if let Err(error) = result {
-        error!(
-            %error,
-            cause = %error.root_cause(),
-            "merge-base deleted_torrents prune failed after base publish; continuing"
-        );
-    }
+    Ok(())
 }
 
 fn report(job: &str, s: &export::BuildStats) {
@@ -721,19 +712,7 @@ fn read_deleted(path: Option<&std::path::Path>) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::resolve_seal_window_end;
-    use super::swallow_prune_result;
     use super::wait_for_follow_sleep;
-
-    #[test]
-    fn merge_base_prune_result_is_swallowed() {
-        let success = std::panic::catch_unwind(|| swallow_prune_result(Ok(7)));
-        let failure = std::panic::catch_unwind(|| {
-            swallow_prune_result(Err(anyhow::anyhow!("postgres unavailable")))
-        });
-
-        assert!(success.is_ok());
-        assert!(failure.is_ok());
-    }
 
     #[test]
     fn seal_window_end_defaults_to_lagged_now_and_rejects_bad_overrides() {

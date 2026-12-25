@@ -3,11 +3,13 @@
 //! A crawler says in its metrics how many torrents it has saved. Whatever happens to it afterwards,
 //! they must be in the database, each with its job. So what it says is read all the time, and after
 //! each reading the rows, in a session that nobody has used before. A save takes seconds here, so
-//! that a crawler that speaks too early is caught.
+//! that a crawler that speaks too early is caught. In the end every commit of all lives together has to
+//! be a step of the model of what a crawler saves.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use bitmagnet_commit_trace::reader::Verdict;
 use bitmagnet_crawler_network::{Shape, World};
 use ephyra::prelude::*;
 use ephyra::{gens, Source, TestResult};
@@ -15,21 +17,28 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 use super::commit_proxy::{CommitProxy, Fate, Held};
+use super::commits::{self, WHOLE_CRAWLER};
 use super::crawlers::{Crawler, Program};
 use super::database::{Database, Everything, Saved};
 use super::door::Door;
 use super::enclosed::Enclosed;
 use super::network::{Event, Network};
-use super::run::{is_welcome, missing, name, names};
+use super::run::{is_a_save, is_welcome, missing, name, names, SCALING_FACTOR};
 use super::{in_the_namespace, runtime};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
 const A_SAVE_TAKES: Duration = Duration::from_secs(2);
-/// For how long the database goes away. Both crawlers try a save three times within a few seconds, so
-/// what they want to save in this time is lost to them.
-const AWAY: Duration = Duration::from_secs(25);
-/// A crawler waits for three batches, one after the other: 20, 60 and 60 seconds.
-const PATIENCE: Duration = Duration::from_secs(300);
+/// A crawler waits for at most a minute until it saves what it was given. If the database refuses the
+/// connection, Go gives up within seconds. Ours keeps trying for longer than this.
+const SHORT: Duration = Duration::from_secs(75);
+/// Ours has given up as well: after a minute, 30 seconds for a look at the database, and three times 30
+/// seconds for the save.
+const LONG: Duration = Duration::from_secs(190);
+/// Something may be on its way for so long.
+const JUST_NOW: Duration = Duration::from_secs(1);
+/// A crawler waits for three batches, one after the other: 20, 60 and 60 seconds. The longest wait is
+/// that for a database that comes back late.
+const PATIENCE: Duration = Duration::from_secs(420);
 
 /// How a life of a crawler ends. The last one ends when all is saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,9 +50,13 @@ enum End {
     KilledBeforeCommit,
     /// The server commits, and nobody is left who could hear that.
     KilledAfterCommit,
-    /// After this time the database goes away for a while. The crawler has to save something again once
-    /// it is back, and is killed then.
-    LosesDatabase(Duration),
+    /// `after` this time the database goes away, until it has something `overdue`: a torrent that the
+    /// crawler was given so long ago. It has to save something once the database is back, and is killed
+    /// then.
+    LosesDatabase {
+        after: Duration,
+        overdue: Duration,
+    },
 }
 
 /// What a crawler has said, beside what the database has.
@@ -87,11 +100,11 @@ impl Books<'_> {
     }
 }
 
-/// The torrents that a crawler must save, of those that somebody has given it since then, but more than
-/// a second ago.
-fn given(network: &Network, world: &World, since: Duration) -> Vec<String> {
+/// The torrents that a crawler must save, of those that somebody has given it since then, but at least so
+/// long ago.
+fn given(network: &Network, world: &World, since: Duration, ago: Duration) -> Vec<String> {
     let seen = network.seen();
-    let before = network.age().saturating_sub(Duration::from_secs(1));
+    let before = network.age().saturating_sub(ago);
     let mut given: Vec<_> = (seen.events.iter())
         .filter(|(at, _)| (since..before).contains(at))
         .filter_map(|(_, event)| match event {
@@ -110,7 +123,7 @@ fn given(network: &Network, world: &World, since: Duration) -> Vec<String> {
 async fn slow_saves(mut proxy: CommitProxy, mut first: Option<oneshot::Sender<Held>>) {
     loop {
         let held = proxy.held().await;
-        if held.statements.iter().any(|sql| sql.contains("queue_jobs")) {
+        if is_a_save(&held.statements) {
             if let Some(first) = first.take() {
                 let _ = first.send(held);
                 continue;
@@ -121,10 +134,15 @@ async fn slow_saves(mut proxy: CommitProxy, mut first: Option<oneshot::Sender<He
     }
 }
 
-/// Lets one program live as often as it takes, always with the same database.
-fn live(enclosed: &Enclosed, runtime: &Runtime, program: Program, world: &World, ends: &[End]) {
-    let number = Program::BOTH.iter().position(|is| *is == program);
-    let number = u16::try_from(number.expect("one of both")).expect("a few");
+/// Lets one program live as often as it takes, always with the same database. `number` is its own.
+fn live(
+    enclosed: &Enclosed,
+    runtime: &Runtime,
+    number: u16,
+    program: Program,
+    world: &World,
+    ends: &[End],
+) {
     let network = Network::start(world.clone(), in_the_namespace(6_881 + number));
     let network = runtime.block_on(network).expect("the network");
     let mut books = Books {
@@ -135,6 +153,7 @@ fn live(enclosed: &Enclosed, runtime: &Runtime, program: Program, world: &World,
         earlier: 0,
         now: 0,
     };
+    let mut observer = runtime.block_on(books.database.observe(&commits::TABLES));
     for end in ends.iter().copied().map(Some).chain([None]) {
         let (sender, mut first_save) = oneshot::channel();
         let wants_it = matches!(end, Some(End::KilledBeforeCommit | End::KilledAfterCommit));
@@ -145,23 +164,26 @@ fn live(enclosed: &Enclosed, runtime: &Runtime, program: Program, world: &World,
             door
         });
         let address = books.database.address(door.address);
-        // How many torrents there were when the database came back.
-        let mut had = None;
+        // What the crawler has to save once the database is back, and how many torrents there were.
+        let mut owes = None;
         let (began, born) = (Instant::now(), network.age());
-        let mut crawler = program.start(enclosed, &address, network.first_node(), 3_334 + number);
+        let mut crawler = program.start(
+            enclosed,
+            &address,
+            network.first_node(),
+            3_334 + number,
+            SCALING_FACTOR,
+        );
         loop {
             let next = Instant::now() + BETWEEN_LOOKS;
             (crawler.running).runs_until("it is time to look", || Instant::now() >= next);
             let all = books.look(Some(&crawler));
             let is_missing = |torrent: &String| !all.get(torrent).is_some_and(Saved::is_there);
-            let at_stake = given(&network, world, born)
-                .iter()
-                .filter(|torrent| is_missing(torrent))
-                .count();
+            let lacks = |ago| given(&network, world, born, ago).iter().any(is_missing);
             match end {
                 Some(End::Stops(after)) if began.elapsed() >= after => {
-                    assert_ne!(at_stake, 0, "{program:?} stops with nothing to lose");
-                    let given = given(&network, world, born);
+                    assert!(lacks(JUST_NOW), "{program:?} stops with nothing to lose");
+                    let given = given(&network, world, born, JUST_NOW);
                     crawler.running.terminate();
                     crawler.running.ends_with(0);
                     // Go gives up what it has. Ours saves all that it was given.
@@ -174,7 +196,10 @@ fn live(enclosed: &Enclosed, runtime: &Runtime, program: Program, world: &World,
                     break;
                 }
                 Some(End::Killed(after)) if began.elapsed() >= after => {
-                    assert_ne!(at_stake, 0, "{program:?} is killed with nothing to lose");
+                    assert!(
+                        lacks(JUST_NOW),
+                        "{program:?} is killed with nothing to lose"
+                    );
                     drop(crawler);
                     break;
                 }
@@ -198,18 +223,24 @@ fn live(enclosed: &Enclosed, runtime: &Runtime, program: Program, world: &World,
                         break;
                     }
                 }
-                Some(End::LosesDatabase(after)) if began.elapsed() >= after + AWAY => match had {
-                    None => {
-                        door.open();
-                        had = Some(all.len());
+                Some(End::LosesDatabase { after, overdue }) if began.elapsed() >= after => {
+                    match &owes {
+                        None if lacks(overdue) => {
+                            // Only ours keeps what it could not save, and not for ever.
+                            let keeps = program == Program::Rust && overdue == SHORT;
+                            let given = given(&network, world, born, JUST_NOW);
+                            door.open();
+                            owes = Some((if keeps { given } else { Vec::new() }, all.len()));
+                        }
+                        None => door.shut(),
+                        Some((owes, had)) => {
+                            if all.len() > *had && !owes.iter().any(is_missing) {
+                                drop(crawler);
+                                break;
+                            }
+                        }
                     }
-                    Some(had) if all.len() > had => {
-                        drop(crawler);
-                        break;
-                    }
-                    Some(_) => {}
-                },
-                Some(End::LosesDatabase(after)) if began.elapsed() >= after => door.shut(),
+                }
                 None if missing(world, &all).is_empty() => {
                     crawler.running.terminate();
                     crawler.running.ends_with(0);
@@ -237,6 +268,16 @@ fn live(enclosed: &Enclosed, runtime: &Runtime, program: Program, world: &World,
     assert_ne!(
         books.earlier, 0,
         "{program:?} never said that it saved anything"
+    );
+    let history = (runtime.block_on(observer.history())).expect("all commits, and nothing else");
+    let verdict = WHOLE_CRAWLER.read(&commits::recording(&history));
+    assert!(
+        matches!(verdict, Verdict::Conforms(_)),
+        "the model does not allow what {program:?} committed: {verdict}"
+    );
+    println!(
+        "The model allows the {} commits of {program:?}.",
+        history.commits.len()
     );
     runtime.block_on(books.database.drop());
 }
@@ -272,16 +313,16 @@ fn what_a_crawler_says_it_saved_outlives_it() {
             End::Killed(after),
             End::KilledBeforeCommit,
             End::KilledAfterCommit,
-            End::LosesDatabase(after),
         ];
         let mut ends = Vec::new();
         while !left.is_empty() {
             ends.push(left.remove(g.draw(&gens::int(0..=left.len() - 1))));
         }
-        (shape, ends)
+        let outages = [SHORT, LONG].map(|overdue| vec![End::LosesDatabase { after, overdue }]);
+        (shape, [vec![ends], outages.to_vec()].concat())
     };
-    let report = check(&config, lives, |(shape, ends): (Shape, Vec<End>)| {
-        println!("{ends:?} in {shape:?}");
+    let report = check(&config, lives, |(shape, lives): (Shape, Vec<Vec<End>>)| {
+        println!("{lives:?} in {shape:?}");
         let (enclosed, runtime, mut world) = (Enclosed::check(), runtime(), shape.world());
         // A node that names nothing new is left alone for five minutes, so there is something from the
         // start.
@@ -289,9 +330,10 @@ fn what_a_crawler_says_it_saved_outlives_it() {
             torrent.appears_at = Duration::ZERO;
         }
         std::thread::scope(|scope| {
-            for program in Program::BOTH {
-                let (enclosed, runtime, world, ends) = (&enclosed, &runtime, &world, &ends);
-                scope.spawn(move || live(enclosed, runtime, program, world, ends));
+            let (enclosed, runtime, world) = (&enclosed, &runtime, &world);
+            let all = (lives.iter()).flat_map(|ends| Program::BOTH.map(|program| (program, ends)));
+            for (number, (program, ends)) in (0..).zip(all) {
+                scope.spawn(move || live(enclosed, runtime, number, program, world, ends));
             }
         });
         enclosed.nobody_had_a_way_out();
