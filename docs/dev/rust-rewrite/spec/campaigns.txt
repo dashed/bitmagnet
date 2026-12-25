@@ -570,22 +570,22 @@ tool spock  0.18.0
 
 # spock test: the real workers take the steps that spock picks.
 driver both_workers::both_workers                                 works  ok in 100 runs, 11 of 11 actions
-driver both_workers::bug_short_lag                                works  diverges
-driver both_workers::bug_high_priority_bound                      works  diverges
-driver both_workers::bug_forgets_refusals                         works  diverges
+driver both_workers::bug_short_lag                                works  diverges at State::rust_polls in rust
+driver both_workers::bug_high_priority_bound                      works  diverges at State::rust_polls in rust
+driver both_workers::bug_forgets_refusals                         works  diverges at State::rust_polls in rust
 driver both_workers::sole_worker                                  works  ok in 100 runs, 7 of 7 actions
-driver both_workers::bug_not_sole                                 works  diverges
+driver both_workers::bug_not_sole                                 works  diverges at State::rust_finishes in status
 driver both_workers::handoff                                      works  ok in 100 runs, 13 of 13 actions
-driver both_workers::bug_worker_ignores_sole                      works  diverges
-driver both_workers::bug_go_ignores_off                           works  diverges
+driver both_workers::bug_worker_ignores_sole                      works  diverges at State::rust_finishes in status
+driver both_workers::bug_go_ignores_off                           works  diverges at State::go_polls in go
 
 driver queue_standby::go_queue_server                             works  ok in 300 runs, 7 of 7 actions
-driver queue_standby::bug_short_lag                               works  diverges
-driver queue_standby::bug_worker_without_a_lock                   works  diverges
+driver queue_standby::bug_short_lag                               works  diverges at State::go_polls in status
+driver queue_standby::bug_worker_without_a_lock                   works  diverges at State::go_polls in status
 
 driver same_torrent::both_workers_on_one_torrent                  works  ok in 100 runs, 3 of 4 actions
-driver same_torrent::known_limit_go_leaves_two_rows                works  diverges
-driver same_torrent::rust_compares                                works  diverges
+driver same_torrent::known_limit_go_leaves_two_rows                works  diverges at State::writes in rows
+driver same_torrent::rust_compares                                works  diverges at State::writes in rows
 
 driver stale_results::two_rust_workers                            works  ok in 30 runs, 9 of 14 actions
 driver stale_results::two_rust_workers_and_one_more_job           works  ok in 30 runs, 6 of 14 actions
@@ -605,46 +605,46 @@ driver dht_loop::dht_loop_to_every_corner                  works  ok in 50 runs,
 driver dht_loop::dht_loop_one_failure_less_than_the_limit  works  ok in 5 runs, 4 of 4 actions
 driver dht_loop::dht_loop_exactly_the_limit                works  ok in 2 runs, 2 of 2 actions
 driver dht_loop::dht_loop_replies_fail                     works  ok in 1 runs
-driver dht_loop::bug_dht_loop_stops_at_a_failed_reply      works  diverges
-driver dht_loop::bug_dht_loop_never_tries_again            works  diverges
+driver dht_loop::bug_dht_loop_stops_at_a_failed_reply      works  diverges at State::reply_ends in replies
+driver dht_loop::bug_dht_loop_never_tries_again            works  diverges at State::tick in quiet
 driver dht_loop::bug_dht_loop_refuses_everything           works  refused_enabled at State::query_arrives
 
 driver dht_transactions::dht_transactions                                   works  ok in 150 runs, 9 of 9 actions
 driver dht_transactions::dht_transactions_to_every_corner                   works  ok in 50 runs, 9 of 9 actions
 driver dht_transactions::dht_transactions_in_a_full_table                   works  ok in 10 runs, 9 of 9 actions
 driver dht_transactions::known_limit_a_slower_answer_on_the_real_registry   works  invariant(State::an_answer_ends_only_its_own_query)
-driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  works  diverges
-driver dht_transactions::bug_dht_transactions_never_times_out               works  diverges
+driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  works  diverges at State::stray_arrives in queries
+driver dht_transactions::bug_dht_transactions_never_times_out               works  diverges at State::looks in queries
 driver dht_transactions::bug_dht_transactions_refuses_everything            works  refused_enabled at State::ask
 
 driver maintenance_stop::maintenance_stop                                          works  ok in 300 runs, 10 of 10 actions
 driver maintenance_stop::maintenance_stop_to_every_corner                          works  ok in 50 runs, 10 of 10 actions
-driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_end  works  diverges
-driver maintenance_stop::bug_maintenance_stop_is_clean_after_every_signal          works  diverges
+driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_end  works  diverges at State::child_finds_a_queue_closed in early
+driver maintenance_stop::bug_maintenance_stop_is_clean_after_every_signal          works  diverges at State::child_hears_the_stop in over
 driver maintenance_stop::bug_maintenance_stop_refuses_everything                   works  refused_enabled at State::begin
 
 driver batch_queue::batch_worker                  waits  ok in 12 runs, 7 of 7 actions
 driver batch_queue::batch_worker_alone            waits  ok in 12 runs, 7 of 7 actions
 driver batch_queue::batch_worker_with_slow_pages  waits  ok in 12 runs, 4 of 4 actions
-driver batch_queue::bug_strict_insert             waits  diverges
-driver batch_queue::bug_skips_running             waits  diverges
-driver batch_queue::bug_resets_active             works  refused_enabled
-driver batch_queue::bug_queues_nothing            works  diverges
+driver batch_queue::bug_strict_insert             waits  diverges at State::run in batches
+driver batch_queue::bug_skips_running             waits  diverges at State::run in disturbed
+driver batch_queue::bug_resets_active             works  refused_enabled at State::run
+driver batch_queue::bug_queues_nothing            works  diverges at State::run in pages
 
 driver crawler_save::real_crawler                              works  ok in 60 runs, 12 of 12 actions
 driver crawler_save::real_crawler_with_several_jobs            works  ok in 20 runs, 12 of 12 actions
 driver crawler_save::the_crawler_as_before                     works  ok in 60 runs, 12 of 12 actions
-driver crawler_save::bug_real_crawler_fails_the_batch          works  diverges
-driver crawler_save::bug_real_crawler_saves_nothing            works  diverges
-driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges
-driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges
+driver crawler_save::bug_real_crawler_fails_the_batch          works  diverges at State::save in crawler
+driver crawler_save::bug_real_crawler_saves_nothing            works  diverges at State::save in crawler
+driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges at State::commit_fails in crawler
+driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges at State::commit in crawler
 
 driver torrent_two_names::real_crawler                                     works  ok in 60 runs
 driver torrent_two_names::real_crawler_with_a_wrong_filter                 works  ok in 200 runs
 driver torrent_two_names::real_crawler_with_a_wrong_answer_about_a_row     works  ok in 60 runs
-driver torrent_two_names::bug_real_crawler_knows_one_name                  works  diverges
-driver torrent_two_names::bug_real_crawler_asks_about_one_name             works  diverges
-driver torrent_two_names::bug_real_crawler_blocks_although_there_is_a_row  works  diverges
+driver torrent_two_names::bug_real_crawler_knows_one_name                  works  diverges at State::hears_of in waiting
+driver torrent_two_names::bug_real_crawler_asks_about_one_name             works  diverges at State::saves in rows
+driver torrent_two_names::bug_real_crawler_blocks_although_there_is_a_row  works  diverges at State::saves in rows
 driver torrent_two_names::bug_real_crawler_refuses_everything              works  refused_enabled at State::hears_of
 
 driver crawler_stages::real_crawler                                     works  ok in 60 runs, 10 of 12 actions
@@ -652,17 +652,17 @@ driver crawler_stages::real_crawler_with_room_for_two                   works  o
 driver crawler_stages::busy_crawler                                     works  ok in 60 runs, 9 of 9 actions
 driver crawler_stages::busy_crawler_with_room_for_two                   works  ok in 60 runs, 9 of 9 actions
 driver crawler_stages::bug_refuses_everything                           works  refused_enabled at State::offer
-driver crawler_stages::bug_knows_everything                             works  diverges
-driver crawler_stages::bug_works_on_one_too_many                        works  diverges
-driver crawler_stages::before_the_real_crawler_asked_on_after_a_stop    works  diverges
-driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  works  diverges
-driver crawler_stages::before_the_real_crawler_was_dropped              works  diverges
-driver crawler_stages::before_the_real_crawler_waited_for_a_signal      works  diverges
+driver crawler_stages::bug_knows_everything                             works  diverges at State::looked_up in asks
+driver crawler_stages::bug_works_on_one_too_many                        works  diverges at State::looked_up in asks
+driver crawler_stages::before_the_real_crawler_asked_on_after_a_stop    works  diverges at State::stop in asks
+driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  works  diverges at State::time_passes in asks
+driver crawler_stages::before_the_real_crawler_was_dropped              works  diverges at State::cut in taken
+driver crawler_stages::before_the_real_crawler_waited_for_a_signal      works  diverges at State::stop in clock_runs
 
 driver stage_ledger::real_ledger                                  works  ok in 200 runs, 9 of 9 actions
 driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs, 9 of 9 actions
 driver stage_ledger::bug_refuses_everything                       works  refused_enabled at State::take
-driver stage_ledger::bug_forgets_a_batch                          works  diverges
+driver stage_ledger::bug_forgets_a_batch                          works  diverges at State::end in free
 driver stage_ledger::bug_has_a_higher_limit                       works  diverges at State::init in free
 driver stage_ledger::bug_has_a_lower_limit                        works  diverges at State::init in free
 
@@ -674,8 +674,8 @@ driver program_frame::frame_loses_its_http_server                         works 
 driver program_frame::frame_leaves_the_metrics                            works  ok in 1 runs
 driver program_frame::frame_to_every_corner                               works  ok in 50 runs, 12 of 13 actions
 driver program_frame::clients_are_the_work_of_the_frame                   works  ok in 100 runs, 10 of 13 actions
-driver program_frame::bug_frame_misses_the_second_signal                  works  diverges
-driver program_frame::bug_frame_misses_a_signal_during_the_start          works  diverges
+driver program_frame::bug_frame_misses_the_second_signal                  works  diverges at State::signal in up
+driver program_frame::bug_frame_misses_a_signal_during_the_start          works  diverges at State::signal in work
 driver program_frame::bug_frame_refuses_everything                        works  refused_enabled at State::tick
 
 driver ensure_job::real_ensure_job                             works  ok in 60 runs, 7 of 7 actions
@@ -683,8 +683,8 @@ driver ensure_job::real_ensure_job_for_each_torrent            works  ok in 60 r
 driver ensure_job::real_ensure_job_beside_go                   works  ok in 60 runs, 7 of 7 actions
 driver ensure_job::real_ensure_job_called_by_go                works  ok in 60 runs, 7 of 7 actions
 driver ensure_job::real_ensure_job_for_each_torrent_called_by_go  works  ok in 60 runs, 7 of 7 actions
-driver ensure_job::bug_real_ensure_job_only_inserts            works  diverges
-driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  works  diverges
+driver ensure_job::bug_real_ensure_job_only_inserts            works  diverges at State::goes_on in caller
+driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  works  diverges at State::goes_on in caller
 driver ensure_job::bug_real_ensure_job_does_nothing            works  diverges at State::calls in jobs
 
 driver job_due_now::real_due_now                           works  ok in 60 runs
@@ -698,29 +698,29 @@ driver queue_worker::batch_worker                                   waits  ok in
 driver queue_worker::batch_worker_with_errors                       waits  ok in 2 runs, 8 of 16 actions
 driver queue_worker::batch_worker_with_stops                        waits  ok in 4 runs, 8 of 16 actions
 driver queue_worker::batch_worker_with_hanging_commits              waits  ok in 1 runs, 9 of 16 actions
-driver queue_worker::bug_batch_waits_for_its_job                    waits  refused_enabled
-driver queue_worker::bug_batch_is_restarted_at_once                 waits  diverges
+driver queue_worker::bug_batch_waits_for_its_job                    waits  refused_enabled at State::grace_ends
+driver queue_worker::bug_batch_is_restarted_at_once                 waits  diverges at State::polls_fail in hurried
 driver queue_worker::process_torrent_worker                         waits  ok in 4 runs, 14 of 16 actions
 driver queue_worker::process_torrent_worker_with_errors             waits  ok in 4 runs, 8 of 16 actions
 driver queue_worker::process_torrent_worker_with_stops              waits  ok in 4 runs, 8 of 16 actions
 driver queue_worker::process_torrent_worker_with_a_stalled_claim    waits  ok in 4 runs, 9 of 16 actions
-driver queue_worker::bug_process_torrent_waits_for_its_claim        waits  diverges
-driver queue_worker::bug_process_torrent_refuses_everything         waits  refused_enabled
+driver queue_worker::bug_process_torrent_waits_for_its_claim        waits  diverges at State::stop in worker
+driver queue_worker::bug_process_torrent_refuses_everything         waits  refused_enabled at State::claim
 
 driver queue_cleanup::cleaners                                    works  ok in 40 runs, 14 of 14 actions
 driver queue_cleanup::cleaners_beside_jobs                        works  ok in 40 runs, 14 of 14 actions
 driver queue_cleanup::cleaners_interrupted                        works  ok in 40 runs, 14 of 14 actions
-driver queue_cleanup::bug_real_cleaners_ignore_the_status         works  diverges
-driver queue_cleanup::bug_real_cleaners_delete_nothing            works  diverges
-driver queue_cleanup::bug_real_cleaners_delete_at_the_cutoff      works  diverges
-driver queue_cleanup::bug_nobody_runs_the_rust_cleaner            works  diverges
+driver queue_cleanup::bug_real_cleaners_ignore_the_status         works  diverges at State::sweep in rows
+driver queue_cleanup::bug_real_cleaners_delete_nothing            works  diverges at State::sweep in rows
+driver queue_cleanup::bug_real_cleaners_delete_at_the_cutoff      works  diverges at State::sweep in rows
+driver queue_cleanup::bug_nobody_runs_the_rust_cleaner            works  diverges at State::turn_on in cleaner
 
 driver import_stream::go_importer                                 works  ok in 200 runs, 8 of 8 actions
 driver import_stream::go_importer_while_open                      works  ok in 60 runs, 4 of 4 actions
-driver import_stream::bug_notes_before_the_commit                 works  diverges
-driver import_stream::bug_hands_over_with_the_lock                works  diverges
+driver import_stream::bug_notes_before_the_commit                 works  diverges at State::accept in noted
+driver import_stream::bug_hands_over_with_the_lock                works  diverges at State::cancel_during_a_save in stuck
 driver import_stream::bug_refuses_everything                      works  refused_enabled at State::accept
-driver import_stream::bug_drops_the_last_group                    works  diverges
+driver import_stream::bug_drops_the_last_group                    works  diverges at State::close in sources
 
 driver delete_jobs::delete_worker                                 works  ok in 27 runs, 9 of 10 actions
 driver delete_jobs::delete_worker_without_a_flush                 works  ok in 27 runs, 10 of 10 actions
@@ -737,33 +737,33 @@ driver delete_jobs::does_flush                                    works  diverge
 
 driver lost_replies::real_worker                                  works  ok in 54 runs, 13 of 13 actions
 driver lost_replies::real_worker_after_a_lost_flush               works  ok in 54 runs, 7 of 7 actions
-driver lost_replies::bug_real_worker_takes_silence_for_success    works  diverges
-driver lost_replies::bug_real_worker_takes_success_for_silence    works  diverges
-driver lost_replies::bug_a_failed_commit_is_there                 works  diverges
-driver lost_replies::spares_what_came_back                        works  diverges
-driver lost_replies::forgets_no_retry                             works  diverges
-driver lost_replies::believes_a_reply                             works  diverges
+driver lost_replies::bug_real_worker_takes_silence_for_success    works  diverges at State::persist_goes_unheard in at
+driver lost_replies::bug_real_worker_takes_success_for_silence    works  diverges at State::flush in at
+driver lost_replies::bug_a_failed_commit_is_there                 works  diverges at State::persist_fails in written
+driver lost_replies::spares_what_came_back                        works  diverges at State::flush in torrent
+driver lost_replies::forgets_no_retry                             works  diverges at State::persist_goes_unheard in at
+driver lost_replies::believes_a_reply                             works  diverges at State::flush in at
 
 driver index_follow::main_follower                                works  ok in 40 runs, 9 of 9 actions
 driver index_follow::main_follower_longer                         works  ok in 40 runs, 9 of 9 actions
 driver index_follow::path_follower                                works  ok in 40 runs, 9 of 9 actions
 driver index_follow::main_follower_power_cuts                     works  ok in 40 runs, 10 of 10 actions
 driver index_follow::path_follower_power_cuts                     works  ok in 40 runs, 10 of 10 actions
-driver index_follow::before_a_large_window_is_refused             works  refused_enabled
-driver index_follow::before_a_classification_is_ignored           works  diverges
-driver index_follow::before_the_sync_is_skipped                   works  diverges
-driver index_follow::bug_saves_first                              works  diverges
-driver index_follow::bug_keeps_dead_documents                     works  diverges
-driver index_follow::bug_short_lag                                works  diverges
+driver index_follow::before_a_large_window_is_refused             works  refused_enabled at State::take_up
+driver index_follow::before_a_classification_is_ignored           works  diverges at State::take_up in watermark
+driver index_follow::before_the_sync_is_skipped                   works  diverges at State::refresh in on_disk
+driver index_follow::bug_saves_first                              works  diverges at State::take_up in watermark
+driver index_follow::bug_keeps_dead_documents                     works  diverges at State::refresh in index
+driver index_follow::bug_short_lag                                works  diverges at State::take_up in watermark
 driver index_follow::known_limit_a_late_commit_for_real           works  invariant(State::the_watermark_is_true)
 
 driver parquet_publish::one_after_another           works  ok in 60 runs, 7 of 7 actions
 driver parquet_publish::sealed_folded_and_merged    works  ok in 60 runs, 7 of 7 actions
 driver parquet_publish::two_at_the_same_time        works  ok in 60 runs, 7 of 7 actions
-driver parquet_publish::bug_syncs_no_files          works  diverges
-driver parquet_publish::bug_syncs_no_directories    works  diverges
-driver parquet_publish::bug_ignores_failures        works  diverges
-driver parquet_publish::bug_names_nothing           works  diverges
+driver parquet_publish::bug_syncs_no_files          works  diverges at State::go_on in kept
+driver parquet_publish::bug_syncs_no_directories    works  diverges at State::go_on in synced
+driver parquet_publish::bug_ignores_failures        works  diverges at State::fail in outcomes
+driver parquet_publish::bug_names_nothing           works  diverges at State::go_on in live
 driver torznab_feed::the_feed                           works  ok in 40 runs, 13 of 13 actions
 driver torznab_feed::the_feed_with_a_short_limit        works  ok in 10 runs, 14 of 14 actions
 driver torznab_feed::a_failure_is_an_error              works  ok in 20 runs, 7 of 7 actions
@@ -1010,15 +1010,15 @@ tool spock  0.18.0
 driver search_route::one_search_at_a_time                         works  ok in 40 runs, 19 of 19 actions
 driver search_route::two_searches_at_once                         works  ok in 40 runs, 11 of 15 actions
 driver search_route::two_searches_that_do_not_wait                works  ok in 40 runs, 11 of 15 actions
-driver search_route::before_an_overload_is_empty                  works  diverges
-driver search_route::before_late_rows_are_empty                   works  diverges
-driver search_route::before_postgresql_has_no_limit               works  diverges
-driver search_route::bug_a_failure_is_empty                       works  diverges
-driver search_route::bug_always_falls_back                        works  diverges
-driver search_route::bug_always_refuses                           works  diverges
-driver search_route::bug_never_trusts_again                       works  diverges
-driver search_route::bug_hides_the_fallback                       works  diverges
-driver search_route::bug_hides_lost_facets                        works  diverges
+driver search_route::before_an_overload_is_empty                  works  diverges at State::counts_arrive in searches
+driver search_route::before_late_rows_are_empty                   works  diverges at State::pass_time in searches
+driver search_route::before_postgresql_has_no_limit               works  diverges at State::pass_time in searches
+driver search_route::bug_a_failure_is_empty                       works  diverges at State::index_fails in searches
+driver search_route::bug_always_falls_back                        works  diverges at State::start in searches
+driver search_route::bug_always_refuses                           works  diverges at State::database_replies in searches
+driver search_route::bug_never_trusts_again                       works  diverges at State::check_ends in trust
+driver search_route::bug_hides_the_fallback                       works  diverges at State::database_replies in searches
+driver search_route::bug_hides_lost_facets                        works  diverges at State::pass_time in searches
 
 # spock test, with the real changes of the web app and the real worker.
 driver user_changes::as_before            works  ok in 30 runs, 12 of 15 actions

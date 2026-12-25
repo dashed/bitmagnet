@@ -164,13 +164,22 @@ def from_spock_trace(name, text):
     yield f"trace {name}", ended, ""
 
 
+# How a driver ends that leaves its model at some step.
+LEAVES = "diverges", "refused_enabled"
+
+
+def block_of(text, name):
+    test = re.search(rf"^test {name} \{{\n.*?^\}}", text, re.M | re.S)
+    return test[0] if test else ""
+
+
 def without_end(text, name, end):
     """A spec in which the test `name` no longer says that it ends so. Only then spock tells where."""
-    test = re.search(rf"^test {name} \{{\n.*?^\}}", text, re.M | re.S)
-    without, found = re.subn(rf"^ *expect = {end};\n", "", test[0] if test else "", flags=re.M)
+    test = block_of(text, name)
+    without, found = re.subn(rf"^ *expect = {end};\n", "", test, flags=re.M)
     if found != 1:
         raise NoVerdict(f"the test {name} does not say `expect = {end};`")
-    return text.replace(test[0], without)
+    return text.replace(test, without)
 
 
 def place(detail):
@@ -206,7 +215,7 @@ def from_spock_test(text, placed=None, seeds=None):
     for report in json.loads(text):
         ended, runs, never = report["actual"], report["seeds_run"], ()
         actions = f"{report['actions_covered']} of {report['actions_total']} actions"
-        says_where = ended in ("diverges", "refused_enabled")
+        says_where = ended in LEAVES
         # One that takes no step agrees with every model. If it is refused, then for whatever keeps it from
         # working, unless the line says where.
         if ended != "error" and not report["actions_covered"] and not (placed and says_where):
@@ -494,11 +503,14 @@ def compile_first(scripts):
 
 
 def drive_one(test, end):
-    """What `from_spock_test` takes. If the end that the test must have names a place, so does this."""
+    """What `from_spock_test` takes. If the driver has to leave its model, it says where. The end is that
+    of its line. One without a line is new, and its spec says how it has to end."""
     run_test = ("--test", test["name"], "--json")
-    if " at " not in end.partition("\n")[0]:
-        return run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,)), None, test["seeds"]
     spec = SPEC / test["spec"]
+    if not end and (expects := re.search(r"^ *expect = (\w+);", block_of(spec.read_text(), test["name"]), re.M)):
+        end = expects[1]
+    if end.partition("\n")[0].partition(" at ")[0] not in LEAVES:
+        return run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,)), None, test["seeds"]
     with tempfile.TemporaryDirectory() as scratch:
         copy = Path(scratch) / spec.name
         copy.write_text(without_end(spec.read_text(), test["name"], end.split()[0]))
@@ -716,13 +728,20 @@ def sections(text):
 
 
 def time_of_drivers():
-    """{driver: WORKS or WAITS}. Each line has to say it, so that whoever adds one thinks of it."""
+    """{driver: WORKS or WAITS}. Each line has to say it, so that whoever adds one thinks of it. And one
+    that leaves its model has to say where: anything else that is broken makes it end the same way."""
     drivers = [entry[1:] for entry in entries(LIST.read_text()) if entry[1].startswith("driver ")]
     if silent := [as_listed(driver, ended, WORKS) for driver, ended, time in drivers if not time]:
         raise NoVerdict("\n".join((
             f"{LIST.name} has to say of each driver whether it {WORKS} or {WAITS}. Write these lines "
             f"like this, but with `{WAITS}` for one that uses less than half a processor, because it "
             "waits until time has passed:", *silent)))
+    if silent := [as_listed(*driver) for driver in drivers if driver[1] in LEAVES]:
+        raise NoVerdict("\n".join((
+            f"{LIST.name} has to say of each driver that leaves its model where it does. Think which step "
+            "of the model it can't follow, and which field of the state differs first, and write that: "
+            "`diverges at State::STEP in FIELD`, or `refused_enabled at State::STEP`. If it is another one, "
+            "the job says which:", *silent)))
     return {driver: time for driver, _, time in drivers}
 
 
