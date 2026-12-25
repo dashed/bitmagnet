@@ -328,11 +328,6 @@ bitmagnet-search-serve paginate
 bitmagnet-search-serve poll_once_with_metrics
 bitmagnet-search-serve spawn_health_poller
 bitmagnet-search-serve torrent_matches
-bitmagnet-shadow Bind
-bitmagnet-shadow PgQuery
-bitmagnet-shadow SortField
-bitmagnet-shadow build
-bitmagnet-shadow resolved_sort
 bitmagnet-tape GoFormatter
 bitmagnet-tape OUTCOME_ERROR
 bitmagnet-tape Session::subject
