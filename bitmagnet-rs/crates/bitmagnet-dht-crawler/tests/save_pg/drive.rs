@@ -173,9 +173,25 @@ impl Drive {
     async fn start(settings: Settings) -> Result<Self> {
         let database = Database::copy("drive").await;
         database.install_faults().await;
+        // Of several jobs that wait for the same torrents, the first is due first: that is the one
+        // that a save holds. Which one it is makes no difference to the model. A job that is held
+        // can't be changed, so it gets its time when it is added.
+        //
         // A job that a crawler adds takes a lock that others can see before it commits.
         sqlx::raw_sql(
-            "CREATE FUNCTION public.drive_added() RETURNS trigger LANGUAGE plpgsql AS $$ \
+            "CREATE TABLE public.drive_jobs (fingerprint text PRIMARY KEY, number integer NOT NULL); \
+             CREATE FUNCTION public.drive_due(text) RETURNS timestamptz LANGUAGE sql AS $$ \
+               SELECT clock_timestamp() + number * interval '1 hour' \
+               FROM public.drive_jobs WHERE fingerprint = $1 \
+             $$; \
+             CREATE FUNCTION public.drive_adds() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               NEW.run_after := coalesce(public.drive_due(NEW.fingerprint), NEW.run_after); \
+               RETURN NEW; \
+             END $$; \
+             CREATE TRIGGER drive_adds BEFORE INSERT ON public.queue_jobs \
+               FOR EACH ROW EXECUTE FUNCTION public.drive_adds(); \
+             CREATE FUNCTION public.drive_added() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN \
                IF current_setting('application_name') LIKE 'crawler %' THEN \
                  PERFORM pg_advisory_xact_lock(1, hashtext(NEW.fingerprint)); \
@@ -187,7 +203,7 @@ impl Drive {
         )
         .execute(&database.pool)
         .await
-        .context("install the lock")?;
+        .context("install the order and the lock")?;
         match settings.bug.as_deref() {
             None | Some("takes-silence-for-success" | "takes-success-for-silence") => {}
             // One active job costs a crawler its batch, as in Go.
@@ -302,6 +318,15 @@ impl Drive {
             }
         }
         let (fingerprints, names): (Vec<_>, Vec<_>) = self.jobs.clone().into_iter().unzip();
+        let numbers = names.iter().map(|(_, nth)| Ok(i32::try_from(nth + 1)?));
+        sqlx::raw_sql("DELETE FROM drive_jobs")
+            .execute(&self.database.pool)
+            .await?;
+        sqlx::query("INSERT INTO drive_jobs SELECT * FROM unnest($1::text[], $2::integer[])")
+            .bind(&fingerprints)
+            .bind(numbers.collect::<Result<Vec<_>>>()?)
+            .execute(&self.database.pool)
+            .await?;
         let locks: Vec<i64> = sqlx::query_scalar(
             "SELECT hashtext(fingerprint)::bit(32)::bigint \
              FROM unnest($1::text[]) WITH ORDINALITY AS job(fingerprint, nth) ORDER BY nth",
@@ -605,19 +630,15 @@ impl Drive {
         Ok(running.map(|index| self.running.swap_remove(index)))
     }
 
-    /// Of several jobs that wait for the same torrents, the first is due first: that is the one
-    /// that a save holds. Which one it is makes no difference to the model.
+    /// A worker has changed when some jobs are due.
     async fn order_jobs(&self) -> Result<()> {
-        for (id, nth) in (self.active_jobs().await?.iter()).map(|((_, nth), id)| (id, *nth)) {
-            sqlx::query(
-                "UPDATE queue_jobs SET run_after = clock_timestamp() + $2 * interval '1 hour' \
-                 WHERE id = (SELECT id FROM queue_jobs WHERE id = $1 FOR UPDATE SKIP LOCKED)",
-            )
-            .bind(id)
-            .bind(i32::try_from(nth + 1)?)
-            .execute(&self.database.pool)
-            .await?;
-        }
+        sqlx::query(
+            "UPDATE queue_jobs SET run_after = public.drive_due(fingerprint) \
+             WHERE id IN (SELECT id FROM queue_jobs \
+                          WHERE status IN ('pending', 'retry') FOR UPDATE SKIP LOCKED)",
+        )
+        .execute(&self.database.pool)
+        .await?;
         Ok(())
     }
 

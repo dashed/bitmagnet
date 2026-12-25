@@ -1487,6 +1487,43 @@ mod tests {
         assert_eq!(plan.scrapes.0[1].request.source_node_addr, source);
     }
 
+    /// So a half has all rows of its torrents, no others, and jobs that read just them.
+    #[test]
+    fn the_halves_of_a_batch_are_what_the_planner_makes_of_them() {
+        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 6881));
+        // One job is for 100 torrents. Those with a single file have no row for it.
+        let requests: Vec<_> = (0..205)
+            .map(|n| {
+                let name = format!("half {n}");
+                let raw = match n % 3 {
+                    2 => raw_single(name.as_bytes()),
+                    _ => raw_multi(name.as_bytes()),
+                };
+                request_from_raw(raw, source)
+            })
+            .collect();
+        let planner = DhtTorrentPlanner::new(DhtTorrentPlanConfig {
+            save_pieces: true,
+            ..DhtTorrentPlanConfig::default()
+        });
+        let plan = |requests: &[_]| planner.plan(requests, &BTreeMap::new()).transaction;
+        for count in [2, 3, 205] {
+            let (first, second) = plan(&requests[..count]).halves();
+            let requests = requests[..count].split_at(count / 2);
+            for (name, half, requests) in
+                [("first", first, requests.0), ("second", second, requests.1)]
+            {
+                let expected = plan(requests);
+                assert_eq!(expected.torrents.len(), requests.len());
+                assert!(!expected.files.is_empty() && !expected.queue_jobs.is_empty());
+                assert!(
+                    format!("{half:?}") == format!("{expected:?}"),
+                    "the {name} half of {count}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn zero_threshold_accepts_multi_file_projection_without_retained_rows() {
         let request = request_from_raw(
