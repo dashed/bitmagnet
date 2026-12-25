@@ -198,15 +198,16 @@ impl Pages {
         }
         let request = PathCandidatesRequest {
             query: "aurora".to_owned(),
-            // An oversample of 0 would mean the default.
-            limit: u32::try_from(limit)? - 1,
+            // The index adds up both, and 0 means the default for each. So two is the least.
+            limit: u32::try_from(limit)?.max(2) - 1,
             oversample: 1,
             sort: self.setup.sort.clone(),
         };
         let found = query::run_path_candidates(&self.index, &self.reader, &self.fields, request)?;
         let total = u64::from(TORRENTS) + u64::from(self.setup.others);
         ensure!(found.candidate_total == total, "{found:?}");
-        let candidates = found.candidates.iter().map(|it| number(&it.info_hash));
+        let candidates = found.candidates.iter().take(limit);
+        let candidates = candidates.map(|it| number(&it.info_hash));
         candidates
             .filter(|number| !matches!(number, Ok(ANOTHER)))
             .collect()

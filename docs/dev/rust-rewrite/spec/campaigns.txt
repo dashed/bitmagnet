@@ -430,6 +430,7 @@ model path_pages::bug_ignores_the_offset    invariant State::no_torrent_is_there
 model path_pages::bug_one_file              invariant State::every_torrent_is_there
 model path_pages::driven                    ok in only 42 states
 model path_pages::driven_by_two             ok in only 28 states
+model path_pages::driven_after_a_page       ok in only 42 states
 model path_pages::driven_by_seeders         ok in only 42 states
 model path_pages::driven_by_size            ok in only 42 states
 model path_pages::driven_by_time            ok in only 42 states
