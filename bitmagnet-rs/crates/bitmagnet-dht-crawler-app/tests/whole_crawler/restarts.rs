@@ -240,8 +240,9 @@ fn what_a_crawler_says_it_saved_outlives_it() {
             appear_within: Duration::from_secs(300),
             ..Shape::default()
         };
-        // By then a crawler has found some torrents, and waits for more before it saves them.
-        let after = Duration::from_secs(g.draw(&gens::int(45..=70)));
+        // By then a crawler has found some torrents, and waits for more before it saves them. Go does
+        // that every 60 seconds.
+        let after = Duration::from_secs(g.draw(&gens::int(43..=54)));
         let mut left = vec![
             End::Stops(after),
             End::Killed(after),
@@ -256,7 +257,12 @@ fn what_a_crawler_says_it_saved_outlives_it() {
     };
     let report = check(&config, lives, |(shape, ends): (Shape, Vec<End>)| {
         println!("{ends:?} in {shape:?}");
-        let (enclosed, runtime, world) = (Enclosed::check(), runtime(), shape.world());
+        let (enclosed, runtime, mut world) = (Enclosed::check(), runtime(), shape.world());
+        // A node that names nothing new is left alone for five minutes, so there is something from the
+        // start.
+        for torrent in world.torrents.iter_mut().step_by(3) {
+            torrent.appears_at = Duration::ZERO;
+        }
         std::thread::scope(|scope| {
             for program in Program::BOTH {
                 let (enclosed, runtime, world, ends) = (&enclosed, &runtime, &world, &ends);
