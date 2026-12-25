@@ -1,0 +1,321 @@
+// What the app asks a server and what it changes there, in the app's own words. No page knows how a
+// server is asked: that is up to the translators in `graphql.ts` and `json.ts`.
+//
+// A value that isn't known is always `null`, never left out, whichever server answers.
+
+import type { components } from "./generated/openapi";
+
+type Schemas = components["schemas"];
+
+export type ContentType = Schemas["ContentType"];
+export type FileType = Schemas["FileType"];
+export type Language = Schemas["Language"];
+export type VideoResolution = Schemas["VideoResolution"];
+export type VideoSource = Schemas["VideoSource"];
+
+export type FilesStatus = "multi" | "no_info" | "over_threshold" | "single";
+export type HealthStatus = "down" | "inactive" | "unknown" | "up";
+export type JobStatus = "failed" | "pending" | "processed" | "retry";
+export type MetricsBucketDuration = "day" | "hour" | "minute";
+
+/** A number, and whether counting exactly would have taken too long. */
+export type Count = { count: number; isEstimate: boolean };
+
+export type Order<Field extends string> = { descending: boolean; field: Field };
+
+/** Bytes. Both ends belong to the range. */
+export type SizeRange = { max?: number; min?: number };
+
+// Torrents
+
+/** What the matching torrents can be filtered and counted by. */
+export type TorrentFacet =
+  | "content_type"
+  | "file_type"
+  | "genre"
+  | "language"
+  | "torrent_source"
+  | "torrent_tag"
+  | "video_resolution"
+  | "video_source";
+
+/** `null` is "unknown". */
+export type TorrentFilters = {
+  content_type?: (ContentType | null)[];
+  file_type?: FileType[];
+  genre?: string[];
+  language?: Language[];
+  publishedAt?: string;
+  size?: SizeRange;
+  torrent_source?: string[];
+  torrent_tag?: string[];
+  video_resolution?: (VideoResolution | null)[];
+  video_source?: (VideoSource | null)[];
+};
+
+export type TorrentOrderField =
+  | "files_count"
+  | "leechers"
+  | "name"
+  | "published_at"
+  | "relevance"
+  | "seeders"
+  | "size"
+  | "updated_at";
+
+export type TorrentSearch = {
+  /** By what to count the torrents that match. */
+  facets: readonly TorrentFacet[];
+  filters: TorrentFilters;
+  limit: number;
+  /** The server must not answer from what it remembers of an earlier search. */
+  noCache: boolean;
+  order: Order<TorrentOrderField>;
+  /** The first page is 1. */
+  page: number;
+  query: string;
+};
+
+export type FacetCount = Count & {
+  label: string;
+  /** What to put into the filter. */
+  value: string | null;
+};
+
+export type TorrentItem = {
+  contentType: ContentType | null;
+  dhtFirstSeenAt: string | null;
+  dhtLastSeenAt: string | null;
+  dhtSeenCount: number;
+  /** A torrent can be there several times, with another `id` for each content. */
+  id: string;
+  infoHash: string;
+  leechers: number | null;
+  publishedAt: string | null;
+  seeders: number | null;
+  title: string;
+  torrent: {
+    fileExtensions: string[];
+    filesCount: number | null;
+    magnetUri: string;
+    name: string;
+    singleFile: boolean;
+    size: number;
+  };
+};
+
+export type TorrentPage = {
+  /** Only the facets that were asked for, and that could be counted. */
+  facets: Partial<Record<TorrentFacet, FacetCount[]>>;
+  hasNextPage: boolean;
+  items: TorrentItem[];
+  total: Count;
+};
+
+export type NamedLanguage = { id: string; name: string };
+
+export type Content = {
+  attributes: { key: string; source: string; value: string }[];
+  collections: { name: string; type: string }[];
+  externalLinks: { key: string; name: string; url: string }[];
+  originalLanguage: NamedLanguage | null;
+  originalTitle: string | null;
+  overview: string | null;
+  releaseDate: string | null;
+  releaseYear: number | null;
+  title: string;
+  voteAverage: number | null;
+  voteCount: number | null;
+};
+
+export type TorrentDetail = {
+  /** What the classifier took the torrent for. `null`: it hasn't looked at the torrent yet. */
+  classified: {
+    content: Content | null;
+    contentType: ContentType | null;
+    episodes: string | null;
+    languages: NamedLanguage[];
+    title: string;
+  } | null;
+  dhtFirstSeenAt: string | null;
+  dhtLastSeenAt: string | null;
+  dhtSeenCount: number;
+  filesCount: number | null;
+  filesStatus: FilesStatus;
+  /** Only for a torrent that is a file. */
+  fileType: FileType | null;
+  infoHash: string;
+  leechers: number | null;
+  magnetUri: string;
+  name: string;
+  publishedAt: string | null;
+  seeders: number | null;
+  size: number;
+  sources: {
+    firstSeenAt: string | null;
+    key: string;
+    lastSeenAt: string | null;
+    name: string;
+    seenCount: number;
+  }[];
+};
+
+export type TorrentFile = {
+  fileType: FileType | null;
+  /** The place in the torrent, from 0 on. */
+  index: number;
+  path: string;
+  size: number;
+};
+
+export type TorrentFiles = { hasNextPage: boolean; items: TorrentFile[]; total: number };
+
+export type TagSuggestion = { count: number; name: string };
+
+// Files and paths
+
+export type FileOrderField =
+  | "last_seen"
+  | "path"
+  | "published_at"
+  | "seeders"
+  | "size"
+  | "updated_at";
+
+export type FileSearch = {
+  limit: number;
+  order: Order<FileOrderField>;
+  page: number;
+  query: string;
+  size: SizeRange;
+};
+
+export type FileItem = {
+  extension: string;
+  index: number;
+  infoHash: string;
+  path: string;
+  size: number;
+  torrent: {
+    dhtLastSeenAt: string | null;
+    leechers: number | null;
+    magnetUri: string;
+    name: string;
+    seeders: number | null;
+    title: string;
+    updatedAt: string;
+  };
+};
+
+export type FilePage = { hasNextPage: boolean; items: FileItem[]; total: Count };
+
+/** Files under one path, or one file. */
+export type PathGroup = { infoHashes: string[]; path: string };
+
+// The queue
+
+export type JobOrderField = "created_at" | "priority" | "ran_at";
+
+/** An empty list means all. */
+export type JobFilters = { queues: string[]; statuses: JobStatus[] };
+
+export type Job = {
+  createdAt: string;
+  error: string | null;
+  id: string;
+  maxRetries: number;
+  /** JSON in a text. */
+  payload: string;
+  priority: number;
+  queue: string;
+  ranAt: string | null;
+  retries: number;
+  runAfter: string;
+  status: JobStatus;
+};
+
+/** How many jobs there are of each kind. Each list leaves its own filter out. */
+export type JobCounts = {
+  queue: { count: number; value: string }[];
+  status: { count: number; value: JobStatus }[];
+};
+
+export type JobPage = { counts: JobCounts; hasNextPage: boolean; items: Job[]; total: number };
+
+/** `lastSeconds`: `null` is from the beginning. */
+type Metrics = { bucketDuration: MetricsBucketDuration; lastSeconds: number | null };
+
+export type QueueMetricsBucket = {
+  count: number;
+  createdAtBucket: string;
+  latency: string | null;
+  queue: string;
+  ranAtBucket: string | null;
+  status: JobStatus;
+};
+
+export type TorrentMetricsBucket = {
+  bucket: string;
+  count: number;
+  source: string;
+  updated: boolean;
+};
+
+export type Health = {
+  checks: {
+    /** `null`: never. */
+    checkedAt: string | null;
+    error: string | null;
+    key: string;
+    status: HealthStatus;
+  }[];
+  status: HealthStatus;
+  workers: { key: string; started: boolean }[];
+};
+
+/** Where a new classification looks for the content of a torrent. "apis" includes "local". */
+export type ContentLookup = "apis" | "local" | "none";
+
+/** Everything that the app asks: `[what it asks with, what it gets]`. */
+export type Questions = {
+  /** How many jobs there are, of each status and together. */
+  countJobs: [null, { status: JobCounts["status"]; total: number }];
+  countTorrents: [null, Count];
+  health: [null, Health];
+  jobs: [
+    { filters: JobFilters; limit: number; order: Order<JobOrderField>; page: number },
+    JobPage,
+  ];
+  pathGroups: [{ limit: number; page: number; path: string }, PathGroup[]];
+  queueMetrics: [Metrics & { queue: string | null }, QueueMetricsBucket[]];
+  searchFiles: [FileSearch, FilePage];
+  searchTorrents: [TorrentSearch, TorrentPage];
+  suggestPaths: [{ limit: number; prefix: string }, string[]];
+  suggestTags: [{ exclude: string[]; prefix: string }, TagSuggestion[]];
+  torrent: [{ infoHash: string }, TorrentDetail | null];
+  torrentFiles: [{ infoHash: string; limit: number }, TorrentFiles];
+  torrentMetrics: [
+    Metrics & { source: string | null },
+    { buckets: TorrentMetricsBucket[]; sources: { key: string; name: string }[] },
+  ];
+  version: [null, string];
+};
+
+/** Everything that the app changes. The answer only says that it is done. */
+export type Changes = {
+  changeTags: { change: "delete" | "put" | "set"; infoHashes: string[]; tags: string[] };
+  deleteTorrents: { infoHashes: string[] };
+  purgeJobs: JobFilters;
+  reprocessMany: {
+    lookup: ContentLookup;
+    /** Deletes the jobs that wait for the same first. */
+    purge: boolean;
+    rematch: boolean;
+    /** `null` in the list is "unknown". */
+    torrents: "all" | "orphans" | (ContentType | null)[];
+  };
+  reprocessTorrents: { infoHashes: string[]; lookup: ContentLookup; rematch: boolean };
+};
+
+export type Question = keyof Questions;
+export type Change = keyof Changes;

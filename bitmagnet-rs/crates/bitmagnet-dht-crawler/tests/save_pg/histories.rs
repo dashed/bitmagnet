@@ -176,7 +176,7 @@ impl Stage {
     }
 
     /// Runs one crawler's batches, one after the other.
-    async fn crawl(&self, name: &str, saves: &[Save], seen: &Mutex<Seen>) -> Result<(), String> {
+    async fn crawl(&self, name: &str, saves: &[Save], seen: &Mutex<Seen>) -> Result<(), Refusal> {
         let limit = GROUPS * GROUP;
         let mut crawler = Crawler::start(&self.database, name, limit).await;
         for save in saves {

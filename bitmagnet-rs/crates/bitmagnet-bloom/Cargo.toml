@@ -12,6 +12,8 @@ fastrand.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
+ephyra = "=0.0.1"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

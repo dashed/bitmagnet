@@ -43,6 +43,8 @@ on:
       - "testdata/parity/torznab/**"
       - "testdata/parity/migrations.golden"
       - "testdata/roles/**"
+      # What the web app asks, for go_parity.
+      - "webui-react/src/test/recorded/**"
       - "Makefile"
       - ".github/actions/**"
       - ".github/changed.py"
@@ -79,6 +81,8 @@ on:
       - "testdata/parity/torznab/**"
       - "testdata/parity/migrations.golden"
       - "testdata/roles/**"
+      # What the web app asks, for go_parity.
+      - "webui-react/src/test/recorded/**"
       - "Makefile"
       - ".github/actions/**"
       - ".github/changed.py"
@@ -200,6 +204,7 @@ jobs:
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Compare long random inputs with the slow way to the same result
         run: |
+          cargo test --release -p bitmagnet-bloom --lib -- --ignored
           cargo test --release -p bitmagnet-fts --lib -- --ignored
           cargo test --release -p bitmagnet-processor --lib -- --ignored
           cargo test --release -p bitmagnet-classifier --lib -- --ignored
@@ -1238,6 +1243,15 @@ jobs:
           BITMAGNET_GO_SERVER="$RUNNER_TEMP/bitmagnet" \
             cargo test --manifest-path bitmagnet-rs/Cargo.toml \
               -p bitmagnet-api --test go_parity -- --ignored --nocapture
+      - name: Keep the answers of both servers if they are not the recorded ones
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: answers-of-today
+          path: bitmagnet-rs/target/tmp/answers-of-today.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -1363,10 +1377,11 @@ jobs:
           cargo test --no-run -p bitmagnet-queue --test batch_selection_pg --test queue_pg --test ensure_job
           cargo test --no-run -p bitmagnet-db
           cargo test --no-run -p bitmagnet-dht-crawler --test pipeline_pg --test save_pg
+          cargo test --no-run -p bitmagnet-blocking --test filter_pg
           cargo test --no-run -p bitmagnet-processor --test persist_pg --test writer_load_pg --test worker_pg --test batch_cleanup_pg
           cargo test --no-run -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded
           cargo test --no-run -p bitmagnet-live-parity --test job_parity --test cleanup_parity --test feed_parity
-          cargo test --no-run -p bitmagnet-torznab --lib --test parity_pg
+          cargo test --no-run -p bitmagnet-torznab --lib --test parity_pg --test stop_pg
           cargo test --no-run -p bitmagnet-graphql --test torrent_files_pg --test queue_jobs_pg --test torrent_tag_mutations_pg --test queue_mutations_pg --test torrent_delete_mutations_pg --test torrent_reprocess_mutations_pg --test metrics_pg --test full_reader_pg
           cd ..
           CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest
@@ -1382,6 +1397,7 @@ jobs:
         background: true
         run: |
           set +e; trap 'failed=1' ERR
+          cargo test -p bitmagnet-blocking --test filter_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
@@ -1718,9 +1734,10 @@ jobs:
           GRANT SELECT ON ALL TABLES IN SCHEMA public TO bitmagnet_torznab_reader_ci;
           SQL
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
-            -p bitmagnet-torznab --test parity_pg -- \
+            -p bitmagnet-torznab --test parity_pg --test stop_pg -- \
             --ignored --exact real_pg_router_matches_go_goldens_without_mutation \
             a_torrent_is_in_one_of_the_categories_that_are_asked_for \
+            a_stop_waits_for_a_feed_that_is_under_way \
             --test-threads=1
       # It fails if one of them did, and runs even if a step before it failed.
       - name: Wait for the steps in the background
@@ -1796,7 +1813,7 @@ jobs:
         run: |
           cargo test -p bitmagnet-queue --test lean_batch_planner --test lean_ensure_job -- \
             --ignored --nocapture
-          cargo test -p bitmagnet-blocking beside_lean -- --ignored --nocapture
+          cargo test -p bitmagnet-blocking --lib beside_lean -- --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict

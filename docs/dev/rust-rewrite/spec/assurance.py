@@ -20,7 +20,7 @@ from functools import cache
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from campaigns import split
+from campaigns import entries
 
 SPEC = Path(__file__).resolve().parent
 ROOT = SPEC.parents[3]
@@ -49,10 +49,7 @@ TEXTS = ("id", "part", "promise", "priority", "missing", "change", "technique", 
 def campaigns():
     """Each line of campaigns.txt, and whether it has to hold or to be refused."""
     lines = {}
-    for line in (SPEC / "campaigns.txt").read_text().splitlines():
-        if not line or line.startswith(("#", "[")):
-            continue
-        campaign, ended, _ = split(line)
+    for _, campaign, ended, _ in entries((SPEC / "campaigns.txt").read_text()):
         holds = campaign.startswith(("theorem ", "proof ")) or re.match(
             r"ok|matches|passed|proved|\d", ended)
         lines[campaign] = bool(holds) and "known_limit" not in campaign
@@ -346,13 +343,22 @@ def controls(file, lines, sources):
         "receive.rs has no": lambda at: at["sources"].update({"bitmagnet-dht/src/receive.rs":
             sources["bitmagnet-dht/src/receive.rs"].replace("decode_inbound", "decode")}),
     }
-    for reason, plant in faults.items():
+    # Each way to write that a transaction begins. The search once saw only the first.
+    begins = {f"bitmagnet-queue/src/begins{number}.rs": f"    let tx = {code}?;"
+              for number, code in enumerate((
+                  "pool.begin().await", "self.pool().begin().await", "connection.begin().await",
+                  "pool\n        .begin_with(BEGIN_SQL)\n        .await",
+                  "self.pool()\n        .begin()\n        .await"))}
+    faults[tuple(f"commit-outcome: {path} goes around the owner" for path in begins)] = \
+        lambda at: at["sources"].update(begins)
+    for reasons, plant in faults.items():
         planted = {**deepcopy(file), "sources": dict(sources)}
         plant(planted)
         found = list(problems(planted["guarantee"], planted["abstraction"], lines, planted["sources"],
                               planted["unused"]))
-        if not any(reason in one for one in found):
-            yield f"PLANTED AND NOT FOUND: {reason}. It said {found or 'nothing'}"
+        for reason in [reasons] if isinstance(reasons, str) else reasons:
+            if not any(reason in one for one in found):
+                yield f"PLANTED AND NOT FOUND: {reason}. It said {found or 'nothing'}"
 
 
 def main():

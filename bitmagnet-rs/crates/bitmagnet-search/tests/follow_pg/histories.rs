@@ -19,7 +19,7 @@ use ephyra::gens;
 use ephyra::prelude::*;
 use sqlx::PgPool;
 
-use super::disk::Disk;
+use super::disk::{self, Disk};
 use super::fixture::*;
 use super::lane::*;
 
@@ -271,13 +271,14 @@ async fn run(history: &History) -> Result<Seen, Refusal> {
                 lanes.check(&pool, &changed).await?;
             }
             Op::CutPower(forgets) => {
-                let torrents = truth(&pool).await;
-                let before = lanes.main.index().finds(&torrents).await;
+                let dirs = [lanes.main.dir.path(), lanes.path.dir.path()];
+                seen.mark(
+                    dirs.into_iter().any(disk::has_an_unsynced_commit),
+                    "a power cut takes back a commit",
+                );
                 lanes.main.cut_power(*forgets);
                 lanes.path.cut_power(*forgets);
                 lanes.check(&pool, &changed).await?;
-                let after = lanes.main.index().finds(&torrents).await;
-                seen.mark(before != after, "a power cut takes back a change");
             }
         }
     }
@@ -328,7 +329,7 @@ fn every_history_ends_in_a_clean_rebuild() {
         });
     let labels = [
         "a deletion takes several pages",
-        "a power cut takes back a change",
+        "a power cut takes back a commit",
         "killed in a tick",
         "a failed page",
         "a lost answer",

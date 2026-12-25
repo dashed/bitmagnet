@@ -286,7 +286,7 @@ impl DhtTorrentTriageLookup for Database {
 
 #[async_trait::async_trait]
 impl DhtInfoHashBlocker for Database {
-    async fn block(&self, _: &[Id20], _: bool) -> Result<(), AnyError> {
+    async fn block(&self, _: Id20) -> Result<(), AnyError> {
         Ok(())
     }
 }
@@ -640,7 +640,6 @@ impl Crawler {
                 let over = Arc::clone(&over);
                 move |stop| noting(&over, STAGES[5], persist_source.run(wait_for_stop(stop)))
             }),
-            finalizer: Box::new(|| Box::pin(async { Ok(BlockingFinalizeOutcome::NothingPending) })),
         };
 
         let (publisher, lifecycle) = DhtCrawlerPipelineLifecycleHandle::channel();

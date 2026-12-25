@@ -38,13 +38,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bitmagnet_blocking::BlockingManager;
+use bitmagnet_blocking::blocked;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_commit_trace::observer::Observer;
 use bitmagnet_commit_trace::process_torrent::{PRODUCER, WORKER};
 use bitmagnet_commit_trace::reader::Checker;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_live_parity::oracle::GoProcess;
+use bitmagnet_model::InfoHash;
 use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
 use bitmagnet_queue::{
     fingerprint, process_torrent_job, ActiveJobInsertReceipt, ProcessTorrentParams, QueueJob,
@@ -70,8 +71,6 @@ struct Sides {
     go_db: PgPool,
     /// The worker beside Go, and the one that is alone.
     rust: [ProcessTorrentWorker; 2],
-    /// Each worker's blocking manager.
-    blocking: [BlockingManager; 2],
     rust_db: PgPool,
     /// What queues the jobs there. The observer tells it from the worker.
     producer: PgPool,
@@ -140,7 +139,6 @@ impl Sides {
             Arc::new(PgContentSearch::with_associations(rust_db.clone())),
             Arc::new(TmdbClient::new(config).expect("a TMDB client")),
         ));
-        let blocking = [(); 2].map(|()| BlockingManager::new(rust_db.clone()));
         let rust = [false, true].map(|sole| {
             ProcessTorrentWorker::new(
                 QueueStore::new(rust_db.clone()),
@@ -149,7 +147,6 @@ impl Sides {
                     runtime.handle().clone(),
                 )
                 .expect("compile the classifier"),
-                Arc::new(blocking[usize::from(sole)].clone()),
                 ProcessTorrentWorkerConfig {
                     organic_max_priority: Some(20),
                     max_excluded: 1_000_000,
@@ -164,7 +161,6 @@ impl Sides {
             go: Mutex::new(go),
             go_db,
             rust,
-            blocking,
             rust_db,
             producer,
             rust_url,
@@ -276,16 +272,21 @@ impl Sides {
     /// The torrents that the worker deleted and did not block. What Go has
     /// blocked is out of reach here.
     fn unblocked(&self, scenario: &Scenario) -> Vec<String> {
-        let blocking = &self.blocking[usize::from(scenario.job.sole)];
-        let committed = self.runtime.block_on(store::read(&self.rust_db, ""));
-        (scenario.info_hashes())
-            .filter(|hash| !has_torrent(&committed, hash))
-            .filter(|hash| {
-                let hash = [hash.parse().expect("an info hash")];
-                let passes = self.runtime.block_on(blocking.filter(&hash));
-                !passes.expect("read the blocked hashes").is_empty()
-            })
-            .collect()
+        self.runtime.block_on(async {
+            let committed = store::read(&self.rust_db, "").await;
+            let gone: Vec<InfoHash> = (scenario.info_hashes())
+                .filter(|hash| !has_torrent(&committed, hash))
+                .map(|hash| hash.parse().expect("an info hash"))
+                .collect();
+            let mut connection = self.rust_db.acquire().await.expect("a connection");
+            let blocked = blocked(&mut connection, &gone)
+                .await
+                .expect("ask the filter");
+            (gone.iter())
+                .filter(|hash| !blocked.contains(hash))
+                .map(ToString::to_string)
+                .collect()
+        })
     }
 }
 
@@ -336,9 +337,8 @@ fn describe(scenario: &Scenario, rust: &Settled, seen: &mut Seen) {
     let rows = |table: &str| &run.committed[table];
     seen.mark(true, rust.fate.label());
     seen.mark(rust.verdict.is_some(), "replayed by Spock");
-    if let Some(reason) = rust.left_out {
-        seen.mark(true, reason);
-    }
+    // Its line in campaigns.txt doesn't have this one, so the first job that is left out fails CI.
+    seen.mark(rust.verdict.is_none(), settlement::FARES_OTHERWISE);
     seen.mark(
         job.sole && rust.fate == Fate::Processed,
         "the worker alone processes a job",
@@ -520,13 +520,8 @@ fn go_and_the_worker_commit_the_same() {
     let count = |label: &str| report.labels.get(label).copied().unwrap_or_default();
     let replayed = count("replayed by Spock");
     println!("{} jobs: {replayed} replayed by Spock", report.tests);
-    for reason in settlement::EXCLUSIONS {
-        println!("  {} not: {reason}", count(reason));
-    }
-    let excluded: u64 = settlement::EXCLUSIONS
-        .iter()
-        .map(|reason| count(reason))
-        .sum();
+    let excluded = count(settlement::FARES_OTHERWISE);
+    println!("  {excluded} not: {}", settlement::FARES_OTHERWISE);
     assert_eq!(
         replayed + excluded,
         report.tests,

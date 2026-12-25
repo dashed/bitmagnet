@@ -97,7 +97,7 @@ static NAMES: LazyLock<HashMap<String, (usize, usize)>> = LazyLock::new(|| {
 // Generators.
 
 fn case(g: &mut Source) -> Case {
-    let many = g.bool_with(0.02);
+    let many = g.bool_with(0.06);
     let copies = if many {
         100
     } else {

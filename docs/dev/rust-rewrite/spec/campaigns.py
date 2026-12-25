@@ -103,6 +103,14 @@ def with_more(ended, said, names):
     return "\n".join([ended, *(f"{said} {name}" for name in sorted(names))])
 
 
+def together(facts):
+    """What `with_more` says one a line, with all names of a kind on one."""
+    names = {}
+    for said, _, name in (fact.partition(" ") for fact in facts):
+        names.setdefault(said, []).append(name)
+    return [f"{said} {(', ' if said == NEVER else '; ').join(them)}" for said, them in names.items()]
+
+
 def ending(outcome):
     """The kind of an outcome, with the rule or the error that it names."""
     return " ".join(str(outcome[key]) for key in ("kind", "name", "message") if outcome.get(key))
@@ -764,8 +772,9 @@ def difference(ended, wanted):
         return f"`{ended}`, not `{wanted}`"
     (ended, *has), (wanted, *needs) = ended.split("\n"), wanted.split("\n")
     said = [f"`{ended}`, not `{wanted}`"] if ended != wanted else []
-    said += [f"its line has `{more}`, and the run has not" for more in needs if more not in has]
-    said += [f"the run has `{more}`, and its line has not" for more in has if more not in needs]
+    lacks, is_new = [more for more in needs if more not in has], [more for more in has if more not in needs]
+    said += [f"its line has `{more}`, and the run has not" for more in together(lacks)]
+    said += [f"the run has `{more}`, and its line has not" for more in together(is_new)]
     return "; ".join(said)
 
 

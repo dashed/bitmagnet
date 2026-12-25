@@ -7,7 +7,8 @@ use std::fmt;
 use thiserror::Error;
 
 use self::writer::{AttributeValue, XmlWriter};
-use crate::response::{Caps, CapsSearch, Category, Channel, Item, SearchResult, TorznabError};
+use crate::categories::Category;
+use crate::response::{Caps, CapsSearch, Channel, Item, SearchResult, TorznabError};
 
 const ATOM_NAMESPACE: &str = "http://www.w3.org/2005/Atom";
 const TORZNAB_NAMESPACE: &str = "http://torznab.com/schemas/2015/feed";

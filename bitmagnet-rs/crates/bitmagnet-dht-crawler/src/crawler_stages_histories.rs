@@ -505,6 +505,10 @@ fn every_history_of_the_crawler_is_one_of_the_model() {
 /// The driver can break the crawler on purpose. Each of these is found, and for its own
 /// reason. The reasons were written down before the first run, and two of them became others
 /// when triage became a stage with routes: "knows-everything" and "drops-the-crawler".
+///
+/// Two of them are refused for another reason first. If the time is up, a crawler that asks on
+/// ends all the same, and the model refuses its stop. And if the maintenance is what ends, and
+/// waits, the crawler has not stopped yet, and takes no hash.
 #[test]
 fn histories_find_each_broken_crawler() {
     let models = Models::open();
@@ -538,7 +542,8 @@ fn histories_find_each_broken_crawler() {
             r#"the model refuses "stop", Fields({"clock_runs"})"#,
         ),
     ] {
-        let report = bitmagnet_campaign::run(
+        let report = bitmagnet_campaign::run_for(
+            reason,
             &config(&format!("crawler_histories::{bug}"), 200),
             history.with_shrink(shrink),
             |history: History| models.judge(&history, Some(bug)),

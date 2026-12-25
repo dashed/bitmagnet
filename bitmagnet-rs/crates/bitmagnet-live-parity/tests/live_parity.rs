@@ -160,10 +160,10 @@ where
         let rust = rust(&text);
         agree(&text, &expected, &rust)?;
         let mut seen = Seen::nothing();
-        seen.mark(rust != empty, "answered");
+        seen.mark(rust != empty, "an answer that is not empty");
         Ok(seen)
     });
-    assert_agreed(&report, &["answered"]);
+    assert_agreed(&report, &["an answer that is not empty"]);
 }
 
 #[test]

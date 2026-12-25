@@ -129,4 +129,22 @@ func TestHandlerReviewPins(t *testing.T) {
 			t.Fatalf("expected query-preserving redirect, got %q", location)
 		}
 	})
+
+	t.Run("a browser asks for the page each time", func(t *testing.T) {
+		for target, expected := range map[string]string{
+			"/app/":                "no-cache",
+			"/app/some/deep/route": "no-cache",
+			"/app/assets/index.js": "",
+		} {
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+
+			if response.Code != http.StatusOK {
+				t.Fatalf("%s: expected status %d, got %d", target, http.StatusOK, response.Code)
+			}
+			if got := response.Header().Get("Cache-Control"); got != expected {
+				t.Fatalf("%s: expected Cache-Control %q, got %q", target, expected, got)
+			}
+		}
+	})
 }
