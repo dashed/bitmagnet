@@ -27,11 +27,13 @@ has no line, ran twice or gave no verdict. `start` does so if a tool is missing 
 SPOCK, EVERYSTATE and LAKE name the binaries.
 """
 
+import contextlib
 import json
 import os
 import re
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -86,6 +88,12 @@ REAL_TIME_AT_ONCE = 3
 # beside the others.
 WORKS, WAITS = "works", "waits"
 WAITING_AT_ONCE = 2
+
+# Whatever takes longer has stopped moving. It is ended and named, because GitHub ends a whole job without a word
+# about what it was doing. The slowest driver takes 2 minutes, and `spock check` for all models 4.
+# .github/limits.py compares the first with the limits of the jobs.
+DRIVER_MINUTES = 5
+TOOL_MINUTES = 10
 
 
 class NoVerdict(Exception):
@@ -316,15 +324,56 @@ def from_test_binary(name, text):
 # Running the tools.
 
 
-def run(*command, cwd=SPEC, verdicts=()):
-    """What a tool prints. `verdicts` are the exit codes, other than 0, that come with a report."""
+# Each in a session of its own, so nothing ends them together with this script.
+RUNNING = set()
+
+
+def within(seconds, command, **around):
+    """What it prints, and its exit code. If it takes longer, it is ended with all that it started."""
+    running = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, errors="replace",
+                               start_new_session=True, **around)
+    RUNNING.add(running.pid)
     try:
-        done = subprocess.run(command, stdout=subprocess.PIPE, text=True, cwd=cwd)
+        return running.communicate(timeout=seconds)[0], running.returncode
+    except subprocess.TimeoutExpired:
+        # First so that a script can clean up behind itself.
+        for sent in (signal.SIGTERM, signal.SIGKILL):
+            end(running.pid, sent)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                running.communicate(timeout=5)
+        raise
+    finally:
+        RUNNING.discard(running.pid)
+
+
+def end(group, sent):
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(group, sent)
+
+
+def end_all_with_this():
+    """If somebody stops this script, what it has started ends too."""
+    def stop(number, _):
+        for group in list(RUNNING):
+            end(group, signal.SIGTERM)
+        os._exit(128 + number)
+
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, stop)
+
+
+def run(*command, cwd=SPEC, verdicts=(), minutes=TOOL_MINUTES):
+    """What a tool prints. `verdicts` are the exit codes, other than 0, that come with a report."""
+    called = " ".join(map(str, command))
+    try:
+        printed, code = within(minutes and 60 * minutes, command, cwd=cwd)
     except OSError as error:
         raise NoVerdict(f"{command[0]} did not start: {error.strerror}") from error
-    if done.returncode not in (0, *verdicts) or not done.stdout.strip():
-        raise NoVerdict(f"`{' '.join(map(str, command))}` gave no report (exit {done.returncode})")
-    return done.stdout
+    except subprocess.TimeoutExpired:
+        raise NoVerdict(f"`{called}` stood still: it still ran after {minutes} minutes") from None
+    if code not in (0, *verdicts) or not printed.strip():
+        raise NoVerdict(f"`{called}` gave no report (exit {code})")
+    return printed
 
 
 def version(tool):
@@ -482,14 +531,15 @@ def drive_one(test, end):
     """What `from_spock_test` takes. If the end that the test must have names a place, so does this."""
     run_test = ("--test", test["name"], "--json")
     if " at " not in end:
-        return run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,)), None, test["seeds"]
+        return run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,), minutes=DRIVER_MINUTES), None, test["seeds"]
     spec = SPEC / test["spec"]
     with tempfile.TemporaryDirectory() as scratch:
         copy = Path(scratch) / spec.name
         copy.write_text(without_end(spec.read_text(), test["name"], end.split()[0]))
         # Spock looks for the script from where the spec is.
         script = f"{test['entry']}={WORKSPACE.parent / test['entry']}"
-        report = run(SPOCK, "test", str(copy), *run_test, "--entry-bin", script, verdicts=(1,))
+        report = run(SPOCK, "test", str(copy), *run_test, "--entry-bin", script, verdicts=(1,),
+                     minutes=DRIVER_MINUTES)
         return report, driver(test), test["seeds"]
 
 
@@ -789,13 +839,15 @@ def start(directory):
     print(f"SPOCK_TRACE_DIR={directory / 'traces'}")
     # Cargo and Go start every test binary through this.
     print(f"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER={SPEC / 'ran.sh'}")
-    print(f"GOFLAGS=-exec={SPEC / 'ran.sh'}")
+    # With what the workflow says, such as the time that a test may take.
+    print(" ".join([f"GOFLAGS=-exec={SPEC / 'ran.sh'}", *os.environ.get("GOFLAGS", "").split()]))
 
 
 def ignored(workspace=WORKSPACE):
     """`test BINARY::TEST` for each ignored test, with the names that ran.sh keeps."""
+    # Cargo itself says what it compiles.
     built = run("cargo", "test", "--workspace", "--lib", "--bins", "--tests", "--no-run",
-                "--message-format=json", cwd=workspace)
+                "--message-format=json", cwd=workspace, minutes=None)
     binaries = [message["executable"] for message in map(json.loads, built.splitlines())
                 if message.get("executable") and message["profile"]["test"]]
     if not binaries:
@@ -883,6 +935,7 @@ KINDS = {
 
 
 def main():
+    end_all_with_this()
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     kept = os.environ.get("CAMPAIGNS")
     if command == "start" and len(sys.argv) == 3:
