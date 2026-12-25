@@ -16,6 +16,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
 | `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
 | `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster                      | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
+| `bitmagnet-unchanged`         | A torrent is written only if it is locked and still what was read, and each one has an answer              | [`Unchanged`](Unchanged) ([below](#torrents-that-are-still-what-was-read)) |
 
 Each folder has the same files:
 
@@ -501,3 +502,31 @@ down. For 7 places and `held` 1 : 2 : 4 that made 1, 2 and 3. The best is 1, 2 a
 `held` is 1 : 2 : 4, which is how Go divides its places. Nobody has measured it. So for the crawler this is the best
 split for Go's proportions, and no theorem says that it is a good one. Numbers for single stages are possible only
 without a budget.
+
+## Torrents that are still what was read
+
+A torrent is classified from rows that were read earlier. The transaction that saves or deletes it locks what it can,
+reads the versions of the rows again, and asks the crate which torrents it may write. If one has changed, it gives all
+its locks back and asks again for the others, so that nobody waits for a torrent that is left alone.
+
+`Spec.lean` says when a torrent is unchanged, changed or gone (`verdict`), and what follows for the locks (`after`). The
+code does exactly that, for any number of torrents, in every state that a transaction can come to, and whatever is
+locked and read (`every_round`, `it_asks_for_those_that_are_left`).
+
+| Promise                                                                                                                                                                            | Theorems                                            |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| 1. A torrent that may be written was read with the version that it has now. Its own row and those of its contents are locked with that version, and its hint too if it is deleted. | `only_what_was_read_is_written`                     |
+| 2. In the end each torrent has one answer: it is held, it had changed, or it is gone. If nothing is left to ask for, nothing is held.                                              | `nothing_is_lost`, `nothing_is_lost_without_a_lock` |
+| 3. Each round is about fewer torrents, so there are at most as many as torrents, whatever others do.                                                                               | `fewer_each_time`                                   |
+| 4. It doesn't refuse too much. If nobody has touched the torrents, all of them are held at once.                                                                                   | `what_is_fine_goes_through`                         |
+
+**What this doesn't say:**
+
+- **That what the transaction says is true.** It names the rows that it has locked and the versions that it read.
+  Whether a locked row stays as it is, and what PostgreSQL shows to whom, is up to the statements. For a definition of
+  those, [`bitmagnet-lean`](../bitmagnet-lean) proves that a torrent which is held stays as it was read, and a test
+  compares that definition with the statements on PostgreSQL.
+- **That a version is another one after each write.** It is made of transaction numbers, and they come back after 2^32
+  transactions.
+- **That anything is written or committed.**
+- **How long it takes.** Each torrent is looked up in the lists, one entry after the other.

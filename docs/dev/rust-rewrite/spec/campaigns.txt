@@ -1586,6 +1586,13 @@ proof bitmagnet_stage_places.none_as_fast_costs_less                  Classical.
 proof bitmagnet_stage_places.places_has_an_answer_iff_there_is_one    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.the_places_save_what_the_budget_allows   Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.the_places_stay_within_the_budget        Classical.choice, Quot.sound, propext
+proof bitmagnet_unchanged.every_round                      Classical.choice, Quot.sound, propext
+proof bitmagnet_unchanged.fewer_each_time                  Classical.choice, Quot.sound, propext
+proof bitmagnet_unchanged.it_asks_for_those_that_are_left  Classical.choice, Quot.sound, propext
+proof bitmagnet_unchanged.nothing_is_lost                  Classical.choice, Quot.sound, propext
+proof bitmagnet_unchanged.nothing_is_lost_without_a_lock   Classical.choice, Quot.sound, propext
+proof bitmagnet_unchanged.only_what_was_read_is_written    Classical.choice, Quot.sound, propext
+proof bitmagnet_unchanged.what_is_fine_goes_through        Classical.choice, Quot.sound, propext
 
 [kani]
 

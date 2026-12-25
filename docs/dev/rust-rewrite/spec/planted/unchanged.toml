@@ -1,0 +1,122 @@
+# Which torrents are still what was read. The tests go through all that a transaction can find out about two torrents,
+# and the proofs in bitmagnet-proofs/Unchanged have to stop at each of these bugs too. The same mistakes beside a real
+# PostgreSQL are in versioned-mutation.toml and stale-results.toml.
+
+[programs.rounds]
+cargo = "-p bitmagnet-unchanged --test rounds"
+
+[[bugs]]
+name = "a torrent that has changed since it was read is held"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
+edits = [
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if is_locked(&locked[place].1, now, hold) {" },
+]
+caught_by = [
+  { program = "rounds", test = "a_torrent_is_held_only_if_it_is_locked_and_still_what_was_read", message = "Save, locked [Some([\"7\", \"8\", \"a=9\"]), Some([\"11\", \"8\", \"a=9\"])]" },
+  { proof = "found_spec", loses = ["only_what_was_read_is_written"] },
+]
+
+[[bugs]]
+name = "a torrent that somebody else has locked is held"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
+edits = [
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if is_same(now, &read.1) {" },
+]
+caught_by = [
+  { program = "rounds", test = "a_torrent_is_held_only_if_it_is_locked_and_still_what_was_read", message = "Save, locked [Some([\"7\", \"8\", \"a=9\"]), Some([\"\", \"8\", \"a=9\"])]" },
+  { proof = "found_spec", loses = ["only_what_was_read_is_written"] },
+]
+
+[[bugs]]
+name = "a deletion doesn't look at whether the hint is locked"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
+edits = [
+  { old = "Hold::Delete => is_same(locked, now),", new = "Hold::Delete => is_same_text(&locked.torrent, &now.torrent) && is_same_text(&locked.contents, &now.contents)," },
+]
+caught_by = [
+  { program = "rounds", test = "a_torrent_is_held_only_if_it_is_locked_and_still_what_was_read", message = "Delete, locked [Some([\"7\", \"8\", \"a=9\"]), Some([\"7\", \"\", \"a=9\"])]" },
+  { proof = "is_locked_spec", loses = ["only_what_was_read_is_written"] },
+]
+
+[[bugs]]
+name = "a save asks for a locked hint, which it never locks"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
+edits = [
+  { old = """
+            is_same_text(&locked.torrent, &now.torrent)
+                && is_same_text(&locked.contents, &now.contents)
+""", new = """
+            is_same(locked, now)
+""" },
+]
+caught_by = [
+  { program = "rounds", test = "a_torrent_is_held_only_if_it_is_locked_and_still_what_was_read", message = "given back, Save, locked [Some([\"7\", \"8\", \"a=9\"]), Some([\"7\", \"\", \"a=9\"])]" },
+  { proof = "is_locked_spec", loses = ["what_is_fine_goes_through"] },
+]
+
+[[bugs]]
+name = "a longer version that begins like the one that was read is the same"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
+edits = [
+  { old = "if one.len() != other.len() {", new = "if one.len() < other.len() {" },
+  { old = "while index < one.len() {", new = "while index < other.len() {" },
+]
+caught_by = [
+  { program = "rounds", test = "a_torrent_is_held_only_if_it_is_locked_and_still_what_was_read", message = "Save, locked [Some([\"7\", \"8\", \"a=9\"]), Some([\"7\", \"88\", \"a=9\"])]" },
+  { proof = "is_same_text_spec", loses = ["only_what_was_read_is_written"] },
+]
+
+[[bugs]]
+name = "a torrent that is gone counts as changed"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
+edits = [
+  { old = "return Found::Gone;", new = "return Found::Changed;" },
+]
+caught_by = [
+  { program = "rounds", test = "a_torrent_is_held_only_if_it_is_locked_and_still_what_was_read", message = "given back, Save, locked [Some([\"7\", \"8\", \"a=9\"]), None], now [Some([\"7\", \"8\", \"a=9\"]), None]" },
+  { proof = "found_spec", loses = ["every_round"] },
+]
+
+[[bugs]]
+name = "nobody hears of a torrent that is gone"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
+edits = [
+  { old = "let gone = named(&self.read, &gone, self.gone);", new = "let gone = named(&self.read, &gone[..0], self.gone);" },
+]
+caught_by = [
+  { program = "rounds", test = "a_torrent_is_held_only_if_it_is_locked_and_still_what_was_read", message = "Save, locked [Some([\"7\", \"8\", \"a=9\"]), None], now [Some([\"7\", \"8\", \"a=9\"]), None]" },
+  { proof = "after_spec", loses = ["nothing_is_lost"] },
+]
+
+[[bugs]]
+name = "the locks are kept although a torrent has changed"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
+edits = [
+  { old = "if changed.is_empty() {", new = "if changed.is_empty() || !unchanged.is_empty() {" },
+]
+caught_by = [
+  { program = "rounds", test = "a_torrent_is_held_only_if_it_is_locked_and_still_what_was_read", message = "kept, Save, locked [Some([\"7\", \"8\", \"a=9\"]), Some([\"11\", \"8\", \"a=9\"])]" },
+  { proof = "after_spec", loses = ["nothing_is_lost"] },
+]
+
+[[bugs]]
+name = "it asks for the same torrents again, and never ends"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
+edits = [
+  { old = "left: unchanged,", new = "left: self.left," },
+]
+caught_by = [
+  { program = "rounds", test = "a_torrent_is_held_only_if_it_is_locked_and_still_what_was_read", message = "asked again, Save, locked [Some([\"7\", \"8\", \"a=9\"]), Some([\"11\", \"8\", \"a=9\"])]" },
+  { proof = "after_spec", loses = ["fewer_each_time"] },
+]
+
+[[bugs]]
+name = "a torrent that is named twice is asked for twice"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
+edits = [
+  { old = "if find(&all, &all[index].0) == index {", new = "if find(&all, &all[index].0) <= index {" },
+]
+caught_by = [
+  { program = "rounds", test = "a_torrent_that_is_named_twice_counts_once_and_as_it_is_named_first", message = "assertion `left == right` failed" },
+  { proof = "new_spec", loses = ["nothing_is_lost"] },
+]
