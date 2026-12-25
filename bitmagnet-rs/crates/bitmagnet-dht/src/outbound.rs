@@ -165,6 +165,38 @@ mod tests {
     }
 
     #[test]
+    fn the_same_ranges_as_in_go() {
+        #[derive(serde::Deserialize)]
+        struct Range {
+            range: String,
+            edges: Vec<Edge>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Edge {
+            address: String,
+            public: bool,
+        }
+
+        let recorded = include_str!("../../../../testdata/parity/dht/not_public_ranges.jsonl");
+        let mut theirs = Vec::new();
+        for line in recorded.lines() {
+            let Range { range, edges } = serde_json::from_str(line).unwrap();
+            for Edge {
+                address: ip,
+                public,
+            } in edges
+            {
+                let passes = Reach::Public.pass(address(&ip, 6881)).is_ok();
+                assert_eq!(passes, public, "{ip}");
+            }
+            theirs.push(range);
+        }
+        let ours = NOT_PUBLIC.map(|(first, bits)| format!("{first}/{bits}"));
+        assert_eq!(ours[..], theirs[..]);
+    }
+
+    #[test]
     fn there_is_no_socket_for_ipv6() {
         for ip in [
             "::",
