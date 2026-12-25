@@ -9,6 +9,7 @@ use tokio::task::{JoinError, JoinSet};
 use crate::{
     DhtCrawlerTarget, DhtDiscoveredNodeRouteReceiver, DhtDiscoveryOffer, DhtDiscoverySender,
     DhtRuntimeClient, FindNodeResult, Id20, KTable, KTableCommand, KTableNodeOption, RoutingNode,
+    Unanswered,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -264,7 +265,7 @@ impl DhtDiscoveredNodeFindWorkerCore {
         T: FnMut() -> Id20,
         Q: FnMut(std::net::SocketAddr, Id20) -> QF,
         QF: Future<Output = Result<FindNodeResult, E>> + Send + 'static,
-        E: Send + 'static,
+        E: Unanswered + Send + 'static,
     {
         tokio::pin!(shutdown);
         let mut input_closed = false;
@@ -433,7 +434,7 @@ impl Drop for RecursiveFanoutGuard {
     }
 }
 
-async fn finish_find_query<E>(
+async fn finish_find_query<E: Unanswered>(
     input: RoutingNode,
     result: Result<FindNodeResult, E>,
     table: &KTable,
@@ -452,10 +453,12 @@ async fn finish_find_query<E>(
             increment_saturating(&stats.inner.put_commands);
             nodes
         }
-        Err(_) => {
+        Err(error) => {
             increment_saturating(&stats.inner.queries_failed);
-            table.batch_command(&[KTableCommand::DropNode { id: input.id }]);
-            increment_saturating(&stats.inner.drop_commands);
+            if error.is_about_the_node() {
+                table.batch_command(&[KTableCommand::DropNode { id: input.id }]);
+                increment_saturating(&stats.inner.drop_commands);
+            }
             increment_saturating(&stats.inner.tasks_completed);
             return;
         }
@@ -789,6 +792,25 @@ mod tests {
         assert_eq!(snapshot.queries_failed, 1);
         assert_eq!(snapshot.drop_commands, 1);
         assert_input_closed_conservation(snapshot);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_was_not_asked_stays() {
+        let (sender, mut core, stats, table, _receiver, _probe, _discovery_stats) = core(1, 1, 1);
+        let advertised = node(3, 6_883);
+        table.put_node(advertised);
+        sender.send(advertised).await.unwrap();
+        drop(sender);
+
+        core.run_with_query(
+            pending(),
+            || id(203),
+            |_, _| ready(Err::<FindNodeResult, _>("not asked")),
+        )
+        .await;
+        assert!(table.node_handle(advertised.id).is_some());
+        assert_eq!(stats.snapshot().queries_failed, 1);
+        assert_eq!(stats.snapshot().drop_commands, 0);
     }
 
     #[tokio::test]

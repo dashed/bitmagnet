@@ -1,6 +1,6 @@
 //! Asking the DHT node that named a hash, which get-peers and scrape both do.
 //!
-//! The routing table is told whether the node answered. An answer also names other
+//! The routing table is told whether the node answered, unless it was never asked. An answer also names other
 //! nodes. They go back to the crawler's maintenance, which finds more hashes there.
 //! All of an answer's nodes together wait a limited time for room on that way back,
 //! and those that are left then are dropped. That is what keeps this loop in the
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use bitmagnet_dht::{
     DhtDiscoveryOffer, DhtDiscoverySender, DhtInfoHashTriageRequest, Id20, KTable, KTableCommand,
-    KTableNodeOption, RoutingNode,
+    KTableNodeOption, RoutingNode, Unanswered,
 };
 use tokio::time::{sleep_until, Instant};
 
@@ -26,10 +26,32 @@ pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+/// What became of a question about a hash.
+pub(crate) type Heard<A> = Result<A, NoAnswer>;
+
 /// Asks a node about a hash. The first future waits until the crawler may ask this address
 /// again. It gives the one that asks.
 pub(crate) type Question<A> =
-    Box<dyn Fn(SocketAddr, Id20) -> BoxFuture<BoxFuture<Option<A>>> + Send + Sync>;
+    Box<dyn Fn(SocketAddr, Id20) -> BoxFuture<Heard<BoxFuture<Heard<A>>>> + Send + Sync>;
+
+/// Why a question has no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoAnswer {
+    OfTheNode,
+    /// Too many others wait for the same address. That says nothing about the node, so it stays in the
+    /// table.
+    NotAsked,
+}
+
+impl NoAnswer {
+    pub(crate) fn because(error: &impl Unanswered) -> Self {
+        if error.is_about_the_node() {
+            Self::OfTheNode
+        } else {
+            Self::NotAsked
+        }
+    }
+}
 
 /// What became of the questions, and of the nodes that the answers named.
 ///
@@ -94,9 +116,9 @@ impl<A: NodeAnswer> NodeQuery<A> {
         self.counts.started.one();
         let addr = request.source_node_addr;
         let its_turn = (self.question)(addr, request.info_hash);
-        let answer = async { held.wait_its_turn(its_turn).await.await };
+        let answer = async { held.wait_its_turn(its_turn).await?.await };
         match self.search.ask(answer).await {
-            Some(Some(answer)) => {
+            Some(Ok(answer)) => {
                 self.counts.succeeded.one();
                 self.tell_table(KTableCommand::PutNode {
                     node: RoutingNode {
@@ -108,10 +130,12 @@ impl<A: NodeAnswer> NodeQuery<A> {
                 self.counts.put_node_commands.one();
                 Asked::Answer(answer)
             }
-            Some(None) => {
+            Some(Err(why)) => {
                 self.counts.failed.one();
-                self.tell_table(KTableCommand::DropAddr { addr });
-                self.counts.drop_addr_commands.one();
+                if why == NoAnswer::OfTheNode {
+                    self.tell_table(KTableCommand::DropAddr { addr });
+                    self.counts.drop_addr_commands.one();
+                }
                 Asked::NoAnswer
             }
             None => {
@@ -187,5 +211,58 @@ impl NodesLeft<'_> {
 impl Drop for NodesLeft<'_> {
     fn drop(&mut self) {
         self.counts.nodes_task_dropped.add(self.count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+    use std::num::NonZeroUsize;
+
+    use bitmagnet_dht::{
+        dht_discovery_channel, DhtRateLimitWaitError, DhtRuntimeControlledQueryError,
+    };
+
+    use super::*;
+
+    impl NodeAnswer for Id20 {
+        fn id(&self) -> Id20 {
+            *self
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_node_that_was_asked_is_dropped() {
+        let addr: SocketAddr = "192.0.2.1:6881".parse().unwrap();
+        let node = RoutingNode {
+            id: Id20::from_slice(&[7; 20]).unwrap(),
+            addr,
+        };
+        let busy = DhtRuntimeControlledQueryError::from(DhtRateLimitWaitError::Busy);
+        for (why, stays) in [
+            (NoAnswer::OfTheNode, false),
+            (NoAnswer::because(&busy), true),
+        ] {
+            let table = KTable::new(Id20::ZERO);
+            for _ in 0..2 {
+                table.put_node(node);
+            }
+            let (way_back, _nodes) = dht_discovery_channel(NonZeroUsize::MIN);
+            let query = NodeQuery::<Id20> {
+                question: Box::new(move |_, _| Box::pin(ready(Err(why)))),
+                search: Search::without_end(),
+                table: table.clone(),
+                way_back,
+                counts: Arc::default(),
+                probes: Probes::default(),
+            };
+            let request = DhtInfoHashTriageRequest {
+                info_hash: node.id,
+                source_node_addr: addr,
+            };
+            assert!(matches!(query.ask(&request).await, Asked::NoAnswer));
+            assert_eq!(table.node_handle(node.id).is_some(), stays, "{why:?}");
+            assert_eq!(query.counts.failed.get(), 1);
+        }
     }
 }

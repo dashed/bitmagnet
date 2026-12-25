@@ -15,7 +15,7 @@ use bitmagnet_dht::{KTableCommand, RoutingNode};
 use bitmagnet_stage_ledger::HandedOn;
 
 use crate::node_query::{
-    Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
+    Asked, BoxFuture, NoAnswer, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
 use crate::stage::{
@@ -70,7 +70,8 @@ pub struct DhtScrapeWorkerStatsHandle {
 /// After normal EOF, `dequeued = queries_started = tasks_completed`,
 /// `queries_started = queries_succeeded + queries_failed`,
 /// `put_node_commands = queries_succeeded`, and
-/// `drop_addr_commands = queries_failed`. Recursive classification satisfies
+/// `drop_addr_commands = queries_failed` without the nodes that were not asked, because too many
+/// waited for their address. Recursive classification satisfies
 /// `recursive_nodes = recursive_nodes_queued +
 /// recursive_nodes_closed_dropped + recursive_nodes_timed_out_dropped`.
 /// Every successful query produces one raw scraped-source request, so
@@ -254,9 +255,12 @@ impl DhtScrapeWorker {
         let question: Question<GetPeersScrapeResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
             Box::pin(async move {
-                let may_ask = client.admit(node).await;
-                Box::pin(async move { may_ask.get_peers_scrape(info_hash).await.ok() })
-                    as BoxFuture<_>
+                let turn = client.admit(node).await;
+                let may_ask = turn.map_err(|busy| NoAnswer::because(&busy))?;
+                Ok(Box::pin(async move {
+                    let answer = may_ask.get_peers_scrape(info_hash).await;
+                    answer.map_err(|error| NoAnswer::because(&error))
+                }) as BoxFuture<_>)
             })
         });
         self.core
@@ -328,9 +332,8 @@ impl DhtScrapeWorkerCore {
     {
         let question: Question<GetPeersScrapeResult> = Box::new(move |node, info_hash| {
             let answer = query(node, info_hash);
-            Box::pin(ready(
-                Box::pin(async move { answer.await.ok() }) as BoxFuture<_>
-            ))
+            let answer = async move { answer.await.map_err(|_| NoAnswer::OfTheNode) };
+            Box::pin(ready(Ok(Box::pin(answer) as BoxFuture<_>)))
         });
         let probes = Probes {
             way_back_deadline: Some(Box::new(fanout_deadline)),

@@ -747,7 +747,7 @@ At quiescent normal EOF, the exact statistics equations are:
 dequeued = queries_started = tasks_completed
 queries_started = queries_succeeded + queries_failed
 put_node_commands = queries_succeeded
-drop_addr_commands = queries_failed
+drop_addr_commands = queries_failed - those not asked, because too many waited for the address
 queries_succeeded = responses_without_peers + responses_with_peers
 recursive_nodes
   = recursive_nodes_queued
@@ -833,7 +833,7 @@ At quiescent normal EOF, the exact statistics equations are:
 dequeued = queries_started = tasks_completed
 queries_started = queries_succeeded + queries_failed
 put_node_commands = queries_succeeded
-drop_addr_commands = queries_failed
+drop_addr_commands = queries_failed - those not asked, because too many waited for the address
 recursive_nodes
   = recursive_nodes_queued
   + recursive_nodes_closed_dropped
@@ -942,8 +942,9 @@ peer_occurrences
   = request_attempts_failed
   + request_attempts_succeeded
   + peer_occurrences_skipped
+  + peer_occurrences_busy
 request_attempts_started
-  = request_attempts_failed + request_attempts_succeeded
+  = request_attempts_failed + request_attempts_succeeded + request_attempts_busy
 request_attempts_succeeded = allowed + banned
 tasks_completed = empty_peers_dropped + all_peers_failed + allowed + banned
 banned = block_calls_started = block_succeeded + block_failed_ignored
@@ -962,10 +963,12 @@ peer_occurrences
   = request_attempts_failed
   + request_attempts_succeeded
   + peer_occurrences_skipped
+  + peer_occurrences_busy
   + shutdown_peer_occurrences_dropped
 request_attempts_started
   = request_attempts_failed
   + request_attempts_succeeded
+  + request_attempts_busy
   + shutdown_request_attempts_cancelled
 request_attempts_succeeded
   = allowed
@@ -1013,13 +1016,18 @@ connect or I/O and starts no retry or detached task.
 
 The taskless downstream composition installs one shared outer rate-limiting
 decorator in front of this requester. It keys on the remote IP string without
-the port, starts each key with a burst of four, refills one token every 500
-milliseconds, bounds the lazy cache at 1,000 keys, and replaces entries after
-a fixed 20-second insertion TTL. The wait occurs before IPv4 validation and
-before the inner six-second request timeout begins, matching Go's wrapper
-order. Clones share the cache; separate compositions do not. Dropping a blocked
-request cancels its pending reservation as far as later reservations permit,
-and lazy expiry owns no cleanup task.
+the port, and admits four requests at once and one every 500 milliseconds. An
+address is remembered until it has all its tokens again. A request that would have
+to wait for longer than a second is refused at once with
+`DhtRateLimitWaitError::Busy`, so an address never keeps more than two places of
+workers with waiting. The wait occurs before IPv4 validation and before the inner
+six-second request timeout begins, matching Go's wrapper order. Clones share the
+limiter; separate compositions do not. Dropping a blocked request gives its place
+back, unless somebody else has asked for a later one.
+
+A busy peer was not asked. It gets a second turn after the other peers of the
+torrent, and if it is busy then too, it counts as `peer_occurrences_busy`, and not
+as a failed request.
 
 The requester accepts only `SocketAddr::V4`; IPv6 is rejected before socket
 construction. `Reach::Public.connect` in `bitmagnet-dht` opens the connection.

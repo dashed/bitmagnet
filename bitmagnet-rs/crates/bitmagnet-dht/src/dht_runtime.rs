@@ -14,7 +14,7 @@ use crate::{
     DhtOutboundRateLimiter, DhtRateLimitWaitError, DhtResponder, DhtRuntimeHealthHandle,
     FindNodeResult, GetPeersResult, GetPeersScrapeResult, Id20, KTable, NotPublic, PingResult,
     Reach, ReceiveDispatchError, SampleInfoHashesResult, TokioIpv4UdpError, TokioIpv4UdpTransport,
-    TokioIpv4UdpWeakSendError, TokioIpv4UdpWeakSender, TransactionRegistry,
+    TokioIpv4UdpWeakSendError, TokioIpv4UdpWeakSender, TransactionRegistry, Unanswered,
 };
 
 const CLIENT_SUFFIX: &[u8; 8] = b"-BM0001-";
@@ -131,14 +131,20 @@ pub enum DhtRuntimeControlledQueryError {
     ),
 }
 
+impl Unanswered for DhtRuntimeControlledQueryError {
+    /// A query that is refused by the limiter was never sent.
+    fn is_about_the_node(&self) -> bool {
+        !matches!(self, Self::Admission(_))
+    }
+}
+
 /// A cloneable typed query client that does not own the runtime's UDP socket.
 ///
 /// Clones share the production transaction registry and outbound rate limiter.
 /// The weak sender upgrades the socket only for the duration of an admitted
 /// send, so retained client handles cannot keep the runtime's bound port open.
-/// Each convenience method waits for the limiter without a deadline. The
-/// corresponding `*_with_admission` method exposes only the admission wait's
-/// deadline and cancellation: once admission succeeds, that cancellation
+/// Nobody waits for the limiter for longer than it allows. The `*_with_admission` methods also take
+/// the caller's deadline and cancellation for this wait: once admission succeeds, that cancellation
 /// future is dropped and the configured response timeout starts only after the
 /// datagram send succeeds. Dropping or selecting away the whole method still
 /// cancels whichever admission reservation or query registration it then owns.
@@ -182,12 +188,19 @@ impl DhtRuntimeClient {
     /// tell this wait from the wait for the answer.
     ///
     /// Dropping the wait cancels its reservation.
-    pub async fn admit(&self, remote: SocketAddr) -> DhtAdmittedQuery {
-        self.outbound_rate_limiter.wait(remote).await;
-        DhtAdmittedQuery {
+    ///
+    /// # Errors
+    ///
+    /// Too many others wait for this address, so nobody will be asked.
+    pub async fn admit(
+        &self,
+        remote: SocketAddr,
+    ) -> Result<DhtAdmittedQuery, DhtRuntimeControlledQueryError> {
+        self.outbound_rate_limiter.wait(remote).await?;
+        Ok(DhtAdmittedQuery {
             client: self.clone(),
             remote,
-        }
+        })
     }
 
     /// Admit, send, and await one typed `ping` query.
@@ -253,7 +266,7 @@ impl DhtRuntimeClient {
         remote: SocketAddr,
         info_hash: Id20,
     ) -> Result<GetPeersResult, DhtRuntimeControlledQueryError> {
-        self.admit(remote).await.get_peers(info_hash).await
+        self.admit(remote).await?.get_peers(info_hash).await
     }
 
     /// Admit with caller controls, then immediately send and await `get_peers`.
@@ -282,7 +295,7 @@ impl DhtRuntimeClient {
         remote: SocketAddr,
         info_hash: Id20,
     ) -> Result<GetPeersScrapeResult, DhtRuntimeControlledQueryError> {
-        self.admit(remote).await.get_peers_scrape(info_hash).await
+        self.admit(remote).await?.get_peers_scrape(info_hash).await
     }
 
     /// Admit with caller controls, then immediately send and await BEP-33 scrape.
@@ -826,7 +839,7 @@ mod tests {
                 .find_node_with_admission(remote, id(1), Some(expired), pending())
                 .await,
             Err(DhtRuntimeControlledQueryError::Admission(
-                DhtRateLimitWaitError::WouldExceedDeadline
+                DhtRateLimitWaitError::Busy
             ))
         ));
         assert_eq!(closed_registry.pending_count(), 0);
@@ -862,7 +875,7 @@ mod tests {
     async fn blocked_controlled_admission_never_registers_and_cancellation_rolls_back() {
         let (client, registry, remote) = stopped_runtime_client().await;
         for _ in 0..4 {
-            client.outbound_rate_limiter.wait(remote).await;
+            client.outbound_rate_limiter.wait(remote).await.unwrap();
         }
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -935,7 +948,7 @@ mod tests {
         // The successful admission remains committed even though the query was
         // later dropped: only the other three burst tokens are still ready.
         for _ in 0..3 {
-            client.outbound_rate_limiter.wait(remote).await;
+            client.outbound_rate_limiter.wait(remote).await.unwrap();
         }
         let mut fifth = Box::pin(client.outbound_rate_limiter.wait(remote));
         let fifth_poll = poll_fn(|cx| Poll::Ready(fifth.as_mut().poll(cx))).await;
@@ -1686,7 +1699,7 @@ mod tests {
         match error {
             DhtRuntimeControlledQueryError::Admission(error) => match error {
                 DhtRateLimitWaitError::Cancelled => "admission_cancelled",
-                DhtRateLimitWaitError::WouldExceedDeadline => "admission_deadline",
+                DhtRateLimitWaitError::Busy => "admission_deadline",
             },
             DhtRuntimeControlledQueryError::Refused(_) => "refused",
             DhtRuntimeControlledQueryError::Query(error) => classify_client_error(error),

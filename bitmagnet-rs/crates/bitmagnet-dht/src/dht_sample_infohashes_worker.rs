@@ -13,7 +13,7 @@ use crate::{
     DhtCrawlerTarget, DhtDiscoveredNodeSampleInfoHashesReceiver, DhtDiscoveryOffer,
     DhtDiscoverySender, DhtInfoHashDeduper, DhtInfoHashTriageInput, DhtInfoHashTriageRequest,
     DhtRuntimeClient, Id20, KTable, KTableCommand, KTableNodeOption, RoutingNode,
-    SampleInfoHashesResult,
+    SampleInfoHashesResult, Unanswered,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -330,7 +330,7 @@ impl DhtSampleInfoHashesWorkerCore {
         T: Fn() -> Id20 + Clone + Send + Sync + 'static,
         Q: Fn(SocketAddr, Id20) -> QF + Clone + Send + Sync + 'static,
         QF: Future<Output = Result<SampleInfoHashesResult, E>> + Send + 'static,
-        E: Send + 'static,
+        E: Unanswered + Send + 'static,
         D: Fn(Id20) -> bool + Clone + Send + Sync + 'static,
         N: Fn() -> Instant + Clone + Send + Sync + 'static,
         FD: Fn() -> tokio::time::Instant + Clone + Send + Sync + 'static,
@@ -587,6 +587,7 @@ async fn finish_sample_work<T, Q, QF, E, D, N, FD, BT, BR>(
     T: Fn() -> Id20,
     Q: Fn(SocketAddr, Id20) -> QF,
     QF: Future<Output = Result<SampleInfoHashesResult, E>>,
+    E: Unanswered,
     D: Fn(Id20) -> bool,
     N: Fn() -> Instant,
     FD: Fn() -> tokio::time::Instant,
@@ -614,12 +615,14 @@ async fn finish_sample_work<T, Q, QF, E, D, N, FD, BT, BR>(
             increment_saturating(&stats.inner.queries_succeeded);
             result
         }
-        Err(_) => {
+        Err(error) => {
             increment_saturating(&stats.inner.queries_failed);
-            table.batch_command(&[KTableCommand::DropNode {
-                id: work.sample_id(),
-            }]);
-            increment_saturating(&stats.inner.drop_commands);
+            if error.is_about_the_node() {
+                table.batch_command(&[KTableCommand::DropNode {
+                    id: work.sample_id(),
+                }]);
+                increment_saturating(&stats.inner.drop_commands);
+            }
             increment_saturating(&stats.inner.tasks_completed);
             return;
         }
@@ -1177,6 +1180,39 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_node_that_was_not_asked_stays() {
+        let table = KTable::new(Id20::ZERO);
+        let advertised = node(4, 1004);
+        table.put_node(advertised);
+        let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
+        let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
+        let stats = DhtSampleInfoHashesWorkerStatsHandle::default();
+
+        finish_sample_work(
+            DhtDiscoveredNodeSampleInfoHashesWork::Discovered(advertised),
+            &table,
+            &triage,
+            &discovery,
+            &stats,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            || id(44),
+            |_, _| ready(Err::<SampleInfoHashesResult, _>("not asked")),
+            |_| false,
+            Instant::now,
+            tokio::time::Instant::now,
+            |_, _| {},
+            |_, _| {},
+        )
+        .await;
+
+        assert!(table.node_handle(advertised.id).is_some());
+        assert_eq!(stats.snapshot().queries_failed, 1);
+        assert_eq!(stats.snapshot().drop_commands, 0);
     }
 
     #[tokio::test]

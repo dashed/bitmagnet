@@ -65,7 +65,7 @@ pub use dht_bootstrap_ping_producer::{
 };
 pub use dht_client::{
     DhtClient, DhtClientError, FindNodeResult, GetPeersResult, GetPeersScrapeResult, PingResult,
-    SampleInfoHashesResult,
+    SampleInfoHashesResult, Unanswered,
 };
 pub use dht_concurrent_supervisor::{
     DhtConcurrentSupervisor, DhtConcurrentSupervisorExit, DhtInboundAdmissionPolicy,
