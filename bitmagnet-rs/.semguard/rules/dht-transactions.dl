@@ -1,0 +1,6 @@
+% Only the runtime makes a registry of transactions.
+%
+% An answer to a query is looked up in the registry that sent it. With two of them it would be lost.
+door("bitmagnet_dht::transaction::TransactionRegistry::new", "nobody").
+door("<bitmagnet_dht::transaction::TransactionRegistry as std::default::Default>::default", "crates/bitmagnet-dht/src/dht_runtime.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
