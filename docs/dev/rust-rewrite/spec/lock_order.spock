@@ -1,0 +1,353 @@
+// In which order transactions take locks, so that none waits for another one that waits for it (#239).
+//
+// Code: `Write` (bitmagnet-db), which takes the order from bitmagnet-lock-order. Lean proves that
+// there is no circle for any number of programs (bitmagnet-proofs/LockOrder). Here is what goes wrong
+// without each of the rules, and the driver compares the code and PostgreSQL with the model.
+//
+// A program is one process with one job. deletion_locks.spock has the deletions of Go and Rust, with
+// what each of them locks.
+
+type Program;
+
+const KEYS: Nat;
+
+type Key = 1..=KEYS;
+
+type Kind =
+    | Claim
+    | SourceNames
+    | Torrents
+    | Hints
+    | Sources
+    | Films
+    | Deletions
+    | Filter
+    | Jobs
+    | Settled
+
+type Lock = (Kind, Key);
+
+// Which kinds the programs here take. The others only have a place in the order.
+const KINDS: Set<Kind>;
+// A step waits for a later kind than all steps before it.
+const RISES: Bool;
+// A step can wait for the kind of the step before it again.
+const TWICE: Bool;
+// Of several keys, a step asks for the lowest first.
+const SORTED: Bool;
+// What was taken without waiting counts as held.
+const COUNTS: Bool;
+// The claim of a job is held on another connection than what the job writes, and counts there.
+const CLAIM_COUNTS: Bool;
+
+struct State {
+    // The driver says what it is in the code.
+    order: Seq<Kind>,
+    place: Map<Program, Option<Kind>>,
+    // What the step that runs will still ask for.
+    todo: Map<Program, Set<Lock>>,
+    has: Map<Program, Set<Lock>>,
+    // Who waits, and for what. Whoever began first is first.
+    line: Seq<(Program, Lock)>,
+}
+
+fn order() -> Seq<Kind> {
+    [Claim, SourceNames, Torrents, Hints, Sources, Films, Deletions, Filter, Jobs, Settled]
+}
+
+fn rank(kind: Kind) -> Nat {
+    match kind {
+        Claim => 1,
+        SourceNames => 2,
+        Torrents => 3,
+        Hints => 4,
+        Sources => 5,
+        Films => 6,
+        Deletions => 7,
+        Filter => 8,
+        Jobs => 9,
+        Settled => 10,
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            order: order(),
+            place: {p -> None for p: Program},
+            todo: {p -> {} for p: Program},
+            has: {p -> {} for p: Program},
+            line: [],
+        }
+    }
+
+    // ---- Who has what
+
+    // PostgreSQL gives a transaction again what it has. A claim is held by another one than the step
+    // that asks, so whoever asks for its own claim waits for itself.
+    fn is_free(self, p: Program, lock: Lock) -> Bool {
+        all q: Program {
+            lock in self.has[q] ==> p == q && lock.0 != Claim
+        }
+    }
+
+    fn waits_for(self, p: Program, lock: Lock) -> Bool {
+        exists i in 0..self.line.len() {
+            self.line[i] == (p, lock)
+        }
+    }
+
+    fn waits(self, p: Program) -> Bool {
+        exists i in 0..self.line.len() {
+            self.line[i].0 == p
+        }
+    }
+
+    // Neither a statement nor a wait is open.
+    fn is_between_steps(self, p: Program) -> Bool {
+        self.todo[p] == {}
+    }
+
+    fn has_begun(self, p: Program) -> Bool {
+        self.place[p] != None || self.has[p] != {}
+    }
+
+    fn may_go_to(self, p: Program, kind: Kind) -> Bool {
+        match self.place[p] {
+            None => true,
+            Some(place) => !RISES || rank(place) < rank(kind) || TWICE && place == kind,
+        }
+    }
+
+    // ---- What a program does
+
+    // It takes the job, on a connection of its own, and only if nobody else has it.
+    action claim(self, p: Program, key: Key) -> State {
+        require Claim in KINDS && !self.has_begun(p) && self.is_free(p, (Claim, key));
+        Self {
+            ..self,
+            place: self.place.update(p, if CLAIM_COUNTS { Some(Claim) } else { None }),
+            has: self.has.update(p, {(Claim, key)}),
+        }
+    }
+
+    // A step begins, which will wait for these locks if it has to.
+    action step(self, p: Program, kind: Kind, keys: Set<Key>) -> State {
+        require kind in KINDS && keys != {} && self.is_between_steps(p) && self.may_go_to(p, kind);
+        Self {
+            ..self,
+            place: self.place.update(p, Some(kind)),
+            todo: self.todo.update(p, {(kind, key) for key in keys}),
+        }
+    }
+
+    // The next lock of the step. It gets it, or waits.
+    action ask(self, p: Program, key: Key) -> State {
+        require let Some(kind) = self.place[p];
+        require (kind, key) in self.todo[p] && !self.waits(p);
+        require !SORTED
+        || all other: Key {
+            (kind, other) in self.todo[p] ==> key <= other
+        };
+        if self.is_free(p, (kind, key)) {
+            self.gets(p, (kind, key))
+        } else {
+            Self {
+                ..self,
+                line: self.line.push((p, (kind, key))),
+            }
+        }
+    }
+
+    // A whole step that takes what is free of these locks, and leaves out the others.
+    action take(self, p: Program, kind: Kind, keys: Set<Key>) -> State {
+        require kind in KINDS && kind != Claim && keys != {};
+        require self.is_between_steps(p) && self.may_go_to(p, kind);
+        let free = {(kind, key) for key in keys if self.is_free(p, (kind, key))};
+        Self {
+            ..self,
+            place: if COUNTS { self.place.update(p, Some(kind)) } else { self.place },
+            has: self.has.update(p, self.has[p] | free),
+        }
+    }
+
+    // It commits, or rolls back. Whoever waited longest for a lock of it goes on.
+    action end(self, p: Program) -> State {
+        require self.has_begun(p) && self.is_between_steps(p);
+        let ended = Self {
+            ..self,
+            place: self.place.update(p, None),
+            has: self.has.update(p, {}),
+            line: [],
+        };
+        ended.lets_in(self.line)
+    }
+
+    fn gets(self, p: Program, lock: Lock) -> State {
+        Self {
+            ..self,
+            todo: self.todo.update(p, self.todo[p] - {lock}),
+            has: self.has.update(p, self.has[p] | {lock}),
+        }
+    }
+
+    fn lets_in(self, line: Seq<(Program, Lock)>) -> State {
+        if line == [] {
+            self
+        } else {
+            let (p, lock) = line.head();
+            let after = if self.is_free(p, lock) {
+                self.gets(p, lock)
+            } else {
+                Self {
+                    ..self,
+                    line: self.line.push((p, lock)),
+                }
+            };
+            after.lets_in(line.tail())
+        }
+    }
+
+    action next(self) -> State {
+        any p: Program {
+            any key: Key { self.claim(p, key), self.ask(p, key), },
+            any kind in KINDS {
+                any keys in (1..=KEYS).subsets() {
+                    self.step(p, kind, keys),
+                    self.take(p, kind, keys),
+                }
+            },
+            self.end(p),
+        }
+    }
+
+    // ---- What must be true
+
+    fn one_has_each_lock(self) -> Bool {
+        all p: Program,
+        q: Program {
+            p == q || self.has[p] & self.has[q] == {}
+        }
+    }
+
+    // `p` waits for a lock that `q` has, or for which `q` has waited longer. `q` can be `p` itself.
+    fn is_waited_for_by(self, q: Program, p: Program) -> Bool {
+        exists lock: Lock {
+            self.waits_for(p, lock) && (lock in self.has[q] || self.is_ahead(q, p, lock))
+        }
+    }
+
+    fn is_ahead(self, q: Program, p: Program, lock: Lock) -> Bool {
+        exists i in 0..self.line.len() {
+            exists j in 0..i {
+                self.line[i] == (p, lock) && self.line[j] == (q, lock)
+            }
+        }
+    }
+
+    fn and_those_they_wait_for(self, some: Set<Program>) -> Set<Program> {
+        some | {
+            q for q: Program if exists p in some {
+                self.is_waited_for_by(q, p)
+            }
+        }
+    }
+
+    // Enough for three programs.
+    fn nobody_waits_in_a_circle(self) -> Bool {
+        all p: Program {
+            let first = {q for q: Program if self.is_waited_for_by(q, p)};
+            !(p in self.and_those_they_wait_for(self.and_those_they_wait_for(first)))
+        }
+    }
+
+    fn the_ranks_are_the_order(self) -> Bool {
+        all i in 0..order().len() {
+            rank(order()[i]) == i + 1
+        }
+    }
+
+    fn is_at_rest(self) -> Bool {
+        all p: Program {
+            !self.has_begun(p)
+        }
+    }
+}
+
+// ---- With all the rules
+
+model ordered {
+    type Program = {p, q, r};
+    const KEYS = 2;
+    const KINDS = {Torrents, Sources};
+    const RISES = true;
+    const TWICE = false;
+    const SORTED = true;
+    const COUNTS = true;
+    const CLAIM_COUNTS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::nobody_waits_in_a_circle,
+        State::one_has_each_lock,
+        State::the_ranks_are_the_order,
+    ];
+    symmetry = [Program];
+}
+
+// Two jobs that write the same film, and somebody who has the torrents of both.
+model ordered_three_kinds {
+    ..ordered;
+    const KEYS = 1;
+    const KINDS = {Torrents, Sources, Films};
+}
+
+model ordered_with_claims {
+    ..ordered;
+    const KINDS = {Claim, Torrents};
+}
+
+// ---- Without one of them
+
+// Two kinds, and one lock of each. The first takes a source and wants its torrent, and the second the
+// other way round.
+model bug_no_order_of_the_kinds {
+    ..ordered;
+    type Program = {p, q};
+    const KEYS = 1;
+    const RISES = false;
+    expect = invariant(State::nobody_waits_in_a_circle);
+}
+
+// Each go is sorted. Together they are not.
+model bug_one_kind_in_two_goes {
+    ..ordered;
+    type Program = {p, q};
+    const KINDS = {Torrents};
+    const TWICE = true;
+    expect = invariant(State::nobody_waits_in_a_circle);
+}
+
+model bug_the_keys_are_not_sorted {
+    ..bug_one_kind_in_two_goes;
+    const TWICE = false;
+    const SORTED = false;
+}
+
+// It takes a source without waiting, and then waits for a torrent. Whoever has that waits for the source.
+model bug_what_did_not_wait_is_forgotten {
+    ..ordered;
+    type Program = {p, q};
+    const KEYS = 1;
+    const COUNTS = false;
+    expect = invariant(State::nobody_waits_in_a_circle);
+}
+
+// It waits for the row that it holds itself, on its other connection. PostgreSQL sees no circle there.
+model bug_the_claim_is_forgotten {
+    ..ordered_with_claims;
+    type Program = {p, q};
+    const KEYS = 1;
+    const CLAIM_COUNTS = false;
+    expect = invariant(State::nobody_waits_in_a_circle);
+}

@@ -585,7 +585,7 @@ async fn a_torrent_that_someone_is_writing_is_not_deleted() {
             } else {
                 writer.rollback().await.expect("take the change back");
             }
-            let changed = held.commit().await.expect("delete the torrents");
+            let changed = held.commit().await.expect("delete the torrents").changed;
 
             // Only the seeders are no part of what the job read.
             let is_spared = change.name != "a source's seeders";
@@ -658,7 +658,8 @@ async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() 
     }
 
     let held = begin().await.expect("lock the torrent");
-    assert_eq!(held.commit().await.expect("delete the torrent"), []);
+    let written = held.commit().await.expect("delete the torrent");
+    assert_eq!(written.deleted, Vec::from_iter(doomed.into_keys()));
     assert_eq!(left(HASH_DOOMED).await, DELETED);
     probe.close().await;
     drop_probe_role(&pool).await;

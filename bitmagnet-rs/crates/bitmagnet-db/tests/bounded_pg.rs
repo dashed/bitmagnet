@@ -109,6 +109,37 @@ async fn a_commit_gives_out_what_it_has_written() {
     table.drop().await;
 }
 
+/// Another crate's statements are part of the transaction, and an error of theirs ends it.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn work_is_there_as_a_whole_or_not_at_all() {
+    let table = Table::new("bounded_work").await;
+    for fails in [true, false] {
+        let insert = table.sql("INSERT INTO NAME VALUES (1)");
+        let worked = table
+            .begin(SOON)
+            .await
+            .work::<&str, BoundedError>(move |mut transaction| {
+                Box::pin(async move {
+                    sqlx::query(insert).execute(&mut *transaction).await?;
+                    if fails {
+                        return Err(BoundedError::TimedOut);
+                    }
+                    Ok("done")
+                })
+            })
+            .await;
+        assert!(table.numbers().await.is_empty(), "there is no commit yet");
+        match worked {
+            Ok(transaction) => assert_eq!(transaction.commit().await.expect("commit"), "done"),
+            // The pool has room for the next one, or this test would end here.
+            Err(error) => assert!(fails, "{error}"),
+        }
+    }
+    assert_eq!(table.numbers().await, [1]);
+    table.drop().await;
+}
+
 /// `Reader` would return the two rows here.
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]

@@ -444,6 +444,15 @@ model deletion_locks::bug_rows_in_any_order                               deadlo
 model deletion_locks::bug_the_filter_before_a_torrent                     deadlock
 model deletion_locks::bug_the_filter_before_a_torrent_beside_go           deadlock
 
+model lock_order::ordered                             ok
+model lock_order::ordered_three_kinds                 ok
+model lock_order::ordered_with_claims                 ok
+model lock_order::bug_no_order_of_the_kinds           invariant State::nobody_waits_in_a_circle
+model lock_order::bug_one_kind_in_two_goes            invariant State::nobody_waits_in_a_circle
+model lock_order::bug_the_keys_are_not_sorted         invariant State::nobody_waits_in_a_circle
+model lock_order::bug_what_did_not_wait_is_forgotten  invariant State::nobody_waits_in_a_circle
+model lock_order::bug_the_claim_is_forgotten          invariant State::nobody_waits_in_a_circle
+
 model stable_filter::stable_filter                                        ok
 model stable_filter::known_limit_a_hash_that_was_added_is_forgotten       invariant State::a_hash_that_was_added_is_found
 model stable_filter::bug_a_writer_undoes_another                          invariant State::everyones_additions_are_there

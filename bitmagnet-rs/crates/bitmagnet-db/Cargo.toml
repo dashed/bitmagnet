@@ -9,6 +9,7 @@ description = "SQLx-based PostgreSQL access layer for bitmagnet, mirroring inter
 
 [dependencies]
 bitmagnet-common = { path = "../bitmagnet-common" }
+bitmagnet-lock-order = { path = "../bitmagnet-lock-order" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 sqlx.workspace = true
 thiserror.workspace = true

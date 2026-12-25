@@ -44,6 +44,7 @@ members = [
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
+    "crates/bitmagnet-lock-order",
     "crates/bitmagnet-dht-crawler",
     "crates/bitmagnet-dht-crawler-app",
     "crates/bitmagnet-dht-observe",
