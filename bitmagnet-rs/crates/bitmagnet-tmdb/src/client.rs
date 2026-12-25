@@ -388,20 +388,6 @@ impl<T: Transport> TmdbClient<T> {
         )
     }
 
-    /// Go `client.ValidateAPIKey` — `GET /authentication`.
-    ///
-    /// Calling this on a fresh client issues **two** requests, exactly as Go
-    /// does: the lazy initialiser validates on the way through, and then this
-    /// call is made.
-    ///
-    /// # Errors
-    ///
-    /// [`TmdbError::Unauthorized`] for a rejected key, or any other failure.
-    pub async fn validate_api_key(&self) -> Result<(), TmdbError> {
-        self.ensure_initialised().await?;
-        self.logged(&requests::validate_api_key()).await.map(|_| ())
-    }
-
     /// Issues `spec` and decodes the response.
     ///
     /// The four failure classes stay apart here — see [`TmdbError`]. Callers
