@@ -231,10 +231,7 @@ pub async fn work<Q: QueueWork>(
     cleanup: Option<&Cleanup>,
     stop: impl Future<Output = ()>,
 ) -> Stopped<Q::FlushError> {
-    let stop = async {
-        stop.await;
-        tokio::time::sleep(pace.stop_grace)
-    };
+    let stop = stop.map(|()| tokio::time::sleep(pace.stop_grace));
     work_until(pool, queue, pace, counts, cleanup, stop).await
 }
 

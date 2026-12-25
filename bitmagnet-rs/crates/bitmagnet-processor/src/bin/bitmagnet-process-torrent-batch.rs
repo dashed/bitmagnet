@@ -8,6 +8,7 @@ use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
 use bitmagnet_queue::worker::{work_until, Pace, QueueWork, Stopped, WorkerCounts};
 use bitmagnet_queue::{Claim, Cleanup, DequeuedJob, JobVerdict, QueueStore, PROCESS_TORRENT_BATCH};
 use clap::Parser;
+use futures::FutureExt as _;
 use sqlx::postgres::PgPoolOptions;
 
 #[derive(Debug, Parser)]
@@ -144,10 +145,7 @@ async fn start_worker(args: &Args, start: &mut Start) -> Result<Work<()>> {
     Ok(Work::new(
         (),
         |stop| async move {
-            let asked = async {
-                stop.asked().await;
-                stop.time_is_up()
-            };
+            let asked = stop.asked().map(|()| stop.time_is_up());
             let batch = Batch { store };
             work_until(&pool, &batch, &pace, &counts, cleanup.as_ref(), asked).await
         },

@@ -324,7 +324,7 @@ impl Termination for Ended {
 /// fn main() -> anyhow::Result<Ended> {
 ///     let program = Program {
 ///         name: "example",
-///         http: "127.0.0.1:3333".parse()?,
+///         http: std::net::SocketAddr::from(([127, 0, 0, 1], 3333)),
 ///         start_within: std::time::Duration::from_secs(20),
 ///         stop: StopLimit::Whole(std::time::Duration::from_secs(20)),
 ///     };
