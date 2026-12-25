@@ -63,6 +63,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | none | L5 | P1 |
 | Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | none | L3 | P1 |
+| Importer | [Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none](#import-saves) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
 
 ## DHT messages
@@ -310,7 +311,7 @@ A batch of torrents is saved together with jobs that will read it, or not at all
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `INSERT INTO (public\.)?torrents\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `\bOutcomeUnknown\b|::outcome_unknown\(` only in `bitmagnet-dht-crawler/src/batch_write.rs`, `bitmagnet-dht-crawler/src/pg_save.rs`; `\bSaved\(\(\)\)` only in `bitmagnet-dht-crawler/src/batch_write.rs`
+- **Choke points:** `INSERT INTO (public\.)?torrents\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-importer/src/rows.rs`; `\bOutcomeUnknown\b|::outcome_unknown\(` only in `bitmagnet-dht-crawler/src/batch_write.rs`, `bitmagnet-dht-crawler/src/pg_save.rs`; `\bSaved\(\(\)\)` only in `bitmagnet-dht-crawler/src/batch_write.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_save.spock`
@@ -420,7 +421,7 @@ Every program that changes a torrent calls `ensure_process_torrent_jobs` in the 
 
 - **Owner:** `migrations/00043_ensure_process_torrent_jobs_due_now.sql`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-queue/src/producer_pg.rs`; `(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b` only in `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`
+- **Choke points:** `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-queue/src/producer_pg.rs`; `(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-importer/src/rows.rs`; `(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b` only in `bitmagnet-importer/src/rows.rs`, `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`
 - **Ways around it:** Go's blob migration and its `extfix` write `files_data` without a job, and both can change what the classifier sees: the one gives a torrent the list of files that stood only in `torrent_files`, the other fills in missing extensions. The switch to Rust ends both. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself.
 - **Now:** none. Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so does Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)). Only the Rust programs are searched for new writers. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them.
 - **Evidence:** none that gives a level
@@ -860,6 +861,24 @@ A line of an import becomes the torrent that Go makes of it, or is refused with 
 - **Way to L3:** Ephyra, against the running Go code.
 - **Done when:** A reader that refuses everything is refused, and so is one that takes every hint.
 - **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
+
+### import-saves
+
+Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-importer/src/import.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/save.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/rows.rs`, `bitmagnet-rs/crates/bitmagnet-import-lines/src/books.rs`
+- **Programs:** `bitmagnet-importer`
+- **Ways around it:** none known
+- **Now:** none. Spock has the model and the driver for two importers at once. What is unknown is not saved again, because somebody else may have changed the torrent since.
+- **Specification:** `docs/dev/rust-rewrite/spec/import_saves.spock`
+- **Evidence:** none that gives a level
+- **Controls:** none yet
+- **Bounds:** Two importers, two torrents and groups of two lines in the model. A file of 1,250 lines is a test.
+- **Missing:** A run in CI. The proof of the books. An answer of the database to what became of a commit, so that fewer lines stay unknown.
+- **Architecture:** None: `import` is the only way to save an item.
+- **Way to L3:** Spock drives the real importer on PostgreSQL. Aeneas on the books.
+- **Done when:** An importer that refuses everything is refused, and so is one that takes a missing reply for success.
+- **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40), every-change-asks
 
 ## Web app
 

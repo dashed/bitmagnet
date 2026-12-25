@@ -420,7 +420,7 @@ priority = "P0"
 target = 3
 needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issues/39)"]
 [guarantee.only_in]
-'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
+'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-importer/src/rows.rs"]
 # One place decides which answers are unknown, and one what a stage does then. A scrape needs a `Saved`.
 '\bOutcomeUnknown\b|::outcome_unknown\(' = ["bitmagnet-dht-crawler/src/batch_write.rs", "bitmagnet-dht-crawler/src/pg_save.rs"]
 '\bSaved\(\(\)\)' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
@@ -546,9 +546,9 @@ target = 4
 needs = ["queue-covers-change"]
 [guarantee.only_in]
 'INSERT INTO (public\.)?queue_jobs' = ["bitmagnet-queue/src/producer_pg.rs"]
-'(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
-# The seeders and leechers, which ask for no job on purpose.
-'(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b' = ["bitmagnet-dht-crawler/src/pg_source_batch_writer.rs", "bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
+'(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-importer/src/rows.rs"]
+# The seeders and leechers ask for no job on purpose. The importer writes a source and its date.
+'(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b' = ["bitmagnet-importer/src/rows.rs", "bitmagnet-dht-crawler/src/pg_source_batch_writer.rs", "bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
 
 [[guarantee]]
 id = "worker-keeps-torrents"
@@ -1038,6 +1038,23 @@ needs = ["[#40](https://github.com/dashed/bitmagnet/issues/40)"]
 '\bitem: Item \{' = ["bitmagnet-importer/src/record.rs"]
 
 # ---- Web app ----
+
+[[guarantee]]
+id = "import-saves"
+part = "Importer"
+promise = "Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none"
+owner = ["bitmagnet-rs/crates/bitmagnet-importer/src/import.rs", "bitmagnet-rs/crates/bitmagnet-importer/src/save.rs", "bitmagnet-rs/crates/bitmagnet-importer/src/rows.rs", "bitmagnet-rs/crates/bitmagnet-import-lines/src/books.rs"]
+spec = ["docs/dev/rust-rewrite/spec/import_saves.spock"]
+programs = ["bitmagnet-importer"]
+state = "Spock has the model and the driver for two importers at once. What is unknown is not saved again, because somebody else may have changed the torrent since."
+bounds = "Two importers, two torrents and groups of two lines in the model. A file of 1,250 lines is a test."
+missing = "A run in CI. The proof of the books. An answer of the database to what became of a commit, so that fewer lines stay unknown."
+change = "None: `import` is the only way to save an item."
+technique = "Spock drives the real importer on PostgreSQL. Aeneas on the books."
+accept = "An importer that refuses everything is refused, and so is one that takes a missing reply for success."
+priority = "P1"
+target = 3
+needs = ["[#40](https://github.com/dashed/bitmagnet/issues/40)", "every-change-asks"]
 
 [[guarantee]]
 id = "webui-answers"

@@ -65,6 +65,7 @@ async fn everything(database: &Database) -> Vec<Value> {
 }
 
 #[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
 async fn each_field_gets_to_its_column() {
     let database = Database::copy("fields").await;
     let file = line(
@@ -182,6 +183,7 @@ async fn each_field_gets_to_its_column() {
 }
 
 #[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
 async fn the_same_file_again_changes_nothing_and_asks_for_nothing() {
     let database = Database::copy("again").await;
     let file = line(
@@ -203,6 +205,7 @@ async fn the_same_file_again_changes_nothing_and_asks_for_nothing() {
 
 /// What Go's importer has written counts as the same too: it writes no languages as an empty list.
 #[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
 async fn a_torrent_that_is_there_keeps_its_row_and_its_numbers() {
     let database = Database::copy("there").await;
     database
@@ -251,6 +254,7 @@ async fn a_torrent_that_is_there_keeps_its_row_and_its_numbers() {
 }
 
 #[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
 async fn a_large_file_loses_only_its_bad_lines() {
     let database = Database::copy("large").await;
     let mut file = String::new();
@@ -299,6 +303,7 @@ async fn a_large_file_loses_only_its_bad_lines() {
 }
 
 #[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
 async fn going_on_from_a_line_passes_over_those_before() {
     let database = Database::copy("from").await;
     let file: String = (1..=5).map(|torrent| line(torrent, &json!({}))).collect();
@@ -319,6 +324,7 @@ async fn going_on_from_a_line_passes_over_those_before() {
 }
 
 #[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
 async fn the_wrong_file_ends_soon_and_not_every_line_is_named() {
     let database = Database::copy("wrong").await;
     let few = || Settings {
@@ -352,6 +358,7 @@ async fn the_wrong_file_ends_soon_and_not_every_line_is_named() {
 }
 
 #[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
 async fn a_pause_saves_what_has_come() {
     let database = Database::copy("pause").await;
     let short = Settings {
