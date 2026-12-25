@@ -62,7 +62,7 @@ impl ContentType {
     /// The proto `bitmagnet.Classification.ContentType` discriminant. Unknown
     /// (an invalid `NullContentType`) is `0` and has no enum member here.
     #[must_use]
-    pub fn proto_i32(self) -> i32 {
+    pub(crate) fn proto_i32(self) -> i32 {
         use bitmagnet_proto::ContentType as P;
         let p = match self {
             ContentType::Movie => P::Movie,
@@ -174,7 +174,7 @@ impl Date {
 
     /// `Date.IsValid()` (`date.go:59`).
     #[must_use]
-    pub fn is_valid(self) -> bool {
+    pub(crate) fn is_valid(self) -> bool {
         self.year >= 1000
             && self.year <= 9999
             && self.month >= 1

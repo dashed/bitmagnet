@@ -312,7 +312,9 @@ func (h *serverHandler) handleJob(
 		h.claimed.Inc()
 
 		var jobErr error
-		if job.Deadline.Valid && job.Deadline.Time.Before(time.Now()) {
+
+		expired := job.Deadline.Valid && job.Deadline.Time.Before(time.Now())
+		if expired {
 			jobErr = ErrJobExceededDeadline
 
 			h.logger.Debugw("job deadline is in the past, skipping", "job_id", job.ID)
@@ -331,7 +333,8 @@ func (h *serverHandler) handleJob(
 			errorText := queue.WithoutURLQueries(jobErr.Error())
 			h.logger.Errorw("job failed", "error", errorText)
 
-			if job.Retries < job.MaxRetries {
+			// A deadline doesn't move, so an expired job would be too late on every later try as well.
+			if !expired && job.Retries < job.MaxRetries {
 				job.Status = model.QueueJobStatusRetry
 				job.RunAfter = queue.CalculateBackoff(job.Retries)
 			} else {
