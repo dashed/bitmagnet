@@ -6,8 +6,17 @@
 // A running job may have read the torrents before this save. So what to do about an active row is a
 // decision, and ON_ACTIVE is the one that is checked.
 //
-// After an error that may pass, such as a broken connection or a deadlock, the crawler saves the batch
-// again. If it got no reply to a COMMIT, the batch may be saved already, and no later error changes that.
+// If a try to save a batch fails, the question is what that says about the batch:
+//
+// - The database is busy or out of reach. Nothing. The crawler tries the same batch again, for as long
+//   as it takes.
+// - A value is refused, or the batch takes too long. One torrent may be to blame, so the crawler divides
+//   the batch and saves the parts, down to one torrent.
+// - Anything else, such as a broken connection. The same batch again, and after three times it is divided.
+//
+// Before it gives up a torrent that is not refused, it asks the database to save something else. If that
+// fails, the database is to blame. If a COMMIT got no reply, the batch may be saved already. No later
+// error changes that, and it is not divided.
 //
 // `spock test` picks the steps, and the real worker and writer take them on PostgreSQL
 // (drive-crawler-save.sh, bitmagnet-dht-crawler/tests/save_pg/drive.rs).
@@ -47,16 +56,42 @@ const SPLITS: Bool;
 const LAST_LOOK: Bool;
 // A crawler that rejects every batch.
 const REJECTS_ALL: Bool;
-// How often a crawler tries to save a batch.
+// How often a crawler tries to save the same torrents before they are to blame.
 const ATTEMPTS: Nat;
+// Whether it divides a batch before it gives it up.
+const DIVIDES: Bool;
+
+// When it asks the database to save something else.
+type Asks =
+    | AfterTheTry
+    | BeforeTheTry
+    | Never
+
+const ASKS: Asks;
+
+// Why a try fails.
+type Cause =
+// Somebody keeps a lock, there is a deadlock, or no connection.
+    | IsBusy
+    // PostgreSQL refuses a value.
+    | IsRefused
+    | TakesTooLong
+    // The connection breaks, or the disk fails.
+    | Breaks
+
+const CAUSES: Set<Cause>;
+// The one that comes first in a batch. When a batch of two is divided, it is tried first.
+const FIRST: Torrent;
 // Whether it says what became of the last attempt only.
 const FORGETS: Bool;
 
-// What the crawler counts for its last batch.
+// What the crawler counts for a torrent of its last batch.
 type Answer =
     | Nothing
     | Saved
     | Rejected
+    // It took too long, although it was alone.
+    | GivenUp
     | Unknown
 
 // What it counts if it got no reply to a COMMIT, and has given up.
@@ -70,7 +105,7 @@ type JobState =
     // It has read these versions.
     | Running { read: Map<Torrent, Nat> }
 
-// The attempts that have failed to save a batch.
+// The tries that have failed to save the same torrents, without those that say nothing about them.
 struct Failed {
     times: Nat,
     // One of them sent its COMMIT.
@@ -85,7 +120,7 @@ type Phase =
     | Waits { batch: Set<Torrent>, failed: Failed }
     // Its statements have run, and it is about to commit. Its jobs are new, or jobs that wait.
     | Commits { batch: Set<Torrent>, failed: Failed, adds: Set<Job>, holds: Set<Job> }
-    // It is about to try again.
+    // It is about to try again, or to try the other half.
     | Rests { batch: Set<Torrent>, failed: Failed }
     // Only with IsEnoughAfterTheCommit: the torrents are saved, and their jobs are not there yet.
     | Owes { batch: Set<Torrent> }
@@ -98,15 +133,23 @@ struct State {
     // The active jobs.
     jobs: Map<Job, JobState>,
     crawler: Map<Crawler, Phase>,
-    answer: Map<Crawler, Answer>,
-    // Whether that batch is in the database, which the crawler may not know.
-    is_saved: Map<Crawler, Bool>,
+    // The other half of its batch. There are two torrents, so no batch has more than two parts.
+    later: Map<Crawler, Set<Torrent>>,
+    answer: Map<Crawler, Map<Torrent, Answer>>,
+    // Those of its last batch that it has got into the database, which it may not know.
+    saved: Map<Crawler, Set<Torrent>>,
+    // Whether the database can save nothing at the moment.
+    is_stuck: Bool,
     saves: 0..=SAVES,
     requests: 0..=REQUESTS,
     faults: 0..=FAULTS,
     failures: 0..=FAILURES,
-    // Only a rule reads this. A batch was lost although nothing had gone wrong, or only once.
-    #let_down: Bool,
+    // Only rules read these. A torrent was lost although nothing had gone wrong with it, or only once.
+    #lost_for_nothing: Bool,
+    // It was lost with another one, so either may be to blame.
+    #lost_with_another: Bool,
+    // It was not refused, and the database could save nothing else either.
+    #lost_while_stuck: Bool,
 }
 
 impl State {
@@ -116,13 +159,17 @@ impl State {
             read: {t -> 0 for t: Torrent},
             jobs: {},
             crawler: {c -> Idle for c: Crawler},
-            answer: {c -> Nothing for c: Crawler},
-            is_saved: {c -> false for c: Crawler},
+            later: {c -> {} for c: Crawler},
+            answer: {c -> {t -> Nothing for t: Torrent} for c: Crawler},
+            saved: {c -> {} for c: Crawler},
+            is_stuck: false,
             saves: 0,
             requests: 0,
             faults: 0,
             failures: 0,
-            #let_down: false,
+            #lost_for_nothing: false,
+            #lost_with_another: false,
+            #lost_while_stuck: false,
         }
     }
 
@@ -159,31 +206,105 @@ impl State {
         }
     }
 
-    fn answers(self, c: Crawler, answer: Answer) -> State {
+    // Its part ends with this answer, and the other half is next.
+    fn answers(self, c: Crawler, batch: Set<Torrent>, answer: Answer) -> State {
+        let later = self.later[c];
+        let next = if later == {} { Idle } else { Rests { batch: later, failed: NONE } };
         Self {
-            ..self.becomes(c, Idle),
-            answer: self.answer.update(c, answer),
+            ..self.becomes(c, next),
+            later: self.later.update(c, {}),
+            answer:
+                self.answer.update(
+                    c,
+                    {t -> if t in batch { answer } else { self.answer[c][t] } for t: Torrent}
+                ),
         }
     }
 
-    // One more attempt has failed. `passes`: the error may not come back.
-    fn fails(self, c: Crawler, batch: Set<Torrent>, failed: Failed, passes: Bool) -> State {
-        let failed = Failed {
-            ..failed,
-            times: failed.times + 1,
-        };
-        if passes && failed.times < ATTEMPTS {
-            self.becomes(c, Rests { batch, failed })
-        } else {
-            let s = self.answers(c, if failed.unheard { SILENCE_IS } else { Rejected });
-            if passes && failed.times == 1 {
-                Self {
-                    ..s,
-                    #let_down: true,
-                }
-            } else {
-                s
+    fn loses(self, c: Crawler, batch: Set<Torrent>, answer: Answer, is_refused: Bool) -> State {
+        let s = self.answers(c, batch, answer);
+        let s = if batch.len() > 1 && answer != Unknown {
+            Self {
+                ..s,
+                #lost_with_another: true,
             }
+        } else {
+            s
+        };
+        if self.is_stuck && !is_refused {
+            Self {
+                ..s,
+                #lost_while_stuck: true,
+            }
+        } else {
+            s
+        }
+    }
+
+    fn for_nothing(self, is_so: Bool) -> State {
+        if is_so {
+            Self {
+                ..self,
+                #lost_for_nothing: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    fn divides(self, c: Crawler, batch: Set<Torrent>) -> State {
+        let half = if FIRST in batch { {FIRST} } else { batch };
+        let s = self.becomes(c, Rests { batch: half, failed: NONE });
+        Self {
+            ..s,
+            later: self.later.update(c, batch - half),
+        }
+    }
+
+    // One more try has failed. `worked`: the database could save something before it.
+    fn fails(
+        self,
+        c: Crawler,
+        batch: Set<Torrent>,
+        failed: Failed,
+        cause: Cause,
+        worked: Bool
+    ) -> State {
+        let may_divide = DIVIDES && batch.len() > 1;
+        let works = match ASKS {
+            AfterTheTry => !self.is_stuck,
+            BeforeTheTry => worked,
+            Never => true,
+        };
+        let same = self.becomes(c, Rests { batch, failed });
+        let times = failed.times + 1;
+        if cause == IsBusy {
+            same
+        } else if cause == IsRefused && !failed.unheard {
+            if may_divide { self.divides(c, batch) } else { self.loses(c, batch, Rejected, true) }
+        } else if cause == TakesTooLong && !failed.unheard && may_divide {
+            self.divides(c, batch)
+        } else if !works {
+            same
+        } else if cause == TakesTooLong && !failed.unheard {
+            self.loses(c, batch, GivenUp, false)
+        } else if times < ATTEMPTS {
+            self.becomes(
+                c,
+                Rests {
+                    batch,
+                    failed:
+                        Failed {
+                            ..failed,
+                            times,
+                        },
+                }
+            )
+        } else if !failed.unheard && may_divide {
+            self.divides(c, batch)
+        } else {
+            let answer = if failed.unheard { SILENCE_IS } else { Rejected };
+            self.loses(c, batch, answer, false).for_nothing(times == 1)
         }
     }
 
@@ -205,11 +326,10 @@ impl State {
     fn runs(self, c: Crawler, batch: Set<Torrent>, failed: Failed) -> State {
         let wanted = State::jobs_of(batch);
         let active = wanted & self.jobs.keys();
-        if REJECTS_ALL || (ON_ACTIVE == FailsTheBatch && active != {}) {
-            Self {
-                ..self.fails(c, batch, failed, false),
-                #let_down: true,
-            }
+        if self.is_stuck {
+            self.becomes(c, Rests { batch, failed })
+        } else if REJECTS_ALL || (ON_ACTIVE == FailsTheBatch && active != {}) {
+            self.fails(c, batch, failed, IsRefused, true).for_nothing(!DIVIDES || batch.len() == 1)
         } else if ON_ACTIVE == IsHeldOrFollowed {
             let jobs = {self.free_job(job.0) for job in wanted};
             let waiting = jobs & self.jobs.keys();
@@ -274,43 +394,71 @@ impl State {
         self.crawler[c] == Idle && self.saves < SAVES && batch != {}
     }
 
-    action save(self, c: Crawler, batch: Set<Torrent>) -> State {
-        require self.can_save(c, batch);
-        let s = Self {
+    // It has a new batch.
+    fn takes(self, c: Crawler) -> State {
+        Self {
             ..self,
             saves: self.saves + 1,
-            answer: self.answer.update(c, Nothing),
-            is_saved: self.is_saved.update(c, false),
+            answer: self.answer.update(c, {t -> Nothing for t: Torrent}),
+            saved: self.saved.update(c, {}),
+        }
+    }
+
+    // The try of a batch fails. The database may have been stuck before, or is from now on. While it is,
+    // no try succeeds, however many there are. So only the first one is a fault.
+    fn may_fail(self, c: Crawler, batch: Set<Torrent>, cause: Cause, sticks: Bool) -> Bool {
+        cause in CAUSES
+        && !self.is_open(c, batch)
+        && if self.is_stuck { !sticks } else { self.faults < FAULTS }
+        && (cause != IsRefused || !(sticks || self.is_stuck))
+    }
+
+    fn try_fails(
+        self,
+        c: Crawler,
+        batch: Set<Torrent>,
+        failed: Failed,
+        cause: Cause,
+        sticks: Bool
+    ) -> State {
+        let s = Self {
+            ..self,
+            is_stuck: self.is_stuck || sticks,
+            faults: if self.is_stuck { self.faults } else { self.faults + 1 },
         };
-        s.tries(c, batch, NONE)
+        s.fails(c, batch, failed, cause, !self.is_stuck)
+    }
+
+    action save(self, c: Crawler, batch: Set<Torrent>) -> State {
+        require self.can_save(c, batch) && !self.is_stuck;
+        self.takes(c).tries(c, batch, NONE)
     }
 
     action again(self, c: Crawler) -> State {
         require let Rests { batch, failed } = self.crawler[c];
+        require !self.is_stuck;
         self.tries(c, batch, failed)
     }
 
     // One of its statements fails, so it rolls back.
-    action save_fails(self, c: Crawler, batch: Set<Torrent>, passes: Bool) -> State {
-        require self.can_save(c, batch) && self.faults < FAULTS && !self.is_open(c, batch);
-        let s = Self {
-            ..self,
-            saves: self.saves + 1,
-            faults: self.faults + 1,
-            answer: self.answer.update(c, Nothing),
-            is_saved: self.is_saved.update(c, false),
-        };
-        s.fails(c, batch, NONE, passes)
+    action save_fails(self, c: Crawler, batch: Set<Torrent>, cause: Cause, sticks: Bool) -> State {
+        require self.can_save(c, batch) && self.may_fail(c, batch, cause, sticks);
+        self.takes(c).try_fails(c, batch, NONE, cause, sticks)
     }
 
-    action again_fails(self, c: Crawler, passes: Bool) -> State {
+    action again_fails(self, c: Crawler, cause: Cause, sticks: Bool) -> State {
         require let Rests { batch, failed } = self.crawler[c];
-        require self.faults < FAULTS && !self.is_open(c, batch);
-        let s = Self {
+        require self.may_fail(c, batch, cause, sticks);
+        self.try_fails(c, batch, failed, cause, sticks)
+    }
+
+    // Somebody makes room on the disk, or gives the crawler its rights.
+    action recovers(self) -> State {
+        require self.is_stuck;
+        Self {
             ..self,
-            faults: self.faults + 1,
-        };
-        s.fails(c, batch, failed, passes)
+            is_stuck: false,
+        }
     }
 
     fn may_commit(self, c: Crawler) -> Bool {
@@ -334,7 +482,7 @@ impl State {
                         } for t: Torrent
                     },
                 jobs: self.with_jobs(adds),
-                is_saved: self.is_saved.update(c, true),
+                saved: self.saved.update(c, self.saved[c] | batch),
             },
             _ => self,
         }
@@ -355,6 +503,7 @@ impl State {
                         ..failed,
                         unheard: !FORGETS,
                     },
+                    Breaks,
                     true
                 ).let_others_go_on()
             }
@@ -363,8 +512,8 @@ impl State {
     }
 
     action commit(self, c: Crawler) -> State {
-        require self.may_commit(c);
-        let s = self.committed(c).answers(c, Saved);
+        require self.may_commit(c) && !self.is_stuck;
+        let s = self.committed(c).answers(c, self.wrote(c), Saved);
         let s = if ON_ACTIVE == IsEnoughAfterTheCommit {
             s.becomes(c, Owes { batch: self.wrote(c) })
         } else {
@@ -398,7 +547,9 @@ impl State {
         require self.faults < FAULTS;
         require self.crawler[c] != Idle && !self.waits(c);
         let s = Self {
-            ..self.answers(c, Nothing),
+            ..self.becomes(c, Idle),
+            later: self.later.update(c, {}),
+            answer: self.answer.update(c, {t -> Nothing for t: Torrent}),
             faults: self.faults + 1,
         };
         s.let_others_go_on()
@@ -461,6 +612,7 @@ impl State {
     // What goes on by itself.
     action work(self) -> State {
         any {
+            self.recovers(),
             any c: Crawler { self.commit(c), self.again(c), },
             any job in self.jobs.keys() { self.claim(job), self.finish(job), },
         }
@@ -472,12 +624,14 @@ impl State {
             any c: Crawler {
                 any batch in {t for t: Torrent}.subsets() {
                     self.save(c, batch),
-                    any passes in {true, false} {
-                        self.save_fails(c, batch, passes)
+                    any cause in CAUSES,
+                    sticks in {true, false} {
+                        self.save_fails(c, batch, cause, sticks)
                     },
                 },
-                any passes in {true, false} {
-                    self.again_fails(c, passes)
+                any cause in CAUSES,
+                sticks in {true, false} {
+                    self.again_fails(c, cause, sticks)
                 },
                 self.commit_fails(c),
                 self.commit_goes_unheard(c),
@@ -528,23 +682,34 @@ impl State {
         }
     }
 
-    // A batch is lost only if one of its own statements fails for good, or if one attempt after the
+    // A torrent is lost only if PostgreSQL refuses it, if it takes too long, or if one try after the
     // other fails.
-    fn no_batch_is_lost_for_nothing(self) -> Bool {
-        !self.#let_down
+    fn no_torrent_is_lost_for_nothing(self) -> Bool {
+        !self.#lost_for_nothing
+    }
+
+    // The exception is a COMMIT without a reply: its torrents stay together.
+    fn no_torrent_is_lost_because_of_another(self) -> Bool {
+        !self.#lost_with_another
+    }
+
+    // A database that can save nothing costs no torrent. The crawler waits.
+    fn no_torrent_is_lost_while_nothing_can_be_saved(self) -> Bool {
+        !self.#lost_while_stuck
     }
 
     fn answers_are_true(self) -> Bool {
-        all c: Crawler {
-            match self.answer[c] {
-                Saved => self.is_saved[c],
-                Rejected => !self.is_saved[c],
+        all c: Crawler,
+        t: Torrent {
+            match self.answer[c][t] {
+                Saved => t in self.saved[c],
+                Rejected | GivenUp => !(t in self.saved[c]),
                 Nothing | Unknown => true,
             }
         }
     }
 
-    // A batch is saved whole, with a job, or nothing of it is.
+    // A try saves all its torrents, with a job, or none of them.
     fn all_or_nothing(self, next: State) -> Bool {
         let changed = {t for t: Torrent if self.version[t] != next.version[t]};
         changed == {}
@@ -557,6 +722,19 @@ impl State {
     // states for one and stops, but a test doesn't.
     fn is_only_for_tests(self) -> Bool {
         true
+    }
+
+    // However long the database can save nothing, a crawler ends its batch once that is over.
+    fn every_batch_ends() -> Temporal {
+        always(
+            eventually(
+                fn(s: State) {
+                    all c: Crawler {
+                        s.crawler[c] == Idle
+                    }
+                }
+            )
+        )
     }
 
     // Once the crawlers have saved all they get, everything is read.
@@ -585,20 +763,23 @@ model crawler_save {
     const LAST_LOOK = false;
     const REJECTS_ALL = false;
     const ATTEMPTS = 3;
+    const DIVIDES = true;
+    const ASKS = AfterTheTry;
+    const CAUSES = {IsBusy, IsRefused, TakesTooLong, Breaks};
+    const FIRST = a;
     const FORGETS = false;
     const SILENCE_IS = Unknown;
     init = State::init;
     next = State::next;
     invariants = [
         State::every_change_is_read,
-        State::no_batch_is_lost_for_nothing,
+        State::no_torrent_is_lost_for_nothing,
+        State::no_torrent_is_lost_because_of_another,
+        State::no_torrent_is_lost_while_nothing_can_be_saved,
         State::answers_are_true,
     ];
     step_properties = [State::all_or_nothing];
-    symmetry = [
-        Torrent,
-        Crawler,
-    ];
+    symmetry = [Crawler];
     deadlock = false;
 }
 
@@ -615,7 +796,10 @@ model everything_is_read_once_the_crawlers_stop {
     const SAVES = 2;
     invariants = [];
     step_properties = [];
-    properties = [State::everything_is_read_in_the_end];
+    properties = [
+        State::every_batch_ends,
+        State::everything_is_read_in_the_end,
+    ];
     fairness = [weakly_fair(fn(s: State) { s.work() })];
     symmetry = [];
 }
@@ -637,7 +821,9 @@ model a_job_for_each_torrent {
 model as_before {
     ..crawler_save;
     const ON_ACTIVE = FailsTheBatch;
-    expect = invariant(State::no_batch_is_lost_for_nothing);
+    const DIVIDES = false;
+    invariants = [State::no_torrent_is_lost_for_nothing];
+    expect = invariant(State::no_torrent_is_lost_for_nothing);
 }
 
 model as_before_keeps_the_other_rules {
@@ -690,7 +876,7 @@ model bug_a_job_after_the_commit_beside_go {
 model bug_saves_nothing {
     ..crawler_save;
     const REJECTS_ALL = true;
-    expect = invariant(State::no_batch_is_lost_for_nothing);
+    expect = invariant(State::no_torrent_is_lost_for_nothing);
 }
 
 model bug_takes_silence_for_success {
@@ -712,11 +898,32 @@ model bug_forgets_that_it_heard_nothing {
     expect = invariant(State::answers_are_true);
 }
 
-// A deadlock costs it the batch. Go did this, and Rust.
+// One torrent whose name PostgreSQL refuses costs all the others of its batch. Rust did this.
+model bug_does_not_divide {
+    ..crawler_save;
+    const DIVIDES = false;
+    expect = invariant(State::no_torrent_is_lost_because_of_another);
+}
+
+// It blames the torrent although PostgreSQL can save nothing. A restart of PostgreSQL cost Rust a batch.
+model bug_does_not_ask {
+    ..crawler_save;
+    const ASKS = Never;
+    expect = invariant(State::no_torrent_is_lost_while_nothing_can_be_saved);
+}
+
+// What worked before the try says nothing about why the try has failed.
+model bug_asks_before_the_try {
+    ..crawler_save;
+    const ASKS = BeforeTheTry;
+    expect = invariant(State::no_torrent_is_lost_while_nothing_can_be_saved);
+}
+
+// Whatever fails costs it the batch, such as a deadlock. Go did this, and Rust.
 model bug_gives_up_at_once {
     ..crawler_save;
     const ATTEMPTS = 1;
-    expect = invariant(State::no_batch_is_lost_for_nothing);
+    expect = invariant(State::no_torrent_is_lost_for_nothing);
 }
 
 // What the tests on the real crawler go through. They need every action at least once, and take steps at
@@ -734,9 +941,11 @@ model driven {
     view = State::is_only_for_tests;
 }
 
+// The real crawler would halve the 100 torrents that stand for one, so there is no reason to.
 model driven_with_several_jobs {
     ..driven;
     const SPLITS = true;
+    const CAUSES = {IsBusy};
 }
 
 // It breaks the one rule that `as_before` names, and only that one.
