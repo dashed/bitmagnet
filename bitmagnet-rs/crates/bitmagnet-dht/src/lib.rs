@@ -24,6 +24,7 @@ mod dht_runtime_health;
 mod dht_sample_infohashes_producer;
 mod dht_sample_infohashes_worker;
 mod dht_send;
+mod dht_stage_places;
 mod failed_receive;
 mod inbound;
 mod krpc;
@@ -139,6 +140,9 @@ pub use dht_sample_infohashes_worker::{
     DhtSampleInfoHashesWorkerStats, DhtSampleInfoHashesWorkerStatsHandle,
 };
 pub use dht_send::{send_dht_reply, DatagramSender, DhtSendError};
+pub use dht_stage_places::{
+    DhtStagePlaces, GetPeersStage, RequestMetaInfoStage, SampleInfoHashesStage,
+};
 pub use inbound::{
     InboundError, InboundLimitKind, InboundShapeKind, InboundSyntaxKind,
     MAX_INBOUND_DATAGRAM_BYTES, MAX_INBOUND_NESTING_DEPTH, MAX_INBOUND_VALUES,
