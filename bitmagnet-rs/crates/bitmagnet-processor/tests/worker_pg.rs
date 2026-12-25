@@ -7727,6 +7727,46 @@ impl Capture {
     }
 }
 
+/// The worker counts each job of a run with what it noted for that job, not for
+/// the one before. `run_once` always starts with new notes, so only a run of two
+/// jobs can show the difference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn each_job_of_a_run_is_counted_with_its_own_reason() {
+    let pool = connect().await;
+    reset(&pool).await;
+    seed_fixture_torrents(&pool).await;
+    // One job is refused for its hint, the other for its associations.
+    seed_sourced_hint(&pool, HASH_A).await;
+    sqlx::query("UPDATE torrents SET files_status = 'no_info' WHERE info_hash = decode($1, 'hex')")
+        .bind(HASH_B)
+        .execute(&pool)
+        .await
+        .expect("drop the file list");
+    for content_type in ["xxx", "comic"] {
+        seed_association(&pool, HASH_B, content_type, None, None).await;
+    }
+    let store = QueueStore::new(pool.clone());
+    for hash in [HASH_A, HASH_B] {
+        enqueue(&store, &supported_params(&[hash])).await;
+    }
+    let registry = prometheus::Registry::new();
+    let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
+    let worker = worker(
+        &pool,
+        ProcessTorrentWorkerConfig {
+            check_interval: Duration::from_secs(3_600),
+            ..fast_config()
+        },
+    )
+    .with_metrics(metrics.clone());
+
+    run_until_it_pauses(&worker).await;
+    let counted =
+        ["hint", "ambiguous"].map(|why| metrics.with_label_values(&["abstained", why]).get());
+    assert_eq!(counted, [1, 1]);
+}
+
 /// Under sole a latched 401 lasts for the process, and so does the
 /// exclusion of a job it abstains: past the cool-off, each stuck job is
 /// claimed exactly once. Each abstention chains straight to the next claim,
