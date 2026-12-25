@@ -10,6 +10,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
 | `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
 | `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
+| `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and a hash is blocked only for what blocks it in Go      | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
 | `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
 | `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
 | `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster                      | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
@@ -254,6 +255,35 @@ other.
 - **How many peers are asked for one hash** is decided in `request_meta_info.rs`, and nothing here is about it.
 - **Whether a peer that breaks a rule should be given up** is no question for a proof. The specification says that it
   is: after a piece that comes twice, for example.
+
+## Which metadata is saved
+
+A peer has sent the metadata of a torrent, and it has the hash that was asked for. The crate decides from eight facts
+about it whether the torrent is saved, and what becomes of the hash if it isn't. `Spec.lean` says when a torrent can be
+saved and when we want it. It doesn't mention the order in which the code asks, or the names of its reasons.
+
+`outcome` in `Promises.lean` is the check and then, if there is a reason against the torrent, what follows from it.
+
+| Promise                                                                                                               | Theorems                                       |
+| --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| 1. For any facts, nothing panics or overflows, and the hash ends as the specification says.                           | `every_metadata_ends_as_it_should`             |
+| 2. A torrent is saved if and only if it can be saved and we want it.                                                  | `saved_iff`                                    |
+| 3. A hash is blocked only because we don't want its torrent, whatever the reason is and wherever it comes from.       | `blocked_iff`                                  |
+| 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes. | `a_blocked_hash_breaks_one_of_the_three_rules` |
+| 5. Another peer is asked only if we have no metadata with this hash.                                                  | `asks_another_iff`                             |
+
+2 is there so that code that refuses everything would not pass. `Spec.lean` also shows that the specification itself
+gives each torrent exactly one end, and that some torrent of each version is saved.
+
+**Left out of the translation:** the derived `Debug`.
+
+**Bounds and assumptions:**
+
+- **That the facts are true of the metadata** is not proven here: its version, the length of the name, whether all names
+  are UTF-8 without a zero byte, the size of all files and their number.
+- **What the crawler does with the answer** is not in the crate: that it saves, asks the next peer or writes the block.
+  **It doesn't ask the crate yet.**
+- **That these are the right rules** is no question for a proof. The three that block a hash are those of the Go app.
 
 ## The routing tree
 
