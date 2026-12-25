@@ -163,7 +163,7 @@ self.ended
 ]
 caught_by = [
   { proof = "ends_after_spec", loses = ["every_history", "page_becomes_one_plan"] },
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at shouldQuery: true, and in Lean false" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.done: false, and in Lean true" },
 ]
 
 [[bugs]]
@@ -193,7 +193,7 @@ count < self.request.page_size
 ]
 caught_by = [
   { proof = "ends_after_spec", loses = ["page_becomes_one_plan"] },
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at shouldQuery: true, and in Lean false" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.done: false, and in Lean true" },
 ]
 
 [[bugs]]
