@@ -22,8 +22,6 @@ use super::peer;
 /// How many hashes a node names at once.
 const SAMPLES: usize = 20;
 const NODES: usize = 8;
-/// How long a crawler has to wait until it asks a node for hashes again, in seconds.
-const INTERVAL: i64 = 10;
 /// A crawler waits for four seconds.
 const LATE: Duration = Duration::from_secs(6);
 
@@ -346,7 +344,8 @@ impl Played {
             answer.push(("samples", Value::Bytes(names.collect())));
             let count = i64::try_from(there.len()).expect("a count");
             answer.push(("num", Value::Number(count)));
-            answer.push(("interval", Value::Number(INTERVAL)));
+            let interval = i64::try_from(self.world.interval.as_secs()).expect("a time");
+            answer.push(("interval", Value::Number(interval)));
         }
         if let Some(about) = about.filter(|about| is.names.contains(about)) {
             answer.push(("token", Value::bytes("token")));

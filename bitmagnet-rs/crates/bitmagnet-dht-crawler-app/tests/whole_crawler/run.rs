@@ -17,6 +17,7 @@ use super::{in_the_namespace, runtime};
 
 /// The longest wait of a crawler for a full batch is 60 seconds. After that, nothing more comes.
 const QUIET: Duration = Duration::from_secs(70);
+const BETWEEN_LOOKS: Duration = Duration::from_secs(3);
 /// It waits for three batches, one after the other: 20, 60 and 60 seconds.
 const PATIENCE: Duration = Duration::from_secs(300);
 
@@ -181,9 +182,9 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
     let began = Instant::now();
     let (mut saved, mut quiet_since) = (Vec::new(), Instant::now());
     loop {
-        let next = Instant::now() + Duration::from_secs(1);
+        let next = Instant::now() + BETWEEN_LOOKS;
         for (_, run) in &mut runs {
-            (run.crawler.running).runs_until("a second is over", || Instant::now() >= next);
+            (run.crawler.running).runs_until("it is time to look", || Instant::now() >= next);
         }
         let now: Vec<_> = (runs.iter())
             .map(|(_, run)| runtime.block_on(run.database.everything(&run.names)))

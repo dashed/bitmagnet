@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::str::FromStr as _;
 
-use bitmagnet_blocking::BlockingManager;
+use bitmagnet_blocking::delete_and_block;
 use bitmagnet_crawler_network::{At, World};
 use bitmagnet_model::{deserialize_files, InfoHash};
 use serde_json::{json, Value};
@@ -143,8 +143,7 @@ impl Database {
             .expect("its counts");
         }
         if !blocked.is_empty() {
-            let blocking = BlockingManager::new(pool.clone());
-            (blocking.block(&blocked, true).await).expect("block them");
+            (delete_and_block(&pool, &blocked).await).expect("block them");
         }
         pool.close().await;
     }

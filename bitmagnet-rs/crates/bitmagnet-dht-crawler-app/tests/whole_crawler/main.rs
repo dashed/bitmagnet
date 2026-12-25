@@ -11,6 +11,7 @@ mod client;
 mod commit_proxy;
 mod crawlers;
 mod database;
+mod door;
 mod enclosed;
 mod generated;
 mod network;
@@ -153,6 +154,7 @@ fn a_node_does_what_its_world_says() {
         let world = World {
             nodes,
             torrents: vec![torrent],
+            ..World::default()
         };
         let hash = world.torrents[0].info.hashes()[0];
         let places = on_loopback(16_882);
@@ -196,6 +198,7 @@ fn a_torrent_appears_at_its_time() {
         let world = World {
             nodes: vec![Node::good([1; 20], vec![HashOf::first(0)])],
             torrents: vec![torrent],
+            ..World::default()
         };
         let network = Network::start(world, on_loopback(16_883)).await.unwrap();
         let samples = async || {
@@ -231,6 +234,7 @@ fn a_peer_does_what_its_world_says() {
         let world = World {
             nodes: Vec::new(),
             torrents: vec![torrent],
+            ..World::default()
         };
         let places = on_loopback(16_884);
         let network = Network::start(world, places).await.unwrap();
