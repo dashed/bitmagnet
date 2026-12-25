@@ -26,12 +26,12 @@ name = "ImportLines"
 globs = ["ImportLines.+"]
 
 [[lean_lib]]
-name = "LockOrder"
-globs = ["LockOrder.+"]
-
-[[lean_lib]]
 name = "JobPlan"
 globs = ["JobPlan.+"]
+
+[[lean_lib]]
+name = "LockOrder"
+globs = ["LockOrder.+"]
 
 [[lean_lib]]
 name = "MetadataExchange"
