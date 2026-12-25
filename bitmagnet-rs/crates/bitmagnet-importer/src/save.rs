@@ -1,0 +1,105 @@
+//! Saves a group in one transaction.
+
+use std::time::Duration;
+
+use bitmagnet_db::place::{Hints, Jobs, SourceNames, Sources, Torrents};
+use bitmagnet_db::{BoundedError, Commit, Ended, SaveError, SaveInParts, Write};
+use sqlx::PgPool;
+use tokio::time::Instant;
+
+use crate::rows::{ask_for_a_job, Rows};
+use crate::Item;
+
+/// One try to save a group ends after this.
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// An item, and the line that it comes from.
+#[derive(Debug)]
+pub(crate) struct Numbered {
+    pub(crate) line: u64,
+    pub(crate) item: Item,
+}
+
+/// The numbers of their lines.
+pub(crate) fn numbers(items: &[Numbered]) -> Vec<u64> {
+    items.iter().map(|item| item.line).collect()
+}
+
+/// Saves a group for the import with the ID `import`, and tells `heard` how its items end.
+pub(crate) struct Group<'a, F> {
+    pool: &'a PgPool,
+    import: &'a str,
+    heard: F,
+    /// The lines in a transaction whose `COMMIT` has no answer yet.
+    committing: Vec<u64>,
+}
+
+impl<'a, F: FnMut(&[Numbered], &Ended)> Group<'a, F> {
+    pub(crate) fn new(pool: &'a PgPool, import: &'a str, heard: F) -> Self {
+        Self {
+            pool,
+            import,
+            heard,
+            committing: Vec::new(),
+        }
+    }
+
+    /// The lines that may be saved although they have not ended, if saving them was given up. They are
+    /// the first ones of those that have not ended.
+    pub(crate) fn may_be_saved(self) -> Vec<u64> {
+        self.committing
+    }
+}
+
+impl<F: FnMut(&[Numbered], &Ended) + Send> SaveInParts for Group<'_, F> {
+    type Item = Numbered;
+
+    /// Between a lost answer and the next try somebody else can save a newer hint, and this one would
+    /// replace it.
+    const TWICE_IS_THE_SAME: bool = false;
+
+    async fn save(&mut self, items: &[Numbered]) -> Result<(), SaveError> {
+        let rows = &Rows::of(items.iter().map(|numbered| &numbered.item));
+        let until = Instant::now() + LIMIT;
+        let write = Write::begin(self.pool, until)
+            .await
+            .map_err(|error| SaveError::Busy(error.into()))?
+            .step(SourceNames, async |tx, ()| {
+                rows.name_sources(tx).await.map_err(refused)
+            })
+            .await?
+            .step(Torrents, async |tx, ()| {
+                rows.hold_torrents(tx).await.map_err(refused)
+            })
+            .await?
+            .step(Hints, async |tx, mut changed| {
+                changed.extend(rows.save_hints(tx).await.map_err(refused)?);
+                Ok::<_, SaveError>(changed)
+            })
+            .await?
+            .step(Sources, async |tx, mut changed| {
+                changed.extend(rows.save_links(tx, self.import).await.map_err(refused)?);
+                Ok::<_, SaveError>(changed)
+            })
+            .await?
+            .step(Jobs, async |tx, changed| ask_for_a_job(changed, tx).await)
+            .await?;
+        self.committing = numbers(items);
+        let commit = write.commit().await;
+        self.committing.clear();
+        match commit {
+            Commit::Done(()) => Ok(()),
+            Commit::RolledBack(error) => Err(error.into()),
+            Commit::Unknown(error) => Err(SaveError::Unknown(error.into())),
+        }
+    }
+
+    fn ended(&mut self, items: Vec<Numbered>, end: Ended) {
+        (self.heard)(&items, &end);
+    }
+}
+
+/// What it means that a statement has failed.
+fn refused(error: sqlx::Error) -> SaveError {
+    BoundedError::from(error).into()
+}

@@ -1,0 +1,397 @@
+//! What single files leave behind.
+
+use std::time::Duration;
+
+use bitmagnet_importer::{import, Settings, Verdict};
+use futures::stream;
+use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
+
+use super::commit_proxy::Fate;
+use super::database::{Database, Saved, REFUSED};
+use super::importer::{Importer, Stop};
+
+fn settings() -> Settings {
+    Settings::new("test".to_owned())
+}
+
+/// Imports a file, and returns its answer.
+async fn load(database: &Database, settings: Settings, file: &str) -> (Verdict, Vec<String>) {
+    let mut said = Vec::new();
+    // Where a piece ends doesn't matter.
+    let pieces = stream::iter(file.as_bytes().chunks(7).map(Ok));
+    let say = |line| said.push(line);
+    let stop = std::future::pending();
+    let verdict = import(pieces, stop, settings, &database.pool, say).await;
+    (verdict, said)
+}
+
+fn complete(saved: u64) -> Verdict {
+    Verdict {
+        saved,
+        refused: 0,
+        unknown: 0,
+        goes_on_from: None,
+    }
+}
+
+/// A line with this torrent and these fields.
+fn line(torrent: u64, fields: &Value) -> String {
+    let mut line = json!({
+        "infoHash": format!("{torrent:040x}"),
+        "name": format!("torrent {torrent}"),
+        "size": torrent,
+        "source": "test",
+    });
+    let fields = fields.as_object().expect("fields").clone();
+    line.as_object_mut().expect("an object").extend(fields);
+    format!("{line}\n")
+}
+
+/// Everything that an import can write.
+async fn everything(database: &Database) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for table in [
+        "torrent_sources",
+        "torrents",
+        "torrent_hints",
+        "torrents_torrent_sources",
+        "queue_jobs",
+    ] {
+        let sql = format!("SELECT '{table}' AS in_table, * FROM {table} ORDER BY 2, 3");
+        rows.extend(database.rows(&sql).await);
+    }
+    rows
+}
+
+#[tokio::test]
+async fn each_field_gets_to_its_column() {
+    let database = Database::copy("fields").await;
+    let file = line(
+        1,
+        &json!({
+            "private": true,
+            "publishedAt": "2020-01-02T03:04:05.678+01:00",
+            "contentType": "movie",
+            "contentSource": "imdb",
+            "contentId": "tt0123456",
+            "title": "Some Film",
+            "releaseYear": 1999,
+            "episodes": { "1": { "2": {}, "10": {} }, "3": {} },
+            "videoResolution": "V1080p",
+            "videoSource": "BluRay",
+            "videoCodec": "x264",
+            "video3D": "V3D",
+            "videoModifier": "REMUX",
+            "releaseGroup": "GROUP",
+        }),
+    ) + &line(2, &json!({ "contentType": "music" }))
+        + &line(3, &json!({}));
+    let (verdict, said) = load(&database, settings(), &file).await;
+    assert_eq!((verdict, said), (complete(3), vec![]));
+
+    let rows = database.rows("SELECT key, name FROM torrent_sources").await;
+    assert_eq!(rows, [json!({ "key": "test", "name": "test" })]);
+    let rows = database
+        .rows(
+            "SELECT encode(info_hash, 'hex') AS info_hash, name, size, private, files_status, \
+             files_count FROM torrents ORDER BY info_hash",
+        )
+        .await;
+    let torrent = |torrent: u64, private: bool| {
+        json!({
+            "info_hash": format!("{torrent:040x}"),
+            "name": format!("torrent {torrent}"),
+            "size": torrent,
+            "private": private,
+            "files_status": "no_info",
+            "files_count": null,
+        })
+    };
+    assert_eq!(
+        rows,
+        [torrent(1, true), torrent(2, false), torrent(3, false)]
+    );
+    let rows = database
+        .rows(
+            "SELECT get_byte(info_hash, 19) AS torrent, content_type, content_source, content_id, \
+             title, release_year, languages, episodes, video_resolution, video_source, video_codec, \
+             video_3d, video_modifier, release_group FROM torrent_hints ORDER BY info_hash",
+        )
+        .await;
+    let whole = json!({
+        "torrent": 1,
+        "content_type": "movie",
+        "content_source": "imdb",
+        "content_id": "tt0123456",
+        "title": "Some Film",
+        "release_year": 1999,
+        "languages": [],
+        "episodes": { "1": { "2": {}, "10": {} }, "3": {} },
+        "video_resolution": "V1080p",
+        "video_source": "BluRay",
+        "video_codec": "x264",
+        "video_3d": "V3D",
+        "video_modifier": "REMUX",
+        "release_group": "GROUP",
+    });
+    let mut bare = whole.clone();
+    for value in bare.as_object_mut().expect("a row").values_mut() {
+        *value = Value::Null;
+    }
+    (bare["torrent"], bare["content_type"], bare["languages"]) =
+        (json!(2), json!("music"), json!([]));
+    assert_eq!(rows, [whole, bare]);
+    let rows = database
+        .rows(
+            "SELECT get_byte(info_hash, 19) AS torrent, source, import_id, seeders, leechers, \
+             published_at AT TIME ZONE 'UTC' AS published, seen_count \
+             FROM torrents_torrent_sources ORDER BY info_hash",
+        )
+        .await;
+    let link = |torrent: u64, published: Value| {
+        json!({
+            "torrent": torrent,
+            "source": "test",
+            "import_id": "test",
+            "seeders": null,
+            "leechers": null,
+            "published": published,
+            "seen_count": 1,
+        })
+    };
+    let published = json!("2020-01-02T02:04:05.678");
+    let links = [
+        link(1, published),
+        link(2, Value::Null),
+        link(3, Value::Null),
+    ];
+    assert_eq!(rows, links);
+    let rows = database
+        .rows("SELECT queue, status, priority, payload FROM queue_jobs")
+        .await;
+    let hashes: Vec<_> = (1..=3).map(|torrent| format!("{torrent:040x}")).collect();
+    let job = json!({
+        "queue": "process_torrent",
+        "status": "pending",
+        "priority": 20,
+        "payload": { "InfoHashes": hashes },
+    });
+    assert_eq!(rows, [job]);
+    database.drop().await;
+}
+
+#[tokio::test]
+async fn the_same_file_again_changes_nothing_and_asks_for_nothing() {
+    let database = Database::copy("again").await;
+    let file = line(
+        1,
+        &json!({ "contentType": "movie", "episodes": { "1": { "2": {} } } }),
+    ) + &line(
+        2,
+        &json!({ "publishedAt": "2020-01-02T03:04:05.123456789Z" }),
+    );
+    let (first, _) = load(&database, settings(), &file).await;
+    database.run("DELETE FROM queue_jobs").await;
+    let before = everything(&database).await;
+    assert_eq!(before.len(), 1 + 2 + 1 + 2);
+    let (second, _) = load(&database, Settings::new("later".to_owned()), &file).await;
+    assert_eq!((first, second), (complete(2), complete(2)));
+    assert_eq!(everything(&database).await, before);
+    database.drop().await;
+}
+
+/// What Go's importer has written counts as the same too: it writes no languages as an empty list.
+#[tokio::test]
+async fn a_torrent_that_is_there_keeps_its_row_and_its_numbers() {
+    let database = Database::copy("there").await;
+    database
+        .run(
+            "INSERT INTO torrent_sources (key, name, created_at, updated_at) \
+               VALUES ('test', 'Its name', now(), now()); \
+             INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at) \
+               VALUES (decode(lpad('1', 40, '0'), 'hex'), 'before', 77, false, 'multi', now(), now()); \
+             INSERT INTO torrent_hints (info_hash, content_type, languages, created_at, updated_at) \
+               VALUES (decode(lpad('1', 40, '0'), 'hex'), 'movie', '[]', now(), now()); \
+             INSERT INTO torrents_torrent_sources \
+               (source, info_hash, import_id, seeders, leechers, created_at, updated_at) \
+               VALUES ('test', decode(lpad('1', 40, '0'), 'hex'), 'old', 5, 6, now(), now())",
+        )
+        .await;
+    let before = everything(&database).await;
+    let file = line(1, &json!({ "private": true, "contentType": "movie" }));
+    assert_eq!(load(&database, settings(), &file).await.0, complete(1));
+    assert_eq!(everything(&database).await, before);
+
+    let file = line(1, &json!({ "publishedAt": "2020-01-02T03:04:05Z" }));
+    assert_eq!(load(&database, settings(), &file).await.0, complete(1));
+    let rows = database
+        .rows(
+            "SELECT t.name, t.size, t.private, t.files_status, l.import_id, l.seeders, l.leechers, \
+             l.published_at AT TIME ZONE 'UTC' AS published, \
+             t.updated_at = t.created_at AS is_untouched, \
+             (SELECT count(*) FROM queue_jobs) AS jobs \
+             FROM torrents AS t JOIN torrents_torrent_sources AS l USING (info_hash)",
+        )
+        .await;
+    let row = json!({
+        "name": "before",
+        "size": 77,
+        "private": false,
+        "files_status": "multi",
+        "import_id": "test",
+        "seeders": 5,
+        "leechers": 6,
+        "published": "2020-01-02T03:04:05",
+        "is_untouched": true,
+        "jobs": 1,
+    });
+    assert_eq!(rows, [row]);
+    database.drop().await;
+}
+
+#[tokio::test]
+async fn a_large_file_loses_only_its_bad_lines() {
+    let database = Database::copy("large").await;
+    let mut file = String::new();
+    let mut bad = Vec::new();
+    for number in 1..=1_250 {
+        file += &match number {
+            300 => "{\n".to_owned(),
+            500 => "\n".to_owned(),
+            _ if number % 97 == 0 => {
+                bad.push(number);
+                line(number, &json!({ "contentType": "movie", "title": REFUSED }))
+            }
+            _ => line(number, &json!({ "contentType": "movie", "title": "x" })),
+        };
+    }
+    let (verdict, said) = load(&database, settings(), &file).await;
+    let refused = bad.len() as u64 + 1;
+    let expected = Verdict {
+        saved: 1_249 - refused,
+        refused,
+        ..complete(0)
+    };
+    assert_eq!(verdict, expected);
+    let rows = database
+        .rows("SELECT count(*) AS torrents FROM torrents")
+        .await;
+    assert_eq!(rows, [json!({ "torrents": expected.saved })]);
+    bad.push(300);
+    bad.sort_unstable();
+    let (progress, named): (Vec<_>, Vec<_>) =
+        (said.iter()).partition(|line| line.ends_with(" items imported"));
+    assert_eq!(progress, ["1000 items imported"]);
+    let lines: Vec<u64> = (named.iter())
+        .map(|line| {
+            let (line, why) = line.split_once(" refused: ").expect("a refused line");
+            let number = line.strip_prefix("line ").expect("its number");
+            assert_eq!(why.contains("the test refuses this"), number != "300");
+            number.parse().expect("a number")
+        })
+        .collect();
+    // A line that can't be read is named at once, and the others when their group is saved.
+    let mut sorted = lines.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, bad);
+    database.drop().await;
+}
+
+#[tokio::test]
+async fn going_on_from_a_line_passes_over_those_before() {
+    let database = Database::copy("from").await;
+    let file: String = (1..=5).map(|torrent| line(torrent, &json!({}))).collect();
+    let from = Settings {
+        from_line: 4,
+        ..settings()
+    };
+    let (verdict, said) = load(&database, from, &file).await;
+    assert_eq!((verdict, said), (complete(2), vec![]));
+    let link = |torrent| ("test".to_owned(), torrent);
+    let expected = Saved {
+        links: [link(4), link(5)].into(),
+        asked: [4, 5].into(),
+        ..Saved::default()
+    };
+    assert_eq!(database.saved().await, expected);
+    database.drop().await;
+}
+
+#[tokio::test]
+async fn the_wrong_file_ends_soon_and_not_every_line_is_named() {
+    let database = Database::copy("wrong").await;
+    let few = || Settings {
+        names: 2,
+        gives_up_after: 4,
+        ..settings()
+    };
+    let wrong = "no\n".repeat(9);
+    let (verdict, said) = load(&database, few(), &wrong).await;
+    let expected = Verdict {
+        refused: 4,
+        goes_on_from: Some(5),
+        ..complete(0)
+    };
+    assert_eq!(verdict, expected);
+    assert!(said[1].starts_with("line 2 refused: "), "{said:?}");
+    let ends = [
+        "no more lines are named from here on, only counted",
+        "the first 4 lines are all refused, so this ends here",
+    ];
+    assert_eq!(said[2..], ends);
+
+    // One good line is enough, also if it is not saved yet.
+    let (verdict, said) = load(&database, few(), &(line(1, &json!({})) + &wrong)).await;
+    let expected = Verdict {
+        refused: 9,
+        ..complete(1)
+    };
+    assert_eq!((verdict, said.len()), (expected, 3));
+    database.drop().await;
+}
+
+#[tokio::test]
+async fn a_pause_saves_what_has_come() {
+    let database = Database::copy("pause").await;
+    let short = Settings {
+        pause: Duration::from_millis(20),
+        ..settings()
+    };
+    let mut importer = Importer::start(&database, short).await;
+    importer.send(Ok(line(1, &json!({})).into_bytes()));
+    // It asks for the next line first, and saves this one when none comes.
+    while importer.go_on(&database).await == Stop::Reads {}
+    importer.commit(&database, Fate::Acknowledged).await;
+    assert_eq!(database.saved().await.asked, [1].into());
+    importer.end();
+    assert_eq!(importer.run(&database).await, complete(1));
+    assert_eq!(importer.said(), Vec::<String>::new());
+    importer.kill(&database).await;
+    database.drop().await;
+}
+
+/// Nothing listens there.
+#[tokio::test]
+async fn a_database_out_of_reach_ends_the_import_after_a_while() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(100))
+        .connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
+        .expect("a pool");
+    let impatient = Settings {
+        patience: Duration::from_secs(1),
+        group: 2,
+        ..settings()
+    };
+    let file: String = (1..=5).map(|torrent| line(torrent, &json!({}))).collect();
+    let pieces = stream::iter([Ok(file)]);
+    let mut said = Vec::new();
+    let say = |line| said.push(line);
+    let verdict = import(pieces, std::future::pending(), impatient, &pool, say).await;
+    let expected = Verdict {
+        goes_on_from: Some(1),
+        ..complete(0)
+    };
+    assert_eq!(verdict, expected);
+    assert_eq!(said, ["the database could save nothing for 1s"]);
+}
