@@ -136,9 +136,8 @@ impl Pages {
             pages: Vec::new(),
             changes: 0,
         };
-        // Not in the order in which they have to come.
-        pages.write(&[3, 1])?;
-        pages.write(&[2, 0])?;
+        // All in one file, in the order by relevance. So only a change can give a wrong one.
+        pages.write(&[0, 1, 2, 3])?;
         Ok(pages)
     }
 

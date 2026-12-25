@@ -1,5 +1,5 @@
-//! Equal candidates come in the order of their info hashes, wherever the index has put them. So
-//! whoever reads page by page sees each of them once.
+//! Candidates that are equal in everything come in the order of their info hashes, wherever the index
+//! has put them. So whoever reads page by page sees each of them once.
 
 use bitmagnet_search::pathsearch::document::PathDocument;
 use bitmagnet_search::pathsearch::indexer::upsert;
@@ -89,7 +89,7 @@ fn equal_candidates_are_on_one_page_each() {
         let best = paths.best("aurora", page * 10);
         let start = seen.len();
         seen.extend(best.into_iter().skip(start).map(|(info_hash, _)| info_hash));
-        let again = (0..50).find(|number| info_hash(*number) == seen[start]);
+        let again = (0..50).find(|number| Some(&info_hash(*number)) == seen.get(start));
         paths.write(again.map(aurora));
     }
 

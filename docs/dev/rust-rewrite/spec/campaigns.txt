@@ -413,6 +413,20 @@ model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
+model path_pages::pages                     ok in only 24 states
+model path_pages::pages_of_two              ok in only 16 states
+model path_pages::bug_by_place_repeats      invariant State::no_torrent_is_there_twice
+model path_pages::bug_by_place_skips        invariant State::every_torrent_is_there
+model path_pages::bug_by_last_update        invariant State::no_torrent_is_there_twice
+model path_pages::bug_always_empty          invariant State::every_torrent_is_there
+model path_pages::bug_ignores_the_offset    invariant State::no_torrent_is_there_twice
+model path_pages::bug_one_file              invariant State::every_torrent_is_there
+model path_pages::driven                    ok in only 42 states
+model path_pages::driven_by_two             ok in only 28 states
+model path_pages::driven_by_seeders         ok in only 42 states
+model path_pages::driven_by_size            ok in only 42 states
+model path_pages::driven_by_time            ok in only 42 states
+
 model user_changes::changes                                      ok
 model user_changes::every_change_gets_done                       ok
 model user_changes::driven                                       ok
@@ -730,6 +744,14 @@ driver index_follow::bug_keeps_dead_documents                     works  diverge
 driver index_follow::bug_short_lag                                works  diverges
 driver index_follow::known_limit_a_late_commit_for_real           works  invariant(State::the_watermark_is_true)
 
+driver path_pages::by_relevance                   works  ok in 40 runs
+driver path_pages::by_relevance_two_at_a_time     works  ok in 40 runs
+driver path_pages::by_seeders                     works  ok in 40 runs
+driver path_pages::by_size                        works  ok in 40 runs
+driver path_pages::by_time                        works  ok in 40 runs
+driver path_pages::before_by_place                works  diverges at State::write_again in order
+driver path_pages::bug_real_index_by_last_update  works  diverges at State::write_again in order
+
 driver parquet_publish::one_after_another           works  ok in 60 runs
 driver parquet_publish::sealed_folded_and_merged    works  ok in 60 runs
 driver parquet_publish::two_at_the_same_time        works  ok in 60 runs
@@ -939,6 +961,7 @@ generated parquet_publish_histories  passed 100 tests
 generated parquet_versions           passed 30 tests
 
 test follow_pg::cases::the_path_index_passes_as_many_deletions_as_its_limit_and_more  ok
+test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index  ok
 test follow_pg::cases::a_commit_later_than_the_lag_is_missed_until_a_rewind           ok
 test follow_pg::cases::a_deletion_pruned_before_it_is_read_needs_a_new_index          ok
 test follow_pg::cases::a_failed_sync_is_a_failed_commit                               ok
