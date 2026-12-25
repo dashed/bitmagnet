@@ -547,9 +547,9 @@ transport error, a 401, a status whose reason phrase cannot be rebuilt, an
 undecodable body, or a disabled client. Recording it stops the scope, so every
 resolver call in the job that starts later fails without I/O. The
 composition then returns `MaterializeError::ResolverFailed` ahead of any other
-result. The worker logs `abstaining from process_torrent job after a content
-resolver failure` (job ID, info hash, call, error) and abstains: the claim
-rolls back, the row is untouched, and the ID cools off. A TMDB details 404
+result. The worker logs `process_torrent job refused` (job ID, error, reason,
+detail, how the job ends; the error names the info hash and the call) and
+abstains: the claim rolls back, the row is untouched, and the ID cools off. A TMDB details 404
 is not an error: as in Go, the torrent stays unmatched. The engine's own error
 texts are unchanged. Dropping the job future (timeout or shutdown) also stops
 the scope, so an abandoned composition makes no further TMDB or search calls.
