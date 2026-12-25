@@ -36,6 +36,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
+| `path_pages.spock` | Does a client that reads the path index page by page see each torrent once, although the index writes torrents again and merges its files in between? | Yes, as far as an offset can promise it. **Before #134 no.** See [below](#pages-of-the-path-index) |
 | `search_route.spock` | With an index that is behind, stalls or breaks, does each torrent search get one answer in time, and is an error never shown as "no results"? | Yes in Rust. An index that falls behind can still hide a new torrent until the next health check. See [below](#driving-the-real-torrent-search) |
 | `user_changes.spock` | A user deletes a torrent, tags it, has it classified again or purges the queue, while a worker is in the middle of its job. Is each answer true, and does a deleted torrent stay away? | Yes for the changes to come (#36). Today a purge waits for the worker. See [below](#what-a-user-changes) |
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
@@ -171,6 +172,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, both waits after a failure, the time of a stop, and the hash of metadata, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-metainfo`, `bitmagnet-program`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| The order of the path index | `bitmagnet-search` | `path_pages.spock` | `drive-path-pages.sh`, `pages_drive.rs`, `pathsearch_order.rs` | `campaigns.py drivers`, `cargo test --test pathsearch_order` |
 | The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
@@ -1241,6 +1243,47 @@ time into the watermark file: that costs a read and a commit per page. If deleti
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
 
+## Pages of the path index
+
+For page 3 the server asks the path index for the best three pages and shows the last. Many torrents
+fit a text equally well, and Tantivy lists those by their place in its files. A torrent gets another
+place whenever it is written again, for example because its row was updated, and merges move many.
+So a client could miss torrents, and see others twice.
+
+Now the order never depends on the place (`bitmagnet-search/src/pathsearch/best.rs`). Of torrents that
+are equal by relevance or by the chosen field, the newest comes first, then the largest, then the one
+with the smallest info hash. The time is the one when the database got the torrent. The time of the
+last update would bring the bug back, since a torrent that is written again would come to the front.
+
+Time and size are there because the index has the info hash only in its stored documents, and a text
+such as `mkv` can fit very many torrents equally well. Few of them are equal in time and size too, and
+only their info hashes are read.
+
+| Test | The index | Must |
+| --- | --- | --- |
+| `by_relevance`, `by_relevance_two_at_a_time`, `by_seeders`, `by_size`, `by_time` | As it is | Agree at every step |
+| `by_a_word_that_all_have` | As it is, with 400 more torrents that have the word in a longer text | Agree at every step |
+| `before_by_place` | Asked through Tantivy's own collector, as before | Be caught |
+| `bug_real_index_by_last_update` | Has the time of the last update | Be caught |
+
+```sh
+spock test docs/dev/rust-rewrite/spec/path_pages.spock
+```
+
+Four limits remain:
+
+- A torrent that comes, goes or gets another text moves those behind it, as in every list that is read
+  by offset.
+- Relevance counts how often a word is in the whole index. Torrents that fit nearly equally well can
+  change places as it grows.
+- Scores that differ by less than about a thousandth count as equal, because the same text can get
+  another last bit in another file. They are rounded for that, and two such scores can still lie on both
+  sides of a step.
+- **Very many torrents that are equal in time and size too make a search slow.** It fetches as many
+  stored documents as before, plus all that are equal to its last candidate in score, time and size. Of
+  2,000 such torrents it reads all 2,000 info hashes for a page of 100. A unit test in `best.rs` counts
+  that. There is no cap, because then the place would decide again which of them are found.
+
 ## What a user changes
 
 `user_changes.spock` has one torrent, two requests of users, and a worker. A user can delete the
@@ -2144,6 +2187,9 @@ time or memory.
   has three windows of up to two pages, or one window of four. A power cut there leaves up to two
   files that are not listed, and takes back nothing: that is for the Spock model. It assumes that a
   merge ends.
+- `path_pages.spock` has four torrents with one text, up to six changes and one client. No torrent comes, goes
+  or gets another text between two pages. The driven index is in memory and is written by the driver. That
+  the real follower and the backfill give it the time of the creation is a test in `follow_pg/cases.rs`.
 - `crawler_save.spock` has two torrents, and up to three batches with one fault or two with three. The
   tests on the real crawler go up to four batches with six faults, so that every step is common, and that
   far only their random runs have looked. A worker reads the torrents once, at the claim. A connection

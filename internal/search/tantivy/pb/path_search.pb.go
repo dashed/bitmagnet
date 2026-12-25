@@ -217,6 +217,12 @@ type PathCandidatesResponse struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
+	// The best first. Those that fit equally well come newest first (the time when the database got
+	// the torrent), then by size, the largest first, then by info hash. So they keep their places when
+	// the index saves a torrent again or merges its files, and a client can read page by page. Two
+	// limits remain: relevance also counts how often a word is in the whole index, so torrents that
+	// fit nearly equally well can change places while the index grows, and a torrent that comes or
+	// goes, or gets another name or other files, moves those behind it.
 	Candidates []*PathCandidate `protobuf:"bytes,1,rep,name=candidates,proto3" json:"candidates,omitempty"`
 	// Torrent-doc candidate count, not an exact matching-file count.
 	CandidateTotal uint64 `protobuf:"varint,2,opt,name=candidate_total,json=candidateTotal,proto3" json:"candidate_total,omitempty"`
