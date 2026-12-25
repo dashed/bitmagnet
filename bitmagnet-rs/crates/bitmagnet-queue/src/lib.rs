@@ -30,6 +30,7 @@ mod pg;
 mod process_torrent_pg;
 mod producer_pg;
 mod purge;
+mod settlement;
 mod status_pg;
 pub mod worker;
 
