@@ -634,6 +634,7 @@ model user_changes::every_change_gets_done                       ok
 model user_changes::driven                                       ok
 model user_changes::driven_as_before                             ok
 model user_changes::endpoints                                    ok
+model user_changes::an_import_meets_a_job                        ok
 model user_changes::purge_skips                                  ok
 model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
@@ -1341,6 +1342,7 @@ driver user_changes::as_before            works  ok in 30 runs
 driver user_changes::a_purge_waits        works  refused_enabled at State::commit
 driver user_changes::a_server_classifies  works  diverges at State::commit in contents
 driver user_changes::real_endpoints       works  ok in 30 runs
+driver user_changes::the_endpoints_beside_an_import  works  ok in 5 runs
 driver user_changes::bug_real_endpoints_only_read  works  diverges at State::send in requests
 
 # What a search that is over leaves behind in PostgreSQL.

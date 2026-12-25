@@ -18,8 +18,9 @@
 //! Go's importer is not here. What it leaves in the database is written in its place.
 //!
 //! With `--each-happens`, it writes the file that `SPOCK_DRIVE_HAPPENED` names, with [`Ways`] at the
-//! end of the name, but only if all that [`Happened`] lists came up. It removes the file first, so an
-//! old one says nothing. Whoever runs the test has to look for that file: spock does not mind how a
+//! end of the name, but only if all that [`Happened`] lists came up. With `--puts-back`, the file has
+//! `PutsBack` at the end of its name, and only that has to have come up. It removes the file first, so
+//! an old one says nothing. Whoever runs the test has to look for that file: spock does not mind how a
 //! driver ends.
 
 mod gate;
@@ -104,12 +105,17 @@ async fn serve() -> Result<()> {
         (true, false) => Ways::Endpoints,
         (true, true) => Ways::EndpointsThatOnlyRead,
     };
-    let evidence = has("--each-happens")
-        .then(|| {
-            let file = std::env::var("SPOCK_DRIVE_HAPPENED").ok()?;
-            Some(PathBuf::from(format!("{file}.{ways:?}")))
-        })
-        .flatten();
+    let shows = if has("--each-happens") {
+        Some(format!("{ways:?}"))
+    } else if has("--puts-back") {
+        Some("PutsBack".to_owned())
+    } else {
+        None
+    };
+    let evidence = shows.and_then(|what| {
+        let file = std::env::var("SPOCK_DRIVE_HAPPENED").ok()?;
+        Some(PathBuf::from(format!("{file}.{what}")))
+    });
     if let Some(file) = evidence.as_deref().filter(|file| file.exists()) {
         std::fs::remove_file(file)?;
     }
@@ -120,7 +126,11 @@ async fn serve() -> Result<()> {
         world.stop().await?;
         answered?;
         if let Some(file) = evidence {
-            world.happened.each(ways)?;
+            if has("--each-happens") {
+                world.happened.each(ways)?;
+            } else {
+                ensure!(world.happened.put_back, "the worker put nothing back");
+            }
             std::fs::write(file, format!("{:?}\n", world.happened))?;
         }
         Ok(())
@@ -159,10 +169,13 @@ struct Happened {
 impl Happened {
     fn each(&self, ways: Ways) -> Result<()> {
         eprintln!("{self:?}");
-        // The purge of GraphQL can't be committed while a job runs.
+        // The purge of GraphQL can't be committed while a job runs. Its reprocess writes the torrent, and
+        // then the worker puts that back. With the endpoints it takes a deletion and an import, which have
+        // a test of their own.
+        let mutates = ways == Ways::Mutations;
         let between = Change::ALL
             .into_iter()
-            .filter(|change| ways != Ways::Mutations || *change != Change::Purge);
+            .filter(|change| !mutates || *change != Change::Purge);
         ensure!(
             between.clone().all(|change| self.between.contains(&change))
                 && Change::ALL
@@ -172,7 +185,7 @@ impl Happened {
                 && self.failed
                 && self.met_an_import
                 && self.met_a_delayed_job
-                && self.put_back
+                && (self.put_back || !mutates)
                 && self.lost_a_connection
                 && self.found_no_film,
             "something did not come up: {self:?}"

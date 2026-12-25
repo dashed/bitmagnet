@@ -1437,7 +1437,8 @@ jobs:
           npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       # A driver's own failure at its end does not count for spock. So user_changes leaves a file for the
-      # mutations and one for the endpoints if everything came up that it is about.
+      # mutations, one for the endpoints and one for an import beside them, if everything came up that it is
+      # about.
       - name: Drive the real search and the web app's changes through their Spock models
         working-directory: ${{ github.workspace }}
         env:
@@ -1445,7 +1446,8 @@ jobs:
         run: |
           rm -f "$SPOCK_DRIVE_HAPPENED".*
           docs/dev/rust-rewrite/spec/campaigns.py drivers
-          cat "$SPOCK_DRIVE_HAPPENED".Mutations "$SPOCK_DRIVE_HAPPENED".Endpoints
+          cat "$SPOCK_DRIVE_HAPPENED".Mutations "$SPOCK_DRIVE_HAPPENED".Endpoints \
+            "$SPOCK_DRIVE_HAPPENED".PutsBack
       # Also after a step before has failed, so that one run shows all that is wrong.
       - name: Make the web app's changes on PostgreSQL, with the role of a deployment
         if: ${{ !cancelled() && steps.record.outcome == 'success' }}
