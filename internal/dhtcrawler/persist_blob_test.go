@@ -1,6 +1,7 @@
 package dhtcrawler
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -85,38 +86,46 @@ func TestCreateTorrentModelNoFiles(t *testing.T) {
 	assert.Nil(t, torrent.FileExts)
 }
 
-func TestCreateTorrentModelOverThreshold(t *testing.T) {
+// A list is saved whole or not at all: whoever reads a torrent over the limit takes it to have none.
+func TestCreateTorrentModelAroundTheFilesLimit(t *testing.T) {
 	t.Parallel()
 
-	var hash protocol.ID
+	const limit = 50
 
-	copy(hash[:], []byte("01234567890123456789"))
-
-	files := make([]metainfo.FileInfo, 50)
-	for i := range files {
-		files[i] = metainfo.FileInfo{
-			Length: int64(1000 * (i + 1)),
-			Path:   []string{"dir", "file" + string(rune('a'+i%26)) + ".mp3"},
+	for _, count := range []int{limit - 1, limit, limit + 1, 3 * limit} {
+		files := make([]metainfo.FileInfo, count)
+		for i := range files {
+			files[i] = metainfo.FileInfo{Length: 1000, Path: []string{"dir", fmt.Sprintf("%d.mp3", i)}}
 		}
+
+		torrent, err := createTorrentModel(protocol.ID{}, pmetainfo.ParsedInfo{MetaVersion: 1, Info: metainfo.Info{
+			Name:        "big-torrent",
+			PieceLength: 256 * 1024,
+			Files:       files,
+		}}, false, limit)
+		require.NoError(t, err)
+
+		assert.Equal(t, "big-torrent", torrent.Name)
+		assert.Equal(t, uint(1000*count), torrent.Size)
+		assert.Equal(t, model.NewNullUint(uint(count)), torrent.FilesCount)
+
+		if count > limit {
+			assert.Equal(t, model.FilesStatusOverThreshold, torrent.FilesStatus, "%d files", count)
+			assert.Empty(t, torrent.Files, "%d files", count)
+			assert.Nil(t, torrent.FilesData)
+			assert.Nil(t, torrent.FileExts)
+
+			continue
+		}
+
+		assert.Equal(t, model.FilesStatusMulti, torrent.FilesStatus, "%d files", count)
+		assert.Len(t, torrent.Files, count)
+		assert.Equal(t, []string{"mp3"}, torrent.FileExts)
+
+		deserialized, err := blobmigration.DeserializeFiles(torrent.FilesData)
+		require.NoError(t, err)
+		assert.Len(t, deserialized, count)
 	}
-
-	info := metainfo.Info{
-		Name:        "big-torrent",
-		PieceLength: 256 * 1024,
-		Files:       files,
-	}
-
-	torrent, err := createTorrentModel(hash, pmetainfo.ParsedInfo{Info: info, MetaVersion: 1}, false, 10)
-	require.NoError(t, err)
-
-	assert.NotNil(t, torrent.FilesData)
-
-	deserialized, err := blobmigration.DeserializeFiles(torrent.FilesData)
-	require.NoError(t, err)
-	assert.Len(t, deserialized, 10)
-
-	assert.NotNil(t, torrent.FileExts)
-	assert.Contains(t, torrent.FileExts, "mp3")
 }
 
 func TestBuildTorrentFileSummaryForFreshCrawl(t *testing.T) {

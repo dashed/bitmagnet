@@ -1,0 +1,6 @@
+% Only the supervisor keeps the ends of its tasks, and only it says whether they were good.
+%
+% The proofs are about these two. The programs ask the supervisor's `is_clean_shutdown`.
+door("bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::Ends", "crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs").
+door("bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::is_good", "crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
