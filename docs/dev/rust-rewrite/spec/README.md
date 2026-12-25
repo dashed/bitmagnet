@@ -1920,6 +1920,11 @@ The model leaves that out. The crate's tests have it.
 A program without an HTTP server of its own, such as the batch worker, has `()` for its address, and can't
 bring a router. For the model that is a server which nobody asks.
 
+A search service answers gRPC clients instead. For the model that is work, so a client that is cut is a
+loss. Beside it a follower keeps the index up to date. When such a part ends, that is a reason to stop.
+For the model it is the same as work that asks for a stop, and the driver does both: at an even time the
+work asks, and at an odd time the part ends.
+
 Chance finds some ends seldom or never. So the driver has a path of its own to each of these five:
 
 | Test | The end |
