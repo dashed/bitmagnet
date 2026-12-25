@@ -52,6 +52,16 @@ func TestDatabaseSQLGivesItsConnectionsBack(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	// It costs no new connections, since the pool keeps them open.
+	for range 1_000 {
+		_, err = db.ExecContext(ctx, "SELECT 1")
+		require.NoError(t, err)
+	}
+
+	opened := pool.Stat().NewConnsCount()
+	t.Logf("%d connections opened for 1,000 questions", opened)
+	require.LessOrEqual(t, opened, int64(connections))
+
 	var all []*sql.Conn
 
 	for range connections {
@@ -64,6 +74,8 @@ func TestDatabaseSQLGivesItsConnectionsBack(t *testing.T) {
 	for _, conn := range all {
 		require.NoError(t, conn.Close())
 	}
+
+	t.Logf("%d of %d connections are taken", pool.Stat().AcquiredConns(), pool.Stat().MaxConns())
 
 	conn, err := pool.Acquire(ctx)
 	require.NoError(t, err, "nobody asks anything, and still there is no connection left")
