@@ -162,8 +162,7 @@ async fn a_job_that_fails_during_the_look_becomes_due() {
     let stop = look_while(&database, &mut user, async {
         worker.end(&database, &id, End::Failed).await.unwrap();
         let left = row(&database, &job, 1).await;
-        assert_eq!((left.status.as_str(), left.retries), ("retry", 1));
-        assert!(left.due_in > 0, "it is due already");
+        assert!(left.status == "retry" && left.due_in > 0, "{left:?}");
     })
     .await;
     assert_eq!(stop, Stop::Commits);

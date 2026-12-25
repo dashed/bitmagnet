@@ -1129,11 +1129,13 @@ theorem Bitmagnet.Queue.EnsureJob.a_call_adds_a_copy                            
 theorem Bitmagnet.Queue.EnsureJob.a_call_adds_the_job                             Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.a_call_alone                                    Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.a_call_locks_a_job_that_waits                   Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.a_call_pulls_a_job_that_waits                   Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.a_copy_is_added_beside_jobs_that_run            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.a_job_reads_what_was_committed                  Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.covers_loses_nothing                            propext
 theorem Bitmagnet.Queue.EnsureJob.known_limit_number_one_is_added_beside_a_copy_that_waits  Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.known_limit_one_worker_is_enough_to_reach_the_limit  Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.only_a_retry_or_due_now_moves_a_job             Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_a_claim_first_a_change_is_lost          Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_a_lock_a_change_is_lost                 Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_a_look_a_change_is_lost                 Quot.sound, propext
