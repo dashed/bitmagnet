@@ -142,7 +142,7 @@ pub struct Plan<O> {
 impl<O> Job<O> {
     /// The job that names these torrents, some of them maybe more than once.
     ///
-    /// Each name is compared with the torrents before it.
+    /// Each name is compared with those before it. That's slow for 10,000, and a job has about 100.
     #[must_use]
     pub fn new(named: &[Hash], priority: i32, options: O) -> Self {
         let mut torrents = Vec::new();
