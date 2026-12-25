@@ -9,13 +9,16 @@ pub(crate) mod scalars;
 mod search_resolvers;
 mod search_runtime;
 pub mod torrent_delete_mutations;
-pub mod torrent_files;
+mod torrent_files;
 pub mod torrent_reprocess_mutations;
 pub mod torrent_sources;
 pub mod torrent_tag_mutations;
-pub mod torrent_tags;
+mod torrent_tags;
+
+use std::time::Duration;
 
 use async_graphql::EmptySubscription;
+use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::files::SearchRuntime;
 
 use crate::health::{HealthRuntime, RuntimeConfig};
@@ -41,10 +44,6 @@ pub use torrent_delete_mutations::{
     TorrentDeleteMutationsError, TorrentDeleteMutationsRuntime, TorrentDeleteMutationsRuntimeData,
     TorrentDeleteRequest, TorrentDeleteWriterAdmission, MAX_TORRENT_DELETE_INFO_HASHES,
 };
-pub use torrent_files::{
-    PgTorrentFilesRuntime, TorrentFilesBlob, TorrentFilesError, TorrentFilesLimits,
-    TorrentFilesRuntime, TorrentFilesRuntimeData, TORRENT_FILES_SQL,
-};
 pub use torrent_reprocess_mutations::{
     admit_torrent_reprocess_writer_authority, PgTorrentReprocessMutationsRuntime,
     TorrentReprocessMutationsError, TorrentReprocessMutationsRuntime,
@@ -59,16 +58,17 @@ pub use torrent_tag_mutations::{
     TorrentTagMutationsError, TorrentTagMutationsRuntime, TorrentTagMutationsRuntimeData,
     MAX_TAG_MUTATION_INFO_HASHES, MAX_TAG_MUTATION_ROWS, MAX_TAG_MUTATION_TAG_NAMES,
 };
-pub use torrent_tags::{
-    PgTorrentTagsRuntime, SuggestTagsRequest, SuggestedTagRecord, TorrentTagsError,
-    TorrentTagsRuntime, TorrentTagsRuntimeData,
-};
 
 /// Runtime version data available to GraphQL resolvers.
 pub struct Version(pub String);
 
 /// The complete bitmagnet GraphQL schema.
 pub type Schema = async_graphql::Schema<Query, Mutation, EmptySubscription>;
+
+/// One read may take as long as a search does by default.
+fn catalog(pool: bitmagnet_db::PgPool) -> Catalog {
+    Catalog::new(pool, Duration::from_secs(20))
+}
 
 /// Build the code-first GraphQL schema.
 #[must_use]
@@ -78,12 +78,10 @@ pub fn schema() -> Schema {
         .data(MetricsRuntimeData::disabled())
         .data(QueueJobsRuntimeData::disabled())
         .data(QueueMutationsRuntimeData::disabled())
-        .data(TorrentFilesRuntimeData::disabled())
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
         .data(TorrentSourcesRuntimeData::disabled())
         .data(TorrentTagMutationsRuntimeData::disabled())
-        .data(TorrentTagsRuntimeData::disabled())
         .finish()
 }
 
@@ -96,12 +94,10 @@ pub fn build_schema(version: String) -> Schema {
         .data(MetricsRuntimeData::disabled())
         .data(QueueJobsRuntimeData::disabled())
         .data(QueueMutationsRuntimeData::disabled())
-        .data(TorrentFilesRuntimeData::disabled())
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
         .data(TorrentSourcesRuntimeData::disabled())
         .data(TorrentTagMutationsRuntimeData::disabled())
-        .data(TorrentTagsRuntimeData::disabled())
         .finish()
 }
 
@@ -114,12 +110,10 @@ pub fn build_search_schema(version: String, search: std::sync::Arc<dyn SearchRun
         .data(MetricsRuntimeData::disabled())
         .data(QueueJobsRuntimeData::disabled())
         .data(QueueMutationsRuntimeData::disabled())
-        .data(TorrentFilesRuntimeData::disabled())
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
         .data(TorrentSourcesRuntimeData::disabled())
         .data(TorrentTagMutationsRuntimeData::disabled())
-        .data(TorrentTagsRuntimeData::disabled())
         .finish()
 }
 
@@ -138,12 +132,11 @@ pub fn build_runtime_schema(
         .data(MetricsRuntimeData::pg(pool.clone()))
         .data(QueueJobsRuntimeData::pg(pool.clone()))
         .data(QueueMutationsRuntimeData::disabled())
-        .data(TorrentFilesRuntimeData::pg(pool.clone()))
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
         .data(TorrentSourcesRuntimeData::pg(pool.clone()))
         .data(TorrentTagMutationsRuntimeData::disabled())
-        .data(TorrentTagsRuntimeData::pg(pool))
+        .data(catalog(pool))
         .finish()
 }
 
@@ -212,12 +205,11 @@ pub fn build_runtime_search_schema_with_mutations(
         .data(MetricsRuntimeData::pg(pool.clone()))
         .data(QueueJobsRuntimeData::pg(pool.clone()))
         .data(queue_mutations)
-        .data(TorrentFilesRuntimeData::pg(pool.clone()))
         .data(torrent_delete_mutations)
         .data(torrent_reprocess_mutations)
         .data(TorrentSourcesRuntimeData::pg(pool.clone()))
         .data(tag_mutations)
-        .data(TorrentTagsRuntimeData::pg(pool))
+        .data(catalog(pool))
         .finish()
 }
 
