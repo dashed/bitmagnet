@@ -1064,6 +1064,15 @@ harness bitmagnet_dht::inbound::message_proofs::an_ip_without_a_port_costs_nothi
 harness bitmagnet_dht::inbound::message_proofs::an_odd_entry_costs_no_other_address              1 covers
 harness bitmagnet_dht::inbound::message_proofs::three_addresses_of_a_list_come_out_in_order      1 covers
 
+harness bitmagnet_dht::inbound::skip_proofs::a_number_is_a_part_of_the_input                2 covers
+harness bitmagnet_dht::inbound::skip_proofs::a_raw_string_is_a_part_of_the_input            2 covers
+harness bitmagnet_dht::inbound::skip_proofs::a_skipped_dictionary_ends_inside_the_input     2 covers, begin_uncounted for begin_value, any_string for parse_bytes, any_value for skip_generic
+harness bitmagnet_dht::inbound::skip_proofs::a_skipped_list_ends_inside_the_input           2 covers, begin_uncounted for begin_value, any_value for skip_generic
+harness bitmagnet_dht::inbound::skip_proofs::a_skipped_raw_container_ends_inside_the_input  2 covers, begin_uncounted for begin_value, any_value for skip_raw
+harness bitmagnet_dht::inbound::skip_proofs::a_skipped_raw_value_ends_inside_the_input      3 covers, begin_uncounted for begin_value, any_raw_string for parse_raw_bytes, any_raw_container for skip_raw_container
+harness bitmagnet_dht::inbound::skip_proofs::a_skipped_value_ends_inside_the_input          3 covers, any_string for parse_bytes, any_number for parse_integer_raw, any_value for skip_generic_dictionary, any_value for skip_generic_list
+harness bitmagnet_dht::inbound::skip_proofs::a_string_is_a_part_of_the_input                2 covers
+
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
 
