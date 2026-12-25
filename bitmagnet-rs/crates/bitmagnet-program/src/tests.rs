@@ -109,7 +109,10 @@ async fn whoever_begins_a_stop_gets_its_one_clock() {
     let began = tokio::time::Instant::now();
     let first = stop.begin("a part has ended");
     tokio::time::sleep(Duration::from_secs(5)).await;
-    stop.begin("another part has ended").await;
+    // A clock that nobody has started would never come to its end.
+    tokio::time::timeout(LONG, stop.begin("another part has ended"))
+        .await
+        .expect("its time comes");
     assert_eq!(began.elapsed(), Duration::from_secs(15));
     first.await;
     assert_eq!(began.elapsed(), Duration::from_secs(15));
