@@ -93,7 +93,10 @@ async fn after_the_answer_no_search_still_runs() {
         let search = tokio::spawn(async move { searches.search(query).await });
         let since = Instant::now();
         while waiting(&mut admin, FIRST).await == 0 || waiting(&mut admin, SECOND).await == 0 {
-            assert!(since.elapsed() < SOON, "a statement hasn't reached PostgreSQL");
+            assert!(
+                since.elapsed() < SOON,
+                "a statement hasn't reached PostgreSQL"
+            );
             assert!(!search.is_finished(), "the search has ended too early");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
