@@ -111,12 +111,12 @@ class Image:
         return used
 
     def job(self, text):
-        """The part of the workflow that builds it."""
+        """The part of the workflow that builds it. None if there is none, as before an image is new."""
         found = [job for job in re.split(r"(?m)^  (?=[a-z-]+:$)", text)
                  if f"docker/Dockerfile.{self.name}\n" in job]
-        if len(found) != 1:
+        if len(found) > 1:
             raise SystemExit(f"{len(found)} jobs build the image {self.name}")
-        return found[0]
+        return found[0] if found else None
 
     def is_changed_by(self, file, before, after):
         """`before` and `after` read a file as it was, and as it is now."""
@@ -124,7 +124,10 @@ class Image:
             return True
         part = {WORKFLOW: self.job, MANIFEST: self.manifest, LOCK: self.locked}.get(file)
         if part:
-            return part(before(file)) != part(after(file))
+            now = part(after(file))
+            if now is None:
+                raise SystemExit(f"no job builds the image {self.name}")
+            return part(before(file)) != now
         parts = file.split("/")
         if parts[0] != "bitmagnet-rs" or file.endswith(".md"):
             return False
