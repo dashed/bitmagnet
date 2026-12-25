@@ -192,6 +192,29 @@ What this does not show:
   have taken at least one step first, and the job prints how many.
 - That a recorded run is complete, beyond its number of lines.
 
+### When a commit is verified
+
+A commit is verified if every check that it needs has run on it and passed. `.github/verified.py` says so, and the
+workflow `Verified` writes it down as the status `verified`. These are a no:
+
+- a workflow that should have started and didn't, or that is cancelled or still runs
+- a skipped job without a reason. `changed.py` leaves a notice with what it leaves out, and nothing else counts
+- a run on another commit. Only a merge that takes in the main line can go without one, if git makes the same merge
+  without help and nothing has failed on it
+
+Several merges in a row get one complete run, on the last of them. A commit in the middle is covered by a later one
+that contains it and is verified, so nothing has to run for it. It isn't verified itself, because the later one can
+repair what this one breaks. So deploy the later one.
+
+On the main line GitHub doesn't drop a run by itself because a newer one waits. The proofs there leave out what hasn't changed since the last verified
+commit, and not since the one before, which may have lost its run.
+
+```sh
+.github/verified.py head COMMIT    # may this head of a pull request be merged?
+.github/verified.py line COMMIT    # has this commit of the main line had its complete run?
+.github/verified.py controls       # takes a check away, cancels one, leaves out its reason, and so on
+```
+
 ## The rights of each program
 
 A superuser may do everything, so a driver that connects as one can't notice a right that the
@@ -1185,7 +1208,11 @@ spock test docs/dev/rust-rewrite/spec/search_route.spock
 - **A commit later than the lag** (30 seconds) is missed until the torrent changes again. A row has
   the time at which its transaction began, so this includes a deletion that takes longer than that.
 - **A deletion that is pruned before a follower reads it** leaves its documents in that index.
-  `bitmagnet-parquet merge-base` prunes, and does not look at the followers' watermarks.
+  `bitmagnet-parquet merge-base --dsn` prunes, and does not look at the followers' watermarks. It
+  keeps the deletions of the last day before the cut of its new base, or of `--prune-margin-secs`.
+  An index whose watermark is later than that loses nothing. For one that is further behind, no
+  error says so: its watermark moves on, and only a new index helps. The drivers and the generated
+  histories above don't prune.
 - **A change to `content` alone,** such as a new title, is not followed.
 - **An index whose rollback fails too** takes no more changes until its server is restarted. Searches
   go on, so the main server still reports that it serves. Its gauge `search_writable` is 0, its
@@ -1840,7 +1867,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 116 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 131 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -1964,6 +1991,21 @@ The table of the program has 65,536 IDs. Nothing in the code depends on that num
 that step from three to all of them is not proven. An address is a number there, since the table only asks whether two
 of them are the same. When the rest ends is up to the registry, and the driver and a test
 check that.
+
+### How the time of a stop is shared out
+
+`stop.rs` in `bitmagnet-program`, for every limit, to the nanosecond:
+
+- The parts of a stop add up to exactly its limit, or to a day if that is less. Nothing overflows.
+- The work has three quarters of it, or all but five seconds if that is more. A program that gives its work a time of
+  its own gets all of that, up to a day, and five seconds for the rest.
+- The grace period that the log asks for is the smallest number of whole seconds that is enough. There is none exactly
+  if the 30 seconds of Kubernetes are.
+- A second signal can only shorten the time to finish.
+- `StopLimit::for_requests_within` leaves each request its time and a second to send the answer, for every limit up to a
+  second less than a day. With a longer one the program refuses to start.
+
+That the frame keeps to these times is for [its model and driver](#how-a-program-starts-runs-and-ends).
 
 ### What is trusted
 
