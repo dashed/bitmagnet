@@ -451,10 +451,12 @@ test real_crawler {
     disabled_every = 8;
 }
 
+// Short runs, because it soon is wrong about both hashes, and then nothing is saved any more.
 test real_crawler_with_a_wrong_filter {
     ..real_crawler;
     model = wrong_filter;
-    seeds = 60;
+    seeds = 200;
+    steps = 15;
 }
 
 // The triage as it was before:

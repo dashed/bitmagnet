@@ -537,7 +537,7 @@ driver crawler_save::bug_real_crawler_takes_silence_for_success  diverges
 driver crawler_save::bug_real_crawler_takes_success_for_silence  diverges
 
 driver torrent_two_names::real_crawler                                       ok in 60 runs
-driver torrent_two_names::real_crawler_with_a_wrong_filter                   ok in 60 runs
+driver torrent_two_names::real_crawler_with_a_wrong_filter                   ok in 200 runs
 driver torrent_two_names::bug_real_crawler_knows_one_name                    diverges
 driver torrent_two_names::bug_real_crawler_asks_about_one_name               diverges
 driver torrent_two_names::bug_real_crawler_blocks_although_there_is_a_row    diverges
