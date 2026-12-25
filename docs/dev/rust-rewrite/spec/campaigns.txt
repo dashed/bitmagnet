@@ -1126,6 +1126,11 @@ test go_parity::both_find_the_same_torrents  ok
 test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
 
+[crawler-network]
+
+# Go's crawler and ours, as whole programs, on the same made-up DHT.
+test whole_crawler::both_crawlers_save_the_same_torrents  ok
+
 [live-go-parity]
 
 generated video_content        passed 20000 tests
