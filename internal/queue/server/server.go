@@ -340,7 +340,7 @@ func (h *serverHandler) handleJob(
 				job.Status = model.QueueJobStatusFailed
 			}
 
-			job.Error = model.NewNullString(jobErr.Error())
+			job.Error = model.NewNullString(queue.StoredError(jobErr.Error()))
 		} else {
 			job.Status = model.QueueJobStatusProcessed
 			processed = true
