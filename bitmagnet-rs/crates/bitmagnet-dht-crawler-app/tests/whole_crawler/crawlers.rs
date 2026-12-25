@@ -23,10 +23,16 @@ pub(crate) struct Crawler {
 }
 
 impl Crawler {
-    /// How many torrents it has saved, by its own words. Nothing before it can be asked.
-    pub(crate) fn says_it_saved(&self) -> Option<u64> {
+    /// All that it says of itself. Nothing before it can be asked.
+    pub(crate) fn metrics(&self) -> Option<String> {
         let (status, metrics) = get(self.metrics, "/metrics")?;
         assert_eq!(status, 200, "{metrics}");
+        Some(metrics)
+    }
+
+    /// How many torrents it has saved, by its own words. Nothing before it can be asked.
+    pub(crate) fn says_it_saved(&self) -> Option<u64> {
+        let metrics = self.metrics()?;
         let name = match self.program {
             Program::Go => r#"bitmagnet_dht_crawler_persisted_total{entity="Torrent"} "#,
             Program::Rust => "bitmagnet_dht_crawler_torrents_persisted ",

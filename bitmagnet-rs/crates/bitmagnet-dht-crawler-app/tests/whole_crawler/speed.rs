@@ -17,7 +17,7 @@ use super::database::Database;
 use super::enclosed::Enclosed;
 use super::network::{Event, Network};
 use super::run::SCALING_FACTOR;
-use super::{in_the_namespace, runtime};
+use super::{alone, in_the_namespace, runtime};
 
 const WARM_UP: Duration = Duration::from_secs(150);
 const MEASURED: Duration = Duration::from_secs(240);
@@ -31,8 +31,9 @@ struct Speed {
     program: Program,
     saved: usize,
     seconds: f64,
-    /// Of the crawler alone.
-    processor_seconds: f64,
+    crawler: Times,
+    postgres: Times,
+    network: Times,
     /// The share of the machine's processors that nobody used.
     idle: f64,
     /// Peers that gave a torrent's metadata.
@@ -56,27 +57,59 @@ fn world() -> World {
     world
 }
 
-/// The processor time of the program that this test has started, in seconds.
-fn processor_time() -> f64 {
-    let parent = std::process::id().to_string();
-    let mut ticks = 0;
+/// The processor time of some programs, and how long their threads were ready to run and had no processor.
+/// Both in seconds.
+#[derive(Clone, Copy, Debug, Default)]
+struct Times {
+    ran: f64,
+    waited: f64,
+}
+
+impl Times {
+    fn since(self, before: Self) -> Self {
+        Self {
+            ran: self.ran - before.ran,
+            waited: self.waited - before.waited,
+        }
+    }
+}
+
+/// The program that this test has started, all of PostgreSQL, and the network, which is this test.
+fn times() -> [Times; 3] {
+    let own = std::process::id();
+    let mut all = [Times::default(); 3];
     for process in std::fs::read_dir("/proc").expect("processes").flatten() {
         // One that ends in the meantime has no file any more.
         let Ok(stat) = std::fs::read_to_string(process.path().join("stat")) else {
             continue;
         };
         // The name comes in brackets, and may have spaces.
-        let fields: Vec<_> = stat[stat.rfind(')').map_or(0, |end| end + 1)..]
-            .split_whitespace()
-            .collect();
-        if fields.get(1) == Some(&&*parent) {
-            ticks += [11, 12]
-                .map(|field| fields[field].parse::<u32>().expect("a count of ticks"))
-                .iter()
-                .sum::<u32>();
+        let Some((name, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<_> = rest.split_whitespace().collect();
+        let whose = if fields[1] == own.to_string() {
+            0
+        } else if name.ends_with("(postgres") {
+            1
+        } else if name.starts_with(&format!("{own} ")) {
+            2
+        } else {
+            continue;
+        };
+        let ticks = [11, 12].map(|field| fields[field].parse::<u32>().expect("a count of ticks"));
+        all[whose].ran += f64::from(ticks[0] + ticks[1]) / TICKS;
+        let threads = std::fs::read_dir(process.path().join("task"));
+        for thread in threads.into_iter().flatten().flatten() {
+            let Ok(times) = std::fs::read_to_string(thread.path().join("schedstat")) else {
+                continue;
+            };
+            let nanoseconds = times.split_whitespace().nth(1);
+            let waited: f64 = nanoseconds.map_or(0.0, |time| time.parse().expect("a time"));
+            all[whose].waited += waited / 1e9;
         }
     }
-    f64::from(ticks) / TICKS
+    all
 }
 
 /// The time that all processors were idle, and all of their time, in ticks.
@@ -101,15 +134,7 @@ fn measure(enclosed: &Enclosed, world: &World, program: Program) -> Speed {
     let first_node = network.first_node();
     let mut crawler = program.start(enclosed, &address, first_node, 3_334, SCALING_FACTOR);
     let began = Instant::now();
-    let look = |saved| {
-        (
-            Instant::now(),
-            saved,
-            processor_time(),
-            machine(),
-            network.age(),
-        )
-    };
+    let look = |saved| (Instant::now(), saved, times(), machine(), network.age());
     let (mut before, mut saves) = (0, Vec::new());
     while began.elapsed() < WARM_UP + MEASURED {
         let next = Instant::now() + BETWEEN_LOOKS;
@@ -119,6 +144,11 @@ fn measure(enclosed: &Enclosed, world: &World, program: Program) -> Speed {
             saves.push(look(saved));
         }
         before = saved;
+    }
+    // Only ours says what its stages did.
+    let places = crawler.metrics().expect("the metrics");
+    for line in places.lines().filter(|line| line.contains("{stage=")) {
+        println!("    {line}");
     }
     crawler.running.terminate();
     crawler.running.ends_with(0);
@@ -136,7 +166,9 @@ fn measure(enclosed: &Enclosed, world: &World, program: Program) -> Speed {
         program,
         saved: last.1 - first.1,
         seconds: (last.0 - first.0).as_secs_f64(),
-        processor_seconds: last.2 - first.2,
+        crawler: last.2[0].since(first.2[0]),
+        postgres: last.2[1].since(first.2[1]),
+        network: last.2[2].since(first.2[2]),
         idle: (last.3 .0 - first.3 .0) / (last.3 .1 - first.3 .1),
         given,
     }
@@ -146,6 +178,7 @@ fn measure(enclosed: &Enclosed, world: &World, program: Program) -> Speed {
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
 fn how_fast_the_crawlers_are() {
+    let _alone = alone();
     let (enclosed, world) = (Enclosed::check(), world());
     for program in Program::BOTH {
         let speed = measure(&enclosed, &world, program);
@@ -153,7 +186,7 @@ fn how_fast_the_crawlers_are() {
             "{:?}: {:.1} torrents a second, {:.2} ms of processor time for each, the machine was idle for {:.0} %\n    {speed:?}",
             speed.program,
             speed.saved as f64 / speed.seconds,
-            speed.processor_seconds * 1_000.0 / speed.saved as f64,
+            speed.crawler.ran * 1_000.0 / speed.saved as f64,
             speed.idle * 100.0,
         );
     }
