@@ -1019,6 +1019,7 @@ dependencies = [
  "bitmagnet-model",
  "bitmagnet-queue",
  "bitmagnet-stage-ledger",
+ "bitmagnet-stage-places",
  "clap",
  "ephyra",
  "futures",
@@ -1454,6 +1455,10 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
 ]
+
+[[package]]
+name = "bitmagnet-stage-places"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-tape"

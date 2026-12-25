@@ -118,9 +118,11 @@ def theorems(path):
 
 @cache
 def translated():
-    """The crates with proofs about their translation."""
+    """{name: crate} of the crates with proofs about their translation. A proof has the name of the crate in
+    it, or that of the folder with the proofs."""
     listed = (campaigns.PROOFS / "crates.txt").read_text().splitlines()
-    return {line.split()[0] for line in listed if line.strip() and not line.startswith("#")}
+    pairs = [line.split()[:2] for line in listed if line.strip() and not line.startswith("#")]
+    return {name: crate for crate, folder in pairs for name in (crate.replace("-", "_"), folder)}
 
 
 @cache
@@ -199,9 +201,9 @@ def source(campaign, guarantee):
         found = [path for path in specs if path.endswith(".lean") and name in theorems(path)]
         return (found[0], None) if found else (None, "no file of its `spec` has this theorem")
     if kind == "proof":
-        crate = name.partition(".")[0].replace("_", "-")
-        if crate not in crates & translated():
-            return None, f"{crate} is not a translated crate of its `owner`"
+        crate = translated().get(name.partition(".")[0])
+        if crate not in crates:
+            return None, f"{crate or name} is not a translated crate of its `owner`"
         return crate, None
     if kind in ("harness", "test"):
         if own := [module_of(path) for path in owner if is_in(name, path)]:

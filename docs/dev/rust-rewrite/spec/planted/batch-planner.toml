@@ -1,0 +1,200 @@
+# The planner around the crate `bitmagnet-batch-plan`: it turns the answers of the crate into jobs. The bugs in
+# the crate itself are in bitmagnet-proofs/README.md.
+
+[programs.planner]
+cargo = "-p bitmagnet-queue --test lean_batch_planner"
+helpers = { BITMAGNET_LEAN_BATCH_PLANNER = "lean-batch-planner" }
+
+[[bugs]]
+name = "the job of a page is dropped"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "self.jobs.push(job_for(plan, &self.message)?);", new = "let _ = job_for(plan, &self.message)?;" },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs: fewer than in Lean" },
+]
+
+[[bugs]]
+name = "the job of a page goes before those that were there"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "self.jobs.push(job_for(plan, &self.message)?);", new = "self.jobs.insert(0, job_for(plan, &self.message)?);" },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.infoHashes" },
+]
+
+[[bugs]]
+name = "the job of a page is added twice"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "self.jobs.push(job_for(plan, &self.message)?);", new = '''
+self.jobs.push(job_for(plan, &self.message)?);
+            self.jobs.push(job_for(plan, &self.message)?);''' },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs: more than in Lean" },
+]
+
+[[bugs]]
+name = "the planner forgets what the crate said to the page"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = '''
+        self.chunk = answer.next;
+''', new = "" },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at shouldQuery: true, and in Lean false" },
+]
+
+[[bugs]]
+name = "there is never a job for the next chunk"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "if !end.done {", new = "if false {" },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs: fewer than in Lean" },
+]
+
+[[bugs]]
+name = "the next chunk starts where this one started"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "continuation.info_hash_greater_than = max_info_hash;", new = "" },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[1].payload.infoHashGreaterThan: " },
+]
+
+[[bugs]]
+name = "the next chunk is no longer only for orphans"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "continuation.info_hash_greater_than = max_info_hash;", new = '''
+continuation.info_hash_greater_than = max_info_hash;
+            continuation.orphans = false;''' },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.orphans: false, and in Lean true" },
+]
+
+[[bugs]]
+name = "the plan says the opposite about the end"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "done: end.done,", new = "done: !end.done," },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.done: true, and in Lean false" },
+]
+
+[[bugs]]
+name = "the page size and the chunk size are swapped"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = '''
+page_size: message.batch_size,
+                chunk_size: message.chunk_size,''', new = '''
+page_size: message.chunk_size,
+                chunk_size: message.batch_size,''' },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at shouldQuery: " },
+]
+
+[[bugs]]
+name = "the flag for the APIs is not read"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "apis_disabled: message.apis_disabled(),", new = "apis_disabled: false," },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].priority: 10, and in Lean 4" },
+]
+
+[[bugs]]
+name = "a job has the default priority"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "QueueJobOptions::default().with_priority(plan.priority()),", new = "QueueJobOptions::default()," },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].priority: 0, and in Lean " },
+]
+
+[[bugs]]
+name = "a job has the default mode"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "classify_mode: batch.classify_mode,", new = "classify_mode: 0," },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.classifyMode: 0, and in Lean " },
+]
+
+[[bugs]]
+name = "a job has no flags"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "classifier_flags: batch.classifier_flags.clone(),", new = "classifier_flags: None," },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.classifierFlags: null, and in Lean {" },
+]
+
+[[bugs]]
+name = "a job has its torrents in the opposite order"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "plan.hashes().iter().copied();", new = "plan.hashes().iter().rev().copied();" },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.infoHashes[0]: " },
+]
+
+[[bugs]]
+name = "each question starts where the chunk started"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "after_exclusive: self.max_info_hash(),", new = "after_exclusive: self.message.info_hash_greater_than," },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at selection.afterExclusive: " },
+]
+
+[[bugs]]
+name = "a question has no limit"
+file = "crates/bitmagnet-queue/src/batch.rs"
+edits = [
+  { old = "limit: self.message.batch_size,", new = "limit: 0," },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at selection.limit: 0, and in Lean " },
+]
+
+[[bugs]]
+name = "the priority is low unless the flag for the APIs is true"
+file = "crates/bitmagnet-queue/src/message.rs"
+edits = [
+  { old = '''
+== Some(false)
+''', new = '''
+!= Some(true)
+''' },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].priority: 4, and in Lean 10" },
+]
+
+[[bugs]]
+name = "the default page size is 1,000"
+file = "crates/bitmagnet-queue/src/message.rs"
+edits = [
+  { old = "params.batch_size = 100;", new = "params.batch_size = 1000;" },
+]
+caught_by = [
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.batchSize: 1000, and in Lean 100" },
+]
