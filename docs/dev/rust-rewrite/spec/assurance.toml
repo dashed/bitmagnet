@@ -124,6 +124,7 @@ guarantees = ["crawler-stages", "batch-plan", "worker-keeps-torrents", "index-fo
 
 [[guarantee]]
 id = "dht-decoder"
+rules = ["dht-decoder"]
 part = "DHT messages"
 promise = "Every packet from the network becomes a message that keeps the rules, or an error"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/inbound.rs"]
@@ -138,7 +139,6 @@ accept = "The harnesses run in CI, each kind of message is shown to be reachable
 priority = "P0"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
-rules = ["dht-decoder"]
 
 [[guarantee]]
 id = "compact-values"
@@ -160,6 +160,7 @@ target = 5
 
 [[guarantee]]
 id = "dht-loop"
+rules = ["dht-loop"]
 part = "DHT messages"
 promise = "No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs"]
@@ -177,10 +178,10 @@ accept = "The harness runs in CI, and a wait of nothing and a loop that never gi
 priority = "P1"
 target = 5
 needs = ["dht-decoder"]
-rules = ["dht-loop"]
 
 [[guarantee]]
 id = "dht-routing-tree"
+rules = ["dht-routing-tree"]
 part = "DHT messages"
 promise = "The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true"
 owner = ["bitmagnet-rs/crates/bitmagnet-routing-tree/src/lib.rs"]
@@ -198,10 +199,10 @@ accept = "Official Lean accepts the proofs in CI, the translation is made again 
 priority = "P0"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
-rules = ["dht-routing-tree"]
 
 [[guarantee]]
 id = "dht-table"
+rules = ["dht-table"]
 part = "DHT messages"
 promise = "The node table, the hash table and the map by address agree with each other after every change"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/ktable_core.rs"]
@@ -214,10 +215,10 @@ accept = "The driver runs in CI, a table that refuses everything is refused, and
 priority = "P1"
 target = 5
 needs = ["dht-routing-tree"]
-rules = ["dht-table"]
 
 [[guarantee]]
 id = "dht-transactions"
+rules = ["dht-transactions"]
 part = "DHT messages"
 promise = "Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs"]
@@ -235,12 +236,12 @@ accept = "An answer from another address, a second answer and an answer after th
 priority = "P1"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
-rules = ["dht-transactions"]
 
 # ---- Crawler ----
 
 [[guarantee]]
 id = "crawler-stages"
+rules = ["crawler-stages", "stage-books"]
 part = "DHT crawler"
 promise = "Each hash gets through the stages, or leaves for a reason that is counted"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
@@ -258,13 +259,13 @@ accept = "Each stage uses the module, no stage has a queue or a set of tasks of 
 priority = "P0"
 target = 5
 needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
-rules = ["crawler-stages", "stage-books"]
 [guarantee.only_in]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
 'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
 [[guarantee]]
 id = "stage-books"
+rules = ["stage-books"]
 part = "DHT crawler"
 promise = "The books of a stage count each hash and each result once, and let no more batches work than its limit"
 owner = ["bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
@@ -283,7 +284,6 @@ accept = "Official Lean accepts the proofs in CI, the translation is made again 
 priority = "P0"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
-rules = ["stage-books"]
 
 [[guarantee]]
 id = "crawler-stop"
@@ -330,6 +330,7 @@ target = 3
 
 [[guarantee]]
 id = "program-end"
+rules = ["program-end"]
 part = "DHT crawler"
 promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take"
 owner = ["bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"]
@@ -346,7 +347,6 @@ technique = "Types for the ways around it. Kani for the arithmetic, which has no
 accept = "A proof covers every limit."
 priority = "P1"
 target = 4
-rules = ["program-end"]
 [guarantee.only_in]
 'SignalKind::terminate|signal::ctrl_c\(' = ["bitmagnet-common/src/signals.rs"]
 'hyper(_util)?::server|serve_connection\(' = ["bitmagnet-program/src/http.rs"]
@@ -355,6 +355,7 @@ rules = ["program-end"]
 
 [[guarantee]]
 id = "crawler-save"
+rules = ["crawler-save"]
 part = "DHT crawler"
 promise = "A batch of torrents is saved together with jobs that will read it, or not at all"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs"]
@@ -370,7 +371,6 @@ accept = "`INSERT INTO queue_jobs` is left in one file of the workspace, and the
 priority = "P0"
 target = 3
 needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issues/39)"]
-rules = ["crawler-save"]
 [guarantee.only_in]
 'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
 # One place decides which answers are unknown, and one what a stage does then. A scrape needs a `Saved`.
@@ -378,6 +378,7 @@ rules = ["crawler-save"]
 
 [[guarantee]]
 id = "crawler-metadata"
+rules = ["crawler-metadata"]
 part = "DHT crawler"
 promise = "Metadata is taken only if it has the hash that was asked for"
 owner = ["bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs"]
@@ -390,7 +391,6 @@ accept = "Code that has parsed metadata has proof of the comparison in its type,
 priority = "P1"
 target = 5
 needs = ["dht-decoder"]
-rules = ["crawler-metadata"]
 
 [[guarantee]]
 id = "identities"
@@ -491,6 +491,7 @@ needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#52](https://
 
 [[guarantee]]
 id = "worker-loop"
+rules = ["worker-loop"]
 part = "Queue"
 promise = "A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time"
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs"]
@@ -507,13 +508,13 @@ accept = "It holds now: a worker with a loop of its own does not compile, as it 
 priority = "P1"
 target = 4
 needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
-rules = ["worker-loop"]
 [guarantee.only_in]
 # One poll without the loop. Only tests call it, and as a method, which Semguard doesn't see.
 '\brun_once\(' = ["bitmagnet-processor/src/worker.rs"]
 
 [[guarantee]]
 id = "batch-plan"
+rules = ["batch-plan"]
 part = "Queue"
 promise = "A batch plans each torrent that it selects exactly once, and ends"
 owner = ["bitmagnet-rs/crates/bitmagnet-batch-plan/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs"]
@@ -531,7 +532,6 @@ accept = "Official Lean accepts the proofs in CI, the translation is made again 
 priority = "P1"
 target = 5
 needs = ["dht-routing-tree"]
-rules = ["batch-plan"]
 
 [[guarantee]]
 id = "batch-jobs"
@@ -734,6 +734,7 @@ needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#94](https://
 
 [[guarantee]]
 id = "filter-cells"
+rules = ["filter-cells"]
 part = "Classification and deletion"
 promise = "A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found"
 owner = ["bitmagnet-rs/crates/bitmagnet-bloom/src/lib.rs"]
@@ -749,7 +750,6 @@ technique = "Kani, for every value of a byte, an index and a start."
 accept = "The harnesses run in CI, and a wrong mask, a wrong shift and a decrement below zero are each refused."
 priority = "P0"
 target = 5
-rules = ["filter-cells"]
 
 [[guarantee]]
 id = "parsers"
@@ -809,6 +809,7 @@ target = 5
 
 [[guarantee]]
 id = "parquet-publish"
+rules = ["parquet-publish"]
 part = "Search and storage"
 promise = "What the manifest names is complete and on disk, whenever the power fails"
 owner = ["bitmagnet-rs/crates/bitmagnet-parquet/src/publish.rs", "bitmagnet-rs/crates/bitmagnet-common/src/on_disk.rs"]
@@ -825,7 +826,6 @@ accept = "It holds now: a file that was not synced can't be named, because that 
 priority = "P1"
 target = 4
 needs = ["[#82](https://github.com/dashed/bitmagnet/issues/82)", "[#91](https://github.com/dashed/bitmagnet/pull/91)"]
-rules = ["parquet-publish"]
 [guarantee.only_in]
 'fs::rename\(' = ["bitmagnet-common/src/on_disk.rs", "bitmagnet-parquet/src/export.rs", "bitmagnet-search/src/pathsearch/prefix.rs"]
 
@@ -846,6 +846,7 @@ needs = ["parquet-publish", "[#101](https://github.com/dashed/bitmagnet/issues/1
 
 [[guarantee]]
 id = "search-answers"
+rules = ["search-answers"]
 part = "Search and storage"
 promise = "Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again"
 owner = ["bitmagnet-rs/crates/bitmagnet-service/src/torrents.rs"]
@@ -860,10 +861,10 @@ technique = "Kani on that function, for every answer of the index and every erro
 accept = "The routers that the model refuses are refused by the proof as well."
 priority = "P2"
 target = 5
-rules = ["search-answers"]
 
 [[guarantee]]
 id = "search-pages"
+rules = ["search-pages"]
 part = "Search and storage"
 promise = "The pages of a torrent search neither skip nor repeat a torrent while nothing changes"
 owner = ["bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs"]
@@ -874,7 +875,6 @@ technique = "Spock updates the real index while a client reads page by page."
 accept = "An order that depends on the place in the index is refused."
 priority = "P2"
 target = 3
-rules = ["search-pages"]
 
 [[guarantee]]
 id = "torznab-pages"
