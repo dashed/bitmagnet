@@ -953,6 +953,40 @@ priority = "P1"
 target = 3
 needs = ["[#37](https://github.com/dashed/bitmagnet/issues/37)", "[#90](https://github.com/dashed/bitmagnet/pull/90)"]
 
+# ---- Importer ----
+
+[[guarantee]]
+id = "import-lines"
+part = "Importer"
+promise = "The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held"
+owner = ["bitmagnet-rs/crates/bitmagnet-import-lines/src/lib.rs"]
+programs = ["bitmagnet-importer"]
+state = "Taking one byte at a time makes the pieces irrelevant. A test compares the lines of every text of up to seven bytes with the standard library's."
+missing = "The proof."
+change = "None: it is a crate of its own without dependencies."
+technique = "Aeneas on that crate."
+accept = "Official Lean accepts the proofs in CI, and planted bugs in the crate each break one."
+priority = "P1"
+target = 5
+needs = ["[#40](https://github.com/dashed/bitmagnet/issues/40)"]
+
+[[guarantee]]
+id = "import-record"
+part = "Importer"
+promise = "A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field"
+owner = ["bitmagnet-rs/crates/bitmagnet-importer/src/record.rs", "bitmagnet-rs/crates/bitmagnet-importer/src/json.rs"]
+programs = ["bitmagnet-importer"]
+state = "20,000 generated lines are compared with Go in CI. The test has the list of what Rust refuses and Go takes, such as a hint that the worker can't read. What Rust takes and Go doesn't is a whole number where a text belongs."
+missing = "Planted bugs that the comparison has to find."
+change = "None: `Record::read` is the only way to an item."
+technique = "Ephyra, against the running Go code."
+accept = "A reader that refuses everything is refused, and so is one that takes every hint."
+priority = "P1"
+target = 3
+needs = ["[#40](https://github.com/dashed/bitmagnet/issues/40)"]
+[guarantee.only_in]
+'\bitem: Item \{' = ["bitmagnet-importer/src/record.rs"]
+
 # ---- Web app ----
 
 [[guarantee]]

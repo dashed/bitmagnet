@@ -59,6 +59,8 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
+| Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | none | L5 | P1 |
+| Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
 
 ## DHT messages
@@ -782,6 +784,41 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 - **Way to L3:** Spock drives the real server over HTTP. Generated requests are compared with Go.
 - **Done when:** A server that always sends an empty feed is refused, and so is the old order.
 - **Depends on:** [#37](https://github.com/dashed/bitmagnet/issues/37), [#90](https://github.com/dashed/bitmagnet/pull/90)
+
+## Importer
+
+### import-lines
+
+The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-import-lines/src/lib.rs`
+- **Programs:** `bitmagnet-importer`
+- **Ways around it:** none known
+- **Now:** none. Taking one byte at a time makes the pieces irrelevant. A test compares the lines of every text of up to seven bytes with the standard library's.
+- **Evidence:** none that gives a level
+- **Controls:** none yet
+- **Missing:** The proof.
+- **Architecture:** None: it is a crate of its own without dependencies.
+- **Way to L5:** Aeneas on that crate.
+- **Done when:** Official Lean accepts the proofs in CI, and planted bugs in the crate each break one.
+- **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
+
+### import-record
+
+A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-importer/src/record.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/json.rs`
+- **Programs:** `bitmagnet-importer`
+- **Choke points:** `\bitem: Item \{` only in `bitmagnet-importer/src/record.rs`
+- **Ways around it:** none known
+- **Now:** none. 20,000 generated lines are compared with Go in CI. The test has the list of what Rust refuses and Go takes, such as a hint that the worker can't read. What Rust takes and Go doesn't is a whole number where a text belongs.
+- **Evidence:** none that gives a level
+- **Controls:** none yet
+- **Missing:** Planted bugs that the comparison has to find.
+- **Architecture:** None: `Record::read` is the only way to an item.
+- **Way to L3:** Ephyra, against the running Go code.
+- **Done when:** A reader that refuses everything is refused, and so is one that takes every hint.
+- **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
 
 ## Web app
 

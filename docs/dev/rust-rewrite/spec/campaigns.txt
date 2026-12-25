@@ -1092,6 +1092,7 @@ generated file_extension       passed 20000 tests
 generated title_distance       passed 20000 tests
 generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
+generated import_line          passed 20000 tests
 
 [lean]
 
