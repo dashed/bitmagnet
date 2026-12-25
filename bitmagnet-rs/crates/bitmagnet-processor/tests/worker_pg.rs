@@ -1071,7 +1071,7 @@ async fn persisted_json_columns_use_gos_encoding() {
 
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn an_abstained_job_never_blocks_or_spins_and_its_exclusion_is_bounded() {
+async fn an_abstained_job_lets_others_pass_and_its_exclusion_is_bounded() {
     let pool = connect().await;
     reset(&pool).await;
     seed_fixture_torrents(&pool).await;
@@ -1125,7 +1125,8 @@ async fn an_abstained_job_never_blocks_or_spins_and_its_exclusion_is_bounded() {
         AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
     ));
 
-    // No spin: half a second of polling (25 idle intervals) claims nothing.
+    // Half a second of polling claims nothing more. This doesn't show whether the loop
+    // pauses between polls: `the_hard_cases_follow_the_model` does.
     let _ = tokio::time::timeout(
         Duration::from_millis(500),
         worker.run_until(std::future::pending()),
