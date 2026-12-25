@@ -41,9 +41,11 @@ impl Measures {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_end_drops_what_is_being_gathered() {
         let measures = Measures::default();
         assert!(measures.gather().await.unwrap().is_empty(), "nothing yet");
@@ -61,7 +63,9 @@ mod tests {
             tokio::task::yield_now().await;
         }
         measures.end();
-        assert!(page.await.unwrap().unwrap().is_empty());
+        let page = tokio::time::timeout(Duration::from_secs(1), page).await;
+        let page = page.expect("nobody waits for it any more");
+        assert!(page.unwrap().unwrap().is_empty());
         assert_eq!(Arc::strong_count(&used), 1);
     }
 }
