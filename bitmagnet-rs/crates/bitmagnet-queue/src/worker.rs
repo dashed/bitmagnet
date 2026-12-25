@@ -36,7 +36,7 @@ use sqlx::PgPool;
 use tokio::time::Instant;
 
 use crate::claim::{Claim, Claimed};
-use crate::cleanup::{Cleanup, Sweeper};
+use crate::cleanup::{batch_limit, Cleanup, Sweeper};
 use crate::{AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, QueuePgError};
 
 /// What a queue supplies. [`work`] calls these one at a time, never two at once.
@@ -94,9 +94,6 @@ pub enum Event<'a> {
     /// most, or a second if that is longer.
     CleansUp,
 }
-
-/// For a worker that is stopped without a grace: a batch needs some time.
-const SHORTEST_CLEANUP: Duration = Duration::from_secs(1);
 
 /// How long the loop waits for each thing.
 #[derive(Debug, Clone)]
@@ -423,9 +420,7 @@ impl<Q: QueueWork> Worker<'_, Q> {
             return;
         }
         self.queue.seen(Event::CleansUp);
-        // PostgreSQL notices a dropped batch only after a while. It has to be over
-        // before the grace is, whoever changes that.
-        let limit = (self.pace.stop_grace / 2).max(SHORTEST_CLEANUP);
+        let limit = batch_limit(self.pace.stop_grace);
         tokio::select! {
             biased;
             () = stop.given() => {}
