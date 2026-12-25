@@ -532,6 +532,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+mod drive;
+
+#[cfg(test)]
 mod tests {
     use std::collections::{HashSet, VecDeque};
     use std::net::{Ipv4Addr, Ipv6Addr};
