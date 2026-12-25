@@ -46,6 +46,39 @@ theorem Carries.costs {c : Stages n} {places : Fin n → Nat} {saved ticks : Nat
     _ ≤ c.cost i * (places i * ticks) := Nat.mul_le_mul_left _ (carries i)
     _ = c.cost i * places i * ticks := by ring
 
+/-! ## A rate limit -/
+
+theorem countP_le_add {α : Type} {p q r : α → Bool} (cover : ∀ a, p a → q a ∨ r a) (l : List α) :
+    l.countP p ≤ l.countP q + l.countP r := by
+  induction l with
+  | nil => simp
+  | cons a l ih =>
+    have := cover a
+    simp only [List.countP_cons]
+    cases hp : p a <;> cases hq : q a <;> cases hr : r a <;> simp_all <;> omega
+
+/-- Whoever starts at most `starts` pieces in each `period`, and is done with each after `periods` of them, never has
+more than `starts * periods` in hand. -/
+theorem atWork_le_of_startsAtMost {starts period periods : Nat} {pieces : List Piece}
+    (limit : StartsAtMost starts period pieces) (short : ∀ p ∈ pieces, p.held ≤ periods * period) (tick : Nat) :
+    atWork pieces tick ≤ starts * periods := by
+  have started (q : Nat) :
+      pieces.countP (fun p => p.start ≤ tick && tick < p.start + q * period) ≤ starts * q := by
+    induction q with
+    | zero =>
+      refine Nat.le_of_eq (List.countP_eq_zero.2 fun p _ => ?_)
+      simp only [Nat.zero_mul, Nat.add_zero, Bool.and_eq_true, decide_eq_true_eq]
+      omega
+    | succ q ih =>
+      have window := limit (tick + 1 - (q + 1) * period)
+      refine (countP_le_add (fun p => ?_) pieces).trans (Nat.add_le_add ih window)
+      simp only [Bool.and_eq_true, decide_eq_true_eq, Nat.add_mul, Nat.one_mul]
+      omega
+  refine (List.countP_mono_left fun p mem => ?_).trans (started periods)
+  have := short p mem
+  simp only [Piece.isAtWork, Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
 /-! ## Steady work -/
 
 /-- When stage `i` can begin with what came in at tick 0. -/
