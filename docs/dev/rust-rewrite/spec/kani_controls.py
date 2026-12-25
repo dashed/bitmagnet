@@ -30,6 +30,7 @@ SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 TABLE = "bitmagnet-dht", "src/transaction/table.rs", "transaction::table::proofs"
 ORDER = "bitmagnet-program", "src/order.rs", "order::proofs"
+ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_crawler_maintenance_supervisor::ends::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
@@ -310,6 +311,31 @@ CONTROLS = {
          "wait == expected", ("if in_a_row >= GONE_AFTER {", "if in_a_row == GONE_AFTER {")),
         ("the socket gets one more try", "the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure",
          "waited == ", ("GONE_AFTER: u32 = 5;", "GONE_AFTER: u32 = 6;")),
+    ],
+    ENDS: [
+        ("whoever had ended when the stop came is not noticed",
+         "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task", "good exactly if it was stopped",
+         ("if !self.is_told {", "if false {")),
+        ("whoever hears the stop has ended by itself",
+         "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task", "good exactly if it was stopped",
+         ("if !self.is_told {", "if true {")),
+        ("every stop from outside is a good end",
+         "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task", "good exactly if it was stopped",
+         ("first.is_none() && ended_early.is_empty() && !has_failed",
+          "first.is_none() && !(ended_early.is_empty() && has_failed)")),
+        ("a task that failed is hidden", "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task",
+         "good exactly if it was stopped", (" && !has_failed", " && (has_failed || !has_failed)")),
+        ("no end is good", "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task",
+         "good exactly if it was stopped", ("first.is_none() &&", "first.is_some() &&")),
+        ("a panic is hidden", "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task",
+         "a panic is no end", ("(!self.is_one_lost).then(", "true.then(")),
+        ("a task is named as the reason for a stop from outside",
+         "an_end_names_who_ended_by_itself_and_who_was_first", "who was first",
+         ("Some(child) if !self.is_asked =>", "Some(child) =>")),
+        ("the last one is named as the first", "an_end_names_who_ended_by_itself_and_who_was_first",
+         "who was first", ("self.ended_early.first()", "self.ended_early.last()")),
+        ("only one task is named", "an_end_names_who_ended_by_itself_and_who_was_first", "each is named once",
+         ("if !self.is_told {", "if !self.is_told && self.ended_early.is_empty() {")),
     ],
     TABLE: [
         ("an ID is free as soon as its query has ended", "the_id_rests_after_a_query_that_was_sent_and_is_free_after_another",
