@@ -242,7 +242,7 @@ impl<R> Books<R> {
 pub(crate) enum Rest<R> {
     /// They leave the crawler here, for this reason.
     Leave(R),
-    /// Something goes to the next stage for them.
+    /// Something goes to the next stage for it: only one is left.
     GoOn(Found),
     /// The crawler stops, and the stage gives them up.
     GivenUp,
@@ -360,7 +360,10 @@ impl<S: Stage> Held<S> {
     pub(super) fn end(&mut self, rest: Rest<S::Reason>) {
         self.back_into_the_books(match rest {
             Rest::Leave(reason) => Ending::Left(reason.index()),
-            Rest::GoOn(Found(())) => Ending::WentOn,
+            Rest::GoOn(Found(())) => {
+                debug_assert!(self.items() <= 1, "something was found for one item");
+                Ending::WentOn
+            }
             Rest::GivenUp => Ending::GaveUp,
         });
     }

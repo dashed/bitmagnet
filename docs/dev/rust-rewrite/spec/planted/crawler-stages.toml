@@ -29,18 +29,16 @@ name = "the results are handed on after the task has ended"
 file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [
   { old = """
-    let worked = stage.work(input, &mut held).await;
+    let rest = stage.work(input, &mut held).await;
 """, new = """
-    let worked = stage.work(input, &mut held).await;
+    let rest = stage.work(input, &mut held).await;
     tokio::spawn(async move {
 """ },
   { old = """
-        None => Ending::GaveUp,
-    });
+    held.end(rest);
 }
 """, new = """
-        None => Ending::GaveUp,
-    });
+    held.end(rest);
     });
 }
 """ },
@@ -325,10 +323,10 @@ file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
   { old = """
                 attempts.stopped();
-                return None;
+                return Rest::GivenUp;
 """, new = """
                 attempts.stopped();
-                return Some(());
+                return Rest::Leave(Why::AllFailed);
 """ },
 ]
 caught_by = [
@@ -365,10 +363,10 @@ name = "triage takes a new hash for one that only lacks its counts"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
   { old = """
-            return Route::New;
+            return Some(Route::New);
         };
 """, new = """
-            return Route::Scraped;
+            return Some(Route::Scraped);
         };
 """ },
 ]
@@ -402,28 +400,20 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a hash that is known takes no route"
+name = "a hash that is known counts as blocked"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
-  { old = """
-            held.done(1);
-            held.found((route, requests[&info_hash]));
-""", new = """
-            held.done(1);
-            if route != Route::Known {
-                held.found((route, requests[&info_hash]));
-            }
-""" },
+  { old = "        held.all_leave(Why::Known)\n", new = "        held.all_leave(Why::Blocked)\n" },
 ]
 caught_by = [
-  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "scraped: 2, known: 0, blocked: 0" },
+  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "scraped: 2, known: 0, blocked: 1" },
 ]
 
 [[bugs]]
-name = "a blocked hash is not counted"
+name = "a blocked hash waits for the lookup too"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
-  { old = "        counts.of(Route::Blocked).add(blocked);\n", new = "" },
+  { old = "        held.leave(hashes.len() - allowed.len(), Why::Blocked);\n", new = "" },
 ]
 caught_by = [
   { program = "crawler", test = "info_hash_triage::tests::shutdown_cancels_a_blocked_lookup_dependency_and_accounts_batch", message = "left: 0 right: 1" },
@@ -449,11 +439,11 @@ name = "a hash is refused because the one before it had to wait in another route
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
   { old = """
-    blocked: Counter,
+    scraped: Counter,
 }
 
 impl TriageCounts""", new = """
-    blocked: Counter,
+    scraped: Counter,
     was_full: std::sync::atomic::AtomicBool,
 }
 
