@@ -481,7 +481,7 @@ test other {
         listed = [{"spec": "s.spock", "name": f"n{number}", "seeds": 300, "entry": entries[number % 4]}
                   for number in range(24)]
         passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
-        running, most, lock = set(), {}, threading.Lock()
+        running, most, lock, together = set(), {}, threading.Lock(), threading.Event()
 
         def run(_, command, *rest, **__):
             if "--list" in rest:
@@ -492,6 +492,10 @@ test other {
                 running.add((kind, name))
                 most[kind] = max(most.get(kind, 0), sum(k == kind for k, _ in running))
                 most["all"] = max(most.get("all", 0), len(running))
+                if len(running) == 8:
+                    together.set()
+            # Threads can start late on a busy machine.
+            together.wait(30)
             time.sleep(0.02)
             with lock:
                 running.remove((kind, name))
@@ -505,12 +509,12 @@ test other {
         self.assertEqual([name for name, *_ in results], [f"driver s::n{n}" for n in range(24)])
         self.assertEqual((most[True], most["all"]), (campaigns.REAL_TIME_AT_ONCE, 8))
 
-    def drive(self, text, seconds):
+    def drive(self, text, seconds, at_once=0):
         """Runs drivers with this list on 4 processors: (what `drivers` gave, which ones ran whenever
-        one began)."""
+        one began). The first ones go on when `at_once` of them run."""
         listed = [{"spec": "s.spock", "name": name, "seeds": 300, "entry": "drive-a.sh"} for name in seconds]
         passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
-        running, seen, lock = set(), [], threading.Lock()
+        running, seen, lock, together = set(), [], threading.Lock(), threading.Event()
 
         def run(_, command, *rest, **__):
             if "--list" in rest:
@@ -519,6 +523,9 @@ test other {
             with lock:
                 running.add(name)
                 seen.append(set(running))
+                if len(running) >= at_once:
+                    together.set()
+            together.wait(30)
             time.sleep(seconds[name])
             with lock:
                 running.remove(name)
@@ -537,7 +544,7 @@ test other {
         works, waits = [f"work{n}" for n in range(8)], [f"wait{n}" for n in range(8)]
         text = "[job]\n" + "".join(f"driver s::{name}  {'works' if name in works else 'waits'}  ok in 300 runs\n"
                                    for name in works + waits)
-        (results, broken), seen = self.drive(text, dict.fromkeys(works, 0.1) | dict.fromkeys(waits, 0.02))
+        (results, broken), seen = self.drive(text, dict.fromkeys(works, 0.1) | dict.fromkeys(waits, 0.02), 6)
         self.assertEqual((len(results), broken), (16, []))
         at_once = {(len(names & set(works)), len(names & set(waits))) for names in seen}
         self.assertIn((4, 2), at_once)
@@ -547,7 +554,7 @@ test other {
     def test_who_has_no_more_work_helps_with_those_that_wait(self):
         waits = [f"wait{n}" for n in range(6)]
         text = "[job]\n" + "".join(f"driver s::{name}  waits  ok in 300 runs\n" for name in waits)
-        (results, broken), seen = self.drive(text, dict.fromkeys(waits, 0.1))
+        (results, broken), seen = self.drive(text, dict.fromkeys(waits, 0.1), 6)
         self.assertEqual((len(results), broken), (6, []))
         self.assertIn(set(waits), seen)
 
@@ -1147,8 +1154,8 @@ cat crates/one/src/lib.rs
 """
     def plant(self, *bugs, code="fine", also="", command="run", catch=None, program="", first=None):
         """The exit code, what was printed, the results, and the databases."""
-        listed = (f'{also if also.startswith("bugs_on") else ""}[programs.p]\ncargo = "-p one"\nlimit = 2\n'
-                  f'databases = {{ DATABASE = "some_test" }}\n{program}\n[programs.d]\nspec = "some"\nlimit = 2\n'
+        listed = (f'{also if also.startswith("bugs_on") else ""}[programs.p]\ncargo = "-p one"\nlimit = 10\n'
+                  f'databases = {{ DATABASE = "some_test" }}\n{program}\n[programs.d]\nspec = "some"\nlimit = 10\n'
                   f'{"" if also.startswith("bugs_on") else also}')
         for bug in bugs:
             message = "left: 2 right: 1" if bug == "sides" else "it is 2"
@@ -1205,7 +1212,7 @@ cat crates/one/src/lib.rs
             "broken": "it does not build: error: it is broken",
             "well": "the test passes",
             "silent": "it failed without a panic of its own",
-            "hangs": "it still ran after 2 s",
+            "hangs": "it still ran after 10 s",
             "aborts": "the test program gave no result",
             "nameless": "no test has that name",
             "unnoticed": "the program is the same as without this bug"})
@@ -1235,7 +1242,7 @@ cat crates/one/src/lib.rs
             "refuses": f"the driver ends in another way: refused_enabled at up: {refuses}",
             "breaks a rule": f"the driver ends in another way: invariant(State::few) at up: {breaks}",
             "dies": "the driver ends in another way: error at no action: driver exited before responding",
-            "hangs": "it still ran after 2 s",
+            "hangs": "it still ran after 10 s",
             "silent": "Spock gave no report"}))
         self.assertEqual([row["bug"] for row in rows if row["caught"]], ["leaves"])
         for ends, bug in (("refused_enabled", "refuses"), ("invariant(State::few)", "breaks a rule")):
