@@ -36,6 +36,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
 | `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes. **Before #33 not in every part.** See [below](#cleaning-up-finished-jobs) |
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
+| `test_lists.spock` | Did every ignored test run in a job of `rust.yml`, although GitHub shows a list late, or that of an older attempt? | Yes, if `verified.py` compares the lists of the last attempts and wants one from each job. See [below](#what-ci-has-to-run) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `path_pages.spock` | Does a client that reads the path index page by page see each torrent once, although the index writes torrents again and merges its files in between? | Yes, as far as an offset can promise it. **Before #134 no.** See [below](#pages-of-the-path-index) |
@@ -89,14 +90,14 @@ Cargo and Go pass when a filter matches nothing, and `spock trace` accepts a rec
 early. So `campaigns.txt` lists each model, chart, driver, recorded run and generated campaign, and
 how it must end. The last step of a job compares that with what the tools reported, and fails if
 
-`campaigns.txt` covers the models and what is tested against them. For all other tests there is `every-test-ran`,
-the last job of `rust.yml`: `cargo test` leaves the `#[ignore]`d ones out and passes, so the job lists them all and
-fails if one of them passed in no job. A test that needs a database gets `#[ignore]` and fails without it. It never
-returns early.
-
 - a line did not run, or ended in another way: another rule, another step, fewer runs
 - something ran that has no line, or ran twice
 - a tool or a recording was missing or broken
+
+`campaigns.txt` covers the models and what is tested against them. For all other tests: `cargo test` leaves the
+`#[ignore]`d ones out and passes. So the job `test` lists them all, each job that runs some uploads which ones as
+`ran-JOB`, and `.github/verified.py` says no if one of them passed in no job, or if a list is missing. A test that
+needs a database gets `#[ignore]` and fails without it. It never returns early.
 
 **To add a model, a `test` block, a chart or an Ephyra property, add its line to `campaigns.txt`.**
 Without it the job fails, and prints the line and the section that it goes in. A `drive-*.sh` that no
