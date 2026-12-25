@@ -232,7 +232,10 @@ type extDict struct {
 	Piece   int `bencode:"piece"`
 }
 
-const maxMetadataSize = 10 * 1024 * 1024
+const (
+	maxMetadataSize = 10 * 1024 * 1024
+	pieceSize       = 16 * 1024
+)
 
 func exHandshake(rw io.ReadWriter) (metadataSize uint, utMetadata uint8, err error) {
 	if _, writeErr := rw.Write([]byte("\x00\x00\x00\x1a\x14\x00d1:md11:ut_metadatai1eee")); err != nil {
@@ -307,9 +310,10 @@ func uintToBigEndian4(i uint) []byte {
 
 func readAllPieces(r io.Reader, metadataSize uint) ([]byte, error) {
 	metadataBytes := make([]byte, metadataSize)
+	size, receivedSize := len(metadataBytes), 0
+	received := map[int]bool{}
 
-	receivedSize := uint(0)
-	for receivedSize < metadataSize {
+	for receivedSize < size {
 		rUmMessage, err := readUmMessage(r)
 		if err != nil {
 			return nil, err
@@ -334,35 +338,27 @@ func readAllPieces(r io.Reader, metadataSize uint) ([]byte, error) {
 		if rExtDict.MsgType == 1 { // data
 			// Get the unread bytes!
 			metadataPiece := rMessageBuf.Bytes()
-			// BEP 9 explicitly states:
-			//   > If the piece is the last piece of the metadata, it may be less than 16kiB. If
-			//   > it is not the last piece of the metadata, it MUST be 16kiB.
-			//
-			// Hence...
-			//   ... if the length of metadataPiece is more than 16kiB, we err.
-			if len(metadataPiece) > 16*1024 {
-				return nil, errors.New("metadataPiece > 16kiB")
-			}
-
-			receivedSize += uint(len(metadataPiece))
-			// ... if the length of @metadataPiece is less than 16kiB AND metadataBytes is NOT
-			// complete then we err.
-			if len(metadataPiece) < 16*1024 && receivedSize != metadataSize {
-				return nil, errors.New("metadataPiece < 16 kiB but incomplete")
-			}
-
-			if receivedSize > metadataSize {
-				return nil, errors.New("receivedSize > metadataSize")
-			}
+			piece := rExtDict.Piece
 
 			// The number is compared before it is multiplied: a large one would overflow.
-			piece := rExtDict.Piece
-			if piece < 0 || piece > len(metadataBytes)/(16*1024) ||
-				piece*16*1024+len(metadataPiece) > len(metadataBytes) {
+			if piece < 0 || piece > (size-1)/pieceSize {
 				return nil, errors.New("metadataPiece is outside of the metadata")
 			}
 
-			copy(metadataBytes[piece*16*1024:], metadataPiece)
+			if received[piece] {
+				return nil, errors.New("metadataPiece has come before")
+			}
+
+			// BEP 9: each piece has 16 KiB, and only the last one has what is left. They may come in any order.
+			offset := piece * pieceSize
+			if len(metadataPiece) != min(pieceSize, size-offset) {
+				return nil, errors.New("metadataPiece has a wrong length")
+			}
+
+			copy(metadataBytes[offset:], metadataPiece)
+
+			received[piece] = true
+			receivedSize += len(metadataPiece)
 		}
 	}
 

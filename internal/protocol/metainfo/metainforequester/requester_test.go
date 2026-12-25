@@ -81,8 +81,6 @@ func data(piece int, bytes string) string {
 func TestRequest(t *testing.T) {
 	t.Parallel()
 
-	const pieceSize = 16 * 1024
-
 	hashes := strings.Repeat("a", 40_000)
 	info := "d6:lengthi65536000e4:name9:some name12:piece lengthi32768e6:pieces40000:" + hashes + "e"
 	infoHash := protocol.ID(sha1.Sum([]byte(info)))
@@ -117,7 +115,7 @@ func TestRequestRefuses(t *testing.T) {
 	const deep = 10*1024*1024 - 100
 
 	hundred := strings.Repeat("x", 100)
-	full := strings.Repeat("x", 16*1024)
+	full := strings.Repeat("x", pieceSize)
 
 	for name, c := range map[string]struct {
 		handshake string
@@ -127,13 +125,13 @@ func TestRequestRefuses(t *testing.T) {
 		"a piece far after the end":      {handshake(100), []string{data(999_999, hundred)}},
 		"a piece before the start":       {handshake(100), []string{data(-1, hundred)}},
 		"a piece whose offset overflows": {handshake(100), []string{data(1<<50, hundred)}},
-		"a piece that reaches past the end": {handshake(16*1024 + 100), []string{
-			data(1, strings.Repeat("x", 16*1024)),
+		"a piece that reaches past the end": {handshake(pieceSize + 100), []string{
+			data(1, strings.Repeat("x", pieceSize)),
 		}},
-		"a short piece before the last": {handshake(16*1024 + 100), []string{data(0, hundred)}},
-		"a last piece that is too long": {handshake(16*1024 + 100), []string{data(1, hundred+"x")}},
-		"a piece that comes twice":      {handshake(2*16*1024 + 100), []string{data(0, full), data(0, full)}},
-		"a piece in the place of another": {handshake(2*16*1024 + 100), []string{
+		"a short piece before the last": {handshake(pieceSize + 100), []string{data(0, hundred)}},
+		"a last piece that is too long": {handshake(pieceSize + 100), []string{data(1, hundred+"x")}},
+		"a piece that comes twice":      {handshake(2*pieceSize + 100), []string{data(0, full), data(0, full)}},
+		"a piece in the place of another": {handshake(2*pieceSize + 100), []string{
 			data(0, full), data(0, full), data(2, hundred),
 		}},
 		"a deep handshake": {"d1:z" + strings.Repeat("l", deep), nil},
