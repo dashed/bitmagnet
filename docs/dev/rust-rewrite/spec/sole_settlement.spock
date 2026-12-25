@@ -34,6 +34,8 @@ const DELETES_ALONE: Bool;
 // asks for the hashes of its missing torrents. So a later run knows which ones an earlier run has
 // deleted, and does again what is left to do.
 const KNOWS_THE_DELETED: Bool;
+// Whether that transaction really blocks the hash.
+const BLOCKS_THE_DELETED: Bool;
 // The write leaves alone a torrent to delete that has changed since it was read, and the
 // transaction that settles the job puts it back into the queue. stale_results.spock has more of
 // that: the torrents to classify, and what changes after the write.
@@ -99,6 +101,8 @@ struct State {
     wanted: Set<Torrent>,
     persisted: Set<Torrent>,
     deleted: Set<Torrent>,
+    // Torrents whose hash is in the filter.
+    blocked: Set<Torrent>,
     failed: Set<Torrent>,
     crashes: 0..=CRASHES,
     changes: 0..=CHANGES,
@@ -139,6 +143,7 @@ impl State {
             wanted: all_torrents,
             persisted: {},
             deleted: {},
+            blocked: {},
             failed: {},
             crashes: 0,
             changes: 0,
@@ -160,6 +165,7 @@ impl State {
             wanted: {},
             persisted: {},
             deleted: {},
+            blocked: {},
             failed: {},
             crashes: 0,
             changes: 0,
@@ -431,10 +437,12 @@ impl State {
         require self.unwritable(job - bad - doomed) == {};
         let changed = {t for t in doomed if self.kind[t] != Doomed};
         let left = if RECHECKS { changed } else { {} };
+        let gone = doomed - left;
         Self {
             ..self,
             persisted: self.persisted | (job - bad - doomed),
-            deleted: self.deleted | (doomed - left),
+            deleted: self.deleted | gone,
+            blocked: self.blocked | if BLOCKS_THE_DELETED { gone } else { {} },
             phase: Persisted { job, bad, changed: left },
             wrongly_deleted: self.wrongly_deleted | (changed - left),
         }
@@ -586,6 +594,11 @@ impl State {
         self.deleted & self.failed == {}
     }
 
+    // One that is gone and not blocked comes back, and one that is blocked and there gets no news.
+    fn blocks_what_is_gone(self) -> Bool {
+        self.blocked == self.deleted
+    }
+
     fn fails_once(self) -> Bool {
         self.failed_twice == {}
     }
@@ -614,6 +627,7 @@ impl State {
         && self.rows == next.rows
         && self.persisted == next.persisted
         && self.deleted == next.deleted
+        && self.blocked == next.blocked
         && self.failed == next.failed
     }
 
@@ -650,6 +664,7 @@ model sole_worker {
     const REFUSED_WRITE_IS_A_SPLIT = true;
     const DELETES_ALONE = true;
     const KNOWS_THE_DELETED = true;
+    const BLOCKS_THE_DELETED = true;
     const RECHECKS = true;
     const CHANGES = 1;
     const ONE_JOB_PER_POLL = false;
@@ -662,6 +677,7 @@ model sole_worker {
         State::good_torrents_never_fail,
         State::deleted_never_fail,
         State::deletes_what_it_read,
+        State::blocks_what_is_gone,
     ];
     properties = [
         State::queue_drains,
@@ -729,6 +745,15 @@ model bug_misses_what_it_deleted {
     properties = [];
     fairness = [];
     expect = invariant(State::deleted_never_fail);
+}
+
+// The torrent is deleted, and the crawler brings it back.
+model bug_blocks_nothing {
+    ..bug_misses_what_it_deleted;
+    const KNOWS_THE_DELETED = true;
+    const BLOCKS_THE_DELETED = false;
+    invariants = [State::blocks_what_is_gone];
+    expect = invariant(State::blocks_what_is_gone);
 }
 
 // Go, and the worker before: one torrent that PostgreSQL refuses fails the others too.

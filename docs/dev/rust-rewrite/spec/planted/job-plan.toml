@@ -38,6 +38,18 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "torrents that failed and torrents that had changed take each other's place"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "let failed = self.pick(seen, Seen::Failed, failed);", new = "let failed = self.pick(seen, Seen::Changed, failed);" },
+  { old = "let changed = self.pick(seen, Seen::Changed, Vec::new());", new = "let changed = self.pick(seen, Seen::Failed, Vec::new());" },
+]
+caught_by = [
+  { program = "specification", test = "what_was_seen_decides_after_a_write", message = "it does not run again" },
+  { proof = "after_write_spec", loses = ["nothing_is_lost_after_a_write", "a_saved_b_failed_c_changed"] },
+]
+
+[[bugs]]
 name = "a job of which all has failed gets a new one, and never runs out of attempts"
 file = "crates/bitmagnet-job-plan/src/lib.rs"
 edits = [
@@ -46,6 +58,17 @@ edits = [
 caught_by = [
   { program = "specification", test = "what_was_seen_decides_after_a_write", message = "it does not run again" },
   { proof = "after_write_spec", loses = ["again_only_if_all_failed", "what_failed_is_smaller"] },
+]
+
+[[bugs]]
+name = "one torrent that failed keeps the whole job from being done"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "if self.are_all(&failed) {", new = "if !failed.is_empty() {" },
+]
+caught_by = [
+  { program = "specification", test = "what_was_seen_decides_after_a_write", message = "it is not done" },
+  { proof = "after_write_spec", loses = ["again_only_if_all_failed", "a_saved_b_failed_c_changed"] },
 ]
 
 [[bugs]]

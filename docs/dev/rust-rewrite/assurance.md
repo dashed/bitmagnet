@@ -34,6 +34,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
+| DHT crawler | [One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together](#crawler-limits) | L3 | L4 | P1 |
 | DHT crawler | [The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end](#crawler-order) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
@@ -291,6 +292,25 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Done when:** A stage can't be started without the stop and its clock. A theorem for every history: once a stage is closed nothing starts, and its loop ends when nobody can send any more and each batch at work has ended or was dropped. A proof for every limit that the parts of a stop add up to it.
 - **Depends on:** crawler-stages, crawler-order
 
+### crawler-limits
+
+One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_client.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/request_meta_info.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `Ok\(GetPeersResult \{` only in `bitmagnet-dht/src/dht_client.rs`
+- **Ways around it:** none known
+- **Now:** L3. The limits are Go's. Each belongs to what it limits: the client cuts the reply, a limiter can't be built without its longest wait, and the time of a hash starts where its first peer is asked. A refused turn is an answer of its own, and the workers of the crawler don't accept one that lacks it.
+- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
+- **Evidence:** `driver crawler_stages::real_crawler*`
+- **Runs too, and counts for no level:** `generated peers_of_a_reply`, `generated turns_to_ask`
+- **Refused:** 2 bugs planted in the code by [`planted/crawler-limits.toml`](spec/planted/crawler-limits.toml), when somebody starts them
+- **Bounds:** 1,000 replies of up to 8,000 peers and 1,000 rows of up to 60 queries to one address within 20 seconds, each compared with Go. The five minutes run on Go's real clock, so they are only in the drivers and in tests of their own.
+- **Missing:** For level 2, a model of the line for an address. For level 4, a query that can't be sent without a turn: inside of `bitmagnet-dht` the client can still be called directly.
+- **Architecture:** The client gives its queries out only through `admit`, so that no other code can send one.
+- **Way to L4:** None beyond this.
+- **Done when:** No worker of the crawler can ask a node without `DhtRuntimeClient::admit`.
+
 ### crawler-order
 
 The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end.
@@ -530,7 +550,7 @@ Splitting, a retry, a crash or a lost reply never loses a torrent of a job.
 - **Specification:** `docs/dev/rust-rewrite/spec/sole_settlement.spock`, `docs/dev/rust-rewrite/spec/lost_replies.spock`
 - **Evidence:** `model sole_settlement::*`, `model lost_replies::*`, `driver lost_replies::*`, `trace sole_settlement/*`
 - **Runs too, and counts for no level:** `test worker_pg::committed_effects::*`
-- **Refused:** L2: 15 in the same campaigns; L3: 22 in the same campaigns
+- **Refused:** L2: 16 in the same campaigns; L3: 23 in the same campaigns
 - **Bounds:** Three torrents, two crashes or three faults.
 - **Missing:** A rule for any number of faults. What becomes of each torrent is decided and proven apart, see `job-plan`. That the worker tells the plan what the database has done is only tried.
 - **Architecture:** Done: the worker asks `bitmagnet-job-plan`, and has no other way to call a job done.
@@ -549,7 +569,7 @@ Each torrent of a job is saved, deleted, gone or in exactly one job that follows
 - **Now:** L4, L5. Proven for every list of torrents, everything that the worker can have seen of them, and every reason to write nothing.
 - **Evidence:** `proof bitmagnet_job_plan.*`
 - **Proven:** After a write each name in the job has one fate. It is saved, deleted or gone exactly if the worker saw that, and any other is in exactly one job that follows, or in the job itself (`proof bitmagnet_job_plan.nothing_is_lost_after_a_write`); If nothing was written, no torrent counts as saved, deleted or gone. Each is in exactly one job that follows, stays in the job, or has failed with it (`proof bitmagnet_job_plan.nothing_is_lost_without_a_write`); A torrent of which the worker says nothing runs again (`proof bitmagnet_job_plan.what_nobody_mentions_is_not_done`); A job that is done leaves no torrent behind (`proof bitmagnet_job_plan.done_leaves_nothing`); A job of n torrents is split at most n - 1 times in a row (`proof bitmagnet_job_plan.splitting_ends`)
-- **Refused:** 16 bugs planted in the code by [`planted/job-plan.toml`](spec/planted/job-plan.toml), when somebody starts them
+- **Refused:** 18 bugs planted in the code by [`planted/job-plan.toml`](spec/planted/job-plan.toml), when somebody starts them
 - **Bounds:** None for the number of torrents. It is about the Rust code as Charon and Aeneas translate it, and both are trusted.
 - **Missing:** Nothing for level 5. Assumed: the worker says what it saw, which `worker-keeps-torrents` and `delete-jobs` try. A job for torrents that had changed can be as large as the one before it, so that these end is not proven.
 - **Architecture:** Done: five functions in the worker decided this, each for one case. Now one crate without I/O does, and the queue takes its answer.
@@ -764,7 +784,7 @@ A torrent that the classifier deletes goes away, and no other, nor one that chan
 - **Runs too, and counts for no level:** `generated deletes`, `test worker_pg::deletes::*`, `generated versions`
 - **Refused:** L2: 6 in the same campaigns; L3: 8 in the same campaigns
 - **About the controls:** In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: those of [`delete-jobs`](spec/planted/delete-jobs.toml), those of `stale-results` that delete, and those of [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions
-- **Bounds:** None for the theorems, but they take it that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones, and 1,500 generated histories of other transactions beside `hold_unchanged`. A torrent of which someone is writing a source is not deleted but classified again. `delete_and_block`, which takes a bare hash, still waits for that, and with a scrape of several torrents the two can deadlock. Then PostgreSQL ends one of them.
+- **Bounds:** None for the theorems, but they take it that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones, and 1,500 generated histories of other transactions beside `hold_unchanged`. A torrent of which someone is writing a source is not deleted but classified again. `delete_and_block`, which takes a bare hash, still waits for that, and with a scrape of several torrents the two can deadlock. Then PostgreSQL ends one of them after a second: reproduced with the SQL of both, not with the programs. It is rare and loses no torrent. Either the job has used up one attempt and runs again, or the counts of that scrape are missing ([#230](https://github.com/dashed/bitmagnet/issues/230)).
 - **Missing:** A proof about the SQL itself: the theorems are about a definition in Lean that says what the statements do, and a comparison tries some orders of steps. Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version).
 - **Architecture:** One statement, whose parameter says who decided.
 - **Way to L4:** Lean proves the rule of versions for any number of writers, about a definition that is compared with the code. Types for the parameter.

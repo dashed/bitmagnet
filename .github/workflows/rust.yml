@@ -359,11 +359,17 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           CGO_ENABLED: "0"
-        run: go test -c -o "$RUNNER_TEMP/liveoracle" ./internal/classifier
+        run: |
+          go test -c -o "$RUNNER_TEMP/liveoracle" ./internal/classifier
+          go test -c -o "$RUNNER_TEMP/limitsoracle" ./internal/dhtcrawler
       - name: Compare the Rust parsers and classifier with Go
         run: |
           BITMAGNET_LIVE_ORACLE="$RUNNER_TEMP/liveoracle" \
             cargo test -p bitmagnet-live-parity --test live_parity -- --ignored
+      - name: Compare the limits of the crawler with Go
+        run: |
+          BITMAGNET_LIMITS_ORACLE="$RUNNER_TEMP/limitsoracle" \
+            cargo test -p bitmagnet-live-parity --test crawler_limits -- --ignored
       - name: Build the Go importer that answers
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
