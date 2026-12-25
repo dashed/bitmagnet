@@ -30,6 +30,7 @@ type manager struct {
 	maxBufferSize int
 	lastFlushedAt time.Time
 	maxFlushWait  time.Duration
+	maxFlushTime  time.Duration
 }
 
 func (m *manager) Filter(ctx context.Context, hashes []protocol.ID) ([]protocol.ID, error) {
@@ -110,7 +111,19 @@ const blockedTorrentsBloomFilterKey = "blocked_torrents"
 const blockedTorrentsBloomFilterLockSQL = "SELECT pg_catalog.pg_advisory_xact_lock(" +
 	"pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))"
 
+// If the network goes silent in a flush, PostgreSQL isn't told that the client has gone. Its session would keep the
+// lock above, and each later flush would wait for it in vain. Between two statements of a flush there is only
+// computing, so a session that waits this long for the next one has lost its client. It is for this transaction alone:
+// others of the pool stay open for minutes without a statement, such as those of the queue.
+const flushSessionLimitSQL = "SET LOCAL idle_in_transaction_session_timeout = '30s'"
+
+// flush runs while the manager is locked, so everybody who filters waits for it. It ends at maxFlushTime, also if there
+// is no connection for it or the database doesn't answer. If the answer to the commit is missing, nobody knows whether
+// it was saved. The hashes that can wait stay in the buffer then, and to add one twice does no harm.
 func (m *manager) flush(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, m.maxFlushTime)
+	defer cancel()
+
 	hashes := slices.Collect(maps.Keys(m.buffer))
 
 	tx, err := m.pool.BeginTx(ctx, pgx.TxOptions{
@@ -123,6 +136,11 @@ func (m *manager) flush(ctx context.Context) error {
 	defer func() {
 		_ = tx.Rollback(ctx)
 	}()
+
+	_, err = tx.Exec(ctx, flushSessionLimitSQL)
+	if err != nil {
+		return fmt.Errorf("failed to limit the session: %w", err)
+	}
 
 	if len(hashes) > 0 {
 		_, err = tx.Exec(ctx, "DELETE FROM torrents WHERE info_hash = any($1)", hashes)

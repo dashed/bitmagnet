@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_model::{serialize_files, BlobFile};
-use ephyra::prelude::*;
 use serde_json::{json, Value};
 use sqlx::{PgPool, PgTransaction};
 
@@ -368,16 +368,6 @@ impl Library {
             Err(kind) => (kind.unwrap_or(unknown), unknown, unknown),
         };
         Some(format!("{}:{kind}:{source}:{id}", hash(at)))
-    }
-
-    /// Whether the torrent's last content has all that a film can have.
-    pub(crate) fn has_a_full_film(&self, at: usize) -> bool {
-        let Some(Taken { kind: Ok(film), .. }) = self.torrents[at].taken.last() else {
-            return false;
-        };
-        let film = &self.films[*film];
-        let has_link = film.attributes.keys().any(|(_, key)| *key == "id");
-        has_link && !film.collections.is_empty() && film.vote.is_some()
     }
 
     /// Replaces the database. The files are rows, as Go kept them at first.

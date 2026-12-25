@@ -8,16 +8,15 @@
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
 use std::time::Duration;
 
+use bitmagnet_campaign::everystate::{module, Model};
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, run, Refusal};
 use bitmagnet_model::InfoHash;
 use bitmagnet_search::follow::FollowConfig;
 use bitmagnet_search::pathsearch::PathSearchServer;
-use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
 use serde_json::{json, Value};
 
 use super::fixture::*;
@@ -219,19 +218,11 @@ fn spec_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/dev/rust-rewrite/spec/index_follow")
 }
 
-/// Whether the model allows the run, or why not and where the run was kept.
-fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
-    static RUNS: OnceLock<PathBuf> = OnceLock::new();
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let runs = RUNS.get_or_init(|| {
-        std::env::temp_dir().join(format!("bitmagnet-index-follow-{}", std::process::id()))
-    });
-    let dir = runs.join(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
-    std::fs::create_dir_all(&dir).expect("create the run's directory");
-
+/// Whether the model allows the run.
+fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), Refusal> {
     // A constant that is a sequence needs a name, so the run has a module of its own.
     let pages: Vec<String> = schedule.pages.iter().map(u32::to_string).collect();
-    let module = format!(
+    let module_of_run = format!(
         "---- MODULE Run ----\nEXTENDS IndexFollowTrace\nBacklog == <<{}>>\n====\n",
         pages.join(", ")
     );
@@ -239,41 +230,18 @@ fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
                   SavesFirst = FALSE\n GoesOn = FALSE\n SkipsSpoiled = FALSE\n\
                   NeverCleansUp = FALSE\n\
                   INVARIANTS TypeOK WatermarkIsTrue SavedIsNotBehind\n";
-    let lines: String = run.iter().map(|line| format!("{line}\n")).collect();
-    std::fs::write(dir.join("Run.tla"), module).expect("write the run's module");
-    std::fs::write(dir.join("Run.cfg"), config).expect("write the run's constants");
-    std::fs::write(dir.join("run.jsonl"), lines).expect("write the run");
-    for module in ["IndexFollow.tla", "IndexFollowTrace.tla"] {
-        std::fs::copy(spec_dir().join(module), dir.join(module)).expect("copy the model");
+    let mut files = vec![("Run.tla", module_of_run)];
+    for name in ["IndexFollow.tla", "IndexFollowTrace.tla"] {
+        files.push((name, module(&spec_dir().join(name))));
     }
-    let binary = std::env::var_os("EVERYSTATE").unwrap_or_else(|| "everystate".into());
-    let output = Command::new(&binary)
-        .args(["conform", "-hidden", "6", "-config"])
-        .arg(dir.join("Run.cfg"))
-        .arg("-trace")
-        .arg(dir.join("run.jsonl"))
-        .arg(dir.join("Run.tla"))
-        .output()
-        .unwrap_or_else(|error| {
-            panic!("run {binary:?}: {error}. Install it with `npm install -g everystate@0.4.6`.")
-        });
-    match output.status.code() {
-        Some(0) => {
-            std::fs::remove_dir_all(&dir).expect("remove the run");
-            Ok(())
-        }
-        // Refused by the model, or a rule broken on the way.
-        Some(12 | 13 | 20) => Err(format!(
-            "{}\nthe run: {}",
-            String::from_utf8_lossy(&output.stdout),
-            dir.display()
-        )),
-        code => panic!(
-            "everystate gave no verdict ({code:?}): {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
-    }
+    let model = Model {
+        name: "index-follow",
+        module: "Run.tla".into(),
+        config: config.to_owned(),
+        files,
+        hidden: 6,
+    };
+    model.allows(run)
 }
 
 fn has(run: &[Value], action: &str) -> bool {
@@ -288,8 +256,6 @@ fn the_follower_follows_its_model() {
         .seed(20_261_223)
         .tests(60)
         .timeout(Duration::from_secs(300))
-        // A refusal is one kind of failure, at whatever step: shrink through them.
-        .signature(|_| "refused by the model".to_owned())
         .no_regressions();
     let labels = [
         ("SawPageFail", "a page fails"),
@@ -298,21 +264,13 @@ fn the_follower_follows_its_model() {
         ("SawRewind", "a rewind"),
         ("SawSave", "a window is done"),
     ];
-    let report = check(&config, schedule.with_shrink(shrink), |plan: Schedule| {
+    let report = run(&config, schedule.with_shrink(shrink), |plan: Schedule| {
         let run = block_on(record(&plan));
-        for (action, label) in labels {
-            classify(has(&run, action), label);
-        }
-        match conforms(&plan, &run) {
-            Ok(()) => TestResult::Pass,
-            Err(why) => TestResult::fail(why),
-        }
+        conforms(&plan, &run)?;
+        let seen = labels.iter().filter(|(action, _)| has(&run, action));
+        Ok(seen.map(|(_, label)| *label).collect())
     });
-    println!("{report}");
-    report.assert_passed();
-    for (_, label) in labels {
-        assert!(report.labels.contains_key(label), "no run covered: {label}");
-    }
+    assert_seen(&report, labels.map(|(_, label)| (label, 1)));
 }
 
 /// The process ends after the last page's commit and before the save. The check can
@@ -370,7 +328,7 @@ fn a_kill_between_the_commit_and_the_save_and_altered_runs() {
             restarted,
         ),
     ] {
-        let why = conforms(&plan, &altered).expect_err(name);
+        let why = conforms(&plan, &altered).expect_err(name).to_string();
         let line = format!("line {} (observation", step + 1);
         assert!(why.contains(&line), "{name}: not at {line}: {why}");
     }
