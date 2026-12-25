@@ -19,8 +19,8 @@ GRANT
   UPDATE (status, retries, ran_at, error, run_after)
 ON public.queue_jobs TO {runtime};
 
--- What it reads of a torrent. A flush of deletions locks the rows, and for that PostgreSQL wants
--- UPDATE of one column.
+-- What it reads of a torrent. A deletion locks the rows, and for that PostgreSQL wants UPDATE of one
+-- column.
 GRANT SELECT, DELETE, UPDATE (updated_at) ON public.torrents TO {runtime};
 GRANT SELECT, UPDATE (updated_at) ON public.torrent_hints TO {runtime};
 GRANT SELECT ON public.torrents_torrent_sources TO {runtime};
@@ -57,10 +57,10 @@ GRANT SELECT, INSERT ON
   public.content_collections_content
 TO {runtime};
 
--- The filter of deleted torrents. Its large object belongs to the role that made it, so the worker
--- can write one that another role made only if it gets UPDATE on that object too.
+-- The filter of deleted torrents. Its large object belongs to the role that made it. If another role
+-- did, the worker needs SELECT and UPDATE on that object, and of the table only SELECT.
 GRANT
-  SELECT,
+  SELECT (key, oid),
   INSERT,
   UPDATE (oid, updated_at)
 ON public.bloom_filters TO {runtime};

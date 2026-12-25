@@ -3,7 +3,7 @@
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use thiserror::Error;
 
-use crate::categories::top_level_categories;
+use crate::categories::{top_level_categories, Category};
 
 /// Chrono format equivalent to Go's `Mon, 02 Jan 2006 15:04:05 -0700` layout.
 pub(crate) const RSS_DATE_FORMAT: &str = "%a, %d %b %Y %H:%M:%S %z";
@@ -47,29 +47,6 @@ pub(crate) struct CapsSearching {
 pub(crate) struct CapsSearch {
     pub(crate) available: String,
     pub(crate) supported_params: String,
-}
-
-/// A top-level Torznab category and its subcategories.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Category {
-    pub(crate) id: i32,
-    pub(crate) name: String,
-    pub(crate) subcat: Vec<Subcategory>,
-}
-
-impl Category {
-    /// Returns true when `id` identifies this category or one of its subcategories.
-    #[must_use]
-    pub(crate) fn has(&self, id: i32) -> bool {
-        self.id == id || self.subcat.iter().any(|subcategory| subcategory.id == id)
-    }
-}
-
-/// A leaf Torznab category.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Subcategory {
-    pub(crate) id: i32,
-    pub(crate) name: String,
 }
 
 /// A complete Torznab RSS search result.

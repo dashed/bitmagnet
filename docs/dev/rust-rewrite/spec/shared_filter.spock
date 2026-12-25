@@ -1,0 +1,384 @@
+// Two real processes delete torrents and block their hashes in the filter that they share (#34):
+// ours twice, or ours and Go's manager. drive-shared-filter.sh takes these steps with both.
+//
+// The filter is the set of hashes that were added. The real one ages, and forgets a hash after many
+// others: see stable_filter.spock.
+//
+// blocked_hashes.spock has the jobs around it, and what goes wrong in other designs. Here each step
+// runs until everyone waits: for a torrent, for the filter, or for the driver, which holds each
+// transaction right before its commit.
+
+type Process;
+
+const GO: Set<Process>;
+// These keep the hashes of a deletion that failed, and add them to their next one. Go's manager did.
+const KEEPS_WHAT_FAILED: Set<Process>;
+const TORRENTS: Set<Nat>;
+const FAULTS: Nat;
+const RETURNS: Nat;
+
+type At =
+    | Idle
+    // Someone else holds a torrent that it wants to delete.
+    | ForATorrent
+    // It has deleted its torrents. Someone else holds the filter's lock.
+    | ForTheFilter
+    // It has written the filter too.
+    | ToCommit
+
+struct State {
+    // Which torrents there are, and what is in the filter, as committed.
+    there: Set<Nat>,
+    filter: Set<Nat>,
+    at: Map<Process, At>,
+    // The torrents that it was told to delete, and those that it has locked.
+    wants: Map<Process, Set<Nat>>,
+    holds: Map<Process, Set<Nat>>,
+    // Someone else has written this torrent and not committed yet.
+    written: Option<Nat>,
+    // The database lets nobody delete this torrent. That is an error, and not a wait.
+    refused: Option<Nat>,
+    // What each process could not delete, and hasn't been told to delete again.
+    failed: Map<Process, Set<Nat>>,
+    faults: 0..=FAULTS,
+    returned: 0..=RETURNS,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            there: TORRENTS,
+            filter: {},
+            at: {p -> Idle for p: Process},
+            wants: {p -> {} for p: Process},
+            holds: {p -> {} for p: Process},
+            written: None,
+            refused: None,
+            failed: {p -> {} for p: Process},
+            faults: 0,
+            returned: 0,
+        }
+    }
+
+    fn is_free(self, p: Process, torrent: Nat) -> Bool {
+        self.written != Some(torrent)
+        && all q: Process {
+            q == p || !(torrent in self.holds[q])
+        }
+    }
+
+    fn filter_is_free(self) -> Bool {
+        all q: Process {
+            self.at[q] != ToCommit
+        }
+    }
+
+    // It takes the torrents in their order, and then the filter, as far as it gets.
+    fn runs(self, p: Process) -> State {
+        let left = {t for t in self.wants[p] if t in self.there && !(t in self.holds[p])};
+        if self.at[p] in {Idle, ToCommit} {
+            self
+        } else if left != {} && self.is_free(p, left.min()) && self.refused == Some(left.min()) {
+            // The transaction rolls back, and whoever asked for it is told.
+            Self {
+                ..self.stops(p),
+                failed: self.failed.update(p, self.failed[p] | self.wants[p]),
+            }
+        } else if left != {} && self.is_free(p, left.min()) {
+            Self {
+                ..self,
+                holds: self.holds.update(p, self.holds[p] | {left.min()}),
+            }.runs(p)
+        } else {
+            Self {
+                ..self,
+                at:
+                    self.at.update(
+                        p,
+                        if left != {} {
+                            ForATorrent
+                        } else if self.filter_is_free() {
+                            ToCommit
+                        } else {
+                            ForTheFilter
+                        }
+                    ),
+            }
+        }
+    }
+
+    // Someone has let go of a lock. If both wait for it, either can be first.
+    action all_run(self) -> State {
+        any p: Process {
+            any q: Process {
+                {
+                    require p != q;
+                    self.runs(p).runs(q).runs(p)
+                }
+            }
+        }
+    }
+
+    action begin(self, p: Process, torrents: Set<Nat>) -> State {
+        require self.at[p] == Idle && torrents != {};
+        let wants = if p in KEEPS_WHAT_FAILED { torrents | self.failed[p] } else { torrents };
+        // Go deletes with one statement, whose order of rows PostgreSQL chooses. So here it has one
+        // torrent, or gets all of them at once.
+        require !(p in GO)
+        || torrents.len() == 1
+        && (
+            wants.len() == 1
+            || all t in wants {
+                self.is_free(p, t)
+            }
+        );
+        Self {
+            ..self,
+            at: self.at.update(p, ForATorrent),
+            wants: self.wants.update(p, wants),
+            failed: self.failed.update(p, self.failed[p] - torrents),
+        }.all_run()
+    }
+
+    fn stops(self, p: Process) -> State {
+        Self {
+            ..self,
+            at: self.at.update(p, Idle),
+            wants: self.wants.update(p, {}),
+            holds: self.holds.update(p, {}),
+        }
+    }
+
+    action commit(self, p: Process) -> State {
+        require self.at[p] == ToCommit;
+        Self {
+            ..self.stops(p),
+            there: self.there - self.holds[p],
+            filter: self.filter | self.wants[p],
+            // Who keeps what failed has nothing left to do later.
+            failed: self.failed.update(p, self.failed[p] - self.wants[p]),
+        }.all_run()
+    }
+
+    // Its connection ends, wherever it is.
+    action is_cut_off(self, p: Process) -> State {
+        require self.at[p] != Idle && self.faults < FAULTS;
+        Self {
+            ..self.stops(p),
+            // A new process takes its place.
+            failed: self.failed.update(p, {}),
+            faults: self.faults + 1,
+        }.all_run()
+    }
+
+    // Another transaction writes a torrent, and commits later.
+    action write(self, torrent: Nat) -> State {
+        require self.written == None && torrent in self.there;
+        require all p: Process {
+            !(torrent in self.holds[p])
+        };
+        Self {
+            ..self,
+            written: Some(torrent),
+        }
+    }
+
+    action write_ends(self) -> State {
+        require self.written != None;
+        Self {
+            ..self,
+            written: None,
+        }.all_run()
+    }
+
+    action refuse(self, torrent: Nat) -> State {
+        require self.refused == None && torrent in self.there && self.faults < FAULTS;
+        Self {
+            ..self,
+            refused: Some(torrent),
+            faults: self.faults + 1,
+        }
+    }
+
+    action refuse_ends(self) -> State {
+        require self.refused != None;
+        Self {
+            ..self,
+            refused: None,
+        }
+    }
+
+    // A torrent is saved again. If someone is about to block it, it is there and blocked.
+    action returns(self, torrent: Nat) -> State {
+        require torrent in TORRENTS && !(torrent in self.there) && self.returned < RETURNS;
+        require all p: Process {
+            !(torrent in self.wants[p]) || self.at[p] == ToCommit
+        };
+        Self {
+            ..self,
+            there: self.there | {torrent},
+            returned: self.returned + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Process {
+                any torrents in TORRENTS.subsets() {
+                    self.begin(p, torrents)
+                },
+                self.commit(p),
+                self.is_cut_off(p),
+            },
+            any torrent in TORRENTS {
+                self.write(torrent),
+                self.refuse(torrent),
+                self.returns(torrent),
+            },
+            self.write_ends(),
+            self.refuse_ends(),
+        }
+    }
+
+    fn deleted_means_blocked(self) -> Bool {
+        TORRENTS - self.there <= self.filter
+    }
+
+    // Someone was told that a deletion failed. The torrent stays, whatever the process deletes later.
+    fn what_failed_is_left_alone(self) -> Bool {
+        all p: Process {
+            self.holds[p] & self.failed[p] == {}
+        }
+    }
+
+    // Whoever writes the filter adds to it, and keeps what the others have added.
+    fn no_write_undoes_another(self, next: State) -> Bool {
+        self.filter <= next.filter
+    }
+
+    // Once someone has deleted and blocked torrents, they are gone.
+    fn what_was_blocked_is_gone(self, next: State) -> Bool {
+        all p: Process {
+            !(self.at[p] == ToCommit && next.at[p] == Idle) || self.wants[p] & next.there == {}
+        }
+    }
+
+    fn waits_for(self, p: Process, q: Process) -> Bool {
+        p != q
+        && match self.at[p] {
+            ForATorrent => exists t in self.wants[p] - self.holds[p] {
+                t in self.holds[q]
+            },
+            ForTheFilter => self.at[q] == ToCommit,
+            _ => false,
+        }
+    }
+
+    fn no_deadlock(self) -> Bool {
+        all p: Process,
+        q: Process {
+            !(self.waits_for(p, q) && self.waits_for(q, p))
+        }
+    }
+
+    // Whoever waits runs on as soon as it can.
+    fn nobody_waits_for_nothing(self) -> Bool {
+        all p: Process {
+            self.at[p] in {Idle, ToCommit}
+            || self.written != None
+            || exists q: Process {
+                self.waits_for(p, q)
+            }
+        }
+    }
+}
+
+model shared_filter {
+    type Process = {rust, go};
+    const GO = {go};
+    const KEEPS_WHAT_FAILED = {};
+    const TORRENTS = {0, 1, 2};
+    const FAULTS = 2;
+    const RETURNS = 1;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::deleted_means_blocked,
+        State::no_deadlock,
+        State::nobody_waits_for_nothing,
+        State::what_failed_is_left_alone,
+    ];
+    step_properties = [State::no_write_undoes_another];
+    deadlock = false;
+}
+
+model shared_by_two_of_ours {
+    ..shared_filter;
+    type Process = {rust, rust2};
+    const GO = {};
+}
+
+// A user is told that a deletion failed, and Go does it later, with the next one. It did, until #112.
+model bug_go_deletes_later_what_failed {
+    ..shared_filter;
+    const KEEPS_WHAT_FAILED = {go};
+    invariants = [State::what_failed_is_left_alone];
+    expect = invariant(State::what_failed_is_left_alone);
+}
+
+// A torrent that wasn't there, and is saved while its hash is being blocked, is there and blocked.
+// Whoever saves a torrent doesn't ask the filter in the same transaction.
+model known_limit_a_torrent_is_saved_while_it_is_blocked {
+    ..shared_by_two_of_ours;
+    const FAULTS = 0;
+    step_properties = [State::what_was_blocked_is_gone];
+    expect = step_property(State::what_was_blocked_is_gone);
+}
+
+// Which torrents each transaction holds is read from the database.
+test ours_and_go {
+    model = shared_filter;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-shared-filter.sh";
+    args = ["go"];
+    seeds = 30;
+    steps = 40;
+    strategy = random;
+}
+
+test two_of_ours {
+    ..ours_and_go;
+    model = shared_by_two_of_ours;
+    args = ["rust2"];
+}
+
+// Broken on purpose, so the tests must fail. Whoever has waited for the lock writes the filter as it
+// was when the wait began:
+test bug_reads_before_the_wait {
+    ..ours_and_go;
+    args = ["go", "reads-before-the-wait"];
+    expect = diverges;
+}
+
+// Whoever has the filter waits for a torrent, whose holder waits for the filter:
+test bug_takes_the_filter_first {
+    ..ours_and_go;
+    args = ["go", "takes-the-filter-first"];
+    expect = diverges;
+}
+
+// It says that a deletion failed, and does it with the next one:
+test bug_keeps_what_failed {
+    ..ours_and_go;
+    model = shared_by_two_of_ours;
+    args = ["rust2", "keeps-what-failed"];
+    expect = diverges;
+}
+
+// One that does nothing:
+test bug_refuses_everything {
+    ..ours_and_go;
+    args = ["go", "refuses-everything"];
+    expect = refused_enabled;
+}

@@ -2,15 +2,19 @@ import type { SearchMiddleware } from "@tanstack/react-router";
 
 import type {
   ContentType,
-  FileSearchSortInput,
+  FileOrderField,
+  FileSearch,
   FileType,
   Language,
-  TorrentContentFacetsInput,
-  TorrentContentOrderByField,
-  TorrentContentOrderByInput,
+  Order,
+  SizeRange,
+  TorrentFacet,
+  TorrentFilters,
+  TorrentOrderField,
+  TorrentSearch,
   VideoResolution,
   VideoSource,
-} from "../graphql/generated/graphql";
+} from "../api";
 
 export const DEFAULT_SEARCH_LIMIT = 20;
 export const DEFAULT_SIZE_UNIT = "MiB";
@@ -44,7 +48,7 @@ export const TORRENT_SEARCH_FACET_KEYS = [
   "genre",
   "video_resolution",
   "video_source",
-] as const;
+] as const satisfies readonly TorrentFacet[];
 
 export type TorrentSearchFacetKey = (typeof TORRENT_SEARCH_FACET_KEYS)[number];
 export type TorrentSearchFacetSelections = Partial<Record<TorrentSearchFacetKey, string[]>>;
@@ -166,7 +170,7 @@ export const ORDER_OPTIONS = [
   { defaultDescending: true, field: "leechers" },
 ] as const satisfies ReadonlyArray<{
   defaultDescending: boolean;
-  field: TorrentContentOrderByField;
+  field: TorrentOrderField;
 }>;
 
 export const FILE_ORDER_OPTIONS = [
@@ -176,10 +180,13 @@ export const FILE_ORDER_OPTIONS = [
   { defaultDescending: true, field: "published_at", requiresQuery: true },
   { defaultDescending: true, field: "updated_at", requiresQuery: true },
   { defaultDescending: false, field: "path" },
-] as const;
+] as const satisfies ReadonlyArray<{
+  defaultDescending: boolean;
+  field: FileOrderField;
+  requiresQuery?: boolean;
+}>;
 
-export type FileSearchOrderField = (typeof FILE_ORDER_OPTIONS)[number]["field"];
-export type SearchOrderField = TorrentContentOrderByField | FileSearchOrderField;
+export type SearchOrderField = TorrentOrderField | FileOrderField;
 
 export const PUBLISHED_PRESETS = [
   { labelKey: "search.publishedLastDay", value: "24h" },
@@ -386,21 +393,21 @@ function contentTypeValue(value: unknown): ContentTypeSelection | undefined {
     : undefined;
 }
 
-function isTorrentOrderField(value: string): value is TorrentContentOrderByField {
+function isTorrentOrderField(value: string): value is TorrentOrderField {
   return ORDER_OPTIONS.some((option) => option.field === value);
 }
 
-export function isFileOrderField(value: string): value is FileSearchOrderField {
+export function isFileOrderField(value: string): value is FileOrderField {
   return FILE_ORDER_OPTIONS.some((option) => option.field === value);
 }
 
-function fileOrderRequiresQuery(field: FileSearchOrderField) {
+function fileOrderRequiresQuery(field: FileOrderField) {
   const option = FILE_ORDER_OPTIONS.find((candidate) => candidate.field === field);
 
   return option ? "requiresQuery" in option && option.requiresQuery : false;
 }
 
-function isFileOrderAllowedForQuery(field: FileSearchOrderField, query: string) {
+function isFileOrderAllowedForQuery(field: FileOrderField, query: string) {
   return !fileOrderRequiresQuery(field) || query.length > 0;
 }
 
@@ -683,7 +690,7 @@ function parseFacetSelections(params: SearchInput, contentType: ContentTypeSelec
   return sanitizeFacetSelections(selections, contentType);
 }
 
-function getDefaultTorrentOrderField(query: string): TorrentContentOrderByField {
+function getDefaultTorrentOrderField(query: string): TorrentOrderField {
   return query ? "relevance" : "published_at";
 }
 
@@ -846,126 +853,84 @@ export function sizeToBytes(size: number | undefined, unit: SizeUnit): number | 
   }
 }
 
-export function getTorrentSearchOrderBy(search: TorrentSearchState): TorrentContentOrderByInput[] {
-  const field = isTorrentOrderField(search.order)
-    ? search.order
-    : getDefaultTorrentOrderField(search.query);
-
-  return [
-    {
-      descending: search.descending,
-      field,
-    },
-  ];
-}
-
-export function getFileSearchSort(search: TorrentSearchState): FileSearchSortInput[] {
-  const field =
-    isFileOrderField(search.order) && isFileOrderAllowedForQuery(search.order, search.query)
+function getTorrentOrder(search: TorrentSearchState): Order<TorrentOrderField> {
+  return {
+    descending: search.descending,
+    field: isTorrentOrderField(search.order)
       ? search.order
-      : "size";
-
-  return [
-    {
-      descending: search.descending,
-      field,
-    },
-  ];
+      : getDefaultTorrentOrderField(search.query),
+  };
 }
 
-export function getTorrentSearchFacets(
-  search: TorrentSearchState,
-  activeFacetKeys: readonly TorrentSearchFacetKey[] = [],
-): TorrentContentFacetsInput {
-  const min = sizeToBytes(search.minSize, search.minSizeUnit);
-  const max = sizeToBytes(search.maxSize, search.maxSizeUnit);
-  const activeFacets = new Set(activeFacetKeys);
-  const facetSelections = sanitizeFacetSelections(search.facets, search.contentType);
-  const selectedValues = (key: TorrentSearchFacetKey) => facetSelections[key] ?? [];
-  const isActive = (key: TorrentSearchFacetKey) =>
-    isTorrentSearchFacetRelevant(key, search.contentType) &&
-    (activeFacets.has(key) || selectedValues(key).length > 0);
-  const facets: TorrentContentFacetsInput = {
-    contentType: {
-      aggregate: true,
-      filter: search.contentType
-        ? [search.contentType === "null" ? null : search.contentType]
-        : undefined,
-    },
+function getFileOrder(search: TorrentSearchState): Order<FileOrderField> {
+  return {
+    descending: search.descending,
+    field:
+      isFileOrderField(search.order) && isFileOrderAllowedForQuery(search.order, search.query)
+        ? search.order
+        : "size",
   };
-  const torrentSource = selectedValues("torrent_source");
-  const torrentTag = selectedValues("torrent_tag");
-  const torrentFileType = selectedValues("file_type");
-  const language = selectedValues("language");
-  const genre = selectedValues("genre");
-  const videoResolution = selectedValues("video_resolution");
-  const videoSource = selectedValues("video_source");
+}
 
-  if (min || max) {
-    facets.sizeRange = {
-      max,
-      min,
-    };
-  }
+function getSizeRange(search: TorrentSearchState): SizeRange {
+  return {
+    max: sizeToBytes(search.maxSize, search.maxSizeUnit),
+    min: sizeToBytes(search.minSize, search.minSizeUnit),
+  };
+}
 
-  if (search.publishedAt) {
-    facets.publishedAt = search.publishedAt;
-  }
+export function getFileSearch(search: TorrentSearchState): FileSearch {
+  return {
+    limit: search.limit,
+    order: getFileOrder(search),
+    page: search.page,
+    query: search.query,
+    size: getSizeRange(search),
+  };
+}
 
-  if (isActive("torrent_source")) {
-    facets.torrentSource = {
-      aggregate: true,
-      filter: torrentSource.length ? torrentSource : undefined,
-    };
-  }
+const unlessUnknown = <T extends string>(value: string) => (value === "null" ? null : (value as T));
 
-  if (isActive("torrent_tag")) {
-    facets.torrentTag = {
-      aggregate: true,
-      filter: torrentTag.length ? torrentTag : undefined,
-    };
-  }
+export function getTorrentSearch(
+  search: TorrentSearchState,
+  {
+    activeFacetKeys = [],
+    noCache = false,
+  }: { activeFacetKeys?: readonly TorrentSearchFacetKey[]; noCache?: boolean } = {},
+): TorrentSearch {
+  const selections = sanitizeFacetSelections(search.facets, search.contentType);
+  const selected = (key: TorrentSearchFacetKey) =>
+    selections[key]?.length ? selections[key] : undefined;
+  const size = getSizeRange(search);
+  const filters: TorrentFilters = {
+    content_type: search.contentType ? [unlessUnknown<ContentType>(search.contentType)] : undefined,
+    file_type: selected("file_type") as FileType[] | undefined,
+    genre: selected("genre"),
+    language: selected("language") as Language[] | undefined,
+    publishedAt: search.publishedAt,
+    size: size.max || size.min ? size : undefined,
+    torrent_source: selected("torrent_source"),
+    torrent_tag: selected("torrent_tag"),
+    video_resolution: selected("video_resolution")?.map(unlessUnknown<VideoResolution>),
+    video_source: selected("video_source")?.map(unlessUnknown<VideoSource>),
+  };
 
-  if (isActive("file_type")) {
-    facets.torrentFileType = {
-      aggregate: true,
-      filter: torrentFileType.length ? (torrentFileType as FileType[]) : undefined,
-    };
-  }
-
-  if (isActive("language")) {
-    facets.language = {
-      aggregate: true,
-      filter: language.length ? (language as Language[]) : undefined,
-    };
-  }
-
-  if (isActive("genre")) {
-    facets.genre = {
-      aggregate: true,
-      filter: genre.length ? genre : undefined,
-    };
-  }
-
-  if (isActive("video_resolution")) {
-    facets.videoResolution = {
-      aggregate: true,
-      filter: videoResolution.length
-        ? videoResolution.map((value) => (value === "null" ? null : (value as VideoResolution)))
-        : undefined,
-    };
-  }
-
-  if (isActive("video_source")) {
-    facets.videoSource = {
-      aggregate: true,
-      filter: videoSource.length
-        ? videoSource.map((value) => (value === "null" ? null : (value as VideoSource)))
-        : undefined,
-    };
-  }
-
-  return facets;
+  return {
+    facets: [
+      "content_type",
+      ...TORRENT_SEARCH_FACET_KEYS.filter(
+        (key) =>
+          isTorrentSearchFacetRelevant(key, search.contentType) &&
+          (activeFacetKeys.includes(key) || selected(key)),
+      ),
+    ],
+    filters,
+    limit: search.limit,
+    noCache,
+    order: getTorrentOrder(search),
+    page: search.page,
+    query: search.query,
+  };
 }
 
 export function updateQuery(search: TorrentSearchState, query: string): TorrentSearchState {
