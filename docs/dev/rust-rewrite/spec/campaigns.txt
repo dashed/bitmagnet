@@ -544,21 +544,30 @@ model user_changes::bug_a_refused_request_leaves_something       invariant State
 model user_changes::bug_refuses_everything                       property State::every_request_is_answered
 
 model search_route::one_search                                            ok
+model search_route::one_file_search                                       ok
 model search_route::two_searches                                          ok
 model search_route::a_search_that_does_not_wait                           ok
+model search_route::a_torrent_and_a_file_search                           ok
 model search_route::a_search_always_ends                                  ok
+model search_route::a_file_search_always_ends                             ok
 model search_route::a_recovered_index_is_used                             ok
+model search_route::a_recovered_index_is_used_for_files                   ok
 model search_route::an_index_that_keeps_up_never_misses                   ok
+model search_route::indexes_that_keep_up_never_miss_a_file                ok
 model search_route::driven_one                                            ok
+model search_route::driven_one_file_search                                ok
 model search_route::driven_two                                            ok
+model search_route::driven_two_of_both_kinds                              ok
 model search_route::driven_two_that_do_not_wait                           ok
 model search_route::known_limit_behind_until_the_next_check               invariant State::an_empty_answer_is_true
+model search_route::known_limit_a_file_index_that_is_behind_is_silent     invariant State::an_empty_answer_is_true
 model search_route::known_limit_the_next_page_comes_from_the_other_backend invariant State::all_pages_come_from_one_backend
 model search_route::bug_overload_is_empty_as_before                       invariant State::an_error_is_never_empty
 model search_route::bug_late_rows_are_empty_as_before                     invariant State::an_error_is_never_empty
 model search_route::bug_no_limit_for_postgresql_as_before                 invariant State::a_search_ends_in_time
 model search_route::bug_a_timeout_is_empty                                invariant State::an_error_is_never_empty
 model search_route::bug_a_failure_is_empty                                invariant State::an_error_is_never_empty
+model search_route::bug_a_failure_of_the_file_index_is_empty              invariant State::an_error_is_never_empty
 model search_route::bug_always_refuses                                    invariant State::a_refusal_has_a_reason
 model search_route::bug_asks_again                                        invariant State::each_backend_searches_once
 model search_route::bug_a_late_reply_answers                              step_property State::an_answer_stays
@@ -1141,12 +1150,15 @@ tool spock  0.18.0
 
 # spock test, with the real torrent search.
 driver search_route::one_search_at_a_time                         works  ok in 40 runs
+driver search_route::one_file_search_at_a_time                    works  ok in 40 runs
 driver search_route::two_searches_at_once                         works  ok in 40 runs
+driver search_route::two_searches_of_both_kinds                   works  ok in 40 runs
 driver search_route::two_searches_that_do_not_wait                works  ok in 40 runs
 driver search_route::before_an_overload_is_empty                  works  diverges
 driver search_route::before_late_rows_are_empty                   works  diverges
 driver search_route::before_postgresql_has_no_limit               works  diverges
 driver search_route::bug_a_failure_is_empty                       works  diverges
+driver search_route::bug_a_failure_of_the_file_index_is_empty     works  diverges
 driver search_route::bug_always_falls_back                        works  diverges
 driver search_route::bug_always_refuses                           works  diverges
 driver search_route::bug_never_trusts_again                       works  diverges

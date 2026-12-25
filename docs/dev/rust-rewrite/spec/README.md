@@ -38,7 +38,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `path_pages.spock` | Does a client that reads the path index page by page see each torrent once, although the index writes torrents again and merges its files in between? | Yes, as far as an offset can promise it. **Before #134 no.** See [below](#pages-of-the-path-index) |
-| `search_route.spock` | With an index that is behind, stalls or breaks, does each torrent search get one answer in time, and is an error never shown as "no results"? | Yes in Rust. An index that falls behind can still hide a new torrent until the next health check. See [below](#driving-the-real-torrent-search) |
+| `search_route.spock` | With an index that is behind, stalls or breaks, does each search for torrents or files get one answer in time, and is an error never shown as "no results"? | Yes in Rust. A path index that falls behind can still hide a new torrent until the next health check, and an index of files that is behind says nothing. See [below](#driving-the-real-searches-for-torrents-and-files) |
 | `health.spock` | Does a server say `up` only if that was so a short time ago, and does it answer in time, whatever PostgreSQL and the other servers do? | Yes. **Before, neither.** See [below](#driving-the-real-health-check) |
 | `user_changes.spock` | A user deletes a torrent, tags it, has it classified again or purges the queue, while a worker is in the middle of its job. Is each answer true, and does a deleted torrent stay away? | Yes for the changes to come (#36). Today a purge waits for the worker. See [below](#what-a-user-changes) |
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
@@ -187,7 +187,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
-| How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
+| How a search for torrents or files picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
 | What a server says about its health | `bitmagnet-service` | `health.spock` | `drive-health.sh`, `bitmagnet-service/src/health/drive.rs` | `campaigns.py drivers` |
 | What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
@@ -1215,21 +1215,22 @@ cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
 
 `EPHYRA_SEED` picks other histories, and `BITMAGNET_SEARCH_HISTORIES` sets how many.
 
-### Driving the real torrent search
+### Driving the real searches for torrents and files
 
 The `test` blocks in `search_route.spock` have Spock pick what happens, and the real search answer:
 the path index falls behind, a backend breaks or recovers; a health check starts and ends; someone
 searches, leaves or reads the answer; a backend replies or fails; time passes. A backend stalls when
 Spock doesn't pick its reply.
 
-Real are the search service with both clients, the health check, and PostgreSQL with its rows and its
-text search. The path index is a small gRPC server that answers when Spock says so. Between the
+Real are the search service with its clients, the health check, and PostgreSQL with its rows and its
+text search. The path index and the index of files are small gRPC servers that answer when Spock says
+so. Between the
 service and PostgreSQL, a relay holds each statement of a search until Spock lets it go or cuts its
 connection. The service's clock stands still but for the steps in which time passes.
 
-After each step the driver (`bitmagnet-service/src/search_drive`) reads from both networks which
-backend has a question of which search, and how many it got. An answer must have the torrents and the
-facets that the driver wrote. When a search is over, no backend may still work on it.
+After each step the driver (`bitmagnet-service/src/search_drive`) reads from the networks which
+backend has a question of which search, and how many it got. An answer must have the torrents, the
+files and the facets that the driver wrote. When a search is over, no backend may still work on it.
 
 One kind of torrent has 18,000 files, and what people search for is in the path of the last one. The
 real writer cuts PostgreSQL's text of a torrent at a size limit, so only the index finds it.
@@ -1237,9 +1238,10 @@ real writer cuts PostgreSQL's text of a torrent at a size limit, so only the ind
 | Test | The search | Must |
 | --- | --- | --- |
 | `one_search_at_a_time`, `two_searches_at_once`, `two_searches_that_do_not_wait` | As it is | Agree at every step |
+| `one_file_search_at_a_time`, `two_searches_of_both_kinds` | As it is, for files, and for torrents and files at once | Agree at every step |
 | `before_an_overload_is_empty`, `before_late_rows_are_empty` | With no turn or no time to read a row, gives an empty page and no error, as before | Be caught |
 | `before_postgresql_has_no_limit` | Lets PostgreSQL search for as long as it likes, as before | Be caught |
-| `bug_a_failure_is_empty` | Gives an empty page when the index fails | Be caught |
+| `bug_a_failure_is_empty`, `bug_a_failure_of_the_file_index_is_empty` | Gives an empty page when the path index fails, or the index of files | Be caught |
 | `bug_always_falls_back`, `bug_never_trusts_again` | Never asks the index, or not after it has recovered | Be caught |
 | `bug_always_refuses` | Answers every search with an error | Be caught |
 | `bug_hides_the_fallback`, `bug_hides_lost_facets` | Does not say that PostgreSQL stood in, or that the facets are missing | Be caught |
