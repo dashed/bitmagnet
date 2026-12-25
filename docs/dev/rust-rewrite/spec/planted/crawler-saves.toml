@@ -132,7 +132,7 @@ edits = [
                 let mut trying = self;
                 trying.current.failed += 1;
                 if trying.current.failed == TRIES {
-                    Step::Go(trying.is_to_blame())
+                    Step::Go(trying.blamed())
                 } else {
                     Step::Go(trying.waits())
                 }
@@ -147,7 +147,7 @@ caught_by = [
 name = "one refused torrent costs the whole batch"
 file = "crates/bitmagnet-save-tries/src/lib.rs"
 edits = [
-  { old = "Answer::Rejected => Step::Go(self.is_to_blame()),", new = "Answer::Rejected => Step::Go(self.ended(End::Rejected))," },
+  { old = "Answer::Rejected => Step::Go(self.blamed()),", new = "Answer::Rejected => Step::Go(self.ended(End::Rejected))," },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
@@ -159,7 +159,7 @@ file = "crates/bitmagnet-save-tries/src/lib.rs"
 edits = [
   { old = """
                 if self.current.items > 1 {
-                    Step::Go(self.is_to_blame())
+                    Step::Go(self.blamed())
 """, new = """
                 if self.current.items > 1 {
                     Step::Go(self.ended(End::TooSlow))

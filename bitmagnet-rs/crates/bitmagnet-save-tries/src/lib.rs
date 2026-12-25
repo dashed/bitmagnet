@@ -204,10 +204,10 @@ impl Trying {
         match answer {
             Answer::Saved => Step::Go(self.ended(End::Saved)),
             Answer::Busy => Step::Go(self.waits()),
-            Answer::Rejected => Step::Go(self.is_to_blame()),
+            Answer::Rejected => Step::Go(self.blamed()),
             Answer::TooMuch => {
                 if self.current.items > 1 {
-                    Step::Go(self.is_to_blame())
+                    Step::Go(self.blamed())
                 } else {
                     self.asks(true)
                 }
@@ -231,7 +231,7 @@ impl Trying {
     }
 
     /// Nothing of the current part is saved, and that is its own fault.
-    fn is_to_blame(mut self) -> Next {
+    fn blamed(mut self) -> Next {
         let items = self.current.items;
         if items <= 1 {
             return self.ended(End::Rejected);
@@ -287,7 +287,7 @@ impl Asking {
         if trying.maybe_saved() {
             trying.ended(End::Unknown)
         } else {
-            trying.is_to_blame()
+            trying.blamed()
         }
     }
 }
