@@ -31,7 +31,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
-| DHT crawler | [The books of a stage count each hash and each result once, and let no more batches work than its limit](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
+| DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
@@ -195,7 +195,7 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 27 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 34 in the same campaigns; L3: 7 in the same campaigns
 - **Bounds:** The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories.
 - **Missing:** For level 4, a type for the reason, which a stage has to give back with each hash. For level 5, anything about the code of the loop: only that of the books is proven.
 - **Architecture:** The work of a stage ends with a result or a reason, and the module counts both.
@@ -225,16 +225,16 @@ If a budget is set, the places of three stages stay within it, each stage has at
 
 ### stage-books
 
-The books of a stage count each hash and each result once, and let no more batches work than its limit.
+The books of a stage count each hash and each result once, and what each of its places does.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `\bLedger::new\(` only in `bitmagnet-dht-crawler/src/stage/books.rs`; `\bEntry \{` only in `bitmagnet-stage-ledger/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3, L4. CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes or results have that fate. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug.
+- **Now:** L1, L2, L3, L4. CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes, results or places have that fate. So no more batches work than the limit. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug.
 - **Specification:** `docs/dev/rust-rewrite/spec/stage_ledger.spock`, `bitmagnet-proofs/StageLedger/Spec.lean`
 - **Evidence:** `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`, `proof bitmagnet_stage_ledger.*`
-- **Refused:** L2: 10 in the same campaigns; L3: 3 in the same campaigns
+- **Refused:** L2: 17 in the same campaigns; L3: 1 in the same campaigns
 - **About the controls:** For the proofs, bugs planted in the Rust code by hand. CI plants none of them, so they give no level 5.
 - **Bounds:** Fewer than 2^64 calls. `Ledger::new` is not translated: it is one line that gives its `NonZeroU64` to `with_limit`. The translation by Charon and Aeneas is trusted.
 - **Missing:** For level 5, a list of planted bugs that CI translates and has the proofs refuse, and which theorem states which part of the promise. Inside `stage/books.rs`, whoever changes it has to keep the two together.
@@ -255,7 +255,7 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 22 in the same campaigns; L3: 7 in the same campaigns
 - **Bounds:** One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches.
 - **Missing:** For level 4, a value for the stop that only the supervisor's clock makes. For level 5, the proof about what a stage does next.
 - **Architecture:** All stages use the module, so none can miss the stop. What is left is that value, and that the ledger decides what the loop of a stage does next, `Ledger::next`.

@@ -1,5 +1,5 @@
 # The loop that the crawler's stages share, the books behind it, the order of a stop, and triage with its
-# four routes. No test here needs a database or `spock`.
+# routes. No test here needs a database or `spock`.
 
 [programs.crawler]
 cargo = "-p bitmagnet-dht-crawler --lib"
@@ -10,8 +10,15 @@ cargo = "-p bitmagnet-dht-crawler --lib"
 name = "a batch gives its place back when it goes to work"
 file = "crates/bitmagnet-stage-ledger/src/lib.rs"
 edits = [
-  { old = "        self.batches += 1;\n", new = "" },
-  { old = "        self.batches -= 1;\n", new = "" },
+  { old = "        self.counts.free -= 1;\n        self.counts.working += 1;\n", new = "" },
+  { old = """
+            self.counts.working -= 1;
+            self.counts.works_ended += 1;
+            self.counts.handing_on += 1;
+""", new = """
+            self.counts.works_ended += 1;
+""" },
+  { old = "        self.counts.handing_on -= 1;\n        self.counts.free += 1;\n", new = "" },
 ]
 caught_by = [
   { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "left: [3, 2, 0, 0, 0, 0] right: [1, 0, 0, 0, 0, 0]" },
@@ -51,6 +58,126 @@ edits = [
 caught_by = [
   { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "left: [3, 0, 0, 0, 0, 0] right: [1, 0, 0, 0, 0, 0]" },
   { program = "crawler", test = "stage::tests::while_it_works_on_a_batch_the_rest_stays_in_the_queue", message = "left: [5, 0, 0, 0, 0, 0] right: [3, 0, 0, 0, 0, 0]" },
+]
+
+# What a place does.
+
+[[bugs]]
+name = "a batch that ends leaves its place behind"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "        self.counts.handing_on -= 1;\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "[1, 0, 0, 3] left: 4 right: 1" },
+]
+
+[[bugs]]
+name = "to wait for the next stage counts as work"
+file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
+edits = [
+  { old = "        self.only_hands_on();\n        while let", new = "        while let" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "that is no work left: [0, 1, 0, 0] right: [0, 0, 0, 1]" },
+]
+
+[[bugs]]
+name = "to wait for the maintenance counts as work"
+file = "crates/bitmagnet-dht-crawler/src/node_query.rs"
+edits = [
+  { old = "        held.only_hands_on();\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "get_peers::tests::one_absolute_discovery_deadline_keeps_prefix_and_times_out_suffix", message = "it waits for the maintenance left: 0 right: 1" },
+]
+
+[[bugs]]
+name = "to wait for a limit counts as work"
+file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
+edits = [
+  { old = "        self.step(Ledger::hold_back);\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::to_wait_for_a_limit_is_no_work", message = "at 1 s left: [0, 2, 0, 0] right: [0, 0, 2, 0]" },
+]
+
+[[bugs]]
+name = "a wait for a limit that is dropped never ends"
+file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
+edits = [
+  { old = "        let _waits = Waits(self);\n        turn.await\n", new = """
+        let result = turn.await;
+        let _waits = Waits(self);
+        result
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::to_wait_for_a_limit_is_no_work", message = "at 3 s left: [0, 0, 2, 0] right: [0, 1, 1, 0]" },
+]
+
+[[bugs]]
+name = "a question to a node waits for its turn as work"
+file = "crates/bitmagnet-dht-crawler/src/node_query.rs"
+edits = [
+  { old = "held.wait_its_turn(its_turn).await.await", new = "{ let _ = &held; its_turn.await.await }" },
+]
+caught_by = [
+  { program = "crawler", test = "downstream_composition::tests::a_question_that_waits_for_its_turn_is_held_back_and_does_not_work", message = "is_scrape false left: (5, 0) right: (4, 1)" },
+]
+
+[[bugs]]
+name = "a request to a peer waits for its turn as work"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "        Box::pin(self.held.wait_its_turn(turn))\n", new = "        turn\n" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::shutdown_cancels_a_real_limiter_wait_and_rolls_back_its_reservation", message = "it waits for its turn left: (4, 0) right: (4, 1)" },
+]
+
+[[bugs]]
+name = "the time counts for what a place does when somebody looks"
+file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
+edits = [
+  { old = """
+        timed.count_until(Instant::now());
+        timed
+""", new = """
+        timed
+""" },
+  { old = "        look(&self.open())\n", new = """
+        let mut timed = self.open();
+        timed.count_until(Instant::now());
+        look(&timed)
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::the_books_say_how_long_its_places_work_and_how_long_they_hand_on", message = "at 6 s left: 10s right: 11s" },
+]
+
+[[bugs]]
+name = "nobody counts the works that have ended"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "            self.counts.works_ended += 1;\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::the_books_say_how_long_its_places_work_and_how_long_they_hand_on", message = "at 4 s left: 0 right: 1" },
+]
+
+[[bugs]]
+name = "a work counts as ended when it begins"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "            self.counts.works_ended += 1;\n", new = "" },
+  { old = "        self.counts.free -= 1;\n", new = """
+        self.counts.free -= 1;
+        self.counts.works_ended += 1;
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::the_books_say_how_long_its_places_work_and_how_long_they_hand_on", message = "at 2 s left: 2 right: 0" },
 ]
 
 # The queue, and the end.
@@ -197,11 +324,11 @@ name = "a question that the stop has ended counts as answered"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
   { old = """
-            attempts.stopped();
-            return None;
+                attempts.stopped();
+                return None;
 """, new = """
-            attempts.stopped();
-            return Some(());
+                attempts.stopped();
+                return Some(());
 """ },
 ]
 caught_by = [
@@ -322,15 +449,11 @@ name = "a hash is refused because the one before it had to wait in another route
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
   { old = """
-    blocked: Counter,
-}
-
-impl TriageCounts""", new = """
-    blocked: Counter,
+struct TriageCounts {
+""", new = """
+struct TriageCounts {
     was_full: std::sync::atomic::AtomicBool,
-}
-
-impl TriageCounts""" },
+""" },
   { old = """
             Route::New => handed_on(self.get_peers.send(request).await),
             Route::Scraped => handed_on(self.scrape.send(request).await),

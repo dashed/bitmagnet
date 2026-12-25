@@ -84,6 +84,36 @@ where
     }
 }
 
+/// Values that somebody else keeps, as one metric.
+struct ComputedGauges<F> {
+    /// For its description only.
+    empty: prometheus::GaugeVec,
+    opts: prometheus::Opts,
+    label: &'static str,
+    values: F,
+}
+
+impl<F, V> prometheus::core::Collector for ComputedGauges<F>
+where
+    F: Fn() -> V + Send + Sync,
+    V: IntoIterator<Item = (&'static str, f64)>,
+{
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        prometheus::core::Collector::desc(&self.empty)
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        // New ones for each scrape, so that two scrapes at a time don't mix.
+        let Ok(gauges) = prometheus::GaugeVec::new(self.opts.clone(), &[self.label]) else {
+            unreachable!("`empty` was made in the same way");
+        };
+        for (name, value) in (self.values)() {
+            gauges.with_label_values(&[name]).set(value);
+        }
+        prometheus::core::Collector::collect(&gauges)
+    }
+}
+
 /// Return the process-wide Prometheus registry.
 ///
 /// On Linux, the registry includes the current process collector.
@@ -188,6 +218,33 @@ where
         }))
         .unwrap_or_else(|error| {
             panic!("failed to register Prometheus computed counters {name}: {error}")
+        });
+}
+
+/// Create and register one gauge for each value that `values` returns, with its name as the value of
+/// `label`. `values` is called for each scrape.
+///
+/// # Panics
+///
+/// Panics when the metric is invalid or conflicts with a registered collector.
+pub fn register_computed_gauges<F, V>(name: &str, help: &str, label: &'static str, values: F)
+where
+    F: Fn() -> V + Send + Sync + 'static,
+    V: IntoIterator<Item = (&'static str, f64)>,
+{
+    let opts = prometheus::Opts::new(name, help);
+    let empty = prometheus::GaugeVec::new(opts.clone(), &[label]).unwrap_or_else(|error| {
+        panic!("failed to construct Prometheus computed gauges {name}: {error}")
+    });
+    registry()
+        .register(Box::new(ComputedGauges {
+            empty,
+            opts,
+            label,
+            values,
+        }))
+        .unwrap_or_else(|error| {
+            panic!("failed to register Prometheus computed gauges {name}: {error}")
         });
 }
 
