@@ -1,11 +1,13 @@
 //! Reads with two statements for one question, where nobody can say beforehand which is faster.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use sqlx::postgres::{PgArguments, PgRow};
+use sqlx::postgres::{PgArguments, PgPoolOptions, PgRow};
 use sqlx::query::Query;
 use sqlx::{PgPool, Postgres, Row as _};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -36,6 +38,33 @@ pub enum Second {
     NotStarted,
     /// Neither statement had an answer, or nobody waits for one any more.
     NoAnswer,
+}
+
+/// How often a second statement had which end, for a metric.
+#[derive(Debug, Default)]
+pub struct SecondEnds([AtomicU64; 4]);
+
+impl SecondEnds {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 4])
+    }
+
+    pub fn count(&self, end: Second) {
+        self.0[end as usize].fetch_add(1, Relaxed);
+    }
+
+    /// Each end by its name.
+    #[must_use]
+    pub fn each(&self) -> [(&'static str, u64); 4] {
+        [
+            ("won", Second::Won),
+            ("lost", Second::Lost),
+            ("not_started", Second::NotStarted),
+            ("no_answer", Second::NoAnswer),
+        ]
+        .map(|(name, end)| (name, self.0[end as usize].load(Relaxed)))
+    }
 }
 
 /// A pool for reads that may need a second statement.
@@ -76,6 +105,20 @@ impl Racer {
             reads: Arc::new(Semaphore::new(connections - kept)),
             second: Semaphore::new(kept),
         }
+    }
+
+    /// The same with `connections` of its own to the database of `pool`. They are opened on first use.
+    #[must_use]
+    pub fn beside(
+        pool: &PgPool,
+        connections: NonZeroU32,
+        second_after: Duration,
+        report: fn(Second),
+    ) -> Self {
+        let own = PgPoolOptions::new()
+            .max_connections(connections.get())
+            .connect_lazy_with(pool.connect_options().as_ref().clone());
+        Self::new(own, second_after, report)
     }
 
     /// As [`Reader::snapshot`], for a read with one statement.

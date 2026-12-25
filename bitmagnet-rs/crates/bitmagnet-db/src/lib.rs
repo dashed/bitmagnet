@@ -53,7 +53,7 @@ pub use goose::{
     GooseHeadMismatch, PgAdmissionError, GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
 };
 pub use pool::{connect, ping};
-pub use racer::{Racer, Second, Statement};
+pub use racer::{Racer, Second, SecondEnds, Statement};
 pub use reader::{Reader, Snapshot};
 pub use stream::{
     read_torrents_with_files, stream_changed_torrents, stream_torrents_for_index,

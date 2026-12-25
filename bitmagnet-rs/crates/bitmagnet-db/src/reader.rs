@@ -25,6 +25,12 @@ impl<'a> Reader<'a> {
         Self { pool, until }
     }
 
+    /// When each read has to be done.
+    #[must_use]
+    pub const fn limit(&self) -> Instant {
+        self.until
+    }
+
     /// Waits for a connection, for queries that belong together. All of them, and the wait, have to
     /// be done at the limit.
     ///

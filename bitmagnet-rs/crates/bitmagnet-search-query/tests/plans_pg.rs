@@ -9,7 +9,7 @@
 //! ```
 
 use bitmagnet_search_query::{
-    build_query, search, HydrateOptions, Reader, SearchBuildConfig, SearchOptions,
+    build_query, search, HydrateOptions, Racer, Reader, SearchBuildConfig, SearchOptions,
     TorznabSearchParams,
 };
 use sqlx::postgres::PgPoolOptions;
@@ -68,10 +68,12 @@ fn a_search_is_planned_for_its_words() {
         let mut options = SearchOptions::new().with_limit(10).with_total_count(true);
         options.query = Some("nebula".to_owned());
         let config = SearchBuildConfig::default();
+        let racer = Racer::new(pool.clone(), Duration::ZERO, |_| {});
         for _ in 0..TIMES {
             let snapshot = reader(&pool).snapshot().await.expect("a snapshot");
             torznab.fetch(snapshot).await.expect("search");
-            search(reader(&pool), &options, &config, HydrateOptions::default())
+            let hydrate = HydrateOptions::default();
+            search(&racer, reader(&pool), &options, &config, hydrate)
                 .await
                 .expect("search");
         }
