@@ -60,6 +60,15 @@ def cancelled(world):
     world.runs[1]["conclusion"] = world.check("clippy")["conclusion"] = "cancelled"
 
 
+def at_its_limit(world):
+    world.runs[1]["conclusion"] = world.check("clippy")["conclusion"] = "timed_out"
+
+
+def at_its_limit_and_others_run(world):
+    still_runs(world)
+    world.check("test", 2)["conclusion"] = "timed_out"
+
+
 def cancelled_before_a_job(world):
     world.runs[1]["conclusion"] = "cancelled"
     world.checks = [check for check in world.checks if check["check_suite"]["id"] == 1]
@@ -307,6 +316,10 @@ FAULTS = [
     (None, "push", []),
     (no_workflow, "pull_request", ["absent: rust.yml has not run"]),
     (cancelled, "pull_request", ["missing: rust.yml, clippy: cancelled"]),
+    (at_its_limit, "pull_request", ["failed: rust.yml, clippy: ended by its time limit"]),
+    (at_its_limit, "push", ["failed: rust.yml, clippy: ended by its time limit"]),
+    (at_its_limit_and_others_run, "pull_request", [
+        "waiting: rust.yml is in_progress, with 1 unfinished jobs", "failed: rust.yml, test: ended by its time limit"]),
     (cancelled_before_a_job, "push", ["missing: rust.yml has no jobs"]),
     (failed_before_a_job, "push", ["failed: rust.yml: startup_failure", "missing: rust.yml has no jobs"]),
     (failed, "pull_request", ["failed: rust.yml, clippy: failure"]),
@@ -559,6 +572,29 @@ def control_answers():
         github = asked_about()
         if (found := github.judge(COMMIT, "push", {CHECKS, RUST})) != silent:
             yield f"in GitHub's words, {what}: found {found}"
+    # GitHub's words about two real jobs. The second notice is on every job that ends before its last step.
+    late, ended = ({"title": "", "message": text} for text in (
+        "The job has exceeded the maximum execution time of 45m0s", "The operation was canceled."))
+    stopped = [good[0], suite(2, RUST, "CANCELLED", ("clippy", "CANCELLED"), ("test", "SUCCESS"))]
+    for what, suites, notices, expected in (
+            ("a job has reached its limit", stopped, [*says, ("clippy", times(True), [late, ended])],
+             [("failed", "rust.yml, clippy: ended by its time limit")]),
+            ("somebody has cancelled a job", stopped, [*says, ("clippy", times(True), [ended])],
+             [("missing", "rust.yml, clippy: cancelled")]),
+            ("an earlier try of it has reached its limit", stopped, [*says, ("clippy", times(True, 9), [late, ended])],
+             [("missing", "rust.yml, clippy: cancelled")]),
+            ("one is late, and the others are cancelled for it",
+             [good[0], suite(2, RUST, "CANCELLED", ("clippy", "CANCELLED"), ("test", "CANCELLED"))],
+             [*says, ("clippy", times(True), [ended]), ("test", times(True), [late, ended])],
+             [("missing", "rust.yml, clippy: cancelled"), ("failed", "rust.yml, test: ended by its time limit")]),
+            ("one is late while others run",
+             [good[0], suite(2, RUST, None, ("clippy", None), ("test", "CANCELLED"))],
+             [*says, ("test", times(True), [late, ended])],
+             [("waiting", "rust.yml is queued, with 1 unfinished jobs"),
+              ("failed", "rust.yml, test: ended by its time limit")])):
+        github = asked_about()
+        if (found := github.judge(COMMIT, "push", {CHECKS, RUST})) != expected:
+            yield f"in GitHub's words, {what}: expected {expected}, found {found}"
     asked, notices = [], says
     for what, suites, expected in (
             ("all is well", good, []),
