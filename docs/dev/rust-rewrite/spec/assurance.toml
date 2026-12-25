@@ -522,6 +522,36 @@ needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "[#231](https
 '\bSaved\(\(\)\)' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]
+id = "crawler-finds"
+part = "DHT crawler"
+promise = "Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason"
+owner = ["bitmagnet-rs/crates/bitmagnet-save-plan/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/names.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/chunks.rs"]
+spec = ["bitmagnet-proofs/SavePlan/Spec.lean"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 5]
+evidence = ["proof bitmagnet_save_plan.*"]
+planted = ["planted/save-plan.toml"]
+controls = "CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs."
+state = "CI checks theorems about the translated code, for every batch and in any order, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves."
+bounds = "At most `usize::MAX` finds or rows."
+missing = "The loops that ask the crate are written by hand in Lean: `persist_torrent.rs` shows a batch each find once, and `chunks.rs` goes through the rows. The driver of `crawler_save.spock` runs both. Two crawlers can still save a torrent under both of its names, see torrent-two-names."
+change = "Done: a crate of its own without dependencies."
+technique = "Aeneas translates the real code into Lean. The specification looks at all finds before, and the code only at the names and pairs that it keeps."
+accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof."
+priority = "P1"
+target = 5
+needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "crawler-save"]
+[guarantee.states]
+"proof bitmagnet_save_plan.each_find_has_one_verdict" = "Each find gets exactly one verdict, and nothing panics"
+"proof bitmagnet_save_plan.it_follows_the_rule" = "The verdict is that of the written rule, which looks at all finds before"
+"proof bitmagnet_save_plan.no_torrent_is_saved_twice" = "No two finds of a batch that are saved have the same name or are the same torrent"
+"proof bitmagnet_save_plan.what_is_saved_is_right" = "What is saved has the metadata of its name, and the database had it under no other name when it was asked"
+"proof bitmagnet_save_plan.nothing_is_lost" = "If the metadata of all finds is right, each is saved, or its name is, or the same torrent under the name that came first, or the database has it under another name"
+"proof bitmagnet_save_plan.each_row_is_in_one_chunk" = "Each row is in one chunk, in its place, and no chunk is empty or larger than the limit"
+[guarantee.only_in]
+'\bBatch::empty\(' = ["bitmagnet-dht-crawler/src/persist_torrent.rs"]
+
+[[guarantee]]
 id = "metadata-exchange"
 part = "DHT crawler"
 promise = "Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for"
