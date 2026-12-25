@@ -1502,6 +1502,24 @@ class Evidence(unittest.TestCase):
         self.assertEqual(evidence.built_from("top"), {"top", "below"})
         self.assertEqual(evidence.crates_run("generated nobody"), set())
 
+    def test_a_server_answers_with_what_it_is_built_from_and_not_with_what_its_tests_need(self):
+        self.repository(**{
+            "bitmagnet-rs__crates__one__Cargo.toml": """
+[dependencies]
+two = { path = "../two" }
+
+[dev-dependencies]
+three = { path = "../three" }
+""",
+            "bitmagnet-rs__crates__two__Cargo.toml": "", "bitmagnet-rs__crates__three__Cargo.toml": "",
+            "bitmagnet-rs__crates__one__openapi_json": '{"paths": {"/api/jobs": {"post": {}}}}',
+            "bitmagnet-rs__crates__one__tests__go_rs": 'env!("CARGO_BIN_EXE_one"); config("jobs"); ask("/api/jobs");\n'})
+        self.assertEqual(evidence.crates_run("generated jobs"), {"one", "two", "three"})
+        with mock.patch.object(evidence, "noticed", return_value=1):
+            for owner, why in {"two": None, "three": "the program one is built without three"}.items():
+                row = {"owner": [f"bitmagnet-rs/crates/{owner}/src/lib.rs"], "planted": ["planted/jobs.toml"]}
+                self.assertEqual(evidence.not_asked("generated jobs", ["POST /api/jobs"], row), why)
+
     def test_each_driver_says_something_about_the_crates_that_it_starts_itself(self):
         manifest = "[dependencies]\n"
         self.repository(**{

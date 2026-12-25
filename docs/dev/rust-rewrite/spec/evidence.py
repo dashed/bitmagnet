@@ -249,6 +249,9 @@ def not_asked(campaign, asked, guarantee):
     # Cargo gives a test this only for a program of its own crate.
     if f'"CARGO_BIN_EXE_{crate}"' not in code(files):
         return f"`{program}` does not start the program {crate}"
+    # What only the tests need is not in it.
+    if without := sorted(crates_of(guarantee["owner"]) - built_from(crate)):
+        return f"the program {crate} is built without {', '.join(without)}"
     # Another test of the program can ask for it, so the program as a whole says nothing.
     text = code(having(campaign, files))
     for path in (route.partition(" ")[2] for route in asked):
