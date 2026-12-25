@@ -5,13 +5,14 @@ a crate of `bitmagnet-rs` into Lean, and official Lean checks what is proven abo
 [`bitmagnet-lean`](../bitmagnet-lean) it is different: there the definitions are written by hand, and tests
 compare them with the code. `BatchPlan` uses one of those definitions as its specification.
 
-| Crate                    | Promise                                                                                                    | Folder                                                                     |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `bitmagnet-batch-plan`   | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
-| `bitmagnet-import-lines` | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
-| `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
-| `bitmagnet-stage-ledger` | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
-| `bitmagnet-stage-places` | The places of the crawler's stages stay within a budget, and no split of it is faster                      | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
+| Crate                         | Promise                                                                                                    | Folder                                                                     |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
+| `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
+| `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
+| `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
+| `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster                      | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
 
 Each folder has the same files:
 
@@ -183,6 +184,43 @@ each with a newline after it, and then a rest without one. The code gets the tex
 - `pushAll` and `cutAll`, the loop over the bytes, are written by hand in Lean. In Rust that loop is around the
   crate, with the read of the next piece in it. A test starts the real command for that.
 - The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.
+
+## Metadata from a peer
+
+The crawler asks a peer for the metadata of a torrent. Both greet each other, the peer says how large the metadata is,
+and then it sends each piece of 16 KiB in a message of its own. The crate decides everything between the first bytes to
+the peer and the comparison with the hash. `Spec.lean` says which messages bring a piece that is wanted, and what has
+arrived after them. It doesn't mention the order in which the code keeps the pieces, or how it puts them together.
+
+`exchange` in `Proof/Exchange.lean` calls the translated functions as the crawler does. What the peer says is an input
+of the theorems, so they hold for any bytes, any numbers and any messages.
+
+| Promise                                                                                                                            | Theorems                                                          |
+| ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| 1. No step panics or overflows, and the outcome is the one of the specification.                                                   | `every_exchange`, `every_message`, `an_offer_begins_with_nothing` |
+| 2. Metadata comes only from a peer that answered about the torrent it was asked for, and it goes on with the hash of that one.     | `metadata_is_for_the_hash_that_was_asked_for`                     |
+| 3. It has the size that the peer offered, below 10 MiB, and each piece of it is what a message brought under that number.          | `metadata_is_the_pieces_in_order`                                 |
+| 4. A peer that sends each piece once, in any order and with other messages between them, is heard: exactly its metadata comes out. | `a_peer_that_has_the_metadata_is_heard`                           |
+| 5. The pieces that are kept never have more bytes than the metadata.                                                               | `never_more_than_the_metadata`                                    |
+| 6. The code waits only while a piece is missing. So it ends at the latest with as many pieces as there are.                        | `it_waits_only_while_a_piece_is_missing`                          |
+| 7. Our greeting is the one of the protocol, with the hash that we want.                                                            | `we_greet_as_the_protocol_says`                                   |
+
+4 is there so that code that refuses everything would not pass. For 2, 3 and 4 the peer's answers are the whole
+exchange. 5 and 6 are about any state that the code can reach (`Stands`), and `every_message` says that it reaches no
+other.
+
+**Left out of the translation:** the derived `Debug`.
+
+**Bounds and assumptions:**
+
+- **Reading a message is not in the crate:** the socket, how long a message is, and bencode. The crate gets a header
+  with the numbers that the peer wrote there, and the bytes behind it. `metadata_exchange.spock` drives the real
+  requester with all of that.
+- **The time limits** are outside of it too. 6 counts only the messages that bring a piece.
+- **The comparison with the hash** comes after it, in `bitmagnet-metainfo`.
+- **How many peers are asked for one hash** is decided in `request_meta_info.rs`, and nothing here is about it.
+- **Whether a peer that breaks a rule should be given up** is no question for a proof. The specification says that it
+  is: after a piece that comes twice, for example.
 
 ## The routing tree
 
