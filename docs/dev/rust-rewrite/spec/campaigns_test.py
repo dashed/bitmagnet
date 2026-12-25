@@ -319,7 +319,7 @@ class Verdict(unittest.TestCase):
             log = io.StringIO()
             with self.subTest(first=first, then=then), spock_that_says(then, 0), \
                     contextlib.redirect_stderr(log):
-                self.assertEqual(campaigns.answered(first).strip(), want)
+                self.assertEqual(campaigns.answered(first), want)
                 self.assertEqual("no answer for 1 of 154 steps" in log.getvalue(), first == slow)
 
     def test_every_proof_is_tried_with_a_flaw(self):
@@ -1663,18 +1663,19 @@ class PlantedRuns(unittest.TestCase):
             found = {name: [(at, "success") for at, _ in each] for name, each in found.items()}
             for name in tonight:
                 found.setdefault(name, []).insert(0, (now, None))
-            with mock.patch.object(planted_runs, "is_new", lambda name, now: day < 14):
+            with mock.patch.object(planted_runs, "new_ones", lambda names, now: names if day < 14 else ()):
                 self.assertEqual(planted_runs.standing(names, found, now)[1], [])
         self.assertLessEqual(max(started), len(names) / 6 + 1)
         self.assertEqual({len(each) for each in found.values()} - {8, 9, 10}, set())
 
-    def ends(self, command, pages, commits=()):
+    def ends(self, command, pages, before=0):
+        """`before` is how many commits have changed a list more than 14 days ago."""
         def gh(arguments, **_):
-            path = arguments[2]
             if pages is None:
                 return subprocess.CompletedProcess(arguments, 1, "", "HTTP 403: rate limit exceeded")
-            answer = pages if "/actions/" in path else [[{"commit": {"committer": {"date": date}}} for date in commits]]
-            asked.append(path)
+            asked.append(arguments[-1] if arguments[2] == "graphql" else arguments[2])
+            counts = {f"list{number}": {"totalCount": before} for number in range(asked[-1].count("history("))}
+            answer = {"data": {"repository": {"object": counts}}} if arguments[2] == "graphql" else pages
             return subprocess.CompletedProcess(arguments, 0, json.dumps(answer), "")
 
         asked = []
@@ -1695,7 +1696,6 @@ class PlantedRuns(unittest.TestCase):
             date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
             return {"display_title": f"Planted bugs, {name}", "created_at": date, "conclusion": ended}
 
-        old, new = ("2026-01-01T02:00:00Z", (datetime.now(timezone.utc) - timedelta(days=3)).isoformat())
         fine = [{"workflow_runs": [run("a", 2)]}, {"workflow_runs": [run("b", 13.9)]}]
         for command in ("late", "fail"):
             ended, printed, summary, asked = self.ends(command, fine)
@@ -1707,18 +1707,22 @@ class PlantedRuns(unittest.TestCase):
         # The last one failed, and the good one before it is too old.
         late = [{"workflow_runs": [run("a", 0.1), run("b", 3, "failure"), run("b", 14.1)]}]
         for command, code, word in (("late", 0, "::warning"), ("fail", 1, "::error")):
-            ended, printed, summary, _ = self.ends(command, late, [old])
+            ended, printed, summary, _ = self.ends(command, late, 3)
             self.assertEqual(ended, code)
             self.assertIn("| b | 14 days ago | failure | **late** |", summary)
             self.assertIn(f"{word} title=Planted bugs::No good run in the last 14 days", printed)
             self.assertTrue(printed.endswith("these bugs: b\n"))
-        # Never a good one: late if the list is old, and not if it is new or not merged yet.
+        # Never a good one: late if the list was there 14 days ago, and not if it is new or not merged yet.
         never = [{"workflow_runs": [run("a", 1), run("b", 3, "failure")]}]
-        for commits, code, says in (([new, old], 1, "none in 14 days"), ([new], 0, "none yet, and it is new"),
-                                    ([], 0, "none yet, and it is new")):
-            ended, printed, _, _ = self.ends("fail", never, commits)
+        for before, code, says in ((1, 1, "none in 14 days"), (0, 0, "none yet, and it is new")):
+            ended, printed, _, asked = self.ends("fail", never, before)
             self.assertEqual(ended, code)
             self.assertIn(f"| b | {says} | failure |", printed)
+            until = datetime.fromisoformat(re.search(r'/planted/b\.toml", until: "([^"]+)"', asked[1])[1])
+            self.assertAlmostEqual((datetime.now(timezone.utc) - until) / timedelta(days=1), 14, 2)
+            self.assertNotIn("/a.toml", asked[1])
+        # However many there are, that is one question.
+        self.assertEqual(len(self.ends("fail", [{"workflow_runs": []}])[3]), 2)
 
     def test_without_an_answer_from_github(self):
         self.assertEqual(self.ends("late", None)[:2], (0, "::warning title=Planted bugs::GitHub gives no answer: "

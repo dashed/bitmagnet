@@ -16,6 +16,9 @@
 #   programs         the programs that rest on this guarantee. They have to depend on the owner.
 #   only_in          choke points: a pattern, and all files of bitmagnet-rs/crates that may have it.
 #                    CI fails if another production file has it, or if one of these no longer does.
+#   rules            choke points that Semguard checks, by the names of its rules in bitmagnet-rs/.semguard/rules.
+#                    Prefer one to a pattern: it also finds a place under another name. A pattern has to stay
+#                    for SQL, for methods, and for what an outside crate can hand out by `use outside::*`.
 #   by_construction  what makes a violation impossible to write (level 4)
 #   bypasses         known ways around the owner
 
@@ -124,6 +127,7 @@ guarantees = ["crawler-stages", "batch-plan", "worker-keeps-torrents", "index-fo
 
 [[guarantee]]
 id = "dht-decoder"
+rules = ["dht-decoder"]
 part = "DHT messages"
 promise = "Every packet from the network becomes a message that keeps the rules, or an error"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/inbound.rs"]
@@ -138,9 +142,6 @@ accept = "The harnesses run in CI, each kind of message is shown to be reachable
 priority = "P0"
 target = 5
 needs = ["[#218](https://github.com/dashed/bitmagnet/issues/218)", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
-[guarantee.only_in]
-'KrpcMessage::decode_inbound\(' = ["bitmagnet-dht/src/receive.rs"]
-'KrpcMessage::decode\(' = []
 
 [[guarantee]]
 id = "compact-values"
@@ -189,6 +190,7 @@ target = 5
 
 [[guarantee]]
 id = "dht-loop"
+rules = ["dht-loop"]
 part = "DHT messages"
 promise = "No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor/step.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/failed_receive.rs"]
@@ -206,12 +208,10 @@ accept = "The harnesses run in CI. A loop that ends at a datagram, one that neve
 priority = "P1"
 target = 5
 needs = ["[#221](https://github.com/dashed/bitmagnet/issues/221)", "dht-decoder"]
-[guarantee.only_in]
-'send_dht_reply\(' = ["bitmagnet-dht/src/dht_concurrent_supervisor.rs"]
-'DhtConcurrentSupervisor::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
 
 [[guarantee]]
 id = "dht-routing-tree"
+rules = ["dht-routing-tree"]
 part = "DHT messages"
 promise = "The routing tree is exactly the set of IDs that were admitted and not dropped, each with its own value, and its counts are true"
 owner = ["bitmagnet-rs/crates/bitmagnet-routing-tree/src/lib.rs"]
@@ -244,11 +244,10 @@ needs = ["[#219](https://github.com/dashed/bitmagnet/issues/219)", "[#38](https:
 "proof bitmagnet_routing_tree.all_is_every_member" = "`all` gives every ID of the set, once"
 "proof bitmagnet_routing_tree.get_is_the_value" = "`get` gives the value that was put in for this ID, and nothing if the ID is not there"
 "proof bitmagnet_routing_tree.get_mut_changes_one_value" = "A change through `get_mut` changes the value of this ID and nothing else"
-[guarantee.only_in]
-'RoutingTree::new\(' = ["bitmagnet-dht/src/routing_tree.rs", "bitmagnet-dht/src/ktable_core.rs", "bitmagnet-dht/src/node_table.rs"]
 
 [[guarantee]]
 id = "dht-table"
+rules = ["dht-table"]
 part = "DHT messages"
 promise = "After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/ktable_core.rs"]
@@ -266,11 +265,10 @@ accept = "The driver runs in CI, a table that refuses everything is refused, and
 priority = "P1"
 target = 5
 needs = ["[#219](https://github.com/dashed/bitmagnet/issues/219)", "dht-routing-tree"]
-[guarantee.only_in]
-'KTableCore::(new|with_max_peers)\(' = ["bitmagnet-dht/src/ktable.rs"]
 
 [[guarantee]]
 id = "dht-transactions"
+rules = ["dht-transactions"]
 part = "DHT messages"
 promise = "Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/transaction/table.rs"]
@@ -289,13 +287,35 @@ accept = "An answer from another address, a second answer and an answer after th
 priority = "P1"
 target = 5
 needs = ["[#220](https://github.com/dashed/bitmagnet/issues/220)", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+
+[[guarantee]]
+id = "dht-addresses"
+rules = ["dht-addresses"]
+part = "DHT messages"
+promise = "Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/outbound.rs"]
+spec = ["docs/dev/rust-rewrite/spec/dht_addresses.spock"]
+programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
+levels = [1, 2, 3]
+evidence = ["model dht_addresses::*", "driver dht_addresses::*"]
+planted = ["planted/dht-addresses.toml"]
+bounds = "2 nodes and 5 kinds of addresses. In the driver, 12 queries and connections of our own and 4 queries of others in a run, one after another."
+state = "There are two ways out, both in one file: the sender for a query comes with the address that has passed, and connections are opened there. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The planted bugs have not run yet."
+missing = "A proof about the list of ranges, for every address. The rule doesn't see the sockets of the standard library. Go counts the refused addresses, and Rust doesn't yet."
+change = "Done: `QueryWayOut` and `Reach::connect`."
+technique = "Kani for `Reach::pass`: every address and port gets the answer of a definition that is written another way."
+accept = "The harness runs in CI, and a range that ends one address too early is refused."
+priority = "P1"
+target = 5
 [guarantee.only_in]
-'TransactionRegistry::(new|default)\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
+'QueryWayOut::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
+'Reach::Public\.connect\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"]
 
 # ---- Crawler ----
 
 [[guarantee]]
 id = "crawler-stages"
+rules = ["crawler-stages", "stage-books"]
 part = "DHT crawler"
 promise = "Each hash gets through the stages, or leaves for a reason that is counted"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
@@ -314,12 +334,12 @@ priority = "P0"
 target = 5
 needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#227](https://github.com/dashed/bitmagnet/issues/227)", "stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
-'\bOption<Entry>' = ["bitmagnet-dht-crawler/src/stage/books.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
 'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
 [[guarantee]]
 id = "stage-places"
+rules = ["stage-places"]
 part = "DHT crawler"
 promise = "If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes"
 owner = ["bitmagnet-rs/crates/bitmagnet-stage-places/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage_places.rs"]
@@ -338,12 +358,11 @@ priority = "P2"
 target = 5
 needs = ["[#225](https://github.com/dashed/bitmagnet/issues/225)", "[#235](https://github.com/dashed/bitmagnet/issues/235)"]
 [guarantee.only_in]
-'DhtStagePlaces::new' = ["bitmagnet-dht-crawler/src/stage_places.rs", "bitmagnet-dht-crawler/src/downstream_composition.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs"]
-'\bplaces\([a-z]+, &STAGES\)' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
 '\bStagePlaces \{' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
 
 [[guarantee]]
 id = "stage-books"
+rules = ["stage-books"]
 part = "DHT crawler"
 promise = "The books of a stage count each hash and each result once, and what each of its places does"
 owner = ["bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
@@ -363,9 +382,6 @@ accept = "Official Lean accepts the proofs in CI, the translation is made again 
 priority = "P0"
 target = 5
 needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
-[guarantee.only_in]
-'\bLedger::new\(' = ["bitmagnet-dht-crawler/src/stage/books.rs"]
-'\bEntry \{' = ["bitmagnet-stage-ledger/src/lib.rs"]
 
 [[guarantee]]
 id = "crawler-stop"
@@ -425,6 +441,7 @@ target = 5
 
 [[guarantee]]
 id = "maintenance-end"
+rules = ["maintenance-end"]
 part = "DHT crawler"
 promise = "A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor/ends.rs"]
@@ -450,6 +467,7 @@ target = 5
 
 [[guarantee]]
 id = "program-end"
+rules = ["program-end"]
 part = "DHT crawler"
 promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take"
 owner = ["bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"]
@@ -475,6 +493,7 @@ needs = ["stop-times", "[#233](https://github.com/dashed/bitmagnet/issues/233)"]
 
 [[guarantee]]
 id = "stop-times"
+rules = ["stop-times"]
 part = "DHT crawler"
 promise = "A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough"
 owner = ["bitmagnet-rs/crates/bitmagnet-program/src/stop.rs"]
@@ -500,6 +519,7 @@ target = 5
 
 [[guarantee]]
 id = "crawler-save"
+rules = ["crawler-save"]
 part = "DHT crawler"
 promise = "A batch of torrents is saved together with jobs that will read it, or not at all"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs"]
@@ -518,11 +538,11 @@ needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "[#231](https
 [guarantee.only_in]
 'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
 # One place decides which answers are unknown, and one what a stage does then. A scrape needs a `Saved`.
-'\bOutcomeUnknown\b|::outcome_unknown\(' = ["bitmagnet-dht-crawler/src/batch_write.rs", "bitmagnet-dht-crawler/src/pg_save.rs"]
 '\bSaved\(\(\)\)' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]
 id = "metadata-exchange"
+rules = ["metadata-exchange"]
 part = "DHT crawler"
 promise = "Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for"
 owner = ["bitmagnet-rs/crates/bitmagnet-metadata-exchange/src/lib.rs"]
@@ -540,9 +560,6 @@ accept = "Official Lean accepts the proofs in CI, the translation is made again 
 priority = "P1"
 target = 5
 needs = ["[#228](https://github.com/dashed/bitmagnet/issues/228)"]
-[guarantee.only_in]
-'\bAsked::new\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"]
-'\bAssembly \{' = ["bitmagnet-metadata-exchange/src/lib.rs"]
 
 [[guarantee]]
 id = "torrent-two-names"
@@ -568,6 +585,7 @@ needs = ["crawler-save"]
 
 [[guarantee]]
 id = "crawler-metadata"
+rules = ["crawler-metadata"]
 part = "DHT crawler"
 promise = "Metadata is taken only if it has the hash that was asked for"
 owner = ["bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-metainfo/src/verified.rs"]
@@ -586,8 +604,7 @@ priority = "P1"
 target = 5
 needs = ["[#228](https://github.com/dashed/bitmagnet/issues/228)", "[#229](https://github.com/dashed/bitmagnet/issues/229)", "dht-decoder"]
 [guarantee.only_in]
-'\bparse_info_bytes\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs", "bitmagnet-metainfo/src/lib.rs"]
-'\bVerifiedInfo::new\(|\bParsedInfo \{' = ["bitmagnet-metainfo/src/lib.rs"]
+'\bParsedInfo \{' = ["bitmagnet-metainfo/src/lib.rs"]
 [guarantee.states]
 "harness bitmagnet_metainfo::proofs::metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for" = "Whoever asks for a hash gets what the parser says about the bytes if and only if they have that hash, and for any others that the hash is wrong. The parser gets exactly the bytes that were compared"
 "harness bitmagnet_metainfo::verified::proofs::metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for" = "The comparison takes metadata if and only if its SHA-1 is the hash that it is given, or the first 20 bytes of its SHA-256 are. The parser gets the same bytes, with their own digests"
@@ -695,6 +712,7 @@ needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#52](https://
 
 [[guarantee]]
 id = "worker-loop"
+rules = ["worker-loop"]
 part = "Queue"
 promise = "A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time"
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs"]
@@ -712,12 +730,12 @@ priority = "P1"
 target = 4
 needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 [guarantee.only_in]
-'Claimed::next\(' = ["bitmagnet-queue/src/worker.rs"]
-# One poll without the loop. Only tests call it.
-'(poll|run)_once\(' = ["bitmagnet-processor/src/worker.rs"]
+# One poll without the loop. Only tests call it, and as a method, which Semguard doesn't see.
+'\brun_once\(' = ["bitmagnet-processor/src/worker.rs"]
 
 [[guarantee]]
 id = "batch-plan"
+rules = ["batch-plan"]
 part = "Queue"
 promise = "A batch plans each torrent that it selects exactly once, and ends"
 owner = ["bitmagnet-rs/crates/bitmagnet-batch-plan/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs"]
@@ -750,9 +768,6 @@ needs = ["dht-routing-tree"]
 [guarantee.runs]
 "generated batch_planner" = "BatchPlanner"
 "generated batch_runs" = "BatchPlanner"
-[guarantee.only_in]
-'BatchPlanner::new\(' = ["bitmagnet-queue/src/batch_handler.rs"]
-'Chunk::new\(' = ["bitmagnet-queue/src/batch.rs"]
 
 [[guarantee]]
 id = "batch-jobs"
@@ -1025,6 +1040,7 @@ needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#101](https:/
 
 [[guarantee]]
 id = "filter-cells"
+rules = ["filter-cells"]
 part = "Classification and deletion"
 promise = "A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found"
 owner = ["bitmagnet-rs/crates/bitmagnet-bloom/src/lib.rs"]
@@ -1044,8 +1060,6 @@ target = 5
 "harness bitmagnet_bloom::proofs::writing_a_cell_changes_its_bits_and_no_others" = "A write to a cell changes no other cell"
 "harness bitmagnet_bloom::proofs::a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero" = "A cell never goes below zero"
 "harness bitmagnet_bloom::proofs::right_after_add_an_entry_is_found" = "Right after an entry is added it is found, in a filter with five hash functions as in production"
-[guarantee.only_in]
-'StableBloomFilter::(new|from_bytes|read_from)\(' = ["bitmagnet-blocking/src/filter.rs", "bitmagnet-dht/src/dht_info_hash_deduper.rs"]
 
 [[guarantee]]
 id = "parsers"
@@ -1111,6 +1125,7 @@ target = 5
 
 [[guarantee]]
 id = "parquet-publish"
+rules = ["parquet-publish"]
 part = "Search and storage"
 promise = "What the manifest names is complete and on disk, whenever the power fails"
 owner = ["bitmagnet-rs/crates/bitmagnet-parquet/src/publish.rs", "bitmagnet-rs/crates/bitmagnet-common/src/on_disk.rs"]
@@ -1129,9 +1144,6 @@ target = 4
 needs = ["[#82](https://github.com/dashed/bitmagnet/issues/82)", "[#91](https://github.com/dashed/bitmagnet/pull/91)"]
 [guarantee.only_in]
 'fs::rename\(' = ["bitmagnet-common/src/on_disk.rs", "bitmagnet-parquet/src/export.rs", "bitmagnet-search/src/pathsearch/prefix.rs"]
-'Synced::sync\(' = ["bitmagnet-parquet/src/publish.rs"]
-'on_disk::replace_link\(' = ["bitmagnet-parquet/src/publish.rs"]
-'on_disk::replace\(' = ["bitmagnet-parquet/src/publish.rs", "bitmagnet-search/src/pathsearch/watermark.rs"]
 
 [[guarantee]]
 id = "parquet-layers"
@@ -1150,6 +1162,7 @@ needs = ["parquet-publish", "[#101](https://github.com/dashed/bitmagnet/issues/1
 
 [[guarantee]]
 id = "search-answers"
+rules = ["search-answers"]
 part = "Search and storage"
 promise = "Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again"
 owner = ["bitmagnet-rs/crates/bitmagnet-service/src/torrents.rs"]
@@ -1164,12 +1177,10 @@ technique = "Kani on that function, for every answer of the index and every erro
 accept = "The routers that the model refuses are refused by the proof as well."
 priority = "P2"
 target = 5
-[guarantee.only_in]
-'\bComposer::new\(' = ["bitmagnet-service/src/service.rs", "bitmagnet-search-serve/src/bin/search-serve-rss.rs"]
-'bitmagnet_search_query::search\b|bitmagnet_search_query::\{[^}]*\bsearch\b' = ["bitmagnet-service/src/backends.rs", "bitmagnet-search-serve/src/pg.rs"]
 
 [[guarantee]]
 id = "search-pages"
+rules = ["search-pages"]
 part = "Search and storage"
 promise = "The pages of a torrent search neither skip nor repeat a torrent while nothing changes"
 owner = ["bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs"]
@@ -1180,11 +1191,10 @@ technique = "Spock updates the database while a client reads the real server pag
 accept = "An order without the last key is refused, for PostgreSQL and for the index."
 priority = "P2"
 target = 3
-[guarantee.only_in]
-'\btotal_order\(' = ["bitmagnet-search-query/src/order.rs", "bitmagnet-search-query/src/query.rs", "bitmagnet-search-query/src/search.rs"]
 
 [[guarantee]]
 id = "path-index-order"
+rules = ["path-index-order"]
 part = "Search and storage"
 promise = "Equal candidates of the path index keep their order when it writes a torrent again or merges its files"
 owner = ["bitmagnet-rs/crates/bitmagnet-search/src/pathsearch/best.rs"]

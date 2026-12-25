@@ -27,8 +27,8 @@ NIGHTS = 6
 AGAIN, LATE = timedelta(days=6, hours=12), timedelta(days=14)
 
 
-def asked(path, *options):
-    done = subprocess.run(["gh", "api", f"repos/{REPOSITORY}/{path}", *options], capture_output=True, text=True)
+def asked(*what):
+    done = subprocess.run(["gh", "api", *what], capture_output=True, text=True)
     if done.returncode:
         raise SystemExit(f"GitHub gives no answer: {done.stderr.strip()}")
     return json.loads(done.stdout)
@@ -45,8 +45,8 @@ def lists():
 def runs(now):
     """{list: [(when it was started, how it ended)]} of the last weeks, the newest first."""
     since = (now - LATE - timedelta(days=1)).date().isoformat()
-    pages = asked(f"actions/workflows/{WORKFLOW}/runs?branch={MAIN}&created=>={since}&per_page=100",
-                  "--paginate", "--slurp")
+    pages = asked(f"repos/{REPOSITORY}/actions/workflows/{WORKFLOW}/runs?branch={MAIN}&created=>={since}"
+                  "&per_page=100", "--paginate", "--slurp")
     found = {}
     for run in (run for page in pages for run in page["workflow_runs"]):
         if run["display_title"].startswith(TITLE):
@@ -65,13 +65,20 @@ def tonight(names, found, now):
     return sorted(due, key=lambda name: (last[name] or never, name))[:-(-len(names) // NIGHTS)]
 
 
-def is_new(name, now):
-    """Whether the list has come to the main line in these 14 days."""
-    path = planted_bugs.LISTS.relative_to(planted_bugs.campaigns.WORKSPACE.parent) / f"{name}.toml"
-    pages = asked(f"commits?sha={MAIN}&path={path}&per_page=100", "--paginate", "--slurp")
-    changes = [commit["commit"]["committer"]["date"] for page in pages for commit in page]
-    # Without one it is still in a pull request.
-    return not changes or now - min(map(when, changes)) <= LATE
+def new_ones(names, now):
+    """Those that have come to the main line in these 14 days, or are still in a pull request.
+
+    One question for all of them: each pull request asks, and all jobs of the repository share a limit."""
+    if not names:
+        return set()
+    folder = planted_bugs.LISTS.relative_to(planted_bugs.campaigns.WORKSPACE.parent)
+    owner, _, repository = REPOSITORY.partition("/")
+    before = " ".join(f'list{number}: history(path: "{folder}/{name}.toml", until: "{(now - LATE).isoformat()}", '
+                      "first: 1) { totalCount }" for number, name in enumerate(names))
+    said = asked("graphql", "-f", f'query=query {{ repository(owner: "{owner}", name: "{repository}") {{ '
+                                  f'object(expression: "{MAIN}") {{ ... on Commit {{ {before} }} }} }} }}')
+    commits = said["data"]["repository"]["object"]
+    return {name for number, name in enumerate(names) if not commits[f"list{number}"]["totalCount"]}
 
 
 def ago(days):
@@ -81,9 +88,11 @@ def ago(days):
 def standing(names, found, now):
     """(a row for each list, those that are late)"""
     rows, late = [], []
+    last_good = {name: next((at for at, ended in found.get(name, []) if ended == "success"), None) for name in names}
+    new = new_ones([name for name in names if not last_good[name]], now)
     for name in names:
-        good = next((at for at, ended in found.get(name, []) if ended == "success"), None)
-        is_late = (now - good > LATE) if good else not is_new(name, now)
+        good = last_good[name]
+        is_late = (now - good > LATE) if good else name not in new
         last = next(iter(found.get(name, [])), None)
         says = ago((now - good).days) if good else "none in 14 days" if is_late else "none yet, and it is new"
         rows.append((name, says, (last[1] or "it is running or waiting") if last else "", "**late**" if is_late else ""))
