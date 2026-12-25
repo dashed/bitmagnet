@@ -21,6 +21,7 @@ bitmagnet-proto = { path = "../bitmagnet-proto" }
 bitmagnet-common = { path = "../bitmagnet-common" }
 # Generation layout + artifact names (shared L2 contract).
 bitmagnet-parquet = { path = "../bitmagnet-parquet" }
+bitmagnet-program = { path = "../bitmagnet-program" }
 tokio.workspace = true
 tracing.workspace = true
 tonic.workspace = true

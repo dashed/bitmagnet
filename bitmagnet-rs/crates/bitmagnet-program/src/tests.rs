@@ -376,6 +376,60 @@ fn nothing_closes_beside_what_is_still_there() {
     }
 }
 
+/// `None` for a part that has to be dropped at the stop.
+#[test]
+fn a_part_beside_the_work_ends_with_it_and_not_before() {
+    async fn panics() {
+        panic!("on purpose")
+    }
+    for (signal_after, part, reason) in [
+        (LONG, Some(Box::pin(async {}) as BoxFuture<()>), "PartEnded"),
+        (LONG, Some(Box::pin(panics())), "PartEnded"),
+        (Duration::ZERO, None, "Signal"),
+    ] {
+        let used = Arc::new(());
+        let uses = Arc::clone(&used);
+        let report = run_with(signal_after, UNHURRIED, async |start| {
+            start.close_at_the_end("what it uses", async move {
+                assert_eq!(Arc::strong_count(&used), 1, "nobody else has it");
+            });
+            Ok(waits_for_its_stop().beside("the part", async move {
+                let _uses = uses;
+                part.unwrap_or_else(|| Box::pin(std::future::pending()))
+                    .await;
+            }))
+        });
+        assert!(
+            format!("{:?}", report.reason).starts_with(reason),
+            "{report:?}"
+        );
+        assert!(matches!(report.work, WorkEnd::Ended(Ok(()))), "{report:?}");
+        assert!(report.not_closed.is_empty(), "{report:?}");
+        assert_eq!(report.is_clean(), reason == "Signal");
+    }
+}
+
+#[test]
+fn a_part_that_blocks_its_thread_is_not_gone() {
+    let (release, released) = mpsc::channel::<()>();
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let report = run_with(LONG, WITHIN_1, async move |start| {
+        start.close_at_the_end("what it uses", async {});
+        let waits = |stop: Stop| async move {
+            has_started.await.unwrap();
+            stop.begin("on purpose");
+        };
+        let work = Work::new(Router::new(), waits, |_| Ok(()));
+        Ok(work.beside("the part", async move {
+            started.send(()).unwrap();
+            let _ = released.recv_timeout(LONG);
+        }))
+    });
+    drop(release);
+    assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");
+    assert_eq!(report.not_closed, ["what it uses"]);
+}
+
 #[test]
 fn nothing_is_gathered_for_the_metrics_while_the_rest_closes() {
     let report = run_with(Duration::ZERO, UNHURRIED, async |start| {

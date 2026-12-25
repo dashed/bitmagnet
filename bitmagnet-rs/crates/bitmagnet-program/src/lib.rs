@@ -19,6 +19,7 @@
 //! signal either.
 
 mod frame;
+mod grpc;
 mod http;
 mod measures;
 mod stop;
@@ -173,6 +174,7 @@ const TO_SEND_AN_ANSWER: Duration = Duration::from_secs(1);
 pub struct Work<R = Router> {
     http: R,
     clients: Clients,
+    parts: Vec<(&'static str, BoxFuture<()>)>,
     begin: Box<dyn FnOnce(Stop) -> Task<()> + Send>,
     judge: Box<dyn FnOnce() -> anyhow::Result<()> + Send>,
 }
@@ -217,9 +219,23 @@ impl<R: sealed::Routes> Work<R> {
         Ok(Work {
             http: self.http.router(),
             clients: self.clients,
+            parts: self.parts,
             begin: self.begin,
             judge: self.judge,
         })
+    }
+
+    /// Runs `part` too, from when the work begins until a stop is asked for. It is dropped then.
+    ///
+    /// If it ends by itself, also by a panic, that is a reason to stop. So nobody goes on with an old
+    /// index because what keeps it up to date is gone. `what` names it in the log.
+    pub fn beside(
+        mut self,
+        what: &'static str,
+        part: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        self.parts.push((what, Box::pin(part)));
+        self
     }
 
     /// `http` answers while the work runs, also during its stop.
@@ -244,6 +260,7 @@ impl<R: sealed::Routes> Work<R> {
         Self {
             http,
             clients: Clients::AfterTheWork,
+            parts: Vec::new(),
             begin: Box::new(|stop| {
                 Task::spawn(async move {
                     let exit = run(stop).await;
@@ -277,6 +294,19 @@ impl Start {
         close: impl Future<Output = ()> + Send + 'static,
     ) {
         self.closers.push((what, Box::pin(close)));
+    }
+
+    /// Runs something that blocks its thread, such as opening an index. The start needs this for it.
+    /// Without, neither a signal nor the limit of the start could end the program meanwhile.
+    ///
+    /// # Errors
+    /// Returns the error of `block`, or says that it panicked.
+    pub async fn blocking<T: Send + 'static>(
+        &self,
+        block: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let ended = tokio::task::spawn_blocking(block).await;
+        ended.context("a part of the start panicked")?
     }
 
     /// Shows what `gather` returns on the page of the metrics, beside the metrics of the process.

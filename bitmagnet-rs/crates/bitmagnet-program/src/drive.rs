@@ -449,7 +449,7 @@ impl Frame {
                 Reason::Signal(_) => "Signal",
                 Reason::StartFailed => "StartFailed",
                 Reason::StartTookTooLong => "StartTooLong",
-                Reason::Asked(_) => "WorkAsked",
+                Reason::Asked(_) | Reason::PartEnded(_) => "WorkAsked",
                 Reason::WorkEnded => "WorkEnded",
                 Reason::HttpEnded => "HttpEnded",
                 Reason::MetricsEnded => "MetricsEnded",
@@ -663,6 +663,8 @@ fn the_work(
     goes: Arc<Notify>,
 ) -> Work {
     let in_work = shared.clone();
+    let (end_part, part_ends) = oneshot::channel::<()>();
+    let mut end_part = Some(end_part);
     let work = Work::new(
         router(shared.clone()),
         move |stop| async move {
@@ -677,9 +679,12 @@ fn the_work(
             }));
             loop {
                 match steps.recv().await.expect("the driver is there") {
-                    WorkStep::Asks => {
-                        stop.begin("a part of the work has ended");
-                    }
+                    // The first time a part beside the work ends, and then the work itself asks.
+                    WorkStep::Asks => match end_part.take() {
+                        // After a stop nobody has the other half any more.
+                        Some(end_part) => drop(end_part.send(())),
+                        None => drop(stop.begin("the work asks")),
+                    },
                     WorkStep::Ends { ok } => {
                         in_work.see().work = WorkSeen::Ended { ok };
                         return ok;
@@ -691,7 +696,10 @@ fn the_work(
             anyhow::ensure!(ok == Some(&true), "the work ended as it should not");
             Ok(())
         },
-    );
+    )
+    .beside("a part", async {
+        part_ends.await.expect("the driver is there");
+    });
     // A task that is dropped may be in the middle of something. This one is until a step says so.
     let begin = work.begin;
     Work {

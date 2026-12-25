@@ -22,6 +22,8 @@ pub(crate) enum Reason {
     /// The work asked for it, and said why.
     Asked(&'static str),
     WorkEnded,
+    /// Something that [`Work::beside`](crate::Work::beside) runs has ended, or panicked.
+    PartEnded(&'static str),
     HttpEnded,
     MetricsEnded,
 }
@@ -34,6 +36,7 @@ impl fmt::Display for Reason {
             Self::StartTookTooLong => formatter.write_str("the start took too long"),
             Self::Asked(why) => formatter.write_str(why),
             Self::WorkEnded => formatter.write_str("the work ended by itself"),
+            Self::PartEnded(what) => write!(formatter, "{what} ended by itself"),
             Self::HttpEnded => formatter.write_str("the HTTP server ended by itself"),
             Self::MetricsEnded => formatter.write_str("the metrics server ended by itself"),
         }

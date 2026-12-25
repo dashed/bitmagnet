@@ -52,7 +52,6 @@ use bitmagnet_db::{
     DbConfig, PgPool, TorrentForIndex,
 };
 use bitmagnet_model::{BlobFile, InfoHash};
-use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::pathsearch::watermark::{current_epoch, read_watermark, write_watermark};
@@ -255,28 +254,9 @@ impl Checkpoint {
     }
 }
 
-/// Spawn the endless loop that keeps `index` equal to PostgreSQL.
-///
-/// Startup errors (a bad DSN, a watermark file that cannot be read or written) are
-/// returned to the caller. After that, an error ends its tick, is logged, and the
-/// loop tries again with exponential backoff.
-pub async fn spawn_follow_loop<I: FollowedIndex>(
-    config: FollowConfig,
-    index: I,
-) -> anyhow::Result<JoinHandle<()>> {
-    let mut db_config = DbConfig::from_env().context("reading postgres config from env")?;
-    if !config.postgres_dsn.is_empty() {
-        db_config.dsn = config.postgres_dsn.clone();
-    }
-    let pool = connect(&db_config)
-        .await
-        .context("connecting to postgres")?;
-    let follower = Follower::new(pool, index, config)?;
-    Ok(tokio::spawn(follower.run()))
-}
-
 /// Applies PostgreSQL's changes to an index, window by window, and owns the
 /// watermark that says how far it got.
+#[must_use = "it follows nothing until it runs"]
 pub struct Follower<I> {
     pool: PgPool,
     index: I,
@@ -286,6 +266,21 @@ pub struct Follower<I> {
 }
 
 impl<I: FollowedIndex> Follower<I> {
+    /// Connects to the PostgreSQL that `config` names.
+    ///
+    /// # Errors
+    /// Returns an error for a bad DSN, or a watermark file that cannot be read or written.
+    pub async fn connect(config: FollowConfig, index: I) -> anyhow::Result<Self> {
+        let mut db_config = DbConfig::from_env().context("reading postgres config from env")?;
+        if !config.postgres_dsn.is_empty() {
+            db_config.dsn = config.postgres_dsn.clone();
+        }
+        let pool = connect(&db_config)
+            .await
+            .context("connecting to postgres")?;
+        Self::new(pool, index, config)
+    }
+
     /// # Errors
     /// Returns an error if the watermark file cannot be read, or a new one written.
     pub fn new(pool: PgPool, index: I, config: FollowConfig) -> anyhow::Result<Self> {
@@ -302,7 +297,9 @@ impl<I: FollowedIndex> Follower<I> {
         })
     }
 
-    async fn run(mut self) {
+    /// Keeps the index equal to PostgreSQL, and never ends. An error ends its tick and is logged, and
+    /// the next one comes after an exponential backoff.
+    pub async fn run(mut self) {
         info!(
             watermark_epoch = self.checkpoint.epoch,
             watermark_age_secs = self.watermark_age(),

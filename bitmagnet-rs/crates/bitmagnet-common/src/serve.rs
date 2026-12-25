@@ -64,57 +64,61 @@ async fn next_signal() -> Option<Signal> {
     }
 }
 
-/// Build a `grpc.health.v1` reporter and server.
-///
-/// The reporter starts every service at `NotServing`; flip each service to
-/// `Serving` once it is ready.
-#[must_use]
-pub fn health() -> (
-    tonic_health::server::HealthReporter,
-    tonic_health::pb::health_server::HealthServer<tonic_health::server::HealthService>,
-) {
-    let reporter = tonic_health::server::HealthReporter::new();
-    let service = tonic_health::pb::health_server::HealthServer::new(
-        tonic_health::server::HealthService::from_health_reporter(reporter.clone()),
-    );
-    (reporter, service)
+/// The address of a gRPC server. Clients can connect, and get their answers once it serves.
+pub struct Bound(Socket);
+
+enum Socket {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
 }
 
-/// Serve an explicitly composed tonic router over TCP or a Unix-domain socket.
-///
-/// The server stops gracefully when `shutdown` resolves. Unix-domain socket
-/// paths are removed before binding when they already exist.
-///
-/// A listener that fails is tried again every second, see [`Connections`].
-/// tonic's own loop would try again at once and log nothing. The router's
-/// settings for TCP (`tcp_nodelay`, `tcp_keepalive`) have no effect here.
-/// `TCP_NODELAY` is on, as it is in tonic.
-pub async fn serve_router(
-    router: tonic::transport::server::Router,
-    listen: Listen,
-    shutdown: impl Future<Output = ()> + Send + 'static,
-) -> crate::Result<()> {
-    match listen {
-        Listen::Tcp(addr) => {
-            let listener = TcpListener::bind(addr).await?;
-            tracing::info!(%addr, "serving gRPC over TCP");
-            serve_streams(router, tcp_streams(listener), shutdown).await
-        }
-        #[cfg(unix)]
-        Listen::Unix(path) => {
-            if path.exists() {
-                std::fs::remove_file(&path)?;
+impl Listen {
+    /// Takes the address. A Unix-domain socket path that already exists is removed first.
+    ///
+    /// # Errors
+    /// Returns an error if somebody else has the address, or may have it alone.
+    pub async fn bind(&self) -> std::io::Result<Bound> {
+        let socket = match self {
+            Self::Tcp(address) => Socket::Tcp(TcpListener::bind(address).await?),
+            #[cfg(unix)]
+            Self::Unix(path) => {
+                if path.exists() {
+                    std::fs::remove_file(path)?;
+                }
+                Socket::Unix(tokio::net::UnixListener::bind(path)?)
             }
-            let listener = tokio::net::UnixListener::bind(&path)?;
-            tracing::info!(path = %path.display(), "serving gRPC over unix socket");
-            let streams = Connections::new("gRPC", listener).into_stream();
-            serve_streams(router, streams, shutdown).await
+            #[cfg(not(unix))]
+            Self::Unix(_) => return Err(std::io::ErrorKind::Unsupported.into()),
+        };
+        Ok(Bound(socket))
+    }
+}
+
+impl Bound {
+    /// Answers through `router`. When `shutdown` resolves it takes no new request, and waits for
+    /// those that are under way, however long they take.
+    ///
+    /// A listener that fails is tried again every second, see [`Connections`].
+    /// tonic's own loop would try again at once and log nothing. The router's
+    /// settings for TCP (`tcp_nodelay`, `tcp_keepalive`) have no effect here.
+    /// `TCP_NODELAY` is on, as it is in tonic.
+    ///
+    /// # Errors
+    /// Returns an error if tonic can't serve.
+    pub async fn serve(
+        self,
+        router: tonic::transport::server::Router,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> crate::Result<()> {
+        match self.0 {
+            Socket::Tcp(listener) => serve_streams(router, tcp_streams(listener), shutdown).await,
+            #[cfg(unix)]
+            Socket::Unix(listener) => {
+                let streams = Connections::new("gRPC", listener).into_stream();
+                serve_streams(router, streams, shutdown).await
+            }
         }
-        #[cfg(not(unix))]
-        Listen::Unix(path) => Err(crate::Error::Other(format!(
-            "unix-socket listening ({}) is only supported on unix platforms",
-            path.display()
-        ))),
     }
 }
 
@@ -152,7 +156,7 @@ mod tests {
     use tokio::time::Instant;
 
     fn router() -> tonic::transport::server::Router {
-        let (_reporter, health) = health();
+        let (_reporter, health) = tonic_health::server::health_reporter();
         tonic::transport::Server::builder().add_service(health)
     }
 
@@ -255,9 +259,12 @@ mod tests {
         connect: impl Fn() -> std::io::Result<C>,
     ) {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(serve_router(router(), listen, async {
-            let _ = stopped.await;
-        }));
+        let server = tokio::spawn(async move {
+            let stopped = async {
+                let _ = stopped.await;
+            };
+            listen.bind().await.unwrap().serve(router(), stopped).await
+        });
         let mut client = loop {
             // The server runs only while this waits, so it does not see the client yet.
             tokio::time::sleep(Duration::from_millis(1)).await;
