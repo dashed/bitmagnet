@@ -1,8 +1,8 @@
 //! Plays a world on real sockets, and writes down what arrives.
 //!
 //! Each node and peer has an address of its own, because a crawler limits how often it asks one
-//! address, and takes two nodes at one address for the same. No socket is bound to all addresses, and
-//! nothing is sent to somebody who has not asked first.
+//! address. No socket is bound to all addresses, and nothing is sent to somebody who has not asked
+//! first.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -22,8 +22,6 @@ use super::peer;
 /// How many hashes a node names at once.
 const SAMPLES: usize = 20;
 const NODES: usize = 8;
-/// How long a crawler has to wait until it asks a node for hashes again, in seconds.
-const INTERVAL: i64 = 10;
 /// A crawler waits for four seconds.
 const LATE: Duration = Duration::from_secs(6);
 
@@ -341,7 +339,8 @@ impl Played {
             answer.push(("samples", Value::Bytes(names.collect())));
             let count = i64::try_from(there.len()).expect("a count");
             answer.push(("num", Value::Number(count)));
-            answer.push(("interval", Value::Number(INTERVAL)));
+            let interval = i64::try_from(self.world.interval.as_secs()).expect("a time");
+            answer.push(("interval", Value::Number(interval)));
         }
         if let Some(about) = about.filter(|about| is.names.contains(about)) {
             answer.push(("token", Value::bytes("token")));
