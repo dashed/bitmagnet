@@ -7,6 +7,7 @@ bitmagnet_dht_server_query_duration_seconds{query}
 bitmagnet_dht_server_query_error_total{query}
 bitmagnet_dht_server_query_success_total{query}
 bitmagnet_dht_server_response_dropped_total{reason}
+bitmagnet_dht_server_unreadable_total{}
 bitmagnet_graphql_shadow_admitted_total{}
 bitmagnet_graphql_shadow_all_facets_match_total{matched}
 bitmagnet_graphql_shadow_comparisons_total{}

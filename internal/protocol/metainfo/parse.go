@@ -56,15 +56,16 @@ func ParseMetaInfoWithin(
 		return ParsedInfo{}, errors.New("info bytes have wrong hash")
 	}
 
-	if checkErr := untrusted.Check(metaInfoBytes); checkErr != nil {
+	checked, rest, checkErr := untrusted.Check(metaInfoBytes)
+	if checkErr != nil {
 		return ParsedInfo{}, fmt.Errorf("error checking info bytes: %w", checkErr)
 	}
 
-	if untrusted.Size(metaInfoBytes) != len(metaInfoBytes) {
-		return ParsedInfo{}, errTrailing
+	if len(rest) > 0 {
+		return ParsedInfo{}, untrusted.ErrTrailing
 	}
 
-	cost, costErr := infoCost(metaInfoBytes)
+	cost, costErr := infoCost(checked)
 	if costErr != nil {
 		return ParsedInfo{}, costErr
 	}
@@ -73,7 +74,7 @@ func ParseMetaInfoWithin(
 		return ParsedInfo{}, reserveErr
 	}
 
-	info, decodeErr := decodeInfo(metaInfoBytes)
+	info, decodeErr := decodeInfo(checked)
 	if decodeErr != nil {
 		return ParsedInfo{}, fmt.Errorf("error unmarshaling info bytes: %w", decodeErr)
 	}

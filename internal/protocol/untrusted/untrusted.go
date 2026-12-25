@@ -1,7 +1,8 @@
-// Package untrusted has the checks for bencoded bytes that other nodes and peers send.
+// Package untrusted reads the bencoded bytes that other nodes and peers send. It is the only one that calls the
+// decoder of the library.
 //
-// The decoder trusts the lengths and the nesting that the bytes claim. So these are checked before it
-// sees the bytes.
+// The decoder trusts the lengths and the nesting that the bytes claim. So these are checked before it sees the
+// bytes: it only gets a Value, and only Check makes one.
 package untrusted
 
 import (
@@ -29,12 +30,44 @@ var (
 	ErrStringSize  = errors.New("bencoded string is longer than what is left")
 	ErrIncomplete  = errors.New("bencode ends too early")
 	ErrUnknownType = errors.New("unknown bencode type")
+	ErrTrailing    = errors.New("something follows the bencoded value")
 )
 
-// Check reports whether the first value in data can be given to the decoder. What follows that value
-// is not looked at. It does not find every mistake: finding the others is up to the decoder.
-func Check(data []byte) error {
-	depth, work := 0, 0
+// Value is a bencoded value that has been through Check. It is a part of the bytes, not a copy.
+type Value struct {
+	data []byte
+}
+
+// Unmarshal checks and decodes data that has one value, and nothing after it.
+func Unmarshal(data []byte, target any) (err error) {
+	defer Recover(&err)
+
+	value, rest, err := Check(data)
+	if err != nil {
+		return err
+	}
+
+	if len(rest) > 0 {
+		return ErrTrailing
+	}
+
+	return value.Unmarshal(target)
+}
+
+// Check returns the first value in data, if it can be given to the decoder, and what follows it. It does not
+// find every mistake: finding the others is up to the decoder.
+func Check(data []byte) (value Value, rest []byte, err error) {
+	size, err := check(data)
+	if err != nil {
+		return Value{}, nil, err
+	}
+
+	return Value{data[:size:size]}, data[size:], nil
+}
+
+// check returns the size of the first value.
+func check(data []byte) (int, error) {
+	depth, work, all := 0, 0, len(data)
 
 	for len(data) > 0 {
 		skip := 1
@@ -42,55 +75,55 @@ func Check(data []byte) error {
 		switch first := data[0]; {
 		case first == 'd' || first == 'l':
 			if depth++; depth > MaxDepth {
-				return ErrTooDeep
+				return 0, ErrTooDeep
 			}
 		case first == 'e':
 			if depth--; depth < 0 {
-				return ErrUnknownType
+				return 0, ErrUnknownType
 			}
 		case first == 'i':
 			end := bytes.IndexByte(data, 'e')
 			if end < 0 {
-				return ErrIncomplete
+				return 0, ErrIncomplete
 			}
 
 			if end > maxIntLength {
-				return ErrIntTooLong
+				return 0, ErrIntTooLong
 			}
 
 			skip = end + 1
 		case first >= '0' && first <= '9':
 			colon := bytes.IndexByte(data, ':')
 			if colon < 0 {
-				return ErrIncomplete
+				return 0, ErrIncomplete
 			}
 
 			size, err := strconv.Atoi(string(data[:min(colon, maxIntLength)]))
 			if err != nil {
-				return fmt.Errorf("size of a bencoded string: %w", err)
+				return 0, fmt.Errorf("size of a bencoded string: %w", err)
 			}
 
 			if size > len(data)-colon-1 {
-				return ErrStringSize
+				return 0, ErrStringSize
 			}
 
 			skip = colon + 1 + size
 		default:
-			return ErrUnknownType
+			return 0, ErrUnknownType
 		}
 
-		if depth <= 0 {
-			return nil
+		if depth == 0 {
+			return all - len(data) + skip, nil
 		}
 
 		if work += skip * depth; work > maxWork {
-			return ErrTooMuch
+			return 0, ErrTooMuch
 		}
 
 		data = data[skip:]
 	}
 
-	return ErrIncomplete
+	return 0, ErrIncomplete
 }
 
 // panicError is a panic that Recover has turned into an error.

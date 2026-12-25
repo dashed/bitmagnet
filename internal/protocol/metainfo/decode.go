@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 
-	"github.com/anacrolix/torrent/bencode"
 	mi "github.com/anacrolix/torrent/metainfo"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 )
@@ -12,7 +11,6 @@ import (
 var (
 	errNoLength   = errors.New("the entry of a file has no length")
 	errNoPath     = errors.New("the entry of a file has no path")
-	errTrailing   = errors.New("something follows the info")
 	ErrTooLarge   = errors.New("info needs far more room in memory than it has bytes")
 	errPiecesRoot = errors.New("info has a pieces root of the wrong size")
 )
@@ -49,18 +47,18 @@ func (m *meter) add(cost int) error {
 	return nil
 }
 
-// infoCost returns the cost of an info that has been through untrusted.Check. It ends at the first file
-// without a length or a path, and as soon as the cost is too high for the size.
-func infoCost(info []byte) (int, error) {
-	m := &meter{limit: freeCost + maxCostPerByte*len(info)}
-	if err := m.add(2 * len(info)); err != nil {
+// infoCost returns the cost of an info. It ends at the first file without a length or a path, and as soon as
+// the cost is too high for the size.
+func infoCost(info untrusted.Value) (int, error) {
+	m := &meter{limit: freeCost + maxCostPerByte*info.Size()}
+	if err := m.add(2 * info.Size()); err != nil {
 		return 0, err
 	}
 
-	err := untrusted.Pairs(info, func(key, value []byte) error {
+	err := info.Pairs(func(key []byte, value untrusted.Value) error {
 		switch string(key) {
 		case "files":
-			return untrusted.Items(value, m.addFile)
+			return value.Items(m.addFile)
 		case "file tree":
 			return m.addTree(value, 0, 0)
 		default:
@@ -71,21 +69,22 @@ func infoCost(info []byte) (int, error) {
 	return m.cost, err
 }
 
-func (m *meter) addFile(file []byte) error {
+func (m *meter) addFile(file untrusted.Value) error {
 	hasLength, hasPath := false, false
 
 	var attr []byte
 
-	err := untrusted.Pairs(file, func(key, value []byte) error {
+	err := file.Pairs(func(key []byte, value untrusted.Value) error {
 		switch string(key) {
 		case keyLength:
 			hasLength = true
 		case "attr":
-			attr = value
+			// If it is no string, it says nothing.
+			attr, _ = value.Text()
 		case "path", "path.utf-8":
-			return untrusted.Items(value, func(part []byte) error {
+			return value.Items(func(part untrusted.Value) error {
 				hasPath = true
-				return m.add(pathPartCost + pathTextCost*len(part))
+				return m.add(pathPartCost + pathTextCost*part.Size())
 			})
 		}
 
@@ -108,15 +107,15 @@ func (m *meter) addFile(file []byte) error {
 }
 
 // addTree calls itself for each directory. Check has made sure that these are not too deep.
-func (m *meter) addTree(tree []byte, parts, text int) error {
+func (m *meter) addTree(tree untrusted.Value, parts, text int) error {
 	// An empty directory would count as a file.
-	if len(tree) == len("de") {
+	if tree.Size() == len("de") {
 		return errNoLength
 	}
 
 	isDir := false
 
-	return untrusted.Pairs(tree, func(key, value []byte) error {
+	return tree.Pairs(func(key []byte, value untrusted.Value) error {
 		if len(key) > 0 {
 			if !isDir {
 				isDir = true
@@ -131,12 +130,12 @@ func (m *meter) addTree(tree []byte, parts, text int) error {
 
 		hasLength := false
 
-		if err := untrusted.Pairs(value, func(key, value []byte) error {
+		if err := value.Pairs(func(key []byte, value untrusted.Value) error {
 			switch string(key) {
 			case keyLength:
 				hasLength = true
 			case "pieces root":
-				if root, err := untrusted.String(value); err != nil || len(root) != 0 && len(root) != 32 {
+				if root, err := value.Text(); err != nil || len(root) != 0 && len(root) != 32 {
 					return errPiecesRoot
 				}
 			}
@@ -155,25 +154,25 @@ func (m *meter) addTree(tree []byte, parts, text int) error {
 }
 
 // decodeInfo decodes what we read of an info for which infoCost has returned no error.
-func decodeInfo(data []byte) (info Info, err error) {
-	err = untrusted.Pairs(data, func(key, value []byte) (err error) {
+func decodeInfo(data untrusted.Value) (info Info, err error) {
+	err = data.Pairs(func(key []byte, value untrusted.Value) (err error) {
 		switch string(key) {
 		case "piece length":
-			return bencode.Unmarshal(value, &info.PieceLength)
+			return value.Unmarshal(&info.PieceLength)
 		case "pieces":
-			return bencode.Unmarshal(value, &info.Pieces)
+			return value.Unmarshal(&info.Pieces)
 		case "name":
-			return bencode.Unmarshal(value, &info.Name)
+			return value.Unmarshal(&info.Name)
 		case "name.utf-8":
-			return bencode.Unmarshal(value, &info.NameUtf8)
+			return value.Unmarshal(&info.NameUtf8)
 		case keyLength:
-			return bencode.Unmarshal(value, &info.Length)
+			return value.Unmarshal(&info.Length)
 		case "private":
-			return bencode.Unmarshal(value, &info.Private)
+			return value.Unmarshal(&info.Private)
 		case "source":
-			return bencode.Unmarshal(value, &info.Source)
+			return value.Unmarshal(&info.Source)
 		case "meta version":
-			return bencode.Unmarshal(value, &info.MetaVersion)
+			return value.Unmarshal(&info.MetaVersion)
 		case "files":
 			info.Files, err = decodeList(value, decodeFile)
 		case "file tree":
@@ -186,11 +185,11 @@ func decodeInfo(data []byte) (info Info, err error) {
 	return info, err
 }
 
-func decodeFile(value []byte) (file mi.FileInfo, err error) {
-	err = untrusted.Pairs(value, func(key, value []byte) (err error) {
+func decodeFile(value untrusted.Value) (file mi.FileInfo, err error) {
+	err = value.Pairs(func(key []byte, value untrusted.Value) (err error) {
 		switch string(key) {
 		case keyLength:
-			err = bencode.Unmarshal(value, &file.Length)
+			err = value.Unmarshal(&file.Length)
 		case "path":
 			file.Path, err = decodeList(value, decodeString)
 		case "path.utf-8":
@@ -203,16 +202,16 @@ func decodeFile(value []byte) (file mi.FileInfo, err error) {
 	return file, err
 }
 
-func decodeString(value []byte) (string, error) {
-	text, err := untrusted.String(value)
+func decodeString(value untrusted.Value) (string, error) {
+	text, err := value.Text()
 	return string(text), err
 }
 
 // decodeList counts the values first, so that the list has the right size from the beginning.
-func decodeList[T any](list []byte, decode func([]byte) (T, error)) ([]T, error) {
+func decodeList[T any](list untrusted.Value, decode func(untrusted.Value) (T, error)) ([]T, error) {
 	count := 0
 
-	if err := untrusted.Items(list, func([]byte) error {
+	if err := list.Items(func(untrusted.Value) error {
 		count++
 		return nil
 	}); err != nil {
@@ -220,7 +219,7 @@ func decodeList[T any](list []byte, decode func([]byte) (T, error)) ([]T, error)
 	}
 
 	values := make([]T, 0, count)
-	err := untrusted.Items(list, func(item []byte) error {
+	err := list.Items(func(item untrusted.Value) error {
 		value, err := decode(item)
 		values = append(values, value)
 
@@ -230,10 +229,10 @@ func decodeList[T any](list []byte, decode func([]byte) (T, error)) ([]T, error)
 	return values, err
 }
 
-func decodeTree(value []byte) (tree mi.FileTree, err error) {
+func decodeTree(value untrusted.Value) (tree mi.FileTree, err error) {
 	names := 0
 
-	if err := untrusted.Pairs(value, func(key, _ []byte) error {
+	if err := value.Pairs(func(key []byte, _ untrusted.Value) error {
 		if len(key) > 0 {
 			names++
 		}
@@ -247,14 +246,14 @@ func decodeTree(value []byte) (tree mi.FileTree, err error) {
 		tree.Dir = make(map[string]mi.FileTree, names)
 	}
 
-	err = untrusted.Pairs(value, func(key, value []byte) error {
+	err = value.Pairs(func(key []byte, value untrusted.Value) error {
 		if len(key) == 0 {
-			return untrusted.Pairs(value, func(key, value []byte) error {
+			return value.Pairs(func(key []byte, value untrusted.Value) error {
 				switch string(key) {
 				case keyLength:
-					return bencode.Unmarshal(value, &tree.File.Length)
+					return value.Unmarshal(&tree.File.Length)
 				case "pieces root":
-					return bencode.Unmarshal(value, &tree.File.PiecesRoot)
+					return value.Unmarshal(&tree.File.PiecesRoot)
 				default:
 					return nil
 				}

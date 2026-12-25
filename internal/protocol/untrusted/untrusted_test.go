@@ -19,6 +19,11 @@ func nested(depth int) string {
 	return strings.Repeat("l", depth) + strings.Repeat("e", depth)
 }
 
+func check(data string) error {
+	_, _, err := untrusted.Check([]byte(data))
+	return err
+}
+
 func TestCheck(t *testing.T) {
 	t.Parallel()
 
@@ -29,7 +34,7 @@ func TestCheck(t *testing.T) {
 		"l" + strings.Repeat(nested(untrusted.MaxDepth-1), 3) + "e",
 		"i-9223372036854775808e",
 	} {
-		require.NoError(t, untrusted.Check([]byte(ok)), ok)
+		require.NoError(t, check(ok), ok)
 	}
 
 	for bad, want := range map[string]error{
@@ -44,21 +49,22 @@ func TestCheck(t *testing.T) {
 		"e":                                  untrusted.ErrUnknownType,
 		"e6:lengthi1ee":                      untrusted.ErrUnknownType,
 		nested(untrusted.MaxDepth + 1):       untrusted.ErrTooDeep,
+		nested(1000):                         untrusted.ErrTooDeep,
 		"i" + strings.Repeat("1", 100) + "e": untrusted.ErrIntTooLong,
 	} {
-		require.ErrorIs(t, untrusted.Check([]byte(bad)), want, bad)
+		require.ErrorIs(t, check(bad), want, bad)
 	}
 
 	megabytes := "10000000:" + strings.Repeat("a", 10_000_000)
-	require.NoError(t, untrusted.Check([]byte(strings.Repeat("l", 16)+megabytes+strings.Repeat("e", 16))))
+	require.NoError(t, check(strings.Repeat("l", 16)+megabytes+strings.Repeat("e", 16)))
 	require.ErrorIs(
 		t,
-		untrusted.Check([]byte(strings.Repeat("l", 17)+megabytes+strings.Repeat("e", 17))),
+		check(strings.Repeat("l", 17)+megabytes+strings.Repeat("e", 17)),
 		untrusted.ErrTooMuch,
 	)
 
-	require.Error(t, untrusted.Check([]byte("99999999999999999999:a")))
-	require.Error(t, untrusted.Check([]byte("1x:a")))
+	require.Error(t, check("99999999999999999999:a"))
+	require.Error(t, check("1x:a"))
 }
 
 // Whatever the decoder takes, the check has to let through: it must not cost us a good message.
@@ -117,7 +123,7 @@ func TestCheckLetsThroughWhatTheDecoderTakes(t *testing.T) {
 		if decodes(b) {
 			taken++
 
-			require.NoError(t, untrusted.Check(b), "%q", b)
+			require.NoError(t, check(string(b)), "%q", b)
 		} else {
 			refused++
 		}

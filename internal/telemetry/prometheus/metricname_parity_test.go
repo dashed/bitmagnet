@@ -105,7 +105,7 @@ func coveredCollectors(t *testing.T) []prometheus.Collector {
 	})
 	cs = append(cs,
 		sv.QueryDuration, sv.QuerySuccessTotal, sv.QueryErrorTotal,
-		sv.QueryConcurrency, sv.ResponseDroppedTotal,
+		sv.QueryConcurrency, sv.ResponseDroppedTotal, sv.UnreadableTotal,
 	)
 
 	// queue server: both collectors are built eagerly; the query and the

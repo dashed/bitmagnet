@@ -14,15 +14,14 @@ var (
 )
 
 // Budget is how many bytes we hold at most of what others send, over all of them together. Each of
-// them has a share, which only grows with what has arrived. So whatever takes more room than it looks
-// takes it from the other messages, and not from the rest of the process.
+// them has a share, which only grows with what has arrived.
 //
 // One share gets a quarter of it at most. A large one, which is more than 1/128, only gets room while half
 // of the budget stays free. So a few large ones do not keep out the small ones.
 //
 // If there is no room, a share that has nothing yet waits. Of those that have something already, one small and
-// one large one can wait. The others get ErrNoRoom at once, and give back what they have. Otherwise all of them
-// could wait for each other. docs/dev/rust-rewrite/spec/dht_memory_budget.spock is the model of this.
+// one large one can wait. The others get ErrNoRoom at once, and give back what they have, so they never all wait
+// for each other. docs/dev/rust-rewrite/spec/dht_memory_budget.spock is the model of this.
 type Budget struct {
 	limits limits
 	mutex  sync.Mutex

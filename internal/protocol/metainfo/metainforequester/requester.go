@@ -267,24 +267,25 @@ func exHandshake(rw io.ReadWriter) (metadataSize uint, utMetadata uint8, err err
 		return
 	}
 
-	if checkErr := untrusted.Check(rExMessage[2:]); checkErr != nil {
+	handshake, _, checkErr := untrusted.Check(rExMessage[2:])
+	if checkErr != nil {
 		err = checkErr
 		return
 	}
 
 	size, id := 0, 0
 
-	if pairsErr := untrusted.Pairs(rExMessage[2:], func(key, value []byte) error {
+	if pairsErr := handshake.Pairs(func(key []byte, value untrusted.Value) error {
 		switch string(key) {
 		case "metadata_size":
-			return bencode.Unmarshal(value, &size)
+			return value.Unmarshal(&size)
 		case "m":
-			return untrusted.Pairs(value, func(key, value []byte) error {
+			return value.Pairs(func(key []byte, value untrusted.Value) error {
 				if string(key) != "ut_metadata" {
 					return nil
 				}
 
-				return bencode.Unmarshal(value, &id)
+				return value.Unmarshal(&id)
 			})
 		default:
 			return nil
@@ -418,16 +419,17 @@ func readAllPieces(
 
 // splitUmMessage returns the header of an ut_metadata message, and what follows it.
 func splitUmMessage(message []byte) (header extDict, payload []byte, err error) {
-	if err := untrusted.Check(message); err != nil {
+	dict, payload, err := untrusted.Check(message)
+	if err != nil {
 		return extDict{}, nil, err
 	}
 
-	err = untrusted.Pairs(message, func(key, value []byte) error {
+	err = dict.Pairs(func(key []byte, value untrusted.Value) error {
 		switch string(key) {
 		case "msg_type":
-			return bencode.Unmarshal(value, &header.MsgType)
+			return value.Unmarshal(&header.MsgType)
 		case "piece":
-			return bencode.Unmarshal(value, &header.Piece)
+			return value.Unmarshal(&header.Piece)
 		default:
 			return nil
 		}
@@ -436,7 +438,7 @@ func splitUmMessage(message []byte) (header extDict, payload []byte, err error) 
 		return extDict{}, nil, err
 	}
 
-	return header, message[untrusted.Size(message):], nil
+	return header, payload, nil
 }
 
 // readExMessage returns the next extension message, sans the first 4 bytes indicating its length. All
