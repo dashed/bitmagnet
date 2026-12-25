@@ -1556,7 +1556,9 @@ class PlantedRuns(unittest.TestCase):
         self.assertEqual(tonight({name: [(6, good)] for name in "abcd"}), [])
 
     def test_two_a_night_are_enough_for_each_list(self):
-        names = [f"list{number}" for number in range(24)]
+        """If this fails, there are more lists than nights in two weeks have places. Put two small ones together,
+        or change `IN_A_NIGHT`."""
+        names = planted_runs.lists()
         found, started = {}, []
         for day in range(60):
             now = self.NOW + timedelta(days=day)

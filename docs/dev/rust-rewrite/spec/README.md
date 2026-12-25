@@ -145,9 +145,9 @@ run into the pull request. Everybody can read both, so a list says nothing about
 open. If a test starts a program that is not Rust, such as Go's server, the list asks for it by its name in
 `HELPERS` in `planted_bugs.py`.
 
-After it is merged, a list runs about once a week by itself: `planted-nightly.yml` starts two each evening, those
-whose last run is the longest ago. `planted_runs.py late` says how each one stands. A list without a good run in 14
-days makes that workflow red, and the matrix's job warns in each pull request.
+After it is merged, a list runs by itself in its turn, but not more than once a week: `planted-nightly.yml` starts two
+each evening, those whose last run is the longest ago. `planted_runs.py late` says how each one stands. A list without
+a good run in 14 days makes that workflow red, and the matrix's job warns in each pull request.
 
 In a crate that Aeneas translates, a bug can also name the proof that has to stop. `proof_controls.py` plants those
 in the job for the Lean proofs, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md#planted-bugs). The

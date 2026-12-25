@@ -19,7 +19,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 
 CI can't tell whether a theorem or a model says what the promise means. So each proof that counts for L5 has a sentence here, for a reader to compare.
 
-**A check counts only as long as it notices planted bugs.** The bugs for the proofs are planted again when the code or the proofs change. Each list in [`planted`](spec/planted) runs about once a week on the main line, and [these runs](https://github.com/dashed/bitmagnet/actions/workflows/planted-nightly.yml) are red if one has had no good run in 14 days.
+**A check counts only as long as it notices planted bugs.** The bugs for the proofs are planted again when the code or the proofs change. Each list in [`planted`](spec/planted) runs in its turn on the main line, two a night, and [these runs](https://github.com/dashed/bitmagnet/actions/workflows/planted-nightly.yml) are red if one has had no good run in 14 days.
 
 ## Overview
 

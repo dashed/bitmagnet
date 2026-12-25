@@ -392,8 +392,8 @@ def page(guarantees, abstractions, spare, lines):
                 "CI can't tell whether a theorem or a model says what the promise means. So each proof "
                 "that counts for L5 has a sentence here, for a reader to compare.", "",
                 "**A check counts only as long as it notices planted bugs.** The bugs for the proofs are planted "
-                "again when the code or the proofs change. Each list in [`planted`](spec/planted) runs about once a "
-                f"week on the main line, and [these runs]({NIGHTLY}) are red if one has had no good run in "
+                "again when the code or the proofs change. Each list in [`planted`](spec/planted) runs in its turn "
+                f"on the main line, two a night, and [these runs]({NIGHTLY}) are red if one has had no good run in "
                 "14 days.", "", "## Overview", "",
                 "| Part | Guarantee | Now | Target | Priority |", "| --- | --- | --- | --- | --- |")
     for guarantee in guarantees:
