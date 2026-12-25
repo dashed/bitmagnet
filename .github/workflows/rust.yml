@@ -978,6 +978,7 @@ jobs:
         run: |
           go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
           "$(go env GOPATH)/bin/goose" -dir migrations postgres "$POSTGRES_DSN" up
+          psql "$POSTGRES_DSN" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE to_drive TEMPLATE bitmagnet'
           psql "$POSTGRES_DSN" -v ON_ERROR_STOP=1 <<'SQL'
           INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at)
             VALUES (decode(repeat('ab', 20), 'hex'), 'nebula', 1, false, 'no_info', now(), now());
@@ -1001,7 +1002,8 @@ jobs:
             .[0].Config.Labels["org.opencontainers.image.revision"] == $commit and
             .[0].Config.Labels["io.bitmagnet.source-tree"] == $tree'
           # The comparison on live data opens a connection from within the container with it.
-          docker run --rm --network none --entrypoint bash "$image" -c 'command -v timeout cat'
+          docker run --rm --network none --entrypoint bash "$image" \
+            -c 'command -v timeout && command -v cat'
 
           newest="$(psql "$POSTGRES_DSN" -qAt -c 'SELECT max(version_id) FROM goose_db_version')"
           start() {
@@ -1026,7 +1028,26 @@ jobs:
           # With another schema it does not start.
           docker rm "$container"
           container="$(start "$((newest - 1))")"
-          test "$(timeout 60 docker wait "$container")" != 0
+          code="$(timeout 60 docker wait "$container")"
+          test "$code" != 0
+      # drive-pg does this with the program that Cargo builds there. This is the one that serves.
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Drive the program of the image through its Spock model
+        working-directory: ${{ github.workspace }}
+        env:
+          RUSTUP_TOOLCHAIN: "1.99.1"
+          BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/to_drive?sslmode=disable
+        run: |
+          container="$(docker create bitmagnet-torznab:ci)"
+          docker cp "$container:/usr/local/bin/bitmagnet-torznab" "$RUNNER_TEMP/bitmagnet-torznab"
+          docker rm "$container"
+          npm install --global spock-cli@0.18.0
+          BITMAGNET_TORZNAB_PROGRAM="$RUNNER_TEMP/bitmagnet-torznab" \
+            spock test docs/dev/rust-rewrite/spec/torznab_feed.spock
 
   docker-writeset-replay:
     name: docker build (write-set and tape parity replay)
