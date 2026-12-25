@@ -1403,12 +1403,16 @@ jobs:
           cargo test -p bitmagnet-processor --test batch_cleanup_pg -- --ignored
           cargo test --no-fail-fast -p bitmagnet-commit-trace --test observer_pg --test recorded -- --include-ignored --test-threads=1
           exit "${failed:-0}"
-      - name: Run generated process_torrent jobs in Go and in the Rust worker, and compare what they commit
+      - name: Compare what Go and the Rust worker commit for generated process_torrent jobs, and check the Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         background: true
         run: |
+          set +e; trap 'failed=1' ERR
           BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
             cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
+          # They need no database. They are here so that this step takes as long as the other two lanes.
+          ../docs/dev/rust-rewrite/spec/campaigns.py models
+          exit "${failed:-0}"
       - name: Run process_torrent_batch PostgreSQL differential
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
@@ -1454,10 +1458,6 @@ jobs:
           BITMAGNET_FEED_ORACLE="$RUNNER_TEMP/feedoracle" \
             cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored --nocapture
           cargo test -p bitmagnet-torznab --lib xml:: -- --nocapture
-      - name: Check the Spock models
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        working-directory: ${{ github.workspace }}
-        run: docs/dev/rust-rewrite/spec/campaigns.py models
       - name: Run GraphQL PostgreSQL read parity
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
