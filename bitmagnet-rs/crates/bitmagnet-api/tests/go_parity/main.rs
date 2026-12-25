@@ -24,6 +24,8 @@
 //!   cargo test -p bitmagnet-api --test go_parity -- --ignored
 //! ```
 
+#[path = "../../../bitmagnet-common/tests/support/address.rs"]
+mod address;
 mod database;
 mod health;
 mod jobs;
