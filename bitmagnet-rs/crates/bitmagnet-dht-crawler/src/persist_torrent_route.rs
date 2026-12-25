@@ -8,8 +8,9 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bitmagnet_dht::Id20;
-use bitmagnet_metainfo::ParsedInfo;
 use tokio::sync::mpsc;
+
+use crate::budget::DhtHeldInfo;
 
 /// Fixed capacity of the production torrent-persistence route.
 pub(crate) const DHT_PERSIST_TORRENT_ROUTE_CAPACITY: usize = 1_000;
@@ -19,7 +20,7 @@ pub(crate) const DHT_PERSIST_TORRENT_ROUTE_CAPACITY: usize = 1_000;
 pub struct DhtPersistTorrentRequest {
     pub info_hash: Id20,
     pub source_node_addr: SocketAddr,
-    pub meta_info: Arc<ParsedInfo>,
+    pub meta_info: Arc<DhtHeldInfo>,
 }
 
 /// Construct the fixed-capacity torrent-persistence route.
@@ -152,13 +153,13 @@ mod tests {
         ))
     }
 
-    fn parsed_synthetic_v1() -> Arc<ParsedInfo> {
+    fn parsed_synthetic_v1() -> Arc<DhtHeldInfo> {
         let mut raw =
             b"d6:lengthi4096e4:name20:synthetic-single.bin12:piece lengthi32768e6:pieces20:"
                 .to_vec();
         raw.extend_from_slice(&[0; 20]);
         raw.push(b'e');
-        Arc::new(parse_info_bytes(SYNTHETIC_V1_HASH, &raw).unwrap())
+        Arc::new(parse_info_bytes(SYNTHETIC_V1_HASH, &raw).unwrap().into())
     }
 
     fn request(value: u16) -> DhtPersistTorrentRequest {

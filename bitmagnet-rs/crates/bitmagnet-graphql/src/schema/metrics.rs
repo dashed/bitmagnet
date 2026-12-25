@@ -49,12 +49,10 @@ pub(super) async fn torrents(
     catalog: &Catalog,
     input: TorrentMetricsQueryInput,
 ) -> Result<TorrentMetricsQueryResult> {
-    let query = TorrentMetricsQuery {
-        length: length(input.bucket_duration),
-        span: span(input.start_time, input.end_time)?,
-        sources: input.sources,
-    };
-    let buckets = catalog.torrent_metrics(&query).await.map_err(failed)?;
+    let span = span(input.start_time, input.end_time)?;
+    let query = TorrentMetricsQuery::new(length(input.bucket_duration), span, input.sources);
+    let buckets = catalog.torrent_metrics(query.map_err(failed)?).await;
+    let buckets = buckets.map_err(failed)?;
     let buckets = buckets.into_iter().map(|bucket| {
         Ok(TorrentMetricsBucket {
             bucket: DateTime(rfc3339(bucket.at)),

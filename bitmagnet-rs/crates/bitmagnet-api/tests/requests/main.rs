@@ -57,6 +57,7 @@ fn serve(search: Arc<dyn Search>) -> Router {
     Api::new().serve(Server {
         search,
         catalog: Catalog::new(nobody.clone(), Duration::from_secs(5)),
+        changes: None,
         health: Health::start(nobody, HealthConfig::default()),
         version: "1.2.3".to_owned(),
         time_limit: Duration::from_secs(30),
@@ -268,18 +269,47 @@ async fn a_time_that_makes_no_sense_is_refused() {
     }
 }
 
-/// Every endpoint refuses `request`, and calls nothing.
+/// Go counts them from the beginning if nobody says from when.
+#[tokio::test]
+async fn torrents_are_not_counted_for_a_long_time() {
+    let from = "2024-01-01T00:00:00Z";
+    for (request, field) in [
+        (json!({ "bucket": "day" }), None),
+        (json!({ "bucket": "day", "from": from }), Some("from")),
+        (
+            json!({ "bucket": "day", "from": from, "until": "2024-01-09T00:00:00.000001Z" }),
+            Some("from"),
+        ),
+    ] {
+        refused("/api/torrents/metrics", &request.to_string(), field).await;
+    }
+}
+
+/// The endpoint refuses `request` because of `field`, and calls nothing.
 async fn refused(path: &str, request: &str, field: Option<&str>) {
+    let refusal = refusal(path, request).await;
+    let named = refusal.as_ref().map(|(field, _)| field.as_deref());
+    assert_eq!(named, Ok(field), "{request}: {refusal:?}");
+}
+
+/// The field and the message with which the endpoint refuses `request`, or what is wrong with that.
+async fn refusal(
+    path: &str,
+    request: &str,
+) -> std::result::Result<(Option<String>, String), String> {
     let (router, torrents) = server(Some(from_postgresql));
     let post = Request::post(path).header(header::CONTENT_TYPE, "application/json");
     let post = post.body(Body::from(request.to_owned())).unwrap();
     let (status, _, answer) = send(router, post).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{request}: {answer}");
     let error = &answer["error"];
-    assert_eq!(error["code"], "invalid_request");
-    assert_eq!(error["temporary"], false);
-    assert_eq!(error["field"].as_str(), field, "{request}: {error}");
-    assert!(torrents.queries.lock().unwrap().is_empty(), "{request}");
+    let is_refused = status == StatusCode::BAD_REQUEST
+        && error["code"] == "invalid_request"
+        && error["temporary"] == false;
+    if !is_refused || !torrents.queries.lock().unwrap().is_empty() {
+        return Err(format!("{status} {answer}"));
+    }
+    let field = error["field"].as_str().map(str::to_owned);
+    Ok((field, error["message"].to_string()))
 }
 
 /// Whoever adds an endpoint gets this for nothing: it takes only what its description says.
@@ -288,6 +318,7 @@ async fn nothing_outside_the_description_is_taken() {
     let api = Api::new();
     let description = api.description();
     let mut tried = 0;
+    let mut others = Vec::new();
     for (path, operations) in description["paths"].as_object().expect("paths") {
         let body = "/post/requestBody/content/application~1json/schema";
         let Some(schema) = operations.pointer(body) else {
@@ -300,13 +331,24 @@ async fn nothing_outside_the_description_is_taken() {
             &|value| value,
             &mut wrong,
         );
-        for (request, field) in wrong {
-            let field = (!field.is_empty()).then_some(field.as_str());
-            refused(path, &request.to_string(), field).await;
+        for (request, fields) in wrong {
+            let request = request.to_string();
+            let refusal = refusal(path, &request).await;
+            // An error that is about the whole request names none.
+            let is_right = refusal.as_ref().is_ok_and(|(field, _)| {
+                let field = field.as_deref().unwrap_or_default();
+                fields.iter().any(|one| one == field)
+            });
+            if !is_right {
+                others.push(format!(
+                    "{path} {request:.300}: {refusal:?}, not {fields:?}"
+                ));
+            }
             tried += 1;
         }
     }
     assert!(tried > 100, "only {tried} requests");
+    assert!(others.is_empty(), "{}", others.join("\n"));
 
     for (twice, field) in [
         (r#"{ "limit": 5, "limit": 10 }"#, "limit"),
@@ -354,6 +396,134 @@ async fn a_request_that_is_not_one_is_refused() {
         assert_eq!(got.as_u16(), status, "{at}: {answer}");
         assert_eq!(answer["error"]["code"], code, "{at}");
         assert!(torrents.queries.lock().unwrap().is_empty(), "{at}");
+    }
+}
+
+/// The browser adds the login of the user to a request from any page, so the server has to look who
+/// asks. That comes before everything else, and holds for every endpoint.
+#[tokio::test]
+async fn a_page_of_another_site_cannot_ask_anything() {
+    let own = "bitmagnet.example";
+    let with_port = "bitmagnet.example:3338";
+    for (host, origins, is_ours) in [
+        (own, &[] as &[&str], true),
+        (own, &["https://bitmagnet.example"], true),
+        (own, &["http://bitmagnet.example"], true),
+        (own, &["https://BITMAGNET.example"], true),
+        (with_port, &["http://bitmagnet.example:3338"], true),
+        ("[::1]:3338", &["http://[::1]:3338"], true),
+        (own, &["https://other.example"], false),
+        (own, &["https://bitmagnet.example.other.example"], false),
+        (own, &["https://other.bitmagnet.example"], false),
+        (own, &["https://bitmagnet.example:8443"], false),
+        (with_port, &["http://bitmagnet.example"], false),
+        // A page in a sandbox, or from a file.
+        (own, &["null"], false),
+        (own, &[""], false),
+        (own, &["bitmagnet.example"], false),
+        (
+            own,
+            &["https://other.example", "https://bitmagnet.example"],
+            false,
+        ),
+        (
+            own,
+            &["https://bitmagnet.example", "https://other.example"],
+            false,
+        ),
+        ("", &["https://other.example"], false),
+        ("", &["https://"], false),
+    ] {
+        let api = Api::new();
+        let paths = api.description()["paths"].as_object().unwrap().clone();
+        for (path, methods) in &paths {
+            let method = methods.as_object().unwrap().keys().next().unwrap();
+            let mut request = Request::builder()
+                .method(method.to_uppercase().as_str())
+                .uri(path)
+                .header(header::HOST, host)
+                .header(header::CONTENT_TYPE, "application/json");
+            for origin in origins {
+                request = request.header(header::ORIGIN, *origin);
+            }
+            // It isn't JSON. So whoever may ask hears about that, and nothing is searched.
+            let (router, torrents) = server(Some(from_postgresql));
+            let request = request.body(Body::from("{")).unwrap();
+            let (status, _, answer) = send(router, request).await;
+            let at = format!("{path} of {host:?} from {origins:?}: {answer}");
+            let code = &answer["error"]["code"];
+            if is_ours {
+                assert_ne!(code, "foreign_page", "{at}");
+                assert!(method == "get" || status == StatusCode::BAD_REQUEST, "{at}");
+            } else {
+                assert_eq!(
+                    (status.as_u16(), code),
+                    (403, &json!("foreign_page")),
+                    "{at}"
+                );
+            }
+            assert!(torrents.queries.lock().unwrap().is_empty(), "{at}");
+        }
+    }
+}
+
+/// What a schema can't say of a deletion.
+#[tokio::test]
+async fn a_torrent_is_deleted_by_one_moment_to_the_microsecond() {
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let seen = |created_at: &str| json!({ "infoHash": hash, "createdAt": created_at });
+    let request = |torrents: &[Value]| json!({ "torrents": torrents }).to_string();
+    let path = "/api/torrents/delete";
+    for (moment, field) in [
+        ("2024-01-31T12:00:00.1234567Z", "torrents[0].createdAt"),
+        ("2024-01-31T12:00:00", "torrents[0].createdAt"),
+        ("2024-01-31", "torrents[0].createdAt"),
+        ("", "torrents[0].createdAt"),
+    ] {
+        refused(path, &request(&[seen(moment)]), Some(field)).await;
+    }
+    // Two moments for one torrent, whatever the letters of its hash.
+    let mut other = seen("2024-01-31T13:00:00Z");
+    other["infoHash"] = json!(hash.to_uppercase());
+    let twice = [seen("2024-01-31T12:00:00Z"), other];
+    refused(path, &request(&twice), Some("torrents")).await;
+}
+
+#[tokio::test]
+async fn a_server_that_only_reads_refuses_every_change() {
+    let hashes = json!(["0123456789abcdef0123456789abcdef01234567"]);
+    for (path, request) in [
+        (
+            "/api/torrents/tags",
+            json!({ "infoHashes": hashes, "change": { "add": ["a"] } }),
+        ),
+        (
+            "/api/torrents/reprocess",
+            json!({ "infoHashes": hashes, "search": "none" }),
+        ),
+        (
+            "/api/torrents/delete",
+            json!({ "torrents": [{ "infoHash": hashes[0], "createdAt": "2024-01-31T12:00:00Z" }] }),
+        ),
+        (
+            "/api/queue/purge",
+            json!({ "queues": null, "statuses": null }),
+        ),
+        (
+            "/api/queue/reprocess",
+            json!({
+                "requestId": "f81d4fae-7dec-41d0-a765-00a0c91e6bf6",
+                "torrents": "all",
+                "search": "none",
+            }),
+        ),
+    ] {
+        let post = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+        let post = post.body(Body::from(request.to_string())).unwrap();
+        let (status, _, answer) = send(server(None).0, post).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {answer}");
+        assert_eq!(answer["error"]["code"], "read_only");
+        assert_eq!(answer["error"]["temporary"], false);
     }
 }
 
@@ -432,13 +602,15 @@ async fn health_is_not_up_without_a_database() {
 #[tokio::test(start_paused = true)]
 async fn a_database_that_is_away_is_no_empty_answer() {
     let one = json!({ "infoHash": "0123456789abcdef0123456789abcdef01234567" });
+    let (from, until) = ("2024-01-31T00:00:00Z", "2024-02-01T00:00:00Z");
+    let a_day = json!({ "bucket": "hour", "from": from, "until": until });
     for (path, body) in [
         ("/api/torrents/detail", &one),
         ("/api/torrents/files", &one),
         ("/api/torrents/tags/suggest", &json!({})),
         ("/api/queue/jobs", &json!({})),
         ("/api/queue/metrics", &json!({ "bucket": "day" })),
-        ("/api/torrents/metrics", &json!({ "bucket": "day" })),
+        ("/api/torrents/metrics", &a_day),
     ] {
         let since = tokio::time::Instant::now();
         let (status, _, answer) = post(server(None).0, path, body.to_string()).await;

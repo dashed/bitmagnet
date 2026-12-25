@@ -44,6 +44,21 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "the room is not given back after an answer"
+file = "crates/bitmagnet-service/src/catalog/room.rs"
+edits = [
+  { old = "let done = tokio::task::spawn_blocking(move || work(&self));", new = """
+let done = tokio::task::spawn_blocking(move || {
+            let done = work(&self);
+            std::mem::forget(self);
+            done
+        });""" },
+]
+caught_by = [
+  { program = "go_parity", test = "lists::many_large_lists_at_once_do_not_fill_the_memory", message = "nobody gives the room back" },
+]
+
+[[bugs]]
 name = "who gets no room is told that its time is over"
 file = "crates/bitmagnet-service/src/catalog/room.rs"
 edits = [

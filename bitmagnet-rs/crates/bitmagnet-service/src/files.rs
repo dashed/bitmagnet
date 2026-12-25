@@ -3,7 +3,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::ready;
 
-use bitmagnet_model::InfoHash;
 use bitmagnet_search_query::{one_row_for_each_torrent, Criteria, HydrateOptions, SearchOptions};
 pub use bitmagnet_search_serve::{
     FileOrder, FileOrderBy, FilePage, FileRow, Filters, PathGroup, PathGroups,
@@ -210,7 +209,7 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use bitmagnet_model::{BlobFile, UnixMicros};
+    use bitmagnet_model::{BlobFile, InfoHash, UnixMicros};
     use bitmagnet_search_query::{SearchResult, SearchResultItem};
     use bitmagnet_search_serve::Missing;
 

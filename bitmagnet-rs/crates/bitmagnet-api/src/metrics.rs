@@ -43,7 +43,7 @@ impl Endpoint for GetTorrentMetrics {
         server: &Server,
         Body(request): Self::Request,
     ) -> Result<TorrentMetricsAnswer, Failure> {
-        let buckets = server.catalog.torrent_metrics(&request.try_into()?).await?;
+        let buckets = server.catalog.torrent_metrics(request.try_into()?).await?;
         let sources = server.catalog.torrent_sources().await?;
         Ok(TorrentMetricsAnswer {
             sources: sources.into_iter().map(Into::into).collect(),
@@ -70,8 +70,9 @@ pub(crate) struct QueueMetricsRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct TorrentMetricsRequest {
     bucket: BucketLength,
-    /// Only torrents that a source had at this time or later.
-    from: Option<Moment>,
+    /// Only torrents that a source had at this time or later. No more than eight days before `until`, or
+    /// before now without one: each torrent of that time is read, so all of them would take too long.
+    from: Moment,
     /// Only torrents that a source had for the last time at this time or earlier.
     until: Option<Moment>,
     /// The keys of the sources.
@@ -177,10 +178,11 @@ impl TryFrom<TorrentMetricsRequest> for TorrentMetricsQuery {
     type Error = Failure;
 
     fn try_from(request: TorrentMetricsRequest) -> Result<Self, Failure> {
-        Ok(Self {
-            length: request.bucket.into(),
-            span: span(request.from, request.until)?,
-            sources: texts(request.source),
+        let span = span(Some(request.from), request.until)?;
+        let query = Self::new(request.bucket.into(), span, texts(request.source));
+        query.map_err(|error| Failure {
+            field: Some("from".to_owned()),
+            ..error.into()
         })
     }
 }

@@ -33,8 +33,8 @@ pub use stored_files::{FileOrder, FileOrderBy, FilePage, StoredFiles};
 pub struct Catalog {
     pool: PgPool,
     time_limit: Duration,
-    /// For lists of files.
-    rooms: Rooms,
+    lists: Rooms,
+    counts: Rooms,
 }
 
 /// A tag, and how many torrents have it.
@@ -61,7 +61,8 @@ impl Catalog {
         Self {
             pool,
             time_limit,
-            rooms: Rooms::new(),
+            lists: Rooms::for_lists(),
+            counts: Rooms::for_counts(),
         }
     }
 
@@ -90,7 +91,7 @@ impl Catalog {
         take: impl FnOnce(StoredFiles) -> T + Send + 'static,
     ) -> Result<Option<T>> {
         let began = Instant::now();
-        let room = self.rooms.one(began + self.time_limit / 4).await?;
+        let room = self.lists.one(began + self.time_limit / 4).await?;
         let reader = Reader::until(&self.pool, began + self.time_limit);
         stored_files::read(room, reader, info_hash, take).await
     }
@@ -128,11 +129,17 @@ impl Catalog {
 
     /// How many torrents came from which source at which time.
     ///
+    /// One request at a time may ask this. The others wait for a quarter of the time limit.
+    ///
     /// # Errors
     ///
-    /// As [`Self::job_metrics`].
-    pub async fn torrent_metrics(&self, query: &TorrentMetricsQuery) -> Result<Vec<TorrentBucket>> {
-        metrics::torrents(self.reader(), query).await
+    /// As [`Self::job_metrics`], and [`Error::Busy`] if others have needed PostgreSQL for too long.
+    pub async fn torrent_metrics(&self, query: TorrentMetricsQuery) -> Result<Vec<TorrentBucket>> {
+        let began = Instant::now();
+        let room = self.counts.one(began + self.time_limit / 4).await?;
+        let (pool, until) = (self.pool.clone(), began + self.time_limit);
+        room.query(async move { metrics::torrents(Reader::until(&pool, until), &query).await })
+            .await
     }
 
     /// All places that torrents come from, by key.
@@ -162,4 +169,35 @@ impl From<BoundedError> for Error {
 fn damaged(info_hash: InfoHash, what: impl std::fmt::Display) -> Error {
     tracing::error!(%info_hash, "a torrent is damaged in the database: {what}");
     Error::Damaged
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+
+    /// PostgreSQL never answers here.
+    #[tokio::test(start_paused = true)]
+    async fn torrents_are_counted_for_one_request_at_a_time() {
+        let nobody = PgPool::connect_lazy("postgres://127.0.0.1:1/nobody").expect("an address");
+        let catalog = Catalog::new(nobody, Duration::from_secs(20));
+        let count = || {
+            let span = Span {
+                from: Some(Utc::now()),
+                until: None,
+            };
+            let query = TorrentMetricsQuery::new(BucketLength::Hour, span, None);
+            catalog.torrent_metrics(query.expect("a short time"))
+        };
+
+        let other = catalog.counts.one(Instant::now()).await.expect("room");
+        let began = Instant::now();
+        assert!(matches!(count().await, Err(Error::Busy)));
+        assert_eq!(began.elapsed(), Duration::from_secs(5));
+        // What else there is to ask doesn't wait for it.
+        assert!(!matches!(catalog.torrent_sources().await, Err(Error::Busy)));
+        drop(other);
+        assert!(!matches!(count().await, Err(Error::Busy)));
+    }
 }

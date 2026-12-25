@@ -17,6 +17,7 @@ edits = [
   { old = "let mut left = budget as u128;", new = "let mut left = budget as u128 + 1;" },
 ]
 caught_by = [
+  { proof = "fits_spec", loses = ["places_has_an_answer_iff_there_is_one", "the_places_stay_within_the_budget"] },
   { program = "split", test = "tests::without_a_place_for_each_stage_there_is_no_answer", message = "left: Some([1]) right: None" },
 ]
 
@@ -27,6 +28,7 @@ edits = [
   { old = "        places\n    }\n}\n\n/// The places that each stage needs", new = "        places + 1\n    }\n}\n\n/// The places that each stage needs" },
 ]
 caught_by = [
+  { proof = "need_spec", loses = ["no_split_within_the_budget_is_faster", "none_as_fast_costs_less"] },
   { program = "split", test = "tests::as_many_places_as_the_budget_pays_for", message = "left: Some([1, 1]) right: Some([1, 2])" },
 ]
 
@@ -37,6 +39,7 @@ edits = [
   { old = "(rate.saved as u128 * stage.held as u128).div_ceil(rate.ticks as u128)", new = "(rate.saved as u128 * stage.held as u128) / (rate.ticks as u128)" },
 ]
 caught_by = [
+  { proof = "need_spec", loses = ["none_as_fast_costs_less"] },
   { program = "split", test = "tests::what_would_not_help_stays_unused", message = "left: Some([1, 3]) right: Some([1, 2])" },
 ]
 
@@ -47,6 +50,7 @@ edits = [
   { old = "    if places == 0 {\n        1\n", new = "    if places == 0 {\n        0\n" },
 ]
 caught_by = [
+  { proof = "need_spec", loses = ["places_has_an_answer_iff_there_is_one", "the_places_stay_within_the_budget"] },
   { program = "split", test = "tests::without_a_place_for_each_stage_there_is_no_answer", message = "left: Some([0]) right: None" },
 ]
 
@@ -57,6 +61,7 @@ edits = [
   { old = "while fit < most {", new = "while most - fit > 1 {" },
 ]
 caught_by = [
+  { proof = "most_saved_spec", loses = ["no_split_within_the_budget_is_faster"] },
   { program = "split", test = "tests::as_many_places_as_the_budget_pays_for", message = "left: Some([1]) right: Some([2])" },
 ]
 
@@ -67,6 +72,7 @@ edits = [
   { old = "Some(most) => need <= most as u128,", new = "Some(most) => need <= most as u128 || need > most as u128," },
 ]
 caught_by = [
+  { proof = "can_use_spec", loses = ["places_has_an_answer_iff_there_is_one", "the_places_stay_within_the_budget"] },
   { program = "split", test = "tests::a_rate_limit_holds_for_its_own_stage", message = "left: Some([1]) right: None" },
 ]
 
@@ -77,6 +83,7 @@ edits = [
   { old = "!can_use(stages[i], need)", new = "!can_use(stages[N - 1 - i], need)" },
 ]
 caught_by = [
+  { proof = "fits_spec", loses = ["the_places_stay_within_the_budget"] },
   { program = "split", test = "tests::a_rate_limit_holds_for_its_own_stage", message = "left: Some([1, 2]) right: Some([1, 1])" },
 ]
 
@@ -87,6 +94,7 @@ edits = [
   { old = "(one.saved as u128) * (other.ticks as u128) < (other", new = "(one.saved as u128) * (other.ticks as u128) > (other" },
 ]
 caught_by = [
+  { proof = "faster_spec", loses = ["no_split_within_the_budget_is_faster"] },
   { program = "split", test = "tests::as_many_places_as_the_budget_pays_for", message = "left: Some([1]) right: Some([2])" },
 ]
 
@@ -97,6 +105,7 @@ edits = [
   { old = "(rate.saved as u128 * stage.held as u128)", new = "((rate.saved * stage.held as u64) as u128)" },
 ]
 caught_by = [
+  { proof = "need_spec", loses = ["places_has_an_answer_iff_there_is_one", "the_places_stay_within_the_budget", "no_split_within_the_budget_is_faster", "none_as_fast_costs_less"] },
   { program = "split", test = "tests::the_largest_numbers_do_not_overflow", message = "attempt to multiply with overflow" },
 ]
 
@@ -107,6 +116,7 @@ edits = [
   { old = "stages[i].cost == 0 || stages[i].held == 0", new = "stages[i].cost == 0" },
 ]
 caught_by = [
+  { proof = "are_measured_spec", loses = ["places_has_an_answer_iff_there_is_one"] },
   { program = "split", test = "tests::a_stage_that_nobody_measured_is_refused", message = "attempt to divide by zero" },
 ]
 
@@ -117,6 +127,7 @@ edits = [
   { old = "if !are_measured(stages) ||", new = "if are_measured(stages) ||" },
 ]
 caught_by = [
+  { proof = "places_spec", loses = ["places_has_an_answer_iff_there_is_one"] },
   { program = "split", test = "tests::as_many_places_as_the_budget_pays_for", message = "left: None right: Some([1])" },
 ]
 

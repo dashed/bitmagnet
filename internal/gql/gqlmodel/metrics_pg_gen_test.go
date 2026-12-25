@@ -216,7 +216,7 @@ func graphqlMetricsOracleCases() []graphqlMetricsOracleCase {
 		{
 			ID:      "torrent-enum-order-hour",
 			Surface: "torrent",
-			Input:   json.RawMessage(`{"bucketDuration":"hour","sources":["graphql_metrics_a","graphql_metrics_b"]}`),
+			Input:   json.RawMessage(`{"bucketDuration":"hour","sources":["graphql_metrics_a","graphql_metrics_b"],"startTime":"2099-06-01T00:00:00Z"}`),
 		},
 		{
 			ID:      "torrent-omitted-sources-minute",
@@ -231,7 +231,7 @@ func graphqlMetricsOracleCases() []graphqlMetricsOracleCase {
 		{
 			ID:      "torrent-empty-sources-day",
 			Surface: "torrent",
-			Input:   json.RawMessage(`{"bucketDuration":"day","sources":[]}`),
+			Input:   json.RawMessage(`{"bucketDuration":"day","sources":[],"startTime":"2099-06-01T00:00:00Z"}`),
 		},
 		{
 			ID:      "torrent-inclusive-boundaries-minute",
@@ -241,7 +241,7 @@ func graphqlMetricsOracleCases() []graphqlMetricsOracleCase {
 		{
 			ID:      "torrent-source-filter-day",
 			Surface: "torrent",
-			Input:   json.RawMessage(`{"bucketDuration":"day","sources":["graphql_metrics_b"]}`),
+			Input:   json.RawMessage(`{"bucketDuration":"day","sources":["graphql_metrics_b"],"startTime":"2099-06-01T00:00:00Z"}`),
 		},
 	}
 }
