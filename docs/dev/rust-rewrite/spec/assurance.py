@@ -252,6 +252,10 @@ def without_proof(guarantee, counted, level):
                   or any(evidence.noticed(listed, [path], stated) for listed in guarantee.get("planted", []))):
             yield (f"level {level} needs something that is refused for {path}: a list in `planted` with a bug "
                    "that a line in `states` notices. A sentence is no control")
+    # A proof also stops at right code that is written in another way. So alone it doesn't show a mistake.
+    for path, bug, listed in evidence.without_a_test():
+        if path in guarantee["owner"]:
+            yield f"level {level} needs a test that notices each bug planted in {path}, and {listed} has none for `{bug}`"
 
 
 def has_control(guarantee, counted, level):
