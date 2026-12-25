@@ -232,7 +232,7 @@ caught_by = [
 
 [[bugs]]
 name = "all statements see one snapshot"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-db/src/bounded.rs"
 edits = [
   { old = "BEGIN ISOLATION LEVEL READ COMMITTED", new = "BEGIN ISOLATION LEVEL REPEATABLE READ" },
 ]
