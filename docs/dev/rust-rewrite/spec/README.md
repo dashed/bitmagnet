@@ -38,7 +38,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
-| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the observer. The crawler still has a copy of its own. See [below](#how-a-program-starts-runs-and-ends) |
+| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs. See [below](#how-a-program-starts-runs-and-ends) |
 
 ## What is established, and what isn't
 
@@ -1306,10 +1306,10 @@ until the crawler ends. At a second for each that is 4 s, of the 15 that the pro
 
 The crawler also stops by itself, if its network, its maintenance or a stage ends. If a stage does, all
 others are told to end at once: they drop their queues and what they work on, and count it. The same
-happens if a stop is not over after 15 of the 20 seconds that the process has. The crawler starts that
-clock itself, whoever has stopped it. A batch that the database is writing then is counted apart, as
-nobody knows whether it was saved. A torrent that is saved and still waits for room at scrape counts as
-saved, and only its scrape as dropped.
+happens if a stop is not over after 15 of the 20 seconds that the process has, or at a second signal. The
+crawler starts that clock itself, whoever has stopped it. A batch that the database is writing then is
+counted apart, as nobody knows whether it was saved. A torrent that is saved and still waits for room at
+scrape counts as saved, and only its scrape as dropped.
 
 The way back makes the pipeline a loop: the maintenance gives the stages hashes, and they give it nodes.
 A stop opens the loop there, as the maintenance does not wait for the stages. All that comes after the
@@ -1414,6 +1414,9 @@ clock that only a step moves. The driver reads the state from what the loop asks
 counters and from its free places. The real socket is not in here; the tests in
 `bitmagnet-dht/tests/no_peer_ends_the_loop.rs` have that.
 
+Five failed receives in a row hardly ever come up by chance. So two of the blocks have a history of their
+own: four failures in a row, then a query, and all of it once more; and exactly five.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
 ```
@@ -1453,8 +1456,7 @@ spock test docs/dev/rust-rewrite/spec/maintenance_stop.spock     # needs no data
 
 The two DHT programs had a copy each of the same 680 lines: signals, an HTTP server, a metrics server and
 the order in which all of that ends. The copies had drifted apart. Now `bitmagnet-program` has it once,
-and a program brings only its start, its work and what has to be closed. The observer uses it. The crawler
-follows.
+and a program brings only its start, its work and what has to be closed.
 
 `program_frame.spock` is the model of that crate. A step is something that happens to the program: time
 passes, a signal comes, the start or the work ends, a client begins a request. After each step the frame
