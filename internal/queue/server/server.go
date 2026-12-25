@@ -330,7 +330,8 @@ func (h *serverHandler) handleJob(
 		job.RanAt = sql.NullTime{Time: time.Now(), Valid: true}
 
 		if jobErr != nil {
-			h.logger.Errorw("job failed", "error", jobErr)
+			errorText := queue.StoredError(jobErr.Error())
+			h.logger.Errorw("job failed", "error", errorText)
 
 			// A deadline doesn't move, so an expired job would be too late on every later try as well.
 			if !expired && job.Retries < job.MaxRetries {
@@ -340,7 +341,7 @@ func (h *serverHandler) handleJob(
 				job.Status = model.QueueJobStatusFailed
 			}
 
-			job.Error = model.NewNullString(queue.StoredError(jobErr.Error()))
+			job.Error = model.NewNullString(errorText)
 		} else {
 			job.Status = model.QueueJobStatusProcessed
 			processed = true
