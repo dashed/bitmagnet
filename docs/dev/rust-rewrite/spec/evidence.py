@@ -5,6 +5,7 @@ owner. The name of the line says that. For a test that has no such name, the gua
 owner it runs. A line counts as a control only if something ran and was refused.
 """
 
+import os
 import re
 import tomllib
 from fnmatch import fnmatchcase

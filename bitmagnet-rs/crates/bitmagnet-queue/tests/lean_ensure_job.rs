@@ -451,6 +451,12 @@ impl Sessions {
             sqlx::query_as(AssertSqlSafe(format!("SELECT {ROW} FROM queue_jobs")))
                 .fetch_all(&mut self.other)
                 .await?;
+        // The theorems are about jobs without a deadline.
+        let with_a_deadline: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM queue_jobs WHERE deadline IS NOT NULL")
+                .fetch_one(&mut self.other)
+                .await?;
+        assert_eq!(with_a_deadline, 0, "a job got a deadline");
         let mut left: Vec<_> = (left.into_iter())
             .map(|(fingerprint, status, retries, due_in, priority)| {
                 let (payload, number) = name_of(case, &fingerprint);

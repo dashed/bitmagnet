@@ -13,7 +13,7 @@ code does the same on the inputs that it tried. Where nothing compares the two, 
 | Rule                                     | Definitions and theorems                                                                                     | Code                                                                                                   | Comparison                                                                                                                    |
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
 | The batch planner                        | [`BatchPlan.lean`](Bitmagnet/Queue/BatchPlan.lean), [`BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-batch-plan`. In `bitmagnet-queue`: `batch.rs`, parts of `batch_handler.rs`, `message.rs`    | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs`                         |
-| A job reads each change                  | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)                                           | `ensure_process_torrent_jobs` of migration 38, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
+| A job reads each change                  | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)                                           | `ensure_process_torrent_jobs` of migration 43, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
 | A torrent is written only as it was read | [`Bitmagnet/Blocking/Versions.lean`](Bitmagnet/Blocking/Versions.lean)                                       | `hold_unchanged` in `versions.rs` of `bitmagnet-blocking`, beside any other transactions               | [`Conformance/Versions.lean`](Conformance/Versions.lean) beside `versions/beside_lean.rs`, step by step                       |
 
 ## Running it
@@ -224,7 +224,10 @@ The gaps:
 - **The parts of one look** are steps in both models, but the driver takes a look as a whole. Two tests in
   `tests/ensure_job/cases.rs` stop the real function in between.
 - **The end as `failed`, and the cleanup** are only in Lean.
-- That the two models have the same steps is from reading them.
+- **`pulls`**, the step that makes a waiting job due, isn't in `ensure_job.spock`. In
+  [`job_due_now.spock`](../docs/dev/rust-rewrite/spec/job_due_now.spock) it is the part of `looks` with `due_now`, and
+  its driver takes that with the real function too.
+- That the models have the same steps is from reading them.
 
 ### Left out
 
@@ -237,7 +240,8 @@ The gaps:
   them. `alone` has the rule, and the comparison checks it.
 - **Rights, the most tries that a job may have**, and the count that the function returns.
 - **A deadline.** A job that is past its own ends as `failed` when a worker claims it, and `due_now` doesn't move a
-  deadline. No producer sets one, so the theorems are about jobs without.
+  deadline. No producer sets one, so the theorems are about jobs without. The comparison checks that the function sets
+  none, and `only_in` in the matrix keeps other Rust code from adding jobs.
 - **An insert that is dropped without an error**, such as by a trigger. The limit of 1,000 rounds is for that.
 - **Stricter isolation levels.** There, a job that has changed since the snapshot is an error.
 

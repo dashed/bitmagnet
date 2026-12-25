@@ -400,16 +400,15 @@ After a change of a torrent whose transaction calls `ensure_process_torrent_jobs
 
 - **Owner:** `migrations/00043_ensure_process_torrent_jobs_due_now.sql`, `bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs`
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
-- **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`; `ensure_jobs_due_now\(` only in `bitmagnet-queue/src/producer_pg.rs`
+- **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`; `ensure_jobs_due_now\(` only in `bitmagnet-queue/src/producer_pg.rs`; `(?i)insert\s+into\s+(public\.)?queue_jobs` only in `bitmagnet-queue/src/producer_pg.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3. The `process_torrent` worker calls it when it splits a job, and so do the batch job, Go's importer, and the crawlers of Go and Rust when they save torrents. That every program does is `every-change-asks`. With `due_now`, the job is due at the commit too. No program asks for that yet. The JSON API's reprocess is to be the first ([#36](https://github.com/dashed/bitmagnet/issues/36)).
 - **Specification:** `docs/dev/rust-rewrite/spec/ensure_job.spock`, `docs/dev/rust-rewrite/spec/job_due_now.spock`, `bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean`
-- **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `model job_due_now::*`, `driver job_due_now::*`, `theorem Bitmagnet.Queue.EnsureJob.*`
-- **Runs too, and counts for no level:** `generated ensure_job`
-- **Refused:** L2: 11 in the same campaigns; L3: 4 in the same campaigns
+- **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `model job_due_now::*`, `driver job_due_now::*`, `theorem Bitmagnet.Queue.EnsureJob.*`, `generated ensure_job`
+- **Refused:** L2: 11 in the same campaigns; L3: 4 in the same campaigns; 17 bugs planted in the code by [`planted/ensure-job.toml`](spec/planted/ensure-job.toml), when somebody starts them; 2 bugs planted in the code by [`planted/job-due-now.toml`](spec/planted/job-due-now.toml), when somebody starts them
 - **Bounds:** None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs. For a job that is due now, one torrent, two users and the crawler.
-- **Missing:** A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean.
-- **Architecture:** None. One function in the database adds a job, or holds one that waits.
+- **Missing:** A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean. They are about jobs without a deadline, and no producer sets one.
+- **Architecture:** None. What decides is the insert with `ON CONFLICT` and the look with `SKIP LOCKED`: what they find is only true because of the locks that they take until the commit. That stays in SQL. What could move to Rust is the choice after a look: one waits, add the next copy, or refuse. That is a dozen lines, it would take a round trip for each step, and Go's callers would need the rule a second time. So it stays in SQL too, at level 3.
 - **Way to L3:** Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function.
 - **Done when:** Each planted bug in the function is refused by the driver, the comparison or a test.
 

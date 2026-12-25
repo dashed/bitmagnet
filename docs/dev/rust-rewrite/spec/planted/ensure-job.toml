@@ -1,8 +1,10 @@
 # Bugs in `ensure_process_torrent_jobs` itself. Each changes the function in the database of the test.
 #
 # `comparison` is the real function beside its definition in Lean, on 3,000 queues. `cases` are its tests one by one.
-# Two of the bugs only show if somebody else does something meanwhile, or in a queue that the comparison doesn't
-# make. So they have a case and no comparison.
+# Some bugs only show if somebody else does something meanwhile, or in a queue that the comparison doesn't make.
+# They have a case and no comparison.
+#
+# If a newer migration defines the function, the script refuses the list: then `file` has to name that one.
 
 [programs.comparison]
 cargo = "-p bitmagnet-queue --test lean_ensure_job"
@@ -161,7 +163,7 @@ edits = [
   { old = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after DESC\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
 ]
 caught_by = [
-  { program = "cases", test = "cases::of_several_that_wait_the_first_that_is_due_is_held", message = "assertion" },
+  { program = "cases", test = "cases::of_several_that_wait_the_first_that_is_due_is_held", message = "assertion `left == right` failed" },
 ]
 
 [[bugs]]
@@ -172,7 +174,7 @@ edits = [
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "[\"it adds or raises something else\", \"no job is kept until the commit\"]", property = "ensure_job" },
-  { program = "cases", test = "cases::there_is_a_limit_to_the_copies", message = "assertion" },
+  { program = "cases", test = "cases::there_is_a_limit_to_the_copies", message = "Ok(()) is no error of PostgreSQL" },
 ]
 
 [[bugs]]
@@ -183,7 +185,7 @@ edits = [
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "[\"it adds or raises something else\", \"it leaves another queue\"]", property = "ensure_job" },
-  { program = "cases", test = "cases::there_is_a_limit_to_the_copies", message = "assertion" },
+  { program = "cases", test = "cases::there_is_a_limit_to_the_copies", message = "53400" },
 ]
 
 [[bugs]]
@@ -194,7 +196,7 @@ edits = [
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "[\"it adds or raises something else\", \"no job is kept until the commit\"]", property = "ensure_job" },
-  { program = "cases", test = "cases::an_insert_that_is_dropped_is_an_error", message = "assertion" },
+  { program = "cases", test = "cases::an_insert_that_is_dropped_is_an_error", message = "Ok(()) is no error of PostgreSQL" },
 ]
 
 [[bugs]]
@@ -226,7 +228,7 @@ edits = [
   { old = "'process_torrent' || wanted.payload,", new = "'process_torrent' || wanted.payload::jsonb::text," },
 ]
 caught_by = [
-  { program = "cases", test = "cases::the_fingerprint_is_that_of_the_text", message = "assertion" },
+  { program = "cases", test = "cases::the_fingerprint_is_that_of_the_text", message = "assertion `left == right` failed" },
 ]
 
 [[bugs]]
@@ -236,5 +238,5 @@ edits = [
   { old = "SECURITY INVOKER", new = "SECURITY DEFINER" },
 ]
 caught_by = [
-  { program = "cases", test = "cases::a_role_needs_three_rights_on_the_queue", message = "assertion" },
+  { program = "cases", test = "cases::a_role_needs_three_rights_on_the_queue", message = "Ok(()) is no error of PostgreSQL" },
 ]
