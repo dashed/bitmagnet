@@ -226,24 +226,13 @@ async fn an_expired_job_fails_for_good_whichever_way_it_is_claimed() {
         process_torrent(ProcessTorrentAdmission::Sole),
     ];
     let expired = |retries| {
-        let error = "the job did not complete before its deadline";
-        vec![
-            format!("failed after {retries} retries: {error}"),
-            "empty".to_owned(),
-            "empty".to_owned(),
-        ]
+        format!("failed after {retries} retries: the job did not complete before its deadline")
     };
-    let in_time = vec!["processed after 2 retries", "empty", "empty"];
     for claim in claims {
         for (status, retries, deadline, want) in [
             ("pending", 0, -1, expired(0)),
             ("retry", 1, -1, expired(1)),
-            (
-                "retry",
-                1,
-                3_600,
-                in_time.iter().map(ToString::to_string).collect(),
-            ),
+            ("retry", 1, 3_600, "processed after 2 retries".to_owned()),
         ] {
             reset(&pool).await;
             seed(
@@ -285,7 +274,11 @@ async fn an_expired_job_fails_for_good_whichever_way_it_is_claimed() {
                 });
                 make_ready(&pool, "job").await;
             }
-            assert_eq!(polls, want, "{claim:?}, {status}");
+            assert_eq!(
+                polls,
+                [want.as_str(), "empty", "empty"],
+                "{claim:?}, {status}"
+            );
             let (stored, stored_retries, error): (String, i32, Option<String>) =
                 sqlx::query_as("SELECT status::text, retries, error FROM queue_jobs")
                     .fetch_one(&pool)
@@ -294,7 +287,7 @@ async fn an_expired_job_fails_for_good_whichever_way_it_is_claimed() {
             let error = error.map(|error| format!(": {error}")).unwrap_or_default();
             assert_eq!(
                 format!("{stored} after {stored_retries} retries{error}"),
-                want[0],
+                want,
                 "{claim:?}, {status}"
             );
         }
