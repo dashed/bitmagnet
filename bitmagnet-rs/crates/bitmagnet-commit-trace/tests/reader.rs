@@ -14,6 +14,8 @@ fn good() -> Vec<Value> {
     let mut first = state(json!([]), json!([]), json!([]));
     first["kind[local]"] = json!("Good");
     let settled = state(json!([]), json!(["local"]), row("Processed"));
+    let mut polled = settled.clone();
+    polled["blocked"] = json!([]);
     vec![
         json!({ "state": first }),
         json!({"action": "enqueue", "args": [["local"]],
@@ -21,7 +23,7 @@ fn good() -> Vec<Value> {
         json!({"action": "persist", "args": [],
                "state": state(waiting, json!(["local"]), row("Active"))}),
         json!({"action": "settle", "args": [], "state": settled}),
-        json!({"action": "polled", "args": [], "state": settled}),
+        json!({"action": "polled", "args": [], "state": polled}),
     ]
 }
 
@@ -29,7 +31,7 @@ fn recording(lines: &[Value]) -> Recording {
     let mut end = good().pop().expect("a line")["state"].take();
     end.as_object_mut()
         .expect("a state")
-        .retain(|field, _| !field.starts_with("kind"));
+        .retain(|field, _| COMMITS.fields.contains(&field.as_str()));
     Recording {
         lines: lines.iter().map(Value::to_string).collect(),
         end: Some(end),
@@ -120,6 +122,10 @@ fn each_refusal_has_its_own_reason() {
     let mut lines = good();
     lines[3]["state"]["rows"] = json!([[["local"], ["Missing"]]]);
     refused(&lines, 4, Reason::fields(["rows"]));
+    // A hash that is blocked although its torrent is still there.
+    let mut lines = good();
+    lines[4]["state"]["blocked"] = json!(["local"]);
+    refused(&lines, 5, Reason::fields(["blocked"]));
     // A commit that is no step, and changes nothing that the model knows of.
     let mut lines = good();
     let mut extra = lines[4].clone();
