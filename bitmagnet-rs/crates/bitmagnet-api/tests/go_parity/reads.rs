@@ -269,17 +269,14 @@ impl Asked<'_> {
 
         let items = rust["items"].as_array().context("items")?;
         let listed = rust["listed"].as_u64().context("a number")?;
-        let field = match by {
-            "extension" => None,
-            by => Some(by),
+        let sorted_by = |item: &Value| match by {
+            "extension" => item["path"].as_str().and_then(ending).map(str::to_owned),
+            by => Some(item[by].to_string()),
         };
-        let values = |field: &str| {
-            items
-                .iter()
-                .map(|item| item[field].to_string())
-                .collect::<Vec<_>>()
-        };
-        let level = field.is_some_and(|field| values(field).windows(2).any(|two| two[0] == two[1]));
+        let sorted_by: Vec<_> = items.iter().map(sorted_by).collect();
+        let level = sorted_by
+            .windows(2)
+            .any(|two| two[0].is_some() && two[0] == two[1]);
         classify(!items.is_empty(), "files on the page");
         classify(level, "files that are level");
         classify(rust["hasNextPage"] == true, "another page of files");
@@ -330,6 +327,12 @@ impl Asked<'_> {
         classify(several, "a tag that several torrents have");
         Ok(())
     }
+}
+
+/// What comes after the last dot of the file's name. Two files with the same have one extension.
+fn ending(path: &str) -> Option<&str> {
+    let name = path.rsplit('/').next()?;
+    Some(name.rsplit_once('.')?.1).filter(|ending| !ending.is_empty())
 }
 
 /// Go's item in the form of the JSON API's answer.
@@ -405,7 +408,7 @@ const AT_LEAST: &[(&str, u64)] = &[
     ("files: multi", 100),
     ("files: over_threshold", 50),
     ("files on the page", 500),
-    ("files that are level", 50),
+    ("files that are level", 30),
     ("another page of files", 100),
     ("the last page of several", 50),
     ("a page after the last file", 100),

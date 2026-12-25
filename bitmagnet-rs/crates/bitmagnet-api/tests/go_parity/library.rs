@@ -21,6 +21,9 @@ const NAMES: &[&str] = &[
 const ENDINGS: &[&str] = &[
     ".mkv", ".MKV", ".srt", ".mp3", ".epub", ".tar.gz", ".odd", "", ".", ".é", ". mkv", ".mp4 ",
 ];
+/// Often the same, since the order of files that are level is worth a look.
+#[rustfmt::skip]
+const FILE_SIZES: &[u64] = &[0, 1, 1, 1000, 1000, 1000, 2_147_483_648, 9_007_199_254_740_991];
 const LANGUAGES: &[&str] = &["en", "fr", "ja", "de", "el"];
 /// As the classifier writes them, each with its label in Go.
 const EPISODES: &[&str] = &[
@@ -235,7 +238,7 @@ fn files(g: &mut Source) -> Files {
         let folder = *g.pick(&["", "", "a/", "A/", "a.b/", "é/"]);
         let path = format!("{folder}{}{}", g.pick(NAMES), g.pick(ENDINGS));
         if stored.iter().all(|(other, _)| *other != path) {
-            stored.push((path, *g.pick(SIZES)));
+            stored.push((path, *g.pick(FILE_SIZES)));
         }
     }
     let number = u32::try_from(stored.len()).expect("a few");
@@ -276,8 +279,8 @@ fn files(g: &mut Source) -> Files {
 
 pub(crate) fn page(g: &mut Source) -> Page {
     Page {
-        page: *g.pick(&[1, 1, 1, 2, 3, 1_000_000]),
-        limit: *g.pick(&[1, 2, 3, 100, 1000]),
+        page: *g.pick(&[1, 1, 2, 2, 3, 1_000_000]),
+        limit: *g.pick(&[1, 2, 3, 5, 1000]),
         order: g.bool_with(0.8).then(|| {
             let by = *g.pick(&["index", "path", "extension", "size"]);
             (by, g.bool())
