@@ -88,7 +88,7 @@ impl Args {
         T::Err: Into<Error>,
     {
         let value = self.0.remove(name).map(|value| {
-            let parsed = value.parse().map_err(Into::into);
+            let parsed: Result<T> = value.parse::<T>().map_err(Into::into);
             parsed.with_context(|| format!("{name}={value}"))
         });
         value.transpose()
