@@ -496,6 +496,7 @@ model sole_settlement::bug_delete_needs_a_neighbour                       invari
 model sole_settlement::bug_delete_fails_with_its_neighbour                invariant State::good_torrents_never_fail
 model sole_settlement::bug_deletes_a_changed_torrent                      invariant State::deletes_what_it_read
 model sole_settlement::bug_misses_what_it_deleted                         invariant State::deleted_never_fail
+model sole_settlement::bug_blocks_nothing                                 invariant State::blocks_what_is_gone
 model sole_settlement::traces_delete_needs_a_neighbour                    ok in only 0 states
 model sole_settlement::traces_deletes_a_changed_torrent                   ok in only 0 states
 model sole_settlement::traces_misses_what_it_deleted                      ok in only 0 states
@@ -573,6 +574,17 @@ model deletion_locks::known_limit_go_has_an_order_of_its_own              deadlo
 model deletion_locks::bug_rows_in_any_order                               deadlock
 model deletion_locks::bug_the_filter_before_a_torrent                     deadlock
 model deletion_locks::bug_the_filter_before_a_torrent_beside_go           deadlock
+
+model lock_order::ordered                             ok
+model lock_order::ordered_three_kinds                 ok
+model lock_order::ordered_with_claims                 ok
+model lock_order::bug_no_order_of_the_kinds           invariant State::nobody_waits_in_a_circle
+model lock_order::bug_one_kind_in_two_goes            invariant State::nobody_waits_in_a_circle
+model lock_order::bug_the_keys_are_not_sorted         invariant State::nobody_waits_in_a_circle
+model lock_order::bug_what_did_not_wait_is_forgotten  invariant State::nobody_waits_in_a_circle
+model lock_order::bug_the_claim_is_forgotten          invariant State::nobody_waits_in_a_circle
+model lock_order::driven                              ok
+model lock_order::driven_by_three                     ok
 
 model stable_filter::stable_filter                                        ok
 model stable_filter::known_limit_a_hash_that_was_added_is_forgotten       invariant State::a_hash_that_was_added_is_found
@@ -1002,6 +1014,11 @@ driver shared_filter::bug_takes_the_filter_first                  works  diverge
 driver shared_filter::bug_keeps_what_failed                       works  diverges
 driver shared_filter::bug_refuses_everything                      works  refused_enabled before its first step
 
+driver lock_order::transactions_in_order                   works  ok in 40 runs
+driver lock_order::three_transactions_in_order             works  ok in 40 runs
+driver lock_order::bug_real_statement_sorts_the_other_way  works  diverges
+driver lock_order::bug_real_claim_is_forgotten             works  diverges
+
 driver lost_replies::real_worker                                  works  ok in 54 runs
 driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs
 driver lost_replies::bug_real_worker_takes_silence_for_success    works  diverges
@@ -1102,6 +1119,7 @@ trace sole_settlement/commits-missing-child::commits                         div
 trace sole_settlement/commits-wrong-association::commits                     diverges at line 10
 trace sole_settlement/commits-skips-a-delete-alone::commits                  diverges at line 3
 trace sole_settlement/commits-skips-a-delete-beside-good::commits            diverges at line 3
+trace sole_settlement/commits-does-not-block::commits                        diverges at line 5
 
 # The fixed jobs of job_parity, commit by commit. The models of the last two are of the other mode.
 trace sole_settlement/generated-failed-in-part::generated                    matches all 5 lines
@@ -1146,13 +1164,15 @@ test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
 test worker_pg::committed_effects::a_worker_that_loses_or_misplaces_something_is_refused  ok
 test worker_pg::committed_effects::a_cut_or_malformed_run_is_told_from_a_refused_one  ok
 test worker_pg::committed_effects::a_deletion_is_part_of_a_run_and_a_skipped_one_is_refused  ok
+test worker_pg::committed_effects::a_deletion_that_does_not_block_the_hash_is_refused  ok
 test worker_pg::committed_effects::a_stop_during_a_split_leaves_all_of_it_or_nothing  ok
 test worker_pg::deletes::a_deletion_does_not_depend_on_the_other_torrents_of_its_job  ok
 test worker_pg::deletes::a_failed_deletion_is_tried_again_and_then_reported  ok
 test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted  ok
 test worker_pg::deletes::a_torrent_that_comes_back_never_has_a_version_from_before  ok
 test worker_pg::deletes::a_torrent_that_someone_is_writing_is_not_deleted  ok
-test worker_pg::deletes::a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints  ok
+test worker_pg::deletes::a_deletion_and_a_scrape_never_wait_for_each_other  ok
+test worker_pg::deletes::a_deletion_needs_update_on_one_column_of_each_table_that_it_locks  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
 test worker_pg::stale::a_torrent_that_changed_since_it_was_read_is_classified_again  ok
@@ -1177,6 +1197,10 @@ test bounded_pg::a_commit_gives_out_what_it_has_written                         
 test bounded_pg::a_commit_that_fails_gives_out_the_error                              ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok
+test bounded_pg::a_write_says_what_became_of_it                                       ok
+test bounded_pg::a_part_of_a_step_can_be_taken_back                                   ok
+test bounded_pg::a_part_can_have_parts_of_its_own                                     ok
 
 # reader_pg is bitmagnet-db's, and has nothing to do with the module `reader` above.
 test reader_pg::after_the_limit_the_query_is_gone                                     ok
@@ -1252,9 +1276,9 @@ generated crawler_histories::refuses-everything              failed 0 tests
 generated crawler_histories::knows-everything                failed 0 tests
 generated crawler_histories::one-too-many                    failed 0 tests
 generated crawler_histories::asks-on                         failed 0 tests
-generated crawler_histories::maintenance-waits               failed 0 tests
-generated crawler_histories::drops-the-crawler               failed 23 tests
-generated crawler_histories::only-a-signal-starts-the-clock  failed 0 tests
+generated crawler_histories::maintenance-waits               failed 1 tests
+generated crawler_histories::drops-the-crawler               failed 0 tests
+generated crawler_histories::only-a-signal-starts-the-clock  failed 2 tests
 generated metadata_exchange                                  passed 1000 tests
 
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
@@ -1374,6 +1398,10 @@ generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
 generated import_line          passed 20000 tests
 
+# Limits of the crawler.
+generated peers_of_a_reply     passed 1000 tests
+generated turns_to_ask         passed 1000 tests
+
 [lean]
 
 tool lean        4.36.0
@@ -1473,6 +1501,13 @@ proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choic
 proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.the_lines_are_those_of_the_text     Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter  Classical.choice, Quot.sound, propext
+
+proof bitmagnet_lock_order.all_is_the_order           Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.may_wait_for_answers       Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.no_circle                  Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.one_comes_first            Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.somebody_can_wait          Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.somebody_waits_for_nobody  Classical.choice, Quot.sound, propext
 
 proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard        Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing                 Classical.choice, Quot.sound, propext
