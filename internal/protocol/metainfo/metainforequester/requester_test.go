@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -122,8 +123,10 @@ func TestRequest(t *testing.T) {
 	infoHash := protocol.ID(sha1.Sum([]byte(info)))
 
 	for name, order := range map[string][]int{
-		"in order": {0, 1, 2},
-		"reversed": {1, 0, 2},
+		"in order":                            {0, 1, 2},
+		"reversed":                            {1, 0, 2},
+		"the last one, which is short, first": {2, 1, 0},
+		"the last one in the middle":          {0, 2, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -149,6 +152,7 @@ func TestRequestRefuses(t *testing.T) {
 	const deep = 10*1024*1024 - 100
 
 	hundred := strings.Repeat("x", 100)
+	full := strings.Repeat("x", 16*1024)
 	wrongHash := map[string]bool{"what is not an info": true}
 
 	for name, c := range map[string]struct {
@@ -162,18 +166,24 @@ func TestRequestRefuses(t *testing.T) {
 		"a piece that reaches past the end": {handshake(16*1024 + 100), []string{
 			data(1, strings.Repeat("x", 16*1024)),
 		}},
-		"a deep handshake":             {"d1:z" + strings.Repeat("l", deep), nil},
-		"a deep header":                {handshake(100), []string{"d1:z" + strings.Repeat("l", deep)}},
-		"a long string in a handshake": {"d1:v134217727:", nil},
-		"a long string in a header":    {handshake(100), []string{"d1:v134217727:"}},
-		"a handshake that is no dict":  {"le", nil},
-		"a handshake with an odd m":    {"d1:mi1e13:metadata_sizei100ee", nil},
-		"a handshake with a long size": {"d1:md11:ut_metadatai1ee13:metadata_size3:100e", nil},
-		"a header with an odd number":  {handshake(100), []string{"d8:msg_typei1e5:piece1:0e" + hundred}},
-		"a rejected piece":             {handshake(100), []string{"d8:msg_typei2e5:piecei0ee"}},
-		"a piece that is too short":    {handshake(100), []string{data(0, hundred[:50])}},
-		"a piece that is too long":     {handshake(100), []string{data(0, hundred+"x")}},
-		"what is not an info":          {handshake(100), []string{data(0, hundred)}},
+		"a deep handshake":              {"d1:z" + strings.Repeat("l", deep), nil},
+		"a deep header":                 {handshake(100), []string{"d1:z" + strings.Repeat("l", deep)}},
+		"a long string in a handshake":  {"d1:v134217727:", nil},
+		"a long string in a header":     {handshake(100), []string{"d1:v134217727:"}},
+		"a handshake that is no dict":   {"le", nil},
+		"a handshake with an odd m":     {"d1:mi1e13:metadata_sizei100ee", nil},
+		"a handshake with a long size":  {"d1:md11:ut_metadatai1ee13:metadata_size3:100e", nil},
+		"a header with an odd number":   {handshake(100), []string{"d8:msg_typei1e5:piece1:0e" + hundred}},
+		"a rejected piece":              {handshake(100), []string{"d8:msg_typei2e5:piecei0ee"}},
+		"a piece that is too short":     {handshake(100), []string{data(0, hundred[:50])}},
+		"a piece that is too long":      {handshake(100), []string{data(0, hundred+"x")}},
+		"a short piece before the last": {handshake(16*1024 + 100), []string{data(0, hundred)}},
+		"a last piece that is too long": {handshake(16*1024 + 100), []string{data(1, hundred+"x")}},
+		"a piece that comes twice":      {handshake(2*16*1024 + 100), []string{data(0, full), data(0, full)}},
+		"a piece in the place of another": {handshake(2*16*1024 + 100), []string{
+			data(0, full), data(0, full), data(2, hundred),
+		}},
+		"what is not an info": {handshake(100), []string{data(0, hundred)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -452,4 +462,28 @@ func TestReadExMessageReservesNoRoomForClaims(t *testing.T) {
 		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 		assert.LessOrEqual(t, reader.most, 32*1024)
 	}
+}
+
+// failingWriter is the sending half of a connection that is closed for writing.
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+// A peer that never gets our extension handshake is given up at once. Nobody waits for its answer.
+func TestExtensionHandshakeThatCannotBeSent(t *testing.T) {
+	t.Parallel()
+
+	errClosed := errors.New("closed for writing")
+	answer := bytes.NewReader(extensionMessage(0, handshake(100)))
+	unread := answer.Len()
+
+	_, _, err := exHandshake(struct {
+		io.Reader
+		io.Writer
+	}{answer, failingWriter{errClosed}})
+
+	require.ErrorIs(t, err, errClosed)
+	assert.Equal(t, unread, answer.Len(), "the answer was read")
 }

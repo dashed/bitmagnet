@@ -81,11 +81,11 @@ The owned scrape-worker checkpoint is
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`c67245fec06bf02811e892808e271c398ef866cf462d54ace796f61962e94a26`.
+`0d445ec74c4761f698e1887fb3ef748f42c13540b4bc4f819e6a7b3703a6f36d`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
-`a4413e8b7d0d0ecab197b6e524f18f0617d320910a11ff186bdd3a4a843710bf`.
+`759df1c66a6501a09f8e3bda9879ecbe7c2a88cfa9d7e2d077bc263d640a51ff`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
 `082df0ef657f65335b5de2702f5416fbc11f3eabe7c5cd50bbdef73f12c68dc1`.
@@ -1045,9 +1045,8 @@ strictly below ten MiB. Requests use 16-KiB piece boundaries. Responses may
 arrive out of order, but each index must be in range, unique, and exactly
 16 KiB except for the exact final remainder. Reject messages fail the request;
 irrelevant frames and message types are ignored. A supplied `total_size` must
-equal the negotiated size. Completion is based on unique piece coverage, so
-Go's controlled duplicate-byte aggregate and zero-filled-hole behavior is
-rejected.
+equal the negotiated size. A piece that comes twice fails the request, and the
+last piece, which is shorter, may come before the others. Go does the same.
 
 Extension and metadata headers use Bendy with a nesting limit of 64. Canonical
 dictionary ordering, duplicate keys, integer syntax and type, missing fields,
@@ -1056,9 +1055,9 @@ are completely consumed and must themselves be valid bounded bencode. After
 exact assembly, `bitmagnet_metainfo::CheckedInfo` verifies the requested
 identity against the raw dictionary before anything of it is decoded.
 
-The strict test-only consumer pins the seven-row, 35,830-byte LF JSONL oracle
+The strict test-only consumer pins the seven-row, 35,187-byte LF JSONL oracle
 at SHA-256
-`a4413e8b7d0d0ecab197b6e524f18f0617d320910a11ff186bdd3a4a843710bf`.
+`759df1c66a6501a09f8e3bda9879ecbe7c2a88cfa9d7e2d077bc263d640a51ff`.
 It recursively rejects unknown fields, rejects duplicate structural and map
 keys, requires explicit nullable branch keys, and pins the seven IDs,
 classifications, executions, five source digests, two dependency digests,
@@ -1067,8 +1066,9 @@ nonclaims. Runtime replay covers exact handshakes and validation precedence,
 metadata-size and extension-ID bounds, peer-ID-254 outbound requests versus
 local-ID-1 inbound responses, one/16,384/16,385-byte request grouping, the
 inclusive framed maximum, irrelevant and out-of-order piece traffic, malformed
-piece classifications, final requested-hash parsing, a refused piece index, and
-the two controlled Go hazards. The source row is inspection-only; it is not
+piece classifications, a short last piece that comes first, a piece that comes
+twice, final requested-hash parsing, a refused piece index, and the controlled
+Go panic. The source row is inspection-only; it is not
 upgraded to Rust runtime execution.
 
 The standalone peer-wire fixture makes no claim of retry, logging, metrics,
@@ -1078,8 +1078,7 @@ worker-shutdown cancellation, while the taskless composition test proves the
 decorator is installed around the concrete requester. No test uses an external
 peer or proves live traffic. The fixture does not prove integrated Go
 forwarding from extension negotiation into piece requests, v2/hybrid parse
-identity, transport fragmentation scheduling, or acceptance of Go's
-duplicate-piece hole by the full request path.
+identity, or transport fragmentation scheduling.
 
 ### PostgreSQL lookup adapter
 
@@ -1765,7 +1764,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`c67245fec06bf02811e892808e271c398ef866cf462d54ace796f61962e94a26`.
+`0d445ec74c4761f698e1887fb3ef748f42c13540b4bc4f819e6a7b3703a6f36d`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
