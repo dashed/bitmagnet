@@ -146,6 +146,7 @@ but for this, which is meant:
   say that there are others.
 - **Jobs that are level are in the order in which they were made,** and then in that of their `id`. Go
   leaves it to PostgreSQL, so there a job can be on two pages or on none.
+- **An error shows a URL without its query,** with `?…` in its place. Go shows the text as it is.
 
 A job that has not run counts as the latest if the list is ordered by `ranAt`, in Go too. This read
 changes nothing, so there is no Spock model of it.

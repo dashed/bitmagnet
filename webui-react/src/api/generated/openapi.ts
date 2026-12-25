@@ -629,7 +629,7 @@ export interface components {
     };
     QueueJob: {
       createdAt: string;
-      /** @description Why it failed the last time. */
+      /** @description Why it failed the last time. A URL in it has no query. */
       error?: string | null;
       id: string;
       /** Format: uint32 */
