@@ -787,6 +787,8 @@ generated feed_text               passed 5000 tests
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
 test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
+test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
+test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
 test worker_pg::worker_loop::an_altered_run_is_refused           ok
 test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
@@ -1018,10 +1020,35 @@ theorem Bitmagnet.Queue.EnsureJob.without_a_lock_a_change_is_lost               
 theorem Bitmagnet.Queue.EnsureJob.without_a_look_a_change_is_lost                 Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_the_lock_until_the_end_a_change_is_lost  Quot.sound, propext
 
+theorem Bitmagnet.Blocking.Versions.a_held_torrent_is_as_it_was_read                        Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.a_torrent_that_nobody_touches_is_unchanged              Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.a_version_never_comes_back                              Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.alone_it_is_held                                        Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.alone_it_is_held_to_delete                              Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.each_round_has_fewer_torrents                           Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.each_torrent_gets_one_answer                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.known_limit_a_hint_gets_into_a_save                     Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.known_limit_a_source_is_written_before_the_delete       Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.known_limit_go_adds_an_association                      Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.known_limit_what_comes_and_goes_is_not_noticed          Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.nobody_adds_to_a_torrent_to_delete                      Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_a_lock_on_the_associations_a_change_is_missed   Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_a_second_read_a_change_is_missed                Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_comparing_the_locks_a_change_is_missed          Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_for_update_a_hint_gets_in                       Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_one_snapshot_a_change_is_missed                 Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_the_locks_first_a_change_is_missed              Classical.choice, Quot.sound, propext
+
 # The definitions that the theorems are about, beside the real code.
 generated batch_planner  passed 10000 tests
 generated batch_runs     passed 10000 tests
 generated ensure_job     passed 3000 tests
+generated versions       passed 1500 tests
+
+# Each weaker rule's run, against the real code, and what a vacuum does to the versions.
+test bitmagnet_blocking::versions::beside_lean::each_step_is_as_in_the_lean_definition  ok
+test bitmagnet_blocking::versions::beside_lean::the_runs_that_a_weaker_rule_misses      ok
+test bitmagnet_blocking::versions::beside_lean::a_freeze_is_no_change_and_every_update_is  ok
 
 [proofs]
 
