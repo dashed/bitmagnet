@@ -1,7 +1,6 @@
 //! Owned execution of the crawler's peer metainfo-request stage.
 
 use std::error::Error;
-use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -84,41 +83,6 @@ impl DhtMetaInfoBanningChecker for DefaultDhtMetaInfoBanningChecker {
             .map_err(|error| Box::new(error) as RequestMetaInfoCollaboratorError)
     }
 }
-
-/// Ordered peer-request failures for one task.
-///
-/// The worker deliberately drops this value after classifying the task, while
-/// sibling parity tests can inspect the original error objects and Go's
-/// newline-joined presentation without reducing them to strings.
-#[derive(Debug)]
-pub(super) struct DhtMetaInfoRequestFailures {
-    errors: Vec<RequestMetaInfoCollaboratorError>,
-}
-
-impl DhtMetaInfoRequestFailures {
-    fn new(errors: Vec<RequestMetaInfoCollaboratorError>) -> Self {
-        Self { errors }
-    }
-
-    #[cfg(test)]
-    pub(super) fn errors(&self) -> &[RequestMetaInfoCollaboratorError] {
-        &self.errors
-    }
-}
-
-impl fmt::Display for DhtMetaInfoRequestFailures {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, error) in self.errors.iter().enumerate() {
-            if index != 0 {
-                formatter.write_str("\n")?;
-            }
-            fmt::Display::fmt(error, formatter)?;
-        }
-        Ok(())
-    }
-}
-
-impl Error for DhtMetaInfoRequestFailures {}
 
 /// Concurrency bound for accepted metainfo-request work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,7 +430,7 @@ impl Stage for MetaInfoStage {
             };
             (answer, attempts.had_no_memory)
         };
-        let Ok(meta_info) = answer else {
+        let Some(meta_info) = answer else {
             self.peers.all_failed.one();
             if let (true, Some(tried)) = (had_no_memory, &self.tried) {
                 tried.take_again(request.info_hash);
@@ -506,7 +470,8 @@ pub(super) trait RequestMetaInfoAttemptObserver: Send {
         turn
     }
 
-    fn request_failed(&mut self, error: &RequestMetaInfoCollaboratorError);
+    /// Whoever keeps the error keeps it until all peers have been asked.
+    fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError);
 
     fn request_succeeded(&mut self);
 }
@@ -531,7 +496,7 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         Box::pin(self.held.wait_its_turn(turn))
     }
 
-    fn request_failed(&mut self, error: &RequestMetaInfoCollaboratorError) {
+    fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError) {
         self.is_running = false;
         self.left -= 1;
         self.counts.failed.one();
@@ -571,32 +536,30 @@ impl Drop for Attempts<'_> {
     }
 }
 
+/// Asks one peer after the other until one has the metadata. `None` means that nobody has.
 pub(super) async fn request_first_meta_info(
     requester: &dyn DhtMetaInfoRequester,
     info_hash: Id20,
     peers: &[SocketAddr],
     observer: &mut dyn RequestMetaInfoAttemptObserver,
-) -> Result<DhtHeldInfo, DhtMetaInfoRequestFailures> {
-    let mut failures = Vec::with_capacity(peers.len());
+) -> Option<DhtHeldInfo> {
     for peer in peers.iter().copied() {
         observer.request_started();
         let request = (observer.waits_its_turn(requester.its_turn(info_hash, peer))).await;
         match request.await {
             Ok(meta_info) => {
                 observer.request_succeeded();
-                return Ok(meta_info);
+                return Some(meta_info);
             }
-            Err(error) => {
-                observer.request_failed(&error);
-                failures.push(error);
-            }
+            Err(error) => observer.request_failed(error),
         }
     }
-    Err(DhtMetaInfoRequestFailures::new(failures))
+    None
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt;
     use std::future::{pending, ready};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{
@@ -899,7 +862,7 @@ mod tests {
         #[derive(Default)]
         struct Observer {
             started: usize,
-            failed: usize,
+            failures: Vec<RequestMetaInfoCollaboratorError>,
             succeeded: usize,
         }
         impl RequestMetaInfoAttemptObserver for Observer {
@@ -907,8 +870,8 @@ mod tests {
                 self.started += 1;
             }
 
-            fn request_failed(&mut self, _: &RequestMetaInfoCollaboratorError) {
-                self.failed += 1;
+            fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError) {
+                self.failures.push(error);
             }
 
             fn request_succeeded(&mut self) {
@@ -928,9 +891,8 @@ mod tests {
         });
         let peers = vec![addr(1), addr(2), addr(3)];
         let mut observer = Observer::default();
-        let failures = request_first_meta_info(requester.as_ref(), id(7), &peers, &mut observer)
-            .await
-            .unwrap_err();
+        let found = request_first_meta_info(requester.as_ref(), id(7), &peers, &mut observer).await;
+        assert!(found.is_none());
 
         assert_eq!(
             *calls.lock().unwrap(),
@@ -940,15 +902,13 @@ mod tests {
                 .map(|peer| (id(7), peer))
                 .collect::<Vec<_>>()
         );
+        assert_eq!((observer.started, observer.succeeded), (3, 0));
+        let errors = observer.failures.iter();
         assert_eq!(
-            (observer.started, observer.failed, observer.succeeded),
-            (3, 3, 0)
-        );
-        assert_eq!(failures.to_string(), "first\nsecond\nthird");
-        assert_eq!(failures.errors().len(), 3);
-        assert_eq!(
-            failures.errors()[1].downcast_ref::<TestError>().unwrap().0,
-            "second"
+            errors
+                .map(|error| error.downcast_ref::<TestError>().unwrap().0)
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"]
         );
     }
 

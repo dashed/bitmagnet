@@ -1321,7 +1321,7 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
 #[derive(Default)]
 struct AttemptObserver {
     started: usize,
-    failed: usize,
+    errors: Vec<RequestMetaInfoCollaboratorError>,
     succeeded: usize,
 }
 
@@ -1330,8 +1330,8 @@ impl RequestMetaInfoAttemptObserver for AttemptObserver {
         self.started += 1;
     }
 
-    fn request_failed(&mut self, _: &RequestMetaInfoCollaboratorError) {
-        self.failed += 1;
+    fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError) {
+        self.errors.push(error);
     }
 
     fn request_succeeded(&mut self) {
@@ -1362,18 +1362,20 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
         Box::pin(ready(Err(fixture_error(index, message))))
     });
     let mut observer = AttemptObserver::default();
-    let failures = request_first_meta_info(
+    let found = request_first_meta_info(
         helper_requester.as_ref(),
         request.info_hash,
         &request.peers,
         &mut observer,
     )
-    .await
-    .unwrap_err();
-    assert_eq!(failures.to_string(), row.expected.do_error);
+    .await;
+    assert!(found.is_none());
+    // Go joins the errors, and nobody reads them.
+    let texts: Vec<_> = observer.errors.iter().map(ToString::to_string).collect();
+    assert_eq!(texts.join("\n"), row.expected.do_error);
     assert_eq!(
-        failures
-            .errors()
+        observer
+            .errors
             .iter()
             .enumerate()
             .map(|(index, error)| {
@@ -1384,10 +1386,7 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
             .collect::<Vec<_>>(),
         row.expected.do_error_identities.clone().unwrap()
     );
-    assert_eq!(
-        (observer.started, observer.failed, observer.succeeded),
-        (3, 3, 0)
-    );
+    assert_eq!((observer.started, observer.succeeded), (3, 0));
     let actual_calls = lock(&calls)
         .iter()
         .map(|(hash, peer)| RequesterCall {

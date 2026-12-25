@@ -11,7 +11,10 @@ mod cost;
 mod info;
 #[cfg(kani)]
 mod proofs;
+mod short_text;
 mod verified;
+
+use std::fmt::Display;
 
 use bendy::decoding::{Decoder, Object};
 use thiserror::Error;
@@ -22,6 +25,7 @@ pub use banning::{
     DEFAULT_MIN_TOTAL_LENGTH,
 };
 pub use info::{File, Info};
+pub use short_text::ShortText;
 
 /// How many lists and dictionaries may be inside each other.
 pub const MAX_INFO_NESTING_DEPTH: usize = 64;
@@ -78,19 +82,20 @@ impl ParsedInfo {
     }
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+/// It is `Copy`, so that it can't have a text of any length from the info. See [`ShortText`].
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum ParseInfoError {
     #[error("info bytes have wrong hash")]
     WrongHash,
     #[error("invalid bencode: {0}")]
-    Bencode(String),
+    Bencode(ShortText),
     #[error("empty info bytes")]
     Empty,
     #[error("trailing bencode object after info dictionary")]
     TrailingObject,
     #[error("{field} must be {expected}")]
     InvalidField {
-        field: String,
+        field: ShortText,
         expected: &'static str,
     },
     #[error("info needs far more room in memory than it has bytes")]
@@ -109,10 +114,10 @@ pub enum ParseInfoError {
 
 impl ParseInfoError {
     /// The same error for a field that is inside of another.
-    fn inside(self, outer: &str) -> Self {
+    fn inside(self, outer: impl Display) -> Self {
         match self {
             Self::InvalidField { field, expected } => Self::InvalidField {
-                field: format!("{outer}{field}"),
+                field: ShortText::of(format_args!("{outer}{field}")),
                 expected,
             },
             other => other,
@@ -177,7 +182,7 @@ fn in_whole<T>(
 }
 
 fn bencode_error(error: bendy::decoding::Error) -> ParseInfoError {
-    ParseInfoError::Bencode(error.to_string())
+    ParseInfoError::Bencode(ShortText::of(error))
 }
 
 /// Checks a value that is not read. The nesting has a limit in the decoder.
@@ -202,5 +207,5 @@ fn skip(value: Object<'_, '_>) -> Result<(), ParseInfoError> {
 fn parse_integer(digits: &str) -> Result<i64, ParseInfoError> {
     digits
         .parse()
-        .map_err(|error: std::num::ParseIntError| ParseInfoError::Bencode(error.to_string()))
+        .map_err(|error: std::num::ParseIntError| ParseInfoError::Bencode(ShortText::of(error)))
 }
