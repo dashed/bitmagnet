@@ -38,7 +38,12 @@ pub(crate) enum Trouble {
 pub(crate) struct Case {
     pub(crate) world: World,
     pub(crate) trouble: Trouble,
+    /// How much the crawlers do at once. See [`SCALING_FACTOR`].
+    pub(crate) scaling_factor: u8,
 }
+
+/// What both take without a setting.
+pub(crate) const SCALING_FACTOR: u8 = 10;
 
 /// A line for each node and torrent. The IDs and the files follow from the seed.
 impl fmt::Debug for Case {
@@ -154,7 +159,12 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
     let enclosed = Enclosed::check();
     let runtime = runtime();
     let mut runs: Vec<(&World, Run)> = Vec::new();
-    for Case { world, trouble } in cases {
+    for Case {
+        world,
+        trouble,
+        scaling_factor,
+    } in cases
+    {
         for program in Program::BOTH {
             let number = u16::try_from(runs.len()).expect("a few");
             let database = runtime.block_on(Database::copy(&number.to_string()));
@@ -172,7 +182,13 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
             let run = Run {
                 troubled,
                 names: names(world),
-                crawler: program.start(&enclosed, &address, first_node, 3_334 + number),
+                crawler: program.start(
+                    &enclosed,
+                    &address,
+                    first_node,
+                    3_334 + number,
+                    *scaling_factor,
+                ),
                 database,
                 network,
             };

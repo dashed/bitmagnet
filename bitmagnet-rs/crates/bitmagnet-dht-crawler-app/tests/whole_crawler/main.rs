@@ -10,6 +10,7 @@ mod client;
 #[allow(dead_code)] // Its other users need more of it.
 mod commit_proxy;
 mod crawlers;
+mod crowded;
 mod database;
 mod enclosed;
 mod generated;
@@ -31,7 +32,7 @@ use bitmagnet_crawler_network::{
 };
 use crawlers::Program;
 use network::{Asks, Event, Network, Places};
-use run::{Case, Trouble, Wanted};
+use run::{Case, Trouble, Wanted, SCALING_FACTOR};
 use tokio::runtime::Runtime;
 
 fn runtime() -> Runtime {
@@ -274,12 +275,21 @@ fn both_crawlers_save_the_same_torrents() {
             "{number}"
         );
     }
-    let case = Case {
+    let small = Case {
         world,
         trouble: Trouble::None,
+        scaling_factor: SCALING_FACTOR,
     };
-    let outcomes = run::crawl(std::slice::from_ref(&case));
-    run::compare(&case, &outcomes[0]).unwrap();
+    let cases = [small, crowded::case()];
+    let outcomes = run::crawl(&cases);
+    for (case, outcomes) in cases.iter().zip(&outcomes) {
+        run::compare(case, outcomes).unwrap();
+    }
+    for (program, outcome) in Program::BOTH.iter().zip(&outcomes[1]) {
+        let met = outcome.seen.count(crowded::is_silent);
+        println!("{program:?} connected to {met} silent peers.");
+        assert!(met > crowded::PLACES, "{program:?}");
+    }
     for (program, outcome) in Program::BOTH.iter().zip(&outcomes[0]) {
         let gave = outcome.seen.count(|event| matches!(event, Event::Gave(..)));
         let connected = outcome
