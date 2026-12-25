@@ -155,12 +155,84 @@ def publish_skipped(world):
     world.check(PUBLISH)["conclusion"] = "skipped"
 
 
+def publish_waits(world):
+    world.runs[1].update(status="queued", conclusion=None)
+    world.check(PUBLISH).update(status="queued", conclusion=None)
+
+
+def publish_fails(world):
+    world.runs[1]["conclusion"] = world.check(PUBLISH)["conclusion"] = "failure"
+
+
+def publish_cancelled(world):
+    world.runs[1]["conclusion"] = world.check(PUBLISH)["conclusion"] = "cancelled"
+
+
+def publish_not_there_yet(world):
+    publish_waits(world)
+    world.checks.remove(world.check(PUBLISH))
+
+
+def also_a_check_waits(world):
+    publish_waits(world)
+    world.check("clippy").update(status="queued", conclusion=None)
+
+
+def also_a_check_fails(world):
+    publish_waits(world)
+    world.check("clippy")["conclusion"] = "failure"
+
+
+def also_a_check_is_skipped(world):
+    publish_waits(world)
+    world.check("test", 2)["conclusion"] = "skipped"
+
+
+def a_check_is_not_there_yet(world):
+    publish_waits(world)
+    world.checks.remove(world.check("test", 2))
+
+
+def renamed(world):
+    """A check that has failed is called what the job is called that publishes, and that is gone."""
+    publish_not_there_yet(world)
+    world.runs[1].update(status="completed", conclusion="failure")
+    world.check("test", 2).update(name=PUBLISH, conclusion="failure")
+
+
+def renamed_beside_it(world):
+    publish_waits(world)
+    world.check("test", 2)["name"] = PUBLISH
+
+
+def renamed_and_replaced(world):
+    """A new check takes the place of the one that is hidden."""
+    renamed_beside_it(world)
+    world.checks.append({**world.check("clippy"), "name": "test"})
+
+
+def on_no_list(world):
+    publish_waits(world)
+    world.checks.append({**world.check("clippy"), "name": "new"})
+
+
+def on_no_list_and_fails(world):
+    on_no_list(world)
+    world.check("new")["conclusion"] = "failure"
+
+
+def in_another_workflow(world):
+    world.runs[0].update(status="queued", conclusion=None)
+    world.check("lint").update(name=PUBLISH, status="queued", conclusion=None)
+
+
 def base_not_verified(world):
     world.verified.clear()
 
 
 NOBODY = "missing: checks.yml, test: skipped, and nobody says why"
 SILENT = "missing: checks.yml, which checks have to run: does not say what it leaves out"
+ONE_WAITS = "waiting: rust.yml is queued, with 1 unfinished jobs"
 NOT_SINCE = "missing: checks.yml leaves out what has not changed since bbbbbbbbb, and that is not verified"
 # What is changed, for a pull request or a push, and all that has to be said about it.
 FAULTS = [
@@ -191,7 +263,23 @@ FAULTS = [
     (findings, "pull_request", ["failed: CodeQL: failure"]),
     (nothing_to_find, "pull_request", []),
     (still_looks, "pull_request", ["waiting: CodeQL is in_progress"]),
-    (publish_skipped, "push", [f"missing: rust.yml, {PUBLISH}: skipped, and nobody says why"]),
+    (publish_skipped, "push", []),
+    (publish_waits, "push", []),
+    (publish_waits, "pull_request", [ONE_WAITS]),
+    (publish_fails, "push", []),
+    (publish_fails, "pull_request", [f"failed: rust.yml, {PUBLISH}: failure"]),
+    (publish_cancelled, "push", []),
+    (publish_not_there_yet, "push", []),
+    (also_a_check_waits, "push", ["waiting: rust.yml is queued, with 2 unfinished jobs"]),
+    (also_a_check_fails, "push", ["failed: rust.yml, clippy: failure"]),
+    (also_a_check_is_skipped, "push", ["missing: rust.yml, test: skipped, and nobody says why"]),
+    (a_check_is_not_there_yet, "push", [ONE_WAITS]),
+    (renamed, "push", [f"failed: rust.yml, {PUBLISH}: failure"]),
+    (renamed_beside_it, "push", [ONE_WAITS]),
+    (renamed_and_replaced, "push", [ONE_WAITS]),
+    (on_no_list, "push", [ONE_WAITS]),
+    (on_no_list_and_fails, "push", [ONE_WAITS, "failed: rust.yml, new: failure"]),
+    (in_another_workflow, "push", ["waiting: checks.yml is queued, with 1 unfinished jobs"]),
     # A pull request is compared with the main line as it is, and the complete run after the merge judges that.
     (base_not_verified, "pull_request", []),
     (base_not_verified, "push", [NOT_SINCE]),
@@ -199,6 +287,19 @@ FAULTS = [
 
 
 def control_judge():
+    lists, verified.COUNTS = verified.COUNTS, {"rust.yml": {"clippy", "test"}}
+    yield from control_faults()
+    verified.COUNTS = lists
+    # The jobs of a matrix, of which each has its own name.
+    run = {"status": "queued", "conclusion": None}
+    for expected, jobs in ((True, ["Build Docker images (linux/amd64)", "Build Docker images (linux/arm64)"]),
+                           (False, []), (False, ["Build Docker images (linux/amd64)", "Build Docker image"])):
+        checks = [{"name": name, "status": "completed"} for name in ("Build distribution binaries", *jobs)]
+        if (verified.before_publishing("ghcr.yml", run, checks)[0]["status"] == "completed") != expected:
+            yield f"only the images {jobs} are there: expected {expected}"
+
+
+def control_faults():
     for fault, event, expected in FAULTS:
         world = World(event)
         if fault:
@@ -525,7 +626,7 @@ def control_line(folder):
 
 def control_workflows():
     """What is written down here about the workflows still has to be so."""
-    asks, elsewhere, listed = set(), set(), set()
+    asks, elsewhere, listed, publishes, counts = set(), set(), set(), {}, {}
     for path in sorted((verified.ROOT / WORKFLOWS).glob("*.yml")):
         text = path.read_text()
         called = names(text)
@@ -537,11 +638,24 @@ def control_workflows():
             condition = re.search(r"(?m)^    if:(.*(?:\n      .*)*)", part)
             if condition and re.search(r"github\.(event_name|ref)\b", condition[1]):
                 elsewhere.add(called[job[1]])
+            if "docker buildx imagetools " in part:
+                publishes[path.name] = called[job[1]]
+            else:
+                in_a_matrix = "\n    strategy:" in part and "${{" not in called[job[1]]
+                counts.setdefault(path.name, set()).add(called[job[1]] + " (*)" * in_a_matrix)
         if re.search(r"(?m)^  (push|pull_request):", text) and any(
                 verified.filters(text, event) is not None for event in ("push", "pull_request")):
             listed.add(re.search(r'(?m)^name: "?(.+?)"?$', text)[1])
     if asks != verified.DECIDERS:
         yield f"DECIDERS is not what asks changed.py: {asks ^ verified.DECIDERS}"
+    if publishes != verified.PUBLISHES:
+        yield f"PUBLISHES is not what publishes an image: {publishes.items() ^ verified.PUBLISHES.items()}"
+    if verified.COUNTS.keys() != verified.PUBLISHES.keys():
+        yield "COUNTS and PUBLISHES are not about the same workflows"
+    for name, jobs in verified.COUNTS.items():
+        if jobs != counts.get(name):
+            yield (f"{name} has other jobs than COUNTS in verified.py: {sorted(jobs ^ counts.get(name, set()))}. "
+                   "All that check something belong there")
     if elsewhere != verified.ELSEWHERE.keys():
         yield f"ELSEWHERE is not what depends on the event: {elsewhere ^ verified.ELSEWHERE.keys()}"
     waits = (verified.ROOT / WORKFLOWS / "verified.yml").read_text().partition("types:")[0]

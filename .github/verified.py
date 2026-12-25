@@ -14,7 +14,7 @@ that isn't on the main line, for `line`.
 
 A workflow that should have started and didn't is a no, and so is a check that is cancelled or still
 runs. A skipped one needs a reason: changed.py has left it out and says so in a notice, or it stands in
-ELSEWHERE.
+ELSEWHERE. On the main line the jobs that only publish something don't count, see PUBLISHES.
 
 A head that only takes in the main line needs no run of its own if git makes the same merge without
 help. Then the commit before it counts, unless something has failed on the merge itself.
@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 ROOT = Path(os.environ.get("REPOSITORY") or Path(__file__).resolve().parents[1])
@@ -51,11 +52,53 @@ RECORD = "left out"
 # The jobs that ask changed.py, and so can have such a notice.
 DECIDERS = {"which checks have to run", "which images have changed", "which languages to analyze",
             "which proofs have to run"}
-# Jobs that don't belong to these events. They publish something.
+# The job of a workflow that only publishes what the others have checked. It says nothing about the code, so on the
+# main line nothing has to wait for it, or depends on whether it works. For that all others have to be there and have
+# passed. GitHub doesn't show a job before those have ended that it waits for, so COUNTS has the others. A check that
+# somebody renames into one that publishes is missing there.
+PUBLISHES = {
+    "ghcr.yml": "Publish Docker multi-arch manifest",
+    "rust.yml": "publish digest-authoritative GraphQL API image",
+    "schema-migrator.yml": "publish digest-authoritative schema migrator image",
+}
+COUNTS = {
+    "ghcr.yml": {
+        "Build distribution binaries",
+        "Build Docker images (*)",
+    },
+    "rust.yml": {
+        "assurance matrix",
+        "cargo-deny",
+        "clippy",
+        "docker build (filesearch sidecar)",
+        "docker build (search sidecar)",
+        "docker build (write-set and tape parity replay)",
+        "docker build and smoke (DHT observer)",
+        "docker build and smoke (GraphQL API, read default)",
+        "docker build and smoke (process_torrent worker)",
+        "docker build and smoke (process_torrent_batch worker)",
+        "every ignored test ran in a job",
+        "Lean proofs, and their definitions beside the Rust code",
+        "live Go parity (generated inputs)",
+        "live-PG integration (db + queue + processor + DHT + GraphQL reads/mutations + Torznab)",
+        "live-PG programs (Spock drives them through their models)",
+        "live-PG search queries (against Go's fixtures, with index backfills)",
+        "live-PG search service (Spock drives it, and Ephyra compares it with Go)",
+        "live-PG stores (the search index followers and the Parquet store)",
+        "long tests (release)",
+        "rustfmt",
+        "test",
+        "which images have changed",
+    },
+    "schema-migrator.yml": {
+        "bounded CLI and dependency contract",
+        "build and smoke migration-only image",
+        "up, down and interrupted on PostgreSQL",
+    },
+}
+# Jobs that don't belong to these events.
 ELSEWHERE = {
-    "publish digest-authoritative GraphQL API image": {"pull_request"},
-    "publish digest-authoritative schema migrator image": {"pull_request"},
-    "Publish Docker multi-arch manifest": {"pull_request"},
+    **{job: {"pull_request"} for job in PUBLISHES.values()},
     "Build distribution binaries": {"pull_request", "push"},  # only for a tag
 }
 # Older runs of pull requests have no such notices. There it is enough that the deciding job has passed. This can go
@@ -193,7 +236,19 @@ def judge_end(name, it, good=("success",)):
         yield "failed" if failed else "missing", f"{name}: {it['conclusion']}"
 
 
+def before_publishing(name, run, checks):
+    """The run without the job that publishes, if all others are there and have ended. Otherwise the run as it is."""
+    others = [check for check in checks if check["name"] != PUBLISHES[name]]
+    listed = [[check for check in others if fnmatchcase(check["name"], job)] for job in COUNTS[name]]
+    if (len(checks) - len(others) > 1 or not all(listed) or sum(map(len, listed)) != len(others)
+            or any(check["status"] != "completed" for check in others)):
+        return run, checks
+    return {**run, "status": "completed", "conclusion": "success"}, others
+
+
 def judge_run(name, event, run, checks, record, verified):
+    if event == "push" and name in PUBLISHES:
+        run, checks = before_publishing(name, run, checks)
     ended = list(judge_end(name, run))
     wrong = list(ended)
     if run["status"] != "completed":
