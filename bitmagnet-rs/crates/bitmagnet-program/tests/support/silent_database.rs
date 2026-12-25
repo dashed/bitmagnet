@@ -1,0 +1,35 @@
+//! For the tests of programs that have a database. They include this file beside `support`.
+
+use std::net::{SocketAddr, TcpListener};
+
+use crate::support::{a_free_address, get, Running};
+
+/// Starts a program with a database that takes the connection and never says a word. That would hold
+/// up the start for a long time, but a signal ends it well. Returns what the program said.
+///
+/// `start` gets the database's address, and those for HTTP and for the metrics.
+pub(crate) fn a_signal_ends_the_wait_for_a_database(
+    start: impl FnOnce(&str, SocketAddr, SocketAddr) -> Running,
+) -> String {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    silent.set_nonblocking(true).unwrap();
+    let database = format!("postgres://nobody@{}/none", silent.local_addr().unwrap());
+    let (http, metrics) = (a_free_address(), a_free_address());
+    let mut program = start(&database, http, metrics);
+    let mut connection = None;
+    program.runs_until("it asks its database", || {
+        connection = silent.accept().ok();
+        connection.is_some()
+    });
+    assert_eq!(
+        get(metrics, "/metrics").unwrap().0,
+        200,
+        "whoever watches it sees the start"
+    );
+
+    program.terminate();
+    // Nothing was lost.
+    let said = program.ends_with(0);
+    drop(TcpListener::bind(http).expect("nobody has its address any more"));
+    said
+}
