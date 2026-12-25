@@ -172,9 +172,7 @@ pub(crate) async fn persist_write_set_with_episode_objects(
                 .map(|info_hash| info_hash.as_slice().to_vec())
                 .collect();
 
-            for chunk in prepared.contents.chunks(BATCH_SIZE) {
-                upsert_content_batch(&mut tx, chunk).await?;
-            }
+            upsert_contents(&mut tx, &prepared.contents).await?;
 
             if !write_set.delete_ids.is_empty() && !saved.is_empty() {
                 sqlx::query(
@@ -803,6 +801,18 @@ async fn upsert_content_batch(
          tsv = EXCLUDED.tsv",
     );
     query.build().execute(&mut *tx).await?;
+    Ok(())
+}
+
+/// Writes all of these, and then what several films can share. The other way round, somebody who has
+/// the next film could wait for a collection of this one.
+async fn upsert_contents(
+    tx: &mut PgConnection,
+    contents: &[PreparedContent],
+) -> Result<(), sqlx::Error> {
+    for chunk in contents.chunks(BATCH_SIZE) {
+        upsert_content_batch(tx, chunk).await?;
+    }
 
     let mut attributes = BTreeMap::new();
     let mut collections = BTreeMap::new();

@@ -8,6 +8,10 @@ cargo = "-p bitmagnet-lock-order --lib"
 cargo = "-p bitmagnet-db --test bounded_pg"
 databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_bounded_test" }
 
+[programs.persist]
+cargo = "-p bitmagnet-processor --test persist_pg"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
 [[bugs]]
 name = "the sources come before their torrents"
 file = "crates/bitmagnet-lock-order/src/lib.rs"
@@ -89,4 +93,14 @@ edits = [
 ]
 caught_by = [
   { program = "write", test = "a_part_of_a_step_can_be_taken_back", message = "left: [1, 2, 3] right: [1, 3]" },
+]
+
+[[bugs]]
+name = "each group of films is followed by its collections"
+file = "crates/bitmagnet-processor/src/persist.rs"
+edits = [
+  { old = "            upsert_contents(&mut tx, &prepared.contents).await?;", new = "            for chunk in prepared.contents.chunks(BATCH_SIZE) {\n                upsert_contents(&mut tx, chunk).await?;\n            }" },
+]
+caught_by = [
+  { program = "persist", test = "no_film_comes_after_the_first_collection", message = "deadlock detected" },
 ]

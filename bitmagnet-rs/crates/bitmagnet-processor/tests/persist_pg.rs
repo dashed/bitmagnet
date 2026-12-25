@@ -812,3 +812,77 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
         .await
         .expect("drop attached rollback function");
 }
+
+/// A job with many films writes them in groups, and what they share only after the last one. So somebody
+/// who has a film of a later group can write a collection, and they don't wait for each other.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at the exact disposable, fully migrated database"]
+async fn no_film_comes_after_the_first_collection() {
+    let database_url = std::env::var("BITMAGNET_PROCESSOR_TEST_DATABASE_URL")
+        .expect("BITMAGNET_PROCESSOR_TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database_url).await.expect("connect");
+    let database_name = sqlx::query_scalar::<_, String>("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .expect("read disposable database sentinel");
+    assert_eq!(database_name, TEST_DATABASE_NAME);
+    sqlx::query("TRUNCATE torrent_contents, torrents, content, content_collections CASCADE")
+        .execute(&pool)
+        .await
+        .expect("empty the tables");
+
+    // One more than a group has.
+    let mut write_set = WriteSet::default();
+    let mut persistence = BTreeMap::new();
+    let mut content_persistence = BTreeMap::new();
+    for number in 0..=100 {
+        let info_hash = format!("{number:040x}");
+        seed_torrent(&pool, &info_hash, "a film").await;
+        let film = attached_content(&format!("{number:03}"), "A film", None);
+        let (one, its_persistence, its_content) = attached_inputs(&info_hash, &film);
+        write_set.contents.extend(one.contents);
+        write_set.torrent_contents.extend(one.torrent_contents);
+        persistence.extend(its_persistence);
+        content_persistence.extend(its_content);
+    }
+
+    let mut other = pool.begin().await.expect("begin");
+    sqlx::query(
+        "INSERT INTO content (type, source, id, title, created_at, updated_at, tsv) \
+         VALUES ('movie', 'tmdb', '100', 'The last one', now(), now(), '')",
+    )
+    .execute(&mut *other)
+    .await
+    .expect("write the last film");
+    let writes_the_collection = async {
+        let is_waited_for = "SELECT EXISTS (SELECT FROM pg_stat_activity \
+             WHERE pg_backend_pid() = ANY (pg_blocking_pids(pid)))";
+        while !sqlx::query_scalar::<_, bool>(is_waited_for)
+            .fetch_one(&mut *other)
+            .await
+            .expect("who waits")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        sqlx::query(
+            "INSERT INTO content_collections (type, source, id, name, created_at, updated_at) \
+             VALUES ('genre', 'tmdb', '7', 'Mystery', now(), now())",
+        )
+        .execute(&mut *other)
+        .await
+        .expect("write the collection of the job's films");
+        other.commit().await.expect("commit");
+    };
+    let job = persist_unchanged(&pool, &write_set, &persistence, &content_persistence);
+    // The job has to wait, or this would be about nothing.
+    let limit = std::time::Duration::from_secs(60);
+    let (job, ()) = tokio::time::timeout(limit, async { tokio::join!(job, writes_the_collection) })
+        .await
+        .expect("the job waits for the last film");
+    job.expect("the job goes on after the other");
+    let films: i64 = sqlx::query_scalar("SELECT count(*) FROM content_collections_content")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(films, 101);
+}
