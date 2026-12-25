@@ -79,7 +79,11 @@ async fn on_two_processors(sides: &Sides, http: &Client) -> Result<Server> {
     let mut command = Command::new("taskset");
     command
         .args(["--cpu-list", "0,1", env!("CARGO_BIN_EXE_bitmagnet-api")])
-        .env("BITMAGNET_POSTGRES_DSN", &sides.for_rust);
+        .env("BITMAGNET_POSTGRES_DSN", &sides.for_rust)
+        .env(
+            "BITMAGNET_API_EXPECTED_GOOSE_VERSION",
+            bitmagnet_db::NEWEST_MIGRATION.to_string(),
+        );
     let server = Server::start(&mut command, "LISTEN_ADDR")?;
     for _ in 0..300 {
         if small_question(http, &server).await.is_ok() {
