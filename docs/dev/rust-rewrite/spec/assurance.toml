@@ -349,6 +349,8 @@ target = 4
 [guarantee.only_in]
 'SignalKind::terminate|signal::ctrl_c\(' = ["bitmagnet-common/src/signals.rs"]
 'hyper(_util)?::server|serve_connection\(' = ["bitmagnet-program/src/http.rs"]
+# Whoever accepts by itself can forget to pause after a failure. `axum::serve` pauses for a second too.
+'\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(' = ["bitmagnet-common/src/accept.rs"]
 
 [[guarantee]]
 id = "crawler-save"
