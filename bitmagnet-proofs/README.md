@@ -8,6 +8,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | Crate                    | Promise                                                                                                       | Folder                                                                     |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `bitmagnet-batch-plan`   | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                                 | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-import-lines` | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line    | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
 | `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set                  | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
 | `bitmagnet-stage-ledger` | The books of a crawler stage show what became of each item and each result                                    | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
 | `bitmagnet-stage-places` | The places of the crawler's stages stay within a budget, and waste no more of it than one place in each costs | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
@@ -161,6 +162,27 @@ Three mistakes in the definition, with the right code, stop a proof too: it take
 one (`ascend_spec`), it ends a chunk at a full page (`page_spec`), it wants a page too many (`wants_a_page_spec`).
 
 CI doesn't run any of this again.
+
+## The lines of an import
+
+`Spec.lean` says what the lines of a text are, for a text of any length: `IsCut` holds if the text is these lines,
+each with a newline after it, and then a rest without one. The code gets the text one byte at a time.
+
+| Promise                                                                                                                                  | Theorems                                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| 1. Each line comes out once and in order: as it is, or as too long. What comes after the last newline is a line too, unless it is empty. | `the_lines_are_those_of_the_text`, `every_text_has_one_cut` |
+| 2. A line comes out with its newline, not later and not before.                                                                          | `a_line_comes_out_with_its_newline`                         |
+| 3. No more bytes are held than the limit of a line, even while a longer one comes in.                                                    | `no_more_is_held_than_the_limit`                            |
+| 4. Where a piece of the text ends makes no difference.                                                                                   | `where_a_piece_ends_does_not_matter`                        |
+
+**Left out of the translation:** the derived `Debug`.
+
+**Bounds and assumptions:**
+
+- None for the text, for its lines or for the limit.
+- `pushAll` and `cutAll`, the loop over the bytes, are written by hand in Lean. In Rust that loop is around the
+  crate, with the read of the next piece in it. A test starts the real command for that.
+- The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.
 
 ## The routing tree
 
