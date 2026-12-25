@@ -366,6 +366,17 @@ jobs:
         run: |
           BITMAGNET_LIVE_ORACLE="$RUNNER_TEMP/liveoracle" \
             cargo test -p bitmagnet-live-parity --test live_parity -- --ignored
+      - name: Build the Go importer that answers
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        env:
+          CGO_ENABLED: "0"
+        run: go test -c -o "$RUNNER_TEMP/liveimport" ./internal/importer
+      - name: Compare what a line of an import becomes in Rust with Go
+        if: ${{ !cancelled() }}
+        run: |
+          BITMAGNET_LIVE_IMPORT="$RUNNER_TEMP/liveimport" \
+            cargo test -p bitmagnet-live-parity --test import_parity -- --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
