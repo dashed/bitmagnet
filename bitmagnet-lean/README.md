@@ -331,9 +331,11 @@ Only while a statement waits is the number of its rows not compared, because it 
 - **1,500 generated histories**, with three torrents and up to three open transactions beside ours. Each kind of step
   and each answer has to come up in at least one of a hundred, or the test fails. In four of ten, others may add
   associations without a lock on the torrent, as Go does.
-- **Twelve fixed runs**, each with the answer that the real rule has to give. Ten are those of the theorems about weaker
-  rules and known limits. In the other two, a flush waits for a writer that commits while a third transaction holds the
-  torrent through a foreign key, and somebody holds the torrent `FOR SHARE`.
+- **19 fixed runs**, each with the answer that the real rule has to give. Ten are those of the theorems about weaker
+  rules and known limits. In two, a flush waits for a writer that commits while a third transaction holds the torrent
+  through a foreign key, and somebody holds the torrent `FOR SHARE`. The other seven are for what the code must not do
+  and no theorem says: leave something unlocked that it holds, keep a lock on a torrent that it leaves alone, end after
+  the first round, or pass over a torrent that nobody has locked.
 - **A freeze is no change.** `VACUUM FREEZE` and `VACUUM FULL` leave `xmin` as it was, and an `UPDATE` that changes no
   value gives a new one.
 

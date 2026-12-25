@@ -30,7 +30,7 @@ use std::sync::{Mutex, PoisonError};
 
 use ephyra::prelude::*;
 use ephyra::TestResult;
-use histories::{case, shrink, step_of, Case, Key, Part, Step, Verb, RUNS};
+use histories::{case, shrink, step_of, Case, Key, Part, Step, Verb, RUNS, TORRENT, UNTOUCHED};
 use lean_program::{assert_agreed, config, Definition};
 use serde_json::{json, Value};
 use session::{hash, run, Answers, Database, Session, TABLES};
@@ -117,13 +117,11 @@ impl Session {
                 "waits" => expected["got"].clone(),
                 _ => json!(self.gate.got.load(Ordering::SeqCst)),
             };
-            let seen = json!({ "did": did, "at": self.at, "got": got });
-            let wanted = json!({
-                "did": possible, "at": expected["at"], "got": expected["got"],
-            });
-            if seen != wanted || rows != expected_rows(&expected["rows"]) {
+            let agree = did == possible && self.at == expected["at"] && got == expected["got"];
+            if !agree || rows != expected_rows(&expected["rows"]) {
                 return Err(format!(
-                    "step {at}, {step:?}\n  lean: {expected}\n  real: {seen}, {rows:?}"
+                    "step {at}, {step:?}\n  real: {did}, {}, {got} rows, {rows:?}\n  lean: {expected}",
+                    self.at
                 ));
             }
             went.steps.push((step, did.to_owned(), self.at.to_owned()));
@@ -135,7 +133,7 @@ impl Session {
             gone: numbers(&expected["gone"]),
         };
         if went.answers != expected {
-            return Err(format!("lean: {expected:?}\n  real: {:?}", went.answers));
+            return Err(format!("real: {:?}\n  lean: {expected:?}", went.answers));
         }
         Ok(went)
     }
@@ -310,34 +308,46 @@ fn each_step_is_as_in_the_lean_definition() {
 fn the_runs_that_a_weaker_rule_misses() {
     let beside = Beside::start("runs");
     let mut wrong = Vec::new();
-    for (steps, last, answer) in RUNS {
-        let steps: Vec<_> = steps.split(", ").map(step_of).collect();
-        let go = Step::Does(
-            2,
-            Verb::Adds,
-            Key {
-                torrent: 7,
-                part: Part::Content(2),
-            },
-        );
-        let case = Case {
-            contents_under_lock: steps.last() != Some(&go),
-            rows: [Part::Torrent, Part::Content(1), Part::Source]
-                .map(|part| Key { torrent: 7, part })
-                .to_vec(),
-            steps,
+    for (words, last, answer) in RUNS {
+        let both = words.contains("both");
+        let steps: Vec<_> = words.split(", ").map(step_of).collect();
+        let row = |part| Key {
+            torrent: TORRENT,
+            part,
         };
+        let mut rows = [Part::Torrent, Part::Content(1), Part::Source]
+            .map(row)
+            .to_vec();
         let mut expected = Answers::default();
-        match answer {
+        let answered = match answer {
             "saved" => &mut expected.saves,
             "deleted" => &mut expected.deletes,
             "changed" => &mut expected.changed,
             _ => &mut expected.gone,
+        };
+        answered.push(TORRENT);
+        if both {
+            rows.push(Key {
+                torrent: UNTOUCHED,
+                part: Part::Torrent,
+            });
+            let flush = |step: &Step| matches!(step, Step::Calls { flush: true, .. });
+            let held = match steps.iter().any(flush) {
+                true => &mut expected.deletes,
+                false => &mut expected.saves,
+            };
+            held.push(UNTOUCHED);
         }
-        .push(7);
+        let go = Step::Does(2, Verb::Adds, row(Part::Content(2)));
+        let case = Case {
+            contents_under_lock: steps.last() != Some(&go),
+            rows,
+            steps,
+        };
         match beside.follow(&case) {
             Ok(went) if went.steps[case.steps.len() - 1].1 == last && went.answers == expected => {}
-            went => wrong.push(format!("{case:?}, {last}, {answer}: {went:?}")),
+            Ok(went) => wrong.push(format!("{words}: not {last}, {answer}, but {went:?}")),
+            Err(error) => wrong.push(format!("{words}: {error}")),
         }
     }
     beside.end();

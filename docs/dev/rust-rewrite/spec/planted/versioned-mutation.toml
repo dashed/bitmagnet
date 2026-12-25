@@ -1,0 +1,265 @@
+# A torrent is saved or deleted only as it was read: `bitmagnet_blocking::versions`, and the version that
+# the writer's loader takes. The first two tests compare the code with its Lean definition on PostgreSQL.
+
+[programs.blocking]
+cargo = "-p bitmagnet-blocking --lib"
+databases = { BITMAGNET_BLOCKING_TEST_DATABASE_URL = "bitmagnet_blocking_test" }
+
+[programs.loader]
+cargo = "-p bitmagnet-processor --test writer_load_pg"
+databases = { BITMAGNET_PROCESSOR_WRITER_LOAD_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
+[[bugs]]
+name = "a save does not lock the associations"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = '''
+contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
+                hints: None,''', new = '''
+contents: lock_contents!(""),
+                hints: None,''' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, save, next, next, next, writes first: step 5, Does(2, Writes, Key { torrent: 7, part: Content(1) }) real: yes, returned, 1 rows" },
+]
+
+[[bugs]]
+name = "a delete does not lock the associations"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = '''
+contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
+                hints: Some(''', new = '''
+contents: lock_contents!(""),
+                hints: Some(''' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, delete, next, next, next, next, writes first: step 6, Does(2, Writes, Key { torrent: 7, part: Content(1) }) real: yes, returned, 1 rows" },
+]
+
+[[bugs]]
+name = "a save does not lock the torrent"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = 'torrents: lock_rows_of!("torrents", "FOR NO KEY UPDATE SKIP LOCKED")', new = 'torrents: lock_rows_of!("torrents", "")' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, save, next, next, next, writes torrent: step 5, Does(2, Writes, Key { torrent: 7, part: Torrent }) real: yes, returned, 1 rows" },
+]
+
+[[bugs]]
+name = "a delete does not lock the hint"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = 'lock_rows_of!("torrent_hints", "FOR UPDATE SKIP LOCKED")', new = 'lock_rows_of!("torrent_hints", "")' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "adds hint, commits, reads, delete, next, next, next, next, 3 writes hint: step 8, Does(3, Writes, Key { torrent: 7, part: Hint }) real: yes, returned, 1 rows" },
+]
+
+[[bugs]]
+name = "a save only keeps the torrent from being deleted"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = '"FOR NO KEY UPDATE SKIP LOCKED"', new = '"FOR KEY SHARE SKIP LOCKED"' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, save, next, next, next, writes torrent: step 5, Does(2, Writes, Key { torrent: 7, part: Torrent }) real: yes, returned, 1 rows" },
+]
+
+[[bugs]]
+name = "a delete locks the torrent no more than a save does"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = 'torrents: lock_rows_of!("torrents", "FOR UPDATE SKIP LOCKED")', new = 'torrents: lock_rows_of!("torrents", "FOR NO KEY UPDATE SKIP LOCKED")' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, delete, next, next, next, next, adds hint: step 6, Does(2, Adds, Key { torrent: 7, part: Hint }) real: yes, returned, 1 rows" },
+]
+
+[[bugs]]
+name = "what the second read finds is not used"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = '''
+let mut current = input_versions(transaction, &info_hashes).await?;
+''', new = '''
+input_versions(transaction, &info_hashes).await?;
+    let mut current = locked.clone();
+    if sql.hints.is_none() {
+        for (info_hash, current) in &mut current {
+            current.hint.clone_from(&read[info_hash].hint);
+        }
+    }
+''' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = 'reads, save, next, locks torrent, adds second, commits, next, next: step 8, Finish real: yes, returned, 1 rows, {("[7,\"content\",1]", 0)' },
+]
+
+[[bugs]]
+name = "what was locked is not compared"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "if current == *read && current == locked {", new = "if current == *read {" },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = 'reads, writes first, save, next, next, next, commits: step 7, Finish real: yes, returned, 1 rows, {("[7,\"content\",1]", 0)' },
+]
+
+[[bugs]]
+name = "what was read is not compared"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "if current == *read && current == locked {", new = "if current == locked {" },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = 'reads, writes torrent, commits, save, next, next, next: step 7, Finish real: yes, returned, 1 rows, {("[7,\"content\",1]", 0)' },
+]
+
+[[bugs]]
+name = "the associations are not compared"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = '''
+let mut locked = locked.remove(info_hash).unwrap_or_default();
+''', new = '''
+let mut locked = locked.remove(info_hash).unwrap_or_default();
+        let mut current = current;
+        current.contents.clone_from(&read.contents);
+        locked.contents.clone_from(&read.contents);
+''' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = 'reads, save, next, locks torrent, adds second, commits, next, next: step 8, Finish real: yes, returned, 1 rows, {("[7,\"content\",1]", 0)' },
+]
+
+[[bugs]]
+name = "the hint is not compared"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = '''
+let mut locked = locked.remove(info_hash).unwrap_or_default();
+''', new = '''
+let mut locked = locked.remove(info_hash).unwrap_or_default();
+        let mut current = current;
+        current.hint.clone_from(&read.hint);
+        locked.hint.clone_from(&read.hint);
+''' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, delete, next, next, adds hint, commits, next, next: step 8, Finish real: yes, returned, 1 rows, {}" },
+]
+
+[[bugs]]
+name = "a flush waits for nobody"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = 'torrents: lock_rows_of!("torrents", "FOR UPDATE")', new = 'torrents: lock_rows_of!("torrents", "FOR UPDATE SKIP LOCKED")' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, writes torrent, flush, next, next, next, 3 adds hint, commits: step 5, Next real: yes, read, 0 rows" },
+]
+
+[[bugs]]
+name = "a save passes over a torrent that nobody holds"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = 'torrents: lock_rows_of!("torrents", "FOR NO KEY UPDATE SKIP LOCKED")', new = 'torrents: lock_rows_of!("torrents", "FOR NO KEY UPDATE SKIP LOCKED LIMIT 1")' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, save both, next, next, next: step 3, Next real: yes, read, 1 rows" },
+]
+
+[[bugs]]
+name = "a flush passes over a torrent that nobody holds"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = 'torrents: lock_rows_of!("torrents", "FOR UPDATE")', new = 'torrents: lock_rows_of!("torrents", "FOR UPDATE LIMIT 1")' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, flush both, next, next, next, next: step 4, Next real: yes, read, 1 rows" },
+]
+
+[[bugs]]
+name = "every torrent has changed"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "if current == *read && current == locked {", new = "if false {" },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = 'reads, save both, next, next, next: step 5, Finish real: yes, returned, 2 rows, {("[7,\"content\",1]", 1)' },
+  { program = "blocking", test = "versions::beside_lean::a_freeze_is_no_change_and_every_update_is", message = "left: (0, 0) right: (1, 1)" },
+]
+
+[[bugs]]
+name = "a torrent that is gone has changed"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = '''
+let Some(current) = current.remove(info_hash) else {
+''', new = '''
+let Some(current) = current.remove(info_hash) else {
+            changed.push(*info_hash);
+''' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, deletes torrent, commits, save, next, next, next: real: Answers { saves: [], deletes: [], changed: [7], gone: [] }" },
+]
+
+[[bugs]]
+name = "a round that finds a change keeps its locks"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "attempt.rollback().await?;", new = "attempt.commit().await?;" },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, writes torrent, commits, save, next, next, next, 3 writes first: step 7, Does(3, Writes, Key { torrent: 7, part: Content(1) }) real: waits, returned, 1 rows" },
+]
+
+[[bugs]]
+name = "there is no other round after a change"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "left.retain(|info_hash, _| unchanged.contains(info_hash));", new = '''
+left.clear();
+        held.unchanged = unchanged;''' },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, writes torrent, commits, save both, next, next, next, next: step 6, Next real: yes, returned, 2 rows" },
+]
+
+[[bugs]]
+name = "all statements see one snapshot"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "BEGIN ISOLATION LEVEL READ COMMITTED", new = "BEGIN ISOLATION LEVEL REPEATABLE READ" },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, save, next, locks torrent, adds second, commits, next, next: error returned from database: could not serialize access due to concurrent update" },
+]
+
+[[bugs]]
+name = "the version is the time of the last change"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "t.xmin::text", new = "t.updated_at::text" },
+  { old = "h.xmin::text", new = "h.updated_at::text" },
+  { old = "concat(c.id, '=', c.xmin)", new = "concat(c.id, '=', c.updated_at)" },
+  { old = "concat(id, '=', xmin)", new = "concat(id, '=', updated_at)" },
+  { old = "info_hash, xmin::text", new = "info_hash, updated_at::text" },
+]
+caught_by = [
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = 'reads, writes torrent, commits, save, next, next, next: step 7, Finish real: yes, returned, 1 rows, {("[7,\"content\",1]", 0)' },
+  { program = "blocking", test = "versions::beside_lean::a_freeze_is_no_change_and_every_update_is", message = "assertion `left != right` failed: Torrent" },
+]
+
+[[bugs]]
+name = "the loader takes the version from a later snapshot"
+file = "crates/bitmagnet-processor/src/writer_load.rs"
+edits = [
+  { old = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", new = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY" },
+]
+caught_by = [
+  { program = "loader", test = "the_version_is_that_of_the_rows_that_were_loaded", message = "assertion `left == right` failed left: Some(InputVersion {" },
+]

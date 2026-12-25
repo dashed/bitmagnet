@@ -287,9 +287,10 @@ pub(super) fn shrink(
 }
 
 /// The runs of the theorems `without_..` and `known_limit_..`: what happens, whether
-/// the last of it can be done, and what becomes of the torrent. Two more have come
-/// up beside PostgreSQL. The others are transaction 2, unless a step says 3.
-pub(super) const RUNS: [(&str, &str, &str); 12] = [
+/// the last of it can be done, and what becomes of the torrent. The others are
+/// transaction 2, unless a step says 3. After them come more runs, for what the code
+/// must not do and no theorem says. `both` is with a torrent that nobody touches.
+pub(super) const RUNS: [(&str, &str, &str); 19] = [
     // Without a second read, or with one before the locks, this would be missed.
     (
         "reads, save, next, locks torrent, adds second, commits, next, next",
@@ -350,19 +351,61 @@ pub(super) const RUNS: [(&str, &str, &str); 12] = [
         "yes",
         "changed",
     ),
+    // Nobody writes what is held.
+    (
+        "reads, save, next, next, next, writes torrent",
+        "waits",
+        "saved",
+    ),
+    (
+        "reads, delete, next, next, next, next, writes first",
+        "waits",
+        "deleted",
+    ),
+    (
+        "adds hint, commits, reads, delete, next, next, next, next, 3 writes hint",
+        "waits",
+        "deleted",
+    ),
+    // A round that finds a change gives up its locks. The next one is for the rest.
+    (
+        "reads, writes torrent, commits, save, next, next, next, 3 writes first",
+        "yes",
+        "changed",
+    ),
+    (
+        "reads, writes torrent, commits, save both, next, next, next, next",
+        "yes",
+        "changed",
+    ),
+    // Nobody is in the way, so none is passed over.
+    ("reads, save both, next, next, next", "yes", "saved"),
+    (
+        "reads, flush both, next, next, next, next",
+        "yes",
+        "deleted",
+    ),
 ];
+
+/// The torrent of the fixed runs, and the one that nobody touches.
+pub(super) const TORRENT: u8 = 7;
+pub(super) const UNTOUCHED: u8 = 8;
 
 pub(super) fn step_of(words: &str) -> Step {
     let (by, words) = match words.split_once(' ') {
         Some(("3", words)) => (3, words),
         _ => (2, words),
     };
-    let calls = |saves: &[u8], deletes: &[u8], flush| Step::Calls {
-        saves: saves.to_vec(),
-        deletes: deletes.to_vec(),
+    let (verb, part) = words.split_once(' ').unwrap_or((words, ""));
+    let asked = match part {
+        "both" => vec![TORRENT, UNTOUCHED],
+        _ => vec![TORRENT],
+    };
+    let calls = |saves, deletes, flush| Step::Calls {
+        saves,
+        deletes,
         flush,
     };
-    let (verb, part) = words.split_once(' ').unwrap_or((words, ""));
     let part = match part {
         "torrent" => Part::Torrent,
         "hint" => Part::Hint,
@@ -370,12 +413,21 @@ pub(super) fn step_of(words: &str) -> Step {
         "second" => Part::Content(2),
         _ => Part::Source,
     };
-    let does = |verb| Step::Does(by, verb, Key { torrent: 7, part });
+    let does = |verb| {
+        Step::Does(
+            by,
+            verb,
+            Key {
+                torrent: TORRENT,
+                part,
+            },
+        )
+    };
     match verb {
         "reads" => Step::Reads,
-        "save" => calls(&[7], &[], false),
-        "delete" => calls(&[], &[7], false),
-        "flush" => calls(&[], &[7], true),
+        "save" => calls(asked, vec![], false),
+        "delete" => calls(vec![], asked, false),
+        "flush" => calls(vec![], asked, true),
         "next" => Step::Next,
         "commits" => Step::Commits(by),
         "locks" => does(Verb::Locks("NO KEY UPDATE")),
