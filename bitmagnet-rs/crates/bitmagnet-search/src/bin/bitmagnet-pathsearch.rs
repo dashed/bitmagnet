@@ -1,5 +1,6 @@
 //! Entry point for the L3 pathsearch sidecar.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -123,12 +124,19 @@ async fn start_pathsearch(args: Args, start: &mut Start) -> anyhow::Result<Work<
     };
     info!(index_path = %args.index_path.display(), follow = args.follow, "the index is open");
 
-    let service = PathSearchServiceServer::new(server);
-    let work = Work::grpc(service, &Listen::parse(&args.addr)).await?;
-    Ok(match follower {
-        Some(follower) => work.beside("the follower", follower.run()),
-        None => work,
-    })
+    let follows = follower.map(Follower::run);
+    serve(server, follows, &Listen::parse(&args.addr)).await
+}
+
+/// An index that nobody follows any more looks healthy from outside, so the follower's end is the end
+/// of the service.
+async fn serve(
+    server: PathSearchServer,
+    follows: Option<impl Future<Output = ()> + Send + 'static>,
+    listen: &Listen,
+) -> anyhow::Result<Work<()>> {
+    let work = Work::grpc(PathSearchServiceServer::new(server), listen).await?;
+    Ok(work.beside("the follower", follows))
 }
 
 fn open(index_path: &Path, heap: usize, threads: usize) -> anyhow::Result<PathSearchServer> {
@@ -149,4 +157,21 @@ fn open(index_path: &Path, heap: usize, threads: usize) -> anyhow::Result<PathSe
     }
     PathSearchServer::open(index_path, heap, threads, prefix)
         .with_context(|| format!("opening pathsearch index at {}", index_path.display()))
+}
+
+#[cfg(test)]
+#[path = "../../../bitmagnet-program/tests/support/parts.rs"]
+mod parts;
+
+#[cfg(test)]
+mod tests {
+    use super::{parts, serve, PathSearchServer};
+
+    #[test]
+    fn the_end_of_the_follower_is_the_end_of_the_service() {
+        parts::the_program_ends_with("the follower", |part, listen| async move {
+            let server = PathSearchServer::in_ram().expect("an index in memory");
+            serve(server, Some(part), &listen).await
+        });
+    }
 }

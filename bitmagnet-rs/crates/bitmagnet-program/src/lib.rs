@@ -225,16 +225,19 @@ impl<R: sealed::Routes> Work<R> {
         })
     }
 
-    /// Runs `part` too, from when the work begins until a stop is asked for. It is dropped then.
+    /// Runs `part` too, if there is one, from when the work begins until a stop is asked for. It is
+    /// dropped then.
     ///
     /// If it ends by itself, also by a panic, that is a reason to stop. So nobody goes on with an old
     /// index because what keeps it up to date is gone. `what` names it in the log.
     pub fn beside(
         mut self,
         what: &'static str,
-        part: impl Future<Output = ()> + Send + 'static,
+        part: Option<impl Future<Output = ()> + Send + 'static>,
     ) -> Self {
-        self.parts.push((what, Box::pin(part)));
+        if let Some(part) = part {
+            self.parts.push((what, Box::pin(part)));
+        }
         self
     }
 

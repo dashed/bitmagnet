@@ -10,6 +10,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use bitmagnet_parquet::generation::{Layer, Layout, Names};
 
@@ -117,6 +118,26 @@ impl GenerationManager {
             *self.current.write().expect("generation lock poisoned") = next.clone();
         }
         Ok((next, changed))
+    }
+
+    /// Reloads at this interval, so that a new generation is seen without any RPC. Never ends.
+    pub async fn reload_every(self: Arc<Self>, interval: Duration) {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            match self.reload() {
+                Ok((gen, true)) => tracing::info!(
+                    base = %gen.base_version,
+                    manifest_version = gen.manifest_version,
+                    segment_count = gen.segment_count,
+                    delta = %gen.delta_version,
+                    "generation reloaded"
+                ),
+                Ok((_, false)) => {}
+                Err(e) => tracing::warn!(error = %e, "generation reload failed; keeping current"),
+            }
+        }
     }
 }
 

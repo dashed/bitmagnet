@@ -396,11 +396,12 @@ fn a_part_beside_the_work_ends_with_it_and_not_before() {
             start.close_at_the_end("what it uses", async move {
                 assert_eq!(Arc::strong_count(&used), 1, "nobody else has it");
             });
-            Ok(waits_for_its_stop().beside("the part", async move {
+            let part = async move {
                 let _uses = uses;
                 part.unwrap_or_else(|| Box::pin(std::future::pending()))
                     .await;
-            }))
+            };
+            Ok(waits_for_its_stop().beside("the part", Some(part)))
         });
         assert!(
             format!("{:?}", report.reason).starts_with(reason),
@@ -423,10 +424,11 @@ fn a_part_that_blocks_its_thread_is_not_gone() {
             stop.begin("on purpose");
         };
         let work = Work::new(Router::new(), waits, |_| Ok(()));
-        Ok(work.beside("the part", async move {
+        let part = async move {
             started.send(()).unwrap();
             let _ = released.recv_timeout(LONG);
-        }))
+        };
+        Ok(work.beside("the part", Some(part)))
     });
     drop(release);
     assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");

@@ -3,6 +3,7 @@
 //! Serves the Tantivy-backed `bitmagnet.v1` `SearchService` plus the standard
 //! `grpc.health.v1.Health` service over gRPC for operators and orchestrators.
 
+use std::future::Future;
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -136,12 +137,19 @@ async fn start_search(args: Args, start: &mut Start) -> anyhow::Result<Work<()>>
     };
     info!(index_path = %args.index_path.display(), follow = args.follow, "the index is open");
 
-    let service = SearchServiceServer::new(server);
-    let work = Work::grpc(service, &Listen::parse(&args.addr)).await?;
-    Ok(match follower {
-        Some(follower) => work.beside("the follower", follower.run()),
-        None => work,
-    })
+    let follows = follower.map(Follower::run);
+    serve(server, follows, &Listen::parse(&args.addr)).await
+}
+
+/// An index that nobody follows any more looks healthy from outside, so the follower's end is the end
+/// of the service.
+async fn serve(
+    server: SearchServer,
+    follows: Option<impl Future<Output = ()> + Send + 'static>,
+    listen: &Listen,
+) -> anyhow::Result<Work<()>> {
+    let work = Work::grpc(SearchServiceServer::new(server), listen).await?;
+    Ok(work.beside("the follower", follows))
 }
 
 fn watermark_age_seconds(now_epoch: i64, watermark_epoch: i64) -> f64 {
@@ -164,8 +172,12 @@ fn register_search_metrics(server: &SearchServer) {
 }
 
 #[cfg(test)]
+#[path = "../../bitmagnet-program/tests/support/parts.rs"]
+mod parts;
+
+#[cfg(test)]
 mod tests {
-    use super::{register_search_metrics, watermark_age_seconds, Args};
+    use super::{parts, register_search_metrics, serve, watermark_age_seconds, Args};
     use bitmagnet_common::metrics::gather_text;
     use bitmagnet_search::follow::resolve_watermark_file;
     use bitmagnet_search::SearchServer;
@@ -224,5 +236,13 @@ mod tests {
             .expect("metric sample is present")
             .parse()
             .expect("metric value is numeric")
+    }
+
+    #[test]
+    fn the_end_of_the_follower_is_the_end_of_the_service() {
+        parts::the_program_ends_with("the follower", |part, listen| async move {
+            let server = SearchServer::in_ram().expect("an index in memory");
+            serve(server, Some(part), &listen).await
+        });
     }
 }

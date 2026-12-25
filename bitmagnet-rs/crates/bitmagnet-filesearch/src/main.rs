@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use bitmagnet_common::serve::Listen;
 use bitmagnet_filesearch::generation::GenerationManager;
-use bitmagnet_filesearch::service::ServiceConfig;
+use bitmagnet_filesearch::service::{FileSearchServer, ServiceConfig};
 use bitmagnet_parquet::generation::Layout;
 use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
 use clap::Parser;
@@ -68,26 +69,6 @@ struct Args {
     reload_secs: u64,
 }
 
-/// Delta swaps become visible within this interval, without any RPC. Never ends.
-async fn reload_periodically(gens: Arc<GenerationManager>, every: Duration) {
-    let mut tick = tokio::time::interval(every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tick.tick().await;
-        match gens.reload() {
-            Ok((gen, true)) => tracing::info!(
-                base = %gen.base_version,
-                manifest_version = gen.manifest_version,
-                segment_count = gen.segment_count,
-                delta = %gen.delta_version,
-                "generation reloaded"
-            ),
-            Ok((_, false)) => {}
-            Err(e) => tracing::warn!(error = %e, "generation reload failed; keeping current"),
-        }
-    }
-}
-
 /// Opening a generation and the engine takes as long as the disk does. So this is only for a start
 /// that hangs.
 const START_WITHIN: Duration = Duration::from_secs(300);
@@ -127,49 +108,38 @@ async fn start_filesearch(
         })
         .await?;
     let gens = Arc::new(gens);
-    let reload_every = Duration::from_secs(args.reload_secs);
-    let work = serve(args, Arc::clone(&gens), config, start).await?;
-    if reload_every.is_zero() {
-        return Ok(work);
-    }
-    Ok(work.beside("the reload loop", reload_periodically(gens, reload_every)))
+    let engine = start
+        .blocking(move || open_engine(args.threads, args.memory, args.concurrency))
+        .await?;
+    let reloads = (args.reload_secs > 0)
+        .then(|| Arc::clone(&gens).reload_every(Duration::from_secs(args.reload_secs)));
+    let server = FileSearchServer::new(gens, Arc::new(engine), config);
+    server.serve(reloads, &Listen::parse(&args.addr)).await
 }
 
 #[cfg(feature = "duckdb-engine")]
-async fn serve(
-    args: Args,
-    gens: Arc<GenerationManager>,
-    config: ServiceConfig,
-    start: &mut Start,
-) -> anyhow::Result<Work<()>> {
-    use bitmagnet_common::serve::Listen;
+fn open_engine(
+    threads: u32,
+    memory_limit: String,
+    concurrency: usize,
+) -> anyhow::Result<bitmagnet_filesearch::engine::duck::DuckEngine> {
     use bitmagnet_filesearch::engine::duck::{DuckConfig, DuckEngine};
-    use bitmagnet_filesearch::service::FileSearchServer;
-    use bitmagnet_proto::v1::file_search_service_server::FileSearchServiceServer;
 
-    let engine = start
-        .blocking(move || {
-            Ok(DuckEngine::open(DuckConfig {
-                threads: args.threads,
-                memory_limit: args.memory,
-                pool_size: args.concurrency.max(1) + 1,
-                ..DuckConfig::default() // temp_dir: BITMAGNET_FILESEARCH_TMPDIR or $TMPDIR spill dir
-            })?)
-        })
-        .await?;
-    let service =
-        FileSearchServiceServer::new(FileSearchServer::new(gens, Arc::new(engine), config));
-    Work::grpc(service, &Listen::parse(&args.addr)).await
+    DuckEngine::open(DuckConfig {
+        threads,
+        memory_limit,
+        pool_size: concurrency.max(1) + 1,
+        ..DuckConfig::default() // temp_dir: BITMAGNET_FILESEARCH_TMPDIR or $TMPDIR spill dir
+    })
 }
 
 /// Default build: no engine compiled — refuse to serve with a clear message.
 #[cfg(not(feature = "duckdb-engine"))]
-async fn serve(
-    _args: Args,
-    _gens: Arc<GenerationManager>,
-    _config: ServiceConfig,
-    _start: &mut Start,
-) -> anyhow::Result<Work<()>> {
+fn open_engine(
+    _threads: u32,
+    _memory_limit: String,
+    _concurrency: usize,
+) -> anyhow::Result<bitmagnet_filesearch::engine::InMemoryEngine> {
     anyhow::bail!(
         "bitmagnet-filesearch was built WITHOUT the `duckdb-engine` feature — the production \
          image must build with `--features duckdb-engine` (needs a C++ toolchain for libduckdb). \

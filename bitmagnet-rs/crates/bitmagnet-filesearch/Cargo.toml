@@ -42,6 +42,7 @@ duckdb = { workspace = true, optional = true }
 # builds a real generation via bitmagnet-parquet and queries it.
 bitmagnet-model = { path = "../bitmagnet-model" }
 tempfile = "3"
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

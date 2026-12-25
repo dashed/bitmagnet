@@ -697,9 +697,10 @@ fn the_work(
             Ok(())
         },
     )
-    .beside("a part", async {
-        part_ends.await.expect("the driver is there");
-    });
+    .beside(
+        "a part",
+        Some(async { part_ends.await.expect("the driver is there") }),
+    );
     // A task that is dropped may be in the middle of something. This one is until a step says so.
     let begin = work.begin;
     Work {
