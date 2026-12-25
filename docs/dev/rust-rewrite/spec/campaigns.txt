@@ -218,7 +218,7 @@ model queue_worker::one_loop_stops                                        ok
 model queue_worker::one_loop_gets_everything_done                         ok
 model queue_worker::one_loop_with_errors                                  ok
 model queue_worker::one_loop_with_stops                                   ok
-model queue_worker::one_loop_with_a_stalled_claim                         ok
+model queue_worker::one_loop_with_a_stalled_claim                         ok in only 74 states
 model queue_worker::one_loop_with_hanging_commits                         ok
 model queue_worker::bug_ends_on_an_error                                  invariant State::no_error_ends_it
 model queue_worker::bug_waits_for_its_job                                 property State::a_stop_ends
