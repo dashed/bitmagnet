@@ -1003,6 +1003,7 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-common",
  "bitmagnet-routing-tree",
+ "ephyra",
  "fastrand",
  "getrandom 0.3.4",
  "hex",
