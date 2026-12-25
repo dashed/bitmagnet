@@ -142,7 +142,7 @@ struct TorrentDeleteMutationArgs {
     #[arg(long, env = "BITMAGNET_GRAPHQL_TORRENT_DELETE_MUTATION_POSTGRES_DSN")]
     torrent_delete_mutation_postgres_dsn: Option<SecretDsn>,
 
-    /// One connection for the process-lived, serialized blocking manager.
+    /// How many deletions can run at once. They wait for each other's lock on the filter anyway.
     #[arg(
         long,
         env = "BITMAGNET_GRAPHQL_TORRENT_DELETE_MUTATION_POSTGRES_MAX_CONNECTIONS",

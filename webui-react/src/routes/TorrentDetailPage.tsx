@@ -1,17 +1,14 @@
 import type { ChangeEvent, ReactNode } from "react";
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 
+import { type Content, type TorrentDetail, type TorrentFile, useQuestion } from "../api";
 import { useRegisterCommands } from "../commands/CommandPaletteProvider";
 import { ListSkeleton } from "../components/ListSkeleton";
 import { QueryError } from "../components/QueryError";
 import { TorrentMutationActions } from "../components/TorrentMutationActions";
 import { useToast } from "../components/toast";
-import { execute } from "../graphql/client";
-import { TorrentDetailDocument, TorrentFilesDocument } from "../graphql/generated/graphql";
-import type { FileType, TorrentDetailQuery, TorrentFilesQuery } from "../graphql/generated/graphql";
 import { formatFileSize } from "../utils/filesize";
 import { fuzzyMatch } from "../utils/fuzzy";
 import { formatRelativeTime } from "../utils/relativeTime";
@@ -29,19 +26,9 @@ const DEFAULT_FILE_SORT: FileSort = {
 const DateTimeFormatter = Intl.DateTimeFormat;
 const DATE_TIME_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
 
-type TorrentDetail = TorrentDetailQuery["torrentContent"]["search"]["items"][number];
-type DetailTorrent = TorrentDetail["torrent"];
-type DetailContent = NonNullable<TorrentDetail["content"]>;
-type ContentAttribute = DetailContent["attributes"][number];
-type ContentCollection = DetailContent["collections"][number];
-type TorrentFile = TorrentFilesQuery["torrent"]["files"]["items"][number];
+type ContentAttribute = Content["attributes"][number];
+type ContentCollection = Content["collections"][number];
 type AriaSort = "ascending" | "descending" | "none";
-type FileRow = {
-  fileType?: FileType | null;
-  index: number;
-  path: string;
-  size: number;
-};
 
 function useParamInfoHash() {
   const params = useParams({ strict: false });
@@ -50,8 +37,8 @@ function useParamInfoHash() {
   return typeof infoHash === "string" ? infoHash : "";
 }
 
-function getDetailTitle(item: TorrentDetail) {
-  return item.content?.title.trim() || item.title.trim() || item.torrent.name;
+function getDetailTitle({ classified, name }: TorrentDetail) {
+  return classified?.content?.title.trim() || classified?.title.trim() || name;
 }
 
 function getContentAttribute(
@@ -63,7 +50,7 @@ function getContentAttribute(
     ?.value;
 }
 
-function getPosterUrl(content: TorrentDetail["content"]) {
+function getPosterUrl(content: Content | null | undefined) {
   const posterPath = getContentAttribute(content?.attributes, "poster_path", "tmdb");
 
   return posterPath ? `${TMDB_POSTER_BASE_URL}${posterPath}` : null;
@@ -132,20 +119,11 @@ function getDhtSeenTooltip(
     .join("\n");
 }
 
-function shouldQueryFiles(torrent: DetailTorrent) {
+function shouldQueryFiles(torrent: TorrentDetail) {
   return torrent.filesStatus === "multi" || torrent.filesStatus === "over_threshold";
 }
 
-function toFileRow(file: TorrentFile): FileRow {
-  return {
-    fileType: file.fileType,
-    index: file.index,
-    path: file.path,
-    size: file.size,
-  };
-}
-
-function getSingleFileRow(torrent: DetailTorrent): FileRow {
+function getSingleFileRow(torrent: TorrentDetail): TorrentFile {
   return {
     fileType: torrent.fileType,
     index: 0,
@@ -176,14 +154,14 @@ function getAriaSort(sort: FileSort, field: FileSortField): AriaSort {
   return sort.direction === "asc" ? "ascending" : "descending";
 }
 
-function getDisplayedFileRows(rows: FileRow[], filterValue: string, sort: FileSort) {
+function getDisplayedFileRows(rows: TorrentFile[], filterValue: string, sort: FileSort) {
   const filter = filterValue.trim();
 
   if (!filter) {
     return rows.toSorted((left, right) => compareFileRows(left, right, sort));
   }
 
-  const scoredRows: Array<{ row: FileRow; score: number }> = [];
+  const scoredRows: Array<{ row: TorrentFile; score: number }> = [];
 
   for (const row of rows) {
     const score = fuzzyMatch(filter, row.path);
@@ -223,13 +201,24 @@ function MetadataItem({ label, value }: { label: string; value: ReactNode }) {
   );
 }
 
-function TorrentFilesSection({ infoHash, torrent }: { infoHash: string; torrent: DetailTorrent }) {
+function SeenAt({ at }: { at: string | null }) {
+  const { i18n, t } = useTranslation();
+
+  return at === null ? (
+    t("detail.unknown")
+  ) : (
+    <time dateTime={at} title={at}>
+      {formatDateTime(at, i18n.resolvedLanguage ?? i18n.language)}
+    </time>
+  );
+}
+
+function TorrentFilesSection({ infoHash, torrent }: { infoHash: string; torrent: TorrentDetail }) {
   const [filterValue, setFilterValue] = useState("");
   const [page, setPage] = useState(1);
   const [sort, setSort] = useState<FileSort>(DEFAULT_FILE_SORT);
   const { i18n, t } = useTranslation();
   const locale = i18n.resolvedLanguage ?? i18n.language;
-  const filesLimit = FILES_FETCH_LIMIT;
   const loadFiles = shouldQueryFiles(torrent);
 
   function handleFilterChange(value: string) {
@@ -243,23 +232,12 @@ function TorrentFilesSection({ infoHash, torrent }: { infoHash: string; torrent:
   }
 
   const {
-    data: filesData,
+    answer: filesResult,
     error: filesError,
     isError: isFilesError,
     isPending: isFilesPending,
     refetch: refetchFiles,
-  } = useQuery({
-    enabled: loadFiles,
-    queryFn: () =>
-      execute(TorrentFilesDocument, {
-        hasNextPage: false,
-        infoHashes: [infoHash],
-        limit: filesLimit,
-        orderBy: [{ field: "index" }],
-        totalCount: true,
-      }),
-    queryKey: ["torrentFiles", infoHash, filesLimit],
-  });
+  } = useQuestion("torrentFiles", { infoHash, limit: FILES_FETCH_LIMIT }, { enabled: loadFiles });
 
   if (torrent.filesStatus === "no_info") {
     return (
@@ -299,8 +277,6 @@ function TorrentFilesSection({ infoHash, torrent }: { infoHash: string; torrent:
     );
   }
 
-  const filesResult = filesData?.torrent.files;
-
   if (!filesResult) {
     return (
       <section className={styles["section"]}>
@@ -310,15 +286,15 @@ function TorrentFilesSection({ infoHash, torrent }: { infoHash: string; torrent:
     );
   }
 
-  const rows = filesResult.items.map(toFileRow);
+  const rows = filesResult.items;
   const coveredFiles = Math.min(rows.length, FILES_FETCH_LIMIT).toLocaleString(locale);
-  const totalFiles = filesResult.totalCount.toLocaleString(locale);
+  const totalFiles = filesResult.total.toLocaleString(locale);
   const showLimitedFilesNote =
     torrent.filesStatus === "over_threshold" ||
     torrent.filesCount == null ||
     torrent.filesCount > FILES_FETCH_LIMIT ||
-    filesResult.hasNextPage === true ||
-    filesResult.totalCount > FILES_FETCH_LIMIT;
+    filesResult.hasNextPage ||
+    filesResult.total > FILES_FETCH_LIMIT;
 
   return (
     <FilesList
@@ -360,7 +336,7 @@ function FilesList({
   onFilterChange?: (value: string) => void;
   onPageChange: (page: number) => void;
   onSortChange?: (field: FileSortField) => void;
-  rows: FileRow[];
+  rows: TorrentFile[];
   sort?: FileSort;
 }) {
   const { t } = useTranslation();
@@ -538,23 +514,14 @@ export default function TorrentDetailPage() {
   const locale = i18n.resolvedLanguage ?? i18n.language;
 
   const {
-    data: detailData,
+    answer: item,
     error: detailError,
     isError: isDetailError,
     isPending: isDetailPending,
     refetch: refetchDetail,
-  } = useQuery({
-    enabled: isValidInfoHash,
-    queryFn: () =>
-      execute(TorrentDetailDocument, {
-        infoHashes: [infoHash],
-        limit: 1,
-      }),
-    queryKey: ["torrentDetail", infoHash],
-  });
-  const item = detailData?.torrentContent.search.items[0];
+  } = useQuestion("torrent", { infoHash }, { enabled: isValidInfoHash });
   const commandInfoHash = item?.infoHash;
-  const commandMagnetUri = item?.torrent.magnetUri;
+  const commandMagnetUri = item?.magnetUri;
 
   async function handleCopy(value: string, successMessage: string, failureMessage: string) {
     try {
@@ -565,39 +532,28 @@ export default function TorrentDetailPage() {
     }
   }
 
-  useRegisterCommands(
-    () => {
-      if (!commandInfoHash || !commandMagnetUri) {
-        return [];
-      }
+  useRegisterCommands(() => {
+    if (!commandInfoHash || !commandMagnetUri) {
+      return [];
+    }
 
-      return [
-        {
-          group: "actions",
-          id: "detail-copy-magnet",
-          perform: () =>
-            handleCopy(
-              commandMagnetUri,
-              t("toast.magnetCopied"),
-              t("toast.magnetCopyFailed"),
-            ),
-          title: t("palette.copyMagnet"),
-        },
-        {
-          group: "actions",
-          id: "detail-copy-info-hash",
-          perform: () =>
-            handleCopy(
-              commandInfoHash,
-              t("toast.infoHashCopied"),
-              t("toast.infoHashCopyFailed"),
-            ),
-          title: t("palette.copyHash"),
-        },
-      ];
-    },
-    [commandInfoHash, commandMagnetUri, notify, t],
-  );
+    return [
+      {
+        group: "actions",
+        id: "detail-copy-magnet",
+        perform: () =>
+          handleCopy(commandMagnetUri, t("toast.magnetCopied"), t("toast.magnetCopyFailed")),
+        title: t("palette.copyMagnet"),
+      },
+      {
+        group: "actions",
+        id: "detail-copy-info-hash",
+        perform: () =>
+          handleCopy(commandInfoHash, t("toast.infoHashCopied"), t("toast.infoHashCopyFailed")),
+        title: t("palette.copyHash"),
+      },
+    ];
+  }, [commandInfoHash, commandMagnetUri, notify, t]);
 
   if (!isValidInfoHash) {
     return <NotFoundState />;
@@ -615,16 +571,16 @@ export default function TorrentDetailPage() {
     return <NotFoundState />;
   }
 
+  const { classified } = item;
+  const content = classified?.content;
   const title = getDetailTitle(item);
-  const posterUrl = getPosterUrl(item.content);
-  const genres = getGenres(item.content?.collections);
-  const releaseDate = item.content?.releaseDate ?? item.content?.releaseYear?.toString();
-  const originalLanguageId = item.content?.originalLanguage?.id;
-  const showTorrentName = item.torrent.name !== title;
+  const posterUrl = getPosterUrl(content);
+  const genres = getGenres(content?.collections);
+  const releaseDate = content?.releaseDate ?? content?.releaseYear?.toString();
+  const originalLanguageId = content?.originalLanguage?.id;
+  const showTorrentName = item.name !== title;
   const rating =
-    item.content?.voteAverage == null
-      ? null
-      : `${item.content.voteAverage.toLocaleString(locale)} / 10`;
+    content?.voteAverage == null ? null : `${content.voteAverage.toLocaleString(locale)} / 10`;
 
   return (
     <article className={styles["root"]}>
@@ -646,16 +602,18 @@ export default function TorrentDetailPage() {
 
         <div className={styles["summary"]}>
           <p className={styles["eyebrow"]}>
-            {item.contentType ? t(`contentTypes.${item.contentType}`) : t("detail.unknown")}
+            {classified?.contentType
+              ? t(`contentTypes.${classified.contentType}`)
+              : t("detail.unknown")}
           </p>
           <h1>{title}</h1>
-          {showTorrentName ? <p className={styles["torrentName"]}>{item.torrent.name}</p> : null}
+          {showTorrentName ? <p className={styles["torrentName"]}>{item.name}</p> : null}
 
           <div className={styles["actions"]}>
             <a
               aria-label={t("search.openMagnetLink", { title })}
               className={styles["primaryLink"]}
-              href={item.torrent.magnetUri}
+              href={item.magnetUri}
               rel="noopener noreferrer"
             >
               {t("search.magnet")}
@@ -664,7 +622,7 @@ export default function TorrentDetailPage() {
               className={styles["secondaryButton"]}
               onClick={() =>
                 void handleCopy(
-                  item.torrent.magnetUri,
+                  item.magnetUri,
                   t("toast.magnetCopied"),
                   t("toast.magnetCopyFailed"),
                 )
@@ -676,15 +634,17 @@ export default function TorrentDetailPage() {
           </div>
 
           <dl className={styles["metadata"]}>
-            <MetadataItem label={t("detail.size")} value={formatFileSize(item.torrent.size)} />
-            <MetadataItem
-              label={t("detail.published")}
-              value={
-                <time dateTime={item.publishedAt} title={item.publishedAt}>
-                  {formatRelativeTime(item.publishedAt, undefined, locale)}
-                </time>
-              }
-            />
+            <MetadataItem label={t("detail.size")} value={formatFileSize(item.size)} />
+            {item.publishedAt ? (
+              <MetadataItem
+                label={t("detail.published")}
+                value={
+                  <time dateTime={item.publishedAt} title={item.publishedAt}>
+                    {formatRelativeTime(item.publishedAt, undefined, locale)}
+                  </time>
+                }
+              />
+            ) : null}
             <MetadataItem label={t("detail.peers")} value={getPeerLabel(item, locale)} />
             {item.dhtLastSeenAt ? (
               <MetadataItem
@@ -712,11 +672,11 @@ export default function TorrentDetailPage() {
             {releaseDate ? (
               <MetadataItem label={t("detail.releaseDate")} value={releaseDate} />
             ) : null}
-            {item.episodes?.label ? (
-              <MetadataItem label={t("detail.episodes")} value={item.episodes.label} />
+            {classified?.episodes ? (
+              <MetadataItem label={t("detail.episodes")} value={classified.episodes} />
             ) : null}
-            {item.content?.originalTitle ? (
-              <MetadataItem label={t("detail.originalTitle")} value={item.content.originalTitle} />
+            {content?.originalTitle ? (
+              <MetadataItem label={t("detail.originalTitle")} value={content.originalTitle} />
             ) : null}
           </dl>
         </div>
@@ -750,11 +710,11 @@ export default function TorrentDetailPage() {
         />
       </section>
 
-      {item.torrent.sources.length > 0 ? (
+      {item.sources.length > 0 ? (
         <section className={styles["section"]}>
           <h2>{t("detail.sources")}</h2>
           <ul className={styles["sourcesList"]}>
-            {item.torrent.sources.map((source) => (
+            {item.sources.map((source) => (
               <li key={source.key}>
                 <strong>{source.name}</strong>
                 <dl>
@@ -765,17 +725,13 @@ export default function TorrentDetailPage() {
                   <div>
                     <dt>{t("detail.firstSeen")}</dt>
                     <dd>
-                      <time dateTime={source.firstSeenAt} title={source.firstSeenAt}>
-                        {formatDateTime(source.firstSeenAt, locale)}
-                      </time>
+                      <SeenAt at={source.firstSeenAt} />
                     </dd>
                   </div>
                   <div>
                     <dt>{t("detail.lastSeen")}</dt>
                     <dd>
-                      <time dateTime={source.lastSeenAt} title={source.lastSeenAt}>
-                        {formatDateTime(source.lastSeenAt, locale)}
-                      </time>
+                      <SeenAt at={source.lastSeenAt} />
                     </dd>
                   </div>
                 </dl>
@@ -785,11 +741,11 @@ export default function TorrentDetailPage() {
         </section>
       ) : null}
 
-      {item.languages?.length ? (
+      {classified?.languages.length ? (
         <section className={styles["section"]}>
           <h2>{t("detail.languages")}</h2>
           <ul className={styles["inlineList"]}>
-            {item.languages.map((language) => (
+            {classified.languages.map((language) => (
               <li key={language.id}>
                 {language.name}
                 {language.id === originalLanguageId ? ` ${t("detail.originalMarker")}` : ""}
@@ -799,10 +755,10 @@ export default function TorrentDetailPage() {
         </section>
       ) : null}
 
-      {item.content?.overview ? (
+      {content?.overview ? (
         <section className={styles["section"]}>
           <h2>{t("detail.overview")}</h2>
-          <p className={styles["overview"]}>{item.content.overview}</p>
+          <p className={styles["overview"]}>{content.overview}</p>
         </section>
       ) : null}
 
@@ -817,9 +773,9 @@ export default function TorrentDetailPage() {
               <MetadataItem
                 label={t("detail.rating")}
                 value={
-                  item.content?.voteCount == null
+                  content?.voteCount == null
                     ? rating
-                    : `${rating} (${t("detail.ratingVotes", { count: item.content.voteCount })})`
+                    : `${rating} (${t("detail.ratingVotes", { count: content.voteCount })})`
                 }
               />
             ) : null}
@@ -827,14 +783,14 @@ export default function TorrentDetailPage() {
         </section>
       ) : null}
 
-      {item.content?.externalLinks.length ? (
+      {content?.externalLinks.length ? (
         <section className={styles["section"]}>
           <h2>{t("detail.externalLinks")}</h2>
           <ul className={styles["externalLinks"]}>
-            {item.content.externalLinks.map((link) => (
-              <li key={link.metadataSource.key}>
+            {content.externalLinks.map((link) => (
+              <li key={link.key}>
                 <a href={link.url} rel="noopener noreferrer" target="_blank">
-                  {link.metadataSource.name}
+                  {link.name}
                 </a>
               </li>
             ))}
@@ -842,7 +798,7 @@ export default function TorrentDetailPage() {
         </section>
       ) : null}
 
-      <TorrentFilesSection key={infoHash} infoHash={infoHash} torrent={item.torrent} />
+      <TorrentFilesSection key={infoHash} infoHash={infoHash} torrent={item} />
     </article>
   );
 }

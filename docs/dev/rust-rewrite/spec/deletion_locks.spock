@@ -1,0 +1,159 @@
+// In which order transactions that delete torrents take their locks, so that none waits for another
+// one that waits for it (#34). blocked_hashes.spock has what they write, for one torrent each.
+//
+// Each has some torrents to delete, or none if the crawler only bans a hash, and then writes the
+// filter. A lock is held until the commit. PostgreSQL ends a deadlock after a second by failing one
+// of the transactions, but here it is just the end.
+
+type Process;
+
+// Go deletes with one statement, and PostgreSQL chooses the order of its rows.
+const GO: Set<Process>;
+const TORRENTS: Nat;
+const IN_ORDER: Bool;
+const FILTER_LAST: Bool;
+
+type Lock =
+    | Row(Nat)
+    | Filter
+
+struct State {
+    needs: Map<Process, Set<Lock>>,
+    // The one that it asks for now.
+    asks: Map<Process, Option<Lock>>,
+    has: Map<Process, Set<Lock>>,
+}
+
+impl State {
+    action init() -> State {
+        any rows in maps({p for p: Process}, (0..TORRENTS).subsets()) {
+            State {
+                needs: {p -> {Row(n) for n in rows[p]} | {Filter} for p: Process},
+                asks: {p -> None for p: Process},
+                has: {p -> {} for p: Process},
+            }
+        }
+    }
+
+    fn may_be_next(self, p: Process, lock: Lock) -> Bool {
+        match lock {
+            Filter => (!FILTER_LAST && !(p in GO)) || self.needs[p] == {Filter},
+            Row(n) => p in GO
+            || !IN_ORDER
+            || all other in self.needs[p] {
+                match other {
+                    Row(m) => n <= m,
+                    Filter => true,
+                }
+            },
+        }
+    }
+
+    action ask(self, p: Process, lock: Lock) -> State {
+        require self.asks[p] == None && lock in self.needs[p] && self.may_be_next(p, lock);
+        Self {
+            ..self,
+            asks: self.asks.update(p, Some(lock)),
+        }
+    }
+
+    action get(self, p: Process) -> State {
+        require let Some(lock) = self.asks[p];
+        require all q: Process {
+            !(lock in self.has[q])
+        };
+        Self {
+            needs: self.needs.update(p, self.needs[p] - {lock}),
+            asks: self.asks.update(p, None),
+            has: self.has.update(p, self.has[p] | {lock}),
+        }
+    }
+
+    action commit(self, p: Process) -> State {
+        require self.needs[p] == {} && self.has[p] != {};
+        Self {
+            ..self,
+            has: self.has.update(p, {}),
+        }
+    }
+
+    action next(self) -> State {
+        any p: Process {
+            any lock in self.needs[p] {
+                self.ask(p, lock)
+            },
+            self.get(p),
+            self.commit(p),
+        }
+    }
+
+    fn is_done(self) -> Bool {
+        all p: Process {
+            self.needs[p] == {} && self.has[p] == {}
+        }
+    }
+
+    fn one_has_each_lock(self) -> Bool {
+        all p: Process,
+        q: Process {
+            p == q || self.has[p] & self.has[q] == {}
+        }
+    }
+}
+
+// Ours take the rows in the order of their hashes, and then the filter.
+model ours {
+    type Process = {p, q, r};
+    const GO = {};
+    const TORRENTS = 3;
+    const IN_ORDER = true;
+    const FILTER_LAST = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::one_has_each_lock];
+    terminal = State::is_done;
+    symmetry = [Process];
+}
+
+// Go too takes the filter last, so that lock can't be part of a deadlock. With one torrent each,
+// there is no other.
+model one_torrent_beside_go {
+    ..ours;
+    type Process = {p, q, go};
+    const GO = {go};
+    const TORRENTS = 1;
+    symmetry = [];
+}
+
+// Go's flush can take two torrents in the other order. PostgreSQL ends one of the two.
+model known_limit_go_has_an_order_of_its_own {
+    ..ours;
+    type Process = {p, go};
+    const GO = {go};
+    const TORRENTS = 2;
+    symmetry = [];
+    expect = deadlock;
+}
+
+model bug_rows_in_any_order {
+    ..ours;
+    type Process = {p, q};
+    const TORRENTS = 2;
+    const IN_ORDER = false;
+    expect = deadlock;
+}
+
+model bug_the_filter_before_a_torrent {
+    ..ours;
+    type Process = {p, q};
+    const TORRENTS = 1;
+    const FILTER_LAST = false;
+    expect = deadlock;
+}
+
+model bug_the_filter_before_a_torrent_beside_go {
+    ..one_torrent_beside_go;
+    type Process = {p, go};
+    const FILTER_LAST = false;
+    expect = deadlock;
+}
