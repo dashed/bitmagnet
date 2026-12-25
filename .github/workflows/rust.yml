@@ -197,6 +197,7 @@ jobs:
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Compare long random inputs with the slow way to the same result
         run: |
+          cargo test --release -p bitmagnet-bloom --lib -- --ignored
           cargo test --release -p bitmagnet-fts --lib -- --ignored
           cargo test --release -p bitmagnet-processor --lib -- --ignored
           cargo test --release -p bitmagnet-classifier --lib -- --ignored
@@ -1360,6 +1361,7 @@ jobs:
           cargo test --no-run -p bitmagnet-queue --test batch_selection_pg --test queue_pg --test ensure_job
           cargo test --no-run -p bitmagnet-db
           cargo test --no-run -p bitmagnet-dht-crawler --test pipeline_pg --test save_pg
+          cargo test --no-run -p bitmagnet-blocking --test filter_pg
           cargo test --no-run -p bitmagnet-processor --test persist_pg --test writer_load_pg --test worker_pg --test batch_cleanup_pg
           cargo test --no-run -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded
           cargo test --no-run -p bitmagnet-live-parity --test job_parity --test cleanup_parity --test feed_parity
@@ -1379,6 +1381,7 @@ jobs:
         background: true
         run: |
           set +e; trap 'failed=1' ERR
+          cargo test -p bitmagnet-blocking --test filter_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
@@ -1764,6 +1767,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_BLOCKING_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -1789,9 +1793,11 @@ jobs:
         env:
           BITMAGNET_LEAN_BATCH_PLANNER: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/batch-planner
           BITMAGNET_LEAN_ENSURE_JOB: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/ensure-job
+          BITMAGNET_LEAN_VERSIONS: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/versions
         run: |
           cargo test -p bitmagnet-queue --test lean_batch_planner --test lean_ensure_job -- \
             --ignored --nocapture
+          cargo test -p bitmagnet-blocking beside_lean -- --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
