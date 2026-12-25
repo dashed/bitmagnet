@@ -1186,6 +1186,8 @@ harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_only_the_wait_
 harness bitmagnet_dht::transaction::table::proofs::the_count_is_that_of_the_open_queries                                          2 covers
 harness bitmagnet_dht::transaction::table::proofs::the_id_rests_after_a_query_that_was_sent_and_is_free_after_another             2 covers
 
+harness bitmagnet_metainfo::verified::proofs::metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, any_sha1 for sha1, any_sha256 for sha256
+
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
 harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait  4 covers

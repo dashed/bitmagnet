@@ -387,18 +387,23 @@ needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issue
 id = "crawler-metadata"
 part = "DHT crawler"
 promise = "Metadata is taken only if it has the hash that was asked for"
-owner = ["bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-metainfo/src/verified.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Fixed cases, and recorded answers of Go."
-missing = "Anything that holds for every input."
-change = "The parser gives out a type that only it can make, after it has compared the hash."
-technique = "Types for the comparison, and Kani for the parser."
-accept = "Code that has parsed metadata has proof of the comparison in its type, and a parser without the comparison is refused."
+levels = [4, 5]
+state = "Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are."
+by_construction = "The parser takes only a `VerifiedInfo`, and only the comparison makes one. All that the crawler does with metadata needs a `ParsedInfo`, and only the parser makes one."
+evidence = ["harness bitmagnet_metainfo::verified::proofs::*"]
+controls = "8 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`"
+bounds = "Any 20 and any 32 bytes stand for the two digests. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "Nothing for level 5. Assumed: `sha1` and `sha2` compute what they say, and nobody finds other metadata with the same digest. Outside of the proof: the sockets, and what the parser makes of the bytes."
+change = "Done: the comparison makes a value that nothing else can make, and the parser takes only that."
+technique = "Types for the ways around it, and Kani for the comparison."
+accept = "The harness runs in CI. A comparison that is left out, one of a part of the hash, and one that takes nothing are each refused."
 priority = "P1"
 target = 5
-needs = ["dht-decoder"]
 [guarantee.only_in]
 '\bparse_info_bytes\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs", "bitmagnet-metainfo/src/lib.rs"]
+'\bVerifiedInfo::new\(|\bParsedInfo \{' = ["bitmagnet-metainfo/src/lib.rs"]
 
 [[guarantee]]
 id = "identities"
