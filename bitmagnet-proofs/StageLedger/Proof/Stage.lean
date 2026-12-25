@@ -81,6 +81,11 @@ structure Sound (limit : Nat) (s : Stage) : Prop where
   room : s.batches.length ≤ limit
   begun : s.batches.length ≤ s.started
   closed : s.isClosed = true → s.items.count .filling = 0
+  /-- The task of a batch ends after it. -/
+  tasks : s.batches.length ≤ s.tasks
+  joined : s.tasks ≤ s.started
+  /-- Only a batch that fills up can have waited. -/
+  due : s.isDue = true → 0 < s.items.count .filling
 
 theorem sound_new (limit : Nat) : Sound limit {} := by
   constructor <;> simp
@@ -88,7 +93,7 @@ theorem sound_new (limit : Nat) : Sound limit {} := by
 theorem batch_new {limit s} (h : Sound limit s) : s.batch s.started = none :=
   lookup_none_iff.2 fun x hx => Nat.ne_of_lt (h.old x hx)
 
-variable {limit : Nat} {s : Stage}
+variable {limit full : Nat} {s : Stage}
 
 theorem batch_put {b : Nat} {x y : Batch} (hb : s.batch b = some x) (c : Nat) :
     (s.put b y).batch c = if c = b then some y else s.batch c := by
@@ -103,7 +108,7 @@ theorem sound_put (h : Sound limit s) (b : Nat) (x : Batch) : Sound limit (s.put
     · rename_i e; rw [e]; exact Option.map_eq_none_iff.1 hc
     · exact hc
   refine ⟨?_, ?_, fun c hc => ?_, fun c hc => ?_, by simpa [put] using h.room, by simpa [put] using h.begun,
-    h.closed⟩
+    h.closed, by simpa [put] using h.tasks, h.joined, h.due⟩
   · simp only [put, names_set]; exact h.names
   · intro y hy
     obtain ⟨z, hz, rfl⟩ := List.mem_map.1 hy
@@ -191,22 +196,39 @@ theorem fate_cases (acts : Bool) (how : Ending) :
 theorem fate_ne (acts : Bool) (how : Ending) (b : Nat) : fate acts how ≠ .atWork b := by
   cases acts <;> cases how <;> simp [fate]
 
-theorem sound_step (h : Sound limit s) (x : Step) : Sound limit (s.step limit x).2 := by
+/-- Items leave a batch at work, and it goes on. -/
+theorem sound_out (h : Sound limit s) {b n : Nat} {x : Item} (hw : ∀ c, x ≠ .atWork c) (hf : x ≠ .filling)
+    (hn : n ≤ s.items.count (.atWork b)) {a : Batch} (hb : s.batch b = some a) :
+    Sound limit { s with items := move (.atWork b) x n s.items } := by
+  have hi : (move (.atWork b) x n s.items).count .filling = s.items.count .filling := by
+    have := count_move (a := Item.atWork b) (b := x) .filling s.items n hn
+    simp [hf] at this; exact this
+  refine { h with noItems := fun c hc => ?_, closed := fun hc => ?_, due := fun hd => ?_ }
+  · have hne : b ≠ c := by rintro rfl; simp only [batch] at hc hb; rw [hc] at hb; cases hb
+    have := count_move (a := Item.atWork b) (b := x) (.atWork c) s.items n hn
+    have hz := h.noItems c hc
+    simp [hne, hw c, hz] at this
+    exact this
+  · simp only [hi]; exact h.closed hc
+  · simp only [hi]; exact h.due hd
+
+theorem sound_step (h : Sound limit s) (x : Step) : Sound limit (s.step limit full x).2 := by
   cases x with
   | take =>
     simp only [step]
     split
-    · exact ⟨h.names, h.old, h.noItems, h.noResults, h.room, h.begun, h.closed⟩
+    · exact { h with }
     · rename_i hc
-      refine ⟨h.names, h.old, fun b hb => ?_, h.noResults, h.room, h.begun, fun h' => absurd h' hc⟩
-      simpa [List.count_append, List.count_cons] using h.noItems b hb
+      refine { h with noItems := fun b hb => ?_, closed := fun h' => absurd h' hc, due := fun _ => ?_ }
+      · simpa [List.count_append, List.count_cons] using h.noItems b hb
+      · simp [List.count_append]
   | start =>
     simp only [step]
     split
-    · exact h
     · rename_i hc
       have hn := batch_new h
-      refine ⟨?_, ?_, fun b hb => ?_, fun b hb => ?_, ?_, ?_, fun h' => absurd (Or.inl h') hc⟩
+      have hr := hc.2.1
+      refine ⟨?_, ?_, fun b hb => ?_, fun b hb => ?_, ?_, ?_, fun h' => ?_, ?_, ?_, fun h' => by cases h'⟩
       · simp only [List.map_cons, List.nodup_cons]
         refine ⟨?_, h.names⟩
         intro hm
@@ -232,12 +254,16 @@ theorem sound_step (h : Sound limit s) (x : Step) : Sound limit (s.step limit x)
         · exact h.noResults b hb
       · simp only [List.length_cons]; omega
       · have := h.begun; simp only [List.length_cons]; omega
+      · have := hc.1.1; simp_all
+      · have := h.tasks; simp only [List.length_cons]; omega
+      · have := h.joined; simp only; omega
+    · exact h
   | find b =>
     simp only [step]
     split
     · exact h
     · rename_i hb
-      refine ⟨h.names, h.old, h.noItems, fun c hc => ?_, h.room, h.begun, h.closed⟩
+      refine { h with noResults := fun c hc => ?_ }
       have hne : b ≠ c := by rintro rfl; simp only [batch] at hc hb; rw [hc] at hb; cases hb
       simpa [List.count_append, List.count_cons, hne] using h.noResults c hc
   | handOn b t =>
@@ -247,29 +273,28 @@ theorem sound_step (h : Sound limit s) (x : Step) : Sound limit (s.step limit x)
     · split
       · exact h
       · rename_i hb hz
-        refine ⟨h.names, h.old, h.noItems, fun c hc => ?_, h.room, h.begun, h.closed⟩
+        refine { h with noResults := fun c hc => ?_ }
         have hne : b ≠ c := by rintro rfl; simp only [batch] at hc hb; rw [hc] at hb; cases hb
         have := count_move (a := Found.waiting b) (b := if t then .handedOn else .refused) (.waiting c)
           s.results 1 (by omega)
         have hz := h.noResults c hc
         cases t <;> simp [hne, hz] at this ⊢ <;> exact this
-  | done b n =>
+  | leave b n reason =>
     simp only [step]
     split
     · exact h
     · split
       · exact h
       · rename_i hb hz
-        refine ⟨h.names, h.old, fun c hc => ?_, h.noResults, h.room, h.begun, fun hc => ?_⟩
-        · have hne : b ≠ c := by rintro rfl; simp only [batch] at hc hb; rw [hc] at hb; cases hb
-          have := count_move (a := Item.atWork b) (b := .worked) (.atWork c) s.items n (by omega)
-          have hz := h.noItems c hc
-          simp [hne, hz] at this
-          exact this
-        · have := count_move (a := Item.atWork b) (b := .worked) .filling s.items n (by omega)
-          have hz := h.closed hc
-          simp [hz] at this
-          exact this
+        exact sound_out h (by simp) (by simp) (by omega) hb
+  | pass b =>
+    simp only [step]
+    split
+    · exact h
+    · split
+      · exact h
+      · rename_i hb hz
+        exact sound_out h (by simp) (by simp) (by omega) hb
   | act b =>
     simp only [step]; split
     · exact h
@@ -300,7 +325,10 @@ theorem sound_step (h : Sound limit s) (x : Step) : Sound limit (s.step limit x)
           (hc : (s.batches.filter fun x => x.1 ≠ b).lookup c = none) : s.batch c = none := by
         have e' : ¬ c = b := fun e' => e e'.symm
         simpa only [batch, lookup_filter, e', ite_false] using hc
-      refine ⟨?_, ?_, fun c hc => ?_, fun c hc => ?_, ?_, ?_, fun hc => ?_⟩
+      have hi : (moveAll (.atWork b) (fate a.acts how) s.items).count .filling = s.items.count .filling := by
+        have := count_moveAll (a := Item.atWork b) (b := fate a.acts how) .filling s.items
+        simp [hf.2] at this; exact this
+      refine ⟨?_, ?_, fun c hc => ?_, fun c hc => ?_, ?_, ?_, fun hc => ?_, ?_, h.joined, fun hc => ?_⟩
       · exact h.names.sublist (List.filter_sublist.map _)
       · intro x hx; exact h.old x (List.mem_filter.1 hx).1
       · have := count_moveAll (a := Item.atWork b) (b := fate a.acts how) (.atWork c) s.items
@@ -316,12 +344,24 @@ theorem sound_step (h : Sound limit s) (x : Step) : Sound limit (s.step limit x)
           simp [e, hz] at this; exact this
       · exact Nat.le_trans (List.length_filter_le _ _) h.room
       · exact Nat.le_trans (List.length_filter_le _ _) h.begun
-      · have := count_moveAll (a := Item.atWork b) (b := fate a.acts how) .filling s.items
-        have hz := h.closed hc
-        simp [hf.2, hz] at this; exact this
+      · rw [hi]; exact h.closed hc
+      · exact Nat.le_trans (List.length_filter_le _ _) h.tasks
+      · rw [hi]; exact h.due hc
+  | taskEnded p =>
+    simp only [step]
+    split
+    · exact h
+    · have := h.joined
+      exact { h with tasks := by simp only; omega, joined := by simp only; omega }
+  | nobodySends => exact { h with }
+  | isDue =>
+    refine { h with due := fun hd => ?_ }
+    simp only [step, Bool.or_eq_true, decide_eq_true_eq] at hd ⊢
+    exact hd.elim h.due id
+  | timeIsUp => exact { h with }
   | close =>
     simp only [step]
-    refine ⟨h.names, h.old, fun c hc => ?_, h.noResults, h.room, h.begun, fun _ => ?_⟩
+    refine { h with noItems := fun c hc => ?_, closed := fun _ => ?_, due := fun hd => by cases hd }
     · have := count_moveAll (a := Item.filling) (b := .dropped) (.atWork c) s.items
       have hz := h.noItems c hc
       simp [hz] at this; exact this
