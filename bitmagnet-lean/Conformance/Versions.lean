@@ -107,9 +107,22 @@ partial def State.finish (s : State) : Option State :=
   if s.world.mine.call.isSome then s.next.bind State.finish
   else s.writes.bind (·.step (.commits me))
 
+/-- What PostgreSQL does beside this step: a transaction that writes a row which it has written before gets the lock
+of the foreign key once more. After the first write there is no need for it, since the key is the same. But then the
+version of the row is the transaction's own, and PostgreSQL doesn't look whether that one was checked. -/
+def State.beside (s : State) : Event → Option Event
+  | .writes t r =>
+    if r.part ≠ .torrent ∧ s.world.pending r = some (t, .written) then some (.locks t ⟨r.torrent, .torrent⟩ .keyShare)
+    else none
+  | _ => none
+
 /-- A step of somebody else. -/
 def State.other (s : State) (event : Event) : Option State := do
+  let beside := s.beside event
   let s ← s.step event
+  let s ← match beside with
+    | some event => s.step event
+    | none => some s
   let s := match event with
     | .inserts t r => { s with adds := (t, r) :: s.adds }
     | .commits t => { s with unseen := (s.adds.filter (·.1 = t)).map (·.2) ++ s.unseen }

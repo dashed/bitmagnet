@@ -58,4 +58,4 @@ jobs:
         working-directory: bitmagnet-rs
         run: |
           BITMAGNET_GO_PROGRAM="$RUNNER_TEMP/bitmagnet" enclosed \
-            cargo test --offline --locked -p bitmagnet-dht-crawler-app --test whole_crawler -- --ignored --nocapture --test-threads=1
+            cargo test --offline --locked -p bitmagnet-dht-crawler-app --test whole_crawler -- --ignored --nocapture --test-threads=1 generated

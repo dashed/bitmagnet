@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<Ended> {
 fn program(kind: &str) -> anyhow::Result<Ended> {
     let program = Program {
         name: "a program",
-        http: std::env::var(HTTP)?.parse()?,
+        http: std::env::var(HTTP)?.parse::<SocketAddr>()?,
         start_within: LIMIT,
         stop: StopLimit::Whole(LIMIT),
     };
