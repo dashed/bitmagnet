@@ -13,6 +13,8 @@ mod cases;
 #[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
 #[allow(dead_code)] // Its other user needs more of it.
 mod commit_proxy;
+#[path = "../../../bitmagnet-queue/tests/consume/mod.rs"]
+mod consume;
 mod crawler;
 mod database;
 mod drive;
