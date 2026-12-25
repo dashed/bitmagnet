@@ -547,6 +547,14 @@ def faults(lines, sources):
         yield why, on("crawler-save", levels=[3], evidence=["generated crawler_histories"],
                       runs={"generated crawler_histories": item})
 
+    # The test is built with the first crate, which only it needs. The second one is only for the tests of a
+    # crate below.
+    whole = "test whole_crawler::both_crawlers_save_the_same_torrents"
+    yield "level 3 says nothing about bitmagnet-commit-trace", on(
+        "crawler-save", levels=[3], evidence=[whole], runs={whole: "World"},
+        owner=["bitmagnet-rs/crates/bitmagnet-crawler-network/src/world.rs",
+               "bitmagnet-rs/crates/bitmagnet-commit-trace/src/lib.rs"])
+
     # Reasons that are none.
     borrowed = "driver lost_replies::real_worker"
     yield "`elsewhere` has to say why", decoder(evidence=[borrowed], elsewhere={borrowed: "todo"})
