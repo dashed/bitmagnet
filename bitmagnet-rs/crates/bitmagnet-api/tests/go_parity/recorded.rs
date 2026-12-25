@@ -72,10 +72,12 @@ async fn ask(servers: &Servers) -> Result<Recording> {
     let requests: BTreeMap<String, Asked> = serde_json::from_str(&requests)?;
     let mut answers = BTreeMap::new();
     for (name, asked) in &requests {
-        let both = Answers {
+        let mut both = Answers {
             graphql: servers.send_to_go(&asked.graphql).await?,
             json: servers.send_to_rust(&asked.json).await?,
         };
+        without_check_times(&mut both.graphql.body);
+        without_check_times(&mut both.json.body);
         answers.insert(name.clone(), both);
     }
     let version = requests.get("version").context("nobody asks the version")?;
@@ -88,7 +90,8 @@ async fn ask(servers: &Servers) -> Result<Recording> {
     })
 }
 
-/// No time in it depends on now, and one film has everything that the page of a torrent can show.
+/// No time in it depends on now, and one film has everything that the page of a torrent can show. The jobs
+/// are of the two queues that Go counts.
 const MORE: &str = "
     UPDATE torrents SET created_at = '2024-03-01 00:00:00.123456+00';
     UPDATE content SET original_title = 'Le film', original_language = 'fr', overview = 'About it.',
@@ -100,7 +103,42 @@ const MORE: &str = "
         created_at, updated_at)
         VALUES ('movie', 'tmdb', '1', 'imdb', 'id', 'tt0133093', now(), now()),
             ('movie', 'tmdb', '1', 'tmdb', 'poster_path', '/film.jpg', now(), now());
+    DELETE FROM queue_jobs;
+    INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, priority, retries, max_retries,
+        run_after, ran_at, error, created_at, archival_duration)
+        SELECT id, id, queue, status::queue_job_status, '{\"InfoHashes\": []}', priority, retries, 2,
+            made_at, ran_at, error, made_at, interval '1 hour'
+        FROM (VALUES
+            ('a', 'process_torrent', 'pending', 0, 0, NULL, NULL, timestamptz '2024-03-01 00:00:01Z'),
+            ('b', 'process_torrent', 'retry', 1, 1, '2024-03-02 00:00:00Z', 'No room.',
+                '2024-03-01 00:00:02.5Z'),
+            ('c', 'process_torrent', 'failed', 1, 2, '2024-03-02 00:00:01Z', 'No room.',
+                '2024-03-01 00:00:03Z'),
+            ('d', 'process_torrent', 'failed', 2, 2, '2024-03-02 00:00:02Z', 'No room.',
+                '2024-03-01 00:00:04Z'),
+            ('e', 'process_torrent_batch', 'processed', 3, 0,
+                timestamptz '2024-03-02 00:00:03.123456Z', NULL, '2024-03-01 00:00:05Z')
+        ) AS jobs (id, queue, status, priority, retries, ran_at, error, made_at);
 ";
+
+/// The time of a check is another one each day. That it never ran stays as it is.
+fn without_check_times(answer: &mut Value) {
+    match answer {
+        Value::Array(all) => all.iter_mut().for_each(without_check_times),
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                let is_check = matches!(name.as_str(), "checkedAt" | "timestamp");
+                match value.as_str() {
+                    Some(at) if is_check && !at.starts_with("0001-01-01") => {
+                        *value = "2024-03-01T00:00:00Z".into();
+                    }
+                    _ => without_check_times(value),
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Asks both servers, and compares the answers with the recorded ones, or records them.
 pub(crate) async fn check(servers: &Servers, pool: &PgPool) -> Result<()> {

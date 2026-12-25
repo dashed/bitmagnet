@@ -1,11 +1,14 @@
 // The JSON API of the Rust server. Its types are generated from the server's own description.
 
-import type { Backend, HttpRequest, Operation } from "./backend";
+import { type Backend, type HttpRequest, type Operation, unlessEmpty } from "./backend";
 import { type Failure, OTHER_SERVER } from "./failure";
 import type { components, paths } from "./generated/openapi";
 import type {
   Content,
   FacetCount,
+  Job,
+  JobCounts,
+  JobOrderField,
   Order,
   TorrentDetail,
   TorrentFacet,
@@ -248,12 +251,42 @@ const torrentDetail = (torrent: Schemas["TorrentDetail"]): TorrentDetail => ({
   })),
 });
 
+// The queue
+
+const JOB_ORDERS = {
+  created_at: "createdAt",
+  priority: "priority",
+  ran_at: "ranAt",
+} as const satisfies Record<JobOrderField, Schemas["JobOrderBy"]>;
+
+const jobCounts = ({ queue, status }: Schemas["JobCounts"]): JobCounts => ({
+  queue: queue.map(({ count, value }) => ({ count, value })),
+  status: status.map(({ count, value }) => ({ count, value })),
+});
+
+const job = (from: Schemas["QueueJob"]): Job => ({
+  createdAt: from.createdAt,
+  error: from.error ?? null,
+  id: from.id,
+  maxRetries: from.maxRetries,
+  payload: from.payload,
+  priority: from.priority,
+  queue: from.queue,
+  ranAt: from.ranAt ?? null,
+  retries: from.retries,
+  runAfter: from.runAfter,
+  status: from.status,
+});
+
 /** The server takes no longer list. The page itself leaves out the tags that the torrent has. */
 const MOST_EXCLUDED_TAGS = 100;
 
 /** What the server has so far. */
 type Ready =
+  | "countJobs"
   | "countTorrents"
+  | "health"
+  | "jobs"
   | "searchTorrents"
   | "suggestTags"
   | "torrent"
@@ -263,16 +296,46 @@ type Ready =
 export const json: Backend<Ready> = {
   failure,
   operations: {
+    countJobs: post(
+      "/api/queue/jobs",
+      () => ({ limit: 1 }),
+      ({ counts, total }) => ({ status: jobCounts(counts).status, total }),
+    ),
     countTorrents: post(
       "/api/torrents/search",
       () => ({ limit: 1 }),
       ({ total }) => ({ count: total.count, isEstimate: total.isEstimate }),
     ),
+    health: get("/api/health", ({ checks, status, workers }) => ({
+      checks: checks.map(({ checkedAt, error, key, status }) => ({
+        checkedAt: checkedAt ?? null,
+        error: error ?? null,
+        key,
+        status,
+      })),
+      status,
+      workers: workers.map(({ key, started }) => ({ key, started })),
+    })),
+    jobs: post(
+      "/api/queue/jobs",
+      ({ filters: { queues, statuses }, limit, order, page }) => ({
+        filters: { queue: unlessEmpty(queues), status: unlessEmpty(statuses) },
+        limit,
+        order: { by: JOB_ORDERS[order.field], descending: order.descending },
+        page,
+      }),
+      ({ counts, hasNextPage, items, total }) => ({
+        counts: jobCounts(counts),
+        hasNextPage,
+        items: items.map(job),
+        total,
+      }),
+    ),
     searchTorrents: post("/api/torrents/search", searchBody, torrentPage),
     suggestTags: post(
       "/api/torrents/tags/suggest",
       ({ exclude, prefix }) => ({
-        exclude: exclude.length > 0 ? exclude.slice(0, MOST_EXCLUDED_TAGS) : undefined,
+        exclude: unlessEmpty(exclude.slice(0, MOST_EXCLUDED_TAGS)),
         prefix,
       }),
       ({ suggestions }) => suggestions.map(({ count, name }) => ({ count, name })),

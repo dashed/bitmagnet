@@ -1,4 +1,42 @@
 {
+  "all jobs, counted": {
+    "graphql": {
+      "body": {
+        "query": "\n    query QueueJobs($input: QueueJobsQueryInput!) {\n  queue {\n    jobs(input: $input) {\n      items {\n        id\n        queue\n        status\n        payload\n        priority\n        retries\n        maxRetries\n        runAfter\n        ranAt\n        error\n        createdAt\n      }\n      totalCount\n      hasNextPage\n      aggregations {\n        queue {\n          value\n          label\n          count\n        }\n        status {\n          value\n          label\n          count\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "input": {
+            "facets": {
+              "queue": {
+                "aggregate": true
+              },
+              "status": {
+                "aggregate": true
+              }
+            },
+            "hasNextPage": false,
+            "limit": 1,
+            "orderBy": [
+              {
+                "descending": true,
+                "field": "created_at"
+              }
+            ],
+            "page": 1,
+            "totalCount": true
+          }
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "limit": 1
+      },
+      "method": "POST",
+      "path": "/api/queue/jobs"
+    }
+  },
   "all torrents, counted": {
     "graphql": {
       "body": {
@@ -121,6 +159,21 @@
       "path": "/api/torrents/files"
     }
   },
+  "health": {
+    "graphql": {
+      "body": {
+        "query": "\n    query HealthCheck {\n  health {\n    status\n    checks {\n      key\n      status\n      timestamp\n      error\n    }\n  }\n  workers {\n    listAll {\n      workers {\n        key\n        started\n      }\n    }\n  }\n}\n    ",
+        "variables": {}
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": null,
+      "method": "GET",
+      "path": "/api/health"
+    }
+  },
   "torrent: nobody has it": {
     "graphql": {
       "body": {
@@ -229,6 +282,159 @@
       },
       "method": "POST",
       "path": "/api/torrents/detail"
+    }
+  },
+  "jobs: failed ones of one queue": {
+    "graphql": {
+      "body": {
+        "query": "\n    query QueueJobs($input: QueueJobsQueryInput!) {\n  queue {\n    jobs(input: $input) {\n      items {\n        id\n        queue\n        status\n        payload\n        priority\n        retries\n        maxRetries\n        runAfter\n        ranAt\n        error\n        createdAt\n      }\n      totalCount\n      hasNextPage\n      aggregations {\n        queue {\n          value\n          label\n          count\n        }\n        status {\n          value\n          label\n          count\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "input": {
+            "facets": {
+              "queue": {
+                "aggregate": true,
+                "filter": [
+                  "process_torrent"
+                ]
+              },
+              "status": {
+                "aggregate": true,
+                "filter": [
+                  "failed"
+                ]
+              }
+            },
+            "hasNextPage": true,
+            "limit": 20,
+            "orderBy": [
+              {
+                "descending": true,
+                "field": "ran_at"
+              },
+              {
+                "descending": true,
+                "field": "created_at"
+              }
+            ],
+            "page": 1,
+            "totalCount": true
+          }
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "filters": {
+          "queue": [
+            "process_torrent"
+          ],
+          "status": [
+            "failed"
+          ]
+        },
+        "limit": 20,
+        "order": {
+          "by": "ranAt",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/queue/jobs"
+    }
+  },
+  "jobs: the most urgent, second page": {
+    "graphql": {
+      "body": {
+        "query": "\n    query QueueJobs($input: QueueJobsQueryInput!) {\n  queue {\n    jobs(input: $input) {\n      items {\n        id\n        queue\n        status\n        payload\n        priority\n        retries\n        maxRetries\n        runAfter\n        ranAt\n        error\n        createdAt\n      }\n      totalCount\n      hasNextPage\n      aggregations {\n        queue {\n          value\n          label\n          count\n        }\n        status {\n          value\n          label\n          count\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "input": {
+            "facets": {
+              "queue": {
+                "aggregate": true
+              },
+              "status": {
+                "aggregate": true
+              }
+            },
+            "hasNextPage": true,
+            "limit": 2,
+            "orderBy": [
+              {
+                "descending": false,
+                "field": "priority"
+              },
+              {
+                "descending": false,
+                "field": "created_at"
+              }
+            ],
+            "page": 2,
+            "totalCount": true
+          }
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "filters": {},
+        "limit": 2,
+        "order": {
+          "by": "priority",
+          "descending": false
+        },
+        "page": 2
+      },
+      "method": "POST",
+      "path": "/api/queue/jobs"
+    }
+  },
+  "jobs: the newest": {
+    "graphql": {
+      "body": {
+        "query": "\n    query QueueJobs($input: QueueJobsQueryInput!) {\n  queue {\n    jobs(input: $input) {\n      items {\n        id\n        queue\n        status\n        payload\n        priority\n        retries\n        maxRetries\n        runAfter\n        ranAt\n        error\n        createdAt\n      }\n      totalCount\n      hasNextPage\n      aggregations {\n        queue {\n          value\n          label\n          count\n        }\n        status {\n          value\n          label\n          count\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "input": {
+            "facets": {
+              "queue": {
+                "aggregate": true
+              },
+              "status": {
+                "aggregate": true
+              }
+            },
+            "hasNextPage": true,
+            "limit": 20,
+            "orderBy": [
+              {
+                "descending": true,
+                "field": "created_at"
+              }
+            ],
+            "page": 1,
+            "totalCount": true
+          }
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "createdAt",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/queue/jobs"
     }
   },
   "tags: some letters": {

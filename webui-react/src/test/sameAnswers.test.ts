@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { choose } from "../api/choose";
 import { type Client, createClient } from "../api/client";
+import type { Questions } from "../api/types";
 import {
   getTorrentSearch,
   ORDER_OPTIONS,
@@ -90,7 +91,29 @@ const TAGS: Record<string, [exclude: string[], prefix: string]> = {
   "letters that no tag has": [[], "zzz"],
 };
 
+const JOBS: Record<string, Questions["jobs"][0]> = {
+  "failed ones of one queue": {
+    filters: { queues: ["process_torrent"], statuses: ["failed"] },
+    limit: 20,
+    order: { descending: true, field: "ran_at" },
+    page: 1,
+  },
+  "the most urgent, second page": {
+    filters: { queues: [], statuses: [] },
+    limit: 2,
+    order: { descending: false, field: "priority" },
+    page: 2,
+  },
+  "the newest": {
+    filters: { queues: [], statuses: [] },
+    limit: 20,
+    order: { descending: true, field: "created_at" },
+    page: 1,
+  },
+};
+
 const ASKED: Record<string, (client: Client) => Promise<unknown>> = {
+  "all jobs, counted": (client) => client.ask("countJobs", null),
   "all torrents, counted": (client) => client.ask("countTorrents", null),
   "files: a film with several": (client) =>
     client.ask("torrentFiles", { infoHash: infoHash("0c"), limit: 1000 }),
@@ -98,11 +121,18 @@ const ASKED: Record<string, (client: Client) => Promise<unknown>> = {
     client.ask("torrentFiles", { infoHash: infoHash("0c"), limit: 1 }),
   "files: too many": (client) =>
     client.ask("torrentFiles", { infoHash: infoHash("05"), limit: 1000 }),
+  health: (client) => client.ask("health", null),
   "torrent: nobody has it": (client) => client.ask("torrent", { infoHash: infoHash("ff") }),
   ...Object.fromEntries(
     Object.entries(TORRENTS).map(([name, byte]) => [
       `torrent: ${name}`,
       (client: Client) => client.ask("torrent", { infoHash: infoHash(byte) }),
+    ]),
+  ),
+  ...Object.fromEntries(
+    Object.entries(JOBS).map(([name, asked]) => [
+      `jobs: ${name}`,
+      (client: Client) => client.ask("jobs", asked),
     ]),
   ),
   ...Object.fromEntries(
