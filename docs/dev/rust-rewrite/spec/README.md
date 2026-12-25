@@ -47,6 +47,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
 | `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
+| `webui_question.spock` | Does a page of the web app ever show an old answer as if it were the one to its question, or wait forever, whatever the server and the person do? | No. **Before #41 it could, after a change.** See [below](#what-the-web-app-asks) |
 
 ## What is established, and what isn't
 
@@ -176,6 +177,8 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
 | What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
+| What the web app asks, and what it shows meanwhile | `webui-react/src/api` | `webui_question.spock` | `drive-webui-question.sh`, `webui-react/src/test/drive.tsx` | `campaigns.py drivers`, in the job `drive-webui` of `webui-react.yml` |
+| What the web app makes of the answers, over GraphQL and over JSON | `webui-react/src/api/graphql.ts` and `json.ts`, beside both servers | the requests of the app's own client, in `webui-react/src/test/recorded/requests.json` | `go_parity/recorded.rs`, which compares the answers of both servers with `answers.json`, and `sameAnswers.test.ts`, which reads them | `cargo test --test go_parity`, and `pnpm test` |
 | The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, `parquet_fold.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/`, `merge_memory.rs` | `campaigns.py drivers`, `cargo test --test publish_pg`, and `--test merge_memory` in the job `docker-filesearch` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
@@ -1648,6 +1651,39 @@ all of it once more; exactly five; and one reply and one refusal that fail besid
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
+```
+
+## What the web app asks
+
+A person types faster than a server answers. So a page of the web app (`webui-react`) can have a question,
+the answer to the one before, and a request that nobody waits for any more. `webui_question.spock` is the
+model of one page and its requests. A step is something that happens to it: the page asks another question,
+an answer, an error or nothing comes, somebody changes a torrent, the page closes. These hold in all of the
+120,828 states of `question`, with 3 questions and 5 requests:
+
+- The page waits for one request at most, and only for one about its question.
+- Unless it says that it is busy or has an error, it shows the answer to its own question, and one that the
+  server gave to a request from after the last change.
+- A late answer changes nothing. One that the page waits for is shown.
+- Each question ends, also if the server never answers (`every_question_ends`, with 2 questions and 4
+  requests).
+
+`before_a_change_keeps_the_old_request` is what the app did until #41: if it had no answer yet when
+somebody changed something, the request from before the change was good enough. React Query does that by
+itself.
+
+The `test` blocks run the real code, `useQuestion`, `useChange` and the client in `webui-react/src/api`,
+with the real React Query and React, in a page without a browser (`webui-react/src/test/drive.tsx`). The
+server behind `fetch` and the time are the driver's. It reads the state from the page, from what the server
+got and from what React Query remembers. The broken versions are edits in the real source, which
+`webui-react/scripts/drive.mjs` makes while it loads, but for `bug_the_last_answer_wins`: that is a page
+that asks by itself.
+
+Not in here: two pages that ask the same, the pages themselves, and what an answer says.
+
+```sh
+(cd webui-react && pnpm install)
+spock test docs/dev/rust-rewrite/spec/webui_question.spock     # needs no database and no Rust
 ```
 
 ## The open queries of the DHT

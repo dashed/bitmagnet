@@ -1021,6 +1021,7 @@ dependencies = [
  "bitmagnet-metainfo",
  "bitmagnet-model",
  "bitmagnet-queue",
+ "bitmagnet-save-plan",
  "bitmagnet-save-tries",
  "bitmagnet-stage-ledger",
  "bitmagnet-stage-places",
@@ -1340,6 +1341,10 @@ dependencies = [
 
 [[package]]
 name = "bitmagnet-routing-tree"
+version = "0.1.0"
+
+[[package]]
+name = "bitmagnet-save-plan"
 version = "0.1.0"
 
 [[package]]

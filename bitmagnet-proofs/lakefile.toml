@@ -1,5 +1,5 @@
 name = "bitmagnet-proofs"
-defaultTargets = ["BatchPlan", "RoutingTree", "SaveTries", "StageLedger", "StagePlaces"]
+defaultTargets = ["BatchPlan", "RoutingTree", "SavePlan", "SaveTries", "StageLedger", "StagePlaces"]
 
 [leanOptions]
 autoImplicit = false
@@ -24,6 +24,10 @@ globs = ["BatchPlan.+"]
 [[lean_lib]]
 name = "RoutingTree"
 globs = ["RoutingTree.+"]
+
+[[lean_lib]]
+name = "SavePlan"
+globs = ["SavePlan.+"]
 
 [[lean_lib]]
 name = "SaveTries"

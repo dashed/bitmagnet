@@ -1,33 +1,22 @@
 import type { ChangeEvent, KeyboardEvent } from "react";
 import { useEffect, useId, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
+import { type ContentLookup, useChange, useQuestion } from "../api";
 import { useToast } from "./toast";
-import { execute } from "../graphql/client";
-import {
-  TorrentDeleteDocument,
-  TorrentDeleteTagsDocument,
-  TorrentPutTagsDocument,
-  TorrentReprocessDocument,
-  TorrentSetTagsDocument,
-  TorrentSuggestTagsDocument,
-} from "../graphql/generated/graphql";
 import { useDebouncedValue } from "../utils/debounce";
 import { useDialogFocus } from "../utils/dialogFocus";
 import {
-  DEFAULT_REPROCESS_OPTIONS,
   TAG_SUGGEST_DEBOUNCE_MS,
   addTagName,
   canConfirmDelete,
   canSubmitTagMutation,
   getErrorMessage,
-  getNextReprocessOptions,
+  getNextLookup,
   getNextSuggestionIndex,
   getSubmittedTags,
   normalizeTagName,
   removeTagName,
-  type ReprocessOptions,
   type TagMutationKind,
 } from "../utils/torrentMutationActions";
 import styles from "./TorrentMutationActions.module.css";
@@ -147,29 +136,14 @@ function TagActions({ infoHashes }: { infoHashes: readonly string[] }) {
   const prefix = normalizeTagName(debouncedTagInput);
   const listboxId = useId();
   const notify = useToast();
-  const queryClient = useQueryClient();
   const { i18n, t } = useTranslation();
   const locale = i18n.resolvedLanguage ?? i18n.language;
 
   const {
-    data: suggestionData,
+    answer: suggested,
     error: suggestionError,
     isError: isSuggestionError,
-  } = useQuery({
-    enabled: prefix.length > 0,
-    queryFn: ({ signal }) =>
-      execute(
-        TorrentSuggestTagsDocument,
-        {
-          input: {
-            exclusions: tagNames,
-            prefix,
-          },
-        },
-        signal,
-      ),
-    queryKey: ["torrentSuggestTags", prefix, tagNames],
-  });
+  } = useQuestion("suggestTags", { exclude: tagNames, prefix }, { enabled: prefix.length > 0 });
 
   const suggestions = useMemo(() => {
     if (!prefix) {
@@ -178,57 +152,21 @@ function TagActions({ infoHashes }: { infoHashes: readonly string[] }) {
 
     const tagNameSet = new Set(tagNames);
 
-    return (
-      suggestionData?.torrent.suggestTags.suggestions.filter(
-        (suggestion) => !tagNameSet.has(suggestion.name),
-      ) ?? []
-    );
-  }, [prefix, suggestionData, tagNames]);
+    return suggested?.filter((suggestion) => !tagNameSet.has(suggestion.name)) ?? [];
+  }, [prefix, suggested, tagNames]);
 
-  const tagMutation = useMutation({
-    mutationFn: async ({
-      infoHashes: mutationInfoHashes,
-      kind,
-      tagNames: mutationTagNames,
-    }: {
-      infoHashes: string[];
-      kind: TagMutationKind;
-      tagNames: string[];
-    }) => {
-      if (kind === "put") {
-        await execute(TorrentPutTagsDocument, {
-          infoHashes: mutationInfoHashes,
-          tagNames: mutationTagNames,
-        });
-        return;
-      }
-
-      if (kind === "set") {
-        await execute(TorrentSetTagsDocument, {
-          infoHashes: mutationInfoHashes,
-          tagNames: mutationTagNames,
-        });
-        return;
-      }
-
-      await execute(TorrentDeleteTagsDocument, {
-        infoHashes: mutationInfoHashes,
-        tagNames: mutationTagNames,
-      });
-    },
+  const changeTags = useChange("changeTags", {
     onError: (error) => {
       notify({
         message: t("actions.tags.error", { error: getErrorMessage(error) }),
         tone: "error",
       });
     },
-    onSuccess: (_data, variables) => {
-      void queryClient.invalidateQueries({ queryKey: ["torrentContentSearch"] });
-      void queryClient.invalidateQueries({ queryKey: ["torrentDetail"] });
+    onSuccess: ({ change, infoHashes: changed, tags }) => {
       notify({
-        message: t(`actions.tags.${variables.kind}Success`, {
-          count: variables.infoHashes.length,
-          tagCount: variables.tagNames.length,
+        message: t(`actions.tags.${change}Success`, {
+          count: changed.length,
+          tagCount: tags.length,
         }),
       });
     },
@@ -261,7 +199,7 @@ function TagActions({ infoHashes }: { infoHashes: readonly string[] }) {
   }
 
   function submitTagMutation(kind: TagMutationKind) {
-    if (!canSubmitTagMutation(kind, infoHashes.length, tagNames, tagInput, tagMutation.isPending)) {
+    if (!canSubmitTagMutation(kind, infoHashes.length, tagNames, tagInput, changeTags.isPending)) {
       return;
     }
 
@@ -269,11 +207,7 @@ function TagActions({ infoHashes }: { infoHashes: readonly string[] }) {
     setTagNames(nextTagNames);
     setTagInput("");
     setActiveSuggestionIndex(-1);
-    tagMutation.mutate({
-      infoHashes: [...infoHashes],
-      kind,
-      tagNames: nextTagNames,
-    });
+    changeTags.send({ change: kind, infoHashes: [...infoHashes], tags: nextTagNames });
   }
 
   function handleTagKeyDown(event: KeyboardEvent<HTMLInputElement>) {
@@ -306,7 +240,7 @@ function TagActions({ infoHashes }: { infoHashes: readonly string[] }) {
     }
   }
 
-  const inputDisabled = tagMutation.isPending;
+  const inputDisabled = changeTags.isPending;
   const suggestionsOpen = suggestions.length > 0;
   const activeSuggestionId =
     activeSuggestionIndex >= 0 ? `${listboxId}-${activeSuggestionIndex}` : undefined;
@@ -387,7 +321,7 @@ function TagActions({ infoHashes }: { infoHashes: readonly string[] }) {
                 infoHashes.length,
                 tagNames,
                 tagInput,
-                tagMutation.isPending,
+                changeTags.isPending,
               )
             }
             onClick={() => submitTagMutation("put")}
@@ -403,7 +337,7 @@ function TagActions({ infoHashes }: { infoHashes: readonly string[] }) {
                 infoHashes.length,
                 tagNames,
                 tagInput,
-                tagMutation.isPending,
+                changeTags.isPending,
               )
             }
             onClick={() => submitTagMutation("set")}
@@ -419,7 +353,7 @@ function TagActions({ infoHashes }: { infoHashes: readonly string[] }) {
                 infoHashes.length,
                 tagNames,
                 tagInput,
-                tagMutation.isPending,
+                changeTags.isPending,
               )
             }
             onClick={() => submitTagMutation("delete")}
@@ -434,84 +368,57 @@ function TagActions({ infoHashes }: { infoHashes: readonly string[] }) {
 }
 
 function ReprocessActions({ infoHashes }: { infoHashes: readonly string[] }) {
-  const [options, setOptions] = useState<ReprocessOptions>(DEFAULT_REPROCESS_OPTIONS);
+  const [lookup, setLookup] = useState<ContentLookup>("none");
+  const [rematch, setRematch] = useState(false);
   const notify = useToast();
-  const queryClient = useQueryClient();
   const { t } = useTranslation();
 
-  const reprocessMutation = useMutation({
-    mutationFn: async ({
-      infoHashes: mutationInfoHashes,
-      options: mutationOptions,
-    }: {
-      infoHashes: string[];
-      options: ReprocessOptions;
-    }) => {
-      await execute(TorrentReprocessDocument, {
-        input: {
-          apisDisabled: mutationOptions.apisDisabled,
-          classifierRematch: mutationOptions.classifierRematch,
-          infoHashes: mutationInfoHashes,
-          localSearchDisabled: mutationOptions.localSearchDisabled,
-        },
-      });
-    },
+  const reprocess = useChange("reprocessTorrents", {
     onError: (error) => {
       notify({
         message: t("actions.reprocess.error", { error: getErrorMessage(error) }),
         tone: "error",
       });
     },
-    onSuccess: (_data, variables) => {
-      void queryClient.invalidateQueries({ queryKey: ["torrentContentSearch"] });
-      void queryClient.invalidateQueries({ queryKey: ["torrentDetail"] });
-      notify({
-        message: t("actions.reprocess.success", { count: variables.infoHashes.length }),
-      });
+    onSuccess: ({ infoHashes: queued }) => {
+      notify({ message: t("actions.reprocess.success", { count: queued.length }) });
     },
   });
 
-  function updateOption(field: "apis" | "classifier" | "local", checked: boolean) {
-    setOptions((current) => getNextReprocessOptions(current, field, checked));
-  }
-
   function submitReprocess() {
-    if (infoHashes.length === 0 || reprocessMutation.isPending) {
+    if (infoHashes.length === 0 || reprocess.isPending) {
       return;
     }
 
-    reprocessMutation.mutate({
-      infoHashes: [...infoHashes],
-      options,
-    });
+    reprocess.send({ infoHashes: [...infoHashes], lookup, rematch });
   }
 
   return (
     <details className={styles["actionPanel"]}>
       <summary>{t("actions.reprocess.title")}</summary>
       <div className={styles["panelBody"]}>
-        <fieldset className={styles["checkboxList"]} disabled={reprocessMutation.isPending}>
+        <fieldset className={styles["checkboxList"]} disabled={reprocess.isPending}>
           <legend className={styles["checkboxLegend"]}>{t("actions.reprocess.options")}</legend>
           <label className={styles["checkboxRow"]}>
             <input
-              checked={!options.localSearchDisabled}
-              onChange={(event) => updateOption("local", event.target.checked)}
+              checked={lookup !== "none"}
+              onChange={(event) => setLookup(getNextLookup(lookup, "local", event.target.checked))}
               type="checkbox"
             />
             <span>{t("actions.reprocess.localSearch")}</span>
           </label>
           <label className={styles["checkboxRow"]}>
             <input
-              checked={!options.apisDisabled}
-              onChange={(event) => updateOption("apis", event.target.checked)}
+              checked={lookup === "apis"}
+              onChange={(event) => setLookup(getNextLookup(lookup, "apis", event.target.checked))}
               type="checkbox"
             />
             <span>{t("actions.reprocess.externalApiSearch")}</span>
           </label>
           <label className={styles["checkboxRow"]}>
             <input
-              checked={options.classifierRematch}
-              onChange={(event) => updateOption("classifier", event.target.checked)}
+              checked={rematch}
+              onChange={(event) => setRematch(event.target.checked)}
               type="checkbox"
             />
             <span>{t("actions.reprocess.forceRematch")}</span>
@@ -520,7 +427,7 @@ function ReprocessActions({ infoHashes }: { infoHashes: readonly string[] }) {
         <div className={styles["buttonRow"]}>
           <button
             className={styles["secondaryButton"]}
-            disabled={infoHashes.length === 0 || reprocessMutation.isPending}
+            disabled={infoHashes.length === 0 || reprocess.isPending}
             onClick={submitReprocess}
             type="button"
           >
@@ -542,35 +449,25 @@ function DeleteActions({
   const [dialogOpen, setDialogOpen] = useState(false);
   const [acknowledged, setAcknowledged] = useState(false);
   const notify = useToast();
-  const queryClient = useQueryClient();
   const { t } = useTranslation();
 
-  const deleteMutation = useMutation({
-    mutationFn: async ({ infoHashes: mutationInfoHashes }: { infoHashes: string[] }) => {
-      await execute(TorrentDeleteDocument, {
-        infoHashes: mutationInfoHashes,
-      });
-    },
+  const deletion = useChange("deleteTorrents", {
     onError: (error) => {
       notify({
         message: t("actions.delete.error", { error: getErrorMessage(error) }),
         tone: "error",
       });
     },
-    onSuccess: (_data, variables) => {
-      void queryClient.invalidateQueries({ queryKey: ["torrentContentSearch"] });
-      void queryClient.invalidateQueries({ queryKey: ["torrentDetail"] });
+    onSuccess: ({ infoHashes: deleted }) => {
       setDialogOpen(false);
       setAcknowledged(false);
-      notify({
-        message: t("actions.delete.success", { count: variables.infoHashes.length }),
-      });
+      notify({ message: t("actions.delete.success", { count: deleted.length }) });
       onDeleteSuccess?.();
     },
   });
 
   function closeDialog() {
-    if (deleteMutation.isPending) {
+    if (deletion.isPending) {
       return;
     }
 
@@ -579,7 +476,7 @@ function DeleteActions({
   }
 
   function openDialog() {
-    if (infoHashes.length === 0 || deleteMutation.isPending) {
+    if (infoHashes.length === 0 || deletion.isPending) {
       return;
     }
 
@@ -587,11 +484,11 @@ function DeleteActions({
   }
 
   function confirmDelete() {
-    if (!canConfirmDelete(infoHashes.length, acknowledged, deleteMutation.isPending)) {
+    if (!canConfirmDelete(infoHashes.length, acknowledged, deletion.isPending)) {
       return;
     }
 
-    deleteMutation.mutate({ infoHashes: [...infoHashes] });
+    deletion.send({ infoHashes: [...infoHashes] });
   }
 
   const dialogRef = useDialogFocus(dialogOpen, closeDialog);
@@ -604,7 +501,7 @@ function DeleteActions({
         <div className={styles["buttonRow"]}>
           <button
             className={styles["dangerButton"]}
-            disabled={infoHashes.length === 0 || deleteMutation.isPending}
+            disabled={infoHashes.length === 0 || deletion.isPending}
             onClick={openDialog}
             type="button"
           >
@@ -641,7 +538,7 @@ function DeleteActions({
             <label className={styles["checkboxRow"]}>
               <input
                 checked={acknowledged}
-                disabled={deleteMutation.isPending}
+                disabled={deletion.isPending}
                 onChange={(event) => setAcknowledged(event.target.checked)}
                 type="checkbox"
               />
@@ -650,7 +547,7 @@ function DeleteActions({
             <div className={styles["dialogActions"]}>
               <button
                 className={styles["secondaryButton"]}
-                disabled={deleteMutation.isPending}
+                disabled={deletion.isPending}
                 onClick={closeDialog}
                 type="button"
               >
@@ -658,9 +555,7 @@ function DeleteActions({
               </button>
               <button
                 className={styles["dangerButton"]}
-                disabled={
-                  !canConfirmDelete(infoHashes.length, acknowledged, deleteMutation.isPending)
-                }
+                disabled={!canConfirmDelete(infoHashes.length, acknowledged, deletion.isPending)}
                 onClick={confirmDelete}
                 type="button"
               >
